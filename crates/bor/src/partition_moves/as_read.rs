@@ -49,10 +49,12 @@ impl Mover {
             store: "bor".into(),
             item: partition.to_string(),
         };
-        open()
-            .map_err(|failed| meridian_changes::seat::silent(&failed))
-            .and_then(|mut client| assignment::now(&mut client, &item))
-            .map_err(StoreError::Unavailable)
+        let open = Arc::clone(open);
+        meridian_changes::as_read::in_time(move || {
+            let mut client = open().map_err(|failed| meridian_changes::seat::silent(&failed))?;
+            assignment::now(&mut client, &item)
+        })
+        .map_err(StoreError::Unavailable)
     }
 
     /// `partition`'s head in `there`, asked under its lock in another

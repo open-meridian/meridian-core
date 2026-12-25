@@ -5,7 +5,7 @@
 
 use super::moved_in::left::{held_whole, moved_and_never_let_go, moved_and_written};
 use super::moved_in::{projected, swept};
-use super::placing::{stopped_after_its_close, swept_until_opened};
+use super::placing::{moved_by_request, stopped_after_its_close, swept_until_opened};
 use super::*;
 use meridian_bor::partition_moves::Asked;
 use meridian_changes::moves::points;
@@ -133,5 +133,101 @@ async fn a_stopped_partition_move_keeps_an_account_closed_toward_it_in_its_targe
     );
     blocking(|| swept(&h));
     kept_and_opened(&h, (1, 0), &account, &to, &held, &counted);
+    blocking(move || drop(h));
+}
+
+/// An account the sweep listed to let go with its partition moves out of it
+/// meanwhile, into the database being swept, and back toward it, its member
+/// stopped before the open: kept, for what it holds there is all there is
+/// of it, and opened. Before, which accounts wait for an open was asked
+/// once before them all, so it was let go and its open refused for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_account_back_toward_its_partition_while_the_others_are_let_go_is_kept() {
+    let h = Arc::new(blocking(two_databases));
+    let (from, to) = (partition_of(0, 3), partition_of(1, 0));
+    let theirs = accounts_in("ACC-LETGO-BACK", &from, 2, &h.zero.0, h.zero.1.as_ref()).await;
+    let there = accounts_in("ACC-LETGO-STAY", &to, 1, &h.one.0, h.one.1.as_ref())
+        .await
+        .remove(0);
+    // Out and back: database 0 holds a let-go head of it.
+    moved_and_written(&h, &to, 0, &there).await;
+    moved_and_written(&h, &to, 1, &there).await;
+    for account in &theirs {
+        moved_and_never_let_go(&h, account, &to).await;
+    }
+    let account = theirs.iter().max().expect("two").clone();
+    let (moving, back, of, on) = (Arc::clone(&h), account.clone(), from.clone(), to.clone());
+    let runtime = tokio::runtime::Handle::current();
+    let point = "book.look.forget-account";
+    points::arm(
+        point,
+        &to,
+        Arc::new(move |partition: &str| {
+            points::disarm(point, partition);
+            let (h, account, from, to) = (&moving, &back, &of, &on);
+            let moves = async {
+                moved_by_request(h, 1, account, from).await.map(|_| ())?;
+                let switched = "book.account.switched";
+                points::arm(
+                    switched,
+                    account,
+                    Arc::new(|_| Err("its member stopped".into())),
+                );
+                let stopped = moved_by_request(h, 0, account, to).await;
+                points::disarm(switched, account);
+                stopped.expect_err("stopped before its open");
+                Ok(())
+            };
+            std::thread::scope(|scope| scope.spawn(|| runtime.block_on(moves)).join().unwrap())
+        }),
+    );
+    let gone = blocking(|| h.mover.let_go_copies(&to));
+    points::disarm(point, &to);
+    gone.expect("let go");
+    let held = blocking(|| held_whole(&h, 0, &account));
+    assert_eq!(held.0.as_deref(), Some(to.as_str()), "kept for its open");
+    let counted = blocking(|| projected(&h, 0, &account));
+    kept_and_opened(&h, (0, 1), &account, &to, &held, &counted);
+    let other = theirs.iter().min().expect("two");
+    assert_eq!(blocking(|| held_whole(&h, 0, other)).0, None, "let go");
+    blocking(move || drop(h));
+}
+
+/// Two members open one account's move. The second copies it only once the
+/// first has opened it and the account has moved on, its old database not
+/// let go: nothing of the late copy is kept. Before, it set the account's
+/// row back to the partition it had left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_copy_for_an_open_made_meanwhile_leaves_the_account_where_it_is() {
+    let h = Arc::new(blocking(two_databases));
+    let (from, to, on) = (partition_of(0, 3), partition_of(1, 0), partition_of(1, 1));
+    let account = accounts_in("ACC-LATE-COPY", &from, 1, &h.zero.0, h.zero.1.as_ref())
+        .await
+        .remove(0);
+    stopped_after_its_close(&h, 0, &account, &from, &to).await;
+    let left = "book.account.left";
+    points::arm(left, &account, Arc::new(|_| Err("not let go".into())));
+    let runtime = tokio::runtime::Handle::current();
+    let (moving, there, onward) = (Arc::clone(&h), to.clone(), on.clone());
+    let point = "book.account.copying";
+    points::arm(
+        point,
+        &account,
+        Arc::new(move |account: &str| {
+            points::disarm(point, account);
+            let (h, to, on) = (&moving, &there, &onward);
+            let moves = async {
+                moved_by_request(h, 0, account, to).await?;
+                moved_by_request(h, 1, account, on).await.map(|_| ())
+            };
+            std::thread::scope(|scope| scope.spawn(|| runtime.block_on(moves)).join().unwrap())
+        }),
+    );
+    let opened = blocking(|| swept_until_opened(&h, &account, &on));
+    points::disarm(point, &account);
+    points::disarm(left, &account);
+    assert!(opened, "opened in {on}");
+    let held = blocking(|| held_whole(&h, 1, &account));
+    assert_eq!(held.0.as_deref(), Some(on.as_str()), "where it moved on to");
     blocking(move || drop(h));
 }

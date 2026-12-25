@@ -233,6 +233,7 @@ impl Spread {
         // Where the record is wired, the database it names, for any group's
         // partition: no head read, so no database waited on (M2 2.2, 6.2).
         if self.own().looks_up_in_record() {
+            // INTERIM(v33): with one writer group over several databases a member keeps no map, so a partition the record places outside its owner's home, and the member's take did not name, is taken to be at that home: a read naming an account is made again where the record says, but one of every account leaves that partition's accounts out and says nothing, and a `read_after` naming it is refused as behind (by reading, no test); every binary refuses to start so (`databases::refuse_unserved`); ended by one group keeping the map too, before any start so is allowed
             return self.own().database_of_partition(partition, None);
         }
         // Not wired: the one this member took its own group's item in.
@@ -348,7 +349,7 @@ impl Spread {
     ///   review, finding 3). A reader's replicas share it with its own
     ///   stores, and one behind a move would write the owner before it.
     ///
-    /// INTERIM(v32): a stop-gap for a view of the owners read on a timer, with two callers left: an account's `journal`, with a record wired, until PR 1c reads it where the record names it; and a crossed read's second look (`found_again`), only where no record is wired, until every member is wired one
+    /// INTERIM(v32): a stop-gap for a view of the owners read on a timer, with one caller left, an account's `journal`, until PR 1c reads it where the record names it
     fn follow_owner(&self, partition: &str) -> Result<u32> {
         if self.stores.len() == 1 || partition == crate::store::CONTROL_PARTITION {
             return Ok(self.of(partition));
@@ -437,11 +438,11 @@ impl Spread {
             }
             return Ok(placed);
         }
-        // INTERIM(v32): every database is asked, the first first, for an account where no record is wired -- compose adopts with none -- until rows PR 1b deletes this probe and the record alone answers (DL 2026-12-21, rows PR 1 scope)
-        Ok(self
-            .stores
-            .iter()
-            .find_map(|store| store.placement_held(account_id)))
+        // One database holds every account's row, and needs no record.
+        if self.stores.len() > 1 {
+            return Err(crate::postgres::no_record(&format!("account {account_id}")));
+        }
+        Ok(self.own().placement_held(account_id))
     }
 
     /// The store holding `account_id`'s partition: where it is placed, else
@@ -640,21 +641,35 @@ impl Store for Spread {
     }
 
     fn settle_move(&self, account_id: &str) -> Result<()> {
-        // Its database: where its row names a partition placed in the
-        // database holding that row, and holds its open.
-        let Some(at) = self.stores.iter().enumerate().find_map(|(d, store)| {
-            store
-                .account_row(account_id)
-                .ok()
-                .flatten()
-                .filter(|partition| self.of(partition) == d as u32)
-                .map(|_| d)
-        }) else {
+        if self.stores.len() == 1 {
+            return Ok(());
+        }
+        // Its database: the one the record names for its partition, read
+        // now, never this member's view, which may be from before a move
+        // (DL 2026-12-25 03:48). Nothing is let go before that database is
+        // seen to hold its open there.
+        let Some(held) = self.own().recorded_now(account_id)?.flatten() else {
             return Ok(());
         };
+        let Some(at) = held.database.filter(|d| *d < self.count()) else {
+            return Ok(());
+        };
+        let there = self
+            .database(at)
+            .journal_written_in(account_id, std::slice::from_ref(&held.partition))?;
+        let moved = there.iter().rev().find_map(crate::journal::moved_of);
+        if moved.is_none_or(|moved| moved.to_partition != held.partition) {
+            return Ok(());
+        }
+        // A test moves the account back here.
+        meridian_changes::moves::points::reached("book.account.settling", account_id)
+            .map_err(StoreError::Unavailable)?;
         for (d, store) in self.stores.iter().enumerate() {
-            let left = store.account_row(account_id)?.filter(|_| d != at);
-            if let Some(partition) = left {
+            if d == at as usize {
+                continue;
+            }
+            // INTERIM(v32): a move whose let-go failed is let go by the same request sent again or the account's next move, and no sweep does it; nor do those where a later move toward that database copied the account there and was given up, since the copy brings the open the row names: the row then stays until the account or that partition is opened there again, given by no read of every account (by reading; no test), until PR 1c gives it a sweep
+            if let Some(partition) = store.account_row_asked(account_id)? {
                 let gone = store.forget_moved_out(account_id, &partition)?;
                 tracing::info!(
                     account_id,

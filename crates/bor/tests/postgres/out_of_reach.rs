@@ -184,6 +184,71 @@ async fn an_account_in_a_database_the_book_no_longer_runs_is_refused_by_name_unt
     blocking(move || drop((h, left, alone, spread, store)));
 }
 
+/// An account it does reach, beside one it does not: its positions and its
+/// figures by date, and at a watermark, are answered as those of now are.
+/// Before, they were refused for the other's partition.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_dated_read_of_an_account_in_reach_is_answered_whatever_else_is_out_of_it() {
+    let h = blocking(|| databases(2, None));
+    let far = accounts_in(
+        "ACC-far",
+        &partition_of(1, 1),
+        1,
+        &h.one.0,
+        h.one.1.as_ref(),
+    )
+    .await;
+    write_once(&h.one.0, &far[0], 0).await.unwrap();
+    let (left, spread) = blocking(|| the_one_left(&h.urls[..1], &h.record));
+    let near = accounts_in("ACC-near", &partition_of(0, 0), 1, &left, spread.as_ref()).await;
+    let heads = blocking(|| Store::heads(spread.as_ref())).unwrap();
+    let one: Arc<dyn Store> = spread.database(0).clone();
+    let both: [(&str, Arc<dyn Store>); 2] = [("the store", one), ("the book", spread.clone())];
+    for (book, read) in both {
+        for (business_date, at) in [("2026-12-31", None), ("", Some(heads.clone()))] {
+            let read_of = |account: &str| {
+                let positions = PositionsRead {
+                    scope: Scope::Everything,
+                    account_id: account.into(),
+                    since: None,
+                    business_date: business_date.into(),
+                    at: at.clone(),
+                    limit: 10,
+                    cursor: String::new(),
+                };
+                let figures = FiguresRead {
+                    scope: Scope::Everything,
+                    account_id: account.into(),
+                    agreement: None,
+                    from_date: String::new(),
+                    to_date: String::new(),
+                    since: None,
+                    at: at.clone(),
+                    limit: 10,
+                    cursor: String::new(),
+                };
+                let said = |failed: StoreError| failed.to_string();
+                let held = blocking(|| read.positions(&positions));
+                let stated = blocking(|| read.figures(&figures));
+                (
+                    held.map(|page| page.records.len()).map_err(said),
+                    stated.map(|page| page.records.len()).map_err(said),
+                )
+            };
+            let what = format!("{book}, by {business_date:?} at {at:?}");
+            assert_eq!(read_of(&near[0]), (Ok(1), Ok(0)), "{what}");
+            assert_eq!(read_of("ACC-none"), (Ok(0), Ok(0)), "{what}");
+            let (positions, figures) = read_of(&far[0]);
+            names_it(&what, positions, &far[0]);
+            names_it(&what, figures, &far[0]);
+            let (every, figures) = read_of("");
+            names_it(&what, every, "out of reach too");
+            names_it(&what, figures, "out of reach too");
+        }
+    }
+    blocking(move || drop((h, left, spread)));
+}
+
 /// An account an older binary began again in the database left, before it
 /// asked the record: its second book is never answered nor written as the
 /// account's. It is refused, naming where the record holds it.

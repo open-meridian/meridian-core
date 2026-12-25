@@ -186,14 +186,48 @@ fn held_in(from: &Scratch, to: &Scratch, account: &str, partition: &str) {
 /// close and its open, and read there too: stale beside the right one.
 #[test]
 fn an_account_is_read_once_after_an_aborted_move_copied_it_and_it_moved_on() {
-    let (urls, stores, record, _, account) = aborted_move("bor_copies_read", 3);
+    let (urls, stores, record) = seated_databases("bor_copies_read", 3);
+    let left = group_zeros(&record, 0);
+    let account = placed_in(stores[0].as_ref(), &left, 8);
+    super::seats::act_once(stores[0].as_ref(), &account).expect("written before the move");
+    let mover = mover_over(
+        stores.clone(),
+        stores[0].groups(),
+        &record,
+        mover_of(&record),
+    );
+    aborted_with_its_copies_left(&mover, &left);
     let on = group_zeros(&record, 1);
     held_in(&urls[0], &urls[2], &account, &on);
-    let left = stores[0].placement_held(&account).expect("its row's");
+    // The record places it there, and it is open there under its token.
+    let token = now(&record, &on).token;
+    for (url, set) in [
+        (
+            &record,
+            "UPDATE ownership_assignment SET database = 2 WHERE store = 'bor' AND item = $1",
+        ),
+        (
+            &urls[2],
+            &*format!(
+                "UPDATE book_partition_head SET generation = {}, epoch = {} WHERE partition = $1",
+                token.generation, token.epoch
+            ),
+        ),
+    ] {
+        let mut client = postgres::Client::connect(url, postgres::NoTls).unwrap();
+        assert_eq!(client.execute(set, &[&on]).unwrap(), 1);
+    }
     stores[0]
         .forget_moved_out(&account, &left)
         .expect("let go at its source");
-    let read = Spread::new(stores.clone(), stores[0].groups())
+    assert_eq!(naming(&urls[0], &left), [] as [String; 0]);
+    assert_eq!(naming(&urls[1], &left), std::slice::from_ref(&account));
+    assert_eq!(naming(&urls[2], &on), std::slice::from_ref(&account));
+    // The member's look at the owners, as its timer makes.
+    PostgresStore::read_owners_from(&stores).unwrap();
+    let spread = Spread::new(stores.clone(), stores[0].groups());
+    assert_eq!((spread.of(&left), spread.of(&on)), (0, 2));
+    let read = spread
         .attributes(&meridian_bor::store::AttributesRead {
             scope: meridian_bor::store::Scope::Everything,
             account_id: String::new(),

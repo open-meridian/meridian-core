@@ -463,7 +463,7 @@ impl PostgresStore {
     }
 
     fn conn(&self) -> Result<Connection> {
-        // INTERIM(v32): an act on an item of a database gone silent, not held at its take, waits here as long as the pool does and is refused naming no database, so its caller's deadline answers first, until rows PR 1b refuses it by name within the bound another database's read has (M2 6.2; the review of PR 257's hand-on, finding 5)
+        // INTERIM(v32): an act on an item of a database gone silent, not held at its take, waits here as long as the pool does, and far longer on a session already open to a server that keeps its end and answers nothing, which nothing gives up on (over three minutes seen); it is refused, if at all, naming no database, so its caller's deadline answers first. A fill naming a placement and no account is such an act where `~unplaced` is in the silent database. Until rows PR 1c refuses it by name within the bound another database's read has (M2 6.2; the review of PR 257's hand-on, finding 5)
         let mut conn = self.pool.get().map_err(unavailable)?;
         // A new database timeline met, or a commit refused on one: looked at
         // before this connection is used (M2 4.6). What holds a commit to
@@ -2126,8 +2126,8 @@ enum Found {
     /// the record's (DL 2026-12-20, rows part 5 item 4, Q1). Its act makes
     /// its row there.
     Nowhere(String),
-    /// In the partition another database's row names, that database its
-    /// home: placed or opened there.
+    /// In the partition the record names, another group's or written in
+    /// another database: acted on there.
     Elsewhere(String),
     /// Closed in another database toward this partition, and not opened
     /// in it yet.
@@ -2143,6 +2143,16 @@ enum Found {
 fn unread(account_id: &str, why: impl std::fmt::Display) -> StoreError {
     StoreError::Unavailable(format!(
         "account {account_id}'s placement was not read from every database of the book ({why}): ask again in a moment"
+    ))
+}
+
+/// `what`, of a book over several databases with no ownership record to say
+/// which holds it: refused, no database asked. No binary starts so
+/// (`databases::refuse_unserved`).
+pub(crate) fn no_record(what: &str) -> StoreError {
+    StoreError::Unavailable(format!(
+        "{what} cannot be found: the book has several databases, and no ownership record is wired \
+         to name the one that holds it"
     ))
 }
 
@@ -2163,14 +2173,10 @@ impl PostgresStore {
     /// here is the record where it names a partition this database is home
     /// to. A row naming another database's partition is a close's: toward
     /// it and not opened there yet, or opened there and not let go here (a
-    /// let-go that failed) -- so that database's row is read, and of two
-    /// rows that each name the other's database the one whose close no
-    /// database holds an open of is the account's (the review of
-    /// 2026-11-24, finding 2). Asked before any batch's transaction, never
-    /// under a partition's lock, and each other database for
-    /// [`HEAD_CHECKOUT`] at most (finding 3); one that does not answer
-    /// refuses the act to be asked again, never taken for holding no row
-    /// (finding 1).
+    /// let-go that failed) -- so the ownership record's row says, and no
+    /// other database is asked. Asked before any batch's transaction, never
+    /// under a partition's lock; a record that does not answer refuses the
+    /// act to be asked again, never taken for holding no row.
     fn found(&self, account_id: &str) -> Result<Found> {
         let here: Option<String> = self
             .conn()?
@@ -2194,51 +2200,28 @@ impl PostgresStore {
                 None => Found::Nowhere(first_partition_of(account_id).to_string()),
             });
         }
-        let others = self.other_databases();
         let Some(here) = here else {
-            // No row here. Where the record is wired, it decides, no other
-            // database asked (M2 4.5; DL 2026-12-20, rows part 5 item 4, Q1
-            // and Q3): another group's
-            // partition is that group's to answer for -- it reads its own
+            // No row here. The record decides, no other database asked (M2
+            // 4.5; DL 2026-12-20, rows part 5 item 4, Q1 and Q3): another
+            // group's partition is that group's to answer for -- it reads its own
             // rows, so a row the record has not moved yet costs one more
             // hand-on, never a wrong answer -- and one of this group's by
             // the cause of its newest change.
             if let Some(found) = self.found_in_record(account_id)? {
                 return Ok(found);
             }
-            // INTERIM(v32): every other database is asked for an account where no record is wired -- compose adopts with none -- until rows PR 1b deletes this probe and the record alone answers (DL 2026-12-21, rows PR 1 scope)
-            let mut held = Vec::new();
-            for other in &others {
-                if let Some(named) = other.account_row_asked(account_id)? {
-                    held.push((other, named));
-                }
+            // One database holds every account's row, and needs no record.
+            if !self.other_databases().is_empty() {
+                return Err(no_record(&format!("account {account_id}")));
             }
-            if held.is_empty() {
-                return Ok(Found::Nowhere(first_partition_of(account_id).to_string()));
-            }
-            if let Some((_, named)) = held.iter().find(|(other, named)| other.is_home_of(named)) {
-                return Ok(Found::Elsewhere(named.clone()));
-            }
-            // Closes' rows alone: the one not opened is where it goes.
-            if held.len() == 1 {
-                return Ok(Found::Opening(held.remove(0).1));
-            }
-            for (other, named) in &held {
-                if other.closed_unopened(account_id, named)? {
-                    return Ok(Found::Opening(named.clone()));
-                }
-            }
-            return Err(unread(
-                account_id,
-                "its databases' rows name no one partition",
-            ));
+            return Ok(Found::Nowhere(first_partition_of(account_id).to_string()));
         };
-        let Some(home) = self
+        let elsewhere = self
             .home_of(&here)
-            .filter(|home| !std::ptr::eq(home.as_ref(), self))
-        else {
+            .is_some_and(|home| !std::ptr::eq(home.as_ref(), self));
+        if !elsewhere {
             return Ok(Found::Here(here));
-        };
+        }
         // Closed here toward another database's partition, and the record
         // still names a partition of this group's: its switch in the
         // record, this group's to make, is not made yet (M2 4.2, between
@@ -2248,9 +2231,9 @@ impl PostgresStore {
         // group it goes to, which would hand it back by that row until
         // its caller's deadline.
         //
-        // Where the record is wired, its row decides and no other
-        // database is asked (M2 4.5, "which wins: the record's row"; DL
-        // 2026-12-20, rows part 5 item 4, Q3; T11): switched, the account
+        // The record's row decides and no other database is asked (M2 4.5,
+        // "which wins: the record's row"; DL 2026-12-20, rows part 5 item 4,
+        // Q3; T11): switched, the account
         // is the group's whose partition the record names, opened there or
         // not -- that group holds a write of it for its open. A record
         // that does not answer refuses, to be asked again, naming the
@@ -2260,25 +2243,11 @@ impl PostgresStore {
         // known: its partition's writer decides under its lock.
         match self.recorded(account_id)? {
             Some(Some(named)) if named != here && self.groups.owns(&named) => {
-                return Ok(Found::Switching(here))
+                Ok(Found::Switching(here))
             }
-            Some(Some(named)) => return Ok(Found::Elsewhere(named)),
-            Some(None) => return Ok(Found::Here(here)),
-            // No record wired: the other databases' rows, as before it.
-            None => {}
-        }
-        match home.account_row_asked(account_id)? {
-            // Closed toward it, not opened there yet.
-            None => Ok(Found::Here(here)),
-            // Opened there, not let go here.
-            Some(there) if home.is_home_of(&there) => Ok(Found::Elsewhere(there)),
-            // Each names another's: the close not opened is the account's.
-            Some(_) if self.closed_unopened(account_id, &here)? => Ok(Found::Here(here)),
-            Some(there) if home.closed_unopened(account_id, &there)? => Ok(Found::Opening(there)),
-            Some(_) => Err(unread(
-                account_id,
-                "its databases' rows name no one partition",
-            )),
+            Some(Some(named)) => Ok(Found::Elsewhere(named)),
+            Some(None) => Ok(Found::Here(here)),
+            None => Err(no_record(&format!("account {account_id}"))),
         }
     }
 
@@ -2305,13 +2274,6 @@ impl PostgresStore {
         linked
             .get(self.database_of_partition(partition, None) as usize)?
             .upgrade()
-    }
-
-    /// Whether this database is the one `partition` is written in
-    /// ([`Self::home_of`]).
-    fn is_home_of(&self, partition: &str) -> bool {
-        self.home_of(partition)
-            .is_some_and(|home| std::ptr::eq(home.as_ref(), self))
     }
 
     /// A read asked of this database for another's act (the review of
@@ -2363,7 +2325,7 @@ impl PostgresStore {
     }
 
     /// [`Self::account_row`], asked for another database's act.
-    fn account_row_asked(&self, account_id: &str) -> Result<Option<String>> {
+    pub(crate) fn account_row_asked(&self, account_id: &str) -> Result<Option<String>> {
         let account = account_id.to_string();
         self.asked(account_id, move |tx| {
             Ok(tx
@@ -2373,63 +2335,6 @@ impl PostgresStore {
                 )?
                 .map(|row| row.get(0)))
         })
-    }
-
-    /// Whether this database holds a close of `account_id` toward
-    /// `partition` that no database of the book holds the open of: the
-    /// account is between that close and its open. A close is an entry of
-    /// the account-moved kind, read by what it carries -- never told by
-    /// its key's shape, which a caller's command kept before such keys
-    /// were refused may have (the second review of #149, 2026-11-24).
-    fn closed_unopened(&self, account_id: &str, partition: &str) -> Result<bool> {
-        let account = account_id.to_string();
-        let rows = self.asked(account_id, move |tx| {
-            tx.query(
-                &format!(
-                    "SELECT {ENTRY_COLUMNS} FROM book_entry WHERE account_id = $1 AND kind = $2"
-                ),
-                &[&account, &crate::journal::ACCOUNT_MOVED],
-            )
-        })?;
-        let mut closes = Vec::new();
-        for row in &rows {
-            let entry = entry_of(row)?;
-            if crate::journal::closes(&entry).as_deref() != Some(partition) {
-                continue;
-            }
-            if let Some(moved) = crate::journal::moved_of(&entry) {
-                closes.push((moved.from_partition, moved.closing_sequence));
-            }
-        }
-        if closes.is_empty() {
-            return Ok(false);
-        }
-        let Some(linked) = self.databases.get() else {
-            return Ok(false);
-        };
-        let databases: Vec<Arc<PostgresStore>> =
-            linked.iter().filter_map(std::sync::Weak::upgrade).collect();
-        for (from, closing) in closes {
-            let key = crate::moves::open_key(account_id, &from, closing);
-            let mut opened = false;
-            for database in &databases {
-                let (account, key) = (account_id.to_string(), key.clone());
-                opened |= database.asked(account_id, move |tx| {
-                    Ok(tx
-                        .query_opt(
-                            "SELECT 1 FROM book_entry
-                              WHERE account_id = $1 AND idempotency_key = $2 AND kind = $3
-                                AND sender IN ('book', '')",
-                            &[&account, &key, &crate::journal::ACCOUNT_MOVED],
-                        )?
-                        .is_some())
-                })?;
-            }
-            if !opened {
-                return Ok(true);
-            }
-        }
-        Ok(false)
     }
 
     fn place(&self, account_id: &str, partition: &str) {
@@ -6527,15 +6432,7 @@ impl PostgresStore {
 
     /// Whether this database holds `account_id`'s entry kept by `key`.
     pub fn holds_entry(&self, account_id: &str, key: &str) -> Result<bool> {
-        Ok(self
-            .conn()?
-            .query_opt(
-                "SELECT 1 FROM book_entry WHERE account_id = $1 AND idempotency_key = $2
-                  AND sender IN ('book', '')",
-                &[&account_id, &key],
-            )
-            .map_err(unavailable)?
-            .is_some())
+        placing::entry_held(&mut *self.conn()?, account_id, key)
     }
 
     /// When the entry of `partition` at `sequence` was committed, as this
@@ -7355,20 +7252,6 @@ impl PostgresStore {
             .collect())
     }
 
-    /// Those of `accounts` this database holds a row of.
-    pub fn accounts_held(&self, accounts: &[String]) -> Result<Vec<String>> {
-        Ok(self
-            .conn()?
-            .query(
-                "SELECT account_id FROM book_account WHERE account_id = ANY($1)",
-                &[&accounts],
-            )
-            .map_err(unavailable)?
-            .iter()
-            .map(|row| row.get(0))
-            .collect())
-    }
-
     /// `account_id`'s entries of `partitions` alone, by sequence, each
     /// verified (step 3d; section 6.4): the entries this database writes,
     /// never the copies a move brought it of another database's.
@@ -7523,11 +7406,30 @@ impl PostgresStore {
     /// copy made again adds nothing. Its row takes `from`'s placement. Says
     /// how many rows were added.
     pub fn copy_account_from(&self, from: &PostgresStore, account_id: &str) -> Result<u64> {
+        self.copy_account_for(from, account_id, None)
+    }
+
+    /// [`Self::copy_account_from`], for the open kept under the key given
+    /// with the partition it opens: what this database kept from before the
+    /// account left it, its row naming another, is let go first, and all of
+    /// it is undone where this database holds that open by the time the
+    /// account's row here is locked, another having opened it meanwhile.
+    fn copy_account_for(
+        &self,
+        from: &PostgresStore,
+        account_id: &str,
+        opening: Option<(&str, &str)>,
+    ) -> Result<u64> {
         use std::io::{Read, Write};
         let quoted = format!("'{}'", account_id.replace('\'', "''"));
         let mut source = from.conn()?;
         let mut conn = self.conn()?;
         let added = transaction::write(&mut conn, unavailable, |tx| {
+            if let Some((_, toward)) = opening {
+                if !heads::named_by(tx, account_id, toward)? {
+                    Self::forget_account(tx, account_id)?;
+                }
+            }
             let mut added = 0;
             for table in ACCOUNT_TABLES {
                 let mut rows = Vec::new();
@@ -7560,9 +7462,19 @@ impl PostgresStore {
                         &[],
                     )
                     .map_err(unavailable)?;
+                // The first table is the account's row, locked from here on.
+                if let Some((open, _)) = opening.filter(|_| *table == "book_account") {
+                    if placing::entry_held(&mut **tx, account_id, open)? {
+                        tx.undo();
+                        return Ok(None);
+                    }
+                }
             }
-            Ok(added)
+            Ok(Some(added))
         })?;
+        let Some(added) = added else {
+            return Ok(0);
+        };
         if let Some(partition) = from.account_row(account_id)? {
             self.place(account_id, &partition);
         }

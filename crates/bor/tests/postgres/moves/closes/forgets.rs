@@ -98,17 +98,58 @@ fn a_copy_whose_head_is_not_read_keeps_its_accounts() {
     );
 }
 
+/// `N` more accounts with a row in database `d` of `moved`, in its account's
+/// partition and after it in order.
+fn also_placed<const N: usize>(moved: &MovedAcross, d: usize) -> [String; N] {
+    std::array::from_fn(|n| {
+        let account = format!("{}-{n}", moved.account);
+        losing(&moved.urls[d])
+            .execute(
+                "INSERT INTO book_account (account_id, partition, placement_key)
+                 VALUES ($1, $2, $1)",
+                &[&account, &moved.partition],
+            )
+            .unwrap();
+        account
+    })
+}
+
+/// An account whose rows take longer to delete than a let-go waits for a
+/// copy's lock is let go, and so is the one after it. Before, that wait's
+/// bound was each delete's too: the account was cancelled at every sweep,
+/// and it and those after it stayed for good.
+#[test]
+fn an_account_with_much_to_delete_is_let_go_and_so_are_those_after_it() {
+    let moved = moved_across("bor_forget_long", 2);
+    let (_, opened) = moved.open_asked();
+    assert!(matches!(opened, Ok(Some(_))), "{opened:?}");
+    let [after] = also_placed(&moved, 0);
+    assert_eq!(moved.accounts(0), [moved.account.clone(), after]);
+    losing(&moved.urls[0])
+        .batch_execute(&format!(
+            "CREATE FUNCTION takes_long() RETURNS trigger LANGUAGE plpgsql AS
+             $$ BEGIN PERFORM pg_sleep(1.5); RETURN OLD; END $$;
+             CREATE TRIGGER takes_long BEFORE DELETE ON book_account
+                FOR EACH ROW WHEN (OLD.account_id = '{}') EXECUTE FUNCTION takes_long()",
+            moved.account
+        ))
+        .unwrap();
+    let gone = mover_by(&moved, "bor-0-sweeps").let_go_copies(&moved.partition);
+    gone.expect("let go, however long an account takes");
+    assert_eq!(moved.accounts(0), [""; 0], "every one let go");
+}
+
 /// An account's move settled, and the account moved back before its rows
 /// were let go in the database it had left: its row there names another
 /// partition by then, and it is that one's. Before, its rows were deleted
 /// where it was open.
 #[test]
 fn an_account_moved_back_since_its_move_was_settled_is_kept() {
-    use meridian_bor::Store as _;
     let moved = moved_across("bor_settle_back", 2);
     let (_, opened) = moved.open_asked();
     assert!(matches!(opened, Ok(Some(_))), "{opened:?}");
-    let spread = meridian_bor::spread::Spread::new(moved.stores.clone(), moved.stores[0].groups());
+    // As a settle that read the row there a moment ago asks it.
+    let let_go = || moved.stores[0].forget_moved_out(&moved.account, &moved.partition);
     let back = group_zeros(&moved.record, 1);
     let named = || -> Vec<String> {
         losing(&moved.urls[0])
@@ -144,7 +185,7 @@ fn an_account_moved_back_since_its_move_was_settled_is_kept() {
             Ok(())
         }),
     );
-    spread.settle_move(&moved.account).unwrap();
+    let_go().unwrap();
     meridian_changes::moves::points::disarm("book.account.left", &moved.account);
     assert_eq!(named(), [back], "let go where it is open");
     // Its row there naming the partition it left for: let go.
@@ -154,7 +195,7 @@ fn an_account_moved_back_since_its_move_was_settled_is_kept() {
             &[&moved.account, &moved.partition],
         )
         .unwrap();
-    spread.settle_move(&moved.account).unwrap();
+    let_go().unwrap();
     assert!(named().is_empty(), "{:?}", named());
 }
 

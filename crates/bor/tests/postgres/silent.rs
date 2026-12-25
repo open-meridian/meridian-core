@@ -21,6 +21,8 @@ mod owners;
 mod places;
 #[path = "silent/reads.rs"]
 mod reads;
+#[path = "silent/record.rs"]
+mod record;
 
 /// A listener that carries each session on to a database until it
 /// [`Silence::falls`]: from then on every session, open or new, is held

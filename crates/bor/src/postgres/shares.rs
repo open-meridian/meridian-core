@@ -7,9 +7,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use meridian_changes::token::Token;
 use postgres::Transaction;
 
-use super::{keep_snapshot, stamping, unavailable, PostgresStore, Replayed};
+use super::{
+    entry_of, keep_snapshot, mark_params, stamping, unavailable, PostgresStore, Replayed,
+    ENTRY_COLUMNS,
+};
 use crate::book::Book;
-use crate::store::Result;
+use crate::store::{Mark, Result, StoreError};
 
 thread_local! {
     /// This database's share of a read of every account that fans out over
@@ -35,7 +38,7 @@ struct Answering {
 /// (step 3d; the review's C5): the accounts placed in the partitions it
 /// writes, but those it is told to leave to another, and the accounts it
 /// is told to answer for besides -- an account between its move's close and
-/// its open, whose close here names a target that holds nothing of it yet,
+/// its open, whose close here names a target that has not opened it yet,
 /// read here at its source and left out at its target (m9).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Share {
@@ -219,6 +222,85 @@ pub(super) fn look(tx: &mut Transaction<'_>) -> Result<()> {
 }
 
 impl PostgresStore {
+    /// Each account's move closed or opened here past the sequence `since`
+    /// names for its partition; a partition it does not name is not asked.
+    pub(crate) fn accounts_moved_since(
+        &self,
+        since: &Mark,
+    ) -> Result<Vec<meridian_domain::v1::AccountMoved>> {
+        let (partitions, sequences) = mark_params(since);
+        self.conn()?
+            .query(
+                &format!(
+                    "SELECT {ENTRY_COLUMNS} FROM book_entry
+                       JOIN unnest($1::text[], $2::bigint[]) AS since (held, read)
+                         ON partition = held AND first_sequence > read
+                      WHERE kind = $3"
+                ),
+                &[&partitions, &sequences, &crate::journal::ACCOUNT_MOVED],
+            )
+            .map_err(unavailable)?
+            .iter()
+            .map(|row| {
+                let entry = entry_of(row)?;
+                crate::journal::moved_of(&entry).ok_or_else(|| {
+                    StoreError::Unavailable(format!(
+                        "entry {} is a move's, and says none",
+                        entry.entry_id
+                    ))
+                })
+            })
+            .collect()
+    }
+
+    /// Those of `placed`, each with the partition its row here names, that
+    /// closed here toward it and are not open in `elsewhere`, the database
+    /// that writes it: that one holds no open of a close made here. Never by
+    /// a row there, which one that never let go of the account has too, nor
+    /// by its row here, which stays so after its open. One with no close here
+    /// toward its partition is between no close and open of this database's,
+    /// wherever it is by now: its partition moved out from under its row (DL
+    /// 2026-12-25 05:02, 2, and 05:30, 4).
+    pub(crate) fn not_opened(
+        &self,
+        placed: &BTreeMap<String, String>,
+        elsewhere: &PostgresStore,
+    ) -> Result<Vec<String>> {
+        let accounts: Vec<&String> = placed.keys().collect();
+        let moves = self
+            .conn()?
+            .query(
+                &format!(
+                    "SELECT {ENTRY_COLUMNS} FROM book_entry
+                      WHERE kind = $2 AND account_id = ANY($1)"
+                ),
+                &[&accounts, &crate::journal::ACCOUNT_MOVED],
+            )
+            .map_err(unavailable)?;
+        let mut opens: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for row in &moves {
+            let entry = entry_of(row)?;
+            if let Some(open) = Self::opens_toward(&entry, &placed[&entry.account_id]) {
+                opens.entry(entry.account_id).or_default().push(open);
+            }
+        }
+        let keys: Vec<&String> = opens.values().flatten().collect();
+        let opened: BTreeSet<String> = elsewhere
+            .conn()?
+            .query(
+                "SELECT idempotency_key FROM book_entry
+                  WHERE account_id = ANY($1) AND idempotency_key = ANY($2)
+                    AND sender IN ('book', '')",
+                &[&accounts, &keys],
+            )
+            .map_err(unavailable)?
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        opens.retain(|_, opens| !opens.iter().all(|open| opened.contains(open)));
+        Ok(opens.into_keys().collect())
+    }
+
     /// Whether this database's head of `partition` stands open at what a
     /// read is `routed` here by, as [`look`] holds it.
     pub(crate) fn stands(&self, partition: &str, routed: Routed) -> Result<bool> {

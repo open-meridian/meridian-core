@@ -419,7 +419,7 @@ pub fn move_account_with(
             {
                 // Settled again: a member that stopped after the open may
                 // not have let go where the account was (step 3d).
-                store.settle_move(account)?;
+                settle(store, account);
                 return Ok(opened);
             }
             return Err(invalid(
@@ -556,6 +556,7 @@ pub fn move_account_with(
     // after the account moved on and back would move the record's row
     // again.
     if !journal.iter().any(|entry| entry.idempotency_key == key) {
+        // INTERIM(v32): the switch goes by the record's row and the source group's seat, and names no closing sequence: asked for by a request that read the journal before another opened the account and moved it back, it moves the account's row in the record away again, and a member that has not seen the account is sent to the partition it left and refused (by reading; no test), until PR 1c has it name the close it is of
         store.switch_account(account, &closed.from_partition, &closed.to_partition)?;
     }
     // A member stopped between the switch and the open leaves the record
@@ -604,11 +605,20 @@ pub fn move_account_with(
     .ok_or_else(|| StoreError::Unavailable("the move's open is not read back".into()))?;
     // Where it crossed databases, the one it left lets go of what it
     // projected of it (step 3d; section 6.4).
-    store.settle_move(account)?;
+    settle(store, account);
     // Its record in `control`, now where this writer holds it; the control
     // partition's writer journals it otherwise, from the open.
     record(bus, store, &opened);
     Ok(opened)
+}
+
+/// [`crate::store::Store::settle_move`], after an open that stands: what
+/// stops it never makes the move one that failed. What was not let go is
+/// left to the same request sent again, or to the account's next move.
+fn settle(store: &dyn crate::store::Store, account: &str) {
+    if let Err(failed) = store.settle_move(account) {
+        tracing::warn!(account, %failed, "an account's move is not settled yet: it is open where it went");
+    }
 }
 
 /// The move's own record in the book's `control` partition, the book's own
