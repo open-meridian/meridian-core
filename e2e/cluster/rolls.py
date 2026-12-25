@@ -567,6 +567,22 @@ def taken_once_the_broker_rolled(roll, leased, ours, full):
             and ours in roll["pods"].get(e["held"], {}).get("images", [])], rolled
 
 
+# INTERIM(v33): a take of a leased store's Lease after the broker's last server was rolled back, made and given up between two looks, in a store not held to nobody while rolled back, is seen by its Lease's count alone, which cannot tell it from a published member's takes: the rise is printed, not judged (the review of the harness, 2026-12-25, third read, finding 4); until the published chart is on the six-token grammar, when a rollback crosses nothing
+def rises_once_the_broker_rolled(roll, leased, ours, full):
+    """A line for each rise of a leased store's count of its Lease's takes
+    between two looks both past the broker's roll, with who a look saw
+    hold it then: printed, never a fault here (a store held to nobody is
+    moved.lease_free's to judge)."""
+    rolled, began = brokers_rolled(roll, ours), roll["first"]["at"]
+    past = rolled and min(rolled[0] + 1, rolled[1])
+    return [f"the {e['who'].removeprefix(full + '-')}'s Lease: its count of takes rose by {e['by']} between "
+            f"+{round(e['after'] - began)}s and +{round(e['at'] - began)}s, both past the broker's roll; seen holding "
+            f"it then: " + (", ".join(h["held"] for h in roll["events"] if h["what"] == "holder" and h["held"]
+                                      and (h["who"], h["at"]) == (e["who"], e["at"])) or "nobody")
+            for e in roll["events"] if e["what"] == "rise" and rolled and e["after"] >= past
+            and e["who"].removeprefix(f"{full}-") in leased]
+
+
 def last_take(roll, leased, ours, full):
     """The last time the roll saw a pod on this checkout's image (`ours`)
     take a leased store's Lease, for the run's log."""
@@ -693,6 +709,7 @@ def restarts_as_ruled(roll, leased, ours, full, across=False, refusing=(), publi
         held = {e["held"] for e in roll["events"] if e["what"] == "holder" and e["who"] == lease
                 and (since is None or e["at"] > since) and e["at"] <= event["at"]}
         held.add(roll["first"]["holders"].get(lease, "") if since is None else holder_at(roll, lease, since))
+        # INTERIM(v33): a step-down is shown by a takeover record only for a store held to nobody while rolled back, the one whose records the run reads (moved.lease_free): a copy of any other leased store that takes, is refused and steps down with its release failed, all between two looks, has no look, no record and no word that it gave its Lease up, and is a fault on a correct run; it needs a hold of about 7.5 s and the Lease's 6 s inside one gap (the review of the harness, 2026-12-25, third read, finding 3); until the published chart is on the six-token grammar, when no writer is refused by a rolled-back broker
         took = sorted(at for at, member in roll.get("took", {}).get(lease, [])
                       if member == who and spent.get(who, 0) < at <= event["at"])  # after its exit before, and unspent
         how = ("" if who in held else "by its takeover record, no look having seen it hold the Lease, " if took
@@ -1467,6 +1484,8 @@ class Rolls:
                     f"store's Lease once every server of the broker was rolled back"
                     + (f" ({'; '.join(taken)})" if taken else f" ({last_take(roll, self.stepping, self.ours, self.full)})"
                        ))
+            for line in rises_once_the_broker_rolled(roll, self.stepping, self.ours, self.full):
+                s.note(f"{what}: {line}; not judged")
             left = seats_passed(last["holders"], last["pods"], judged, self.ours, self.full)
             behind = left_behind(last["pods"], judged, self.ours)
             s.check(not left and not behind, f"{what}, across the bus's grammar change: each leased store's Lease is "

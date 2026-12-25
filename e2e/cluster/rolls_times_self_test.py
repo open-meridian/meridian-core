@@ -160,6 +160,24 @@ def the_broker_rolled_at_its_servers_latest_ready_transition(holds):
           f"refused 6.2 s past the end of the broker's Ready second passes ({waited(0, 10, 20, 30, since=15)})")
 
 
+def a_rise_past_the_roll_in_a_store_not_held_to_nobody_is_printed(holds):
+    """The review's third read, finding 4, registered: a rise of a Lease's
+    count between two looks both past the broker's roll, in a store not
+    held to nobody, is printed with who a look saw hold it; not judged."""
+    first = (0, servers((OURS, -50), (OURS, -40), (OURS, -30)), {})
+    two, back = (10, servers(None, (THEIRS, 5), (THEIRS, 8)), {}), servers((THEIRS, 14), (THEIRS, 5), (THEIRS, 8))
+    old = "bor-old-1_1766600000"
+    roll = watched([(0, first[1], {"bor": (old, 4)}), (10, two[1], {"bor": (old, 4)}), (20, back, {"bor": (old, 4)}),
+                    (36, back, {"bor": ("bor-old-2_1766600030", 6)})])
+    said = rolls.rises_once_the_broker_rolled(roll, ["bor"], OURS, FULL)
+    holds(len(said) == 1 and "the bor's Lease: its count of takes rose by 2 between +20s and +36s" in said[0]
+          and "seen holding it then: bor-old-2" in said[0], True,
+          f"a rise of a Lease's count by 2 between two looks 16 s apart past the roll, one holder seen, is printed ({said})")
+    roll = watched([(0, first[1], {"bor": (old, 4)}), (10, two[1], {"bor": (old, 5)}), (20, back, {"bor": (old, 6)})])
+    holds(rolls.rises_once_the_broker_rolled(roll, ["bor"], OURS, FULL), False,
+          "and none ahead of the roll, or seen at the look that saw it")
+
+
 def a_held_stores_takes_are_judged_by_their_records_times(holds):
     """Points 1 and 2, the review's finding 1 on PR CI 259's clock: a take
     of a store held to nobody is judged by its takeover record's `at_ns`
@@ -618,6 +636,7 @@ def moves_withins_comment_gives_the_longest_spell_seen(holds):
 def self_test(holds):
     a_pod_is_ready_from_its_ready_conditions_time(holds)
     the_broker_rolled_at_its_servers_latest_ready_transition(holds)
+    a_rise_past_the_roll_in_a_store_not_held_to_nobody_is_printed(holds)
     a_held_stores_takes_are_judged_by_their_records_times(holds)
     a_held_stores_takes_rest_on_the_products_promises(holds)
     a_step_down_whose_release_failed_leaves_its_lease_to_lapse(holds)
