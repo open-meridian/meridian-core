@@ -109,6 +109,7 @@ v32	e2e/failover/run.py	where JetStream runs, the ha rollback arm excuses the br
 v32	tools/check_kubernetes_rights.py	the generation floor's cells (the restore orchestrator 5.2), in
 v32	tools/check_kubernetes_rights.py	the ha profile's Role cells table L does not carry; v32.8's L carries them and this list goes.
 v32	tools/check_kubernetes_rights.py	the start-up Jobs' rights on their own grants, in every profile, until table L carries their rows
+v32	tools/ci-upgrade-chart.txt	the upgrade runs of a pull request into the stage start from this chart, not from the one published last, whose databases are ahead of the stage's; moved only by the commit that merges main into the stage, to the chart published from the commit it takes, whose pull request then proves that upgrade; deleted by the stage's last merge of main before it lands
 v32	tools/code-structure.toml	a plugin reports a miss once, and only a later miss of its own reports it again; until a re-sender a test shows
 v32	tools/code-structure.toml	a plugin reports it when it chooses, and neither core nor the SDK reports it again; joins the sign-ins' change at contract 32
 v32	tools/code-structure.toml	held in config's memory from a plugin's report, which neither core nor the SDK sends again; joins the sign-ins' change at contract 32

@@ -506,8 +506,9 @@ def left(out: dict[str, str]) -> str:
 # What a run reads from outside its own tree, read once by the tier job and
 # by every job from there: the CLI's commit at the release tools/ci-cli.txt
 # pins, the platform's commit tools/ci-platform.txt pins, the SDK's at the
-# ref tools/ci-sdk.sh chose, and the version of the chart published last,
-# which the upgrade run starts from.
+# ref tools/ci-sdk.sh chose, and the version of the chart the upgrade runs
+# start from (tools/ci-upgrade-chart.sh): the one published last, or a stage
+# branch's pin.
 INPUTS = ("cli", "platform", "sdk", "chart")
 SHA = re.compile(r"^[0-9a-f]{40}$")
 CHART_VERSION = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?$")
