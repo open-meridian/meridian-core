@@ -214,9 +214,26 @@ async fn an_account_whose_partition_has_no_open_head_at_home_is_refused_by_name(
 /// names, which a read after a later write would wait on in vain.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn the_head_a_read_after_waits_on_is_read_where_a_partition_went_past_a_stale_map() {
+    let (closed, head) = head_past_a_stale_map("ACC-ONE-AFTER", 0).await;
+    assert!(head > closed, "written where it went: {head}, {closed}");
+}
+
+/// What the partition left behind further on than where it is written now,
+/// as a failover there that lost its end leaves it: the head it is written
+/// at is the one answered. Before, the higher of the two was, of a lineage
+/// the partition does not have.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn the_head_a_read_after_waits_on_is_never_a_let_go_copys_past_the_partitions_own() {
+    let (closed, head) = head_past_a_stale_map("ACC-ONE-LINEAGE", 50).await;
+    assert!(closed > head, "past where it went: {closed}, {head}");
+}
+
+/// A partition moved and written on past a member's map, its let-go head
+/// put `further` on: the member answers the head where it went. The two.
+async fn head_past_a_stale_map(tag: &str, further: i64) -> (u64, u64) {
     let h = Arc::new(blocking(two_databases_handing_opens));
     let partition = partition_of(0, 3);
-    let account = accounts_in("ACC-ONE-AFTER", &partition, 1, &h.zero.0, h.zero.1.as_ref())
+    let account = accounts_in(tag, &partition, 1, &h.zero.0, h.zero.1.as_ref())
         .await
         .remove(0);
     write_once(&h.zero.0, &account, 1).await.unwrap();
@@ -233,13 +250,18 @@ async fn the_head_a_read_after_waits_on_is_read_where_a_partition_went_past_a_st
     });
     write_once(&h.one.0, &account, 2).await.unwrap();
     assert_eq!(view.of(&partition), 0, "its map names where it was");
+    blocking(|| {
+        let mut left = postgres::Client::connect(&h.urls[0], postgres::NoTls).unwrap();
+        let put = "UPDATE book_partition_head SET sequence = sequence + $2 WHERE partition = $1";
+        left.execute(put, &[&partition, &further]).unwrap();
+    });
     let at = |d: u32| blocking(|| view.database(d).heads()).unwrap()[&partition];
     let (closed, head) = (at(0), at(1));
-    assert!(head > closed, "written where it went: {head}, {closed}");
     let heads = blocking(|| view.heads_of(std::slice::from_ref(&partition))).unwrap();
     assert_eq!(heads, [(partition.clone(), head)].into());
     assert_eq!(view.of(&partition), 1, "the map read again");
     blocking(move || drop((view, h)));
+    (closed, head)
 }
 
 /// An act on an account committed once its book was read for a listing of

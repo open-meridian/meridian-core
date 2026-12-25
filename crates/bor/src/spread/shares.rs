@@ -129,10 +129,10 @@ impl Spread {
     /// places it in and of no other, so one silent holds only the reads of
     /// what it keeps (M2 6.2; DL 2026-12-23 22:20, point 2). One not open there under the
     /// token it was routed by has moved, or was taken over: the map is read
-    /// again for it, once, and its head asked where it is now. One not open
-    /// there either stands as it was read, a sequence the book did commit:
+    /// again for it, once, and its head asked where it is now, which is the
+    /// one answered. One not open there either stands as it was read there:
     /// a wait for more goes on, and a read that waits for no more is held to
-    /// its own look. So it does where the record gives no answer.
+    /// its own look. Where the record gives no answer, the first stands.
     ///
     /// With no record wired, every database's: nothing names one.
     pub(super) fn heads_where_placed(&self, partitions: &[String]) -> Result<Mark> {
@@ -144,12 +144,16 @@ impl Spread {
             heads.retain(|partition, _| partitions.contains(partition));
             return Ok(heads);
         }
-        let mut heads = Mark::new();
-        let crossed = self.heads_routed(partitions, &mut heads)?;
+        let (mut heads, crossed) = self.heads_routed(partitions)?;
         if !crossed.is_empty() {
             match self.found_again(&crossed) {
+                // In place of the first, never the higher of the two: what
+                // a let-go copy holds past its partition's head now is of a
+                // lineage the partition left (DL 2026-12-25 03:47, 5).
                 Ok(_) => {
-                    self.heads_routed(&crossed, &mut heads)?;
+                    let (again, _) = self.heads_routed(&crossed)?;
+                    heads.retain(|partition, _| !crossed.contains(partition));
+                    heads.extend(again);
                 }
                 Err(failed) => {
                     tracing::debug!(%failed, "where partitions are was not read again for their heads")
@@ -160,8 +164,9 @@ impl Spread {
     }
 
     /// `partitions`' heads where this member's map sends a read of each,
-    /// raised into `heads`; those not open there as routed, answered.
-    fn heads_routed(&self, partitions: &[String], heads: &mut Mark) -> Result<Vec<String>> {
+    /// and those not open there as routed.
+    fn heads_routed(&self, partitions: &[String]) -> Result<(Mark, Vec<String>)> {
+        let mut heads = Mark::new();
         let mut shares: BTreeMap<u32, Share> = BTreeMap::new();
         for partition in partitions {
             let share = shares.entry(self.of(partition)).or_default();
@@ -176,12 +181,12 @@ impl Spread {
                 read = self.database(*database).heads_of(&share.partitions)?;
                 Ok(())
             })?;
-            super::merge_mark(heads, read);
+            heads.extend(read);
             if let Answered::Crossed(crossed) = answered {
                 moved.extend(crossed);
             }
         }
-        Ok(moved)
+        Ok((heads, moved))
     }
 
     /// `read` of each database in turn, each answering only its share of
