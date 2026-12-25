@@ -356,6 +356,17 @@ impl PostgresStore {
         )))
     }
 
+    /// The token writer group `group` last raised to in this database, as
+    /// its own row here keeps it (the control head for group 0): written by
+    /// its raise in one transaction with every head it raised, under their
+    /// locks. So a head held at exactly this token was raised by that group,
+    /// and one asked of under its head's lock is as that raise left it.
+    /// None where the group has no row here.
+    pub(crate) fn raised_to(&self, group: u32) -> Result<Option<Token>> {
+        let (_, own) = look::group_row(&mut *self.conn()?, group).map_err(unavailable)?;
+        Ok(own.map(|row| row.token))
+    }
+
     /// `refused`, an act on `partition` here where this writer's take is not
     /// raised, its head naming writer group `named`: by the partition's name
     /// where the record names a group past the count for it. No take of this

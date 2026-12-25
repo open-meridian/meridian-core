@@ -224,6 +224,23 @@ fn group_token(client: &mut impl GenericClient, group: u32) -> Result<(i32, i64)
     })
 }
 
+impl PostgresStore {
+    /// The token writer group `group` last raised to in this database, as
+    /// its own row here keeps it, where [`look::own_row`] says that row is:
+    /// the control head for group 0 in database 0 and at one group, its
+    /// `lake_writer_group` row otherwise, since the control head of a
+    /// database past the first is raised by the group that leads it. Its
+    /// raise writes that row in one transaction with every range it raises,
+    /// under their locks. None where the group has no row here.
+    pub(crate) fn raised_to(&self, group: u32) -> Result<Option<meridian_changes::token::Token>> {
+        let its = meridian_changes::groups::Groups::new(group, self.groups.count())
+            .map_err(StoreError::Unavailable)?;
+        let (_, own) =
+            look::group_row(&mut *self.conn()?, its, self.database).map_err(unavailable)?;
+        Ok(own.map(|row| row.token))
+    }
+}
+
 /// Writer group `group`'s own epoch in this database: the control
 /// partition's for group 0, its `lake_writer_group` row's past it; none
 /// where it has no row yet.

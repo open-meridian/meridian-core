@@ -8,6 +8,9 @@ use super::*;
 use meridian_lake::postgres::NO_STREAM;
 use meridian_lake::spread::Spread;
 
+#[path = "written_past/seeded.rs"]
+mod seeded;
+
 /// The record's count of the lake's writer groups made `groups`, as an
 /// upgrade's seed makes it.
 fn counted(record: &str, groups: i32) {

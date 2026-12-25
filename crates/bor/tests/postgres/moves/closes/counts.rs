@@ -7,6 +7,9 @@ use super::*;
 use meridian_bor::spread::Spread;
 use meridian_changes::moves::points;
 
+#[path = "counts/seeded.rs"]
+mod seeded;
+
 /// A mover of a book lowered to one writer group, over the databases of
 /// `moved`, the record's count brought to that as an upgrade's seed does.
 fn lowered(moved: &MovedAcross) -> (Vec<Arc<PostgresStore>>, Mover) {

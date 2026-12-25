@@ -7,6 +7,7 @@
 
 use meridian_changes::as_read::AsRead;
 use meridian_changes::back_open::Held;
+use meridian_changes::token::Token;
 
 use super::strays::Listed;
 use super::*;
@@ -87,6 +88,19 @@ fn due(row: &Assigned, head: Option<&Head>, count: u32) -> Due {
         },
         _ => Due::Nothing,
     }
+}
+
+/// Whether the writer group the count places a partition in has raised its
+/// head, held at `held` in the database its `row` names, the row's own group
+/// past the count: `raised` is what that group last raised to there
+/// ([`PostgresStore::raised_to`]). Above the row's token only a raise holds
+/// it. At exactly the row's it is told by `raised`: the record's seed brings
+/// a row's epoch to its open head's, so a head its writer raised stands equal
+/// to its row from then on, as one does that a switch or the going group left
+/// open and nobody raised; only the first is at the token the placed group
+/// raised to. Below the row's, not raised.
+fn raised_as_placed(row: &Assigned, held: Token, raised: Option<Token>) -> bool {
+    held > row.token || (held == row.token && raised == Some(held))
 }
 
 /// Where a partition is copied again from.
@@ -458,20 +472,32 @@ impl Mover {
         })?;
         let past = row.writer_group >= self.groups.count();
         let head = heads.get(partition);
+        let placed = meridian_changes::groups::owner(partition, self.groups.count());
+        // What that group raised to there, asked only of a head at exactly
+        // its row's token, which the two tokens alone do not tell, and read
+        // before the head's lock is asked for: a raise since lifts the head
+        // above its row's token.
+        let at_its_rows = |head: &&Head| past && !head.let_go && head.token == row.token;
+        let raised = match head.filter(at_its_rows) {
+            Some(_) => self.named(partition, here)?.raised_to(placed)?,
+            None => None,
+        };
+        let unraised = head.is_some_and(|head| past && !raised_as_placed(row, head.token, raised));
         let left = match due(row, head, self.groups.count()) {
-            // Open there under no token above its row's: the group the count
-            // places it in has not raised it, or does not reach it there.
-            Due::Nothing | Due::Switched
-                if past && head.is_some_and(|head| head.token <= row.token) =>
-            {
+            // Open there and not raised by the group the count places it in,
+            // or not reached by it there ([`raised_as_placed`]).
+            Due::Nothing | Due::Switched if unraised => {
                 let why = format!(
-                    "its head in {named} is not raised by writer group {}, which the count \
-                     places it in",
-                    meridian_changes::groups::owner(partition, self.groups.count())
+                    "its head in {named} is not raised by writer group {placed}, which the count \
+                     places it in"
                 );
                 let words = past_the_count(partition, row, &why);
                 self.held_open(partition, row, words, false, |tip| {
-                    (tip.generation, tip.epoch) <= (row.token.generation, row.token.epoch)
+                    let held = Token {
+                        generation: tip.generation,
+                        epoch: tip.epoch,
+                    };
+                    !raised_as_placed(row, held, raised)
                 })?;
                 Left::Nothing
             }
@@ -520,7 +546,7 @@ impl Mover {
     /// Why `partition` is not moved where its open `row` names a writer
     /// group past the count and its head there is open: the group the count
     /// places it in raises and writes it, under the going group's name.
-    // INTERIM(v32): a partition whose row names a writer group past a lowered count keeps that name and is not moved until the count is raised again, written by the group the count places it in above the record's token for the row; and one let go for such a group and moved on, its let-go lost by a failover between the mover's last look and the switch, is open to a raise past its close; ended by rows part 6, a lowering refused while a going group holds an item
+    // INTERIM(v32): a partition whose row names a writer group past a lowered count keeps that name and is not moved until the count is raised again, written by the group the count places it in above the record's token for the row, or at it once the record's seed has brought the row to it; and one let go for such a group and moved on, its let-go lost by a failover between the mover's last look and the switch, is open to a raise past its close; ended by rows part 6, a lowering refused while a going group holds an item
     pub(super) fn open_past_the_count(
         &self,
         partition: &str,
