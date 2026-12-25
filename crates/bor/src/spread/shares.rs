@@ -182,11 +182,34 @@ impl Spread {
             Ok(found)
         });
         opened.map_err(|refused| match refused {
-            StoreError::Held(partition) => StoreError::Unavailable(format!(
-                "partition {partition} moved, or was taken over, while every account was read, \
-                 and is not open again yet: ask again"
-            )),
+            StoreError::Held(partition) => {
+                StoreError::Unavailable(self.past_the_count(&partition).unwrap_or_else(|| {
+                    format!(
+                        "partition {partition} moved, or was taken over, while every account was \
+                         read, and is not open again yet: ask again"
+                    )
+                }))
+            }
             refused => refused,
+        })
+    }
+
+    /// Why every account is not read where `partition`, not open at the
+    /// token the record routes a read by, is a writer group's past the
+    /// count: the group the count places it in raised it above that token,
+    /// and asking again does not help. None where it is not, or the record
+    /// does not say.
+    // INTERIM(v32): past a lowered count of writer groups, in a book of several databases, every read of every account is refused, by name, while a partition that the group the count places it in has raised is above the token of the record's row for it, until the count is raised again; ended by rows part 6, a lowering refused while a going group holds an item (M2 4.3 step 8)
+    fn past_the_count(&self, partition: &str) -> Option<String> {
+        let row = self.own().row_in_record(partition).ok().flatten()?;
+        (row.writer_group >= self.groups.count()).then(|| {
+            format!(
+                "every account is not read: the ownership record names writer group {} for \
+                 partition {partition}, past the count of them, and its head is not at the token \
+                 the record holds for it: {}",
+                row.writer_group,
+                crate::postgres::raised_again(&row)
+            )
         })
     }
 

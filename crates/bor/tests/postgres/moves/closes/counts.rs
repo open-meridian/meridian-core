@@ -524,6 +524,44 @@ fn a_partition_past_a_lowered_count_is_its_groups_again_once_the_count_is_raised
     assert_eq!(now(&book.record, &book.partition).writer_group, 2);
 }
 
+/// Three writer groups lowered to two, in two databases: a partition the
+/// third wrote, written on by the group the count places it in, stands above
+/// the token the record routes a read by. A read naming its account follows
+/// the head and answers; one of every account is refused, saying the count
+/// that ends it, and answers once the count is raised again (DL 2026-12-24
+/// 23:16, 1).
+#[test]
+fn a_read_of_every_account_past_a_lowered_count_is_refused_until_it_is_raised() {
+    let book = three_lowered("bor_three_two_every", 2, 2, 1);
+    // Raised in the database the partition is in, which its next group's
+    // other partitions are not.
+    let (_, by) = super::super::super::placing::seat_taken(&book.record, 1, 2);
+    let stores = stores_of(&book.members[1], 2);
+    stores[0].take_over(&by).expect("raised");
+    book.written_by(&book.members[1]);
+    let written = &book.partition;
+    let (head, row) = (book.head(), now(&book.record, written));
+    assert!(head.1 as u64 > row.token.epoch, "{head:?}, {row:?}");
+    for member in &book.members {
+        PostgresStore::read_owners_from(&stores_of(member, 2)).unwrap();
+        assert_eq!(member.journal(&book.account).unwrap().len(), 2);
+        let words = member
+            .accounts()
+            .expect_err("read above its token")
+            .to_string();
+        for named in [written.as_str(), "writer groups to 3 again"] {
+            assert!(words.contains(named), "{named}: {words}");
+        }
+    }
+    counted(&book.record, 3);
+    let at: Vec<&str> = book.urls.iter().map(|url| &**url).collect();
+    let started: Vec<_> = (0..3).map(|g| started(&at, &book.record, g, 3)).collect();
+    book.written_by(&started[2]);
+    for member in &started {
+        assert_eq!(member.accounts().unwrap(), [book.account.clone()]);
+    }
+}
+
 /// The one writer group left of `moved`, its seat taken by its member and
 /// raised in database 1: that database's store, and the member's mover.
 fn only_member_raised(moved: &MovedAcross) -> (Arc<PostgresStore>, Mover) {
