@@ -287,8 +287,9 @@ impl Spread {
     }
 
     /// The heads of `datasets`' partitions, asked of the databases the
-    /// ownership record names for their items and of no other, each
-    /// partition's furthest among them, so one silent holds only what is
+    /// ownership record names for their items and of no other: an item's
+    /// from the one it names, and a partition's the record names nowhere,
+    /// one split, the furthest among them. So one silent holds only what is
     /// asked of the datasets it keeps (M2 6.2). A range not open there as
     /// it was routed has moved, or was taken over: the map is followed once
     /// and the heads asked again. One not open after that stands as it was
@@ -317,6 +318,9 @@ impl Spread {
             return Ok(heads);
         }
         for fresh in [false, true] {
+            // The second pass's alone: what a stale map's database said is
+            // not where the item is (DL 2026-12-25 03:56, 3).
+            let mut read: BTreeMap<String, u64> = BTreeMap::new();
             let routed = self.routed_by_record(&*open, &named, fresh)?;
             let mut databases: BTreeMap<u32, Vec<String>> = BTreeMap::new();
             for (dataset, among) in &routed.followed {
@@ -328,14 +332,20 @@ impl Spread {
             for (d, of) in databases {
                 let rows = self.asked(d, &answered, |store| store.standing_among(&of, false))?;
                 for row in &rows {
-                    let at = heads.entry(row.partition.clone()).or_insert(row.head);
+                    let item = routed.items.get(&row.partition);
+                    if item.is_some_and(|(named, _)| *named != d) {
+                        continue;
+                    }
+                    let at = read.entry(row.partition.clone()).or_insert(row.head);
                     *at = (*at).max(row.head);
                 }
                 answered.0.borrow_mut().extend(rows);
             }
             if fresh {
                 answered.none_lost(&routed)?;
-            } else if answered.stands(&routed).is_ok() {
+            }
+            if fresh || answered.stands(&routed).is_ok() {
+                heads.extend(read);
                 break;
             }
         }

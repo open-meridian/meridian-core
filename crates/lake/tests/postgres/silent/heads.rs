@@ -213,3 +213,28 @@ fn a_row_recorded_as_a_catch_up_is_answered_is_given_by_the_next() {
     let next = runtime.block_on(listed(&s.bus, on_near, (near, after)));
     assert_eq!(next.unwrap().0, 1, "after {marked:?}: the second is lost");
 }
+
+/// A stale map's database, its let-go lost and written on, is further than
+/// the one the record names: the second look's head is answered, never the
+/// first's. The higher of the two was, a place the range hasn't reached.
+#[test]
+fn a_head_read_past_a_stale_map_is_the_named_databases_never_a_strays() {
+    let (a, record, mover, seated) = moved_away("lake-heads-stray");
+    let reader = reader(&a, opener(&record), &seated);
+    let of = [a.dataset.clone()];
+    reader.heads_of(&of).expect("both answer");
+    let home = mover.run(&a.dataset, 0, &Default::default());
+    assert!(home.is_ok(), "{home:?}");
+    let changed = postgres::Client::connect(&a.urls[1], postgres::NoTls)
+        .unwrap()
+        .execute(
+            "UPDATE lake_partition SET state = 'open', epoch = 1000, head = head + 10
+              WHERE dataset = $1",
+            &[&a.dataset],
+        )
+        .unwrap();
+    assert_eq!(changed, 1, "the row its move left");
+    let zero = stores_of(&a.urls, Groups::new(0, 2).unwrap(), 2);
+    let there = zero[0].heads_of(&of).unwrap();
+    assert_eq!(reader.heads_of(&of).unwrap(), there);
+}
