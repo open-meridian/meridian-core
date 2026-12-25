@@ -34,6 +34,7 @@ use meridian_domain::v1::SourceChoice;
 use crate::config::{DataConfig, Reader};
 use crate::read::{NotServed, Place};
 use crate::row::{DataType, Observation};
+use crate::service::ReadRequest;
 use crate::store::When;
 
 /// How long an answer is held for its next page.
@@ -152,8 +153,24 @@ pub fn chosen<'a>(datasets: impl IntoIterator<Item = &'a str>) -> Result<(), Str
     Ok(())
 }
 
+/// Whether a read is of the record's past, its cut-off not yet fixed: a
+/// first page, no row of it a reader's hot layer's to answer
+/// ([`crate::hot::answers_latest`]). A later page's cut-off is its first's;
+/// and which rows a window keeps is asked of the latest listing.
+pub fn of_the_past(request: &ReadRequest, when: &When) -> bool {
+    let latest = matches!(when, When::Latest { at_ns: 0 })
+        && request.published_as_of_ns == 0
+        && request.dates.is_none()
+        && request.subjects.iter().all(|subject| subject.role == 0);
+    let named = request.as_of_ns != 0;
+    request.cursor.is_empty() && (named || !(latest || request.window.is_set()))
+}
+
 impl Marks {
-    pub fn before(store: &dyn crate::store::Store, of: Vec<String>) -> Marks {
+    /// The heads of `of`, for a read `of_the_past` or of the latest: asked
+    /// before its cut-off is fixed, and never raised after.
+    pub fn before(store: &dyn crate::store::Store, of: Vec<String>, of_the_past: bool) -> Marks {
+        crate::reader::marking(of_the_past);
         let (heads, unread) = store.heads_apart(&of);
         let of = of.into_iter().collect();
         Marks { heads, of, unread }

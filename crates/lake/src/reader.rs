@@ -17,11 +17,12 @@
 //!   ([`meridian_bus::read_after::answering_from_primary`]).
 //! - **Its reply's watermark** is the position it was answered at (section 5,
 //!   approved 2026-11-10): the member's own applied position for an answer
-//!   from its hot layer, never the primary's heads; the primary's for an
-//!   answer from the primary, past its wait or not -- the record's past with
-//!   no read replica reached, or a key its hot layer did not hold -- so a
-//!   session's next read is never answered behind it; and never past what a
-//!   read replica that answered part of it had reached.
+//!   from its hot layer, or for a key that did not hold, never the primary's
+//!   heads; the primary's for an answer from the primary, past its wait or
+//!   the record's past with no read replica reached, asked before the read's
+//!   cut-off and never raised after it, so a session's next read is never
+//!   answered behind it and a catch-up from it misses no row; and never past
+//!   what a read replica that answered part of it had reached.
 //! - **Nothing written**: every write is refused, the writer's alone.
 
 use std::cell::{Cell, RefCell};
@@ -46,11 +47,9 @@ use crate::store::{
 pub type Applied = Arc<dyn Fn() -> BTreeMap<String, u64> + Send + Sync>;
 
 thread_local! {
-    /// The datasets the read this thread answers is marked at, its rows not
-    /// begun at the primary.
-    static MARKING: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-    /// The primary's heads of them, before it answered any row of it.
-    static PRIMARY_BEFORE: RefCell<Option<BTreeMap<String, u64>>> = const { RefCell::new(None) };
+    /// Whether the read this thread is about to mark is of the record's past
+    /// ([`marking`]).
+    static OF_THE_PAST: Cell<bool> = const { Cell::new(false) };
     /// The read replica's heads where it answered part of the read this
     /// thread answers, as it was first looked at for it: the read's
     /// watermark is held to them.
@@ -67,11 +66,16 @@ thread_local! {
 pub fn begin() {
     REPLICA_ANSWERED.with(|held| held.borrow_mut().take());
     let _ = crate::postgres::snapshot_heads();
-    MARKING.with(|held| held.take());
-    PRIMARY_BEFORE.with(|held| held.take());
+    marking(false);
     OWN_CUT_OFF.with(|held| held.set(None));
     crate::hot::noted::begin();
     meridian_bus::read_after::begin_read();
+}
+
+/// The heads asked next on this thread ([`Store::heads_apart`]) mark a read
+/// `of_the_past`: one no hot layer answers any row of, its cut-off not fixed.
+pub fn marking(of_the_past: bool) {
+    OF_THE_PAST.with(|held| held.set(of_the_past));
 }
 
 /// The lake cut the read this thread answers off at `as_of_ns`, its own now,
@@ -160,44 +164,42 @@ impl ReaderStore {
         spent: impl Fn() -> bool,
         mut read: impl FnMut(&dyn Store) -> Result<T>,
     ) -> Result<T> {
-        if let Some(replica) = self.replica.as_ref().filter(|_| !answering_from_primary()) {
-            match replica.heads() {
-                Ok(heads) if reached(&heads) => {
-                    // Stamped from the snapshot it answers from (contract
-                    // v30, stage C): the heads read in the same
-                    // repeatable-read transaction as its rows ([`stamp`]).
-                    crate::postgres::stamp_from_snapshot();
-                    let answered = read(replica.as_ref());
-                    let snapshot = crate::postgres::snapshot_heads();
-                    match answered {
-                        Err(failed) if !spent() => {
-                            tracing::warn!(%failed, "the read replica refused a read; the primary answers")
-                        }
-                        answered => {
-                            stamp(heads, snapshot);
-                            return answered;
-                        }
-                    }
+        if let Some((replica, heads)) = self.replica_reached() {
+            // Stamped from the snapshot it answers from (contract v30, stage
+            // C): the heads read in the same repeatable-read transaction as
+            // its rows ([`stamp`]).
+            crate::postgres::stamp_from_snapshot();
+            let answered = read(replica);
+            let snapshot = crate::postgres::snapshot_heads();
+            match answered {
+                Err(failed) if !spent() => {
+                    tracing::warn!(%failed, "the read replica refused a read; the primary answers")
                 }
-                Ok(_) => {}
-                Err(failed) => {
-                    tracing::warn!(%failed, "the read replica could not be read; the primary answers")
+                answered => {
+                    stamp(heads, snapshot);
+                    return answered;
                 }
             }
         }
-        // Its reply's watermark is the primary's, as it was before this.
-        self.primary_begins();
+        // Its reply's watermark isn't raised to the primary's here: the
+        // read's cut-off is fixed, and a row recorded since is past it.
         primary_answered_part();
         read(self.primary.as_ref())
     }
 
-    /// The primary's heads of the datasets this read is marked at, kept
-    /// before it answers the first of the read's rows ([`answered`]).
-    fn primary_begins(&self) {
-        let marking = MARKING.with(|held| held.take());
-        if !marking.is_empty() {
-            let (heads, _) = self.primary.heads_apart(&marking);
-            PRIMARY_BEFORE.with(|held| held.replace(Some(heads)));
+    /// The read replica and its heads, where the record's past is read from
+    /// it now: one is set, answers, and has reached the read's `read_after`.
+    fn replica_reached(&self) -> Option<(&dyn Store, BTreeMap<String, u64>)> {
+        let replica = self.replica.as_ref()?;
+        if answering_from_primary() {
+            return None;
+        }
+        match replica.heads() {
+            Ok(heads) => reached(&heads).then_some((replica.as_ref(), heads)),
+            Err(failed) => {
+                tracing::warn!(%failed, "the read replica could not be read; the primary answers");
+                None
+            }
         }
     }
 
@@ -220,26 +222,15 @@ impl ReaderStore {
             applied.retain(|partition, _| asked(partition));
             applied
         };
-        lowered(&mut at);
+        answered(&mut at);
         Ok(at)
     }
 }
 
-/// `heads`, read before the rows of the read this thread answers: raised to
-/// the primary's as they were before it answered the record's past, so a
-/// session's next read is not answered behind what it was told, and lowered
-/// to a read replica's where one answered part of it.
+/// `heads`, read before the cut-off and the rows of the read this thread
+/// answers: lowered to a read replica's where one answered part of it, and
+/// never raised.
 pub fn answered(heads: &mut BTreeMap<String, u64>) {
-    if let Some(primary) = PRIMARY_BEFORE.with(|held| held.take()) {
-        // Unless its hot layer chose some of the rows, at its own place.
-        if !crate::hot::noted::peek().0 {
-            heads.extend(primary);
-        }
-    }
-    lowered(heads);
-}
-
-fn lowered(heads: &mut BTreeMap<String, u64>) {
     REPLICA_ANSWERED.with(|held| {
         if let Some(replica) = held.borrow().as_ref() {
             for (partition, sequence) in heads.iter_mut() {
@@ -389,16 +380,24 @@ impl Store for ReaderStore {
         )
     }
 
+    /// What this member has applied; and for a read of the record's past no
+    /// replica will answer, the primary's, so a session's next read is not
+    /// answered behind it. Asked before the read's cut-off: what is recorded
+    /// after them is past the mark, and what they count is not cut off.
     fn heads_apart(
         &self,
         datasets: &[String],
     ) -> (BTreeMap<String, u64>, BTreeMap<String, String>) {
+        let of_the_past = OF_THE_PAST.with(Cell::take);
         if answering_from_primary() {
             return self.primary.heads_apart(datasets);
         }
-        MARKING.with(|held| held.replace(datasets.to_vec()));
         let mut heads = (self.applied)();
         heads.retain(|partition, _| crate::range::is_of_any(partition, datasets));
+        if of_the_past && self.replica_reached().is_none() {
+            // One it could not read stays at what this member has applied.
+            heads.extend(self.primary.heads_apart(datasets).0);
+        }
         (heads, BTreeMap::new())
     }
 

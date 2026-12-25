@@ -4776,7 +4776,7 @@ impl Lake {
                 }
             }
         };
-        let sources = request.sources.unwrap_or_default();
+        let sources = request.sources.clone().unwrap_or_default();
         let chosen = [
             sources.default,
             !sources.named_datasets.is_empty(),
@@ -4796,11 +4796,11 @@ impl Lake {
         }
         let config = self.config();
         // The heads first, then the cut-off and the rows (M2 section 5 rule
-        // 3): what is written meanwhile is past the mark, so a catch-up from
-        // it is given it, a second time perhaps, and never misses it.
+        // 3): a catch-up from the mark is given what is written meanwhile.
         let mut marks = crate::pages::Marks::before(
             self.store.as_ref(),
             crate::pages::marked(&config, &reader, request.data_type, &sources, &when),
+            crate::pages::of_the_past(&request, &when),
         );
         // The cut-off, carried by the cursor so every page reads as one.
         let (as_of, offset) = match cursor_of(&request.cursor)? {

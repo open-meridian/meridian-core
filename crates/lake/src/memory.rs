@@ -83,6 +83,10 @@ pub struct MemoryStore {
     #[cfg(test)]
     #[allow(clippy::type_complexity)]
     rows_read: Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
+    /// And as a read of its heads begins.
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    heads_read: Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl MemoryStore {
@@ -156,6 +160,12 @@ impl MemoryStore {
     #[cfg(test)]
     pub(crate) fn on_rows_read(&self, read: impl Fn() + Send + Sync + 'static) {
         *self.rows_read.lock().unwrap() = Some(std::sync::Arc::new(read));
+    }
+
+    /// The same as each read of its heads begins.
+    #[cfg(test)]
+    pub(crate) fn on_heads_read(&self, read: impl Fn() + Send + Sync + 'static) {
+        *self.heads_read.lock().unwrap() = Some(std::sync::Arc::new(read));
     }
 
     /// Hold this store's writer at `epoch`, as a deposed writer holds the
@@ -897,6 +907,10 @@ impl Store for MemoryStore {
     }
 
     fn heads(&self) -> Result<BTreeMap<String, u64>> {
+        #[cfg(test)]
+        if let Some(read) = self.heads_read.lock().unwrap().clone() {
+            read();
+        }
         Ok(self.lock().heads.clone())
     }
 
