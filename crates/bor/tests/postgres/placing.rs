@@ -964,8 +964,7 @@ fn an_account_switched_in_the_record_and_not_opened_is_held_for_its_open_and_nev
     let mut client = postgres::Client::connect(&book.record, postgres::NoTls).unwrap();
     meridian_changes::account::place(&mut client, &account, &from).unwrap();
     let holder = seat_of(&book.record, 0, 2)().expect("group 0's seat taken");
-    meridian_changes::account::move_to(&*opener(&book.record), &account, &from, &to, &holder)
-        .expect("switched in the record");
+    lost_switch::switched(&mut client, &account, &from, &to, &holder);
     held_for_its_open(&book, &account, &to);
 }
 
@@ -1060,8 +1059,7 @@ fn with_the_record_wired_no_other_database_is_asked_where_an_account_is() {
     let mut client = postgres::Client::connect(&book.record, postgres::NoTls).unwrap();
     meridian_changes::account::place(&mut client, &account, &from).unwrap();
     let holder = seat_of(&book.record, 0, 2)().expect("group 0's seat taken");
-    meridian_changes::account::move_to(&*opener(&book.record), &account, &from, &to, &holder)
-        .expect("switched in the record");
+    lost_switch::switched(&mut client, &account, &from, &to, &holder);
     let one = (0..8)
         .map(meridian_bor::store::partition_named)
         .find(|p| meridian_changes::groups::owner(p, 2) == 1)

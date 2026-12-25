@@ -17,6 +17,8 @@ mod counts;
 mod elsewhere;
 #[path = "closes/forgets.rs"]
 mod forgets;
+#[path = "closes/frozen_record.rs"]
+mod frozen_record;
 #[path = "closes/holds.rs"]
 mod holds;
 #[path = "closes/looks.rs"]

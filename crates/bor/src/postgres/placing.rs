@@ -394,8 +394,16 @@ impl PostgresStore {
                 "this member holds no seat of {from}'s writer group in it"
             ))
         })?;
-        // INTERIM(v32): the sweep's list of the moves to finish, and the writes of an account's switch, an item's assignment and a take, have no bound: a record that takes the connection and answers nothing holds each as long as it does (by reading; no test), until PR 1c bounds each as the asks for an account are
-        match meridian_changes::account::move_to(&*placing.open, account_id, from, to, &holder) {
+        // INTERIM(v32): the sweep's list of the moves to finish, and a take of a seat, have no bound: a record that takes the connection and answers nothing holds each as long as it does (by reading; no test), until PR 1c bounds each as the asks for an account are
+        let moved = meridian_changes::account::move_to(
+            &placing.asks,
+            &placing.open,
+            account_id,
+            from,
+            to,
+            &holder,
+        );
+        match moved {
             Ok(_) => Ok(()),
             Err(meridian_changes::assignment::NotSet::Refused(words)) => {
                 match self.recorded(account_id)? {

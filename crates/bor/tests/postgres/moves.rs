@@ -474,7 +474,8 @@ fn an_abort_found_after_the_source_let_go_reopens_it_from_its_own_chain() {
     let moving = now(&record, &partition);
     assert_eq!(moving.moving_to, Some((1, 0)), "{moving:?}");
     assignment::set(
-        &*opener(&record),
+        &Default::default(),
+        &opener(&record),
         &item(&partition),
         &Change::Abort { read: moving },
         &seat,

@@ -471,7 +471,14 @@ fn a_childs_split_waits_for_its_own_row_and_is_the_same_act() {
     let by = lake.held.lock().unwrap().clone().unwrap();
     let read = now(&lake.record, &lake.dataset);
     let change = |change: Change| {
-        assignment::set(&*opener(&lake.record), &item(&lake.dataset), &change, &by).unwrap()
+        assignment::set(
+            &Default::default(),
+            &opener(&lake.record),
+            &item(&lake.dataset),
+            &change,
+            &by,
+        )
+        .unwrap()
     };
     change(Change::Intent {
         read,
@@ -954,7 +961,13 @@ fn a_one_group_lakes_seeded_dataset_is_split_in_the_record_and_moves_at_two_grou
         database: 0,
     };
     let by = held.lock().unwrap().clone().unwrap();
-    match assignment::set(&*opener(&record), &item(&dataset), &begun, &by) {
+    match assignment::set(
+        &Default::default(),
+        &opener(&record),
+        &item(&dataset),
+        &begun,
+        &by,
+    ) {
         Err(assignment::NotSet::Refused(words)) => assert!(words.contains("was split"), "{words}"),
         other => panic!("begun again beside its ranges: {other:?}"),
     }
@@ -1266,4 +1279,40 @@ fn a_split_not_known_to_be_in_the_record_is_owed_and_found_made() {
         next.record(&lake.dataset, rows, 2_000).expect("written");
         assert_eq!(names(&lake.record, &lake.dataset), after, "{key}");
     }
+}
+
+/// The record silent on a split's change: the split stands and is owed in
+/// time, and the record answering again, a write makes it there.
+#[test]
+fn a_split_on_a_frozen_record_is_owed_in_time() {
+    let lake = lake("frozen");
+    let frozen =
+        meridian_changes::scratch::unanswered::Frozen::at(&lake.record, "ownership_split_item");
+    let next = lake.one_more_of_group_0();
+    wired(&next, frozen.open(), &lake.held);
+    taken_over(&next, &lake.record, (0, 2), "lake-0_b3", Some(&lake.held));
+    let (say, said) = std::sync::mpsc::channel();
+    let (store, dataset) = (Arc::clone(&next), lake.dataset.clone());
+    std::thread::spawn(move || {
+        say.send(
+            store
+                .split_partition(&dataset, "tests", "a test", 1_500)
+                .is_ok(),
+        )
+    });
+    let split = said.recv_timeout(std::time::Duration::from_secs(8));
+    assert_eq!(split, Ok(true), "held by a silent record");
+    assert_eq!(names(&lake.record, &lake.dataset).len(), 1);
+    frozen.answers();
+    // Tried again a while after it was not known, by a write.
+    let recorded = (0..100).any(|key| {
+        let rows = vec![trade(&lake.dataset, &key.to_string(), "BTC-USD", 20)];
+        next.record(&lake.dataset, rows, 2_000).expect("written");
+        let made = names(&lake.record, &lake.dataset).len() == 2;
+        if !made {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        made
+    });
+    assert!(recorded, "owed still");
 }

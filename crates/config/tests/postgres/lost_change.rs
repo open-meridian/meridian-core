@@ -1,12 +1,14 @@
 //! M2 2.3: a change to the record's row whose answer was lost has three
 //! ends: made, not made, and not known. Never the second of one that landed.
 
-use std::cell::Cell;
+use std::sync::mpsc;
 
-use super::assignment::{holder_of_seat, intent, item, movable, opener};
+use super::assignment::{holder_of_seat, intent, item, movable};
 use super::ownership::client;
 use super::*;
+use meridian_changes::as_read::Asks;
 use meridian_changes::assignment::{self, Assigned, Change, Item, Moved, Mover, NotSet, Set};
+use meridian_changes::scratch::unanswered;
 use meridian_changes::token::Token;
 
 /// `change` made by `mover`, its answer lost: the call itself comes to
@@ -18,20 +20,18 @@ fn lost(
     mover: &Mover,
     meanwhile: impl Fn(&mut postgres::Client),
 ) -> Result<Token, NotSet> {
-    let opened = Cell::new(false);
-    let open = opener(url);
-    let open = || {
-        let mut client = open()?;
-        if !opened.replace(true) {
-            client
-                .batch_execute("SET default_transaction_read_only = on")
-                .map_err(|failed| failed.to_string())?;
-        } else {
-            meanwhile(&mut self::client(url));
-        }
-        Ok(client)
-    };
-    assignment::set(&open, of, change, mover)
+    let ((called, calls), (done, goes_on)) = (mpsc::channel(), mpsc::channel());
+    let open = unanswered::once(url, change.function(), move |_| {
+        called.send(()).expect("the test waits for the call");
+        goes_on.recv().expect("the test is done to the record");
+    });
+    std::thread::scope(|threads| {
+        let asked = threads.spawn(|| assignment::set(&Asks::default(), &open, of, change, mover));
+        calls.recv().expect("called");
+        meanwhile(&mut client(url));
+        done.send(()).expect("the call waits");
+        asked.join().unwrap()
+    })
 }
 
 fn made(record: &mut postgres::Client, of: &Item, change: &Change, mover: &Mover) -> Token {

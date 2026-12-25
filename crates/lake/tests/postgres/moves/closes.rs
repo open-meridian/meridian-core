@@ -20,6 +20,8 @@ mod changed_counts;
 mod deposed;
 #[path = "closes/elsewhere.rs"]
 mod elsewhere;
+#[path = "closes/frozen_record.rs"]
+mod frozen_record;
 #[path = "closes/looks.rs"]
 mod looks;
 #[path = "closes/lower.rs"]

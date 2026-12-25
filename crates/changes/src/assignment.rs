@@ -34,7 +34,11 @@
 //! migration 0047; DL 2026-12-22): the parent's row deleted and its two
 //! children's made at its epoch, won only by the holder of its group's seat.
 
-use crate::generation::{end, said, session, Session};
+use std::sync::Arc;
+
+use crate::as_read::{Asks, OpenRecord};
+use crate::changed::{changed, Came};
+use crate::generation::{end, said, Session};
 use crate::token::Token;
 
 /// Every refusal of an item's seed begins with this.
@@ -521,7 +525,7 @@ pub enum Change {
 
 impl Change {
     /// The function it calls.
-    fn function(&self) -> &'static str {
+    pub fn function(&self) -> &'static str {
         match self {
             Self::Intent { .. } => "ownership_move_intent",
             Self::Switch { .. } => "ownership_move_switch",
@@ -874,53 +878,46 @@ pub(crate) fn seated_still(
         && (held.generation, held.epoch) == (mover.seat.generation, mover.seat.epoch))
 }
 
-/// `change` on `item` for `mover`, on a session `open` makes; on an answer
-/// not known, read back on another, the lost one ended first (M2 2.3). It
+/// `change` on `item` for `mover`, on a session `open` makes, in the time a
+/// change has ([`crate::changed`]), counted by `asks`; on an answer not
+/// known, read back on another, the lost one ended first (M2 2.3). It
 /// has three ends: made, the row as the change leaves it ([`landed`]), with
 /// the item's token; [`NotSet::Refused`], known not made ([`not_made`]); and
 /// [`NotSet::Failed`], not known, of any other row or none read. The mover
 /// holds nothing new but at the first.
 pub fn set(
-    open: &dyn Fn() -> Result<postgres::Client, String>,
+    asks: &Asks,
+    open: &Arc<OpenRecord>,
     item: &Item,
     change: &Change,
     mover: &Mover,
 ) -> Result<Token, NotSet> {
-    let failed = |words: String| NotSet::Failed(crate::seat::silent_where_cancelled(words));
-    let mut client = open().map_err(|words| NotSet::Failed(crate::seat::silent(&words)))?;
-    let sent_on = session(&mut client).map_err(failed)?;
-    let words = match call(&mut client, item, change, mover) {
-        Set::Won(token) => return Ok(token),
-        Set::Refused(words) => return Err(NotSet::Refused(words)),
-        Set::NotMade(words) => return Err(NotSet::Failed(words)),
-        Set::NotKnown(words) => words,
+    let (item, change, mover) = (item.clone(), change.clone(), mover.clone());
+    let asked = (item.clone(), change.clone(), mover.clone());
+    let calls = move |client: &mut postgres::Client| {
+        let (item, change, mover) = asked;
+        match call(client, &item, &change, &mover) {
+            Set::Won(token) => Ok(Came::To(token)),
+            Set::Refused(words) => Err(NotSet::Refused(words)),
+            Set::NotMade(words) => Err(NotSet::Failed(words)),
+            Set::NotKnown(words) => Ok(Came::NotKnown(words)),
+        }
     };
-    drop(client);
-    let mut again = open().map_err(|connect| {
-        failed(format!(
-            "{words}; the read-back could not connect: {connect}"
-        ))
-    })?;
-    let unread = |read: String| {
-        failed(format!(
-            "{words}; not known whether it landed: the read-back failed: {read}"
-        ))
-    };
-    if let Some(token) = landed(&mut again, item, change, Some(&sent_on)).map_err(unread)? {
-        return Ok(token);
-    }
-    if !not_made(&mut again, item, change, mover).map_err(unread)? {
-        return Err(failed(format!(
-            "{words}; not known whether it landed: {}'s item {} has changed since it was read, \
-             or the seat it was changed by",
-            item.store, item.item
-        )));
-    }
-    Err(NotSet::Refused(format!(
-        "{} not made: its answer was lost ({words}), and the read-back finds {}'s item {} as it \
-         was read",
-        change.refused(),
-        item.store,
-        item.item
-    )))
+    changed(asks, open, calls, move |client, words| {
+        if let Some(token) = landed(client, &item, &change, None)? {
+            return Ok(Ok(token));
+        }
+        let Item { store, item: name } = &item;
+        if !not_made(client, &item, &change, &mover)? {
+            return Ok(Err(NotSet::Failed(format!(
+                "{words}; not known whether it landed: {store}'s item {name} has changed since \
+                 it was read, or the seat it was changed by"
+            ))));
+        }
+        Ok(Err(NotSet::Refused(format!(
+            "{} not made: its answer was lost ({words}), and the read-back finds {store}'s item \
+             {name} as it was read",
+            change.refused(),
+        ))))
+    })
 }

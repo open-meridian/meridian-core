@@ -316,7 +316,14 @@ fn a_first_row_not_known_to_have_landed_is_read_by_the_write_asked_again() {
         read: held(&lake.record, &dataset).unwrap(),
     };
     let by = holding("lake-0", zero);
-    assignment::set(&*opener(&lake.record), &item(&dataset), &undo, &by).expect("undone");
+    assignment::set(
+        &Default::default(),
+        &opener(&lake.record),
+        &item(&dataset),
+        &undo,
+        &by,
+    )
+    .expect("undone");
     write(&one, &dataset, "n0").expect("written when asked again");
     assert_eq!(held(&lake.record, &dataset).unwrap().writer_group, 1);
     assert_eq!(head_row(&lake.url, &dataset).unwrap().0, Some(1));
@@ -981,8 +988,14 @@ fn a_write_whose_second_dataset_is_refused_is_never_answered_by_the_first_ones_g
         writer_group: 0,
         database: 0,
     };
-    assignment::set(&*opener(&lake.record), &item(&first), &to_zero, &by)
-        .unwrap_or_else(|_| panic!("the record places it with group 0"));
+    assignment::set(
+        &Default::default(),
+        &opener(&lake.record),
+        &item(&first),
+        &to_zero,
+        &by,
+    )
+    .unwrap_or_else(|_| panic!("the record places it with group 0"));
     // Group 0's member knows it for its own; group 1's has not heard.
     zero.groups().assign(&first, Some(0));
 
@@ -1040,4 +1053,27 @@ fn a_write_whose_second_dataset_is_refused_is_never_answered_by_the_first_ones_g
     // The broker holds the handlers, and each its bus, which holds the
     // broker: the stores, and the record they read, are never dropped.
     lake.record.drop_now();
+}
+
+/// The record silent on a dataset's first row: its write is refused in time
+/// as not known, nothing is begun, and asked again it is written.
+#[test]
+fn a_first_row_on_a_frozen_record_is_not_known_in_time() {
+    let lake = placing("place_frozen");
+    let dataset = owned_by(1, "frozen");
+    let frozen =
+        meridian_changes::scratch::unanswered::Frozen::at(&lake.record, "ownership_assign_item");
+    let (one, _) = writer_opening(1, &lake.url, &lake.record, frozen.open());
+    let (say, said) = std::sync::mpsc::channel();
+    let (store, of) = (Arc::clone(&one), dataset.clone());
+    std::thread::spawn(move || say.send(write(&store, &of, "n0")));
+    match said.recv_timeout(std::time::Duration::from_secs(8)) {
+        Ok(Err(StoreError::Unavailable(words))) => {
+            assert!(words.contains("not known whether it landed"), "{words}");
+        }
+        other => panic!("held, or not asked again: {other:?}"),
+    }
+    assert_eq!(head_row(&lake.url, &dataset), None, "nothing begun");
+    frozen.answers();
+    write(&one, &dataset, "n0").expect("written when asked again");
 }

@@ -7,13 +7,13 @@ use meridian_bor::StoreError;
 use meridian_changes::assignment::{Change, Moved, Mover as Holder, Set};
 use meridian_changes::scratch::unanswered;
 
-fn made(record: &Scratch, partition: &str, change: &Change, by: &Holder) {
+pub(super) fn made(record: &Scratch, partition: &str, change: &Change, by: &Holder) {
     let mut client = opener(record)().unwrap();
     let made = assignment::call(&mut client, &item(partition), change, by);
     assert!(matches!(made, Set::Won(_)), "{made:?}");
 }
 
-fn intent(record: &Scratch, partition: &str, to: (u32, u32), by: &Holder) {
+pub(super) fn intent(record: &Scratch, partition: &str, to: (u32, u32), by: &Holder) {
     let change = Change::Intent {
         read: now(record, partition),
         to,
@@ -22,27 +22,27 @@ fn intent(record: &Scratch, partition: &str, to: (u32, u32), by: &Holder) {
     made(record, partition, &change, by);
 }
 
-fn undone(record: &Scratch, partition: &str, by: &Holder) {
+pub(super) fn undone(record: &Scratch, partition: &str, by: &Holder) {
     let read = now(record, partition);
     made(record, partition, &Change::Abort { read }, by);
 }
 
-fn next_holder(record: &Scratch) -> Holder {
+pub(super) fn next_holder(record: &Scratch) -> Holder {
     taken_by(record, "bor-0-next")
 }
 
-fn not_known(said: &str) {
+pub(super) fn not_known(said: &str) {
     assert!(said.contains("not known whether it landed"), "{said}");
 }
 
 /// A mover over the databases of `m`, its seat `by`'s, the record opened by
 /// `open`.
-fn mover_opened_by(m: &MovedAcross, open: Arc<unanswered::Open>, by: Holder) -> Mover {
+pub(super) fn mover_opened_by(m: &MovedAcross, open: Arc<unanswered::Open>, by: Holder) -> Mover {
     mover_set(m, open, by, Settings::default())
 }
 
 /// The same, moving by `settings`.
-fn mover_set(
+pub(super) fn mover_set(
     m: &MovedAcross,
     open: Arc<unanswered::Open>,
     by: Holder,

@@ -297,7 +297,8 @@ fn seated(
     let assign = |placed: &[(&str, u32)], seat| {
         for (dataset, database) in placed {
             assignment::set(
-                &*open,
+                &Default::default(),
+                &open,
                 &assignment::Item {
                     store: "lake".into(),
                     item: dataset.to_string(),

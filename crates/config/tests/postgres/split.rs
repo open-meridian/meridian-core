@@ -130,7 +130,13 @@ fn a_split_leaves_two_open_rows_at_the_parents_epoch_and_mints_none() {
     let read = assignment::now(&mut record, &p1).unwrap().unwrap();
     let (before, epoch) = (last_change(&mut record), minted(&mut record));
     assert_eq!(
-        assignment::set(&opener(&url), &p1, &split_of(&read), &holder),
+        assignment::set(
+            &Default::default(),
+            &opener(&url),
+            &p1,
+            &split_of(&read),
+            &holder
+        ),
         Ok(read.token),
         "the parent's token, unchanged"
     );
@@ -189,7 +195,13 @@ fn a_split_not_the_seats_holders_or_not_of_the_row_as_read_writes_nothing() {
     let open = opener(&url);
     let refused = |record: &mut postgres::Client, of: &str, read: &Assigned, by: &Mover| {
         let (held, at) = (rows(record), last_change(record));
-        let words = match assignment::set(&open, &item("bor", of), &split_of(read), by) {
+        let words = match assignment::set(
+            &Default::default(),
+            &open,
+            &item("bor", of),
+            &split_of(read),
+            by,
+        ) {
             Err(NotSet::Refused(words)) => words,
             other => panic!("not refused: {other:?}"),
         };
@@ -220,7 +232,7 @@ fn a_split_not_the_seats_holders_or_not_of_the_row_as_read_writes_nothing() {
         to: (1, 1),
         why: "moved".into(),
     };
-    assignment::set(&open, &p1, &intent, &holder).unwrap();
+    assignment::set(&Default::default(), &open, &p1, &intent, &holder).unwrap();
     let words = refused(&mut record, "P1", &read, &holder);
     assert!(words.contains("is moving in group 0 database 0"), "{words}");
     // Its seat taken by another since: the holder before splits nothing.
@@ -268,7 +280,7 @@ fn a_split_whose_answer_was_lost_is_read_back() {
         Ok(Some(read.token))
     );
     assert!(matches!(
-        assignment::set(&opener(&url), &p1, &split, &holder),
+        assignment::set(&Default::default(), &opener(&url), &p1, &split, &holder),
         Err(NotSet::Refused(_))
     ));
     assert_eq!((rows(&mut record), last_change(&mut record)), (held, at));
@@ -289,7 +301,14 @@ fn a_seed_run_before_the_records_split_or_after_it_leaves_the_same_rows() {
     };
     seeded(&mut record);
     let read = assignment::now(&mut record, &p1).unwrap().unwrap();
-    assignment::set(&opener(&url), &p1, &split_of(&read), &holder).unwrap();
+    assignment::set(
+        &Default::default(),
+        &opener(&url),
+        &p1,
+        &split_of(&read),
+        &holder,
+    )
+    .unwrap();
     let held = rows(&mut record);
     let items: Vec<&str> = held.iter().map(|row| row.0.as_str()).collect();
     assert_eq!(items, ["P1#0", "P1#1", "P2"], "the parent's row is gone");
@@ -308,7 +327,7 @@ fn begun_again_is_refused(url: &Scratch, dataset: &Item, range: &str, one: &Move
         writer_group: 1,
         database: 1,
     };
-    let words = match assignment::set(&opener(url), dataset, &begun, one) {
+    let words = match assignment::set(&Default::default(), &opener(url), dataset, &begun, one) {
         Err(NotSet::Refused(words)) => words,
         other => panic!("a split dataset is assigned again: {other:?}"),
     };
@@ -337,7 +356,7 @@ fn a_dataset_whose_ranges_the_record_holds_is_not_assigned_again() {
         read,
         children: ["quotes/0000-7fff", "quotes/8000-ffff"].map(str::to_string),
     };
-    assignment::set(&opener(&url), &split, &halves, &zero).unwrap();
+    assignment::set(&Default::default(), &opener(&url), &split, &halves, &zero).unwrap();
     begun_again_is_refused(&url, &split, "quotes/0000-7fff", &one);
     let seeded = item("lake", "bars");
     assignment::seed(&mut record, &item("lake", "bars/8000-ffff"), 0, 0, 3).unwrap();
@@ -349,7 +368,13 @@ fn a_dataset_whose_ranges_the_record_holds_is_not_assigned_again() {
             database: 1,
         };
         assert_eq!(
-            assignment::set(&opener(&url), &item("lake", other), &begun, &one),
+            assignment::set(
+                &Default::default(),
+                &opener(&url),
+                &item("lake", other),
+                &begun,
+                &one
+            ),
             Ok(one.seat),
             "{other}"
         );

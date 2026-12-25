@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use meridian_clock::Deadline;
@@ -90,16 +90,15 @@ impl Asks {
     /// What `read` reads in a session on the record `open` opens, which may
     /// list a store's items: a record that has not answered its first
     /// statement within [`ANSWERS_WITHIN`] is silent, and one that has is
-    /// given [`LISTS_WITHIN`] in all, the opening with it.
+    /// given [`LISTS_WITHIN`] in all, the opening with it; neither past its
+    /// caller's own time ([`answering::until`]).
     pub fn list_in_time<T: Send + 'static>(
         &self,
         open: &Arc<OpenRecord>,
         read: impl FnOnce(&mut postgres::Client) -> Result<T, String> + Send + 'static,
     ) -> Result<T, String> {
-        let (answered_by, listed_by) = (
-            Deadline::after(ANSWERS_WITHIN),
-            Deadline::after(LISTS_WITHIN),
-        );
+        let (answers_within, answered_by) = answering::within(ANSWERS_WITHIN);
+        let (lists_within, listed_by) = answering::within(LISTS_WITHIN);
         let asked = self.began(answered_by);
         let ask = Ask(self.clone(), asked.map_err(|why| silent(&why))?);
         let (say, said) = mpsc::channel();
@@ -122,11 +121,11 @@ impl Asks {
                 drop(ask);
             })
             .map_err(|failed| silent(&failed.to_string()))?;
-        let (mut within, mut until) = (ANSWERS_WITHIN, answered_by);
+        let (mut within, mut until) = (answers_within, answered_by);
         loop {
             match said.recv_timeout(until.left()) {
                 Ok(Some(read)) => return read,
-                Ok(None) => (within, until) = (LISTS_WITHIN, listed_by),
+                Ok(None) => (within, until) = (lists_within, listed_by),
                 Err(_) => {
                     return Err(silent(&format!(
                         "not answered within {} ms",
@@ -252,6 +251,24 @@ fn answered<T: Send + 'static>(
     })
 }
 
+/// The session the acts made on one reading ask on. Closed in the time a
+/// read has: closing it waits for its server, and whoever drops the reading
+/// may hold a lock.
+#[derive(Default)]
+struct Kept(Mutex<Option<postgres::Client>>);
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        let kept = self.0.get_mut().unwrap_or_else(PoisonError::into_inner);
+        if let Some(client) = kept.take() {
+            let _ = in_time(move || {
+                drop(client);
+                Ok(())
+            });
+        }
+    }
+}
+
 /// The item's row and the actor's seat as an act read them.
 #[derive(Clone)]
 pub struct AsRead {
@@ -261,7 +278,7 @@ pub struct AsRead {
     seat: Seat,
     actor: Mover,
     /// One session for the acts made on one reading.
-    session: Arc<Mutex<Option<postgres::Client>>>,
+    session: Arc<Kept>,
 }
 
 impl AsRead {
@@ -330,10 +347,10 @@ impl AsRead {
                 let row = assignment::now(client, &ask.item)?;
                 Ok::<_, String>((row, seat::now(client, &ask.seat)?))
             };
-            let kept = ask.session.lock().ok().and_then(|mut kept| kept.take());
+            let kept = ask.session.0.lock().ok().and_then(|mut kept| kept.take());
             if let Some(mut client) = kept {
                 if let Ok(answer) = read(&mut client) {
-                    if let Ok(mut kept) = ask.session.lock() {
+                    if let Ok(mut kept) = ask.session.0.lock() {
                         *kept = Some(client);
                     }
                     return Ok(answer);
@@ -341,7 +358,7 @@ impl AsRead {
             }
             let mut client = (ask.open)().map_err(|failed| silent(&failed))?;
             let answer = read(&mut client).map_err(silent_where_cancelled)?;
-            if let Ok(mut kept) = ask.session.lock() {
+            if let Ok(mut kept) = ask.session.0.lock() {
                 *kept = Some(client);
             }
             Ok(answer)

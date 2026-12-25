@@ -33,7 +33,7 @@ pub(super) struct Placing {
     /// What this member does not reach.
     reach: Arc<Reach>,
     /// The listings of the record not answered yet, none under a lock.
-    asks: Asks,
+    pub(super) asks: Asks,
     /// The record's row of each held range as it last answered before a
     /// write ([`PostgresStore::ask_held`]): what that write is compared
     /// with under the dataset's lock, the record not read there.
@@ -789,7 +789,7 @@ impl PostgresStore {
             writer_group: self.groups.mine(),
             database: self.database,
         };
-        match assignment::set(&*placing.open, item, &change, &by) {
+        match assignment::set(&placing.asks, &placing.open, item, &change, &by) {
             Ok(token) => {
                 meridian_changes::moves::points::reached("lake.place.assigned", dataset)
                     .map_err(StoreError::Unavailable)?;

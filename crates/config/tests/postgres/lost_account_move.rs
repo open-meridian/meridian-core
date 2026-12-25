@@ -17,7 +17,7 @@ fn lost(
     meanwhile: impl Fn(&mut postgres::Client) + Send + Sync + 'static,
 ) -> Result<String, NotSet> {
     let open = unanswered::once(url, "ownership_move_account", meanwhile);
-    account::move_to(&*open, "ACC-1", "P0", "P1", by)
+    account::move_to(&Default::default(), &open, "ACC-1", "P0", "P1", by)
 }
 
 /// The account's row moved, as a member moves it.

@@ -7,13 +7,13 @@ use meridian_changes::assignment::{Change, Moved, Mover as Holder, Set};
 use meridian_changes::scratch::unanswered;
 use meridian_lake::StoreError;
 
-fn made(record: &Scratch, partition: &str, change: &Change, by: &Holder) {
+pub(super) fn made(record: &Scratch, partition: &str, change: &Change, by: &Holder) {
     let mut client = opener(record)().unwrap();
     let made = assignment::call(&mut client, &item(partition), change, by);
     assert!(matches!(made, Set::Won(_)), "{made:?}");
 }
 
-fn intent(record: &Scratch, partition: &str, to: (u32, u32), by: &Holder) {
+pub(super) fn intent(record: &Scratch, partition: &str, to: (u32, u32), by: &Holder) {
     let change = Change::Intent {
         read: now(record, partition),
         to,
@@ -22,24 +22,24 @@ fn intent(record: &Scratch, partition: &str, to: (u32, u32), by: &Holder) {
     made(record, partition, &change, by);
 }
 
-fn undone(record: &Scratch, partition: &str, by: &Holder) {
+pub(super) fn undone(record: &Scratch, partition: &str, by: &Holder) {
     let read = now(record, partition);
     made(record, partition, &Change::Abort { read }, by);
 }
 
-fn next_holder(record: &Scratch) -> Holder {
+pub(super) fn next_holder(record: &Scratch) -> Holder {
     taken_by(record, "lake-0-next")().expect("seated")
 }
 
 /// What this thread logs while `act` runs, and its answer.
-fn said_by(act: impl FnOnce() -> String) -> String {
+pub(super) fn said_by(act: impl FnOnce() -> String) -> String {
     let said = super::looks::Said::default();
     let answered = tracing::subscriber::with_default(said.clone(), act);
     let lines = said.0.lock().unwrap().join("\n");
     format!("{lines}\n{answered}")
 }
 
-fn not_known(said: &str) {
+pub(super) fn not_known(said: &str) {
     assert!(said.contains("not known whether it landed"), "{said}");
 }
 

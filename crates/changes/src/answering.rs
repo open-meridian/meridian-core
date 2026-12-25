@@ -71,6 +71,15 @@ pub fn ends() -> bool {
     UNTIL.get().is_some()
 }
 
+/// `bound` from now and its end, or what is left of this thread's asks where
+/// that is sooner, for what is asked for it on another.
+pub(crate) fn within(bound: Duration) -> (Duration, Deadline) {
+    match UNTIL.get().map(|end| (end.left(), end)) {
+        Some(sooner) if sooner.0 < bound => sooner,
+        _ => (bound, Deadline::after(bound)),
+    }
+}
+
 /// A check, ended `within` whatever is left of its caller's time: ended
 /// sooner, it would leave a database that answers marked.
 fn check<T>(within: Duration, ask: impl FnOnce() -> T) -> T {

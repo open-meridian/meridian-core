@@ -220,7 +220,8 @@ impl PostgresStore {
             read,
             children: children.clone(),
         };
-        if let Err(not) = assignment::set(&*placing.open, &item(parent), &split, &by) {
+        if let Err(not) = assignment::set(&placing.asks, &placing.open, &item(parent), &split, &by)
+        {
             self.owed_splits.owe(parent, true, &not.to_string());
         }
     }
@@ -441,7 +442,6 @@ impl PostgresStore {
             assignment::now(&mut client, &of)
         })
         .map_err(NotSet::Failed)?;
-        let open = || ending_by(&*placing.open, end);
         let (Some(read), Some(children)) = (read, children_of(parent)) else {
             return Ok(());
         };
@@ -458,6 +458,12 @@ impl PostgresStore {
             ..read
         };
         let split = Change::Split { read, children };
-        assignment::set(&open, &item(parent), &split, by).map(|_| ())
+        let asked = Arc::clone(&placing.open);
+        let open: Arc<OpenRecord> = Arc::new(move || ending_by(&*asked, end));
+        // No later than the write's own end, a record that does not answer
+        // with it.
+        meridian_changes::answering::until(end, || {
+            assignment::set(&placing.asks, &open, &item(parent), &split, by).map(|_| ())
+        })
     }
 }

@@ -27,6 +27,7 @@
 //! target opens at N under it; a move that does not switch is aborted in
 //! the record.
 
+mod changed;
 mod copies;
 pub(crate) mod held;
 mod owed;
@@ -160,7 +161,7 @@ pub struct Mover {
     /// and abort are the record's compare-and-sets, won only by the holder
     /// of the lake's group-0 seat at its token.
     record: Option<(Arc<OpenRecord>, Arc<Seated>)>,
-    /// A sweep's lists of the record not answered yet.
+    /// The record's lists and changes not answered yet.
     asks: meridian_changes::as_read::Asks,
     /// What was said of each range a changed count leaves where it is
     /// ([`Self::left_where_it_is`]).
@@ -272,7 +273,7 @@ impl Mover {
         to_database: u32,
         asked: &Asked,
     ) -> Result<Option<Through>> {
-        let Some((open, seated)) = &self.record else {
+        let Some((_, seated)) = &self.record else {
             if self.refuses {
                 return Err(StoreError::FailedPrecondition {
                     field: "partition",
@@ -289,7 +290,7 @@ impl Mover {
             store: "lake".into(),
             item: partition.to_string(),
         };
-        // INTERIM(v32): a control database that takes a session and never answers still holds, for as long as its server keeps the session, each change of an item's row (`assignment::set`: a move's intent, switch and abort, a dataset placed, a split), a move's with every move behind it, and what a change whose answer was lost is answered has no rule there; beside them, a plugin's last trades in a dataset never written look at the record once for each subject and window (`latest_recorded`), and a commit whose answer was lost is never taken into the writer's memory; ended by rows PR 1c, a rule for a change's lost answer and then a bound, one look a call, and a row found recorded taken into memory
+        // INTERIM(v32): a plugin's last trades in a dataset never written look at the record once for each subject and window (`latest_recorded`), and a commit whose answer was lost is never taken into the writer's memory; ended by rows PR 1c, one look a call, and a row found recorded taken into memory
         let (above, read) = self.recorded_now(partition, |client, item| {
             let above = crate::postgres::split::owed_above(client, &item.item)?;
             Ok((above, assignment::now(client, item)?))
@@ -353,7 +354,7 @@ impl Mover {
             to,
             why,
         };
-        assignment::set(&**open, &item, &intent, &mover).map_err(not_set)?;
+        self.set(&item, &intent, &mover).map_err(not_set)?;
         Ok(Some(Through::Intended(Intended {
             item,
             moving: Assigned {
@@ -400,13 +401,13 @@ impl Mover {
         intended: &Intended,
         closed_sequence: u64,
     ) -> std::result::Result<meridian_changes::token::Token, String> {
-        let (open, seated) = self.record.as_ref().expect("intended through the record");
+        let (_, seated) = self.record.as_ref().expect("intended through the record");
         let switch = Change::Switch {
             read: intended.moving.clone(),
             kind: assignment::Moved::Partition,
             closed_sequence,
         };
-        assignment::set(&**open, &intended.item, &switch, &Self::seated(seated)?)
+        self.set(&intended.item, &switch, &Self::seated(seated)?)
             .map_err(|failed| failed.to_string())
     }
 
@@ -417,19 +418,19 @@ impl Mover {
     /// the row stays `moving`, for the mover or the next holder of its seat
     /// to undo from the record (Crashes); said.
     fn abort_record(&self, intended: &Intended) {
-        let (open, seated) = self.record.as_ref().expect("intended through the record");
+        let (_, seated) = self.record.as_ref().expect("intended through the record");
         let abort = Change::Abort {
             read: intended.moving.clone(),
         };
         let aborted = Self::seated(seated).and_then(|mover| {
-            let Err(refused) = assignment::set(&**open, &intended.item, &abort, &mover) else {
+            let Err(refused) = self.set(&intended.item, &abort, &mover) else {
                 return Ok(());
             };
             let read = match self.assigned_now(&intended.item.item) {
                 Ok(Some(row)) if intended.moving.only_taken_since(&row) => row,
                 _ => return Err(refused.to_string()),
             };
-            assignment::set(&**open, &intended.item, &Change::Abort { read }, &mover)
+            self.set(&intended.item, &Change::Abort { read }, &mover)
                 .map(|_| ())
                 .map_err(|failed| failed.to_string())
         });
@@ -655,7 +656,7 @@ impl Mover {
         (target, to_database): (u32, u32),
         taken: bool,
     ) -> Result<Option<Ended>> {
-        let (open, seated) = self.record.as_ref().expect("moves through the record");
+        let (_, seated) = self.record.as_ref().expect("moves through the record");
         let item = Item {
             store: "lake".into(),
             item: partition.to_string(),
@@ -673,7 +674,7 @@ impl Mover {
         if !tip.let_go {
             let mover = Self::seated(seated).map_err(StoreError::Unavailable)?;
             let abort = Change::Abort { read: read.clone() };
-            assignment::set(&**open, &item, &abort, &mover).map_err(not_set)?;
+            self.set(&item, &abort, &mover).map_err(not_set)?;
             if !Arc::ptr_eq(source, to) {
                 self.let_go_aborted(source, to, partition);
             }

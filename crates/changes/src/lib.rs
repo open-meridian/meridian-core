@@ -44,6 +44,7 @@ pub mod assignment;
 pub mod back_open;
 pub mod busy;
 pub mod captured;
+mod changed;
 #[cfg(feature = "scratch")]
 pub mod conformance;
 pub mod databases;
