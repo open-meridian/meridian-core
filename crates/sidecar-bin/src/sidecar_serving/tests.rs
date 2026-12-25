@@ -79,6 +79,8 @@ struct Buses {
     made: Mutex<Vec<Arc<Bus>>>,
     /// Each take's holder and reason (`TakeoverReason`).
     takes: Arc<Mutex<Vec<(String, i32)>>>,
+    /// The making whose serving each ask for the owner map came on.
+    maps: Arc<Mutex<Vec<usize>>>,
     /// The next this many makings never end, as a broker that does not
     /// answer.
     hang: AtomicU32,
@@ -130,6 +132,11 @@ fn make(buses: &Arc<Buses>) -> MakeBus {
                     }
                     .encode_to_vec(),
                 ))
+            });
+            let (maps, serving) = (Arc::clone(&buses.maps), buses.made.lock().unwrap().len());
+            bus.serve(meridian_bus::routing::READ_OWNER_MAP, move |_| {
+                maps.lock().unwrap().push(serving);
+                Err("no owner map here".into())
             });
             buses.made.lock().unwrap().push(Arc::clone(&bus));
             Ok(bus)
@@ -256,6 +263,8 @@ fn a_shard_s_serving_ends_whole_and_the_next_serves_afresh() {
         assert!(first.publish(READ, "t", Vec::new(), None, None).is_ok());
         let mut connection = plugin(pod.surface).await;
         assert!(!closed(&mut connection).await);
+        let asked = |serving| pod.buses.maps.lock().unwrap().contains(&serving);
+        assert!(within!(5.0, asked(0)), "no owner map was asked for");
 
         // A store refuses a write as fenced: that serving ends.
         meridian_sidecar::shards::say_fenced("a test's refusal");
@@ -287,6 +296,7 @@ fn a_shard_s_serving_ends_whole_and_the_next_serves_afresh() {
             "the fence heard before ended the next serving"
         );
         assert!(!pod.ended.is_finished());
+        assert!(within!(5.0, asked(1)), "the next asked for no owner map");
         let second = pod.buses.made(1);
         assert!(second.publish(READ, "t", Vec::new(), None, None).is_ok());
 

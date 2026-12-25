@@ -207,6 +207,10 @@ fn run() -> Result<(), String> {
         // Its working budget (stage M), less the hot layer's bound.
         meridian_member::install_budget("instrument", bound as u64)?;
         let bus = bus_from_env(&instance_id).await?;
+        // The owners of what it asks a store for, read in the control
+        // database by its own login (M5 5.1), a reader member's too; no
+        // request is routed by it yet.
+        let _owners = meridian_member::owner_map::follow_on_the_record("instrument")?;
         // A reader member (contract v30, stage B): records by ID, what each
         // became and their history, never writing or asking the platform.
         if member.is_reader() {

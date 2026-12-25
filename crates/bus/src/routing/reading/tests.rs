@@ -22,6 +22,8 @@ struct Conductor {
     last: Mutex<ReadOwnerMapReply>,
     /// How long each answer takes.
     takes: Mutex<Duration>,
+    /// The connections the asker's client has made.
+    connections: Mutex<u64>,
     /// Requests being answered now, and the most there ever were.
     now: Mutex<(u32, u32)>,
 }
@@ -68,6 +70,12 @@ impl Conductor {
 struct Over(Arc<Conductor>);
 
 impl Backend for Over {
+    fn refused(&self, _: &str) -> crate::Refusals {
+        crate::Refusals {
+            connection: *self.0.connections.lock().unwrap(),
+            ..Default::default()
+        }
+    }
     fn publish(&self, _: &str, _: Envelope) -> Result<u64, BusError> {
         Ok(0)
     }
@@ -728,9 +736,10 @@ async fn a_higher_generation_seen_a_scope_or_a_reconnect_reads_at_once() {
         [(5, 1), (2, 7)],
         "with the position held"
     );
-    reader.read_now();
+    *conductor.connections.lock().unwrap() += 1;
+    meridian_clock::wait(RECONNECT_SEEN_WITHIN).await;
     settle().await;
-    assert_eq!(conductor.asked(), [(2, 7)]);
+    assert_eq!(conductor.asked(), [(2, 7)], "once for the connection made");
     reader.scope_changed();
     settle().await;
     assert_eq!(conductor.asked(), [(0, 0)]);

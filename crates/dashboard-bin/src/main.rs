@@ -466,6 +466,9 @@ fn run() -> Result<(), String> {
     meridian_member::serve_metrics();
     on_runtime(async {
         let bus = bus_from_env(&instance_id).await?;
+        // The owners of what it asks a store for (M5 5.1); no request is
+        // routed by it yet.
+        let _owners = meridian_member::owner_map::follow("dashboard", &bus);
         let records = Arc::new(RecordsCache::default());
         let sessions = Arc::new(sessions);
         let delegations = Arc::new(

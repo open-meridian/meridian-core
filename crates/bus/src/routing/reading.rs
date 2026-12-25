@@ -56,6 +56,10 @@ const WHOLE_EVERY: Duration = Duration::from_secs(300);
 /// together do not find the conductor's connections all taken.
 const FIRST_WITHIN: Duration = Duration::from_secs(1);
 
+/// How often the count of the connections made to the broker is looked at:
+/// the client's own, in this process.
+const RECONNECT_SEEN_WITHIN: Duration = Duration::from_secs(1);
+
 /// How long a read that was not answered waits, where its refusal says no
 /// longer.
 const ASK_AGAIN: Duration = Duration::from_secs(2);
@@ -296,18 +300,31 @@ impl OwnerMapReader {
         self.wanted.notify_one();
     }
 
-    /// Read at once rather than at the timer: after a reconnect.
-    pub fn read_now(&self) {
-        self.wanted.notify_one();
+    /// The connection to the broker the map is asked over, by the client's
+    /// count of those it made; none of the record's, each ask its own.
+    fn connection(&self) -> u64 {
+        match &self.source {
+            Source::Conductor(bus) => bus.refused(READ_OWNER_MAP).connection,
+            Source::Record(_) => 0,
+        }
+    }
+
+    /// Once the connection is another than `last`.
+    async fn reconnected(&self, last: u64) {
+        while self.connection() == last {
+            meridian_clock::wait(RECONNECT_SEEN_WITHIN).await;
+        }
     }
 
     /// Read the map for as long as the process runs: within
-    /// [`FIRST_WITHIN`], then on the timer, when told to, and when an entry
-    /// names a generation above the one read.
+    /// [`FIRST_WITHIN`], then on the timer, on a change of scope, when the
+    /// connection to the broker was made again, and when an entry names a
+    /// generation above the one read.
     pub async fn follow(&self) {
         meridian_clock::wait(drawn(Duration::ZERO, FIRST_WITHIN)).await;
         let mut said = String::new();
         loop {
+            let connection = self.connection();
             let wait = match self.read().await {
                 Ok(()) => {
                     said.clear();
@@ -325,6 +342,7 @@ impl OwnerMapReader {
             tokio::select! {
                 () = meridian_clock::wait(wait) => {}
                 () = self.wanted.notified() => {}
+                () = self.reconnected(connection) => {}
                 () = self.map.ahead.notified() => {}
             }
         }

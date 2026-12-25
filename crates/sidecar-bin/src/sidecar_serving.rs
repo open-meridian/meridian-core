@@ -283,6 +283,10 @@ pub async fn serve<L: Leases + 'static>(
         tracing::info!("live: the development endpoint is on");
     }
 
+    // The owners of what its plugin's requests are for (M5 5.1): read on a
+    // timer for as long as this serving runs. No request is routed by it yet.
+    let _owners = meridian_sidecar::owner_map::follow(&sidecar);
+
     tracing::info!(instance_id, %listening, "the sidecar is serving");
 
     // What it knows of its plugin, for the conductor and the dashboard

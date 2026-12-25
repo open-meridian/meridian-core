@@ -82,3 +82,43 @@ async fn a_silent_record_is_given_up_in_5_s_and_holds_one_session() {
     assert_eq!(map.read_position(), None);
     assert_eq!(map.owner("lake", "control", false).unwrap().segment, "g0");
 }
+
+/// A component's map is asked of the conductor over the bus from its start,
+/// for as long as it runs: held within a second, and asked for again.
+#[tokio::test(start_paused = true)]
+async fn a_components_map_is_followed_over_the_bus() {
+    use meridian_domain::v1::{ReadOwnerMapReply, StoreShape};
+    use prost::Message as _;
+    let bus = Arc::new(meridian_bus::Bus::single(
+        "analytics-1",
+        Arc::new(meridian_bus::MemoryBackend::new()),
+        Arc::new(meridian_clock::ManualClock::at(1)),
+    ));
+    let asked = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let asks = Arc::clone(&asked);
+    bus.serve(meridian_bus::routing::READ_OWNER_MAP, move |_| {
+        asks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let reply = ReadOwnerMapReply {
+            map_position: 5,
+            generation: 1,
+            shapes: vec![StoreShape {
+                store: "lake".into(),
+                shape_number: 1,
+            }],
+            ..Default::default()
+        };
+        Ok((
+            "meridian.v1.ReadOwnerMapReply".into(),
+            reply.encode_to_vec(),
+        ))
+    });
+    let map = follow("analytics", &bus);
+    meridian_clock::wait(Duration::from_millis(1_100)).await;
+    assert!(map.read_position().is_some(), "read at its start");
+    let first = asked.load(std::sync::atomic::Ordering::SeqCst);
+    meridian_clock::wait(Duration::from_secs(11)).await;
+    assert!(
+        asked.load(std::sync::atomic::Ordering::SeqCst) > first,
+        "and on the timer"
+    );
+}

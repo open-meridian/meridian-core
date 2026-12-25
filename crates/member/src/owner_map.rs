@@ -1,9 +1,9 @@
-//! A member's reader of the owner map (M5 5.1): one with a login to the
-//! control database, readers among them, asks the record there, and never
-//! the conductor.
+//! The owner map a component of the deployment's holds (M5 5.1), read for as
+//! long as it runs: of the conductor over the bus; or by a member with a
+//! login to the control database, readers among them, of the record there.
 //!
-//! Each ask is a session of its own, off the runtime, as every other of a
-//! member's on the record is. It is given up after
+//! Each ask of the record is a session of its own, off the runtime, as every
+//! other of a member's on it is. It is given up after
 //! [`meridian_changes::DATABASE_GIVE_UP`] (M2 6.1), connecting included,
 //! and one under way is never followed by another: a database that takes
 //! what it is sent and answers nothing holds one thread and one session,
@@ -15,12 +15,48 @@ use std::sync::Arc;
 
 use meridian_bus::routed::component_stores;
 use meridian_bus::routing::{OwnerMap, OwnerMapReader};
+use meridian_bus::Bus;
 use meridian_changes::generation::Unread;
 use meridian_changes::owner_map::{request, Deadline, NotRead};
 use meridian_changes::{seat, DATABASE_GIVE_UP};
 use meridian_domain::v1::{ReadOwnerMapReply, ReadOwnerMapRequest};
 
-use crate::record::Opening;
+use crate::record::{opening, Opening, URL_VAR};
+
+/// The map of `component`, which asks the conductor over `bus`; the
+/// conductor's own ask is answered in its process. What a component may see
+/// never changes while it runs: every item of the stores its requests are
+/// routed to.
+pub fn follow(component: &str, bus: &Arc<Bus>) -> Arc<OwnerMap> {
+    let map = Arc::new(OwnerMap::new());
+    let needs: Vec<String> = component_stores(component)
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let needs = Box::new(move || needs.clone());
+    keep_reading(OwnerMapReader::new(
+        Arc::clone(bus),
+        Arc::clone(&map),
+        needs,
+    ));
+    map
+}
+
+/// The map of `component`, a store whose members have a login to the control
+/// database at [`URL_VAR`]. None where that is unset, and there is no
+/// record.
+pub fn follow_on_the_record(component: &str) -> Result<Option<Arc<OwnerMap>>, String> {
+    let Some(url) = crate::var(URL_VAR) else {
+        return Ok(None);
+    };
+    let map = Arc::new(OwnerMap::new());
+    keep_reading(on_the_record(component, opening(&url)?, Arc::clone(&map)));
+    Ok(Some(map))
+}
+
+fn keep_reading(reader: OwnerMapReader) {
+    crate::background(async move { reader.follow().await });
+}
 
 /// The reader of `map` for `component`, through sessions `open` makes,
 /// needing the stores its requests are routed to. It only reads, so its

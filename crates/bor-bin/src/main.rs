@@ -315,6 +315,10 @@ fn run() -> Result<(), String> {
         // Its requests' sender segment is its component's name: the runtime's
         // credential is shared by four (M5 4.1; Q2, condition 1).
         bus.send_as("bor")?;
+        // The owners of what it asks a store for, read in the control
+        // database by its own login (M5 5.1), a reader member's too; no
+        // request is routed by it yet.
+        let _owners = meridian_member::owner_map::follow_on_the_record("bor")?;
         // The revision this member runs, said in the book's database 0 for
         // as long as it runs, whatever its mode (step 3d; `book_member`,
         // ruled 2026-11-15): what the control group's sweep waits on before

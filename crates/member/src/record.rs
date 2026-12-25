@@ -31,6 +31,16 @@ pub type Open = dyn Fn() -> Result<postgres::Client, String> + Send + Sync;
 /// record's rows on ([`Seats::session_by_type`]).
 pub type Opening = dyn Fn() -> Result<postgres::Client, Unread> + Send + Sync;
 
+/// How a process opens its sessions on the record at `url`: by a store's own
+/// database configuration, as its component's login.
+pub(crate) fn opening(url: &str) -> Result<Arc<Opening>, String> {
+    let config = meridian_changes::database_config(url)
+        .map_err(|failed| format!("the record's database URL: {failed}"))?;
+    let tls = meridian_changes::tls::database_tls()
+        .map_err(|failed| format!("the record's database TLS: {failed}"))?;
+    Ok(Arc::new(move || crate::floor::opened(&config, tls.clone())))
+}
+
 /// A member's seat, and the record it takes it through. Every session its
 /// take path opens is looked at first ([`crate::floor::Look`], M2 6.4):
 /// no `Seats` is made without the look -- [`Self::from_env`] makes the
@@ -94,17 +104,14 @@ impl Seats {
             crate::floor::Look::waiting()
         };
         let groups = meridian_changes::groups::Groups::from_env()?;
-        let config = meridian_changes::database_config(&url)
-            .map_err(|failed| format!("the record's database URL: {failed}"))?;
-        let tls = meridian_changes::tls::database_tls()
-            .map_err(|failed| format!("the record's database TLS: {failed}"))?;
+        let open = opening(&url)?;
         Ok(Some(Self {
             seat: Seat {
                 store: component.to_string(),
                 writer_group: groups.mine(),
                 writer_groups: groups.count(),
             },
-            open: Arc::new(move || crate::floor::opened(&config, tls.clone())),
+            open,
             look: Arc::new(look),
             taken: Arc::default(),
             first: Arc::default(),
