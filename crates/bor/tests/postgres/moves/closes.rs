@@ -390,6 +390,11 @@ fn mover_by(moved: &MovedAcross, holder: &str) -> Mover {
 }
 
 impl MovedAcross {
+    /// Database `d`'s address.
+    pub(super) fn url(&self, d: usize) -> &str {
+        &self.urls[d]
+    }
+
     pub(super) fn open_asked(
         &self,
     ) -> (Arc<PostgresStore>, meridian_bor::store::Result<Option<u64>>) {

@@ -1026,17 +1026,28 @@ impl Mover {
         Ok(named.is_none_or(|named| named as usize == d))
     }
 
-    /// The group that owns `partition` now, as its source database's head
-    /// names it.
+    /// The group that owns `partition` now, as its row in the record names
+    /// it (M2 2.3): no head is asked, an old one of an earlier move's among
+    /// them. The record not answering is refused, to be asked again. No row,
+    /// or no record: as its head in its owner's home names it.
     fn owner_now(&self, partition: &str) -> Result<u32> {
+        let row = self.assigned_now(partition)?;
         let guess = self.groups.owner(partition);
-        let tip = self.database_of(guess).tip(partition)?;
-        let named = tip.and_then(|tip| tip.writer_group);
-        if let Some(group) = named.filter(|group| *group < self.groups.count()) {
-            self.groups.assign(partition, Some(group));
-            return Ok(group);
+        let named = match &row {
+            Some(row) => Some(row.writer_group),
+            None => {
+                let tip = self.database_of(guess).tip(partition)?;
+                tip.and_then(|tip| tip.writer_group)
+            }
+        };
+        let Some(group) = named.filter(|group| *group < self.groups.count()) else {
+            return Ok(guess);
+        };
+        match row {
+            Some(row) => self.groups.place(partition, group, row.database),
+            None => self.groups.assign(partition, Some(group)),
         }
-        Ok(guess)
+        Ok(group)
     }
 
     /// The move's request checked (fixtures/book/move-book-partition.yaml):

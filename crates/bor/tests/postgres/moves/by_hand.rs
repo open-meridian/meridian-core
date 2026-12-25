@@ -101,3 +101,61 @@ async fn moved_by_hand_from(databases: usize, database: u32) {
     assert_eq!(held.first().map(|entry| entry.0), Some(1), "{held:?}");
     blocking(move || drop((mover, store, h)));
 }
+
+/// Moved to group 1 in database 1, its old head in database 0 back open and
+/// naming group 0 (the let-go lost by a failover), and this member's view
+/// from before the move: the group a move by hand is asked against is the
+/// one the record's row names. The record silent, it is refused to be asked
+/// again, by a check and never by what the view or a head says.
+#[test]
+fn a_move_by_hand_goes_by_the_group_the_record_names_and_not_an_old_heads() {
+    let moved = closes::moved_across("byhandgroup", 2);
+    let partition = moved.partition.clone();
+    postgres::Client::connect(moved.url(0), postgres::NoTls)
+        .unwrap()
+        .execute(
+            "UPDATE book_partition_head SET writer_group = 0, state = 'open' WHERE partition = $1",
+            &[&partition],
+        )
+        .unwrap();
+    let groups = moved.stores[0].groups();
+    let ask = |mover: &Mover, target_group: u32| {
+        // The view as it was before the move, at each ask.
+        groups.assign(&partition, Some(0));
+        mover.check(&MoveBookPartitionRequest {
+            partition: partition.clone(),
+            target_group,
+            reason: "a test".into(),
+        })
+    };
+    let seat = taken_by(&moved.record, "bor-0-again");
+    let mover = mover_over(moved.stores.clone(), groups, &moved.record, seat.clone());
+    match ask(&mover, 1) {
+        Err(meridian_bor::store::StoreError::Malformed { words, .. }) => {
+            assert_eq!(words, format!("writer group 1 owns {partition} already"))
+        }
+        other => panic!("asked of the group that owns it: {other:?}"),
+    }
+    assert_eq!(ask(&mover, 0).expect("the record's group"), 1);
+    assert_eq!(
+        (groups.owner(&partition), groups.database(&partition)),
+        (1, Some(1))
+    );
+    let silent = Mover::new(
+        moved.stores.clone(),
+        groups,
+        Settings::default(),
+        Arc::new(meridian_clock::SystemClock),
+    )
+    .through_record(Arc::new(|| Err("no route to host".into())), fixed(seat));
+    for target in [0, 1] {
+        let refused = ask(&silent, target);
+        assert!(
+            matches!(
+                refused,
+                Err(meridian_bor::store::StoreError::Unavailable(_))
+            ),
+            "{refused:?}"
+        );
+    }
+}
