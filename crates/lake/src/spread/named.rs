@@ -11,7 +11,7 @@ use std::sync::Arc;
 use meridian_changes::assignment::Assigned;
 
 use super::{Answered, Routed, Spread, LAKE};
-use crate::postgres::PostgresStore;
+use crate::postgres::{PostgresStore, Standing};
 use crate::row::{DataType, Observation};
 use crate::store::{Result, Store, StoreError};
 
@@ -33,6 +33,35 @@ pub(super) fn no_row_of(item: &str, named: u32) -> StoreError {
         "range {item} is in database {named} by the ownership record, which holds no row of it: \
          its copy there is not made yet, or was lost with the database: ask again"
     ))
+}
+
+/// Whether the database whose rows of a dataset are `rows` holds the whole
+/// of `partition`, split since: its row, and rows of ranges covering it. The
+/// database it was split in keeps a row of each; a move of one takes that
+/// range's row and its part of `partition`'s rows to another.
+fn holds_every_part(rows: &[Standing], partition: &str) -> bool {
+    let (_, lo, hi) = crate::range::parse(partition);
+    let parts = rows
+        .iter()
+        .filter(|row| row.partition != partition)
+        .map(|row| crate::range::parse(&row.partition))
+        .filter(|(_, from, to)| lo <= *from && *to <= hi)
+        .map(|(_, from, to)| (from, to));
+    rows.iter().any(|row| row.partition == partition) && covered(parts, (lo, hi))
+}
+
+/// Whether `ranges` leave no hash of `lo` to `hi` out.
+pub(super) fn covered(ranges: impl Iterator<Item = (u16, u16)>, (lo, hi): (u16, u16)) -> bool {
+    let mut ranges: Vec<_> = ranges.collect();
+    ranges.sort_unstable();
+    let next = ranges.into_iter().fold(u32::from(lo), |next, (from, to)| {
+        if u32::from(from) <= next {
+            next.max(u32::from(to) + 1)
+        } else {
+            next
+        }
+    });
+    next > u32::from(hi)
 }
 
 impl Answered {
@@ -154,11 +183,12 @@ impl Spread {
     /// by the record, does not name it, never by asking every database (DL
     /// 2026-12-25 00:19, 2): a dataset the record holds nothing of, its
     /// owner's home, which answers it empty, as any read of it; one split,
-    /// a database the record names for its ranges, the first that holds its
-    /// closed row where they are in several; and a range of an item the
-    /// record does not hold as split yet, the map `fresh`, that item's.
-    /// None where the map is not fresh and does not cover it; refused where
-    /// it is.
+    /// a database the record names for its ranges, or where they are in
+    /// several the first that holds all of its rows
+    /// ([`holds_every_part`]), its owner's home asked last; and a range of
+    /// an item the record does not hold as split yet, the map `fresh`, that
+    /// item's. None where the map is not fresh and does not find it; refused
+    /// where it is.
     fn unnamed(
         &self,
         partition: &str,
@@ -181,16 +211,32 @@ impl Spread {
                 "range {partition} is in no item the ownership record holds of {of}: ask again"
             )));
         }
-        for d in databases.iter().filter(|_| databases.len() > 1) {
-            let tip = self
-                .database(*d)
-                .range_tip(partition)
-                .map_err(|failed| crate::postgres::whereabouts_unread(partition, *d, &failed))?;
-            if tip.is_some() {
-                return Ok(Some(self.database(*d)));
+        if databases.len() < 2 {
+            return Ok(databases.first().map(|d| self.database(*d)));
+        }
+        // Split, its ranges in several: a move of one copied `partition`'s
+        // closed row with that range's rows of it alone. Whole where every
+        // part of it was, and where none of these is, at its owner's home.
+        let owner = self.groups.owner_by(partition, of);
+        let home = meridian_changes::databases::of_group(owner, self.count());
+        let elsewhere = (!databases.contains(&home)).then_some(home);
+        for d in databases.into_iter().chain(elsewhere) {
+            let rows = self
+                .database(d)
+                .standing_of(of, false)
+                .map_err(|failed| crate::postgres::whereabouts_unread(partition, d, &failed))?;
+            if holds_every_part(&rows, partition) {
+                return Ok(Some(self.database(d)));
             }
         }
-        Ok(databases.first().map(|d| self.database(*d)))
+        if !fresh {
+            return Ok(None);
+        }
+        Err(StoreError::Unavailable(format!(
+            "range {partition} was split and its ranges are in several databases: none the \
+             ownership record names for them, nor its writer group's own, holds all of its rows: \
+             ask again"
+        )))
     }
 
     /// Each database's counts, a dataset's summed across them (step 3d):

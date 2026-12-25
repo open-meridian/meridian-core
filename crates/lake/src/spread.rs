@@ -176,27 +176,14 @@ impl Answered {
     /// of it, each open and written in one of them, once ([`Self::whole`]):
     /// a move's pointer at its target is not, its rows' last place unread.
     fn all_of(&self, dataset: &str) -> bool {
-        let mut open: Vec<(u32, u32)> = self
-            .0
-            .borrow()
+        let rows = self.0.borrow();
+        let open = rows
             .iter()
             .filter(|row| row.written && row.served && !row.closed)
             .map(|row| crate::range::parse(&row.partition))
             .filter(|(of, ..)| *of == dataset)
-            .map(|(_, lo, hi)| (u32::from(lo), u32::from(hi)))
-            .collect();
-        open.sort_unstable();
-        let next = open.into_iter().fold(
-            0,
-            |next, (lo, hi)| {
-                if lo <= next {
-                    next.max(hi + 1)
-                } else {
-                    next
-                }
-            },
-        );
-        next > u32::from(crate::range::TOP) && self.whole().is_ok()
+            .map(|(_, lo, hi)| (lo, hi));
+        named::covered(open, (0, crate::range::TOP)) && self.whole().is_ok()
     }
 
     /// Whether the databases read answered each range once: every range

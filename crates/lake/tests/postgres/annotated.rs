@@ -18,7 +18,12 @@ use meridian_lake::store::Assessment;
 /// `open` reaches, each session's statements bounded, so a database whose heads are locked
 /// answers nothing.
 fn zero_of(urls: &[Scratch], open: Arc<OpenRecord>) -> Spread {
-    let groups = Groups::new(0, 3).unwrap();
+    zero_among(urls, 3, open)
+}
+
+/// [`zero_of`] where the member counts `groups` writer groups.
+fn zero_among(urls: &[Scratch], groups: u32, open: Arc<OpenRecord>) -> Spread {
+    let groups = Groups::new(0, groups).unwrap();
     let stores: Vec<Arc<PostgresStore>> = urls
         .iter()
         .enumerate()
@@ -120,23 +125,34 @@ fn another_groups_dataset_is_annotated_beside_a_silent_database_that_holds_none_
 /// `dataset`, group 2's in database 1 at `url`, split there and in the
 /// record.
 fn split_in(url: &Scratch, record: &Scratch, dataset: &str) {
-    let two = two_in(url, 1);
-    two.split_partition(dataset, "admin-1", "two halves", 1_100)
+    two_in(url, 1)
+        .split_partition(dataset, "admin-1", "two halves", 1_100)
         .expect("split");
+    halves_recorded(record, dataset, [(2, 1), (2, 1)]);
+}
+
+/// `dataset`'s halves, the lower first.
+fn halves(dataset: &str) -> [String; 2] {
+    let (lower, upper) = meridian_lake::range::halves(0, u16::MAX).unwrap();
+    [lower, upper].map(|(lo, hi)| meridian_lake::range::id(dataset, lo, hi))
+}
+
+/// `dataset` split in the record: a row for each half, the lower first, at
+/// its writer group and database in `held`, and none for the dataset.
+fn halves_recorded(record: &Scratch, dataset: &str, held: [(u32, u32); 2]) {
     let mut client = postgres::Client::connect(record, postgres::NoTls).unwrap();
     client
         .execute(
-            "DELETE FROM ownership_assignment WHERE item = $1",
+            "DELETE FROM ownership_assignment WHERE starts_with(item, $1)",
             &[&dataset],
         )
         .unwrap();
-    let ((lo, mid), (next, hi)) = meridian_lake::range::halves(0, u16::MAX).unwrap();
-    for (lo, hi) in [(lo, mid), (next, hi)] {
+    for (half, (group, database)) in halves(dataset).into_iter().zip(held) {
         let half = assignment::Item {
             store: "lake".into(),
-            item: meridian_lake::range::id(dataset, lo, hi),
+            item: half,
         };
-        assignment::seed(&mut client, &half, 2, 1, 1).unwrap();
+        assignment::seed(&mut client, &half, group, database, 1).unwrap();
     }
 }
 
@@ -213,4 +229,103 @@ fn a_count_with_an_item_placed_past_this_members_databases_is_refused() {
             "{what}: {refused}"
         );
     }
+}
+
+/// How many changes of `partition` `member` reads from its log's start.
+fn logged(member: &Spread, partition: &str) -> Result<usize, String> {
+    let page = member.read_changes(partition, 0, 1 << 20);
+    page.map(|page| page.changes.len())
+        .map_err(|failed| format!("{failed:?}"))
+}
+
+/// A dataset split in database 2, its halves moved to others, as before
+/// such a move was refused: each move copied the dataset's closed row with
+/// the rows of its own half alone. The dataset's log is read where it is
+/// whole: in a database the record names for a half of it, or, where both
+/// halves left, its owner's home. Never a half of it as if it were all.
+#[test]
+fn a_split_datasets_log_is_read_whole_where_its_halves_are_in_several_databases() {
+    let (urls, _stores, dataset, record) = three_databases("annotated-log");
+    let two = two_in(&urls[2], 2);
+    two.adopt().unwrap();
+    let (low, high) = halves_of("annotated-log");
+    let rows = vec![
+        trade(&dataset, "l", &low, 11),
+        trade(&dataset, "h", &high, 12),
+    ];
+    two.record(&dataset, rows, 1_050).expect("written");
+    two.split_partition(&dataset, "admin-1", "two halves", 1_100)
+        .expect("split");
+    for (d, half) in halves(&dataset).iter().enumerate() {
+        two_in(&urls[d], d as u32)
+            .copy_range_from(&two, half, 0)
+            .expect("copied");
+    }
+    halves_recorded(&record, &dataset, [(0, 0), (2, 2)]);
+    let one_left = zero_of(&urls, opener(&record));
+    assert_eq!(logged(&one_left, &dataset), Ok(3), "a half still there");
+    halves_recorded(&record, &dataset, [(0, 0), (1, 1)]);
+    let both_left = zero_of(&urls, opener(&record));
+    assert_eq!(logged(&both_left, &dataset), Ok(3), "read at home");
+    let silent = silenced(&urls[2]);
+    let refused = logged(&both_left, &dataset).expect_err("home is silent");
+    assert!(refused.contains("database 2"), "{refused}");
+    drop(silent);
+}
+
+/// Split in its database and not in the record yet: a half is read where
+/// the record places the dataset.
+#[test]
+fn a_range_the_record_does_not_hold_as_split_yet_is_read_where_its_dataset_is() {
+    let (urls, dataset, record) = held_in_one("annotated-owed");
+    let two = two_in(&urls[1], 1);
+    two.split_partition(&dataset, "admin-1", "two halves", 1_100)
+        .expect("split");
+    let (low, _) = halves_of("annotated-owed");
+    two.record(&dataset, vec![trade(&dataset, "l", &low, 11)], 1_200)
+        .expect("written in the half");
+    let zero = zero_of(&urls, opener(&record));
+    let silent = silenced(&urls[2]);
+    let [lower, _] = halves(&dataset);
+    assert_eq!(zero.lowest_kept(&lower).expect("read there"), Some(2));
+    drop(silent);
+}
+
+/// The count of writer groups lowered past the group that holds a split
+/// dataset's half, and that half raised by the group the count places it
+/// in: its head is above the token the record holds, so nothing is copied
+/// beside it, and the refusal says the way back. Copied once the record is
+/// at the head.
+#[test]
+fn an_annotation_waits_where_a_half_is_raised_past_a_lowered_count() {
+    let (urls, dataset, record) = held_in_one("annotated-lowered");
+    split_in(&urls[1], &record, &dataset);
+    let zero = zero_among(&urls, 2, opener(&record));
+    zero.assess(&[assessed(&dataset, 7)]).expect("kept");
+    assert_eq!(kept(&urls[1], &dataset), [7], "not raised yet");
+    let [lower, _] = halves(&dataset);
+    let raised: i64 = postgres::Client::connect(&urls[1], postgres::NoTls)
+        .unwrap()
+        .query_one(
+            "UPDATE lake_partition SET epoch = epoch + 1 WHERE dataset = $1 RETURNING epoch",
+            &[&lower],
+        )
+        .unwrap()
+        .get(0);
+    zero.assess(&[assessed(&dataset, 8)]).expect("kept");
+    let refused = zero.reconcile().expect_err("above its token").to_string();
+    assert!(refused.contains("is above the token"), "{refused}");
+    assert!(refused.contains("writerGroups to 3 or more"), "{refused}");
+    assert_eq!(kept(&urls[1], &dataset), [7], "beside no head it is not at");
+    // As an upgrade's migrate seeds it.
+    let half = assignment::Item {
+        store: "lake".into(),
+        item: lower,
+    };
+    let mut client = postgres::Client::connect(&record, postgres::NoTls).unwrap();
+    assignment::seed(&mut client, &half, 2, 1, raised).unwrap();
+    zero_among(&urls, 2, opener(&record))
+        .reconcile()
+        .expect("the record is at the head");
+    assert_eq!(kept(&urls[1], &dataset), [7, 8]);
 }
