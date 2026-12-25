@@ -698,3 +698,23 @@ async fn a_later_page_as_of_a_named_time_keeps_its_first_pages_place() {
     let (second, at, _) = caught_up(&h, 0, (NOW + 1, 1, &cursor));
     assert_eq!((second, at), (vec!["t2".to_string()], 2), "its first's");
 }
+
+/// A later page of an answer a read replica chose says no more than the
+/// replica had reached then, though the page's own rows are the primary's:
+/// held with the answer was what the reader had applied, and a catch-up
+/// from the later page's place missed what the replica had not replayed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_page_of_a_replicas_answer_says_no_more_than_the_replica_had() {
+    let (primary, replica) = (Arc::new(MemoryStore::new()), Arc::new(MemoryStore::new()));
+    for store in [&primary, &replica] {
+        sold(store.as_ref(), &[&long("t1"), &long("t2")], NOW);
+    }
+    sold(primary.as_ref(), &["t3"], NOW);
+    let h = reading(&primary, Some(replica.clone()), 3);
+    let (first, at, cursor) = caught_up(&h, 0, (0, 1, ""));
+    assert_eq!((first, at), (vec!["t1".to_string()], 2), "the replica's");
+    let (second, at, _) = caught_up(&h, 0, (0, 1, &cursor));
+    assert_eq!((second, at), (vec!["t2".to_string()], 2), "its first's");
+    sold(replica.as_ref(), &["t3"], NOW);
+    assert_eq!(caught_up(&h, at, (0, 0, "")).0, ["t3"], "never given");
+}

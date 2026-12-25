@@ -4948,6 +4948,7 @@ impl Lake {
                         )?);
                     }
                     let mut built = self.answer_whole(&read, &against, offset, wants, &reader)?;
+                    crate::reader::answered(&mut marks.heads);
                     built.marks = marks.clone();
                     // core#67's hold is the record's (step 3b; ruling 1062's
                     // carried item 3): an answer made wholly from the hot
@@ -4984,7 +4985,6 @@ impl Lake {
             return Err("the rows this page would answer are no longer kept; read it again".into());
         };
         crate::pages::chosen(rows.iter().map(Observation::dataset))?;
-        // Where the store that answered was, before it did.
         crate::reader::answered(&mut marks.heads);
         let mut answered = read::Answered {
             rows: Vec::new(),
