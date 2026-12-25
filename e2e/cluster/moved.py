@@ -295,8 +295,9 @@ def lease_free(component, was, holder, raised, roll, ours, full):
     # Promise: a refused writer steps down and gives its Lease up, or it
     # lapses (crates/member/src/member/refused.rs, `while_writing`;
     # crates/member/src/member.rs, `let_go_stepping_down`), within the
-    # rollout's 600 s; a published copy cannot serve the newer schema
-    # (crates/member/src/lib.rs, `Wait`: never, by waiting).
+    # rollout's 600 s; a published copy refuses the newer schema and ends
+    # (`SchemaAhead`: crates/config/src/migrations.rs, made final in
+    # crates/conductor-bin/src/main.rs).
     if holder is None:
         left.append("no look of the watch's at its Lease was answered: who holds it is not known, and that is "
                     "never nobody")
@@ -348,8 +349,8 @@ def lease_free(component, was, holder, raised, roll, ours, full):
         took.append((at, member))
         if whose is None and at is not None:
             passed(roll, lease, member, at, spent)  # the look that saw this take is not a later record's
-        # Promise: the published copy cannot serve the newer schema, so a
-        # raise is a pod's on our image (crates/member/src/lib.rs, `Wait`).
+        # Promise: the published copy refuses the newer schema, so a raise
+        # is a pod's on our image (crates/config/src/migrations.rs).
         # Then: a member stamps its record after its take
         # (crates/member/src/member.rs, `taking_over`), having waited for
         # its elector twice and reached its store, and gives its Lease
