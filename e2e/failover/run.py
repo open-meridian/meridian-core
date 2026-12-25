@@ -9234,7 +9234,7 @@ def rolled_back_as_ruled(s, what, moved, seconds=600, excused=(), across=False):
     the rolled-back release's and refused by the upgraded broker, by what
     it said; nothing is restarted."""
     state, left, said = rollout.rollback_settled(NAMESPACE, RELEASE, sorted(moved), IMAGE, seconds,
-                                                 excused=list(excused), across=across)
+                                                 excused=list(excused), across=across, leased=ROLLS.stepping * across)
     but = f", but {', '.join(excused)}, not waited for" if excused else ""
     for pod, lines in sorted(said.items()):
         print("\n".join(f"    | {pod}: {line[:300]}" for line in lines.splitlines()[-12:]), flush=True)
