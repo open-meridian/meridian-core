@@ -1,0 +1,167 @@
+//! The ownership record silent as a frozen server is: it takes a session
+//! and never answers (M2 6.1; T12). What asks it for an account or a
+//! partition is refused in time, naming it, and no handler is held.
+
+use super::*;
+use meridian_bor::partition_moves::Mover;
+use meridian_bor::spread::Spread;
+use meridian_bor::store::StoreError;
+use meridian_changes::groups::Groups;
+use meridian_changes::moves::points;
+use meridian_changes::seat::CONTROL_SILENT;
+
+/// Past what a read of the record is waited for, and a slow machine's
+/// share on top.
+const READ_WITHIN: Duration = Duration::from_secs(2);
+
+/// Group 0's member over `h`'s databases, its sessions on the record made
+/// by `open`.
+fn asking(
+    h: &TwoDatabases,
+    open: impl Fn() -> Result<postgres::Client, String> + Send + Sync + 'static,
+) -> Arc<Spread> {
+    let groups = Groups::new(0, 2).unwrap();
+    let open: Arc<meridian_changes::as_read::OpenRecord> = Arc::new(open);
+    let stores: Vec<_> = h
+        .urls
+        .iter()
+        .map(|url| {
+            let store = PostgresStore::connect(url, 4).unwrap();
+            let store = store.with_groups(groups).with_partitions(8);
+            store.places_through_record(Arc::clone(&open), Arc::new(|| None));
+            Arc::new(store)
+        })
+        .collect();
+    Arc::new(Spread::new(stores, groups))
+}
+
+/// A session asked of `url`, as a member asks one.
+fn session(url: &str) -> Result<postgres::Client, String> {
+    postgres::Client::connect(url, postgres::NoTls).map_err(|failed| failed.to_string())
+}
+
+/// `ask` made of `member` on a thread of its own: refused within `bound`,
+/// naming the record.
+fn refused_in<T: std::fmt::Debug + Send + 'static>(
+    bound: Duration,
+    what: &str,
+    member: &Arc<Spread>,
+    ask: impl FnOnce(&Spread) -> Result<T, StoreError> + Send + 'static,
+) {
+    let (said, answer) = std::sync::mpsc::channel();
+    let member = Arc::clone(member);
+    std::thread::spawn(move || said.send(ask(&member)));
+    let answer = answer.recv_timeout(bound);
+    let answer = answer.unwrap_or_else(|_| panic!("{what}: held by a record that never answers"));
+    let refused = answer.expect_err(what);
+    assert!(
+        matches!(refused, StoreError::Unavailable(_)),
+        "{what}: {refused:?}"
+    );
+    assert!(
+        refused.to_string().contains(CONTROL_SILENT),
+        "{what}: {refused}"
+    );
+}
+
+/// Each read of the record for an account this member has not seen, and for
+/// a partition: refused in time. Before, each was waited for without a
+/// limit, and held its handler.
+#[test]
+fn what_asks_a_record_that_never_answers_is_refused_in_time() {
+    let h = two_databases();
+    let hangs = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = hangs.local_addr().unwrap().port();
+    let never = format!("postgres://meridian@127.0.0.1:{port}/record?sslmode=disable");
+    let member = asking(&h, move || session(&never));
+    refused_in(READ_WITHIN, "whether to place it", &member, |member| {
+        member.placement_needed("ACC-NEVER-SEEN")
+    });
+    refused_in(READ_WITHIN, "a first placement", &member, |member| {
+        member.place_first("ACC-NEVER-SEEN", "ACC-NEVER-SEEN")
+    });
+    refused_in(READ_WITHIN, "the accounts in reach", &member, |member| {
+        member.database(0).accounts_in_reach()
+    });
+    let mover = Mover::new(
+        vec![member.database(0).clone(), member.database(1).clone()],
+        Groups::new(0, 2).unwrap(),
+        meridian_changes::moves::Settings::default(),
+        Arc::new(meridian_clock::SystemClock),
+    )
+    .through_record(
+        Arc::new({
+            let never = format!("postgres://meridian@127.0.0.1:{port}/record?sslmode=disable");
+            move || session(&never)
+        }),
+        Arc::new(|| None),
+    );
+    refused_in(READ_WITHIN, "a move by hand", &member, move |_| {
+        mover.check(&meridian_domain::v1::MoveBookPartitionRequest {
+            partition: partition_of(0, 0),
+            target_group: 1,
+            reason: "a test".into(),
+        })
+    });
+    drop(hangs);
+}
+
+/// The record falls silent as it is asked to write a first placement: the
+/// placement is refused within the bound the ownership statements have, and
+/// asked again once it answers, made. Before, it was waited for without a
+/// limit.
+#[test]
+fn a_first_placement_the_record_never_answers_is_refused_and_made_when_asked_again() {
+    let h = two_databases();
+    let silence = Arc::new(Silence::before(&h.record));
+    let through = silence.through(&h.record);
+    let member = asking(&h, move || session(&through));
+    let account = "ACC-PLACE-SILENT";
+    let falls = Arc::clone(&silence);
+    points::arm(
+        "book.place.asked",
+        account,
+        Arc::new(move |_: &str| {
+            falls.falls();
+            Ok(())
+        }),
+    );
+    refused_in(
+        Duration::from_secs(7),
+        "a first placement",
+        &member,
+        move |member| member.place_first(account, account),
+    );
+    points::disarm("book.place.asked", account);
+    let record = h.record.to_string();
+    let again = asking(&h, move || session(&record));
+    let placed = again.place_first(account, account).expect("asked again");
+    assert_eq!(again.partition_of(account), Some(placed));
+}
+
+/// More first placements at once than the reads given up on may be: each
+/// hears its own answer, however slow, and none is refused for the others.
+#[test]
+fn many_first_placements_at_once_are_each_answered() {
+    let h = two_databases();
+    let member = asking(&h, || {
+        std::thread::sleep(Duration::from_millis(300));
+        Err("no route to host".into())
+    });
+    let asked: Vec<_> = (0..48)
+        .map(|n| {
+            let member = Arc::clone(&member);
+            std::thread::spawn(move || {
+                let account = format!("ACC-MANY-{n}");
+                member
+                    .place_first(&account, &account)
+                    .unwrap_err()
+                    .to_string()
+            })
+        })
+        .collect();
+    for asked in asked {
+        let heard = asked.join().unwrap();
+        assert!(heard.contains("no route to host"), "{heard}");
+    }
+}

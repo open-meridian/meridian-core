@@ -339,8 +339,11 @@ pub fn take_items(
 /// taken from nobody another took it to since -- [`NotTaken::AnotherTook`]
 /// instead, final for the member's process (M2 I5 as ruled 2026-12-20).
 /// A take refused or lost whose read after failed sets `first` where it
-/// is not set; a take won clears it. The member keeps it until its next
-/// start.
+/// is not set, and so does one refused for what time settles
+/// ([`NotTaken::NotYet`]): the member asks again then, and what it waited
+/// on settles for a newer start of the seat's writer too, which it must not
+/// depose (review rows PR 1, R5 F6). A take won clears it. The member keeps
+/// it until its next start, or its next grant of the seat's lease.
 pub fn take_items_since(
     open: &dyn Fn() -> Result<postgres::Client, String>,
     seat: &Seat,
@@ -414,7 +417,7 @@ fn taking_on(
         if moved_to_another(&read, before, holder) {
             return Err(NotTaken::AnotherTook(format!(
                 "{REFUSED} the seat {}/{} is {}@{} now; this member's take read it at epoch {} \
-                 and could not read it after: another took it since",
+                 and took nothing: another took it since",
                 seat.store,
                 seat.writer_group,
                 read.holder.as_deref().unwrap_or("none"),
@@ -484,7 +487,10 @@ fn taking_on(
                 }
             });
         }
-        Err(Take::NotYet(words)) => return Err(NotTaken::NotYet(words)),
+        Err(Take::NotYet(words)) => {
+            first.get_or_insert(read);
+            return Err(NotTaken::NotYet(words));
+        }
         Err(Take::NoRight(words)) => return Err(NotTaken::Failed(words)),
         Err(Take::NotKnown(words)) => words,
         Err(Take::Won(token)) => {

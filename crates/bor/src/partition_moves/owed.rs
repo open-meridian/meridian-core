@@ -362,6 +362,7 @@ impl Mover {
     /// another group than the row's here, as a move within one database
     /// leaves it, which waits for no other; every one where it says neither.
     fn asked_of(&self, row: &Assigned, here: usize, tip: &Tip) -> Vec<usize> {
+        // INTERIM(v32): for its last move's copy every database is asked, so one silent that has nothing to do with the partition leaves the copy unopened and held, and its writes refused, though the database it is in is healthy and holds it whole; it ends when that one answers, until PR 1c says what is asked before an open (M2 6.2; the review of how PR 1b places, finding 4)
         let named = tip
             .writer_group
             .filter(|to| *to < self.groups.count() && !of_the_copy(row, tip));

@@ -143,6 +143,31 @@ pub fn serve(bus: &Arc<meridian_bus::Bus>, store: &Arc<dyn Store>, mover: &Arc<M
     });
 }
 
+/// A partition [`Mover::begin`] marked as under way: no more, once this is
+/// dropped, whichever way out its move took.
+pub(super) struct UnderWay<'a> {
+    mover: &'a Mover,
+    partition: &'a str,
+}
+
+impl Mover {
+    pub(super) fn freed_after<'a>(&'a self, partition: &'a str) -> UnderWay<'a> {
+        UnderWay {
+            mover: self,
+            partition,
+        }
+    }
+}
+
+impl Drop for UnderWay<'_> {
+    fn drop(&mut self) {
+        // A set of names is whole whoever panicked with it.
+        let under_way = &self.mover.under_way;
+        let mut under_way = under_way.lock().unwrap_or_else(|held| held.into_inner());
+        under_way.remove(self.partition);
+    }
+}
+
 /// The moves a changed count of writer groups calls for (section 6.8,
 /// Triggers; question 10): each partition whose head names another group
 /// than its rendezvous owner at the count now, moved to it one at a time,
@@ -162,6 +187,13 @@ pub fn rebalance(bus: &meridian_bus::Bus, store: &dyn Store, mover: &Mover) -> V
             tracing::warn!(%failed, "the partitions not named yet were not named");
         }
     }
+    // Each pin reads its own database's heads into the view, the last read
+    // winning: an aborted move's copy names the target's group. Read over
+    // every database, by the record where it is wired, before the count is
+    // compared (DL 2026-12-24 22:30, 3).
+    if let Err(failed) = PostgresStore::read_owners_from(&mover.stores) {
+        tracing::warn!(%failed, "the partitions' owners were not read");
+    }
     // Each move the record holds `moving` that no mover is under way of --
     // its mover stopped, or its abort not made -- finished or undone from
     // the record first (M2 4.2, Crashes).
@@ -180,17 +212,13 @@ pub fn rebalance(bus: &meridian_bus::Bus, store: &dyn Store, mover: &Mover) -> V
         // Decided and run under the one-at-a-time lock, the moves by hand
         // read then, so a move by hand that ended a moment ago is never
         // undone (the review's C8).
+        let freed = mover.freed_after(&partition);
         let alone = mover.one.lock().expect("moves poisoned");
         let done = rebalance_one(mover, &partition);
         if let Some(Ok(done)) = &done {
             journal(bus, store, done);
         }
-        drop(alone);
-        mover
-            .under_way
-            .lock()
-            .expect("moves poisoned")
-            .remove(&partition);
+        drop((alone, freed));
         match done {
             Some(Ok(done)) => ended.push(done),
             Some(Err(failed)) => tracing::warn!(
@@ -242,8 +270,8 @@ fn rebalance_one(mover: &Mover, partition: &str) -> Option<Result<Ended>> {
         }
     };
     let wanted = meridian_changes::groups::owner(partition, mover.groups.count());
-    let now = match mover.owner_now(partition) {
-        Ok(now) => now,
+    let (now, named) = match mover.placed_now(partition) {
+        Ok(placed) => placed,
         Err(failed) => {
             tracing::warn!(partition, %failed, "a partition's owner was not read");
             return None;
@@ -255,7 +283,7 @@ fn rebalance_one(mover: &Mover, partition: &str) -> Option<Result<Ended>> {
     // Its owner kept, its records in another database than its owner's (a
     // raised database count, or a move's open owed): moved there, its
     // group unchanged.
-    let away = match mover.misplaced(partition, now) {
+    let away = match mover.misplaced(partition, now, named) {
         Ok(away) => away,
         Err(failed) => {
             tracing::warn!(partition, %failed, "a partition's databases were not read");

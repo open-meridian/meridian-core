@@ -432,6 +432,12 @@ impl Store for MemoryStore {
                 group: *group,
             });
         }
+        #[cfg(test)]
+        if self.unreadable.lock().expect("unpoisoned").as_deref() == Some(account_id) {
+            return Err(StoreError::Unavailable(format!(
+                "{account_id}'s book did not answer"
+            )));
+        }
         // Its plugin shard's epoch first (step 3d, checkpoint 5, item 32).
         if let Some(Err(fenced)) = self.shards.check(&[shard]).pop() {
             return Err(StoreError::ShardFenced(fenced));
@@ -873,11 +879,12 @@ impl Store for MemoryStore {
         order_reads::keyed_page(records, &read.cursor, read.limit, state.heads.clone())
     }
 
-    fn expiring(&self, now_ns: i64) -> Result<Vec<(String, String)>> {
+    fn expiring(&self, now_ns: i64) -> Result<crate::store::Expiring> {
         let state = self.state();
-        let mut out = Vec::new();
+        let mut out = crate::store::Expiring::default();
         for (key, book) in &state.books {
-            out.extend(order_reads::expiring_of(key, book, now_ns)?);
+            out.orders
+                .extend(order_reads::expiring_of(key, book, now_ns)?);
         }
         Ok(out)
     }

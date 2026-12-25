@@ -1401,14 +1401,16 @@ pub fn release(
 }
 
 /// W9.19: an account's events by instrument, kinds and dates, after a
-/// watermark, in the account's sequence.
+/// watermark, in the account's sequence. Each is held against the mark of
+/// the partition its own last change is in, never the one its account is in
+/// now: the two are numbered apart (DL 2026-12-25 05:02, 1).
 pub fn listed(
     book: &Book,
     instrument_id: &str,
     kinds: &[i32],
     from: &str,
     to: &str,
-    since: u64,
+    since: &crate::store::Mark,
 ) -> Vec<LifecycleEvent> {
     let kinds: BTreeSet<i32> = kinds.iter().copied().collect();
     let mut events: Vec<LifecycleEvent> = book
@@ -1418,12 +1420,7 @@ pub fn listed(
         .filter(|event| kinds.is_empty() || kinds.contains(&event.kind))
         .filter(|event| from.is_empty() || event.event_date.as_str() >= from)
         .filter(|event| to.is_empty() || event.event_date.as_str() <= to)
-        .filter(|event| {
-            event
-                .last_change
-                .as_ref()
-                .is_some_and(|change| change.sequence > since)
-        })
+        .filter(|event| crate::reads::above(event.last_change.as_ref(), since))
         .cloned()
         .collect();
     events.sort_by_key(|event| {

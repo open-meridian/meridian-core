@@ -55,6 +55,7 @@ mod heads_written;
 pub mod integrity;
 pub mod members;
 pub mod moves;
+pub mod reach;
 pub mod records;
 #[cfg(feature = "scratch")]
 pub mod scratch;
@@ -231,7 +232,7 @@ pub fn check_kept(after_sequence: u64, lowest_kept: u64, head: u64) -> Result<()
     } else {
         lowest_kept
     };
-    if after_sequence + 1 < floor && after_sequence < head {
+    if after_sequence < head && after_sequence + 1 < floor {
         return Err(ReadError::Behind {
             after_sequence,
             lowest_kept,
@@ -947,6 +948,13 @@ impl Fence {
     /// adopted (A11); none where the take named none for it.
     pub fn placed_in(&self, item: &str) -> Option<u32> {
         self.placed().get(item).copied()
+    }
+
+    /// Hold `database` as the one the record names for `item` (A11), beside
+    /// the items the take answered: one placed in the record since, by this
+    /// writer. Its token is the seat's, as every item's not in the take is.
+    pub fn place(&self, item: &str, database: u32) {
+        self.placed().insert(item.to_string(), database);
     }
 
     /// Find `item` by its heads from here: a move between databases let it

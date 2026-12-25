@@ -52,10 +52,13 @@ mod look;
 mod placing;
 pub(crate) use placing::ACCOUNTS_LET_GO;
 mod seed;
+mod shares;
 pub(crate) mod whole;
 pub use conservation::{conservation_is_on, conservation_once};
 pub(crate) use heads::{not_changed, past_the_count, raised_again};
 pub use seed::SeedHeld;
+pub(crate) use shares::{answering_for, answering_naming, Answered, Routed, Share};
+use shares::{sharing, text_array, written_here};
 
 thread_local! {
     /// Whether a read on this thread is to say the heads of its own snapshot
@@ -65,80 +68,6 @@ thread_local! {
     /// The heads its snapshots read, the lowest of each where it took more
     /// than one.
     static SNAPSHOT_HEADS: std::cell::RefCell<Option<Mark>> = const { std::cell::RefCell::new(None) };
-    /// This database's share of a read of every account that fans out over
-    /// several databases ([`answering_for`]).
-    static WRITTEN_HERE: std::cell::RefCell<Option<Share>> = const { std::cell::RefCell::new(None) };
-}
-
-/// A database's share of a read of every account over several databases
-/// (step 3d; the review's C5): the accounts placed in the partitions it
-/// writes, but those it is told to leave to another, and the accounts it
-/// is told to answer for besides -- an account between its move's close and
-/// its open, whose close here names a target that holds nothing of it yet,
-/// read here at its source and left out at its target (m9).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Share {
-    /// The partitions this database writes.
-    pub partitions: Vec<String>,
-    /// Accounts answered here besides: closed here toward a database that
-    /// has not opened them.
-    pub also: Vec<String>,
-    /// Accounts placed in a partition written here left out: another
-    /// database answers for them.
-    pub not: Vec<String>,
-}
-
-/// `read` on this thread answering only the accounts of `share` -- those
-/// placed in the partitions this database writes -- in a read of every
-/// account over several databases (step 3d; the review's C5): each
-/// partition's accounts from the database writing it, so none is read
-/// twice, a move's copy in another database included, even for the moment
-/// of a switch; and an account between its close and its open from its
-/// source, so none is missed (m9).
-pub fn answering_for<T>(share: &Share, read: impl FnOnce() -> T) -> T {
-    struct Restore(Option<Share>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            let before = self.0.take();
-            WRITTEN_HERE.with(|written| *written.borrow_mut() = before);
-        }
-    }
-    let _restore = Restore(WRITTEN_HERE.with(|written| written.replace(Some(share.clone()))));
-    read()
-}
-
-/// `values` as a SQL text array's literal.
-fn text_array(values: &[String]) -> String {
-    format!(
-        "ARRAY[{}]::text[]",
-        values
-            .iter()
-            .map(|value| format!("'{}'", value.replace('\'', "''")))
-            .collect::<Vec<_>>()
-            .join(",")
-    )
-}
-
-/// A read's condition on `column`, an account: in this database's share,
-/// under [`answering_for`]; nothing otherwise. In the read's own statement,
-/// so its rows and their placements are one snapshot.
-fn written_here(column: &str) -> String {
-    WRITTEN_HERE.with(|written| match &*written.borrow() {
-        None => String::new(),
-        Some(share) => {
-            let mut placed = format!(
-                "{column} IN (SELECT account_id FROM book_account WHERE partition = ANY({}))",
-                text_array(&share.partitions)
-            );
-            if !share.not.is_empty() {
-                placed = format!("({placed} AND {column} <> ALL({}))", text_array(&share.not));
-            }
-            if !share.also.is_empty() {
-                placed = format!("({placed} OR {column} = ANY({}))", text_array(&share.also));
-            }
-            format!("AND {placed}")
-        }
-    })
 }
 
 /// The next reads on this thread each answer from one repeatable-read
@@ -232,6 +161,8 @@ pub struct PostgresStore {
     /// How many times a read asked this database a partition's head before
     /// its answer ([`Self::head_at`]): what a test counts.
     head_asks: std::sync::atomic::AtomicU64,
+    /// The bounded reads of this database not answered yet.
+    asks: meridian_changes::as_read::Asks,
     /// The ownership record its accounts are placed and looked up in (M2
     /// 4.5), where its writer holds a seat there.
     placing: std::sync::OnceLock<placing::Placing>,
@@ -306,6 +237,7 @@ impl PostgresStore {
             databases: std::sync::OnceLock::new(),
             home_settled: Mutex::default(),
             head_asks: Default::default(),
+            asks: Default::default(),
             retakes_as: "bor",
             placing: std::sync::OnceLock::new(),
         })
@@ -531,7 +463,7 @@ impl PostgresStore {
     }
 
     fn conn(&self) -> Result<Connection> {
-        // INTERIM(v32): an act on an item of a database gone silent, not held at its take, waits here as long as the pool does and is refused naming no database, so its caller's deadline answers first, until rows PR 1b refuses it by name within the bound another database's read has (M2 6.2; the review of PR 257's hand-on, finding 5)
+        // INTERIM(v32): an act on an item of a database gone silent, not held at its take, waits here as long as the pool does, and far longer on a session already open to a server that keeps its end and answers nothing, which nothing gives up on (over three minutes seen); it is refused, if at all, naming no database, so its caller's deadline answers first. A fill naming a placement and no account is such an act where `~unplaced` is in the silent database. Until rows PR 1c refuses it by name within the bound another database's read has (M2 6.2; the review of PR 257's hand-on, finding 5)
         let mut conn = self.pool.get().map_err(unavailable)?;
         // A new database timeline met, or a commit refused on one: looked at
         // before this connection is used (M2 4.6). What holds a commit to
@@ -808,7 +740,11 @@ impl PostgresStore {
             if stamping() {
                 note_snapshot(tx)?;
             }
-            read(tx)
+            let answer = read(tx)?;
+            // And whether what it answers for was written here, from the
+            // same snapshot (M2 section 5, rule 3).
+            shares::look(tx)?;
+            Ok(answer)
         })
     }
 }
@@ -1225,25 +1161,6 @@ fn book_from(
     Ok((book, replayed))
 }
 
-/// A read's snapshot (v26's core; W9.10's note "when a snapshot is taken",
-/// decided 2026-10-18): a book a read built by replaying past the interval
-/// is kept as at its latest entry, so a quiet account -- one no command
-/// writes to -- is not replayed whole on every read. A failure to keep it is
-/// logged and the read answered: a snapshot is derived, never the record.
-fn keep_read_snapshot(
-    client: &mut impl GenericClient,
-    book: &Book,
-    replayed: Replayed,
-    interval: u64,
-) {
-    if (replayed.entries as u64) < interval {
-        return;
-    }
-    if let Err(failed) = keep_snapshot(client, book, replayed.last_committed_at_ns) {
-        tracing::warn!(account = book.account_id, %failed, "a read's snapshot was not kept");
-    }
-}
-
 /// The bodies of the named entries of an account's journal (contract v26,
 /// W9.10), each with its entry: what a decision asked for that the book
 /// does not hold.
@@ -1325,6 +1242,20 @@ fn accounts_of(client: &mut impl GenericClient) -> Result<Vec<String>> {
         .collect())
 }
 
+/// An account's book now, in the partition its row here names, with how much
+/// of its journal was replayed for it.
+fn book_now_in(client: &mut impl GenericClient, account_id: &str) -> Result<(Book, Replayed)> {
+    let partition: String = client
+        .query_opt(
+            "SELECT partition FROM book_account WHERE account_id = $1",
+            &[&account_id],
+        )
+        .map_err(unavailable)?
+        .map(|row| row.get(0))
+        .unwrap_or_else(|| first_partition_of(account_id).to_string());
+    book_from(client, account_id, &partition)
+}
+
 /// An account's book as of `at` (and `until`), from its latest snapshot
 /// holding nothing later, with the entries replayed and the sequence it was
 /// held to in its partition.
@@ -1360,6 +1291,19 @@ fn book_as_of_in(
 fn heads_of(client: &mut impl GenericClient) -> Result<Mark> {
     Ok(client
         .query("SELECT partition, sequence FROM book_partition_head", &[])
+        .map_err(unavailable)?
+        .into_iter()
+        .map(|row| (row.get::<_, String>(0), row.get::<_, i64>(1).max(0) as u64))
+        .collect())
+}
+
+/// [`heads_of`], of `partitions` alone.
+fn heads_among(client: &mut impl GenericClient, partitions: &[String]) -> Result<Mark> {
+    Ok(client
+        .query(
+            "SELECT partition, sequence FROM book_partition_head WHERE partition = ANY($1)",
+            &[&partitions],
+        )
         .map_err(unavailable)?
         .into_iter()
         .map(|row| (row.get::<_, String>(0), row.get::<_, i64>(1).max(0) as u64))
@@ -2182,8 +2126,8 @@ enum Found {
     /// the record's (DL 2026-12-20, rows part 5 item 4, Q1). Its act makes
     /// its row there.
     Nowhere(String),
-    /// In the partition another database's row names, that database its
-    /// home: placed or opened there.
+    /// In the partition the record names, another group's or written in
+    /// another database: acted on there.
     Elsewhere(String),
     /// Closed in another database toward this partition, and not opened
     /// in it yet.
@@ -2199,6 +2143,16 @@ enum Found {
 fn unread(account_id: &str, why: impl std::fmt::Display) -> StoreError {
     StoreError::Unavailable(format!(
         "account {account_id}'s placement was not read from every database of the book ({why}): ask again in a moment"
+    ))
+}
+
+/// `what`, of a book over several databases with no ownership record to say
+/// which holds it: refused, no database asked. No binary starts so
+/// (`databases::refuse_unserved`).
+pub(crate) fn no_record(what: &str) -> StoreError {
+    StoreError::Unavailable(format!(
+        "{what} cannot be found: the book has several databases, and no ownership record is wired \
+         to name the one that holds it"
     ))
 }
 
@@ -2219,14 +2173,10 @@ impl PostgresStore {
     /// here is the record where it names a partition this database is home
     /// to. A row naming another database's partition is a close's: toward
     /// it and not opened there yet, or opened there and not let go here (a
-    /// let-go that failed) -- so that database's row is read, and of two
-    /// rows that each name the other's database the one whose close no
-    /// database holds an open of is the account's (the review of
-    /// 2026-11-24, finding 2). Asked before any batch's transaction, never
-    /// under a partition's lock, and each other database for
-    /// [`HEAD_CHECKOUT`] at most (finding 3); one that does not answer
-    /// refuses the act to be asked again, never taken for holding no row
-    /// (finding 1).
+    /// let-go that failed) -- so the ownership record's row says, and no
+    /// other database is asked. Asked before any batch's transaction, never
+    /// under a partition's lock; a record that does not answer refuses the
+    /// act to be asked again, never taken for holding no row.
     fn found(&self, account_id: &str) -> Result<Found> {
         let here: Option<String> = self
             .conn()?
@@ -2250,51 +2200,28 @@ impl PostgresStore {
                 None => Found::Nowhere(first_partition_of(account_id).to_string()),
             });
         }
-        let others = self.other_databases();
         let Some(here) = here else {
-            // No row here. Where the record is wired, it decides, no other
-            // database asked (M2 4.5; DL 2026-12-20, rows part 5 item 4, Q1
-            // and Q3): another group's
-            // partition is that group's to answer for -- it reads its own
+            // No row here. The record decides, no other database asked (M2
+            // 4.5; DL 2026-12-20, rows part 5 item 4, Q1 and Q3): another
+            // group's partition is that group's to answer for -- it reads its own
             // rows, so a row the record has not moved yet costs one more
             // hand-on, never a wrong answer -- and one of this group's by
             // the cause of its newest change.
             if let Some(found) = self.found_in_record(account_id)? {
                 return Ok(found);
             }
-            // INTERIM(v32): every other database is asked for an account where no record is wired -- compose adopts with none -- until rows PR 1b deletes this probe and the record alone answers (DL 2026-12-21, rows PR 1 scope)
-            let mut held = Vec::new();
-            for other in &others {
-                if let Some(named) = other.account_row_asked(account_id)? {
-                    held.push((other, named));
-                }
+            // One database holds every account's row, and needs no record.
+            if !self.other_databases().is_empty() {
+                return Err(no_record(&format!("account {account_id}")));
             }
-            if held.is_empty() {
-                return Ok(Found::Nowhere(first_partition_of(account_id).to_string()));
-            }
-            if let Some((_, named)) = held.iter().find(|(other, named)| other.is_home_of(named)) {
-                return Ok(Found::Elsewhere(named.clone()));
-            }
-            // Closes' rows alone: the one not opened is where it goes.
-            if held.len() == 1 {
-                return Ok(Found::Opening(held.remove(0).1));
-            }
-            for (other, named) in &held {
-                if other.closed_unopened(account_id, named)? {
-                    return Ok(Found::Opening(named.clone()));
-                }
-            }
-            return Err(unread(
-                account_id,
-                "its databases' rows name no one partition",
-            ));
+            return Ok(Found::Nowhere(first_partition_of(account_id).to_string()));
         };
-        let Some(home) = self
+        let elsewhere = self
             .home_of(&here)
-            .filter(|home| !std::ptr::eq(home.as_ref(), self))
-        else {
+            .is_some_and(|home| !std::ptr::eq(home.as_ref(), self));
+        if !elsewhere {
             return Ok(Found::Here(here));
-        };
+        }
         // Closed here toward another database's partition, and the record
         // still names a partition of this group's: its switch in the
         // record, this group's to make, is not made yet (M2 4.2, between
@@ -2304,9 +2231,9 @@ impl PostgresStore {
         // group it goes to, which would hand it back by that row until
         // its caller's deadline.
         //
-        // Where the record is wired, its row decides and no other
-        // database is asked (M2 4.5, "which wins: the record's row"; DL
-        // 2026-12-20, rows part 5 item 4, Q3; T11): switched, the account
+        // The record's row decides and no other database is asked (M2 4.5,
+        // "which wins: the record's row"; DL 2026-12-20, rows part 5 item 4,
+        // Q3; T11): switched, the account
         // is the group's whose partition the record names, opened there or
         // not -- that group holds a write of it for its open. A record
         // that does not answer refuses, to be asked again, naming the
@@ -2316,25 +2243,11 @@ impl PostgresStore {
         // known: its partition's writer decides under its lock.
         match self.recorded(account_id)? {
             Some(Some(named)) if named != here && self.groups.owns(&named) => {
-                return Ok(Found::Switching(here))
+                Ok(Found::Switching(here))
             }
-            Some(Some(named)) => return Ok(Found::Elsewhere(named)),
-            Some(None) => return Ok(Found::Here(here)),
-            // No record wired: the other databases' rows, as before it.
-            None => {}
-        }
-        match home.account_row_asked(account_id)? {
-            // Closed toward it, not opened there yet.
-            None => Ok(Found::Here(here)),
-            // Opened there, not let go here.
-            Some(there) if home.is_home_of(&there) => Ok(Found::Elsewhere(there)),
-            // Each names another's: the close not opened is the account's.
-            Some(_) if self.closed_unopened(account_id, &here)? => Ok(Found::Here(here)),
-            Some(there) if home.closed_unopened(account_id, &there)? => Ok(Found::Opening(there)),
-            Some(_) => Err(unread(
-                account_id,
-                "its databases' rows name no one partition",
-            )),
+            Some(Some(named)) => Ok(Found::Elsewhere(named)),
+            Some(None) => Ok(Found::Here(here)),
+            None => Err(no_record(&format!("account {account_id}"))),
         }
     }
 
@@ -2363,111 +2276,65 @@ impl PostgresStore {
             .upgrade()
     }
 
-    /// Whether this database is the one `partition` is written in
-    /// ([`Self::home_of`]).
-    fn is_home_of(&self, partition: &str) -> bool {
-        self.home_of(partition)
-            .is_some_and(|home| std::ptr::eq(home.as_ref(), self))
-    }
-
     /// A read asked of this database for another's act (the review of
     /// 2026-11-24, findings 1 and 3): on a connection waited for
     /// [`HEAD_CHECKOUT`] at most, each statement given as long, and any
     /// failure the act's refusal to be asked again -- never an answer.
-    /// The bound is on the wait for a connection and on the statement, not
-    /// on the pool's own check of an idle session it hands out: one of a
-    /// database gone silent since is held until the network ends it
-    /// (`tcp_user_timeout`, 5 s in the cluster), each idle session once.
-    // INTERIM(v32): the pool's check of an idle session is outside this read's bound, so the first reads of a database gone silent wait for the network to end each idle session (`tcp_user_timeout`) and not for HEAD_CHECKOUT, until the whole checkout is bounded (the review of PR 257's hand-on, finding 3)
-    fn asked<T>(
+    /// The whole of it, the pool's check of an idle session with it, is
+    /// given up on within [`meridian_changes::as_read::ANSWERS_WITHIN`].
+    fn asked<T: Send + 'static>(
         &self,
         account_id: &str,
-        read: impl FnOnce(&mut Transaction<'_>) -> std::result::Result<T, postgres::Error>,
+        read: impl FnOnce(&mut Transaction<'_>) -> std::result::Result<T, postgres::Error>
+            + Send
+            + 'static,
     ) -> Result<T> {
-        let failed = |failed: &dyn std::fmt::Display| unread(account_id, failed);
-        let mut conn = self
-            .pool
-            .get_timeout(HEAD_CHECKOUT)
-            .map_err(|refused| failed(&refused))?;
-        transaction::read(
-            &mut conn,
-            |refused| failed(&refused),
-            |tx| {
-                tx.batch_execute(&format!(
-                    "SET LOCAL statement_timeout = {}",
-                    HEAD_CHECKOUT.as_millis()
-                ))
+        let account = account_id.to_string();
+        self.asked_or(move |why| unread(&account, why), read)
+    }
+
+    /// [`Self::asked`], a failure refused in the words `refused` makes of it.
+    fn asked_or<T: Send + 'static>(
+        &self,
+        refused: impl Fn(&dyn std::fmt::Display) -> StoreError + Clone + Send + 'static,
+        read: impl FnOnce(&mut Transaction<'_>) -> std::result::Result<T, postgres::Error>
+            + Send
+            + 'static,
+    ) -> Result<T> {
+        let (pool, failed) = (self.pool.clone(), refused.clone());
+        let look = move || {
+            let mut conn = pool
+                .get_timeout(HEAD_CHECKOUT)
                 .map_err(|refused| failed(&refused))?;
-                read(tx).map_err(|refused| failed(&refused))
-            },
-        )
+            transaction::read(
+                &mut conn,
+                |refused| failed(&refused),
+                |tx| {
+                    tx.batch_execute(&format!(
+                        "SET LOCAL statement_timeout = {}",
+                        HEAD_CHECKOUT.as_millis()
+                    ))
+                    .map_err(|refused| failed(&refused))?;
+                    read(tx).map_err(|refused| failed(&refused))
+                },
+            )
+        };
+        self.asks
+            .in_time(look)
+            .unwrap_or_else(|silent| Err(refused(&silent)))
     }
 
     /// [`Self::account_row`], asked for another database's act.
-    fn account_row_asked(&self, account_id: &str) -> Result<Option<String>> {
-        self.asked(account_id, |tx| {
+    pub(crate) fn account_row_asked(&self, account_id: &str) -> Result<Option<String>> {
+        let account = account_id.to_string();
+        self.asked(account_id, move |tx| {
             Ok(tx
                 .query_opt(
                     "SELECT partition FROM book_account WHERE account_id = $1",
-                    &[&account_id],
+                    &[&account],
                 )?
                 .map(|row| row.get(0)))
         })
-    }
-
-    /// Whether this database holds a close of `account_id` toward
-    /// `partition` that no database of the book holds the open of: the
-    /// account is between that close and its open. A close is an entry of
-    /// the account-moved kind, read by what it carries -- never told by
-    /// its key's shape, which a caller's command kept before such keys
-    /// were refused may have (the second review of #149, 2026-11-24).
-    fn closed_unopened(&self, account_id: &str, partition: &str) -> Result<bool> {
-        let rows = self.asked(account_id, |tx| {
-            tx.query(
-                &format!(
-                    "SELECT {ENTRY_COLUMNS} FROM book_entry WHERE account_id = $1 AND kind = $2"
-                ),
-                &[&account_id, &crate::journal::ACCOUNT_MOVED],
-            )
-        })?;
-        let mut closes = Vec::new();
-        for row in &rows {
-            let entry = entry_of(row)?;
-            if crate::journal::closes(&entry).as_deref() != Some(partition) {
-                continue;
-            }
-            if let Some(moved) = crate::journal::moved_of(&entry) {
-                closes.push((moved.from_partition, moved.closing_sequence));
-            }
-        }
-        if closes.is_empty() {
-            return Ok(false);
-        }
-        let Some(linked) = self.databases.get() else {
-            return Ok(false);
-        };
-        let databases: Vec<Arc<PostgresStore>> =
-            linked.iter().filter_map(std::sync::Weak::upgrade).collect();
-        for (from, closing) in closes {
-            let key = crate::moves::open_key(account_id, &from, closing);
-            let mut opened = false;
-            for database in &databases {
-                opened |= database.asked(account_id, |tx| {
-                    Ok(tx
-                        .query_opt(
-                            "SELECT 1 FROM book_entry
-                              WHERE account_id = $1 AND idempotency_key = $2 AND kind = $3
-                                AND sender IN ('book', '')",
-                            &[&account_id, &key, &crate::journal::ACCOUNT_MOVED],
-                        )?
-                        .is_some())
-                })?;
-            }
-            if !opened {
-                return Ok(true);
-            }
-        }
-        Ok(false)
     }
 
     fn place(&self, account_id: &str, partition: &str) {
@@ -2677,7 +2544,9 @@ impl PostgresStore {
                 // record before the batch. Open naming another group, the
                 // head let go: not the owner, naming the row's group. Open
                 // naming this group in another database, the head let go:
-                // learnt, and routed there by its book (R5 F3). Any
+                // learnt, and routed there by its book (R5 F3). Moving from
+                // here, the head above it: still its source's, its token
+                // learnt (4.2 step 2). Any
                 // other row -- moving, or none -- leaves the head to decide
                 // as before. Not read, this partition's batch alone is
                 // refused, to be asked again, naming the control database:
@@ -2718,6 +2587,12 @@ impl PostgresStore {
                             return Err(Unbatched::Whole(StoreError::Held(heads::moving_words(
                                 partition,
                             ))));
+                        } else if above
+                            && self
+                                .moving_from_here(partition, &row)
+                                .map_err(Unbatched::Whole)?
+                        {
+                            self.fence.learn(partition, row.token, row.database);
                         } else if (let_go || below)
                             && self
                                 .learnt_elsewhere(partition, &row)
@@ -3339,6 +3214,7 @@ impl PostgresStore {
         if self.fence.epoch() == 0 {
             self.adopt_epoch(false)?;
         }
+        self.writes_reach(account_id)?;
         let mut command = Command {
             account_id: account_id.to_string(),
             message_id: message_id.to_string(),
@@ -3755,6 +3631,7 @@ impl Store for PostgresStore {
     }
 
     fn journal(&self, account_id: &str) -> Result<Vec<Entry>> {
+        self.reaches(account_id)?;
         if stamping() {
             // A read replica's: one snapshot, its heads beside (stage C2).
             return self.reading(|tx| journal_of(tx, account_id));
@@ -3808,6 +3685,7 @@ impl Store for PostgresStore {
     ) -> std::result::Result<meridian_changes::ReadChangesReply, meridian_changes::ReadError> {
         use meridian_changes::{ReadChangesReply, ReadError};
         let failed = |failed: StoreError| ReadError::Unavailable(failed.to_string());
+        self.reaches_partition(partition).map_err(failed)?;
         let mut conn = self.conn().map_err(failed)?;
         let (page, head, lowest_kept, epoch) = transaction::read_ending(
             &mut conn,
@@ -3876,7 +3754,8 @@ impl Store for PostgresStore {
     }
 
     fn bodies(&self, account_id: &str, entry_ids: &[String]) -> Result<Vec<(String, Body)>> {
-        if stamping() {
+        self.reaches(account_id)?;
+        if stamping() || sharing() {
             return self.reading(|tx| bodies_of(tx, account_id, entry_ids));
         }
         bodies_of(&mut *self.conn()?, account_id, entry_ids)
@@ -3888,14 +3767,15 @@ impl Store for PostgresStore {
         after: &str,
         limit: usize,
     ) -> Result<Vec<meridian_domain::v1::AccountBookHealth>> {
+        only.map_or_else(|| self.reaches_every_account(), |only| self.reaches(only))?;
         // Each account's journal and its latest snapshot of this format, in
         // the order accounts are listed.
         let written = written_here("a.account_id");
-        Ok(self
-            .conn()?
-            .query(
-                &format!(
-                    "SELECT a.account_id,
+        self.reading(|tx| {
+            Ok(tx
+                .query(
+                    &format!(
+                        "SELECT a.account_id,
                         (SELECT count(*) FROM book_entry e WHERE e.account_id = a.account_id),
                         (SELECT count(*) FROM book_entry e WHERE e.account_id = a.account_id
                             AND e.first_sequence > COALESCE(s.last_sequence, -1)),
@@ -3911,54 +3791,46 @@ impl Store for PostgresStore {
                     {written}
                   ORDER BY a.account_id COLLATE \"C\"
                   LIMIT $2"
-                ),
-                &[&after, &(limit as i64), &crate::snapshot::FORMAT, &only],
-            )
-            .map_err(unavailable)?
-            .into_iter()
-            .map(|row| meridian_domain::v1::AccountBookHealth {
-                account_id: row.get(0),
-                journal_entries: row.get::<_, i64>(1).max(0) as u64,
-                entries_since_snapshot: row.get::<_, i64>(2).max(0) as u64,
-                last_snapshot_at_ns: row.get(3),
-            })
-            .collect())
+                    ),
+                    &[&after, &(limit as i64), &crate::snapshot::FORMAT, &only],
+                )
+                .map_err(unavailable)?
+                .into_iter()
+                .map(|row| meridian_domain::v1::AccountBookHealth {
+                    account_id: row.get(0),
+                    journal_entries: row.get::<_, i64>(1).max(0) as u64,
+                    entries_since_snapshot: row.get::<_, i64>(2).max(0) as u64,
+                    last_snapshot_at_ns: row.get(3),
+                })
+                .collect())
+        })
     }
 
     fn book(&self, account_id: &str) -> Result<Book> {
-        let mut conn = self.conn()?;
-        let partition: String = conn
-            .query_opt(
-                "SELECT partition FROM book_account WHERE account_id = $1",
-                &[&account_id],
-            )
-            .map_err(unavailable)?
-            .map(|row| row.get(0))
-            .unwrap_or_else(|| first_partition_of(account_id).to_string());
-        let (book, replayed) = book_from(&mut *conn, account_id, &partition)?;
-        keep_read_snapshot(&mut *conn, &book, replayed, self.snapshot_interval);
+        self.reaches(account_id)?;
+        let (book, replayed) = if stamping() || sharing() {
+            // In one snapshot, its partition's head beside.
+            self.reading(|tx| book_now_in(tx, account_id))?
+        } else {
+            book_now_in(&mut *self.conn()?, account_id)?
+        };
+        self.keep_read(&book, replayed);
         Ok(book)
     }
 
     fn book_as_of(&self, account_id: &str, at: &Mark, until: Option<&str>) -> Result<Book> {
-        if stamping() {
-            // A read replica's: replayed in one snapshot, its heads beside,
-            // and no read's snapshot kept -- a replica writes nothing.
-            return self
-                .reading(|tx| book_as_of_in(tx, account_id, at, until).map(|(book, _)| book));
-        }
-        let mut conn = self.conn()?;
-        let (book, (entries, at)) = book_as_of_in(&mut *conn, account_id, at, until)?;
+        self.reaches(account_id)?;
+        let (book, (entries, at)) = if stamping() || sharing() {
+            // In one snapshot, its partition's head beside.
+            self.reading(|tx| book_as_of_in(tx, account_id, at, until))?
+        } else {
+            book_as_of_in(&mut *self.conn()?, account_id, at, until)?
+        };
         // A read that reached the journal's end with no date is the book
         // now, kept as a read's snapshot where it replayed past the interval
         // (v26's core).
         if until.is_none() && entries.last().is_none_or(|last| last.first_sequence <= at) {
-            keep_read_snapshot(
-                &mut *conn,
-                &book,
-                Replayed::of(&entries),
-                self.snapshot_interval,
-            );
+            self.keep_read(&book, Replayed::of(&entries));
         }
         Ok(book)
     }
@@ -3970,17 +3842,28 @@ impl Store for PostgresStore {
         heads_of(&mut *self.conn()?)
     }
 
-    fn accounts(&self) -> Result<Vec<String>> {
-        if stamping() {
-            return self.reading(|tx| accounts_of(tx));
+    fn heads_of(&self, partitions: &[String]) -> Result<Mark> {
+        // Held to a share, in one snapshot with the look at how they stand.
+        if stamping() || sharing() {
+            return self.reading(|tx| heads_among(tx, partitions));
         }
-        accounts_of(&mut *self.conn()?)
+        heads_among(&mut *self.conn()?, partitions)
+    }
+
+    fn accounts(&self) -> Result<Vec<String>> {
+        self.reaches_every_account()?;
+        self.accounts_here()
+    }
+
+    fn accounts_in_reach(&self) -> Result<crate::store::InReach> {
+        self.reached_accounts()
     }
 
     fn accounts_holding(&self, instrument_id: &str) -> Result<Vec<String>> {
+        self.reaches_every_account()?;
         let written = written_here("account_id");
-        Ok(self
-            .conn()?
+        self.reading(|tx| {
+            Ok(tx
             .query(
                 &format!(
                     "SELECT account_id FROM book_position WHERE instrument_id = $1 AND NOT removed {written}
@@ -3994,12 +3877,14 @@ impl Store for PostgresStore {
             .into_iter()
             .map(|row| row.get(0))
             .collect())
+        })
     }
 
     fn instruments_held(&self) -> Result<Vec<String>> {
+        self.reaches_every_account()?;
         let written = written_here("account_id");
-        Ok(self
-            .conn()?
+        self.reading(|tx| {
+            Ok(tx
             .query(
                 &format!(
                     "SELECT instrument_id FROM book_position WHERE NOT removed {written}
@@ -4013,10 +3898,11 @@ impl Store for PostgresStore {
             .into_iter()
             .map(|row| row.get(0))
             .collect())
+        })
     }
 
     fn positions(&self, read: &PositionsRead) -> Result<Page<BookPosition>> {
-        read.scope.admit(&read.account_id)?;
+        self.admits(&read.scope, &read.account_id)?;
         if !read.business_date.is_empty() || read.at.is_some() {
             return reads::positions_as_of(self, read);
         }
@@ -4071,7 +3957,7 @@ impl Store for PostgresStore {
     }
 
     fn breaks(&self, read: &BreaksRead) -> Result<Page<Break>> {
-        read.scope.admit(&read.account_id)?;
+        self.admits(&read.scope, &read.account_id)?;
         let after = if read.cursor.is_empty() {
             (String::new(), String::new())
         } else {
@@ -4123,7 +4009,7 @@ impl Store for PostgresStore {
     }
 
     fn figures(&self, read: &FiguresRead) -> Result<Page<AccountFigures>> {
-        read.scope.admit(&read.account_id)?;
+        self.admits(&read.scope, &read.account_id)?;
         if read.at.is_some() {
             return reads::figures_as_of(self, read);
         }
@@ -4185,7 +4071,7 @@ impl Store for PostgresStore {
     }
 
     fn attributes(&self, read: &AttributesRead) -> Result<Page<AccountAttributes>> {
-        read.scope.admit(&read.account_id)?;
+        self.admits(&read.scope, &read.account_id)?;
         let after = if read.cursor.is_empty() {
             String::new()
         } else {
@@ -4370,15 +4256,20 @@ impl Store for PostgresStore {
             Record::Booking => "SELECT account_id FROM book_booking WHERE booking_id = $1",
             Record::Alert => "SELECT account_id FROM book_alert WHERE alert_id = $1",
         };
-        Ok(self
+        let owner = self
             .conn()?
             .query_opt(query, &[&id])
             .map_err(unavailable)?
-            .map(|row| row.get(0)))
+            .map(|row| row.get(0));
+        if owner.is_none() {
+            // Not here, and not known to be nowhere.
+            self.reaches_every_account()?;
+        }
+        Ok(owner)
     }
 
     fn orders(&self, read: &OrdersRead) -> Result<OrdersPage> {
-        read.scope.admit(&read.account_id)?;
+        self.admits(&read.scope, &read.account_id)?;
         let after = if read.cursor.is_empty() {
             (0usize, String::new(), String::new())
         } else {
@@ -4485,7 +4376,7 @@ impl Store for PostgresStore {
     }
 
     fn order_history(&self, read: &HistoryRead) -> Result<Page<meridian_domain::v1::EntryMeta>> {
-        read.scope.admit(&read.account_id)?;
+        self.admits(&read.scope, &read.account_id)?;
         let scope = scope_param(&read.scope);
         let written = written_here("o.account_id");
         let entries = self.reading(|tx| {
@@ -4506,7 +4397,7 @@ impl Store for PostgresStore {
     }
 
     fn locates(&self, read: &LocatesRead) -> Result<Page<meridian_domain::v1::Locate>> {
-        read.scope.admit(&read.account_id)?;
+        self.admits(&read.scope, &read.account_id)?;
         let (partitions, sequences) = mark_params(&read.since.clone().unwrap_or_default());
         let filter = if read.since.is_some() {
             ABOVE
@@ -4554,6 +4445,7 @@ impl Store for PostgresStore {
         &self,
         read: &InstructionsRead,
     ) -> Result<Page<meridian_domain::v1::TradingInstruction>> {
+        self.reaches_every_account()?;
         let (partitions, sequences) = mark_params(&read.since.clone().unwrap_or_default());
         let filter = if read.since.is_some() {
             ABOVE.replace("$3", "$1").replace("$4", "$2")
@@ -4591,37 +4483,42 @@ impl Store for PostgresStore {
         })
     }
 
-    fn expiring(&self, now_ns: i64) -> Result<Vec<(String, String)>> {
-        Ok(self
-            .conn()?
-            .query(
-                &format!(
-                    "SELECT account_id, order_id FROM book_order
+    fn expiring(&self, now_ns: i64) -> Result<crate::store::Expiring> {
+        self.reading(|tx| {
+            let orders = tx
+                .query(
+                    &format!(
+                        "SELECT account_id, order_id FROM book_order
                       WHERE expires_at_ns IS NOT NULL AND expires_at_ns <= $1 AND state = ANY($2)
                         {}
                       ORDER BY expires_at_ns, order_id",
-                    written_here("account_id")
-                ),
-                &[
-                    &now_ns,
-                    &vec![
-                        meridian_domain::v1::OrderState::Proposed as i32,
-                        meridian_domain::v1::OrderState::Released as i32,
-                        meridian_domain::v1::OrderState::Working as i32,
+                        written_here("account_id")
+                    ),
+                    &[
+                        &now_ns,
+                        &vec![
+                            meridian_domain::v1::OrderState::Proposed as i32,
+                            meridian_domain::v1::OrderState::Released as i32,
+                            meridian_domain::v1::OrderState::Working as i32,
+                        ],
                     ],
-                ],
-            )
-            .map_err(unavailable)?
-            .into_iter()
-            .map(|row| (row.get(0), row.get(1)))
-            .collect())
+                )
+                .map_err(unavailable)?
+                .into_iter()
+                .map(|row| (row.get(0), row.get(1)))
+                .collect();
+            Ok(crate::store::Expiring {
+                orders,
+                left: Vec::new(),
+            })
+        })
     }
 
     fn bookings(
         &self,
         read: &crate::store::BookingsRead,
     ) -> Result<Page<meridian_domain::v1::Booking>> {
-        read.scope.admit(&read.account_id)?;
+        self.admits(&read.scope, &read.account_id)?;
         let (partitions, sequences) = mark_params(&read.since.clone().unwrap_or_default());
         let filter = if read.since.is_some() {
             ABOVE
@@ -4673,7 +4570,7 @@ impl Store for PostgresStore {
     }
 
     fn alerts(&self, read: &crate::store::AlertsRead) -> Result<Page<meridian_domain::v1::Alert>> {
-        read.scope.admit(&read.account_id)?;
+        self.admits(&read.scope, &read.account_id)?;
         let (partitions, sequences) = mark_params(&read.since.clone().unwrap_or_default());
         let filter = if read.since.is_some() {
             ABOVE
@@ -4727,51 +4624,55 @@ impl Store for PostgresStore {
     }
 
     fn blocks_naming(&self, member_order_id: &str) -> Result<Vec<(String, String)>> {
-        Ok(self
-            .conn()?
-            .query(
-                &format!(
-                    "SELECT m.account_id, m.block_order_id
+        self.reaches_every_account()?;
+        self.reading(|tx| {
+            Ok(tx
+                .query(
+                    &format!(
+                        "SELECT m.account_id, m.block_order_id
                    FROM book_block_member m
                    JOIN book_order o ON o.order_id = m.block_order_id
                   WHERE m.member_order_id = $1 AND o.state = ANY($2) {}
                   ORDER BY 2",
-                    written_here("m.account_id")
-                ),
-                &[
-                    &member_order_id,
-                    &vec![
-                        meridian_domain::v1::OrderState::Proposed as i32,
-                        meridian_domain::v1::OrderState::Released as i32,
-                        meridian_domain::v1::OrderState::Working as i32,
+                        written_here("m.account_id")
+                    ),
+                    &[
+                        &member_order_id,
+                        &vec![
+                            meridian_domain::v1::OrderState::Proposed as i32,
+                            meridian_domain::v1::OrderState::Released as i32,
+                            meridian_domain::v1::OrderState::Working as i32,
+                        ],
                     ],
-                ],
-            )
-            .map_err(unavailable)?
-            .into_iter()
-            .map(|row| (row.get(0), row.get(1)))
-            .collect())
+                )
+                .map_err(unavailable)?
+                .into_iter()
+                .map(|row| (row.get(0), row.get(1)))
+                .collect())
+        })
     }
 
     fn live_order_instruments(&self) -> Result<Vec<String>> {
-        Ok(self
-            .conn()?
-            .query(
-                &format!(
-                    "SELECT instrument_id FROM book_order
+        self.reaches_every_account()?;
+        self.reading(|tx| {
+            Ok(tx
+                .query(
+                    &format!(
+                        "SELECT instrument_id FROM book_order
                       WHERE account_id NOT LIKE '~%' AND state = ANY($1) {}",
-                    written_here("account_id")
-                ),
-                &[&vec![
-                    meridian_domain::v1::OrderState::Proposed as i32,
-                    meridian_domain::v1::OrderState::Released as i32,
-                    meridian_domain::v1::OrderState::Working as i32,
-                ]],
-            )
-            .map_err(unavailable)?
-            .into_iter()
-            .map(|row| row.get(0))
-            .collect())
+                        written_here("account_id")
+                    ),
+                    &[&vec![
+                        meridian_domain::v1::OrderState::Proposed as i32,
+                        meridian_domain::v1::OrderState::Released as i32,
+                        meridian_domain::v1::OrderState::Working as i32,
+                    ]],
+                )
+                .map_err(unavailable)?
+                .into_iter()
+                .map(|row| row.get(0))
+                .collect())
+        })
     }
 
     fn cash_instruments(&self) -> Result<Vec<meridian_domain::money::Resolution>> {
@@ -5582,29 +5483,34 @@ impl PostgresStore {
     /// timeline first. Asked on a connection waited for as any read's is
     /// where the read is `sent` here -- it reads here next, and a pool busy
     /// for a moment refuses nothing (the review of 2026-11-23 of this
-    /// routing, finding 2) -- and for [`HEAD_CHECKOUT`] at most in any
-    /// other database.
+    /// routing, finding 2) -- and in any other database bounded whole
+    /// ([`Self::asked_or`]): one whose sessions are open and never answer
+    /// refuses the read, as one that takes no session does.
     ///
-    /// INTERIM(v32): asked before every read naming an account only because
-    /// a member's view of the writer groups is read on a timer; gone when
-    /// v32 holds that a read with `read_after` is never answered from a
-    /// copy a move let go.
+    /// Asked by [`crate::spread::Spread`]'s `follow_owner`, an interim whose
+    /// register line says what ends it, and before a read naming an account
+    /// is made again in another database.
     pub fn head_at(&self, partition: &str, sent: bool) -> Result<Option<(u64, bool)>> {
         self.head_asks
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let conn = if sent {
-            self.pool.get()
+        const HEAD: &str =
+            "SELECT sequence, state = 'open' FROM book_partition_head WHERE partition = $1";
+        let row = if sent {
+            let mut conn = self.pool.get().map_err(unavailable)?;
+            conn.query_opt(HEAD, &[&partition]).map_err(unavailable)?
         } else {
-            self.pool.get_timeout(HEAD_CHECKOUT)
+            let partition = partition.to_string();
+            self.asked_or(
+                |why| StoreError::Unavailable(why.to_string()),
+                move |tx| tx.query_opt(HEAD, &[&partition]),
+            )?
         };
-        Ok(conn
-            .map_err(unavailable)?
-            .query_opt(
-                "SELECT sequence, state = 'open' FROM book_partition_head WHERE partition = $1",
-                &[&partition],
-            )
-            .map_err(unavailable)?
-            .map(|row| (row.get::<_, i64>(0).max(0) as u64, row.get(1))))
+        Ok(row.map(|row| (row.get::<_, i64>(0).max(0) as u64, row.get(1))))
+    }
+
+    /// What bounds a read of this database made for another's act.
+    pub(crate) fn asks(&self) -> &meridian_changes::as_read::Asks {
+        &self.asks
     }
 
     /// How many heads [`Self::head_at`] has been asked here.
@@ -6037,6 +5943,16 @@ impl PostgresStore {
                 // and commits before it, as it always did.
                 let mut target_conn = to.conn()?;
                 let copied = transaction::write(&mut target_conn, unavailable, |warm| {
+                    // First, before the hold: no let-go of what an earlier
+                    // move left here runs beside what this one places
+                    // ([`Self::forget_partition`]).
+                    if !Self::lock_copies(warm, partition, left(began))? {
+                        warm.undo();
+                        return Ok(Err(Switched::TimedOut));
+                    }
+                    // That bound was the lock's alone.
+                    warm.batch_execute("SET LOCAL lock_timeout TO DEFAULT")
+                        .map_err(unavailable)?;
                     let mut warmed = warmed;
                     let upto = warmed.min(to.tip(partition)?.map_or(0, |tip| tip.held));
                     let mut verified = to
@@ -6048,7 +5964,7 @@ impl PostgresStore {
                     // the serving session's statement_timeout (section 10a).
                     meridian_changes::serving::unbounded(warm).map_err(unavailable)?;
                     let mut reading = self.conn()?;
-                    let (at, warmed_accounts) = transaction::read(
+                    let (at, warmed_accounts, behind) = transaction::read(
                         &mut reading,
                         unavailable,
                         |snapshot| {
@@ -6060,15 +5976,8 @@ impl PostgresStore {
                                 )
                                 .map_err(unavailable)?
                                 .get::<_, i64>(0) as u64;
-                            let warmed_accounts: Vec<String> = snapshot
-                                .query(
-                                    "SELECT account_id FROM book_account WHERE partition = $1 ORDER BY account_id",
-                                    &[&partition],
-                                )
-                                .map_err(unavailable)?
-                                .iter()
-                                .map(|row| row.get(0))
-                                .collect();
+                            let (warmed_accounts, behind) =
+                                Self::placed_here(snapshot, partition, None)?;
                             Self::copy_accounts(
                                 snapshot,
                                 warm,
@@ -6083,7 +5992,7 @@ impl PostgresStore {
                                     )
                                 },
                             )?;
-                            Ok((at, warmed_accounts))
+                            Ok((at, warmed_accounts, behind))
                         },
                     )?;
                     drop(reading);
@@ -6161,19 +6070,9 @@ impl PostgresStore {
                     // review's C6), and none in the target before.
                     let part = std::time::Instant::now();
                     let mut reading = self.conn()?;
-                    let (stale, placed) = transaction::read(
-                        &mut reading,
-                        unavailable,
-                        |current| {
-                            let placed: Vec<String> = current
-                                .query(
-                                    "SELECT account_id FROM book_account WHERE partition = $1 ORDER BY account_id",
-                                    &[&partition],
-                                )
-                                .map_err(unavailable)?
-                                .iter()
-                                .map(|row| row.get(0))
-                                .collect();
+                    let (stale, placed) =
+                        transaction::read(&mut reading, unavailable, |current| {
+                            let (placed, _) = Self::placed_here(current, partition, Some(&behind))?;
                             let written: std::collections::BTreeSet<String> = current
                                 .query(
                                     "SELECT DISTINCT account_id FROM book_entry
@@ -6228,9 +6127,11 @@ impl PostgresStore {
                                 &|| Ok(()),
                             )?;
                             Ok((stale, placed))
-                        },
-                    )?;
+                        })?;
                     drop(reading);
+                    // Before the head's lock: what left this partition goes
+                    // with the copy it arrives in.
+                    let gone = Self::let_go_left(warm, partition, &placed)?;
                     let from = source.writer_group.unwrap_or_else(|| {
                         meridian_changes::groups::owner(partition, self.groups.count())
                     });
@@ -6249,10 +6150,10 @@ impl PostgresStore {
                             read,
                         )?;
                     }
-                    Ok(Ok((source, part, stale, placed)))
+                    Ok(Ok((source, part, stale, placed, gone)))
                 })?;
                 // The target's transaction committed: its accounts are there.
-                let (source, part, stale, placed) = match copied {
+                let (source, part, stale, placed, gone) = match copied {
                     Ok(copied) => copied,
                     Err(answered) => return Ok(Ending::Answered(answered)),
                 };
@@ -6263,6 +6164,7 @@ impl PostgresStore {
                 for account in &placed {
                     to.place(account, partition);
                 }
+                to.unplace_left(partition, &gone);
                 times.accounts = part.elapsed();
                 times.copied = stale.len();
                 times.placed = placed.len();
@@ -6530,15 +6432,7 @@ impl PostgresStore {
 
     /// Whether this database holds `account_id`'s entry kept by `key`.
     pub fn holds_entry(&self, account_id: &str, key: &str) -> Result<bool> {
-        Ok(self
-            .conn()?
-            .query_opt(
-                "SELECT 1 FROM book_entry WHERE account_id = $1 AND idempotency_key = $2
-                  AND sender IN ('book', '')",
-                &[&account_id, &key],
-            )
-            .map_err(unavailable)?
-            .is_some())
+        placing::entry_held(&mut *self.conn()?, account_id, key)
     }
 
     /// When the entry of `partition` at `sequence` was committed, as this
@@ -7190,15 +7084,32 @@ impl PostgresStore {
         if !stores.first().is_some_and(|store| store.groups.several()) {
             return Ok(0);
         }
+        // Where the record is wired, the view is a cache of its feed (M2
+        // 2.3; section 9, the timer view): each partition's group as the
+        // record holds it, no database's head read.
+        if let Some(named) = stores[0].owners_in_record()? {
+            for store in stores {
+                for (partition, group, database, token, reassigned) in &named {
+                    store.groups.place(partition, *group, *database);
+                    store.groups.hold_token(partition, Some(*token));
+                    if *reassigned {
+                        store.groups.reassigned(partition);
+                    }
+                }
+            }
+            return Ok(named.len());
+        }
         // Furthest on, a written head before one a move let go at the same
         // sequence: never two groups at once (the review's C3).
-        let mut furthest: std::collections::BTreeMap<String, ((i64, bool), u32)> =
+        type Head = ((i64, bool), u32, meridian_changes::token::Token);
+        let mut furthest: std::collections::BTreeMap<String, Head> =
             std::collections::BTreeMap::new();
         for store in stores {
             for row in store
                 .conn()?
                 .query(
-                    "SELECT partition, writer_group, sequence, state = 'open' FROM book_partition_head
+                    "SELECT partition, writer_group, sequence, state = 'open', generation, epoch
+                       FROM book_partition_head
                       WHERE writer_group IS NOT NULL",
                     &[],
                 )
@@ -7207,16 +7118,21 @@ impl PostgresStore {
                 let (partition, group, at): (String, i32, (i64, bool)) =
                     (row.get(0), row.get(1), (row.get(2), row.get(3)));
                 match furthest.get(&partition) {
-                    Some((held, _)) if *held >= at => {}
+                    Some((held, _, _)) if *held >= at => {}
                     _ => {
-                        furthest.insert(partition, (at, group as u32));
+                        let token = meridian_changes::captured::stored(row.get(4), row.get(5));
+                        furthest.insert(partition, (at, group as u32, token));
                     }
                 }
             }
         }
         for store in stores {
-            for (partition, (_, group)) in &furthest {
+            for (partition, ((written, _), group, token)) in &furthest {
                 store.groups.assign(partition, Some(*group));
+                // One written nowhere yet stands level in every database,
+                // each head at its own database's token.
+                let token = (*written > 0).then_some(*token);
+                store.groups.hold_token(partition, token);
             }
         }
         Ok(furthest.len())
@@ -7336,20 +7252,6 @@ impl PostgresStore {
             .collect())
     }
 
-    /// Those of `accounts` this database holds a row of.
-    pub fn accounts_held(&self, accounts: &[String]) -> Result<Vec<String>> {
-        Ok(self
-            .conn()?
-            .query(
-                "SELECT account_id FROM book_account WHERE account_id = ANY($1)",
-                &[&accounts],
-            )
-            .map_err(unavailable)?
-            .iter()
-            .map(|row| row.get(0))
-            .collect())
-    }
-
     /// `account_id`'s entries of `partitions` alone, by sequence, each
     /// verified (step 3d; section 6.4): the entries this database writes,
     /// never the copies a move brought it of another database's.
@@ -7377,8 +7279,8 @@ impl PostgresStore {
                 .map(verified_entry)
                 .collect()
         }
-        if stamping() {
-            // A read replica's: one snapshot, its heads beside (stage C2).
+        if stamping() || sharing() {
+            // One snapshot, its heads beside (stage C2).
             return self.reading(|tx| read(tx, account_id, partitions));
         }
         read(&mut *self.conn()?, account_id, partitions)
@@ -7504,11 +7406,30 @@ impl PostgresStore {
     /// copy made again adds nothing. Its row takes `from`'s placement. Says
     /// how many rows were added.
     pub fn copy_account_from(&self, from: &PostgresStore, account_id: &str) -> Result<u64> {
+        self.copy_account_for(from, account_id, None)
+    }
+
+    /// [`Self::copy_account_from`], for the open kept under the key given
+    /// with the partition it opens: what this database kept from before the
+    /// account left it, its row naming another, is let go first, and all of
+    /// it is undone where this database holds that open by the time the
+    /// account's row here is locked, another having opened it meanwhile.
+    fn copy_account_for(
+        &self,
+        from: &PostgresStore,
+        account_id: &str,
+        opening: Option<(&str, &str)>,
+    ) -> Result<u64> {
         use std::io::{Read, Write};
         let quoted = format!("'{}'", account_id.replace('\'', "''"));
         let mut source = from.conn()?;
         let mut conn = self.conn()?;
         let added = transaction::write(&mut conn, unavailable, |tx| {
+            if let Some((_, toward)) = opening {
+                if !heads::named_by(tx, account_id, toward)? {
+                    Self::forget_account(tx, account_id)?;
+                }
+            }
             let mut added = 0;
             for table in ACCOUNT_TABLES {
                 let mut rows = Vec::new();
@@ -7541,9 +7462,19 @@ impl PostgresStore {
                         &[],
                     )
                     .map_err(unavailable)?;
+                // The first table is the account's row, locked from here on.
+                if let Some((open, _)) = opening.filter(|_| *table == "book_account") {
+                    if placing::entry_held(&mut **tx, account_id, open)? {
+                        tx.undo();
+                        return Ok(None);
+                    }
+                }
             }
-            Ok(added)
+            Ok(Some(added))
         })?;
+        let Some(added) = added else {
+            return Ok(0);
+        };
         if let Some(partition) = from.account_row(account_id)? {
             self.place(account_id, &partition);
         }

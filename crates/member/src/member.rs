@@ -1181,6 +1181,10 @@ impl Holding {
             ));
         };
         let seated = seated_holding_its_lease(elector, standing_by, told, |by| {
+            // Each try is under a grant of the lease of its own.
+            if let Some(seats) = &self.seats {
+                seats.granted();
+            }
             self.seated_once_reached(by, &mut reach)
         })?;
         let Some(by) = seated else {

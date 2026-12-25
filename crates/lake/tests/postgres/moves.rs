@@ -7,7 +7,8 @@ use meridian_changes::assignment::{self, Assigned, Item};
 use meridian_changes::groups::Groups;
 use meridian_changes::seat::Seat;
 use meridian_lake::partition_moves::{Asked, Ended, Mover, Settings};
-use raised::taken_of;
+use meridian_lake::postgres::RangeTip;
+pub(crate) use raised::taken_of;
 
 /// One lake database, two writer groups, each taken over there (its epoch
 /// its own), a dataset of group 0's written once, and a record holding
@@ -64,11 +65,11 @@ pub(super) fn mover_of(record: &Scratch) -> Arc<assignment::Seated> {
 
 /// Group 0's seat taken in the record by `holder`, once, and answered at
 /// each ask.
-fn taken_by(record: &Scratch, holder: &str) -> Arc<assignment::Seated> {
+pub(super) fn taken_by(record: &Scratch, holder: &str) -> Arc<assignment::Seated> {
     taken_of(record, holder, 2)
 }
 
-fn item(dataset: &str) -> Item {
+pub(super) fn item(dataset: &str) -> Item {
     Item {
         store: "lake".into(),
         item: dataset.into(),
@@ -608,7 +609,9 @@ pub(super) fn record_of(
 /// written once in database 2, and a record holding the three groups'
 /// seats with the dataset seeded there. The databases, group 0's stores,
 /// the dataset and the record.
-fn three_databases(tag: &str) -> (Vec<Scratch>, Vec<Arc<PostgresStore>>, String, Scratch) {
+pub(super) fn three_databases(
+    tag: &str,
+) -> (Vec<Scratch>, Vec<Arc<PostgresStore>>, String, Scratch) {
     three_databases_owned(tag, 2)
 }
 
@@ -768,7 +771,7 @@ fn open_in(urls: &[Scratch], partition: &str) -> Vec<usize> {
 /// mover of `record`, deposed under its switch -- its seat taken by `by`
 /// once the source let go: the source let go and the copy made and let go,
 /// the record left `moving`. Answers the source's row as it let go.
-fn deposed_across(a: &Across, record: &Scratch, by: &str) -> meridian_lake::postgres::RangeTip {
+pub(super) fn deposed_across(a: &Across, record: &Scratch, by: &str) -> RangeTip {
     use meridian_changes::moves::points;
     let partition = a.dataset.clone();
     let first = a.mover().through_record(opener(record), mover_of(record));
@@ -1197,7 +1200,9 @@ fn a_write_finding_no_row_for_its_range_makes_it_empty_at_its_own_database_under
 
 /// The lake's tables at `url` locked by a session of its own until the
 /// sender is dropped: a database that answers nothing in time.
-fn silenced(url: &Scratch) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+pub(super) fn silenced(
+    url: &Scratch,
+) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
     let url = url.to_string();
     let (release, released) = std::sync::mpsc::channel::<()>();
     let (locked, is_locked) = std::sync::mpsc::channel::<()>();
@@ -1481,7 +1486,7 @@ fn a_copy_left_in_the_other_database_after_an_undo_is_neither_served_nor_written
 }
 
 #[path = "moves/closes.rs"]
-mod closes;
+pub(super) mod closes;
 
 #[path = "moves/raised.rs"]
 pub(super) mod raised;

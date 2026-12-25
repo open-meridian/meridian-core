@@ -27,6 +27,17 @@
 //! target opens at N under it; a move that does not switch is aborted in
 //! the record.
 
+mod copies;
+pub(crate) mod held;
+mod owed;
+mod points;
+mod request;
+mod serving;
+mod silence;
+mod strays;
+mod undone;
+
+use silence::Silent;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -41,16 +52,10 @@ use meridian_domain::v1::{
     PartitionMoveAborted, PartitionMoved,
 };
 use prost::Message;
+pub use request::serve;
 
 use crate::postgres::{Head, PostgresStore, RangeTip, Switched, Switching};
 use crate::store::{Result, StoreError};
-
-mod owed;
-mod points;
-mod serving;
-mod strays;
-mod undone;
-pub use serving::serve;
 
 /// Whether the sweep owes the range the record's open `row` names anything
 /// in the database it names, which holds it as `head`: let go there; behind
@@ -155,6 +160,13 @@ pub struct Mover {
     /// and abort are the record's compare-and-sets, won only by the holder
     /// of the lake's group-0 seat at its token.
     record: Option<(Arc<OpenRecord>, Arc<Seated>)>,
+    /// A sweep's lists of the record not answered yet.
+    asks: meridian_changes::as_read::Asks,
+    /// What was said of each range a changed count leaves where it is
+    /// ([`Self::left_where_it_is`]).
+    held_said: Mutex<BTreeSet<String>>,
+    /// What the sweep found let go already ([`copies`]).
+    let_gone: Mutex<copies::LetGone>,
     /// Its writer has no record named to it: no move is run.
     refuses: bool,
     /// How many ranges the last sweep left where they are written, their
@@ -204,6 +216,9 @@ impl Mover {
             compared: Mutex::default(),
             switched: Mutex::default(),
             record: None,
+            asks: Default::default(),
+            held_said: Mutex::default(),
+            let_gone: Mutex::default(),
             refuses: false,
             past: Default::default(),
         }
@@ -246,7 +261,9 @@ impl Mover {
     /// names): the open is under it. Refused by name where the record holds
     /// no row for it, or refuses the intent, or names another database than
     /// `source`, or keeps a close of its move there already, or where
-    /// `source` holds it short of its last move's close.
+    /// `source` holds it short of its last move's close; and to be asked
+    /// again where the record does not hold the split that made the range
+    /// yet.
     fn intend(
         &self,
         partition: &str,
@@ -272,8 +289,21 @@ impl Mover {
             store: "lake".into(),
             item: partition.to_string(),
         };
+        // INTERIM(v32): a control database that takes a session and never answers still holds, for as long as its server keeps the session, a move's intent and every move behind it, a let-go's read of where its range is (`written_in`), a member's reads until it has first listed what it does not reach (`Reach`), a member's start as it pins the ranges the record does not name, a writer's raise over the ranges its take did not answer (`placed_away`), and each change of an item's row (`assignment::set`), whose lost answer has no rule; beside them, a plugin's last trades in a dataset never written look at the record once for each subject and window (`latest_recorded`), and a commit whose answer was lost is never taken into the writer's memory; ended by rows PR 1c, each read of the record bounded, a rule for a change's lost answer, one look a call, and a row found recorded taken into memory
         let mut client = open()
             .map_err(|failed| StoreError::Unavailable(meridian_changes::seat::silent(&failed)))?;
+        // Split, and its split not in the record yet: whatever row it has is
+        // not its own to move until its range's writer has recorded it.
+        if let Some((above, row)) = crate::postgres::split::owed_above(&mut client, partition)
+            .map_err(StoreError::Unavailable)?
+        {
+            return Err(StoreError::Unavailable(format!(
+                "{partition} is not moved yet: the ownership record does not hold the split of \
+                 {above} that made it, which writer group {}'s writer owes there: ask again in a \
+                 moment",
+                row.writer_group
+            )));
+        }
         let read = assignment::now(&mut client, &item)
             .map_err(StoreError::Unavailable)?
             .ok_or_else(|| StoreError::FailedPrecondition {
@@ -445,6 +475,9 @@ impl Mover {
     /// its source let go, a stale mover's let-go under a row already undone
     /// -- opened again there from its own rows under the row's token.
     ///
+    /// And each range `open` in one database lets go what a move left of
+    /// its latest versions in the others ([`Self::let_go_listed`]).
+    ///
     /// Each finished move logged in the lake's control; answers them.
     /// Nothing where the moves are not run through the record.
     pub fn finish_or_undo(&self) -> Vec<Ended> {
@@ -452,21 +485,22 @@ impl Mover {
     }
 
     /// [`Self::finish_or_undo`], and the ranges it left as they are: held,
-    /// or not finished this time.
-    fn finished_or_held(&self) -> (Vec<Ended>, BTreeSet<String>) {
-        let mut left = BTreeSet::new();
+    /// or not finished this time; and the databases that did not answer it.
+    fn finished_or_held(&self) -> (Vec<Ended>, BTreeSet<String>, Silent) {
+        let (mut left, mut silent) = (BTreeSet::new(), Silent::default());
         let Some((open, _)) = &self.record else {
-            return (Vec::new(), left);
+            return (Vec::new(), left, silent);
         };
         let alone = self.one.lock().expect("moves poisoned");
-        let listed = open()
-            .map_err(|failed| meridian_changes::seat::silent(&failed))
-            .and_then(|mut client| assignment::list(&mut client, "lake", None));
-        let listed = match listed {
+        // Under the lock every move takes: given up on in time.
+        let listed = (self.asks)
+            .list_in_time(open, |client| assignment::list(client, "lake", None))
+            .map_err(StoreError::Unavailable);
+        let listed = match silent.ask_record(|| listed) {
             Ok(listed) => listed,
             Err(failed) => {
                 tracing::warn!(%failed, "the record's moves were not read: none finished or undone");
-                return (Vec::new(), left);
+                return (Vec::new(), left, silent);
             }
         };
         // The rows each database holds, read once: a row the record holds
@@ -477,21 +511,24 @@ impl Mover {
         let heads: Vec<Option<BTreeMap<String, Head>>> = self
             .stores
             .iter()
-            .map(|store| match store.heads_held() {
+            .enumerate()
+            .map(|(d, store)| match store.heads_held() {
                 Ok(heads) => Some(heads),
                 Err(failed) => {
+                    silent.databases.insert(d);
                     tracing::warn!(%failed, "a lake database's rows were not read");
                     None
                 }
             })
             .collect();
-        let points = self.points_kept();
+        let points = self.points_kept(&silent);
         let mut finished = Vec::new();
         let mut past = 0;
         for held in &listed.items {
             let partition = held.item.clone();
             let done = match held.assigned.moving_to {
-                Some(to) => self.finish_or_undo_one(&partition, &held.assigned, to, false),
+                Some(to) => silent
+                    .ask_record(|| self.finish_or_undo_one(&partition, &held.assigned, to, false)),
                 None => {
                     let here = held.assigned.database.unwrap_or(0) as usize;
                     let Some(listed) = heads.get(here).and_then(Option::as_ref) else {
@@ -517,7 +554,9 @@ impl Mover {
                     // Its last move's open was answered with that move; one
                     // moved on from there is a move of its own.
                     let named = held.assigned.writer_group;
-                    self.open_owed(&partition, &held.assigned, &Asked::default(), None)
+                    let by_count = Asked::default();
+                    silent
+                        .ask_record(|| self.open_owed(&partition, &held.assigned, &by_count, None))
                         .map(|ended| ended.filter(|ended| ended.moved_to() != Some(named)))
                 }
             };
@@ -546,15 +585,17 @@ impl Mover {
         // and decided with none under way, all else read again.
         drop(alone);
         let compared = self.compare_strays();
+        let _alone = self.one.lock().expect("moves poisoned");
         if !compared.is_empty() {
-            let _alone = self.one.lock().expect("moves poisoned");
             for held in (listed.items.iter()).filter(|held| compared.contains(&held.item)) {
                 left.remove(&held.item);
                 self.only_there(&held.item, &held.assigned, &heads, &mut left);
             }
         }
+        // Last: a source let go just now keeps its latest versions no longer.
+        self.let_go_listed(&listed.items, &mut silent);
         self.say_past(past);
-        (finished, left)
+        (finished, left, silent)
     }
 
     /// `partition`, its last move owed nothing more, looked for in the other
@@ -636,6 +677,9 @@ impl Mover {
             let mover = Self::seated(seated).map_err(StoreError::Unavailable)?;
             let abort = Change::Abort { read: read.clone() };
             assignment::set(&**open, &item, &abort, &mover).map_err(not_set)?;
+            if !Arc::ptr_eq(source, to) {
+                self.let_go_aborted(source, to, partition);
+            }
             tracing::info!(
                 partition,
                 from = read.writer_group,
@@ -680,6 +724,9 @@ impl Mover {
             let reopened = self.undo_let_go(partition, &reading, &item, why);
             if across || matches!(reopened, Ok(true)) {
                 to.serve([partition]);
+            }
+            if across && reopened.is_ok() {
+                self.let_go_aborted(source, to, partition);
             }
             return reopened.map(|_| None);
         }
@@ -742,6 +789,9 @@ impl Mover {
                 let why = "its target does not hold the range at the source's close";
                 if self.undo_let_go(partition, &reading, &item, why)? || across {
                     to.serve([partition]);
+                }
+                if across {
+                    self.let_go_aborted(source, to, partition);
                 }
                 Ok(None)
             }
@@ -935,35 +985,51 @@ impl Mover {
     /// named its owner's (a database count raised; step 3d, section 6.8):
     /// its owner and that database. Through the record, only ever the
     /// database it names: another's row is what an earlier move left.
-    fn misplaced(&self, partition: &str) -> Result<Option<(u32, usize)>> {
+    ///
+    /// A database in `silent` is not asked, and one that does not answer
+    /// goes there: refused either way, but where the record names another.
+    /// The record alike, once it does not answer.
+    fn misplaced(&self, partition: &str, silent: &mut Silent) -> Result<Option<(u32, usize)>> {
+        let tip_in = |store: &Arc<PostgresStore>, silent: &mut Silent| {
+            silent.ask(self.number_of(store), store, || store.range_tip(partition))
+        };
         let dataset = crate::range::dataset_of(partition);
-        let mut named = None;
-        for (d, store) in self.stores.iter().enumerate() {
-            let Some(tip) = store.range_tip(partition)? else {
-                continue;
+        // The owner the row in `store` names, where it stands further on
+        // than at that owner's home: once moved home, the home holds it
+        // level, and it is not moved again. Or level with a home that is a
+        // move's pointer to it: its open owed (the review's C3).
+        let from_home = |store: &Arc<PostgresStore>, silent: &mut Silent| -> Result<Option<u32>> {
+            let Some(tip) = tip_in(store, silent)? else {
+                return Ok(None);
             };
             let owner = tip
                 .writer_group
                 .filter(|group| *group < self.groups.count())
                 .unwrap_or_else(|| meridian_changes::groups::owner(dataset, self.groups.count()));
-            // Further on than at its owner's home: once moved home, the
-            // home holds it level, and it is not moved again. Or level with
-            // a home that is a move's pointer to it: its open owed (the
-            // review's C3).
             let home = self.database_of(owner);
-            let at_home = home.range_tip(partition)?;
+            let at_home = tip_in(home, silent)?;
             let pointed = at_home.as_ref().is_some_and(|at| at.let_go);
-            if !Arc::ptr_eq(store, home)
+            let further = !Arc::ptr_eq(store, home)
                 && !tip.closed
                 && (at_home.as_ref().map_or(0, |at| at.head) < tip.head
-                    || (pointed && at_home.as_ref().is_some_and(|at| at.head <= tip.head)))
-            {
-                // Asked once, and only of a range found so.
-                let of_record = match named {
-                    Some(read) => read,
-                    None => *named.insert(self.named_now(partition)?),
-                };
-                if of_record.is_none_or(|database| database as usize == d) {
+                    || (pointed && at_home.as_ref().is_some_and(|at| at.head <= tip.head)));
+            Ok(further.then_some(owner))
+        };
+        let mut named = None;
+        for (d, store) in self.stores.iter().enumerate() {
+            let owner = from_home(store, silent);
+            if matches!(owner, Ok(None)) {
+                continue;
+            }
+            // Asked once, and only of a range found so or not read: what
+            // stands in a database the record does not name is no answer,
+            // nor is that database's silence.
+            let of_record = match named {
+                Some(read) => read,
+                None => *named.insert(silent.ask_record(|| self.named_now(partition))?),
+            };
+            if of_record.is_none_or(|database| database as usize == d) {
+                if let Some(owner) = owner? {
                     return Ok(Some((owner, d)));
                 }
             }
@@ -978,7 +1044,7 @@ impl Mover {
     }
 
     /// `partition`'s row in the record now, none where it has none or none
-    /// is wired.
+    /// is wired: waited for in time, whatever the record's server does.
     fn assigned_now(&self, partition: &str) -> Result<Option<Assigned>> {
         let Some((open, _)) = &self.record else {
             return Ok(None);
@@ -987,19 +1053,27 @@ impl Mover {
             store: "lake".into(),
             item: partition.to_string(),
         };
-        open()
-            .map_err(|failed| meridian_changes::seat::silent(&failed))
-            .and_then(|mut client| assignment::now(&mut client, &item))
-            .map_err(StoreError::Unavailable)
+        let open = Arc::clone(open);
+        meridian_changes::as_read::in_time(move || {
+            let mut client = open().map_err(|failed| meridian_changes::seat::silent(&failed))?;
+            assignment::now(&mut client, &item)
+        })
+        .map_err(meridian_changes::seat::silent_where_cancelled)
+        .map_err(StoreError::Unavailable)
     }
 
-    fn owner_now(&self, partition: &str) -> Result<Option<(u32, crate::postgres::RangeTip)>> {
+    fn owner_now(
+        &self,
+        partition: &str,
+        silent: &mut Silent,
+    ) -> Result<Option<(u32, crate::postgres::RangeTip)>> {
         let dataset = crate::range::dataset_of(partition);
         let guess = self.groups.owner_by(partition, dataset);
         let mut asked = vec![self.database_of(guess)];
         asked.extend(self.stores.iter());
         for store in asked {
-            let Some(tip) = store.range_tip(partition)? else {
+            let tip = silent.ask(self.number_of(store), store, || store.range_tip(partition))?;
+            let Some(tip) = tip else {
                 continue;
             };
             self.groups.assign(partition, tip.writer_group);
@@ -1014,74 +1088,6 @@ impl Mover {
         Ok(None)
     }
 
-    /// The move's request checked (fixtures/lake/move-lake-partition.yaml):
-    /// answers the group that owns the range now.
-    pub fn check(&self, request: &MoveLakePartitionRequest) -> std::result::Result<u32, Refused> {
-        let partition = request.partition.as_str();
-        let invalid = |field: &'static str, words: String| Refused {
-            status: meridian_bus::RefusalStatus::InvalidArgument,
-            field,
-            words,
-        };
-        if partition == meridian_changes::CONTROL {
-            return Err(invalid(
-                "partition",
-                "the lake's control partition is group 0's, always: it is never moved".into(),
-            ));
-        }
-        if request.target_group >= self.groups.count() {
-            return Err(invalid(
-                "target_group",
-                format!(
-                    "the lake has {} writer group(s), numbered from 0: there is no group {}",
-                    self.groups.count(),
-                    request.target_group
-                ),
-            ));
-        }
-        let unavailable = |failed: StoreError| Refused {
-            status: meridian_bus::RefusalStatus::Unavailable,
-            field: "partition",
-            words: failed.to_string(),
-        };
-        let Some((from, tip)) = self.owner_now(partition).map_err(unavailable)? else {
-            return Err(invalid(
-                "partition",
-                format!(
-                    "the lake has no range {partition:?}: a dataset's ID, or one of its ranges"
-                ),
-            ));
-        };
-        if tip.closed {
-            return Err(invalid(
-                "partition",
-                format!("{partition} was split: each of its ranges moves on its own"),
-            ));
-        }
-        if from == request.target_group {
-            return Err(invalid(
-                "target_group",
-                format!("writer group {from} owns {partition} already"),
-            ));
-        }
-        if self
-            .under_way
-            .lock()
-            .expect("moves poisoned")
-            .contains(crate::range::dataset_of(partition))
-        {
-            return Err(Refused {
-                status: meridian_bus::RefusalStatus::FailedPrecondition,
-                field: "partition",
-                words: format!(
-                    "a move in dataset {} is under way: ask again once it ends",
-                    crate::range::dataset_of(partition)
-                ),
-            });
-        }
-        Ok(from)
-    }
-
     /// `partition`'s dataset marked as under way: refused another move
     /// until [`Mover::run`] ends.
     pub fn begin(&self, partition: &str) -> bool {
@@ -1093,27 +1099,32 @@ impl Mover {
 
     /// The move, start to end, after [`Mover::check`] and [`Mover::begin`]:
     /// how it ended, its record made, not yet logged.
+    /// However it ends, at its first look alike, its dataset is free after.
     pub fn run(&self, partition: &str, target: u32, asked: &Asked) -> Result<Ended> {
+        let _under_way = serving::UnderWay::until_dropped(self, partition);
         // To another database than the one it is written in: once every
         // member reads both.
         if self.rollout.is_some() && self.stores.len() > 1 {
-            let written = match self.misplaced(partition)? {
+            let written = match self.misplaced(partition, &mut Silent::default())? {
                 Some((_, d)) => Some(&self.stores[d]),
                 None => self
-                    .owner_now(partition)?
+                    .owner_now(partition, &mut Silent::default())?
                     .map(|(from, _)| self.database_of(from)),
             };
             if written.is_some_and(|written| !Arc::ptr_eq(written, self.database_of(target))) {
                 self.wait_for_rollout(partition);
             }
         }
-        self.run_from(partition, target, asked, None)
+        // Held in a database its group does not write, it moves from there.
+        let away = self
+            .held_away(partition, &mut Silent::default())?
+            .filter(|(group, _)| *group < self.groups.count());
+        self.run_from(partition, target, asked, away)
     }
 
     /// [`Self::run`], from `away` -- the group and database whose rows hold
     /// the range where its owner's database holds none of it (a database
-    /// count raised: a move to the owner's own database, its group
-    /// unchanged).
+    /// count raised).
     fn run_from(
         &self,
         partition: &str,
@@ -1126,10 +1137,6 @@ impl Mover {
         if let (true, Ok(done)) = (self.logs, &ended) {
             self.log(done);
         }
-        self.under_way
-            .lock()
-            .expect("moves poisoned")
-            .remove(crate::range::dataset_of(partition));
         ended
     }
 
@@ -1161,9 +1168,11 @@ impl Mover {
         let (from, source) = match away {
             Some((group, d)) => (group, &self.stores[d]),
             None => {
-                let (from, _) = self.owner_now(partition)?.ok_or_else(|| {
-                    StoreError::Unavailable(format!("the lake has no range {partition}"))
-                })?;
+                let (from, _) = self
+                    .owner_now(partition, &mut Silent::default())?
+                    .ok_or_else(|| {
+                        StoreError::Unavailable(format!("the lake has no range {partition}"))
+                    })?;
                 (from, self.database_of(from))
             }
         };
@@ -1259,11 +1268,16 @@ impl Mover {
         if let (Err(_), Some(read)) = (&ended, &reading) {
             self.held_as_found(partition, read.row());
         }
+        // Once the record says where the range is, never before.
+        if !Arc::ptr_eq(source, to) && !matches!(ended, Ok(Ended::Moved(..))) {
+            self.let_go_aborted(source, to, partition);
+        }
         ended
     }
 
     /// [`Self::run_alone`]'s warm, gate, hold and switch, `switching` the
-    /// record's switch where the move runs through it.
+    /// record's switch where the move runs through it; and, the target
+    /// opened in another database, the source's latest versions let go.
     #[allow(clippy::too_many_arguments)]
     fn warm_and_switch(
         &self,
@@ -1293,11 +1307,15 @@ impl Mover {
         // databases its database first copies the range, then its change
         // log (section 6.4).
         let across = !Arc::ptr_eq(source, to);
+        if across {
+            self.copied(partition);
+        }
         if let Some(switching) = switching.filter(|_| across) {
             to.begin_copy(partition, switching.read)?;
         }
+        let read = switching.map(|switching| switching.read);
         let mut copied = if across {
-            to.copy_range_from(source, partition, 0)?
+            to.copy_range_from(source, partition, 0, read)?
         } else {
             0
         };
@@ -1305,7 +1323,7 @@ impl Mover {
         // wait: a move that can no longer switch copies no more (M2 4.2,
         // Crashes).
         let not_changed = || {
-            let asked = switching.map_or(Ok(()), |switching| switching.read.not_changed());
+            let asked = read.map_or(Ok(()), |read| read.not_changed());
             asked.map_err(|why| StoreError::Unavailable(format!("{partition} is not moved: {why}")))
         };
         if across {
@@ -1362,12 +1380,24 @@ impl Mover {
                 return Ok(aborted(MoveAbortCause::Lag, None));
             }
             if across {
-                copied = to.copy_range_from(source, partition, copied)?;
+                copied = to.copy_range_from(source, partition, copied, read)?;
             }
             std::thread::sleep(Duration::from_millis(100));
             not_changed()?;
         }
-        // Hold and switch, under the range's row.
+        // Hold and switch, under the range's row, the token the record's
+        // switch answered kept for the source's let-go.
+        let switched_at = std::cell::Cell::new(None);
+        let switch = |closing: u64| {
+            let asked = switching.expect("asked of a switch it was given");
+            (asked.switch)(closing).inspect(|token| switched_at.set(Some(*token)))
+        };
+        let switching = switching.map(|asked| Switching {
+            switch: &switch,
+            named: asked.named,
+            read: asked.read,
+            owed: asked.owed,
+        });
         let (switched, times) = source.switch_range_timed(
             to,
             partition,
@@ -1375,7 +1405,7 @@ impl Mover {
             self.settings.switch,
             self.settings.digest_differs(),
             copied,
-            switching,
+            switching.as_ref(),
         )?;
         *self.switched.lock().expect("moves poisoned") = Some(times);
         match switched {
@@ -1388,6 +1418,9 @@ impl Mover {
                     epoch,
                     "a range moved to another writer group"
                 );
+                if across && matches!(switched, Switched::Moved { .. }) {
+                    self.let_go_source(source, to, partition, switched_at.get());
+                }
                 Ok(Ended::Moved(PartitionMoved {
                     component: "lake".into(),
                     partition: partition.to_string(),
@@ -1402,7 +1435,8 @@ impl Mover {
             }
             Switched::TimedOut => Ok(aborted(MoveAbortCause::Timeout, None)),
             Switched::Short { holds } => {
-                let closed = switching.and_then(|switching| switching.read.row().closed_sequence);
+                let closed =
+                    (switching.as_ref()).and_then(|switching| switching.read.row().closed_sequence);
                 Err(self.not_moved_short(partition, closed.unwrap_or(0), source, holds))
             }
             Switched::DigestDiffers {

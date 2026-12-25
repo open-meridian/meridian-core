@@ -87,6 +87,11 @@ pub fn owed(book: &Book, ctx: &Context, cutoff_ns: i64) -> crate::store::Result<
     Ok(acts)
 }
 
+/// Whether an account has its entry of the backfill.
+fn backfilled(book: &Book) -> bool {
+    book.entries.iter().any(|entry| entry.kind == BACKFILLED)
+}
+
 /// The instruments [`owed`] asks about, which a backfill reads the records
 /// of: those of the executions minted before `cutoff_ns`, and of each
 /// execution a booking minted before it books, whenever that was minted.
@@ -157,6 +162,9 @@ fn record_control(bus: &Bus, store: &dyn Store, cutoff_ns: i64, done: bool) -> R
 
 /// The backfill, run at start until done. Says how many accounts it wrote
 /// to; an instrument store that does not answer leaves it to the next start.
+/// So does an account out of this member's reach, and one another writer
+/// group writes that its own writer has not backfilled yet: the record of it
+/// done is the whole book's, so it is never made over some accounts alone.
 pub fn backfill(bus: &Bus, store: &dyn Store) -> Result<usize, String> {
     let control = store
         .book(CONTROL_ACCOUNT)
@@ -176,13 +184,13 @@ pub fn backfill(bus: &Bus, store: &dyn Store) -> Result<usize, String> {
         }
     };
     drop(control);
-    let mut written = 0;
+    let (mut written, mut left) = (0, 0);
     for account in store.accounts().map_err(|failed| failed.to_string())? {
         if account == CONTROL_ACCOUNT {
             continue;
         }
         let book = store.book(&account).map_err(|failed| failed.to_string())?;
-        if book.entries.iter().any(|entry| entry.kind == BACKFILLED) {
+        if backfilled(&book) {
             continue;
         }
         let named = named_before(&book, cutoff_ns);
@@ -236,10 +244,25 @@ pub fn backfill(bus: &Bus, store: &dyn Store) -> Result<usize, String> {
             }
             Ok(Acted::Duplicate(_)) => {}
             Err(StoreError::Invalid(said)) if said == NOTHING_OWED => {}
-            // Another writer group's account (step 3d): its own writer does it.
-            Err(StoreError::NotOwned { .. }) => {}
+            // Another writer group's account (step 3d): its own writer does
+            // it, at its start, unless the whole book is said done before.
+            Err(StoreError::NotOwned { .. }) => {
+                let book = store.book(&account).map_err(|failed| failed.to_string())?;
+                let owes = owed(&book, &ctx, cutoff_ns).map_err(|failed| failed.to_string())?;
+                if !backfilled(&book) && !owes.is_empty() {
+                    left += 1;
+                }
+            }
             Err(failed) => return Err(failed.to_string()),
         }
+    }
+    if left > 0 {
+        tracing::info!(
+            accounts = left,
+            "the fixed-income backfill is not done: their own writer groups' writers backfill \
+             them, and a later start says it done"
+        );
+        return Ok(written);
     }
     record_control(bus, store, cutoff_ns, true)?;
     Ok(written)

@@ -49,12 +49,12 @@ fn opener(record: &Scratch) -> Arc<meridian_bor::partition_moves::OpenRecord> {
 }
 
 /// The mover: group 0's seat taken in the record.
-fn mover_of(record: &Scratch) -> assignment::Mover {
+pub(super) fn mover_of(record: &Scratch) -> assignment::Mover {
     taken_by(record, "bor-0")
 }
 
 /// Group 0's seat taken in the record by `holder`.
-fn taken_by(record: &Scratch, holder: &str) -> assignment::Mover {
+pub(super) fn taken_by(record: &Scratch, holder: &str) -> assignment::Mover {
     let open = opener(record);
     let seat = Seat {
         store: "bor".into(),
@@ -75,7 +75,7 @@ fn fixed(mover: assignment::Mover) -> Arc<Seated> {
 
 /// A partition group 0 owns at two groups, seeded in the record at group
 /// 0, database 0.
-fn group_zeros(record: &Scratch, nth: usize) -> String {
+pub(super) fn group_zeros(record: &Scratch, nth: usize) -> String {
     let partition = (0..8)
         .map(meridian_bor::store::partition_named)
         .filter(|partition| meridian_changes::groups::owner(partition, 2) == 0)
@@ -93,7 +93,7 @@ fn item(partition: &str) -> Item {
     }
 }
 
-fn now(record: &Scratch, partition: &str) -> Assigned {
+pub(super) fn now(record: &Scratch, partition: &str) -> Assigned {
     let mut client = postgres::Client::connect(record, postgres::NoTls).unwrap();
     assignment::now(&mut client, &item(partition))
         .unwrap()
@@ -419,7 +419,7 @@ fn a_move_its_mover_stopped_in_before_the_switch_is_undone_or_finished_from_the_
 // ---- Rows part 4c-iv ------------------------------------------------------
 
 /// `mover` run on `partition` to group 1, stopped at `point`.
-fn stopped_at(mover: &Mover, point: &str, partition: &str) {
+pub(super) fn stopped_at(mover: &Mover, point: &str, partition: &str) {
     use meridian_changes::moves::points;
     points::arm(
         point,
@@ -513,7 +513,10 @@ fn seated_two_databases(tag: &str) -> (Vec<Scratch>, Vec<Arc<PostgresStore>>, Sc
 
 /// [`seated_two_databases`] over `count` book databases: past the two
 /// groups' own, databases neither group's home is in.
-fn seated_databases(tag: &str, count: usize) -> (Vec<Scratch>, Vec<Arc<PostgresStore>>, Scratch) {
+pub(super) fn seated_databases(
+    tag: &str,
+    count: usize,
+) -> (Vec<Scratch>, Vec<Arc<PostgresStore>>, Scratch) {
     let urls: Vec<Scratch> = (0..count)
         .map(|_| {
             let (url, migrated) = isolated();
@@ -532,6 +535,10 @@ fn seated_databases(tag: &str, count: usize) -> (Vec<Scratch>, Vec<Arc<PostgresS
         store
     };
     let zeros: Vec<Arc<PostgresStore>> = urls.iter().map(|url| store(url, 0)).collect();
+    // As a member's are: each knows which database it is.
+    for zero in &zeros {
+        zero.link_databases(&zeros);
+    }
     Store::adopt(zeros[0].as_ref()).unwrap();
     Store::adopt(store(&urls[1], 1).as_ref()).unwrap();
     let record = Scratch::ownership_record(&super::url(), &unique(tag).replace('-', "_"));
@@ -1461,14 +1468,19 @@ fn a_copy_left_in_the_other_database_after_an_undo_is_neither_served_nor_written
     );
 }
 
+#[path = "moves/by_hand.rs"]
+mod by_hand;
 #[path = "moves/closes.rs"]
 mod closes;
 #[path = "moves/movers.rs"]
 pub(super) mod movers;
-use movers::{mover_over, mover_unraised, take_raised};
+pub(super) use movers::mover_over;
+use movers::{mover_unraised, take_raised};
 
 #[path = "moves/raises.rs"]
 mod raises;
 
 #[path = "moves/seeded.rs"]
 mod seeded;
+#[path = "moves/settles.rs"]
+mod settles;

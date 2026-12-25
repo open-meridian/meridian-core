@@ -219,12 +219,16 @@ fn a_range_back_open_at_an_older_sequence_than_the_records_close_is_not_raised()
 /// alone: the process keeps a re-take for good
 /// ([`meridian_changes::seat::retake_through`]), and one that holds the
 /// [`Scratch`] keeps its schema with it.
-pub(super) fn take_items_of(record: &str, group: u32, holder: &str) -> meridian_changes::TookOver {
+pub(in super::super) fn take_items_of(
+    record: &str,
+    group: u32,
+    holder: &str,
+) -> meridian_changes::TookOver {
     take_items_among(record, group, holder, 2)
 }
 
 /// [`take_items_of`], the lake's writer groups `writer_groups` in all.
-fn take_items_among(
+pub(in super::super) fn take_items_among(
     record: &str,
     group: u32,
     holder: &str,
@@ -384,7 +388,7 @@ fn across_recorded(tag: &str) -> (Across, Scratch, String) {
 /// Every member with no write-ahead stream, as `tolerant` has none. A test
 /// store is in one otherwise, where an open lost after its take-back point
 /// was used is not made again ([`taken_back`]).
-pub(super) fn no_stream(a: &Across) {
+pub(in super::super) fn no_stream(a: &Across) {
     for store in a.zeros.iter().chain(&a.ones) {
         meridian_lake::Store::in_stream(&**store, meridian_lake::postgres::NO_STREAM);
     }
@@ -593,7 +597,9 @@ fn a_copy_with_two_databases_at_its_close_is_not_made_again_and_both_are_named()
     points::disarm("lake.switch.between", &dataset);
     assert!(matches!(ran, Ok(Ended::Moved(_))), "{ran:?}");
     let source = zeros[2].range_tip(&dataset).unwrap().expect("a row");
-    zeros[1].copy_range_from(&zeros[2], &dataset, 0).unwrap();
+    zeros[1]
+        .copy_range_from(&zeros[2], &dataset, 0, None)
+        .unwrap();
     zeros[1]
         .point_moved_in(&zeros[2], &dataset, source.head, 0, None)
         .unwrap();

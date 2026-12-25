@@ -95,8 +95,9 @@ impl PostgresStore {
     /// This database's items for the record's seed, at `count` writer
     /// groups, this database `database` of `databases` (M2 2.5): each
     /// dataset's and range's group its `writer_group`, else its dataset's
-    /// rendezvous owner at the count (a range stays with its dataset's group
-    /// until moved); its epoch, -1 for a move's pointer; the takeover's time
+    /// rendezvous owner at the count (a split's child that names none is given
+    /// its nearest recorded ancestor's group by the record's own seed, 0047);
+    /// its epoch, -1 for a move's pointer; the takeover's time
     /// that raised it there, where `lake_writer_took_over` keeps one. A row
     /// no one has written (head 0) is this database's only where it is the
     /// home of its group, and a written row of the item in another database

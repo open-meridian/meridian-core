@@ -1,6 +1,12 @@
 SHELL := /bin/bash
 PY     := python3
 
+# git sets these for a hook, and from a linked worktree GIT_DIR is absolute:
+# a target's own `git init` or `git commit`, a self-test's in its temporary
+# directory, would then be the pushing repository's (2026-12-21). No target
+# needs them: each runs in the tree, where git finds the same repository.
+unexport GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+
 RUST_VERSION := 1.90
 COMPOSE := docker compose
 # The gate's suites that start a database, use it and throw it away start it
@@ -746,8 +752,9 @@ build:
 # Everything that needs nothing but a toolchain: the unit tests, and the
 # integration tests that stand up their own world in-process -- the conductor
 # binary crate's wiring module on its own run, since a filter after -- applies to every
-# binary a run selects, the unit tests' too -- run from the test binaries'
-# image, which nothing compiles again (ruling 1068).
+# binary a run selects, the unit tests' too, and the store binaries' refused
+# starts (tests/start.rs) -- run from the test binaries' image, which nothing
+# compiles again (ruling 1068).
 #
 # The run's own output is kept, and on a failure the failing tests' is
 # printed from it: a run on CI is not repeatable at will, and a test that
@@ -759,7 +766,9 @@ build:
 UNIT_TESTS ?= all
 UNIT_TESTS_SOME = $(filter-out all,$(or $(strip $(UNIT_TESTS)),all))
 WIRING := run-tests -p meridian-conductor-bin --test it -- wiring::
-UNIT_TESTS_RUN = $(if $(UNIT_TESTS_SOME),$(if $(filter none,$(UNIT_TESTS)),true,run-tests $(addprefix -p ,$(UNIT_TESTS)) --lib$(if $(filter meridian-conductor-bin,$(UNIT_TESTS)), && $(WIRING))),run-tests --workspace --lib && $(WIRING))
+STARTED := meridian-bor-bin meridian-lake-bin
+STARTS = run-tests $(addprefix -p ,$(or $(filter $(STARTED),$(UNIT_TESTS)),$(STARTED))) --test start
+UNIT_TESTS_RUN = $(if $(UNIT_TESTS_SOME),$(if $(filter none,$(UNIT_TESTS)),true,run-tests $(addprefix -p ,$(UNIT_TESTS)) --lib$(if $(filter meridian-conductor-bin,$(UNIT_TESTS)), && $(WIRING))$(if $(filter $(STARTED),$(UNIT_TESTS)), && $(STARTS))),run-tests --workspace --lib && $(WIRING) && $(STARTS))
 test: tests-image
 	@log=$$(mktemp); \
 	mkdir -p .junit; \
@@ -4210,6 +4219,9 @@ chart-check:
 		|| { echo "chart-check FAILED: the lake's writer group 1 in ha does not take a Lease of its own, check-meridian-runtime-lake-group-1" >&2; exit 1; }; \
 	$(HELM_TEMPLATE) check deploy/chart $$base --set bor.writerGroups=0 >/dev/null 2>&1 \
 		&& { echo "chart-check FAILED: bor.writerGroups=0 rendered; a store has one writer group at least" >&2; exit 1; }; true
+	@# A store's counts lowered (decided 2026-12-23): refused in ha, and with
+	@# several databases in every profile (tools/chart_counts.py).
+	@$(PY) tools/chart_counts.py .chart-scratch $(HELM_TEMPLATE)
 	@# Step 3d, stage B (section 6.3; MERIDIAN_BOR_PARTITIONS ruled
 	@# 2026-11-13): bor.partitions, 1 by default, told to every bor member
 	@# and the migrate Job, which makes the partitions' head rows; 0 and 65

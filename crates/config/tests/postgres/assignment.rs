@@ -619,7 +619,7 @@ pub(super) fn movable(tag: &str, store: &str) -> (Scratch, PostgresStore, Mover)
 
 /// `writer_group`'s seat of `store` (two groups) taken by `holder`, as
 /// the record holds it now: the holder and its token.
-fn holder_of_seat(
+pub(super) fn holder_of_seat(
     record: &mut postgres::Client,
     store: &str,
     writer_group: i32,

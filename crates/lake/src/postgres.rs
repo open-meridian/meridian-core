@@ -24,6 +24,7 @@ use meridian_domain::v1::{
     EntitlementsChangedEvent, InstrumentType, ObservationsWantedEvent, SourcePriority,
 };
 
+mod counted;
 mod heads;
 mod look;
 mod moves;
@@ -31,6 +32,7 @@ mod pinned;
 mod placing;
 pub(crate) use placing::whereabouts_unread;
 mod seed;
+pub(crate) mod split;
 pub(crate) use heads::at_look;
 pub use moves::{Head, RangeTip, Standing, SwitchTimes, Switched, Switching};
 pub use seed::SeedHeld;
@@ -69,18 +71,26 @@ thread_local! {
 /// on this thread found them, and whether each answered the range: from
 /// the look each read chose what it answers by, in its own transaction, so
 /// the snapshot its rows came from (step 3d; the review of 2026-11-23 of
-/// the lake's routing, findings 3, 5 and 6). For a lake over several
-/// databases ([`crate::spread::Spread`]), which holds what its databases
-/// answered together; with one, nothing is noted. A read made inside
-/// another's notes its own.
-///
-/// INTERIM(v32): gone when v32's ownership record says where a range is
-/// read.
+/// the lake's routing, findings 3, 5 and 6). The heads read in the
+/// answer's own snapshot (M2 section 5 rule 3): what a read routed by the
+/// ownership record is held to. For a lake over several databases
+/// ([`crate::spread::Spread`]), which holds what its databases answered
+/// together; with one, nothing is noted. A read made inside another's
+/// notes its own.
 pub(crate) fn standing_during<T>(read: impl FnOnce() -> T) -> (T, Vec<Standing>) {
     let outer = STANDING.with(|noted| noted.borrow_mut().replace(Vec::new()));
     let answer = read();
     let noted = STANDING.with(|noted| std::mem::replace(&mut *noted.borrow_mut(), outer));
     (answer, noted.unwrap_or_default())
+}
+
+/// `rows` kept for the asker of [`standing_during`], where one asked.
+fn noted(rows: Vec<Standing>) {
+    STANDING.with(|noted| {
+        if let Some(noted) = noted.borrow_mut().as_mut() {
+            noted.extend(rows);
+        }
+    });
 }
 
 /// The next reads on this thread say the heads of the snapshot each answers
@@ -214,6 +224,8 @@ pub struct PostgresStore {
     placing: std::sync::OnceLock<placing::Placing>,
     placed:
         std::sync::Mutex<std::collections::HashMap<String, Option<meridian_changes::token::Token>>>,
+    /// The splits made here that the record does not hold yet.
+    owed_splits: split::OwedSplits,
 }
 
 /// The dataset locks' space (several writer groups): a dataset's batch
@@ -484,6 +496,7 @@ impl PostgresStore {
             latest_all: std::sync::atomic::AtomicBool::new(false),
             placing: std::sync::OnceLock::new(),
             placed: std::sync::Mutex::default(),
+            owed_splits: split::OwedSplits::default(),
             retakes_as: "lake",
         })
     }
@@ -973,7 +986,8 @@ impl PostgresStore {
     #[doc(hidden)]
     pub fn unconverted_counts_planned(&self) -> Result<(String, Vec<String>)> {
         let mut conn = self.conn()?;
-        let statement = unconverted_counts_statement(self.superseded(&mut *conn)?);
+        let superseded = self.superseded(&mut *conn)?;
+        let statement = unconverted_counts_statement(superseded, self.databases > 1);
         let plan = conn
             .query(&format!("EXPLAIN {statement}"), &[])
             .map_err(unavailable)?
@@ -989,7 +1003,8 @@ impl PostgresStore {
     #[doc(hidden)]
     pub fn closed_day_counts_planned(&self) -> Result<(String, Vec<String>)> {
         let mut conn = self.conn()?;
-        let statement = closed_day_counts_statement(self.superseded(&mut *conn)?);
+        let superseded = self.superseded(&mut *conn)?;
+        let statement = closed_day_counts_statement(superseded, self.databases > 1);
         let plan = conn
             .query(&format!("EXPLAIN {statement}"), &[])
             .map_err(unavailable)?
@@ -1915,17 +1930,20 @@ fn in_force_rows(columns: &str, filter: &str, superseded: &str) -> (String, Stri
 /// ([`in_force_rows`]). It names no range and no month, so its plan holds
 /// every month table the lake keeps, and it reads every unconverted version
 /// kept: a join costs less, and bounds nothing (the catalogue's figures do,
-/// M4 section 6).
-fn unconverted_counts_statement(superseded: &str) -> String {
-    let (rows, in_force) = in_force_rows(
-        "dataset, data_type, row_key, version",
-        "unconverted",
-        superseded,
-    );
+/// M4 section 6). Over `several` databases, the count of each range's
+/// ([`counted`]).
+fn unconverted_counts_statement(superseded: &str, several: bool) -> String {
+    let columns = "dataset, data_type, row_key, version";
+    let (rows, in_force) = if several {
+        in_force_rows(&format!("{columns}, partition"), "unconverted", superseded)
+    } else {
+        in_force_rows(columns, "unconverted", superseded)
+    };
+    let of = counted::of_row(several);
     format!(
-        "SELECT r.dataset, count(*) FROM {rows}
+        "SELECT {of}, count(*) FROM {rows}
           WHERE {in_force}
-          GROUP BY r.dataset"
+          GROUP BY {of}"
     )
 }
 
@@ -1935,18 +1953,29 @@ fn unconverted_counts_statement(superseded: &str) -> String {
 /// else the reason it was recorded with. Only a row recorded flagged
 /// (lake_row_closed, migration 6) or re-checked since (lake_closed_day) can
 /// count, so only those are read, never every row kept (ruling 816); each
-/// while it is its row key's version in force (ruling 1006 (c)).
-fn closed_day_counts_statement(superseded: &str) -> String {
-    let (flagged, in_force) = in_force_rows(
-        "dataset, data_type, row_key, version, sequence, closed_reason",
-        "closed_reason <> 0",
-        superseded,
-    );
+/// while it is its row key's version in force (ruling 1006 (c)). Over
+/// `several` databases, the count of each range's ([`counted`]).
+fn closed_day_counts_statement(superseded: &str, several: bool) -> String {
+    let columns = "dataset, data_type, row_key, version, sequence, closed_reason";
+    let (flagged, in_force) = if several {
+        let columns = format!("{columns}, partition");
+        in_force_rows(&columns, "closed_reason <> 0", superseded)
+    } else {
+        in_force_rows(columns, "closed_reason <> 0", superseded)
+    };
+    let of = counted::of_row(several);
+    let named = if several { " AS dataset" } else { "" };
     // The re-checks of rows recorded unflagged and in force: once
     // `lake_latest` holds every key (step 3d), each found by its key's
     // row there, and its row read in its own range's month alone.
     let rechecked = if superseded == SUPERSEDED_NOW {
-        "(SELECT DISTINCT ON (c.dataset, c.sequence, c.row_key) c.dataset, c.reason
+        let of = if several {
+            counted::of_latest(several)
+        } else {
+            "c.dataset"
+        };
+        format!(
+            "(SELECT DISTINCT ON (c.dataset, c.sequence, c.row_key) {of}, c.reason
             FROM lake_closed_day c
             JOIN lake_latest l ON l.dataset = c.dataset AND l.force_sequence = c.sequence
                               AND l.row_key = coalesce(c.row_key, l.row_key)
@@ -1958,10 +1987,11 @@ fn closed_day_counts_statement(superseded: &str) -> String {
                     AND r.row_key = l.row_key AND r.closed_reason = 0
                   LIMIT 1) r
            ORDER BY c.dataset, c.sequence, c.row_key, c.amendment_id DESC)"
-            .to_string()
+        )
     } else {
+        let of = if several { of } else { "c.dataset" };
         format!(
-            "(SELECT DISTINCT ON (r.dataset, r.sequence, r.row_key) c.dataset, c.reason
+            "(SELECT DISTINCT ON (r.dataset, r.sequence, r.row_key) {of}, c.reason
                 FROM lake_closed_day c
                 JOIN lake_row r ON r.dataset = c.dataset AND r.sequence = c.sequence
                                AND coalesce(c.row_key, r.row_key) = r.row_key
@@ -1974,7 +2004,7 @@ fn closed_day_counts_statement(superseded: &str) -> String {
             count(*) FILTER (WHERE reason IN (1, 2)),
             count(*) FILTER (WHERE reason = 3)
        FROM (
-            SELECT r.dataset, coalesce(a.reason, r.closed_reason) AS reason
+            SELECT {of}{named}, coalesce(a.reason, r.closed_reason) AS reason
               FROM {flagged}
               LEFT JOIN LATERAL (
                    SELECT c.reason FROM lake_closed_day c
@@ -2775,7 +2805,9 @@ impl PostgresStore {
         let mine = self.groups.mine();
         let mut refused: BTreeMap<usize, StoreError> = BTreeMap::new();
         for (partition, parts) in by_range.iter() {
+            let unreached = self.writes_reach(partition).err();
             let failed = match states.get(partition) {
+                _ if unreached.is_some() => unreached,
                 Some((_, false, _, _)) => Some(StoreError::Held(format!(
                     "range {partition} is switching to another writer group: ask again in a moment"
                 ))),
@@ -3491,7 +3523,7 @@ pub(crate) fn write_ahead_refusal<'a>(
 ) -> Option<StoreError> {
     refused.into_iter().find_map(|failed| match failed {
         StoreError::KeyFixed { .. } | StoreError::ShardFenced(_) => None,
-        // INTERIM(v32): a write in the stream to a range that another of the lake's databases holds unserved, or its own where the write's rows are split between databases, for a reason read (the ownership record places it elsewhere, it is short of its last move's close, or it is unserved until it is reconciled) is passed over and its rows are not recorded, so a row whose write was acknowledged can be absent from the lake, with a warning in the log naming its dataset, its rows and why: a caller still waiting on this group hears the refusal by name, one that gave up hears nothing, and where another group answers the write the refusal is dropped and that caller may be told its rows are kept; any other write to such a range in the member's own database stops the stream instead; the two differ until A2 takes the stream off the write path
+        // INTERIM(v32): a write in the stream to a range that another of the lake's databases holds unserved, or its own where the write's rows are split between databases, for a reason read (the ownership record places it elsewhere, it is short of its last move's close, or its place is lost, the record placing it where no row of it is) is passed over and its rows are not recorded, so a row whose write was acknowledged can be absent from the lake, one whose place is lost until a restore's reconcile (M2 4.7), with a warning in the log naming its dataset, its rows and why: a caller still waiting on this group hears the refusal by name, one that gave up hears nothing, and where another group answers the write the refusal is dropped and that caller may be told its rows are kept; any other write to such a range in the member's own database stops the stream instead; the two differ until A2 takes the stream off the write path
         StoreError::Unserved(_) => None,
         _ => Some(again(failed)),
     })
@@ -4175,8 +4207,14 @@ impl Store for PostgresStore {
         self.owned(partition)?;
         self.epoch_now()?;
         self.ask_held(partition)?;
+        let recorded = self.split_read(partition)?;
         let mut conn = self.conn()?;
         let mut tx = conn.transaction().map_err(unavailable)?;
+        // Its commit waits for the standby as an open's does: the record is
+        // written after it (DL 2026-12-24 22:37, 1).
+        // INTERIM(v32): a split's commit whose wait for the standby was cancelled is taken as made, since no notice handler is installed to see the warning, and is lost only by a failover to a server without it, until v32 item 2's own connection driver reads it
+        tx.batch_execute("SET LOCAL synchronous_commit = on")
+            .map_err(unavailable)?;
         // Its batches wait for this one commit (section 6.1).
         lock_dataset(&mut tx, dataset)?;
         let held = tx
@@ -4280,10 +4318,22 @@ impl Store for PostgresStore {
             &mut tx,
             &[(crate::store::CONTROL_SPLIT, split.encode_to_vec(), now_ns)],
         )?;
-        tx.commit().map_err(unavailable)?;
+        let committed = tx.commit().map_err(unavailable).and_then(|()| {
+            // What a test arms to lose this commit's answer.
+            meridian_changes::moves::points::reached("lake.split.answered", partition)
+                .map_err(StoreError::Unavailable)
+        });
+        if let Err(unanswered) = committed {
+            // Whether it was made is not known: read before the next write.
+            if recorded.is_some() {
+                self.split_unanswered(partition, &unanswered);
+            }
+            return Err(unanswered);
+        }
         // The children stay with the parent's group (section 6.1).
-        for child in &children {
-            self.groups.assign(child, named.map(|group| group as u32));
+        self.held_as_their_parent(partition, &children, named.map(|group| group as u32));
+        if let Some(read) = recorded {
+            self.split_recorded(partition, &children, read);
         }
         Ok(split)
     }
@@ -4812,84 +4862,44 @@ impl Store for PostgresStore {
     }
 
     fn counts(&self) -> Result<BTreeMap<String, (u64, u64)>> {
-        let mut conn = self.conn()?;
-        let Some(served) = self.served_everywhere(&mut *conn)? else {
-            return Ok(conn
-                .query(
-                    "SELECT dataset, count(*), count(*) FILTER (WHERE unconverted)
-                       FROM lake_row GROUP BY dataset",
-                    &[],
+        Ok(self
+            .counted(|_, several| {
+                format!(
+                    "SELECT {}, count(*), count(*) FILTER (WHERE r.unconverted)
+                       FROM lake_row r GROUP BY 1",
+                    counted::of_row(several)
                 )
-                .map_err(unavailable)?
-                .iter()
-                .map(|r| {
-                    (
-                        r.get::<_, String>(0),
-                        (r.get::<_, i64>(1) as u64, r.get::<_, i64>(2) as u64),
-                    )
-                })
-                .collect());
-        };
-        // Several databases (step 3d): each range's rows where it is read,
-        // a dataset's ranges summed here and across databases by the spread.
-        let mut out: BTreeMap<String, (u64, u64)> = BTreeMap::new();
-        for r in conn
-            .query(
-                "SELECT dataset, coalesce(partition, dataset), count(*),
-                        count(*) FILTER (WHERE unconverted)
-                   FROM lake_row GROUP BY 1, 2",
-                &[],
-            )
-            .map_err(unavailable)?
-        {
-            if !served(&r.get::<_, String>(1)) {
-                continue;
-            }
-            let at = out.entry(r.get(0)).or_default();
-            at.0 += r.get::<_, i64>(2) as u64;
-            at.1 += r.get::<_, i64>(3) as u64;
-        }
-        Ok(out)
+            })?
+            .into_iter()
+            .map(|(dataset, [rows, unconverted])| (dataset, (rows, unconverted)))
+            .collect())
     }
 
     fn rows_in_force(&self) -> Result<BTreeMap<String, u64>> {
         // The catalogue's own figure, kept as each batch commits: no row
         // read, no month table locked (v31a.17).
-        let mut conn = self.conn()?;
-        let served = self.served_everywhere(&mut *conn)?;
-        let mut out: BTreeMap<String, u64> = BTreeMap::new();
-        for row in conn
-            .query(
-                "SELECT dataset, in_force FROM lake_partition WHERE in_force > 0",
-                &[],
-            )
-            .map_err(unavailable)?
-        {
-            let partition: String = row.get(0);
-            if served.as_ref().is_some_and(|served| !served(&partition)) {
-                continue;
-            }
-            *out.entry(crate::range::dataset_of(&partition).to_string())
-                .or_default() += row.get::<_, i64>(1) as u64;
-        }
-        Ok(out)
+        Ok(self
+            .counted(|_, _| {
+                "SELECT dataset, in_force FROM lake_partition WHERE in_force > 0".to_string()
+            })?
+            .into_iter()
+            .map(|(dataset, [rows])| (dataset, rows))
+            .collect())
     }
 
     fn unconverted_counts(&self) -> Result<BTreeMap<String, u64>> {
         // Read from lake_row_unconverted, which holds only these rows
         // (migration 6), each counted while it is its row key's version in
         // force (ruling 1006 (c)).
-        let mut conn = self.conn()?;
-        let superseded = self.superseded(&mut *conn)?;
-        Ok(conn
-            .query(&unconverted_counts_statement(superseded), &[])
-            .map_err(unavailable)?
-            .iter()
-            .map(|r| (r.get::<_, String>(0), r.get::<_, i64>(1) as u64))
+        Ok(self
+            .counted(unconverted_counts_statement)?
+            .into_iter()
+            .map(|(dataset, [count])| (dataset, count))
             .collect())
     }
 
     fn lowest_kept(&self, partition: &str) -> Result<Option<u64>> {
+        self.reaches_all_of(&[partition.to_string()])?;
         let found: Option<i64> = self
             .conn()?
             .query_one(
@@ -5703,8 +5713,13 @@ impl Store for PostgresStore {
             // Once `lake_latest` holds every key (step 3d), a flagged row or an
             // escalation counts where its version is its key's in force there:
             // no row's every month read to find it.
+            // Each by the range it is in where there are several databases,
+            // as the rows in force are (`counted`).
+            let several = served.is_some();
             let flagged = if superseded == SUPERSEDED_NOW {
-                "SELECT l.dataset,
+                let of = counted::of_latest(several);
+                format!(
+                    "SELECT {of},
                     count(*) FILTER (WHERE e.state = 2),
                     count(*) FILTER (WHERE e.state = 3)
                FROM (SELECT dataset, row_key, version, max(state) AS state
@@ -5716,11 +5731,12 @@ impl Store for PostgresStore {
                       GROUP BY dataset, row_key, version) e
                JOIN lake_latest l ON l.dataset = e.dataset AND l.row_key = e.row_key
                                  AND l.force_version = e.version
-              GROUP BY l.dataset"
-                    .to_string()
+              GROUP BY {of}"
+                )
             } else {
+                let of = counted::of_row(several);
                 format!(
-                    "SELECT r.dataset,
+                    "SELECT {of},
                     count(*) FILTER (WHERE e.state = 2),
                     count(*) FILTER (WHERE e.state = 3)
                FROM (SELECT dataset, sequence, row_key, max(state) AS state
@@ -5733,13 +5749,11 @@ impl Store for PostgresStore {
                JOIN lake_row r ON r.dataset = e.dataset AND r.sequence = e.sequence
                               AND r.row_key = e.row_key
               WHERE NOT {superseded}
-              GROUP BY r.dataset"
+              GROUP BY {of}"
                 )
             };
-            for row in tx.query(&flagged, &[]).map_err(unavailable)? {
-                let dataset = row.get::<_, String>(0);
-                let (suspicious, invalid) =
-                    (row.get::<_, i64>(1) as u64, row.get::<_, i64>(2) as u64);
+            let flagged = tx.query(&flagged, &[]).map_err(unavailable)?;
+            for (dataset, [suspicious, invalid]) in counted::by_dataset(&flagged, served) {
                 let count = counts.entry(dataset).or_default();
                 count.0 = count.0.saturating_sub(suspicious + invalid);
                 count.1 = suspicious;
@@ -5750,18 +5764,10 @@ impl Store for PostgresStore {
     }
 
     fn closed_day_counts(&self) -> Result<BTreeMap<String, (u64, u64)>> {
-        let mut conn = self.conn()?;
-        let statement = closed_day_counts_statement(self.superseded(&mut *conn)?);
-        Ok(conn
-            .query(&statement, &[])
-            .map_err(unavailable)?
-            .iter()
-            .map(|r| {
-                (
-                    r.get::<_, String>(0),
-                    (r.get::<_, i64>(1) as u64, r.get::<_, i64>(2) as u64),
-                )
-            })
+        Ok(self
+            .counted(closed_day_counts_statement)?
+            .into_iter()
+            .map(|(dataset, [closed, early])| (dataset, (closed, early)))
             .collect())
     }
 
@@ -5864,6 +5870,10 @@ impl Store for PostgresStore {
                 meridian_changes::timeline::NOT_RETAKEN.into(),
             ));
         }
+        // The take stands whatever comes of this: left owed, for a write.
+        if let Ok(conn) = self.pool.get() {
+            self.finish_taken_splits(conn, by);
+        }
         Ok(self.fence.epoch())
     }
 
@@ -5888,6 +5898,7 @@ impl Store for PostgresStore {
     ) -> std::result::Result<meridian_changes::ReadChangesReply, meridian_changes::ReadError> {
         use meridian_changes::{ReadChangesReply, ReadError};
         let failed = |failed: StoreError| ReadError::Unavailable(failed.to_string());
+        self.reaches(|item| item == partition).map_err(failed)?;
         let mut conn = self.conn().map_err(failed)?;
         let mut tx = conn
             .build_transaction()
@@ -6720,6 +6731,8 @@ impl PostgresStore {
     /// Whether `partition`'s group's home database, not this one, holds it
     /// at or past this one's head, named that group: moved home, or never
     /// here. Once so, always so -- only a move home settles it.
+    ///
+    /// INTERIM(v32): chosen by this member's own counts and kept in `away_settled` for its life, though the ownership record is wired, so a member of other counts reckons a moved range read where it is not and its answer is refused (`Answered::where_named`); gone when `serves` takes the database from the record's row, rows part 6 (DL 2026-12-23, "A member whose counts differ")
     fn headed_home(&self, partition: &str, group: u32) -> bool {
         let Some(home) = self.home_of(group) else {
             return true;
@@ -6901,6 +6914,7 @@ impl PostgresStore {
         client: &mut impl GenericClient,
         datasets: &[String],
     ) -> Result<Vec<String>> {
+        self.reaches_all_of(datasets)?;
         let every = partitions_of(client, datasets)?;
         if self.databases <= 1 {
             return Ok(every);
@@ -6909,7 +6923,8 @@ impl PostgresStore {
         // over several databases is held to ([`standing_during`]).
         let mut rows: Vec<Standing> = client
             .query(
-                "SELECT dataset, head, state = 'open', writer_group, closed_at IS NOT NULL
+                "SELECT dataset, head, state = 'open', writer_group, closed_at IS NOT NULL,
+                        generation, epoch
                    FROM lake_partition WHERE dataset = ANY($1)",
                 &[&every],
             )
@@ -6935,11 +6950,7 @@ impl PostgresStore {
             })
             .cloned()
             .collect();
-        STANDING.with(|noted| {
-            if let Some(noted) = noted.borrow_mut().as_mut() {
-                noted.extend(rows);
-            }
-        });
+        noted(rows);
         Ok(served)
     }
 
@@ -6973,17 +6984,41 @@ impl PostgresStore {
         &self,
         client: &mut impl GenericClient,
     ) -> Result<Option<impl Fn(&str) -> bool + '_>> {
+        self.reaches(|_| true)?;
         if self.databases <= 1 {
             return Ok(None);
         }
-        let named: BTreeMap<String, Option<i32>> = client
-            .query("SELECT dataset, writer_group FROM lake_partition", &[])
+        // Noted as a read's are, by the same rows: a sum over several
+        // databases is held to them ([`standing_during`]).
+        let mut rows: Vec<Standing> = client
+            .query(
+                "SELECT dataset, head, state = 'open', writer_group, closed_at IS NOT NULL,
+                        generation, epoch
+                   FROM lake_partition",
+                &[],
+            )
             .map_err(unavailable)?
             .iter()
-            .map(|row| (row.get(0), row.get(1)))
+            .map(|row| self.standing_from(row))
             .collect();
+        for row in &mut rows {
+            row.served = self.serves(&row.partition, row.group.map(|group| group as i32));
+        }
+        let served: BTreeMap<String, bool> = rows
+            .iter()
+            .map(|row| (row.partition.clone(), row.served))
+            .collect();
+        noted(rows);
+        // A test commits a copy here, between the heads and the rows.
+        if cfg!(debug_assertions) {
+            meridian_changes::moves::points::reached("lake.sum.heads", &self.database.to_string())
+                .map_err(StoreError::Unavailable)?;
+        }
         Ok(Some(move |partition: &str| {
-            self.serves(partition, named.get(partition).copied().flatten())
+            served
+                .get(partition)
+                .copied()
+                .unwrap_or_else(|| self.serves(partition, None))
         }))
     }
 

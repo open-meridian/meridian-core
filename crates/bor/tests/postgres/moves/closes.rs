@@ -390,6 +390,11 @@ fn mover_by(moved: &MovedAcross, holder: &str) -> Mover {
 }
 
 impl MovedAcross {
+    /// Database `d`'s address.
+    pub(super) fn url(&self, d: usize) -> &str {
+        &self.urls[d]
+    }
+
     pub(super) fn open_asked(
         &self,
     ) -> (Arc<PostgresStore>, meridian_bor::store::Result<Option<u64>>) {
@@ -769,7 +774,7 @@ fn a_source_that_let_its_accounts_go_is_not_copied_from() {
     let (_, opened) = moved.open_asked();
     assert!(matches!(opened, Ok(Some(_))), "{opened:?}");
     moved.stores[0]
-        .forget_partition(&moved.partition, None, &|_| Ok(true))
+        .forget_partition(&moved.partition, None, &|_| Ok(Some(&*moved.stores[1])))
         .unwrap();
     let source = moved.stores[0].tip(&moved.partition).unwrap().expect("one");
     assert_eq!((source.head, source.let_go), (moved.closed, true));
@@ -877,7 +882,7 @@ fn a_head_whose_accounts_were_let_go_is_not_reopened_and_says_so() {
     let (_, opened) = moved.open_asked();
     assert!(matches!(opened, Ok(Some(_))), "{opened:?}");
     moved.stores[0]
-        .forget_partition(&moved.partition, None, &|_| Ok(true))
+        .forget_partition(&moved.partition, None, &|_| Ok(Some(&*moved.stores[1])))
         .unwrap();
     let token = now(&moved.record, &moved.partition).token;
     let words = moved.stores[0]
@@ -962,7 +967,7 @@ fn a_partition_closed_at_0_holds_accounts_and_is_not_copied_from_without_them() 
     let (_, opened) = moved.open_asked();
     assert!(matches!(opened, Ok(Some(_))), "{opened:?}");
     moved.stores[0]
-        .forget_partition(&moved.partition, None, &|_| Ok(true))
+        .forget_partition(&moved.partition, None, &|_| Ok(Some(&*moved.stores[1])))
         .unwrap();
     // The whole copy lost, its head with it.
     let mut client = losing(&moved.urls[1]);
@@ -1046,7 +1051,7 @@ fn a_move_is_not_finished_to_a_copy_whose_accounts_were_let_go() {
     assert!(ran.is_err(), "its switch refused: {ran:?}");
     assert_eq!(now(&record, &partition).moving_to, Some((1, 1)));
     stores[1]
-        .forget_partition(&partition, None, &|_| Ok(true))
+        .forget_partition(&partition, None, &|_| Ok(Some(&*stores[0])))
         .unwrap();
     let ended = mover_over(
         stores.clone(),

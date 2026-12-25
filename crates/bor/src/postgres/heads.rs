@@ -514,11 +514,23 @@ impl PostgresStore {
     /// row still names this partition: a partition moved back meanwhile
     /// keeps the rest, one open here keeps them all, and an account moved to
     /// another partition here is that one's.
-    pub fn forget_partition(
+    ///
+    /// Before the head's lock, each of these transactions takes the lock a
+    /// move's copy into this database holds while it places
+    /// ([`Self::lock_copies`]): no copy that found an account's rows here is
+    /// committed without them. Not had within [`placing::LET_GO_WAITS`], the
+    /// rest is the next sweep's.
+    ///
+    /// `elsewhere` answers the database that holds the partition whole, none
+    /// where none is known to. An account closed here toward `partition`
+    /// whose open that one does not hold yet is kept, row and projections:
+    /// they are what its open copies ([`Self::brought_from`]), and no other
+    /// database holds them. Its move lets it go once it opens.
+    pub fn forget_partition<'a>(
         &self,
         partition: &str,
         read: Option<&AsRead>,
-        elsewhere: &dyn Fn(u64) -> Result<bool>,
+        elsewhere: &dyn Fn(u64) -> Result<Option<&'a PostgresStore>>,
     ) -> Result<usize> {
         if read.is_some_and(|read| {
             let row = read.row();
@@ -530,32 +542,40 @@ impl PostgresStore {
         meridian_changes::moves::points::reached("book.forget.listed", partition)
             .map_err(StoreError::Unavailable)?;
         let mut conn = self.conn()?;
-        let marked = transaction::write(&mut conn, unavailable, |tx| {
+        let whole = transaction::write(&mut conn, unavailable, |tx| {
+            if !Self::lock_copies(tx, partition, placing::LET_GO_WAITS)? {
+                tx.undo();
+                return Ok(None);
+            }
             let held = self.lock_as_read("book.look.forget", tx, partition, read, None)?;
             let Some(held) = held.filter(|held| held.let_go) else {
                 tx.undo();
-                return Ok(false);
+                return Ok(None);
             };
-            if !elsewhere(held.sequence)? {
+            let Some(whole) = elsewhere(held.sequence)? else {
                 tx.undo();
-                return Ok(false);
-            }
+                return Ok(None);
+            };
             tx.execute(
                 "UPDATE book_partition_head SET last_digest = $2, copy_whole = false
                   WHERE partition = $1",
                 &[&partition, &placing::ACCOUNTS_LET_GO],
             )
             .map_err(unavailable)?;
-            Ok(true)
+            Ok(Some(whole))
         })?;
-        if !marked {
+        let Some(whole) = whole else {
             return Ok(0);
-        }
+        };
         meridian_changes::moves::points::reached("book.forget.marked", partition)
             .map_err(StoreError::Unavailable)?;
         let mut gone = 0;
         for (nth, account) in accounts.iter().enumerate() {
             let its = transaction::write(&mut conn, unavailable, |tx| {
+                if !Self::lock_copies(tx, partition, placing::LET_GO_WAITS)? {
+                    tx.undo();
+                    return Ok(None);
+                }
                 let held =
                     self.lock_as_read("book.look.forget-account", tx, partition, read, None)?;
                 if !held.is_some_and(|held| held.let_go && held.digest == placing::ACCOUNTS_LET_GO)
@@ -563,32 +583,42 @@ impl PostgresStore {
                     tx.undo();
                     return Ok(None);
                 }
-                if !named_by(tx, account, partition)? {
+                // Under its row's lock: a close made here since the accounts
+                // were listed is seen, and none is made before this ends.
+                let kept = if !named_by(tx, account, partition)? {
+                    Some("placed in another partition here since")
+                } else if Self::waits_for_its_open(tx, account, partition, whole)? {
+                    Some("closed toward the partition here, and not opened there yet")
+                } else {
+                    None
+                };
+                if kept.is_some() {
                     tx.undo();
-                    return Ok(Some(false));
+                    return Ok(Some(kept));
                 }
                 meridian_changes::moves::points::reached("book.forget.account", partition)
                     .map_err(StoreError::Unavailable)?;
                 Self::forget_account(tx, account)?;
-                Ok(Some(true))
+                Ok(Some(None))
             })?;
             match its {
-                Some(true) => {
+                Some(None) => {
                     gone += 1;
                     self.unplace(account);
                 }
-                Some(false) => tracing::info!(
+                Some(Some(kept)) => tracing::info!(
                     partition,
                     account,
-                    "an account placed in another partition here since is not let go with this one"
+                    kept,
+                    "an account is not let go with its partition"
                 ),
                 None => {
                     tracing::info!(
                         partition,
                         gone,
                         kept = accounts.len() - nth,
-                        "a partition moved back while its accounts were let go here: the rest are \
-                         kept"
+                        "a partition moved back, or copied here again, while its accounts were let \
+                         go here: the rest are kept"
                     );
                     return Ok(gone);
                 }
@@ -600,9 +630,12 @@ impl PostgresStore {
     /// What this database projected of `account_id` let go, its entries
     /// kept (step 3d; section 6.4): the account moved to another database,
     /// which holds it whole, as its row here said when it was read, naming
-    /// `partition`. Only while it still does, under that row's lock: an
-    /// account moved back here since is open under the partition its row
-    /// names now, and keeps all of it. Its row goes too, so no read of every
+    /// `partition`. Only while it still does, under that row's lock, and
+    /// only where the account's last move in that partition, by the entries
+    /// here, is not its open there: one that is came back since, by itself
+    /// or with its partition, and its row is the open one (DL 2026-12-25
+    /// 05:02, 3). Entries are committed with the row or before it, so none
+    /// is missed under its lock. Its row goes too, so no read of every
     /// account here finds it; an act sent here finds its close and goes on
     /// there. Says how many rows went.
     pub fn forget_moved_out(&self, account_id: &str, partition: &str) -> Result<u64> {
@@ -611,7 +644,7 @@ impl PostgresStore {
         let mut conn = self.conn()?;
         let gone = transaction::write(&mut conn, unavailable, |tx| {
             bounded(tx)?;
-            if !named_by(tx, account_id, partition)? {
+            if !named_by(tx, account_id, partition)? || opened_last(tx, account_id, partition)? {
                 return Ok(None);
             }
             Self::forget_account(tx, account_id).map(Some)
@@ -717,7 +750,7 @@ fn bounded(tx: &mut Transaction<'_>) -> Result<()> {
 }
 
 /// Whether `account`'s row here, locked in `tx`, names `partition`.
-fn named_by(tx: &mut Transaction<'_>, account: &str, partition: &str) -> Result<bool> {
+pub(super) fn named_by(tx: &mut Transaction<'_>, account: &str, partition: &str) -> Result<bool> {
     Ok(tx
         .query_opt(
             "SELECT partition FROM book_account WHERE account_id = $1 FOR UPDATE",
@@ -725,6 +758,23 @@ fn named_by(tx: &mut Transaction<'_>, account: &str, partition: &str) -> Result<
         )
         .map_err(unavailable)?
         .is_some_and(|row| row.get::<_, &str>(0) == partition))
+}
+
+/// Whether the last move of `account` in `partition`, by the entries in
+/// `tx`'s database, opened it there.
+fn opened_last(tx: &mut Transaction<'_>, account: &str, partition: &str) -> Result<bool> {
+    tx.query_opt(
+        &format!(
+            "SELECT {ENTRY_COLUMNS} FROM book_entry
+              WHERE account_id = $1 AND partition = $2 AND kind = $3
+              ORDER BY first_sequence DESC LIMIT 1"
+        ),
+        &[&account, &partition, &crate::journal::ACCOUNT_MOVED],
+    )
+    .map_err(unavailable)?
+    .map_or(Ok(false), |last| {
+        Ok(crate::journal::opens(&entry_of(&last)?))
+    })
 }
 
 /// `partition`'s head here locked in `tx`, none where it holds none. `tx`

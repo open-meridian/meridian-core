@@ -356,31 +356,31 @@ fn a_silent_control_database_refuses_a_new_dataset_naming_it() {
     write(&silent, &begun, "b1").expect("a begun dataset written as ever");
 }
 
-/// L9 (CTO condition 6, last case): a one-group lake places nothing in the
-/// record, wired or not: its new dataset is begun as before.
+/// A one-group lake wired no record begins a new dataset as before. Wired
+/// one that does not answer, it begins none, refused to be asked again (M2
+/// 6.1; DL 2026-12-22, rows PR 1b session 3's traces, ruling 1(b), which
+/// L9's last case gave way to), and what it had begun is written on.
 #[test]
-fn a_one_group_lake_begins_a_new_dataset_as_before_placing_nothing() {
+fn a_one_group_lake_begins_a_new_dataset_with_no_record_wired_and_none_where_it_is_silent() {
     let (url, store) = isolated("place_one");
-    let record = Scratch::ownership_record(
-        &test_database(),
-        &unique("place_one_record").replace(['-', ':'], "_"),
-    );
-    store.places_through_record(
-        opener(&record),
-        Arc::new(|| {
-            Some(assignment::Mover {
-                holder: "lake-0".into(),
-                seat: Token {
-                    generation: 1,
-                    epoch: 1,
-                },
-            })
-        }),
-    );
     let dataset = unique("coinbase-1:one");
     write(&store, &dataset, "o0").expect("begun as before");
     assert!(head_row(&url, &dataset).is_some());
-    assert_eq!(held(&record, &dataset), None, "nothing placed");
+    store.places_through_record(
+        Arc::new(|| -> Result<postgres::Client, String> { Err("connection refused".to_string()) }),
+        Arc::new(|| None),
+    );
+    let new = unique("coinbase-1:two");
+    match write(&store, &new, "n0") {
+        Err(StoreError::Unavailable(words)) => assert!(
+            words.contains(&format!("dataset {new} cannot be begun"))
+                && words.contains(CONTROL_SILENT),
+            "{words}"
+        ),
+        other => panic!("refused naming the dataset and the silence: {other:?}"),
+    }
+    assert_eq!(head_row(&url, &new), None, "nothing begun");
+    write(&store, &dataset, "o1").expect("a begun dataset written as ever");
 }
 
 /// A one-group lake given the record as its binary gives it, its dataset
@@ -604,6 +604,133 @@ fn a_dataset_whose_head_was_not_made_under_its_placing_is_placed_again_at_its_ne
         Some((Some(1), taken.token.epoch as i64, 2, "open".to_string())),
         "its head at the new generation"
     );
+}
+
+/// Two databases, a dataset of group 1's held in database 0 and split there,
+/// its children's rows in the record and its own gone, as a seed after the
+/// split leaves them; and a member of group 1, whose home is database 1,
+/// that has read none of its ranges.
+fn split_elsewhere() -> (Vec<Scratch>, meridian_lake::spread::Spread, String, Scratch) {
+    clocked();
+    let urls = two_databases();
+    let dataset = owned_by(1, "again");
+    let before = spread(&urls, 1);
+    let there = before.database(0);
+    there.adopt().unwrap();
+    there
+        .record(&dataset, vec![trade(&dataset, "s0", "BTC-USD", 10)], 1_000)
+        .unwrap();
+    let split = there
+        .split_partition(&dataset, "tests", "before the record", 1_100)
+        .unwrap();
+    let record = Scratch::ownership_record(
+        &test_database(),
+        &unique("place_split_record").replace(['-', ':'], "_"),
+    );
+    let mut client = postgres::Client::connect(&record, postgres::NoTls).unwrap();
+    for group in 0..2 {
+        client
+            .execute("SELECT ownership_seed_seat('lake', 2, $1, 9)", &[&group])
+            .unwrap();
+    }
+    for child in &split.children {
+        assignment::seed(&mut client, &item(child), 1, 0, 1).unwrap();
+    }
+    meridian_changes::seat::pass_seed(&mut client, "lake").unwrap();
+    let one = spread(&urls, 1);
+    let taken = meridian_changes::seat::take_items(
+        &*opener(&record),
+        &seat_of(1),
+        "lake-1_a",
+        "a test's writer",
+    )
+    .unwrap();
+    let seat = taken.token;
+    Store::take_over(
+        &one,
+        &meridian_changes::TookOver {
+            token: Some(seat),
+            items: taken.items,
+            ..meridian_changes::TookOver::unnamed("a test's takeover")
+        },
+    )
+    .unwrap();
+    for d in 0..2 {
+        one.database(d).places_through_record(
+            opener(&record),
+            Arc::new(move || {
+                Some(assignment::Mover {
+                    holder: "lake-1_a".into(),
+                    seat,
+                })
+            }),
+        );
+    }
+    (urls, one, dataset, record)
+}
+
+/// The dataset's second row, asked of `write` within a write's deadline.
+fn asked_second<T>(dataset: &str, write: impl FnOnce(Vec<Observation>) -> T) -> T {
+    meridian_bus::read_after::within_deadline(
+        Some(std::time::Instant::now() + std::time::Duration::from_secs(20)),
+        || write(vec![trade(dataset, "s1", "BTC-USD", 20)]),
+    )
+}
+
+/// The second row held once, in a child in database 0, and nothing of the
+/// dataset begun in database 1.
+fn held_in_a_child(urls: &[Scratch], dataset: &str) {
+    assert_eq!(head_row(&urls[1], dataset), None, "no head in database 1");
+    let heads: i64 = postgres::Client::connect(&urls[0], postgres::NoTls)
+        .unwrap()
+        .query_one(
+            "SELECT count(*) FROM lake_partition WHERE parent = $1 AND head = 2",
+            &[&dataset],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        heads, 1,
+        "one child holds the second row, past the parent's"
+    );
+}
+
+/// DL 2026-12-22, "three follow-ups to the split ruling", 1 (test 3): the
+/// dataset asked of its owner's home, database 1, itself: no head is made
+/// there and the write is refused to be asked again; asked again of the
+/// member, it is recorded in a child. Before, the record placed the dataset
+/// again and its whole range was begun in database 1, beside its open
+/// ranges.
+#[test]
+fn a_dataset_split_in_another_database_is_not_begun_again_by_a_member_that_never_read_it() {
+    let (urls, one, dataset, record) = split_elsewhere();
+    match asked_second(&dataset, |rows| {
+        one.database(1).record(&dataset, rows, 2_000)
+    }) {
+        Err(StoreError::Unavailable(words)) => assert!(
+            words.contains("was split") && words.contains("ask again"),
+            "{words}"
+        ),
+        other => panic!("a split dataset is begun again: {other:?}"),
+    }
+    assert_eq!(head_row(&urls[1], &dataset), None, "no head in database 1");
+    assert_eq!(held(&record, &dataset), None, "no row of it again");
+    asked_second(&dataset, |rows| one.record(&dataset, rows, 2_000))
+        .expect("recorded in a range of it, asked again");
+    held_in_a_child(&urls, &dataset);
+}
+
+/// The same, asked of the member: its look at every database finds the
+/// dataset's closed head in database 0 and the write goes there, to the
+/// range that holds it, refused once at no database (DL 2026-12-22, rows PR
+/// 1b session 3's traces, ruling 1(a)).
+#[test]
+fn a_dataset_split_in_another_database_is_written_there_by_a_member_that_never_read_it() {
+    let (urls, one, dataset, record) = split_elsewhere();
+    asked_second(&dataset, |rows| one.record(&dataset, rows, 2_000))
+        .expect("recorded in a range of it");
+    held_in_a_child(&urls, &dataset);
+    assert_eq!(held(&record, &dataset), None, "no row of it again");
 }
 
 /// M2 4.6, 7.1: a head a move opens for this group after a look learnt what

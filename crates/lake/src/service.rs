@@ -277,7 +277,7 @@ pub(crate) fn anchors_of_rows(
     rows: &[Observation],
 ) -> crate::store::Result<Vec<u16>> {
     let key = |row: &Observation| (row.data_type().code(), row.meta().row_key.clone());
-    // INTERIM(v32): with one writer group a member knows no ranges of a dataset split into several, so a row served and not kept whose key was first recorded under another record of a replacement goes by its own subject and not by that anchor, and can be served in another range than its key's; so can one by a member of several groups that has not read the split yet, where its own group writes that range; ended by rows PR 1b
+    // INTERIM(v32): with one writer group a member knows no ranges of a dataset split into several, so a row served and not kept whose key was first recorded under another record of a replacement goes by its own subject and not by that anchor, and can be served in another range than its key's; so can one by a member of several groups that has not read the split yet, where its own group writes that range; ended by rows PR 1c
     let mut anchors = if groups.ranges_of(dataset).is_empty() {
         BTreeMap::new()
     } else {
@@ -2816,9 +2816,11 @@ impl Lake {
     /// again from its split.
     fn places(&self, written: &BTreeMap<String, Option<u64>>) -> Result<Watermark, String> {
         let mut heads: BTreeMap<String, u64> = BTreeMap::new();
-        if written.values().any(Option::is_none) {
-            // INTERIM(v32): the answer to a write of a dataset split into ranges reads every database's heads, so while any does not answer a write recorded is refused, UNAVAILABLE and saying so, and again each time it is sent, recorded once, but the rows of a dataset served and not kept, in one batch with it, are served again; until it is ruled what such an answer names of a range whose database is silent, before rows PR 1b lands
-            heads = self.store.heads().map_err(|failed| {
+        let split = written.iter().filter(|(_, left_at)| left_at.is_none());
+        let split: Vec<String> = split.map(|(dataset, _)| dataset.clone()).collect();
+        if !split.is_empty() {
+            // INTERIM(v32): the answer to a write of a dataset split into ranges reads the heads of every database a range of it is in, so while one of them does not answer a write recorded is refused, UNAVAILABLE and saying so, and again each time it is sent, recorded once, but the rows of a dataset served and not kept, in one batch with it, are served again; ended by v32.2 (A2), whose answer names only the ranges written, each at its commit's own sequence and token, and closed ancestors at their close (M4 3.1 step 7)
+            heads = self.store.heads_of(&split).map_err(|failed| {
                 // Said here, not in the answer: the bus reads a cancelled
                 // query's words as a write refused for load.
                 tracing::warn!(%failed, "a recorded write's place was not read");
@@ -4774,7 +4776,7 @@ impl Lake {
                 }
             }
         };
-        let sources = request.sources.unwrap_or_default();
+        let sources = request.sources.clone().unwrap_or_default();
         let chosen = [
             sources.default,
             !sources.named_datasets.is_empty(),
@@ -4792,6 +4794,14 @@ impl Lake {
                 sources.named_datasets.len()
             ));
         }
+        let config = self.config();
+        // The heads first, then the cut-off and the rows (M2 section 5 rule
+        // 3): a catch-up from the mark is given what is written meanwhile.
+        let mut marks = crate::pages::Marks::before(
+            self.store.as_ref(),
+            crate::pages::marked(&config, &reader, request.data_type, &sources, &when),
+            crate::pages::of_the_past(&request, &when),
+        );
         // The cut-off, carried by the cursor so every page reads as one.
         let (as_of, offset) = match cursor_of(&request.cursor)? {
             Some((as_of, offset)) => (as_of, offset),
@@ -4813,7 +4823,6 @@ impl Lake {
             0 => 100,
             n => n.min(500) as usize,
         };
-        let config = self.config();
         // A range of trades or quotes is one day of each dataset that could
         // answer it, as it declares its day (contract v19, W10.6).
         let mut when = when;
@@ -4844,6 +4853,11 @@ impl Lake {
                     .find(&held_as, std::time::Instant::now())
             })
             .flatten();
+        // A later page of an answer held says where its first page stood.
+        // INTERIM(v32): a later page of an answer not held -- made from memory, pushed out, or its first page made by another member -- is marked by the heads as it is made again, past the first page's cut-off, so a caller that catches up from a later page's mark and not from the first's never hears a row recorded between the two; ended by rows PR 1c, whose cursors carry the mark
+        if let Some(held) = &held {
+            marks = held.marks.clone();
+        }
         let priorities = self
             .store
             .priorities()
@@ -4933,7 +4947,9 @@ impl Lake {
                             as_of,
                         )?);
                     }
-                    let built = self.answer_whole(&read, &against, offset, wants, &reader)?;
+                    let mut built = self.answer_whole(&read, &against, offset, wants, &reader)?;
+                    crate::reader::answered(&mut marks.heads);
+                    built.marks = marks.clone();
                     // core#67's hold is the record's (step 3b; ruling 1062's
                     // carried item 3): an answer made wholly from the hot
                     // layer -- the latest, a listing -- is not held for its
@@ -4968,6 +4984,8 @@ impl Lake {
         let (Some(placed), Some(rows)) = (placed, page_rows) else {
             return Err("the rows this page would answer are no longer kept; read it again".into());
         };
+        crate::pages::chosen(rows.iter().map(Observation::dataset))?;
+        crate::reader::answered(&mut marks.heads);
         let mut answered = read::Answered {
             rows: Vec::new(),
             not_served: placed.not_served.clone(),
@@ -4978,7 +4996,9 @@ impl Lake {
         // watermark that retention removed.
         if let When::After(watermark) = &read.when {
             let readable = config.readable(&reader, read.data_type);
-            let heads = self.store.heads().map_err(|failed| failed.to_string())?;
+            let mut named = crate::range::datasets_of(watermark.keys());
+            named.retain(|dataset| readable.contains(dataset));
+            let heads = marks.of(&named)?;
             for (partition, sequence) in watermark {
                 // A range's dataset's (step 3d).
                 let dataset = &crate::range::dataset_of(partition).to_string();
@@ -5031,7 +5051,6 @@ impl Lake {
         drop(placed);
         noted_read(read.data_type, total, rows.len());
         let datasets: BTreeSet<String> = rows.iter().map(|r| r.dataset().to_string()).collect();
-        let heads = self.store.heads().map_err(|failed| failed.to_string())?;
         let mut answered_from: BTreeSet<String> = datasets.clone();
         answered_from.extend(
             answered
@@ -5040,6 +5059,7 @@ impl Lake {
                 .filter(|n| config.datasets.contains_key(&n.dataset))
                 .map(|n| n.dataset.clone()),
         );
+        let heads = marks.of(&answered_from)?;
         Ok(ReadAnswer {
             rows,
             unanswered: answered
@@ -5063,7 +5083,7 @@ impl Lake {
                     ..d.clone()
                 })
                 .collect(),
-            watermark: watermark(&heads, &answered_from),
+            watermark: watermark(heads, &answered_from),
             next_cursor: next.unwrap_or_default(),
             as_of_ns: as_of,
         })
@@ -5157,6 +5177,7 @@ impl Lake {
         Ok(crate::pages::Placed {
             rows,
             not_served: answered.not_served,
+            marks: Default::default(),
         })
     }
 
@@ -5476,7 +5497,8 @@ impl Lake {
         let underlying = request.underlying_id;
         let config = self.config();
         let readable = config.readable(&reader_of(envelope), DataType::Series);
-        let heads = self.store.heads().map_err(|failed| failed.to_string())?;
+        let heads = self.store.heads_of(&readable);
+        let heads = heads.map_err(|failed| failed.to_string())?;
         if readable.is_empty() {
             // As every read answers a reader entitled to no dataset of its
             // kind: not entitled where one serves it, else not covered.
@@ -6015,7 +6037,8 @@ impl Lake {
                 "latest_recorded: {instance} declares no dataset of trades, and reads only its own rows"
             ));
         }
-        let heads = self.store.heads().map_err(|failed| failed.to_string())?;
+        let heads = self.store.heads_of(&own);
+        let mut heads = heads.map_err(|failed| failed.to_string())?;
         let now = self.clock.now_ns();
         let subjects: Vec<String> = request
             .subjects
@@ -6078,6 +6101,8 @@ impl Lake {
                 }
             }
         }
+        crate::pages::chosen(own.iter().map(String::as_str))?;
+        crate::reader::answered(&mut heads);
         Ok(ListTradesReply {
             trades: latest.into_values().collect(),
             unanswered: Vec::new(),
@@ -6141,6 +6166,11 @@ impl Lake {
         if request.as_of_ns < 0 {
             return Err("as_of_ns is never negative".into());
         }
+        let config = self.config();
+        // The heads first, as [`Lake::read`] reads them.
+        let readable = config.readable(&reader, DataType::Outcome);
+        let heads = self.store.heads_of(&readable);
+        let mut heads = heads.map_err(|failed| failed.to_string())?;
         let as_of = if request.as_of_ns == 0 {
             let now = self.clock.now_ns();
             crate::reader::cut_off_its_own(now);
@@ -6148,7 +6178,6 @@ impl Lake {
         } else {
             request.as_of_ns
         };
-        let config = self.config();
         let aliases = self.store.aliases().map_err(|failed| failed.to_string())?;
         let read = Read {
             reader: reader.clone(),
@@ -6192,11 +6221,9 @@ impl Lake {
                 asks_source: false,
             },
         )?;
-        let heads = self.store.heads().map_err(|failed| failed.to_string())?;
-        let readable: BTreeSet<String> = config
-            .readable(&reader, DataType::Outcome)
-            .into_iter()
-            .collect();
+        crate::pages::chosen(readable.iter().map(String::as_str))?;
+        crate::reader::answered(&mut heads);
+        let readable: BTreeSet<String> = readable.into_iter().collect();
         Ok(ListOutcomesReply {
             outcomes: answered
                 .rows
@@ -8211,17 +8238,23 @@ pub fn serve_grouped(
     // The change log, asked a page at a time by the lake's own members and
     // the analytics component (step 3a; topics.md, "Component topics").
     meridian_changes::serve(&bus, "lake", Arc::new(LakeLog(Arc::clone(&lake.store))));
-    // Its reads held to their `read_after` by every dataset's head in one
-    // look (contract v30, stage B), not one look a dataset.
-    let heads = Arc::clone(&lake.store);
+    // Its reads held to their `read_after` by the heads of the datasets it
+    // names, each where the store keeps it (contract v30, stage B; M2 6.2).
+    let (heads, every) = (Arc::clone(&lake.store), Arc::clone(&lake.store));
     bus.reads_after().keep(
         "lake",
-        Arc::new(meridian_bus::read_after::AllHeads(move || {
-            heads
-                .heads()
-                .map(met_by_children)
-                .map_err(|failed| failed.to_string())
-        })),
+        Arc::new(meridian_bus::read_after::HeadsOf {
+            of: move |partitions: &[String]| {
+                heads
+                    .heads_of(&crate::range::datasets_of(partitions))
+                    .map(met_by_children)
+                    .map_err(|failed| failed.to_string())
+            },
+            all: move || {
+                let heads = every.heads().map(met_by_children);
+                heads.map_err(|failed| failed.to_string())
+            },
+        }),
     );
     serve_on(
         &bus,
@@ -9095,7 +9128,7 @@ impl Lake {
                     if !event.replaced_instrument_id.is_empty() && !stays.is_empty() {
                         // A reader holds what it heard; the writer keeps it,
                         // group 0's (step 3d).
-                        // INTERIM(v32): a replacement heard while database 0 does not answer is warned of here and never kept, so a key first recorded under the replaced record and restated under the one that stays goes by its new subject's hash, to another range, and reads follow no alias; ended by rows PR 1b
+                        // INTERIM(v32): a replacement heard while database 0 does not answer is warned of here and never kept, so a key first recorded under the replaced record and restated under the one that stays goes by its new subject's hash, to another range, and reads follow no alias; ended by rows PR 1c
                         if self.keeps() {
                             if let Err(failed) =
                                 self.store

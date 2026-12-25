@@ -12,6 +12,7 @@ use meridian_domain::v1::{
 };
 use meridian_lake::postgres::SCHEMA_LOCK;
 use meridian_lake::row::{DataType, Observation};
+use meridian_lake::spread::Spread;
 use meridian_lake::store::{Query, Store, When};
 use meridian_lake::PostgresStore;
 
@@ -8156,7 +8157,7 @@ fn a_read_follows_a_range_past_a_stale_view_of_its_owner() {
     // The reader's one look at the writer groups, and a read by it.
     reader.read_owners_again().unwrap();
     assert_eq!(keys(&reader), ["l0", "l1"]);
-    assert_eq!(reader.of(&lower), 0);
+    assert_eq!(reader.of(&lower).unwrap(), 0);
     let mover = Mover::new(
         zeros.clone(),
         zeros[0].groups(),
@@ -8187,7 +8188,7 @@ fn a_read_follows_a_range_past_a_stale_view_of_its_owner() {
     );
     // For that read alone: a read writes no view of the owners (the review
     // of 2026-11-23, finding 3).
-    assert_eq!(reader.of(&lower), 0);
+    assert_eq!(reader.of(&lower).unwrap(), 0);
 }
 
 /// Both writer groups' members over two databases, each with its own view
@@ -12602,8 +12603,8 @@ fn a_groups_stream_position_is_carried_home_when_the_database_count_is_raised() 
 struct Across {
     zeros: Vec<Arc<PostgresStore>>,
     ones: Vec<Arc<PostgresStore>>,
-    zero: Arc<meridian_lake::spread::Spread>,
-    one: Arc<meridian_lake::spread::Spread>,
+    zero: Arc<Spread>,
+    one: Arc<Spread>,
     dataset: String,
     low: String,
     // Last, so its databases are dropped after the stores over them.
@@ -12614,14 +12615,14 @@ fn across(tag: &str, split: bool) -> Across {
     across_owned(tag, split, 0)
 }
 
-/// [`across`], its dataset writer group `owner`'s by rendezvous, in that
-/// group's own database.
-fn across_owned(tag: &str, split: bool, owner: u32) -> Across {
+/// A member of each of two writer groups: its stores over `urls`' two
+/// databases, and the lake it reads them as.
+fn members_over(urls: &[Scratch]) -> [(Vec<Arc<PostgresStore>>, Arc<Spread>); 2] {
     use meridian_changes::groups::Groups;
-    let urls = two_databases();
-    let stores = |group: u32| -> Vec<Arc<PostgresStore>> {
+    [0, 1].map(|group| {
         let groups = Groups::new(group, 2).unwrap();
-        urls.iter()
+        let stores: Vec<Arc<PostgresStore>> = urls
+            .iter()
             .enumerate()
             .map(|(d, url)| {
                 Arc::new(
@@ -12632,17 +12633,17 @@ fn across_owned(tag: &str, split: bool, owner: u32) -> Across {
                         .in_database(d as u32),
                 )
             })
-            .collect()
-    };
-    let (zeros, ones) = (stores(0), stores(1));
-    let zero = Arc::new(meridian_lake::spread::Spread::new(
-        zeros.clone(),
-        zeros[0].groups(),
-    ));
-    let one = Arc::new(meridian_lake::spread::Spread::new(
-        ones.clone(),
-        ones[0].groups(),
-    ));
+            .collect();
+        let spread = Arc::new(Spread::new(stores.clone(), stores[0].groups()));
+        (stores, spread)
+    })
+}
+
+/// [`across`], its dataset writer group `owner`'s by rendezvous, in that
+/// group's own database.
+fn across_owned(tag: &str, split: bool, owner: u32) -> Across {
+    let urls = two_databases();
+    let [(zeros, zero), (ones, one)] = members_over(&urls);
     zero.adopt().unwrap();
     one.adopt().unwrap();
     let dataset = (0..)
@@ -12842,7 +12843,7 @@ fn review_c2_rows_committed_during_a_warm_round_leave_no_hole() {
     let a = across("review-c2", true);
     let lower = a.lower();
     let (source, target) = (a.zeros[0].clone(), a.zeros[1].clone());
-    let warmed = target.copy_range_from(&source, &lower, 0).unwrap();
+    let warmed = target.copy_range_from(&source, &lower, 0, None).unwrap();
     let (zero, dataset, low) = (a.zero.clone(), a.dataset.clone(), a.low.clone());
     let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
     points::arm(
@@ -12863,7 +12864,9 @@ fn review_c2_rows_committed_during_a_warm_round_leave_no_hole() {
             Ok(())
         }),
     );
-    let warmed = target.copy_range_from(&source, &lower, warmed).unwrap();
+    let warmed = target
+        .copy_range_from(&source, &lower, warmed, None)
+        .unwrap();
     points::disarm("lake.copy.read", &lower);
     a.zero
         .record(
@@ -12872,7 +12875,9 @@ fn review_c2_rows_committed_during_a_warm_round_leave_no_hole() {
             3_100,
         )
         .unwrap();
-    let warmed = target.copy_range_from(&source, &lower, warmed).unwrap();
+    let warmed = target
+        .copy_range_from(&source, &lower, warmed, None)
+        .unwrap();
     let switched = source
         .switch_range(
             &target,
@@ -12909,7 +12914,7 @@ fn review_c9_a_range_copy_changed_after_it_was_made_is_found_at_the_switch() {
         )
         .unwrap();
     let (source, target) = (a.zeros[0].clone(), a.zeros[1].clone());
-    let warmed = target.copy_range_from(&source, &lower, 0).unwrap();
+    let warmed = target.copy_range_from(&source, &lower, 0, None).unwrap();
     let changed = postgres::Client::connect(&a.urls[1], postgres::NoTls)
         .unwrap()
         .execute(
@@ -15435,13 +15440,27 @@ fn a_writer_restarted_after_a_lowering_adopts_its_epoch_past_a_stale_row() {
 }
 
 /// Review c5s L8: a takeover chosen as a deadlock's victim (SQLSTATE 40P01)
-/// is tried again, not given up on. Group 0's takeover at a count lowered
-/// from three to two holds the control partition and waits for group 2's
-/// row, which a batch of group 2's writer, not stopped yet, holds shared
-/// while it waits for the control partition: Postgres ends the takeover,
-/// the one that waited first.
+/// is tried again, not given up on. Postgres ends the one whose wait turned
+/// a second old first: the takeover, which waited first, unless this test
+/// stalled that long before its batch waited too. Then the batch is ended
+/// and the takeover never was, so the scene is made again.
 #[test]
 fn a_takeover_ended_by_a_deadlock_is_tried_again() {
+    let took = (0..5)
+        .find_map(|_| took_over_through_a_deadlock())
+        .expect("the takeover was never the one ended: its batch was, five times over");
+    assert!(
+        took.is_ok(),
+        "the takeover ended by a deadlock was given up on: {took:?}"
+    );
+}
+
+/// Group 0's takeover at a count lowered from three to two holds the control
+/// partition and waits for group 2's row, which a batch of group 2's writer,
+/// not stopped yet, holds shared while it waits for the control partition:
+/// what the takeover answered, or None where Postgres ended the batch
+/// instead of it. In a schema and on sessions of its own.
+fn took_over_through_a_deadlock() -> Option<meridian_lake::store::Result<u64>> {
     use meridian_changes::groups::Groups;
     use meridian_changes::{TookOver, LEASE_FREE};
     let (url, _migrated) = isolated("lake-takeover-deadlock");
@@ -15458,11 +15477,13 @@ fn a_takeover_ended_by_a_deadlock_is_tried_again() {
     let mut batch = postgres::Client::connect(&url, postgres::NoTls).unwrap();
     let mut watch = postgres::Client::connect(&url, postgres::NoTls).unwrap();
     let mut held = batch.transaction().unwrap();
-    held.query_one(
-        "SELECT epoch FROM lake_writer_group WHERE writer_group = 2 FOR SHARE",
-        &[],
-    )
-    .unwrap();
+    let batch_pid: i32 = held
+        .query_one(
+            "SELECT pg_backend_pid() FROM lake_writer_group WHERE writer_group = 2 FOR SHARE",
+            &[],
+        )
+        .unwrap()
+        .get(0);
     let lowered = store(0, 2);
     let taking = std::thread::spawn(move || lowered.take_over(&TookOver::unnamed(LEASE_FREE)));
     // The takeover waits for group 2's row, the control partition held.
@@ -15470,8 +15491,8 @@ fn a_takeover_ended_by_a_deadlock_is_tried_again() {
         let waits: i64 = watch
             .query_one(
                 "SELECT count(*) FROM pg_stat_activity
-                  WHERE datname = current_database() AND wait_event_type = 'Lock'",
-                &[],
+                  WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid))",
+                &[&batch_pid],
             )
             .unwrap()
             .get(0);
@@ -15481,17 +15502,28 @@ fn a_takeover_ended_by_a_deadlock_is_tried_again() {
         }
     });
     assert!(waiting, "the takeover never waited for group 2's row");
-    held.query_one(
+    let control = held.query_one(
         "SELECT epoch FROM lake_change_head WHERE partition = 'control' FOR SHARE",
         &[],
-    )
-    .unwrap();
-    held.commit().unwrap();
-    let took = taking.join().unwrap();
-    assert!(
-        took.is_ok(),
-        "the takeover ended by a deadlock was given up on: {took:?}"
     );
+    let ended = match control {
+        Ok(_) => {
+            held.commit().unwrap();
+            false
+        }
+        Err(failed) => {
+            let deadlock = postgres::error::SqlState::T_R_DEADLOCK_DETECTED;
+            assert_eq!(failed.code(), Some(&deadlock), "{failed:?}");
+            drop(held);
+            true
+        }
+    };
+    let took = taking.join().unwrap();
+    if ended {
+        took.expect("the batch ended, nothing holds the takeover up");
+        return None;
+    }
+    Some(took)
 }
 
 /// A range moved to another database between a read's routing and its
@@ -16820,8 +16852,19 @@ fn months_made_before_a_write_ahead_batch_wait_as_long_as_it_does() {
     );
 }
 
+#[path = "postgres/annotated.rs"]
+mod annotated;
+#[path = "postgres/begun.rs"]
+mod begun;
+
 #[path = "postgres/conformance.rs"]
 mod conformance;
+
+#[path = "postgres/going.rs"]
+mod going;
+
+#[path = "postgres/held_split.rs"]
+mod held_split;
 
 #[path = "postgres/identity.rs"]
 mod identity;
@@ -16829,14 +16872,35 @@ mod identity;
 #[path = "postgres/let_go.rs"]
 mod let_go;
 
+#[path = "postgres/let_go_latest.rs"]
+mod let_go_latest;
+
+#[path = "postgres/months.rs"]
+mod months;
+
+#[path = "postgres/never_split.rs"]
+mod never_split;
+
 #[path = "postgres/moves.rs"]
 mod moves;
 
 #[path = "postgres/moved_in.rs"]
 mod moved_in;
 
+#[path = "postgres/moved_reads.rs"]
+mod moved_reads;
+
+#[path = "postgres/out_of_reach.rs"]
+mod out_of_reach;
+
+#[path = "postgres/other_counts.rs"]
+mod other_counts;
+
 #[path = "postgres/placing.rs"]
 mod placing;
+
+#[path = "postgres/reads.rs"]
+mod reads;
 
 #[path = "postgres/seats.rs"]
 mod seats;
@@ -16844,5 +16908,11 @@ mod seats;
 #[path = "postgres/seed.rs"]
 mod seed;
 
+#[path = "postgres/split.rs"]
+mod split;
+
 #[path = "postgres/silent.rs"]
 mod silent;
+
+#[path = "postgres/sums.rs"]
+mod sums;

@@ -191,6 +191,13 @@ impl Mover {
             Owed::On(left) => {
                 let to = to.filter(|to| *to < self.groups.count());
                 let to = to.unwrap_or_else(|| self.placed(partition));
+                // A split dataset's range is moved to no other database.
+                if held::of_a_split(partition) && !Arc::ptr_eq(self.database_of(to), here) {
+                    let at = (row.writer_group, self.number_of(here) as u32);
+                    let (groups, databases) = (self.groups.count(), self.stores.len() as u32);
+                    let words = held::past_the_count(partition, at, groups, databases);
+                    return Err(StoreError::Unavailable(words));
+                }
                 self.moved_on(partition, row, here, (left, to), asked)
                     .map(Some)
             }
@@ -405,6 +412,10 @@ impl Mover {
         let Ok(here) = self.database_named(partition, row.database) else {
             return AsIs::Held;
         };
+        // A split dataset's range the count places in another database has a
+        // way back of its own, said once ([`held::past_the_count`]).
+        let at = (row.writer_group, self.number_of(here) as u32);
+        self.left_where_it_is(partition, at, self.placed(partition));
         // What that group raised to there, asked only of a range at exactly
         // its row's token, which the two tokens alone do not tell, and read
         // before the row's lock is asked for: a raise since lifts the range
@@ -530,7 +541,7 @@ impl Mover {
             here.hold_one(partition, words.clone());
             return Err(StoreError::Unavailable(words));
         }
-        if !self.target_ready(partition, to) {
+        if !self.target_ready(partition, to, &mut Silent::default()) {
             return Err(StoreError::Unavailable(format!(
                 "{partition} is not moved on to writer group {to} yet: its writer has not taken \
                  over"
@@ -837,6 +848,12 @@ impl Mover {
         let generation = read.generation();
         let token = row.token;
         let closed = row.closed_sequence;
+        let across = !Arc::ptr_eq(source, here);
+        // Of the copy before its open, and at each sweep after of the copy
+        // the first one made: not copied again.
+        if across {
+            Self::hold_without_latest(partition, source, here)?;
+        }
         let switch = move |closing: u64| -> std::result::Result<_, String> {
             if let Some(closed) = closed.filter(|closed| closing < *closed) {
                 return Err(assignment::not_the_close(
@@ -846,7 +863,9 @@ impl Mover {
                     closing,
                 ));
             }
-            if !Arc::ptr_eq(source, here) {
+            if across {
+                Self::hold_without_latest(partition, source, here)
+                    .map_err(|failed| failed.to_string())?;
                 self.fence_other(partition, source, from, here, generation, read)
                     .map_err(|failed| failed.to_string())?;
             }
@@ -891,5 +910,29 @@ impl Mover {
                 Err(StoreError::Unavailable(words))
             }
         }
+    }
+
+    /// Refused, and `partition` held unserved by name in `here`, where the
+    /// copy there has rows and none of their latest versions: `source` let
+    /// them go once `here` had opened the range, and `here` lost its copy
+    /// since (M2 4.2 step 5; DL 2026-12-24 22:37, 2). Opened, its latest
+    /// reads would miss those keys and say nothing.
+    fn hold_without_latest(
+        partition: &str,
+        source: &PostgresStore,
+        here: &PostgresStore,
+    ) -> Result<()> {
+        if here.rows_and_latest(partition)? != (true, false) {
+            return Ok(());
+        }
+        let why = format!(
+            "{} lost it after its move there had ended, and {}, which holds its rows, let their \
+             latest versions go when it had: not opened until the latest versions are restored",
+            here.named_here(),
+            source.named_here(),
+        );
+        let words = meridian_changes::not_served(partition, &why);
+        here.hold_owed(partition, words.clone(), true);
+        Err(StoreError::Unserved(words))
     }
 }

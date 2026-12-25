@@ -6,7 +6,7 @@ use super::*;
 /// A mover over `stores` through `record`, at `seat`, its groups `groups`,
 /// started as a member starts: its take of the seat raised first (M2 4.1
 /// step 2).
-pub(super) fn mover_over(
+pub(in super::super) fn mover_over(
     stores: Vec<Arc<PostgresStore>>,
     groups: Groups,
     record: &Scratch,

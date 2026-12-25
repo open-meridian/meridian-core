@@ -925,6 +925,11 @@ impl Unstamped {
     /// The store's writer of `group`, started as the chart starts it: no
     /// lease, a sole member of its group.
     fn started(&self, group: u32) -> Running {
+        self.started_with(group, &[])
+    }
+
+    /// [`Self::started`], with `more` in its environment.
+    fn started_with(&self, group: u32, more: &[(&str, String)]) -> Running {
         Running::start(
             &self.binary,
             &[
@@ -944,7 +949,11 @@ impl Unstamped {
                 (meridian_changes::groups::COUNT_VAR, "2".into()),
                 (meridian_member::record::URL_VAR, self.record_url.clone()),
                 ("MERIDIAN_INSTANCE_ID", format!("{}-{group}", self.store)),
-            ],
+            ]
+            .iter()
+            .chain(more)
+            .cloned()
+            .collect::<Vec<_>>(),
         )
     }
 
@@ -1015,12 +1024,10 @@ impl Unstamped {
 }
 
 /// Asked to stop as Kubernetes asks while it waits for its migrate's
-/// stamp: it exits cleanly within 5 s, having adopted nothing.
-fn stops_while_it_waits_for_its_stamp(mut waiting: Running, component: &str) {
-    waiting.until_said(
-        &format!("waiting for {component}'s seat in the ownership record"),
-        Duration::from_secs(60),
-    );
+/// stamp, said as waiting for `what`: it exits cleanly within 5 s, having
+/// adopted nothing.
+fn stops_while_it_waits_for_its_stamp(mut waiting: Running, what: &str) {
+    waiting.until_said(&format!("waiting for {what}"), Duration::from_secs(60));
     let pid = waiting.child.id() as libc::pid_t;
     // SAFETY: a signal to a child this test started and still holds.
     assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
@@ -1044,24 +1051,136 @@ fn stops_while_it_waits_for_its_stamp(mut waiting: Running, component: &str) {
 /// landing meanwhile let a member already told to stop take over and
 /// fence its replacement. The lake's writer of group 1, its seat not yet
 /// seeded (DL 2026-12-21, condition 4: it waits in place): stopped, then
-/// seeded and stamped, no takeover.
+/// seeded and stamped, no takeover. The lake's waits first for where its
+/// ranges are, which it asks of the same record (CTO 2026-12-24, batch m,
+/// 5): one that answered no raise ended it, status 1.
 #[test]
 fn a_lake_writer_told_to_stop_while_it_waits_for_its_stamp_stops_and_raises_nothing() {
     let lake = Unstamped::two_databases("lake");
-    stops_while_it_waits_for_its_stamp(lake.started(1), "lake");
+    stops_while_it_waits_for_its_stamp(lake.started(1), RANGES_TO_BE_READ);
     lake.stamp(0);
     lake.stamp(1);
     assert_eq!(lake.takeovers(), 0, "a member told to stop took over");
+}
+
+/// What the lake's writer of a group past control's waits for first while
+/// the record names no raise.
+const RANGES_TO_BE_READ: &str = "where the lake's ranges are to be read";
+
+/// And not told to stop, it goes on once the record is seeded and its raise
+/// lands: its ranges read, its seat taken, its epoch raised (batch m, 5).
+#[test]
+fn a_lake_writer_started_before_its_record_names_a_raise_takes_its_seat_once_it_does() {
+    let lake = Unstamped::two_databases("lake");
+    let mut waiting = lake.started(1);
+    waiting.until_said(
+        &format!("waiting for {RANGES_TO_BE_READ}"),
+        Duration::from_secs(60),
+    );
+    lake.stamp(0);
+    lake.stamp(1);
+    // The last migrate container's check of the seed, and the conductor's
+    // raise, landed: the record names the identity.
+    let mut record = postgres::Client::connect(&lake.record_url, postgres::NoTls).unwrap();
+    meridian_changes::seat::pass_seed(&mut record, "lake").unwrap();
+    meridian_changes::scratch::answered_here(&mut record);
+    waiting.until_said("the lake writes under its epoch", Duration::from_secs(60));
 }
 
 /// The same for the book's writer of group 1 (review-245-r6 F1).
 #[test]
 fn a_book_writer_told_to_stop_while_it_waits_for_its_stamp_stops_and_raises_nothing() {
     let book = Unstamped::two_databases("bor");
-    stops_while_it_waits_for_its_stamp(book.started(1), "bor");
+    stops_while_it_waits_for_its_stamp(book.started(1), "bor's seat in the ownership record");
     book.stamp(0);
     book.stamp(1);
     assert_eq!(book.takeovers(), 0, "a member told to stop took over");
+}
+
+/// A book reader reads where its partitions are from the record, over the
+/// database's own replicas too, taking no seat. On a control timeline no
+/// raise has answered it waits, as every session on the record does (M2
+/// 6.4), and serves once one has (decisions 2026-12-25 00:32).
+#[test]
+fn a_book_reader_reads_the_record_once_its_timeline_is_answered_and_takes_no_seat() {
+    let book = Unstamped::two_databases("bor");
+    book.stamp(0);
+    book.stamp(1);
+    let replica = meridian_changes::databases::read_url_var("bor", 0);
+    let mut reader = book.started_with(
+        0,
+        &[
+            ("MERIDIAN_MEMBER_MODE", "reader".into()),
+            (replica.as_str(), book.urls[0].clone()),
+        ],
+    );
+    let serves = "the book is serving reads, as a reader";
+    reader.until_said("raises for it", Duration::from_secs(60));
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(reader.running(), "it exited:\n{}", reader.said());
+    assert!(!reader.said().contains(serves), "{}", reader.said());
+    let mut record = postgres::Client::connect(&book.record_url, postgres::NoTls).unwrap();
+    meridian_changes::scratch::answered_here(&mut record);
+    reader.until_said(serves, Duration::from_secs(30));
+    assert_eq!(
+        seat_held(&mut record, "bor").0,
+        None,
+        "a reader took a seat"
+    );
+    assert_eq!(book.takeovers(), 0, "a reader took over");
+    reader.stopped();
+}
+
+/// The lake's reader too, its count of databases lowered while the record
+/// places a dataset past it: it waits for the record, takes no seat, and
+/// each store it reads by, its replica's too, knows the dataset out of its
+/// reach before it serves, so refuses it by name.
+#[test]
+fn a_lake_reader_and_its_replica_read_the_record_before_they_serve_and_take_no_seat() {
+    let lake = Unstamped::two_databases("lake");
+    lake.stamp(0);
+    lake.stamp(1);
+    let mut record = postgres::Client::connect(&lake.record_url, postgres::NoTls).unwrap();
+    record
+        .execute(
+            "INSERT INTO ownership_assignment (store, item, writer_group, database, epoch)
+             VALUES ('lake', 'coinbase-1:far', 1, 1, 1)",
+            &[],
+        )
+        .unwrap();
+    let replica = meridian_changes::databases::read_url_var("lake", 0);
+    let count = meridian_changes::databases::count_var("lake");
+    let mut reader = lake.started_with(
+        0,
+        &[
+            ("MERIDIAN_MEMBER_MODE", "reader".into()),
+            (count.as_str(), "1".into()),
+            (replica.as_str(), lake.urls[0].clone()),
+        ],
+    );
+    let serves = "the lake is serving reads, as a reader";
+    reader.until_said("raises for it", Duration::from_secs(60));
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(reader.running(), "it exited:\n{}", reader.said());
+    assert!(!reader.said().contains(serves), "{}", reader.said());
+    meridian_changes::scratch::answered_here(&mut record);
+    reader.until_said(serves, Duration::from_secs(30));
+    let said = reader.said();
+    let before = &said[..said.find(serves).unwrap()];
+    assert_eq!(
+        before
+            .matches("items are in a database this member does not run")
+            .count(),
+        2,
+        "the primary's store and the replica's:\n{said}"
+    );
+    assert_eq!(
+        seat_held(&mut record, "lake").0,
+        None,
+        "a reader took a seat"
+    );
+    assert_eq!(lake.takeovers(), 0, "a reader took over");
+    reader.stopped();
 }
 
 /// And a store that listened for no signal before the wait -- the street
@@ -1092,7 +1211,7 @@ fn a_street_store_told_to_stop_while_it_waits_for_its_stamp_stops_and_adopts_not
             (meridian_member::record::URL_VAR, record_url),
         ],
     );
-    stops_while_it_waits_for_its_stamp(street, "street");
+    stops_while_it_waits_for_its_stamp(street, "street's seat in the ownership record");
     assert_eq!(changes.stamp_generation(&mut heads, 1).unwrap(), 2);
     let epochs: Vec<i64> = heads
         .query(&format!("SELECT epoch FROM {}", changes.head), &[])

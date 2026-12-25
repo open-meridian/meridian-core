@@ -75,10 +75,13 @@ struct Line {
     ends: [&'static [(usize, i32)]; 2],
 }
 
-/// The looks of an open owed between two databases, in their order.
-const OWED: [&str; 8] = [
+/// The looks of an open owed between two databases, in their order: the
+/// range copied, and its tail again under its source's lock.
+const OWED: [&str; 10] = [
     "lake.look.owed",
     "lake.look.begin-copy",
+    "lake.look.copy",
+    "lake.look.copy",
     "lake.look.point",
     "lake.look.let-go",
     "lake.look.fence",
@@ -88,8 +91,10 @@ const OWED: [&str; 8] = [
 ];
 
 /// Those of a move asked for, between two databases.
-const ASKED: [&str; 3] = [
+const ASKED: [&str; 5] = [
     "lake.look.begin-copy",
+    "lake.look.copy",
+    "lake.look.copy",
     "lake.look.point",
     "lake.look.let-go",
 ];
@@ -104,7 +109,7 @@ const fn owed(upto: usize) -> Line {
     }
 }
 
-const LINES: [Line; 14] = [
+const LINES: [Line; 15] = [
     owed(1),
     // The same act where what it decides is a hold.
     Line {
@@ -114,6 +119,7 @@ const LINES: [Line; 14] = [
     },
     owed(2),
     owed(3),
+    owed(5),
     // Refused, it asks for its pointer to name the source again.
     Line {
         stands: Stands::Asked,
@@ -132,18 +138,18 @@ const LINES: [Line; 14] = [
         stands: Stands::SourceOpen,
         after: &["lake.look.point"],
         ends: [&[(0, 0)], &[(1, 1)]],
-        ..owed(4)
+        ..owed(6)
     },
     Line {
         stands: Stands::LetGoLost,
         looks: &["lake.look.owed", "lake.look.let-go"],
         ends: [&[(0, 0)], &[(0, 1)]],
-        ..owed(4)
+        ..owed(6)
     },
-    owed(5),
-    // The open's own look would refuse what this one lets by.
-    owed(6),
     owed(7),
+    // The open's own look would refuse what this one lets by.
+    owed(8),
+    owed(9),
     // Opened by now: the record moves it on, and that move is undone.
     Line {
         row: Elsewhere {
@@ -151,7 +157,7 @@ const LINES: [Line; 14] = [
             ..BACK
         },
         ends: [&[(1, 1)], &[(1, 1)]],
-        ..owed(8)
+        ..owed(10)
     },
     Line {
         stands: Stands::Undone,
@@ -401,6 +407,25 @@ impl tracing::Subscriber for Said {
     fn exit(&self, _: &tracing::span::Id) {}
 }
 
+/// [`kept`] of each of `urls` alone.
+fn each_kept(urls: &[String]) -> Vec<Vec<String>> {
+    urls.iter()
+        .map(|url| kept(std::slice::from_ref(url)))
+        .collect()
+}
+
+/// `partition`'s rows of `lake_latest` among `rows` ([`kept`]), a range
+/// never split: each by its key, its dataset, data type and row key.
+fn latest_of(rows: &[String], partition: &str) -> std::collections::BTreeMap<String, String> {
+    rows.iter()
+        .filter_map(|row| {
+            let (_, tuple) = row.strip_prefix("lake_latest ")?.split_once(" (")?;
+            let key: Vec<&str> = tuple.split(',').take(3).collect();
+            (key[0] == partition).then(|| (key.join(","), row.clone()))
+        })
+        .collect()
+}
+
 /// `line`'s act stopped before its look, the record changed `to`, and let go
 /// on: every way it is not as the rule has it.
 fn faults(line: &Line, to: Changed, tag: &str) -> Vec<String> {
@@ -421,7 +446,7 @@ fn faults(line: &Line, to: Changed, tag: &str) -> Vec<String> {
                 looked.lock().unwrap().push(name);
                 let mut was = was.lock().unwrap();
                 if name == act && was.is_none() {
-                    *was = Some(kept(&urls));
+                    *was = Some(each_kept(&urls));
                     change(&record, partition, to);
                 }
                 Ok(())
@@ -457,11 +482,37 @@ fn faults(line: &Line, to: Changed, tag: &str) -> Vec<String> {
         fault(format!("{words:?} not said:\n{said}"));
     }
     let urls: Vec<String> = made.urls.iter().map(|url| url.to_string()).collect();
-    let now = kept(&urls);
-    if now != was {
-        let new: Vec<_> = now.iter().filter(|row| !was.contains(row)).collect();
-        let gone: Vec<_> = was.iter().filter(|row| !now.contains(row)).collect();
-        fault(format!("written: {new:#?} in place of {gone:#?}"));
+    let after = each_kept(&urls);
+    // The database that holds the range now, by the record and its own row.
+    let placed = super::now(&made.record, &made.partition);
+    let home = (placed.database.filter(|_| placed.moving_to.is_none()))
+        .map(|named| named as usize)
+        .filter(|named| range_row(&made.urls[*named], &made.partition).3 == "open");
+    let latest = |rows: &[String]| latest_of(rows, &made.partition);
+    for (d, (was_here, now)) in was.iter().zip(&after).enumerate() {
+        let new: Vec<_> = now.iter().filter(|row| !was_here.contains(row)).collect();
+        let mut gone: Vec<_> = was_here.iter().filter(|row| !now.contains(row)).collect();
+        // The range's latest versions go from a database the record does not
+        // name for it, on its word asked again under that let-go's own lock,
+        // whoever holds the seat (M2 4.2, step 5 and Abort): what an undone
+        // move copied, or a finished one left. No act of this look's, and
+        // only where the database the record names has the range open, its
+        // own latest versions untouched, every key gone here among them (DL
+        // 2026-12-24 22:37, 5).
+        if let Some(home) = home.filter(|home| *home != d) {
+            let (stood, stands) = (latest(&was[home]), latest(&after[home]));
+            gone.retain(
+                |gone| match latest_of(&[gone.to_string()], &made.partition) {
+                    one if one.is_empty() => true,
+                    one => stood != stands || !one.keys().all(|key| stands.contains_key(key)),
+                },
+            );
+        }
+        if !(new.is_empty() && gone.is_empty()) {
+            fault(format!(
+                "written in database {d}: {new:#?} in place of {gone:#?}"
+            ));
+        }
     }
     // What it holds unserved in memory is the move's hold alone, never one
     // decided on what is no longer so.

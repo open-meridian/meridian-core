@@ -205,9 +205,9 @@ pub fn member_views(
             _ => vec![account.clone()],
         };
         let in_block = store
-            .blocks_naming(member)
-            .ok()
-            .and_then(|blocks| blocks.into_iter().next())
+            .blocks_naming(member)?
+            .into_iter()
+            .next()
             .map(|(_, block)| block)
             .unwrap_or_default();
         let value_key = if held.order.value_date.is_empty() {
@@ -236,13 +236,14 @@ pub fn member_views(
 
 /// The setting with its count (W11.37): the live orders across the
 /// deployment whose instrument's record is provisional, naming no account
-/// and no order.
+/// and no order. Refused where the orders are not read, never counted as
+/// none.
 pub fn local_record_orders_setting(
     bus: &Bus,
     store: &dyn Store,
 ) -> crate::store::Result<LocalRecordOrdersSetting> {
     let allows = local_record_orders(store)?.unwrap_or(true);
-    let instruments = store.live_order_instruments().unwrap_or_default();
+    let instruments = store.live_order_instruments()?;
     let mut distinct: Vec<String> = instruments.clone();
     distinct.sort();
     distinct.dedup();

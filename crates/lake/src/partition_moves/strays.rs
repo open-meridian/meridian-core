@@ -159,6 +159,8 @@ impl Mover {
         if let Some(Stray::LetGo) = settled {
             let mut known = self.compared.lock().expect("compares poisoned");
             known.remove(&(partition.to_string(), there));
+            // Its latest versions are the sweep's to let go ([`copies`]).
+            self.copied(partition);
             if uncompared {
                 tracing::warn!(
                     partition,

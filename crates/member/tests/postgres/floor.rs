@@ -703,6 +703,8 @@ fn a_raise_lost_with_its_tail_holds_takes_until_the_raiser_raises_above_the_floo
     let raised =
         as_a_member(|| raiser.take("writer-a", "a start").map(|taken| taken.token)).unwrap();
     assert_eq!(raised.generation, 4, "above the floor's 3");
+    // Its lease, granted again: writer-a took the seat since (M2 I5).
+    waiter.granted();
     let taken = as_a_member(|| waiter.take("waiter-a", "a start").map(|taken| taken.token))
         .expect("the record names the server's identity now");
     assert_eq!(taken.generation, 4);

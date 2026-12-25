@@ -8,6 +8,7 @@ use super::*;
 use meridian_changes::as_read::AsRead;
 
 mod held;
+mod latest;
 mod named;
 mod opened;
 mod reopen;
@@ -72,8 +73,7 @@ pub struct SwitchTimes {
     pub tail: std::time::Duration,
     /// Under the row: both sides' digests taken again to the close.
     pub digest: std::time::Duration,
-    /// Under the row: the target pointed or opened, and the source let go
-    /// -- its latest versions of the range's keys deleted.
+    /// Under the row: the target pointed or opened, and the source let go.
     pub let_go: std::time::Duration,
     /// From the row taken to the switch's answer: the hold.
     pub held: std::time::Duration,
@@ -113,6 +113,9 @@ pub enum Switched {
 ///   database is asked.
 /// - In the read's own rows ([`super::standing_during`]), it is what the
 ///   read answered.
+/// - Its `token`, the head's (generation, epoch) in the same snapshot: what
+///   a read routed by the ownership record holds it to (M2 section 5 rules
+///   3 and 4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Standing {
     pub database: u32,
@@ -122,6 +125,7 @@ pub struct Standing {
     pub group: Option<u32>,
     pub closed: bool,
     pub served: bool,
+    pub token: meridian_changes::token::Token,
 }
 
 /// How long a read waits for a connection to ask a database a move's
@@ -346,11 +350,17 @@ impl PostgresStore {
     /// a database only a move's pointer sent the read to holds it no
     /// longer. It commits nothing, so follows no timeline first.
     ///
-    /// INTERIM(v32): read before every read of a dataset over several
-    /// databases only because a member's view of the writer groups is read
-    /// on a timer; gone when v32's ownership record says where a range is
-    /// read.
+    /// INTERIM(v32): read before every read of a dataset over several databases where no ownership record is wired, a member's view of the writer groups read on a timer; gone when every member is wired the record (DL 2026-12-20, CTO batch 2026-12-20b, P1)
     pub fn standing_of(&self, dataset: &str, bounded: bool) -> Result<Vec<Standing>> {
+        self.standing_among(&[dataset.to_string()], bounded)
+    }
+
+    /// [`Self::standing_of`] each of `datasets`, in one look.
+    pub(crate) fn standing_among(
+        &self,
+        datasets: &[String],
+        bounded: bool,
+    ) -> Result<Vec<Standing>> {
         let mut conn = if bounded {
             self.pool
                 .get_timeout(STANDING_CHECKOUT)
@@ -360,21 +370,24 @@ impl PostgresStore {
         };
         Ok(conn
             .query(
-                "SELECT dataset, head, state = 'open', writer_group, closed_at IS NOT NULL
+                "SELECT dataset, head, state = 'open', writer_group, closed_at IS NOT NULL,
+                        generation, epoch
                    FROM lake_partition
-                  WHERE dataset = $1 OR starts_with(dataset, $1 || '/')",
-                &[&dataset],
+                  WHERE dataset = ANY($1)
+                     OR EXISTS (SELECT 1 FROM unnest($1::text[]) AS asked (name)
+                                 WHERE starts_with(dataset, name || '/'))",
+                &[&datasets],
             )
             .map_err(unavailable)?
             .iter()
             .map(|row| self.standing_from(row))
-            .filter(|row| crate::range::is_of(&row.partition, dataset))
+            .filter(|row| crate::range::is_of_any(&row.partition, datasets))
             .collect())
     }
 
     /// A row of `lake_partition` read as `dataset, head, state = 'open',
-    /// writer_group, closed_at IS NOT NULL`, with whether it is answered
-    /// here by the row alone ([`Standing`]).
+    /// writer_group, closed_at IS NOT NULL, generation, epoch`, with whether
+    /// it is answered here by the row alone ([`Standing`]).
     pub(super) fn standing_from(&self, row: &postgres::Row) -> Standing {
         let partition: String = row.get(0);
         let written: bool = row.get(2);
@@ -391,6 +404,10 @@ impl PostgresStore {
             closed: row.get(4),
             served: written || home == self.database,
             partition,
+            token: meridian_changes::token::Token {
+                generation: u32::try_from(row.get::<_, i32>(5)).unwrap_or_default(),
+                epoch: u64::try_from(row.get::<_, i64>(6)).unwrap_or_default(),
+            },
         }
     }
 
@@ -599,9 +616,11 @@ impl PostgresStore {
         // refused by the open, as fenced, its source let go.
         if let Some(token) = switching.and_then(|switch| switch.named) {
             let d = to.database_number();
-            match same {
-                true => named::guard(&mut tx, partition, d, target, token)?,
-                false => named::guard(&mut *to.conn()?, partition, d, target, token)?,
+            // The source's own row first, under its lock, in either case: a
+            // target with no row would be opened below what the source wrote.
+            named::guard(&mut tx, partition, self.database, target, token)?;
+            if !same {
+                named::guard(&mut *to.conn()?, partition, d, target, token)?;
             }
         }
         let source = range_tip_of(&mut tx, partition)?.unwrap_or_default();
@@ -740,7 +759,7 @@ impl PostgresStore {
         // The target at N: the range's rows copied up to N while the source
         // is held, both sides' digests taken again from what was compared.
         let part = std::time::Instant::now();
-        to.copy_range_from(self, partition, warmed)?;
+        to.copy_range_from(self, partition, warmed, switching.map(|s| s.read))?;
         times.tail = part.elapsed();
         let part = std::time::Instant::now();
         let theirs = range_digest(&mut tx, partition, verified, closing)?;
@@ -1097,13 +1116,16 @@ impl PostgresStore {
     /// theirs its anchors place in it, so each subject's previous sequence
     /// is found here, and its keys' latest versions; after, the change log
     /// -- its own rows past `after`, and the latest versions they made.
-    /// Each row by its keys, so a copy made again adds nothing. Answers the
-    /// last sequence of the range's own copied.
+    /// Each row by its keys, so a copy made again adds nothing. `read` is what
+    /// the move goes by, asked of the record again before the copy commits;
+    /// none only where no record is wired. Answers the last sequence of the
+    /// range's own copied.
     pub fn copy_range_from(
         &self,
         from: &PostgresStore,
         partition: &str,
         after: u64,
+        read: Option<&AsRead>,
     ) -> Result<u64> {
         use std::io::{Read, Write};
         let dataset = crate::range::dataset_of(partition);
@@ -1240,10 +1262,26 @@ impl PostgresStore {
         // the copy's (v31a.17).
         crate::leaves::make_months(&mut conn, &needed, false).map_err(unavailable)?;
         transaction::write(&mut conn, unavailable, |tx| {
+            super::at_look("lake.look.copy", partition).map_err(StoreError::Unavailable)?;
             tx.batch_execute(
-            "INSERT INTO lake_partition SELECT * FROM moving_ranges ON CONFLICT (dataset) DO NOTHING;
-             INSERT INTO lake_row SELECT * FROM moving_rows ON CONFLICT DO NOTHING;
-             INSERT INTO lake_latest SELECT * FROM moving_latest
+                "INSERT INTO lake_partition SELECT * FROM moving_ranges
+                 ON CONFLICT (dataset) DO NOTHING;
+                 INSERT INTO lake_row SELECT * FROM moving_rows ON CONFLICT DO NOTHING;",
+            )
+            .map_err(unavailable)?;
+            // The lock a let-go of the range's latest versions here takes,
+            // before this places any; after the rows, which no let-go
+            // takes, as a takeover waits for every range's row.
+            let held = latest::hold_row(tx, partition)?;
+            // Under it, a mover overtaken since places nothing: the next one
+            // does not look again where it let them go.
+            if let Some(read) = read {
+                let refused = |why| format!("{partition} is not copied: {why}");
+                read.still()
+                    .map_err(|why| StoreError::Unavailable(refused(why)))?;
+            }
+            tx.batch_execute(
+                "INSERT INTO lake_latest SELECT * FROM moving_latest
              ON CONFLICT (dataset, data_type, row_key) DO UPDATE SET
                 partition = EXCLUDED.partition, sequence = EXCLUDED.sequence,
                 version = EXCLUDED.version, valid_from_ns = EXCLUDED.valid_from_ns,
@@ -1254,9 +1292,10 @@ impl PostgresStore {
                 kind = EXCLUDED.kind, venue_id = EXCLUDED.venue_id,
                 interval_ns = EXCLUDED.interval_ns, latest_key = EXCLUDED.latest_key,
                 quality = EXCLUDED.quality
-              WHERE lake_latest.version < EXCLUDED.version;",
+              WHERE lake_latest.version <= EXCLUDED.version;",
             )
-            .map_err(unavailable)
+            .map_err(unavailable)?;
+            latest::release_row(tx, partition, &held)
         })?;
         conn.batch_execute("DROP TABLE IF EXISTS moving_rows, moving_ranges, moving_latest")
             .map_err(unavailable)?;

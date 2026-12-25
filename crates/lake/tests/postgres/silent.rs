@@ -14,8 +14,14 @@ use meridian_changes::seat::Seat;
 use meridian_lake::spread::Spread;
 use meridian_lake::store::StoreError;
 
+#[path = "silent/heads.rs"]
+mod heads;
 #[path = "silent/passed_over.rs"]
 mod passed_over;
+#[path = "silent/record.rs"]
+mod record;
+#[path = "silent/sweeps.rs"]
+mod sweeps;
 
 /// Two lake databases, the second's sessions of the fresh member's giving up
 /// after a second: writer group 0's home is the first.
@@ -77,6 +83,18 @@ impl Lake {
             .batch_execute("BEGIN; LOCK TABLE lake_partition IN ACCESS EXCLUSIVE MODE")
             .unwrap();
         admin
+    }
+
+    /// The heads database `d` holds of `dataset`.
+    fn heads(&self, d: usize, dataset: &str) -> i64 {
+        postgres::Client::connect(&self.urls[d], postgres::NoTls)
+            .unwrap()
+            .query_one(
+                "SELECT count(*) FROM lake_partition WHERE dataset = $1",
+                &[&dataset],
+            )
+            .unwrap()
+            .get(0)
     }
 
     /// The rows database `d` holds of `dataset`.
@@ -366,32 +384,55 @@ fn a_read_that_looks_first_while_its_ranges_database_is_silent_is_refused_never_
 }
 
 /// What the ownership record places at home is served beside the silent
-/// database (M2 6.2), by the same fresh member: a dataset its take names,
-/// and one it places as its first write begins it.
+/// database (M2 6.2): a dataset the member's take names. One no row names
+/// is begun nowhere while a database is silent, since that one may hold its
+/// head (DL 2026-12-22, 1(a); 2026-12-24 22:30, 2): refused, to be sent
+/// again, with no head made of it and no row in the record. Sent again once
+/// the database answers, it is taken once.
 #[test]
 fn a_dataset_the_record_places_at_home_is_written_beside_a_silent_database() {
     let lake = Lake::new();
     let (named, subject) = lake.standing_in(0, "home");
-    let begun = (0..)
+    let new = (0..)
         .map(|n| unique(&format!("coinbase-1:new{n}")))
         .find(|dataset| owner(dataset, 2) == 0)
         .unwrap();
-    let (_record, _, member) = seated(&lake, &[(&named, 0)], &[]);
-    let _silence = lake.silent(1);
+    let (record, _, member) = seated(&lake, &[(&named, 0)], &[]);
+    let silence = lake.silent(1);
     for n in 2..4 {
         write(&member, &named, &subject, n).expect("the take names it here");
-        write(&member, &begun, &subject, n).expect("the record placed it here");
     }
     // Known to be there now: the silent database is asked no more.
     let began = std::time::Instant::now();
     write(&member, &named, &subject, 4).expect("the take names it here");
-    write(&member, &begun, &subject, 4).expect("the record placed it here");
     let took = began.elapsed();
     assert!(
         took < std::time::Duration::from_millis(900),
         "asked the silent database again: {took:?}"
     );
-    assert_eq!((lake.rows(0, &named), lake.rows(0, &begun)), (4, 3));
+    assert_eq!(lake.rows(0, &named), 4);
+
+    let refused = write(&member, &new, &subject, 1).expect_err("its head may be in database 1");
+    let words = refused.to_string();
+    assert!(
+        matches!(refused, StoreError::Unavailable(_)) && words.contains("lake database 1"),
+        "{words}"
+    );
+    drop(silence);
+    let placed = || {
+        let mut client = postgres::Client::connect(&record.0, postgres::NoTls).unwrap();
+        let item = assignment::Item {
+            store: "lake".into(),
+            item: new.clone(),
+        };
+        let row = assignment::now(&mut client, &item).unwrap();
+        row.map(|row| row.database)
+    };
+    let heads = || [0, 1].map(|d| lake.heads(d, &new));
+    assert_eq!((heads(), placed()), ([0, 0], None), "nothing is begun");
+    write(&member, &new, &subject, 1).expect("every database answers");
+    assert_eq!((heads(), placed()), ([1, 0], Some(Some(0))));
+    assert_eq!((lake.rows(0, &new), lake.rows(1, &new)), (1, 0));
 }
 
 /// How long a caller of the stream's writes waits here for its answer.
@@ -882,7 +923,7 @@ fn a_write_in_the_stream_is_never_passed_over_while_its_databases_raise_is_unans
 
 /// The warnings logged on this thread, each its fields as written.
 #[derive(Clone, Default)]
-struct Heard(Arc<std::sync::Mutex<Vec<String>>>);
+pub(super) struct Heard(pub(super) Arc<std::sync::Mutex<Vec<String>>>);
 
 impl tracing::Subscriber for Heard {
     fn enabled(&self, of: &tracing::Metadata<'_>) -> bool {
@@ -1003,7 +1044,7 @@ fn a_write_routed_again_is_never_passed_over_while_its_database_is_silent() {
         .map(|n| unique(&format!("coinbase-1:since{n}")))
         .find(|dataset| owner(dataset, 2) == 0)
         .unwrap();
-    assert_eq!(member.of(&dataset), 0, "begun nowhere: its home");
+    assert_eq!(member.of(&dataset).unwrap(), 0, "begun nowhere: its home");
     let subject = unique("LCL-BTC");
     let begins = PostgresStore::connect(&lake.urls[1], 1)
         .unwrap()

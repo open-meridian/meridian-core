@@ -24,9 +24,9 @@ struct Table {
 struct Store {
     source: &'static str,
     tables: &'static [Table],
-    /// The functions whose own text puts a move's transaction on the
-    /// synchronous standby, in a store whose sessions leave it out: the one
-    /// way, and whatever else begins one.
+    /// The functions whose own text puts a move's transaction, or a split's,
+    /// on the synchronous standby, in a store whose sessions leave it out:
+    /// the one way, and whatever else begins one.
     waits: &'static [(&'static str, &'static str)],
     /// Shipped calls that hand an act no record, by the calling function.
     recordless: &'static [Named],
@@ -127,6 +127,7 @@ const LAKE: Store = Store {
     waits: &[
         ("postgres/heads.rs", "lock_as_read"),
         ("postgres/moves.rs", "switch_range_within"),
+        ("postgres.rs", "split_partition"),
     ],
     tables: &[
         Table {
@@ -150,7 +151,7 @@ const LAKE: Store = Store {
                     "postgres.rs",
                     "split_partition",
                     3,
-                    "a split, which is not a move between databases",
+                    "a split: its own lock on the range's row, the record written after its commit",
                 ),
                 (
                     "postgres.rs",
@@ -188,6 +189,19 @@ const LAKE: Store = Store {
                     "pin_owners",
                     1,
                     "a row naming no group, given its owner's name",
+                ),
+                (
+                    "postgres/moves/latest.rs",
+                    "hold_row",
+                    1,
+                    "the key of a range with no row here, held by a row its own transaction \
+                     deletes: nobody sees it, and no head is changed",
+                ),
+                (
+                    "postgres/moves/latest.rs",
+                    "release_row",
+                    1,
+                    "the row `hold_row` made, deleted before its transaction ends",
                 ),
             ],
         },
@@ -231,6 +245,13 @@ const LAKE: Store = Store {
                     "copy_range_from",
                     2,
                     "the copy's latest versions, before its row is let go here",
+                ),
+                (
+                    "postgres/moves/latest.rs",
+                    "let_latest_go",
+                    1,
+                    "after the lock `hold_row` takes, which holds a range with no row here too, \
+                     and the record and the mover's seat asked again under it",
                 ),
             ],
         },

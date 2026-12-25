@@ -1471,7 +1471,7 @@ from self_test_moves import (  # noqa: E402,F401
     TakeoversAreOrderedByWhatTheirStampsShow,
     TheLakesAssignmentIsRecordedAtItsWritersSweep,
     TheLakesGroupOneHoldsARangeUnderItsToken,
-    TheRebalanceClassMovesTheDriversDatasetWhole,
+    TheRebalanceClassMovesAHalfAndADatasetNeverSplit,
 )
 
 # Each store's second database lost, one planted fault for each assertion.

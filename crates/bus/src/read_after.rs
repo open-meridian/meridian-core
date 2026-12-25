@@ -75,6 +75,29 @@ where
     }
 }
 
+/// A position whose partitions are kept in several databases, as a store of
+/// several is: `of` reads the heads of the partitions asked, each where it
+/// is kept, so a read's wait asks no database that holds none of them (M2
+/// 6.2); `all` reads every head, for what reconciles with the whole record.
+pub struct HeadsOf<P, A> {
+    pub of: P,
+    pub all: A,
+}
+
+impl<P, A> Position for HeadsOf<P, A>
+where
+    P: Fn(&[String]) -> Result<std::collections::BTreeMap<String, u64>, String> + Send + Sync,
+    A: Fn() -> Result<std::collections::BTreeMap<String, u64>, String> + Send + Sync,
+{
+    fn heads(&self, partitions: &[String]) -> Result<HashMap<String, u64>, String> {
+        Ok((self.of)(partitions)?.into_iter().collect())
+    }
+
+    fn all_heads(&self) -> Option<Result<HashMap<String, u64>, String>> {
+        Some((self.all)().map(|all| all.into_iter().collect()))
+    }
+}
+
 /// A sidecar's session: what it has seen for its instance, and what each of
 /// its reads must not be answered behind.
 pub trait Session: Send + Sync {

@@ -314,6 +314,14 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("../migrations/0046_ownership_item_epoch.sql"),
         then: None,
     },
+    // A range its store split, split in the record too (M2 2.2, `parent`;
+    // rows PR 1b).
+    Migration {
+        version: 47,
+        name: "ownership_split",
+        sql: include_str!("../migrations/0047_ownership_split.sql"),
+        then: None,
+    },
 ];
 
 /// Migration 35 (decision 47, decisions/031): each user group and account

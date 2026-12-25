@@ -401,12 +401,6 @@ class ACommitAtAMovesTokenIsItsItemsAlone(unittest.TestCase):
         self.kept.broken()
         self.assertNotIn(said, self.kept.printed)
 
-    def test_the_interim_that_splits_no_range_names_the_check(self):
-        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools", "interims.tsv"),
-                  encoding="utf-8") as held:
-            row, = (line for line in held if "the rebalance class splits no range" in line)
-        self.assertIn("split_faults", row)
-
     def test_its_own_partitions_commits_hold_and_are_said(self):
         self.kept.wrote("P0", 96, 12)
         self.kept.wrote("P0", 100, 4)
@@ -1073,17 +1067,20 @@ class Moved:
     database's heads, rows and accounts, `psql` answering by its pod (none
     is the first). A move is made of an item the ownership record holds, by
     the group and from the database it is in, and by no other; a split
-    makes its children in the lake alone, so none of them is in the record.
+    makes its children's rows there in place of their parent's (rows PR 1b).
     The databases' count raised, each of group 1's items goes home to
-    database 1, its head in the first let go. `also` is another range of
-    group 1's, as the ha run's flood leaves; `unopened` is a range whose row
-    in database 1 stays let go, its open owed."""
+    database 1, its head in the first let go, but a split dataset's ranges:
+    those stay, and one asked by hand to another database is refused (the
+    hold, ruled 2026-12-23). `also` is another range of group 1's, as the ha
+    run's flood leaves; `held` False, a lake without the hold."""
 
     WHOLE = "drive-data:drive"
+    HALVES = (f"{WHOLE}/0000-7fff", f"{WHOLE}/8000-ffff")
 
-    def __init__(self, also=(), unopened=()):
-        self.asked, self.aborts, self.tools = [], [], []
-        self.unopened, self.said = unopened, Checks()
+    def __init__(self, also=(), held=True):
+        self.asked, self.aborts, self.tools, self.held = [], [], [], held
+        self.lowered = []
+        self.said = Checks()
         self.dbs = {None: sqlite3.connect(":memory:"), 1: sqlite3.connect(":memory:")}
         for db in self.dbs.values():
             db.executescript(
@@ -1096,11 +1093,13 @@ class Moved:
         first = self.dbs[None]
         # The driver goes on writing: its newest row is ever after a check began.
         first.execute("insert into lake_row values (?, ?, 800, ?)", (self.WHOLE, self.WHOLE, 2**62))
-        first.executemany("insert into lake_partition values (?, 1, null, 'open')", [(self.WHOLE,), *zip(also)])
+        first.execute("insert into lake_row values (?, ?, 1, ?)", (run.UNSPLIT, run.UNSPLIT, 2**62))
+        first.executemany("insert into lake_partition values (?, 1, null, 'open')",
+                          [(self.WHOLE,), (run.UNSPLIT,), *zip(also)])
         first.executemany("insert into book_partition_head values (?, ?, 'open')",
                           [(p, run.rendezvous(p)) for p in run.book_partitions()])
         first.executemany("insert into book_account values (?, 'P0')", [(a,) for a in run.DRIVER_ACCOUNTS])
-        self.record = {self.WHOLE, *also, *run.book_partitions()}
+        self.record = {self.WHOLE, run.UNSPLIT, *also, *run.book_partitions()}
 
     def psql(self, sql, database="meridian", quiet=False, pod=None):
         return "\n".join("|".join("" if value is None else str(value) for value in row)
@@ -1108,11 +1107,19 @@ class Moved:
 
     def call(self, tool, arguments, again=None):
         self.tools.append(tool)
+        if tool == "dashboard__move_partition":
+            name, target = arguments["partition"], arguments["target_group"]
+            _, at = self.where("lake", name)
+            if self.held and "/" in name and target != at:
+                return {"outcome": "refused", "refusal": {"detail": f"{name} came of a split: a split dataset's "
+                                                                    "range is not moved to another database"}}
+            self.to("lake", name, target, target)
+            return {"outcome": "made"}
         whole, first = self.WHOLE, self.dbs[None]
         first.execute("update lake_partition set closed_at = 800 where dataset = ?", (whole,))
-        for half in ("0000-7fff", "8000-ffff"):
-            first.execute("insert into lake_partition values (?, 1, null, 'open')", (f"{whole}/{half}",))
-        first.execute("insert into lake_row values (?, ?, 801, ?)", (whole, f"{whole}/8000-ffff", 2**62))
+        first.executemany("insert into lake_partition values (?, 1, null, 'open')", [(half,) for half in self.HALVES])
+        first.execute("insert into lake_row values (?, ?, 801, ?)", (whole, self.HALVES[1], 2**62))
+        self.record = self.record - {whole} | set(self.HALVES)
         return {"outcome": "made"}
 
     HEADS = {"lake": ("lake_partition", "dataset"), "book": ("book_partition_head", "partition")}
@@ -1130,8 +1137,7 @@ class Moved:
             db.execute(f"update {table} set state = 'let-go', writer_group = ? where {key} = ?", (group, name))
             if (of or 0) == d:
                 db.execute(f"insert or ignore into {table} ({key}) values (?)", (name,))
-                db.execute(f"update {table} set writer_group = ?, state = ? where {key} = ?",
-                           (group, "let-go" if d and name in self.unopened else "open", name))
+                db.execute(f"update {table} set writer_group = ?, state = 'open' where {key} = ?", (group, name))
 
     def a_move(self, s, dash, store, kind, name, target, where, by_dialog=False):
         self.asked.append((name, target, where))
@@ -1139,7 +1145,8 @@ class Moved:
             self.dbs[None].execute("update book_account set partition = ? where account_id = ?", (target, name))
             return s.check(True, f"{name} to {target}")
         stood = self.where(store, name)
-        made = name in self.record and stood[0] != target and stood[1] == where[0]
+        made = name in self.record and stood[0] != target and stood[1] == where[0] and (
+            where[0] == where[1] or not (self.held and "/" in name))
         if made:
             self.to(store, name, target, where[1])
         return s.check(made, f"{name} to group {target}, {run.where_said(where)}: switched")
@@ -1148,7 +1155,8 @@ class Moved:
         for store, (table, key) in self.HEADS.items():
             for name, in self.dbs[None].execute(
                     f"select {key} from {table} where writer_group = 1 and state = 'open'").fetchall():
-                self.to(store, name, 1, 1)
+                if not (self.held and "/" in name):
+                    self.to(store, name, 1, 1)
         self.dbs[1].execute("insert into book_entry values ('ACC-DRIVE-00')")
         return types.SimpleNamespace(returncode=0)
 
@@ -1160,10 +1168,13 @@ class Moved:
         stood_in = {
             "psql": self.psql, "database_pod": lambda component, d: d or None, "a_move": self.a_move,
             "an_abort": lambda s, dash, store, name, target, cause: self.aborts.append((name, target, cause)),
+            "lowering_refused": lambda s, what, asked: self.lowered.extend(sets for sets, _ in asked),
             "upgrade_kept": self.upgraded, "happens": lambda ready, *_, **__: bool(ready()),
             "run": lambda *_, **__: types.SimpleNamespace(returncode=0), "all_ready": lambda: True,
+            "store_databases": lambda store: [(0, None), (1, 1)], "driver_pod": lambda instance: instance,
+            "lake_records": lambda *_: [],
             "driver_acked": lambda: {kind: dict.fromkeys(range(20), 2**62) for kind in ("price", "order")},
-            **dict.fromkeys(("upgrade_rolled_out", "writers_restarts", "window_held", "refused_between",
+            **dict.fromkeys(("kubectl", "upgrade_rolled_out", "writers_restarts", "window_held", "refused_between",
                              "none_restarted"), nothing)}
         with mock.patch.multiple(run, **stood_in):
             run.moves(self.said, types.SimpleNamespace(call=self.call, forwarded=lambda: True))
@@ -1322,38 +1333,32 @@ class TheLakesGroupOneHoldsARangeUnderItsToken(unittest.TestCase):
         self.assertEqual((slept, [ok for ok, _ in said.said]), ([], [True]))
 
 
-class TheRebalanceClassMovesTheDriversDatasetWhole(unittest.TestCase):
-    """A split's child has no row in the ownership record, so its move is
-    refused by name (PR CI 50963125803, ha-2 and tolerant: "the ownership
-    record holds no row for drive-data:drive/8000-ffff"). The class moves
-    the driver's dataset whole instead, group 1's by rendezvous."""
+class TheRebalanceClassMovesAHalfAndADatasetNeverSplit(unittest.TestCase):
+    """A split writes its children's rows in the ownership record (rows PR
+    1b), so the class halves the driver's dataset, group 1's by rendezvous,
+    and moves the half the driver writes into within one database. A split
+    dataset's range is not moved to another database (ruled 2026-12-23), so
+    between databases it moves the driver's second dataset, never split, and
+    asks for the half to be refused."""
 
-    WHOLE = Moved.WHOLE
-
-    def test_the_drivers_dataset_is_group_1s(self):
-        self.assertEqual(run.rendezvous(self.WHOLE), 1)
+    def test_the_drivers_datasets_are_group_1s(self):
+        self.assertEqual([run.rendezvous(dataset) for dataset in (Moved.WHOLE, run.UNSPLIT)], [1, 1])
 
     def test_each_move_is_of_an_item_the_record_holds_from_where_it_is(self):
-        """The tolerant run, whose group 1 holds no other lake range: back
-        in group 1 as the databases' count is raised, or nothing of the
-        lake's is there to be moved home by it."""
         for also in ((), ("drive-flood:unkept",)):
             with self.subTest(also=also):
-                stores = Moved(also)
+                stores, half = Moved(also), Moved.HALVES[1]
                 self.assertEqual(stores.moves(), [])
-                self.assertEqual(stores.tools, [], "nothing is split")
-                self.assertEqual([(target, where) for name, target, where in stores.asked if name == self.WHOLE],
-                                 [(0, (0, 0)), (1, (0, 0)), (0, (1, 0)), (1, (0, 1))])
+                self.assertEqual(stores.tools, ["dashboard__split_partition", "dashboard__move_partition"])
+                self.assertEqual([asked for asked in stores.asked if asked[0].startswith("drive-data:")],
+                                 [(half, 0, (0, 0)), (run.UNSPLIT, 0, (1, 0)), (run.UNSPLIT, 1, (0, 1))])
                 self.assertEqual([(target, where) for name, target, where in stores.asked if name == "P0"],
                                  [(0, (0, 0)), (1, (0, 1))])
-                self.assertEqual(stores.aborts, [(self.WHOLE, 0, "digest"), ("P0", 0, "lag")])
+                self.assertEqual(stores.aborts, [(run.UNSPLIT, 0, "digest"), ("P0", 0, "lag")])
+                self.assertEqual(stores.lowered, [("lake.writerGroups=1", "lake.databases=1")])
 
-    def test_a_dataset_whose_open_is_owed_is_not_home_whatever_else_is(self):
-        """Its row in database 1 let go still, another range of group 1's
-        open there: said, and not moved on from a database it is not
-        written in."""
-        stores = Moved(("drive-flood:unkept",), unopened=(self.WHOLE,))
-        failed = stores.moves()
-        self.assertEqual(failed, ["rebalance: group 1's lake ranges moved to database 1 by the count's change",
-                                  "rebalance: the driver's dataset in group 0's database to move (1)"])
-        self.assertNotIn((self.WHOLE, 0, (1, 0)), stores.asked)
+    def test_a_lake_that_moves_a_half_to_another_database_fails_the_class(self):
+        said = Moved(held=False).moves()
+        self.assertTrue(any("halves stay in database 0" in what for what in said), said)
+        self.assertTrue(any("refused by name" in what for what in said), said)
+        self.assertTrue(any("no move of it" in what for what in said), said)

@@ -69,7 +69,7 @@ pub(super) fn raised(record: &str, taker: Option<u32>) {
 /// Group 0's seat taken in the record by `holder`, once, and answered at
 /// each ask, the lake's writer groups `writer_groups` in all; the heads that
 /// take raises raised.
-pub(super) fn taken_of(
+pub(crate) fn taken_of(
     record: &Scratch,
     holder: &str,
     writer_groups: u32,

@@ -152,7 +152,7 @@ pub(super) fn row_of(h: &TwoDatabases, partition: &str) -> Assigned {
 
 /// `partition` moved to writer group `to` by `h`'s mover, through the
 /// record: how it ended, and how many opens of it the mover reached.
-fn moved_counting_opens(h: &TwoDatabases, partition: &str, to: u32) -> (Ended, usize) {
+pub(super) fn moved_counting_opens(h: &TwoDatabases, partition: &str, to: u32) -> (Ended, usize) {
     let opens = Arc::new(AtomicU64::new(0));
     {
         let opens = Arc::clone(&opens);
@@ -405,6 +405,50 @@ fn item_reads_fail(h: &TwoDatabases, fail: bool) {
     admin
         .batch_execute(&format!("ALTER FUNCTION {from}(text, text) RENAME TO {to}"))
         .unwrap();
+}
+
+/// B2 part 2b, F8 (M2 4.2: the source owns the item until its let-go, "under
+/// A's unchanged token"; 2.3): a partition moved into group 1, its writer
+/// not having learnt its token, and a move away from group 1 intended since
+/// and not let go: its writer learns the token from the row, moving, and
+/// decides the act. Before, a moving row taught nothing, and a sound writer
+/// was refused as fenced and told to step down.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_partition_moved_in_and_intended_away_is_written_by_its_source_until_its_let_go() {
+    use meridian_changes::moves::points;
+    let h = blocking(two_databases);
+    let partition = partition_of(0, 7);
+    let accounts = accounts_in("ACC-F8-MOVING", &partition, 1, &h.zero.0, h.zero.1.as_ref()).await;
+    write_once(&h.zero.0, &accounts[0], 1).await.unwrap();
+    let (ended, _) = blocking(|| moved_counting_opens(&h, &partition, 1));
+    assert!(matches!(ended, Ended::Moved(..)), "{ended:?}");
+    // Opened by group 1's seat in another process: this member holds its
+    // seat's token for it alone.
+    let urls = [h.urls[0].to_string(), h.urls[1].to_string()];
+    let record = h.record.to_string();
+    blocking(|| opened_by_its_writer(&[&urls[0], &urls[1]], &record, &partition));
+    blocking(|| h.one.1.database(1).read_owner(&partition)).unwrap();
+    points::arm(
+        "book.move.intended",
+        &partition,
+        Arc::new(|_| Err("the mover stopped here".into())),
+    );
+    let away = blocking(|| {
+        h.mover.begin(&partition);
+        h.mover.run(&partition, 0, &Asked::default())
+    });
+    points::disarm("book.move.intended", &partition);
+    assert!(away.is_err(), "stopped once intended: {away:?}");
+    let row = blocking(|| row_of(&h, &partition));
+    assert_eq!((row.writer_group, row.moving_to), (1, Some((0, 0))));
+    write_once(&h.one.0, &accounts[0], 2)
+        .await
+        .expect("decided by the source's writer until its let-go");
+    assert!(
+        !meridian_changes::fenced_seen(),
+        "the source's writer was told a newer writer holds the partition"
+    );
+    blocking(move || drop(h));
 }
 
 /// R4 F1 (M2 6.1: "commits and reads go on under the tokens members hold";
@@ -1137,7 +1181,7 @@ async fn an_account_moved_back_and_not_opened_yet_is_held_for_its_open_never_sen
 
 /// How many rows database `d` of `h` holds of `account` in each table the
 /// book projects it into.
-fn projected(h: &TwoDatabases, d: usize, account: &str) -> Vec<(&'static str, i64)> {
+pub(super) fn projected(h: &TwoDatabases, d: usize, account: &str) -> Vec<(&'static str, i64)> {
     let mut client = postgres::Client::connect(&h.urls[d], postgres::NoTls).unwrap();
     [
         "book_position",
@@ -1226,7 +1270,7 @@ async fn an_open_whose_named_source_holds_no_row_of_its_account_is_refused_by_na
 
 /// The mover's sweep of `h` over each partition, which moves home one
 /// written in another database than its group's (M2 2.5): what ended.
-fn swept(h: &TwoDatabases) -> Vec<Ended> {
+pub(super) fn swept(h: &TwoDatabases) -> Vec<Ended> {
     meridian_bor::partition_moves::rebalance(&h.zero.0, h.zero.1.as_ref(), &h.mover)
 }
 
@@ -1359,6 +1403,49 @@ async fn a_write_of_an_account_closed_toward_a_partition_that_left_its_group_is_
     blocking(move || drop(h));
 }
 
+/// R5 F5 (M2 4.2 step 3: the copy carries what the source holds of the
+/// item; 4.5: the source's close is the commit-time check): an account
+/// moved to a partition of group 1's, database 0 never letting it go, and
+/// closed there toward another partition of group 1's. Its old partition
+/// moved to group 0 and back leaves its row and all it holds in database 1
+/// as they were, and its move opens with them. Before, the move back copied
+/// database 0's row of it, never let go, over them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_partition_moved_out_and_back_leaves_an_account_that_left_it_as_it_is() {
+    let h = blocking(two_databases);
+    let (first, left, to) = (partition_of(0, 3), partition_of(1, 0), partition_of(1, 1));
+    let account = accounts_in("ACC-F5-BACK", &first, 1, &h.zero.0, h.zero.1.as_ref())
+        .await
+        .remove(0);
+    let there = accounts_in("ACC-F5-THERE", &left, 1, &h.one.0, h.one.1.as_ref())
+        .await
+        .remove(0);
+    moved_and_never_let_go(&h, &account, &left).await;
+    super::placing::stopped_after_its_close(&h, 1, &account, &left, &to).await;
+    let held = blocking(|| held_whole(&h, 1, &account));
+    assert_eq!(held.0.as_deref(), Some(to.as_str()), "closed toward {to}");
+    moved_and_written(&h, &left, 0, &there).await;
+    moved_and_written(&h, &left, 1, &there).await;
+    assert_eq!(
+        blocking(|| held_whole(&h, 1, &account)),
+        held,
+        "kept as it was closed, never taken back to what database 0 held of it"
+    );
+    assert!(
+        blocking(|| super::placing::swept_until_opened(&h, &account, &to)),
+        "opened in {to}"
+    );
+    assert_eq!(
+        blocking(|| held_whole(&h, 1, &account)).1.last(),
+        held.1.last(),
+        "opened with its attributes as written last"
+    );
+    blocking(move || drop(h));
+}
+
+#[path = "left.rs"]
+pub(super) mod left;
+use left::{held_whole, moved_and_never_let_go, moved_and_written};
 #[path = "look.rs"]
 mod look;
 

@@ -7,9 +7,12 @@
 //! each other where no database sees it. Every read of it here ends in
 //! [`ANSWERS_WITHIN`], whatever its server does.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
+
+use meridian_clock::Deadline;
 
 use crate::assignment::{self, Assigned, Item, Mover};
 use crate::seat::{self, silent, silent_where_cancelled, Seat};
@@ -22,6 +25,11 @@ pub type OpenRecord = dyn Fn() -> Result<postgres::Client, String> + Send + Sync
 /// below the second a store's own transaction may stand idle, so the act is
 /// refused by name and its locks let go by itself.
 pub const ANSWERS_WITHIN: Duration = Duration::from_millis(750);
+
+/// How long a look at the record that may list a store's items is waited
+/// for in all, once the record has answered its first statement (M2 6.1): a
+/// record with many items is slow, not silent.
+pub const LISTS_WITHIN: Duration = crate::serving::STATEMENT_TIMEOUT;
 
 /// The reads given up on and still waiting on their server, at most: past
 /// it a read is refused unasked, so a record that takes connections and
@@ -49,6 +57,160 @@ pub fn elsewhere_in_time<T: Send + 'static>(
 ) -> Result<T, String> {
     let words = |failed: &str| format!("the store's other databases were not read: {failed}");
     answered(&LOOKING, words, move || Ok(look()))
+}
+
+/// The asks of one of a store's databases not answered yet, counted for it
+/// alone: one that never answers refuses no ask of another.
+#[derive(Clone, Default)]
+pub struct Asks(Arc<Mutex<BTreeMap<u64, Deadline>>>);
+
+impl Asks {
+    /// What `look` reads of this database, its connection's checkout with
+    /// it, waited for no longer than [`ANSWERS_WITHIN`].
+    pub fn in_time<T: Send + 'static>(
+        &self,
+        look: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, String> {
+        self.within(ANSWERS_WITHIN, look)
+    }
+
+    /// [`Self::in_time`], waited for no longer than `bound`.
+    pub fn within<T: Send + 'static>(
+        &self,
+        bound: Duration,
+        look: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, String> {
+        each_within(bound, [(self, look)])
+            .next()
+            .unwrap_or_else(|| Err("not asked".into()))
+    }
+
+    /// What `read` reads in a session on the record `open` opens, which may
+    /// list a store's items: a record that has not answered its first
+    /// statement within [`ANSWERS_WITHIN`] is silent, and one that has is
+    /// given [`LISTS_WITHIN`] in all, the opening with it.
+    pub fn list_in_time<T: Send + 'static>(
+        &self,
+        open: &Arc<OpenRecord>,
+        read: impl FnOnce(&mut postgres::Client) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        let (answered_by, listed_by) = (
+            Deadline::after(ANSWERS_WITHIN),
+            Deadline::after(LISTS_WITHIN),
+        );
+        let asked = self.began(answered_by);
+        let ask = Ask(self.clone(), asked.map_err(|why| silent(&why))?);
+        let (say, said) = mpsc::channel();
+        let open = Arc::clone(open);
+        std::thread::Builder::new()
+            .name("record-list".into())
+            .spawn(move || {
+                let answered = open().map_err(|failed| silent(&failed));
+                let read = answered.and_then(|mut client| {
+                    client
+                        .simple_query("SELECT 1")
+                        .map_err(|failed| silent(&failed.to_string()))?;
+                    ask.waited_for_until(listed_by);
+                    let _ = say.send(None);
+                    read(&mut client).map_err(silent_where_cancelled)
+                });
+                let _ = say.send(Some(read));
+                drop(ask);
+            })
+            .map_err(|failed| silent(&failed.to_string()))?;
+        let (mut within, mut until) = (ANSWERS_WITHIN, answered_by);
+        loop {
+            match said.recv_timeout(until.left()) {
+                Ok(Some(read)) => return read,
+                Ok(None) => (within, until) = (LISTS_WITHIN, listed_by),
+                Err(_) => {
+                    return Err(silent(&format!(
+                        "not answered within {} ms",
+                        within.as_millis()
+                    )))
+                }
+            }
+        }
+    }
+
+    /// One more ask, waited for until `until`, its number: none while
+    /// [`UNANSWERED_AT_MOST`] are given up on and still waiting. One within
+    /// its time is not counted, so many at once are refused nothing.
+    fn began(&self, until: Deadline) -> Result<u64, String> {
+        let mut waiting = self.0.lock().expect("the asks poisoned");
+        let given_up = waiting
+            .values()
+            .filter(|until| until.left().is_zero())
+            .count();
+        if given_up >= UNANSWERED_AT_MOST {
+            return Err(format!("{given_up} reads are not answered"));
+        }
+        let ask = waiting.last_key_value().map_or(0, |(last, _)| last + 1);
+        waiting.insert(ask, until);
+        Ok(ask)
+    }
+}
+
+/// An ask of a database, over when dropped: answered, refused or panicked.
+struct Ask(Asks, u64);
+
+impl Ask {
+    /// Waited for until `until` from here on, where it is not given up on
+    /// yet: its database has answered, and is slow, not silent.
+    fn waited_for_until(&self, until: Deadline) {
+        let mut waiting = self.0 .0.lock().expect("the asks poisoned");
+        if let Some(at) = waiting.get_mut(&self.1) {
+            if !at.left().is_zero() {
+                *at = until;
+            }
+        }
+    }
+}
+
+impl Drop for Ask {
+    fn drop(&mut self) {
+        if let Ok(mut waiting) = self.0 .0.lock() {
+            waiting.remove(&self.1);
+        }
+    }
+}
+
+/// Several databases asked at once, each on its own thread: the answers as
+/// they come, then why for each that gave none within [`ANSWERS_WITHIN`].
+pub fn each_in_time<'a, T: Send + 'static, L: FnOnce() -> T + Send + 'static>(
+    looks: impl IntoIterator<Item = (&'a Asks, L)>,
+) -> impl Iterator<Item = Result<T, String>> {
+    each_within(ANSWERS_WITHIN, looks)
+}
+
+fn each_within<'a, T: Send + 'static, L: FnOnce() -> T + Send + 'static>(
+    bound: Duration,
+    looks: impl IntoIterator<Item = (&'a Asks, L)>,
+) -> impl Iterator<Item = Result<T, String>> {
+    let (answer, answers) = mpsc::channel();
+    let until = Deadline::after(bound);
+    let mut asked = 0;
+    for (asks, look) in looks {
+        asked += 1;
+        let begun = asks.began(until).and_then(|ask| {
+            let (ask, answer) = (Ask(asks.clone(), ask), answer.clone());
+            std::thread::Builder::new()
+                .name("database-read".into())
+                .spawn(move || {
+                    let _ask = ask;
+                    let _ = answer.send(Ok(look()));
+                })
+                .map_err(|failed| failed.to_string())
+        });
+        if let Err(why) = begun {
+            let _ = answer.send(Err(why));
+        }
+    }
+    (0..asked).map(move |_| {
+        answers
+            .recv_timeout(until.left())
+            .unwrap_or_else(|_| Err(format!("not answered within {} ms", bound.as_millis())))
+    })
 }
 
 fn answered<T: Send + 'static>(
@@ -199,6 +361,7 @@ impl AsRead {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     /// A server that takes a connection and never answers is silent in time.
     #[test]
@@ -229,5 +392,74 @@ mod tests {
         let words = looked.unwrap_err();
         assert!(words.contains("other databases"), "{words}");
         assert!(!words.contains(seat::CONTROL_SILENT), "{words}");
+    }
+
+    /// A database that never answers holds up no other's answer, and asked
+    /// past the most, it alone is refused unasked.
+    #[test]
+    fn one_database_that_never_answers_holds_up_no_other() {
+        let (silent, healthy) = (Asks::default(), Asks::default());
+        let (release, held) = mpsc::channel::<()>();
+        let held = Arc::new(Mutex::new(held));
+        let ask = |answers: bool| {
+            let held = Arc::clone(&held);
+            move || {
+                if !answers {
+                    let _ = held.lock().map(|held| held.recv());
+                }
+                answers
+            }
+        };
+        let began = Instant::now();
+        let mut both = each_in_time([(&silent, ask(false)), (&healthy, ask(true))]);
+        assert_eq!(both.next(), Some(Ok(true)));
+        assert!(began.elapsed() < ANSWERS_WITHIN);
+        assert!(matches!(both.next(), Some(Err(_))));
+        assert_eq!(both.next(), None);
+        assert!(began.elapsed() < Duration::from_secs(1));
+
+        let many = (0..UNANSWERED_AT_MOST).map(|_| (&silent, ask(false)));
+        assert!(each_in_time(many).all(|answer| answer.is_err()));
+        let began = Instant::now();
+        let refused = silent.in_time(ask(true)).unwrap_err();
+        assert!(refused.contains("are not answered"), "{refused}");
+        assert!(began.elapsed() < ANSWERS_WITHIN);
+        assert_eq!(healthy.in_time(ask(true)), Ok(true));
+        // Answered again: each ask over, the next is asked.
+        drop(release);
+        let until = Instant::now() + Duration::from_secs(5);
+        while silent.in_time(ask(true)).is_err() && Instant::now() < until {
+            std::thread::yield_now();
+        }
+        assert_eq!(silent.in_time(ask(true)), Ok(true));
+    }
+
+    /// Listings of a database that has answered are slow, not given up on,
+    /// for as long as each is waited for: as many as may be given up on
+    /// refuse no other ask of it. One given up on before it answered is.
+    #[tokio::test(start_paused = true)]
+    async fn a_listing_still_waited_for_is_not_counted_as_given_up_on() {
+        let asks = Asks::default();
+        let ask = || {
+            let asked = asks.began(Deadline::after(ANSWERS_WITHIN));
+            asked.map(|ask| Ask(asks.clone(), ask))
+        };
+        let many = || -> Vec<Ask> { (0..UNANSWERED_AT_MOST).map(|_| ask().unwrap()).collect() };
+        let listing = many();
+        for ask in &listing {
+            ask.waited_for_until(Deadline::after(LISTS_WITHIN));
+        }
+        tokio::time::advance(ANSWERS_WITHIN).await;
+        assert!(ask().is_ok());
+        tokio::time::advance(LISTS_WITHIN).await;
+        assert!(ask().is_err());
+        drop(listing);
+        let given_up = many();
+        tokio::time::advance(ANSWERS_WITHIN).await;
+        assert!(ask().is_err());
+        for ask in &given_up {
+            ask.waited_for_until(Deadline::after(LISTS_WITHIN));
+        }
+        assert!(ask().is_err());
     }
 }

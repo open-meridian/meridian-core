@@ -81,10 +81,9 @@ impl PostgresStore {
     /// Refused where it is open under `opened` or a later token. `across`
     /// and the answer: [`Switching::let_go`]'s.
     ///
-    /// Across, the latest versions in the range itself are the target's to
-    /// keep now: this database's are deleted, so a latest read here never
-    /// answers one the target has replaced. Its rows stay, read where it
-    /// went. Beside its pointer it keeps what the target is taken back to:
+    /// Across, its rows stay, and its latest versions until the target has
+    /// opened: an undo, and a finish whose target lost its copy, are made
+    /// from them ([`Self::let_latest_go`]). Beside its pointer it keeps what the target is taken back to:
     /// the sweep's, where the target's open was owed ([`TakeBack::keep`]).
     pub(super) fn let_go_row(
         &self,
@@ -103,20 +102,13 @@ impl PostgresStore {
             let let_go = "UPDATE lake_partition SET state = 'let-go' WHERE dataset = $1";
             return Ok(tx.execute(let_go, &[&partition]).map(|_| ()));
         };
-        let dataset = crate::range::dataset_of(partition);
-        let let_go = tx
-            .execute(
-                "DELETE FROM lake_latest WHERE dataset = $1 AND partition = $2",
-                &[&dataset, &partition],
+        let let_go = back.keep(tx).and_then(|()| {
+            tx.execute(
+                "UPDATE lake_partition SET writer_group = $2, state = 'let-go'
+                  WHERE dataset = $1",
+                &[&partition, &(target as i32)],
             )
-            .and_then(|_| back.keep(tx))
-            .and_then(|()| {
-                tx.execute(
-                    "UPDATE lake_partition SET writer_group = $2, state = 'let-go'
-                      WHERE dataset = $1",
-                    &[&partition, &(target as i32)],
-                )
-            });
+        });
         Ok(let_go.map(|_| ()))
     }
 }

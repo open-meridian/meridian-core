@@ -269,8 +269,9 @@ async fn a_read_that_depends_on_the_writer_is_answered_alike_whichever_member_ta
         "the read the reader took raised its want, at the writer"
     );
     assert_eq!(said(&at_reader), said(&at_writer), "answered alike");
-    // Answered by the writer: its record's position, which serving the second
-    // want moved on.
+    // Answered by the writer: its record's position before the read, which
+    // serving the first want moved on, and serving the second does after it:
+    // what a read's own want records is past its mark, never missed.
     let head = m.store.heads().unwrap()["coinbase-1:daily"];
     let answered_at = |reply: &ListPricesReply| {
         reply
@@ -283,8 +284,8 @@ async fn a_read_that_depends_on_the_writer_is_answered_alike_whichever_member_ta
             .unwrap()
             .sequence
     };
-    assert!(answered_at(&at_writer) < head);
-    assert_eq!(answered_at(&at_reader), head, "the writer's position");
+    assert!(answered_at(&at_writer) < answered_at(&at_reader));
+    assert_eq!(answered_at(&at_reader), head - 1, "the writer's position");
 
     // A dataset's liveness, set by the writer's command, listed alike.
     tokio::task::block_in_place(|| {

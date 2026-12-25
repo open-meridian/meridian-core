@@ -14,7 +14,7 @@ impl PostgresStore {
     /// asked again, what it reads of the others answered by the time given
     /// it. An earlier source is let go as a move toward another database
     /// leaves it: naming the group the record does, its latest versions the
-    /// named database's to keep. A mismatch changes nothing here, and is
+    /// mover's to let go after ([`Self::let_latest_go`]). A mismatch changes nothing here, and is
     /// given to `hold` while the lock is held.
     pub(crate) fn settle_stray(
         &self,
@@ -34,18 +34,11 @@ impl PostgresStore {
             };
             let decided = decide(&tip.held_in(&self.named_here(), held.token), locked.by)?;
             if let Some(Stray::LetGo) = decided {
-                let dataset = crate::range::dataset_of(partition);
                 tx.execute(
-                    "DELETE FROM lake_latest WHERE dataset = $1 AND partition = $2",
-                    &[&dataset, &partition],
+                    "UPDATE lake_partition SET writer_group = $2, state = 'let-go'
+                      WHERE dataset = $1",
+                    &[&partition, &(read.row().writer_group as i32)],
                 )
-                .and_then(|_| {
-                    tx.execute(
-                        "UPDATE lake_partition SET writer_group = $2, state = 'let-go'
-                          WHERE dataset = $1",
-                        &[&partition, &(read.row().writer_group as i32)],
-                    )
-                })
                 .map_err(unavailable)?;
                 return Ok(decided);
             }

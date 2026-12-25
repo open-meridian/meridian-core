@@ -135,6 +135,14 @@ fn a_record_silent_after_a_re_take_holds_only_the_children_it_did_not_name() {
     s.written(&store, &s.a.dataset, &low, 32)
         .expect("raised, no row of it in the record");
     let was = range_row(&s.a.urls[0], &lower);
+    // Its split puts its children's rows there: taken out, so no take names them.
+    let gone = session(&s.record)
+        .execute(
+            "DELETE FROM ownership_assignment WHERE store = 'lake' AND item LIKE $1",
+            &[&format!("{}/%", s.a.dataset)],
+        )
+        .unwrap();
+    assert_eq!(gone, 2, "its children's rows, gone from the record");
     store.known_by("another/00000001");
     let looked = store.follow_timeline().unwrap();
     assert!(matches!(looked, Timeline::Moved(_)), "{looked:?}");

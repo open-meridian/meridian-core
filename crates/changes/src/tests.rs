@@ -62,6 +62,10 @@ fn behind_the_lowest_kept_is_refused_naming_after_sequence() {
     assert!(check_kept(10, 0, 10).is_ok());
     // Nothing kept and the follower behind the head: everything it lacks is gone.
     assert!(check_kept(3, 0, 10).is_err());
+    // Asked after the highest sequence there is: past the head, nothing
+    // to refuse, and never an overflow.
+    assert!(check_kept(u64::MAX, 5, 10).is_ok());
+    assert!(check_kept(u64::MAX, 0, 10).is_ok());
 }
 
 /// The log in any page split builds the same state: a follower reading a

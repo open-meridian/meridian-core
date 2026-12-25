@@ -7,14 +7,16 @@
 //! generation the insert answered (3.3, N1) by the write's own
 //! transaction: a crash between the two is finished by the next write,
 //! which finds the row naming its group. No lake transaction is held
-//! across the record's calls (pooler-safe). With one writer group, nothing
-//! is placed here: the record is asked where a raise, or a write to a range
-//! held or held above its writer's token, goes by what it says.
+//! across the record's calls (pooler-safe). With one writer group it is
+//! placed the same way (2.1, 6.1; DL 2026-12-22, ruling 1(b)). The record
+//! is asked too where a raise, or a write to a range held or held above its
+//! writer's token, goes by what it says.
 
 use std::sync::Arc;
 
 use meridian_changes::as_read::in_time;
 use meridian_changes::assignment::{self, Assigned, Change, Item, NotSet, Seated};
+use meridian_changes::reach::{out_of_reach, Reach};
 use meridian_changes::seat::{silent, silent_where_cancelled, Now, Seat};
 use meridian_changes::token::Token;
 
@@ -24,8 +26,10 @@ use crate::partition_moves::OpenRecord;
 /// The ownership record a writer places its new datasets through, and its
 /// own seat in it as held at each ask.
 pub(super) struct Placing {
-    open: Arc<OpenRecord>,
-    seated: Arc<Seated>,
+    pub(super) open: Arc<OpenRecord>,
+    pub(super) seated: Arc<Seated>,
+    /// What this member does not reach.
+    reach: Reach,
     /// The record's row of each held range as it last answered before a
     /// write ([`PostgresStore::ask_held`]): what that write is compared
     /// with under the dataset's lock, the record not read there.
@@ -41,7 +45,7 @@ pub(super) struct Placing {
 pub(super) type Away = BTreeMap<String, std::result::Result<String, String>>;
 
 /// The record's store name for the lake's items.
-const LAKE: &str = "lake";
+pub(super) const LAKE: &str = "lake";
 
 impl PostgresStore {
     /// Each of a writer's `stores` given the ownership record its member
@@ -61,15 +65,75 @@ impl PostgresStore {
 
     /// Each new dataset this writer is asked to write placed first in the
     /// ownership record `open` makes sessions on, under this writer's seat
-    /// as `seated` answers it at each ask (M2 10.7; L9). Set once. With one
-    /// writer group nothing is placed, and its raises ask the record all the
-    /// same of what the take did not name ([`Self::placed_away`]).
+    /// as `seated` answers it at each ask (M2 10.7; L9), and each range it
+    /// splits split there ([`super::split`]). Set once. Its raises ask the
+    /// record of what the take did not name ([`Self::placed_away`]).
     pub fn places_through_record(&self, open: Arc<OpenRecord>, seated: Arc<Seated>) {
         let _ = self.placing.set(Placing {
             open,
             seated,
+            reach: Reach::new(LAKE),
             answered: Default::default(),
         });
+    }
+
+    /// The record followed for what this member does not reach
+    /// ([`meridian_changes::reach`]): as it starts and every few seconds.
+    /// Nothing where no record is wired.
+    pub fn look_out_of_reach(&self) -> std::result::Result<(), String> {
+        let Some(placing) = self.placing.get() else {
+            return Ok(());
+        };
+        let mut client = (placing.open)()?;
+        placing.reach.look(&mut client, self.databases).map(|_| ())
+    }
+
+    /// Refused where one of the ranges `of` names is in a database this
+    /// member does not run, by the record as last followed: never answered
+    /// without it, nor from what a move left of it here.
+    pub(super) fn reaches(&self, of: impl Fn(&str) -> bool) -> Result<()> {
+        let Some(placing) = self.placing.get() else {
+            return Ok(());
+        };
+        let out = placing
+            .reach
+            .out(|| (placing.open)(), self.databases)
+            .map_err(|failed| {
+                StoreError::Unavailable(format!(
+                    "where the lake's ranges are could not be read: {}: ask again",
+                    silent(&failed)
+                ))
+            })?;
+        match out.refuses_among(of) {
+            Some(why) => Err(StoreError::Unavailable(why)),
+            None => Ok(()),
+        }
+    }
+
+    /// [`Self::reaches`] for a write to `partition`: by what is known, never
+    /// asking the record ([`Reach::known`]).
+    pub(super) fn writes_reach(&self, partition: &str) -> Result<()> {
+        let known = self.placing.get().and_then(|placing| placing.reach.known());
+        match known.and_then(|out| out.refuses(partition)) {
+            Some(why) => Err(StoreError::Unavailable(why)),
+            None => Ok(()),
+        }
+    }
+
+    /// [`Self::reaches`] for every range of `datasets`.
+    pub(super) fn reaches_all_of(&self, datasets: &[String]) -> Result<()> {
+        self.reaches(|item| {
+            datasets
+                .iter()
+                .any(|dataset| crate::range::is_of(item, dataset))
+        })
+    }
+
+    /// The ownership record this store's member reads where its items are
+    /// (M2 2.3, the feed; 5 rules 2 to 4), where it is wired: the one its
+    /// new datasets are placed through.
+    pub(crate) fn record_open(&self) -> Option<Arc<OpenRecord>> {
+        self.placing.get().map(|placing| Arc::clone(&placing.open))
     }
 
     /// The writer group the record's row names for each of the lake's
@@ -97,14 +161,16 @@ impl PostgresStore {
     }
 
     /// Each of `datasets` not yet begun in this database placed in the
-    /// record, before the write's transaction, on `conn` with none open.
+    /// record, before the write's transaction, on `conn` with none open;
+    /// and any split of theirs owed there made first.
     pub(super) fn placed_first(&self, conn: &mut Connection, datasets: &[&str]) -> Result<()> {
         let Some(placing) = self.placing.get() else {
             return Ok(());
         };
-        if !self.groups.several() {
-            return Ok(());
+        for dataset in datasets {
+            self.writes_reach(dataset)?;
         }
+        self.finish_owed_splits(conn, datasets);
         for dataset in datasets {
             if self
                 .placed
@@ -139,16 +205,11 @@ impl PostgresStore {
     /// The token a dataset with no head here was placed under, where the
     /// writer places through the record: its head is made at its
     /// generation, epoch 0 (N1), and raised by the commit's compare. None
-    /// where nothing is placed here: one writer group, no record, or a
-    /// split's child. A child's head is made by its split beside its
-    /// parent's, under the parent's token, and the record holds no row of
-    /// it: a known gap, its own short proposal (DL 2026-12-20, CTO 4d L9
-    /// 1.5); its move is refused by name, its routing rides its parent's.
+    /// where nothing is placed here: no record, or a split's child. A child's head is made by its split beside its
+    /// parent's, under the parent's token, and its row in the record by that
+    /// split too ([`super::split`]): it is never placed here.
     pub(super) fn placed_at(&self, partition: &str) -> Result<Option<Token>> {
-        if self.placing.get().is_none()
-            || !self.groups.several()
-            || crate::range::dataset_of(partition) != partition
-        {
+        if self.placing.get().is_none() || crate::range::dataset_of(partition) != partition {
             return Ok(None);
         }
         let mut placed = self.placed.lock().expect("placed poisoned");
@@ -181,10 +242,18 @@ impl PostgresStore {
         self.placed.lock().expect("placed poisoned").remove(dataset);
     }
 
+    /// The database the record names for `item`, as this writer's take, or
+    /// what it placed or learnt since, answered it
+    /// ([`meridian_changes::Fence::placed_in`]).
+    pub fn placed_in(&self, item: &str) -> Option<u32> {
+        self.fence.placed_in(item)
+    }
+
     /// Each open range here naming this writer's group that the take `by`
     /// did not answer and the record places in another group or database,
     /// naming where: as the book's (`placed_away`). One the record holds no
-    /// row of is raised with the rest, and one it places in a group past the
+    /// row of is raised with the rest, but where its split was lost here
+    /// ([`Self::split_lost`]), and one it places in a group past the
     /// count, but where it is short of its last move's close. Where the record does not answer,
     /// refused, nothing raised -- but for a split's child, which no take
     /// names where it was split after the seed: that child alone is passed
@@ -235,7 +304,7 @@ impl PostgresStore {
         let mut record = (placing.open)().map_err(|failed| silent(&failed));
         // One group's take names no dataset begun since the seed, which may
         // be every one: their rows are read together.
-        let all = match &mut record {
+        let mut all = match &mut record {
             Ok(client) if !self.groups.several() => Some(rows_of_all(client)),
             _ => None,
         };
@@ -253,6 +322,15 @@ impl PostgresStore {
                 }
                 (None, Err(words)) => Err(words.clone()),
             };
+            // No row of it: every row is read, once, for a range split from
+            // it, whichever writer that is with.
+            if let (Ok(None), None, Ok(client)) = (&row, &all, &mut record) {
+                all = Some(rows_of_all(client));
+            }
+            let row = match &all {
+                Some(Err(words)) => Err(words.clone()),
+                _ => row,
+            };
             match row {
                 Ok(Some(row)) if row.placed_away(mine, count, self.database) => {
                     let words = elsewhere(&item.item, &row);
@@ -268,7 +346,18 @@ impl PostgresStore {
                     let short = row.short_of_close(&item.item, &self.named_here(), head);
                     away.extend(short.map(|words| (item.item, Ok(words))));
                 }
-                Ok(_) => {}
+                // Split, and the split lost here: its ranges are the
+                // record's.
+                Ok(None) => {
+                    let rows = all.iter().flatten().flatten();
+                    let lost = self.split_lost(&item.item, rows, |range| {
+                        let sql = "SELECT 1 FROM lake_partition WHERE dataset = $1";
+                        let held = client.query_opt(sql, &[&range]);
+                        Ok(held.map_err(unavailable)?.is_some())
+                    })?;
+                    away.extend(lost.map(|words| (item.item, Ok(words))));
+                }
+                Ok(Some(_)) => {}
                 Err(words) if crate::range::dataset_of(&item.item) != item.item => {
                     let held = not_asked(&item.item, &words);
                     away.insert(item.item, Err(held));
@@ -300,15 +389,18 @@ impl PostgresStore {
     /// writer's group, its head opened under the switch's token. Four
     /// ways:
     ///
-    /// - **Learnt** where the row is open naming this writer's group and
-    ///   this database, and this member still holds its group's seat at the
+    /// - **Learnt** where the row names this writer's group and this
+    ///   database -- open, or moving from here: its source's under its
+    ///   unchanged token until the let-go (4.2 steps 1 and 2), which every
+    ///   caller reads under the head's lock before it compares -- and this
+    ///   member still holds its group's seat at the
     ///   token it took it under, read after the row: read before a later
     ///   take of the seat, the row's token is this seat's or a move's; read
     ///   after one, the seat names the later take, and a writer deposed
     ///   never learns its successor's token.
     /// - **Refused** -- nothing learnt, and the head decides as before --
     ///   where the record is not wired, holds no row of it, or its row
-    ///   names another group or database, a move, or a seat another holds.
+    ///   names another group or database, or a seat another holds.
     /// - **Asked again** where the seat is this same member's at another
     ///   token than the one it holds: its own later take, made for another
     ///   of its databases, deposes nobody (4.1 step 4). Never compared, and
@@ -318,6 +410,11 @@ impl PostgresStore {
     ///   and the item -- never compared, so never fenced, and its writer
     ///   never steps down (M2 6.1, "commits and reads go on under the
     ///   tokens members hold"; 4.1; section 5 rule 8; T12).
+    ///
+    /// The record's row for it is its own, else that of the nearest range it
+    /// was split from ([`crate::range::lineage`]): while its split is owed
+    /// there ([`super::split`]) a child has none, and stays with its
+    /// parent's group under the token its head was at (section 6.1).
     ///
     /// The book's writer learns the same way.
     pub(super) fn learn_from_record(&self, item: &str) -> Result<()> {
@@ -335,10 +432,7 @@ impl PostgresStore {
         let Some(row) = row else {
             return Ok(());
         };
-        if row.moving_to.is_some()
-            || row.writer_group != mine
-            || row.database != Some(self.database)
-        {
+        if row.writer_group != mine || row.database != Some(self.database) {
             return Ok(());
         }
         let Some(seated) = (placing.seated)() else {
@@ -398,6 +492,29 @@ impl PostgresStore {
         Ok(())
     }
 
+    /// The `children` of `parent`'s split held as it is: named to its group
+    /// `named` (section 6.1), in its database, and at the token learnt for it
+    /// where that is above the seat's, which each child's head was made at:
+    /// the record answers the same for a child once it holds the split, so
+    /// none is asked for.
+    pub(super) fn held_as_their_parent(
+        &self,
+        parent: &str,
+        children: &[String],
+        named: Option<u32>,
+    ) {
+        let token = self.fence.token_of(parent);
+        let database = self.fence.placed_in(parent);
+        for child in children {
+            self.groups.assign(child, named);
+            if token > self.fence.token() {
+                self.fence.learn(child, token, database);
+            } else if let Some(database) = database {
+                self.fence.place(child, database);
+            }
+        }
+    }
+
     /// The anchors a transaction recording `rows` of `dataset` places them
     /// by, for [`Self::asked_first`]: each key's as it is held, by the look
     /// that transaction makes, whichever subject the row names. Its own look,
@@ -444,6 +561,12 @@ impl PostgresStore {
             self.fence.ask_again(item, unread.clone());
             StoreError::Unavailable(unread)
         })?;
+        if row.is_none() {
+            if let Some(words) = self.split_lost_now(item)? {
+                self.fence.record_answered(item, Err(words));
+                return Ok(());
+            }
+        }
         let (mine, count) = (self.groups.mine(), self.groups.count());
         if let Some(placing) = self.placing.get() {
             let mut answered = placing.answered.lock().expect("answers poisoned");
@@ -472,6 +595,61 @@ impl PostgresStore {
             Some(row) => self.fence.ask_again(item, elsewhere(item, &row)),
         }
         Ok(())
+    }
+
+    /// The words `item`, open here and in no row of the record, is held
+    /// with where one of `rows`, the record's, is a range it was split into,
+    /// whichever writer group and database that is with, and this database
+    /// holds no row of it by `held`: a restore to before the split, whose
+    /// record names the split's ranges and not the one they came of. What it
+    /// held is reconciled, never written on beside them nor split again (M2
+    /// 2.3; 4.7 step 5; DL 2026-12-24 23:16, 2; 2026-12-25 02:12, 1).
+    // INTERIM(v32): a range split after the point its database is restored to is held unserved, with every row it holds, by the first take of its writer group, wherever the record places the split's ranges, and its split is never made again from the record, until a restore's reconcile (M2 4.7)
+    fn split_lost<'a>(
+        &self,
+        item: &str,
+        rows: impl Iterator<Item = (&'a String, &'a Assigned)>,
+        mut held: impl FnMut(&str) -> Result<bool>,
+    ) -> Result<Option<String>> {
+        let of_it = rows
+            .filter(|(range, _)| *range != item)
+            .filter(|(range, _)| crate::range::lineage(range).iter().any(|of| of == item));
+        for (range, row) in of_it {
+            if !held(range)? {
+                let database = row
+                    .database
+                    .map_or_else(|| "no database".into(), |d| format!("lake database {d}"));
+                return Ok(Some(meridian_changes::not_served(
+                    item,
+                    &format!(
+                        "the ownership record places {range}, split from it, in writer group {} \
+                         in {database}, and {} holds no row of it: the split was lost there, and \
+                         it is served again once that database is reconciled with the record",
+                        row.writer_group,
+                        self.named_here()
+                    ),
+                )));
+            }
+        }
+        Ok(None)
+    }
+
+    /// [`Self::split_lost`] of `item`, held so, by the record's rows now.
+    /// Refused, the hold kept, where they cannot be read.
+    fn split_lost_now(&self, item: &str) -> Result<Option<String>> {
+        let Some(placing) = self.placing.get() else {
+            return Ok(None);
+        };
+        let open = Arc::clone(&placing.open);
+        let rows = in_time(move || rows_of_all(&mut open().map_err(|failed| silent(&failed))?));
+        let rows = rows.map_err(|words| {
+            let unread = format!("{item}'s split cannot be read ({words}): ask again");
+            self.fence.ask_again(item, unread.clone());
+            StoreError::Unavailable(unread)
+        })?;
+        self.split_lost(item, rows.iter(), |range| {
+            Ok(self.range_tip(range)?.is_some())
+        })
     }
 
     /// Refused where this writer holds `item` and does not serve it (M2
@@ -545,14 +723,22 @@ impl PostgresStore {
         }
     }
 
-    /// The record's row for `item`, and this group's seat read after it,
-    /// both in one deadline ([`in_time`]). The seat's own failure is its
+    /// The record's row for `item`, else for the nearest range it was split
+    /// from ([`crate::range::lineage`]), and this group's seat read after it,
+    /// all in one deadline ([`in_time`]). The seat's own failure is its
     /// own: a row that decides alone needs no seat.
     fn placed_now(&self, placing: &Placing, item: &Item) -> std::result::Result<Read, String> {
         let (open, seat, item) = (Arc::clone(&placing.open), self.its_seat(), item.clone());
         in_time(move || {
             let mut client = open().map_err(|failed| silent(&failed))?;
-            let row = assignment::now(&mut client, &item).map_err(silent_where_cancelled)?;
+            let mut row = None;
+            for named in crate::range::lineage(&item.item) {
+                row =
+                    assignment::now(&mut client, &lakes(&named)).map_err(silent_where_cancelled)?;
+                if row.is_some() {
+                    break;
+                }
+            }
             let seat = meridian_changes::seat::now(&mut client, &seat);
             Ok((row, seat.map_err(silent_where_cancelled)))
         })
@@ -640,6 +826,8 @@ impl PostgresStore {
                 })?;
                 let owner = meridian_changes::groups::owner(dataset, count);
                 if owner != mine {
+                    // Handed here as its ranges' group, and no range here.
+                    self.read_ranges_from_record(placing, dataset)?;
                     meridian_bus::owners::hand_to(owner);
                     return Err(StoreError::NotOwned {
                         partition: dataset.to_string(),
@@ -687,12 +875,63 @@ impl PostgresStore {
             Err(NotSet::Failed(words)) => Err(begun_not(words)),
             Err(NotSet::Refused(words)) => {
                 let (held, seat) = self.placed_now(placing, item).map_err(&begun_not)?;
-                if held.is_none() {
-                    self.still_seated(&seat.map_err(&begun_not)?, dataset, &by)?;
+                if let Some(held) = held {
+                    return Ok(held);
                 }
-                held.ok_or_else(|| begun_not(words))
+                self.still_seated(&seat.map_err(&begun_not)?, dataset, &by)?;
+                // Refused and still not there: split, its ranges held where
+                // this member has not read them (DL 2026-12-22, follow-up 1).
+                // Read now, so the write asked again goes to them.
+                self.read_ranges_from_record(placing, dataset)?;
+                Err(begun_not(format!("{words}: ask again")))
             }
         }
+    }
+
+    /// The writer group of each range of `dataset`, as the record names it,
+    /// read into this member's view. Not read, the view is read again on its
+    /// own timer. Refused where the record places a range with this writer
+    /// in this database, which holds no row of it: the split it holds was
+    /// lost here with its rows, and they are begun again by nothing (M2 4.7
+    /// step 5; DL 2026-12-24 22:37, 1).
+    fn read_ranges_from_record(&self, placing: &Placing, dataset: &str) -> Result<()> {
+        let open = Arc::clone(&placing.open);
+        let rows = in_time(move || {
+            let mut client = open().map_err(|failed| silent(&failed))?;
+            rows_of_all(&mut client)
+        });
+        let rows = match rows {
+            Ok(rows) => rows,
+            Err(failed) => {
+                tracing::warn!(dataset, %failed, "a split dataset's ranges were not read again");
+                return Ok(());
+            }
+        };
+        let ranges = rows
+            .into_iter()
+            .filter(|(item, _)| item != dataset && crate::range::dataset_of(item) == dataset);
+        let mut here = Vec::new();
+        for (range, row) in ranges {
+            self.groups.assign(&range, Some(row.writer_group));
+            let mine = (self.groups.mine(), Some(self.database), None);
+            if (row.writer_group, row.database, row.moving_to) == mine {
+                here.push(range);
+            }
+        }
+        for range in here {
+            if self.range_tip(&range)?.is_none() {
+                let words = format!(
+                    "the ownership record places it in {}, which holds no row of it: its split \
+                     was lost there, and it is served again once that database is reconciled \
+                     with the record",
+                    self.named_here()
+                );
+                return Err(StoreError::Unserved(meridian_changes::not_served(
+                    &range, &words,
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// The row the record holds of `dataset`, answered for this writer: its
@@ -703,6 +942,12 @@ impl PostgresStore {
     /// 1 over the rows it had (M2 4.2 step 5).
     fn placed_here(&self, dataset: &str, assigned: &Assigned) -> Result<Token> {
         let mine = self.groups.mine();
+        // Before its group, which the count may have left behind too.
+        if let Some(database) = assigned.database.filter(|d| *d >= self.databases) {
+            return Err(StoreError::Unavailable(out_of_reach(
+                LAKE, dataset, database,
+            )));
+        }
         if assigned.writer_group != mine {
             self.groups.assign(dataset, Some(assigned.writer_group));
             meridian_bus::owners::hand_to(assigned.writer_group);
@@ -710,6 +955,10 @@ impl PostgresStore {
                 partition: dataset.to_string(),
                 group: assigned.writer_group,
             });
+        }
+        // Routed there from now on ([`crate::spread::Spread::of`]).
+        if let (Some(database), None) = (assigned.database, assigned.moving_to) {
+            self.fence.place(dataset, database);
         }
         if assigned.database != Some(self.database) || assigned.moving_to.is_some() {
             return Err(StoreError::Unavailable(format!(

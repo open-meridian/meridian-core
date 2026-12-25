@@ -903,6 +903,7 @@ impl HotStore {
 impl Store for HotStore {
     fn record(&self, dataset: &str, rows: Vec<Observation>, now_ns: i64) -> Result<Recorded> {
         let done = self.inner.record(dataset, rows, now_ns)?;
+        // INTERIM(v32): at a writer, a read of the latest rows, or of the series listed, that is answered from memory between a row's commit and its being taken into memory lacks that row and is marked at the database's head, past it, so a caller that catches up from that mark never hears the row; ended by rows PR 1c, a mark no further than what memory has taken where memory answered
         self.committed(dataset, &done.rows);
         Ok(done)
     }
@@ -1208,6 +1209,17 @@ impl Store for HotStore {
 
     fn heads(&self) -> Result<BTreeMap<String, u64>> {
         self.inner.heads()
+    }
+
+    fn heads_of(&self, datasets: &[String]) -> Result<BTreeMap<String, u64>> {
+        self.inner.heads_of(datasets)
+    }
+
+    fn heads_apart(
+        &self,
+        datasets: &[String],
+    ) -> (BTreeMap<String, u64>, BTreeMap<String, String>) {
+        self.inner.heads_apart(datasets)
     }
 
     fn counts(&self) -> Result<BTreeMap<String, (u64, u64)>> {

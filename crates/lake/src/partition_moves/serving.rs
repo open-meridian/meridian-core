@@ -1,7 +1,25 @@
-//! The mover's part in its process: a move asked over the bus, checked and
-//! run, the sweep's moves toward the count now, and how each ended logged.
+//! The mover's part in its process: the sweep's moves toward the count now,
+//! and how each ended logged. One asked over the bus is [`super::request`]'s.
 
 use super::*;
+
+/// A dataset [`Mover::begin`] marked as under way, freed as this is
+/// dropped: however its move ended, or stopped before it began.
+pub(super) struct UnderWay<'a>(&'a Mover, &'a str);
+
+impl<'a> UnderWay<'a> {
+    pub(super) fn until_dropped(mover: &'a Mover, partition: &'a str) -> Self {
+        Self(mover, crate::range::dataset_of(partition))
+    }
+}
+
+impl Drop for UnderWay<'_> {
+    fn drop(&mut self) {
+        let marked = self.0.under_way.lock();
+        let mut marked = marked.unwrap_or_else(std::sync::PoisonError::into_inner);
+        marked.remove(self.1);
+    }
+}
 
 impl Mover {
     /// The moves a changed count of writer groups calls for (section 6.8,
@@ -13,14 +31,18 @@ impl Mover {
         // Each move the record holds `moving` that no mover is under way of
         // -- its mover stopped, or its abort not made -- finished or undone
         // from the record first (M2 4.2, Crashes).
-        let (mut ended, held) = self.finished_or_held();
+        let (mut ended, held, mut silent) = self.finished_or_held();
         // A range left as it is just now, held or not read, is not moved by
         // the count in the same sweep.
         let mut seen = held;
-        for store in &self.stores {
+        for (d, store) in self.stores.iter().enumerate() {
+            if silent.holds(d) {
+                continue;
+            }
             let ranges = match store.ranges() {
                 Ok(ranges) => ranges,
                 Err(failed) => {
+                    silent.databases.insert(d);
                     tracing::warn!(%failed, "the lake's ranges were not read");
                     continue;
                 }
@@ -32,16 +54,14 @@ impl Mover {
                 // Decided and run under the one-at-a-time lock, the moves by
                 // hand read then, so a move by hand that ended a moment ago
                 // is never undone (the review's C8).
+                let under_way = UnderWay::until_dropped(self, &partition);
                 let alone = self.one.lock().expect("moves poisoned");
-                let done = self.rebalance_one(&partition);
+                let done = self.rebalance_one(&partition, &mut silent);
                 if let Some(Ok(done)) = &done {
                     self.log(done);
                 }
                 drop(alone);
-                self.under_way
-                    .lock()
-                    .expect("moves poisoned")
-                    .remove(crate::range::dataset_of(&partition));
+                drop(under_way);
                 match done {
                     Some(Ok(done)) => ended.push(done),
                     Some(Err(failed)) => tracing::warn!(
@@ -53,23 +73,30 @@ impl Mover {
                 }
             }
         }
+        let _alone = self.one.lock().expect("moves poisoned");
+        self.let_go_by_rows();
         ended
     }
 
     /// `partition` moved where the count now places it, or opened in its
-    /// owner's home: its move's ending, or none where it stays.
-    fn rebalance_one(&self, partition: &str) -> Option<Result<Ended>> {
+    /// owner's home: its move's ending, or none where it stays, as it does
+    /// while a database that may hold it is in `silent`.
+    fn rebalance_one(&self, partition: &str, silent: &mut Silent) -> Option<Result<Ended>> {
+        if silent.holds(0) {
+            return None;
+        }
         // Where a deployment admin moved a range by hand, it stays (section
         // 6.8), and so do the ranges split from it since (C8): only a count
         // lowered past its group moves it again.
         let by_hand = match self.stores[0].moved_by_hand() {
             Ok(by_hand) => by_hand,
             Err(failed) => {
+                silent.databases.insert(0);
                 tracing::warn!(%failed, "the moves by hand were not read: no range moved by the count");
                 return None;
             }
         };
-        let away = match self.misplaced(partition) {
+        let away = match self.misplaced(partition, silent) {
             Ok(away) => away,
             Err(failed) => {
                 tracing::warn!(partition, %failed, "a range's databases were not read");
@@ -88,15 +115,17 @@ impl Mover {
                 .ok()
                 .flatten()
                 .is_some_and(|tip| !tip.let_go);
-            if written_there && !self.rolled_out(partition) {
+            if written_there
+                && (self.left_away(partition, away, silent) || !self.rolled_out(partition))
+            {
                 return None;
             }
-            if !self.target_ready(partition, away.0) {
+            if !self.target_ready(partition, away.0, silent) {
                 return None;
             }
-            return Some(self.run_alone(partition, away.0, &Asked::default(), Some(away)));
+            return self.run_by_count(partition, away.0, Some(away), silent);
         }
-        let now = match self.owner_now(partition) {
+        let now = match self.owner_now(partition, silent) {
             Ok(Some((now, _))) => now,
             Ok(None) => return None,
             Err(failed) => {
@@ -108,29 +137,58 @@ impl Mover {
             crate::range::dataset_of(partition),
             self.groups.count(),
         );
-        // Its lineage as the database it was split in holds it: the longest.
-        let lineage = self
-            .stores
-            .iter()
-            .filter_map(|store| store.lineage_of(partition).ok())
-            .max_by_key(Vec::len)
-            .unwrap_or_else(|| vec![partition.to_string()]);
+        // A split's range alone came of another: its lineage as the database
+        // it was split in holds it, the longest. That may be a silent one
+        // alone, and with it that an admin placed the range by hand: it
+        // stays until every database answers.
+        let mut lineage = vec![partition.to_string()];
+        if super::held::of_a_split(partition) {
+            for (d, store) in self.stores.iter().enumerate() {
+                match silent.ask(d, store, || store.lineage_of(partition)) {
+                    Ok(held) if held.len() > lineage.len() => lineage = held,
+                    Ok(_) => {}
+                    Err(_) => return None,
+                }
+            }
+        }
         let placed = lineage
             .iter()
             .find_map(|range| by_hand.get(range))
             .is_some_and(|group| *group == now && *group < self.groups.count());
-        if now == wanted || placed || !self.target_ready(partition, wanted) {
+        let at = self.number_of(self.database_of(now)) as u32;
+        if now == wanted
+            || placed
+            || self.left_where_it_is(partition, (now, at), wanted)
+            || !self.target_ready(partition, wanted, silent)
+        {
             return None;
         }
-        Some(self.run_alone(partition, wanted, &Asked::default(), None))
+        self.run_by_count(partition, wanted, None, silent)
+    }
+
+    /// [`Self::run_alone`] by the count, once the record answers for the
+    /// range: one silent stops the sweep's moves at the first, not at each.
+    fn run_by_count(
+        &self,
+        partition: &str,
+        target: u32,
+        away: Option<(u32, usize)>,
+        silent: &mut Silent,
+    ) -> Option<Result<Ended>> {
+        if let Err(failed) = silent.ask_record(|| self.assigned_now(partition)) {
+            tracing::warn!(partition, %failed, "a range is not moved by the count yet");
+            return None;
+        }
+        Some(self.run_alone(partition, target, &Asked::default(), away))
     }
 
     /// Whether writer group `target`'s writer has taken over in its
     /// database: else a range is left to a later sweep -- the count raised,
     /// its writer not started -- never moved under an epoch no takeover
     /// recorded (the book's CI 43820357549).
-    pub(super) fn target_ready(&self, partition: &str, target: u32) -> bool {
-        match self.database_of(target).group_ready(target) {
+    pub(super) fn target_ready(&self, partition: &str, target: u32, silent: &mut Silent) -> bool {
+        let to = self.database_of(target);
+        match silent.ask(self.number_of(to), to, || to.group_ready(target)) {
             Ok(true) => true,
             Ok(false) => {
                 tracing::info!(
@@ -164,82 +222,4 @@ impl Mover {
             tracing::warn!(%failed, "a move's record was not logged in the lake's control");
         }
     }
-}
-
-/// Serve [`MOVE_PARTITION`] (the control partition's group's writer):
-/// checked and answered at once, then run in the background, its record
-/// logged when it ends.
-pub fn serve(bus: &Arc<meridian_bus::Bus>, mover: &Arc<Mover>) {
-    let (bus2, mover) = (bus.clone(), mover.clone());
-    bus.serve(MOVE_PARTITION, move |envelope| {
-        if envelope.payload_type != "meridian.v1.MoveLakePartitionRequest" {
-            return Err(format!(
-                "expected meridian.v1.MoveLakePartitionRequest, got {}",
-                envelope.payload_type
-            ));
-        }
-        let request = MoveLakePartitionRequest::decode(envelope.payload.as_slice())
-            .map_err(|failed| format!("a MoveLakePartitionRequest did not read: {failed}"))?;
-        let meta = envelope.meta.clone().unwrap_or_default();
-        if meta.acting_for_subject.is_empty() {
-            return Err(meridian_bus::refusal_with_status(
-                meridian_bus::RefusalStatus::PermissionDenied,
-                &[],
-                "a move is a deployment admin's to make, and this is sent for nobody",
-            ));
-        }
-        if request.reason.trim().is_empty() {
-            return Err(meridian_bus::refusal_naming(
-                meridian_pb::v1::RefusalReason::ReasonRequired as i32,
-                &["reason".to_string()],
-                "reason: a move says why",
-            ));
-        }
-        if request.reason.chars().count() > 2_000 {
-            return Err(meridian_bus::refusal_with_status(
-                meridian_bus::RefusalStatus::InvalidArgument,
-                &["reason".to_string()],
-                "reason: at most 2,000 characters",
-            ));
-        }
-        let from = mover
-            .check(&request)
-            .map_err(|refused| refused.on_the_bus())?;
-        if !mover.begin(&request.partition) {
-            return Err(meridian_bus::refusal_with_status(
-                meridian_bus::RefusalStatus::FailedPrecondition,
-                &["partition".to_string()],
-                format!(
-                    "a move in dataset {} is under way: ask again once it ends",
-                    crate::range::dataset_of(&request.partition)
-                ),
-            ));
-        }
-        let started_at_ns = bus2.clock().now_ns();
-        let asked = Asked {
-            by_hand: true,
-            moved_by: meta.acting_for_subject.clone(),
-            reason: request.reason.clone(),
-        };
-        let mover = mover.clone();
-        std::thread::spawn(move || {
-            match mover.run(&request.partition, request.target_group, &asked) {
-                Ok(_) if mover.logs => {}
-                Ok(ended) => mover.log(&ended),
-                Err(failed) => tracing::warn!(
-                    partition = request.partition,
-                    %failed,
-                    "a range's move stopped: the source still owns it"
-                ),
-            }
-        });
-        Ok((
-            "meridian.v1.MoveLakePartitionReply".to_string(),
-            MoveLakePartitionReply {
-                from_group: from,
-                started_at_ns,
-            }
-            .encode_to_vec(),
-        ))
-    });
 }

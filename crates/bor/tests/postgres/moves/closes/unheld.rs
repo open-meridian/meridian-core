@@ -103,7 +103,7 @@ fn a_partition_closed_at_0_is_never_copied_from_an_open_head_that_places_no_acco
         )
         .unwrap();
     moved.stores[0]
-        .forget_partition(&moved.partition, None, &|_| Ok(true))
+        .forget_partition(&moved.partition, None, &|_| Ok(Some(&*moved.stores[1])))
         .unwrap();
     copy_lost(&moved);
     moved.sweep("bor-0-next");
@@ -139,7 +139,7 @@ fn a_take_raises_no_head_its_groups_move_never_opened() {
 fn a_partition_closed_at_0_is_never_copied_from_a_database_that_never_held_it() {
     let moved = moved_at_zero("bor_unheld_gone");
     moved.stores[0]
-        .forget_partition(&moved.partition, None, &|_| Ok(true))
+        .forget_partition(&moved.partition, None, &|_| Ok(Some(&*moved.stores[1])))
         .unwrap();
     copy_lost(&moved);
     moved.sweep("bor-0-next");
