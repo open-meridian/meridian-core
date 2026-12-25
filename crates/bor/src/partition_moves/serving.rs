@@ -270,8 +270,8 @@ fn rebalance_one(mover: &Mover, partition: &str) -> Option<Result<Ended>> {
         }
     };
     let wanted = meridian_changes::groups::owner(partition, mover.groups.count());
-    let now = match mover.owner_now(partition) {
-        Ok(now) => now,
+    let (now, named) = match mover.placed_now(partition) {
+        Ok(placed) => placed,
         Err(failed) => {
             tracing::warn!(partition, %failed, "a partition's owner was not read");
             return None;
@@ -283,7 +283,7 @@ fn rebalance_one(mover: &Mover, partition: &str) -> Option<Result<Ended>> {
     // Its owner kept, its records in another database than its owner's (a
     // raised database count, or a move's open owed): moved there, its
     // group unchanged.
-    let away = match mover.misplaced(partition, now) {
+    let away = match mover.misplaced(partition, now, named) {
         Ok(away) => away,
         Err(failed) => {
             tracing::warn!(partition, %failed, "a partition's databases were not read");

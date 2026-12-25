@@ -976,29 +976,30 @@ impl Mover {
     /// review's C3) -- or home itself, where its head there is a move's
     /// pointer to its owner level with every other (step 3d; section 6.8).
     /// Through the record, only ever the database it names: another's head
-    /// is what an earlier move left.
-    fn misplaced(&self, partition: &str, owner: u32) -> Result<Option<usize>> {
+    /// is what an earlier move left. So where the record's row is known to
+    /// name one, `named`, no database is asked but that one and home.
+    fn misplaced(&self, partition: &str, owner: u32, named: Option<u32>) -> Result<Option<usize>> {
         let home = meridian_changes::databases::of_group(owner, self.stores.len() as u32) as usize;
         let at_home = self.stores[home].tip(partition)?;
         let here = at_home.as_ref().map_or(0, |tip| tip.head);
-        let named = |tip: &crate::postgres::Tip| {
+        let owned_by = |tip: &crate::postgres::Tip| {
             tip.writer_group
                 .unwrap_or_else(|| meridian_changes::groups::owner(partition, self.groups.count()))
         };
         for (d, store) in self.stores.iter().enumerate() {
-            if d == home {
+            if d == home || named.is_some_and(|named| named as usize != d) {
                 continue;
             }
             let Some(tip) = store.tip(partition)? else {
                 continue;
             };
             // The record asked only of a partition found so.
-            if named(&tip) == owner && tip.head > here && self.in_record(partition, d)? {
+            if owned_by(&tip) == owner && tip.head > here && self.in_record(partition, d)? {
                 return Ok(Some(d));
             }
         }
         Ok(at_home
-            .filter(|tip| tip.let_go && named(tip) == owner)
+            .filter(|tip| tip.let_go && owned_by(tip) == owner)
             .map(|_| home))
     }
 
@@ -1029,7 +1030,13 @@ impl Mover {
     /// them. The record not answering is refused, to be asked again. No row,
     /// or no record: as its head in its owner's home names it.
     fn owner_now(&self, partition: &str) -> Result<u32> {
+        self.placed_now(partition).map(|(group, _)| group)
+    }
+
+    /// [`Self::owner_now`], with the database its row names, read with it.
+    fn placed_now(&self, partition: &str) -> Result<(u32, Option<u32>)> {
         let row = self.assigned_now(partition)?;
+        let database = row.as_ref().and_then(|row| row.database);
         let guess = self.groups.owner(partition);
         let named = match &row {
             Some(row) => Some(row.writer_group),
@@ -1039,13 +1046,13 @@ impl Mover {
             }
         };
         let Some(group) = named.filter(|group| *group < self.groups.count()) else {
-            return Ok(guess);
+            return Ok((guess, database));
         };
         match row {
-            Some(row) => self.groups.place(partition, group, row.database),
+            Some(_) => self.groups.place(partition, group, database),
             None => self.groups.assign(partition, Some(group)),
         }
-        Ok(group)
+        Ok((group, database))
     }
 
     /// The move's request checked (fixtures/book/move-book-partition.yaml):
@@ -1122,7 +1129,7 @@ impl Mover {
                 Some(d) => self.named(partition, d as usize)?,
                 None => {
                     let from = self.owner_now(partition)?;
-                    match self.misplaced(partition, from)? {
+                    match self.misplaced(partition, from, None)? {
                         Some(d) => &self.stores[d],
                         None => self.database_of(from),
                     }
