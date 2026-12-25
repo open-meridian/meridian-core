@@ -561,3 +561,80 @@ fn a_row_written_where_its_child_went_is_read_again_by_its_place() {
     assert_eq!(found.iter().map(place).collect::<Vec<_>>(), places);
     assert_eq!(found, chosen);
 }
+
+/// A reader's replicas are read by the ownership record's map, as its
+/// primary is. One that has not replayed the takeover the record names
+/// refuses, and the record's past is then the primary's, each row once.
+#[test]
+fn a_replica_behind_the_takeover_the_record_names_leaves_the_past_to_the_primary() {
+    use super::held_split::{recorded, started};
+    use meridian_changes::groups::Groups;
+    use meridian_lake::reader::ReaderStore;
+    use meridian_lake::StoreError;
+    let a = across_owned("reader-behind", false, 1);
+    // The replica: the lake as it was before the takeover, a row short.
+    let behind = two_databases();
+    let [(zeros, _), (_, one)] = members_over(&behind);
+    one.adopt().unwrap();
+    let row = priced(&a.dataset, "l0", &a.low, 10);
+    one.record(&a.dataset, vec![row], 1_000).unwrap();
+    for store in &zeros {
+        store.pin_owners().unwrap();
+    }
+    let record = recorded("lake_reader_behind", &a.urls, 2);
+    let owner = started(&a.urls, 1, 2, &record);
+    let row = priced(&a.dataset, "l1", &a.low, 11);
+    owner.lake.record(&a.dataset, vec![row], 2_000).unwrap();
+
+    let read_by = |urls: &[Scratch]| -> Arc<dyn Store> {
+        let groups = Groups::new(0, 2).unwrap();
+        let stores: Vec<Arc<PostgresStore>> = urls
+            .iter()
+            .enumerate()
+            .map(|(d, url)| {
+                let store = PostgresStore::connect(url, 2).unwrap();
+                let store = store.with_groups(groups).with_databases(2);
+                Arc::new(store.in_database(d as u32))
+            })
+            .collect();
+        PostgresStore::all_through_record(
+            &stores,
+            Some((super::moves::opener(&record), Arc::new(|| None))),
+        );
+        let lake = meridian_lake::spread::Spread::new(stores, groups);
+        lake.read_owners_again().unwrap();
+        Arc::new(lake)
+    };
+    let (primary, replica) = (read_by(&a.urls), read_by(&behind));
+    let mut past = latest_query(&a.dataset, &a.low, true);
+    past.as_of_ns = 5_000;
+    let whole = keys_of(&primary.read(&past).unwrap());
+    assert!(whole.iter().any(|key| key == "l1"), "{whole:?}");
+    let refused = replica.read(&past);
+    assert!(
+        matches!(&refused, Err(StoreError::Unavailable(why)) if why.contains(&a.dataset)),
+        "{refused:?}"
+    );
+    let hot = meridian_lake::hot::HotStore::new(
+        Arc::clone(&primary),
+        meridian_lake::hot::Bounds::DEFAULT,
+    );
+    let reader = ReaderStore::new(hot, primary, Some(replica), Arc::new(Default::default));
+    meridian_lake::reader::begin();
+    let read = reader.read(&past).map(|rows| keys_of(&rows));
+    assert!(matches!(&read, Ok(keys) if *keys == whole), "{read:?}");
+    // Handed on as they are read: never one twice, so refused where the
+    // replica had handed any.
+    let mut handed = Vec::new();
+    let each = reader.read_each(&past, &mut |row| {
+        handed.push(row);
+        Ok(())
+    });
+    match each {
+        Ok(()) => assert_eq!(keys_of(&handed), whole),
+        Err(StoreError::Unavailable(_)) => {
+            assert!(!handed.is_empty(), "refused with nothing handed")
+        }
+        Err(failed) => panic!("{failed:?}"),
+    }
+}

@@ -1131,6 +1131,58 @@ fn a_book_reader_reads_the_record_once_its_timeline_is_answered_and_takes_no_sea
     reader.stopped();
 }
 
+/// The lake's reader too, its count of databases lowered while the record
+/// places a dataset past it: it waits for the record, takes no seat, and
+/// each store it reads by, its replica's too, knows the dataset out of its
+/// reach before it serves, so refuses it by name.
+#[test]
+fn a_lake_reader_and_its_replica_read_the_record_before_they_serve_and_take_no_seat() {
+    let lake = Unstamped::two_databases("lake");
+    lake.stamp(0);
+    lake.stamp(1);
+    let mut record = postgres::Client::connect(&lake.record_url, postgres::NoTls).unwrap();
+    record
+        .execute(
+            "INSERT INTO ownership_assignment (store, item, writer_group, database, epoch)
+             VALUES ('lake', 'coinbase-1:far', 1, 1, 1)",
+            &[],
+        )
+        .unwrap();
+    let replica = meridian_changes::databases::read_url_var("lake", 0);
+    let count = meridian_changes::databases::count_var("lake");
+    let mut reader = lake.started_with(
+        0,
+        &[
+            ("MERIDIAN_MEMBER_MODE", "reader".into()),
+            (count.as_str(), "1".into()),
+            (replica.as_str(), lake.urls[0].clone()),
+        ],
+    );
+    let serves = "the lake is serving reads, as a reader";
+    reader.until_said("raises for it", Duration::from_secs(60));
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(reader.running(), "it exited:\n{}", reader.said());
+    assert!(!reader.said().contains(serves), "{}", reader.said());
+    meridian_changes::scratch::answered_here(&mut record);
+    reader.until_said(serves, Duration::from_secs(30));
+    let said = reader.said();
+    let before = &said[..said.find(serves).unwrap()];
+    assert_eq!(
+        before
+            .matches("items are in a database this member does not run")
+            .count(),
+        2,
+        "the primary's store and the replica's:\n{said}"
+    );
+    assert_eq!(
+        seat_held(&mut record, "lake").0,
+        None,
+        "a reader took a seat"
+    );
+    assert_eq!(lake.takeovers(), 0, "a reader took over");
+    reader.stopped();
+}
+
 /// And a store that listened for no signal before the wait -- the street
 /// store, as the instrument store and the conductor -- was killed by it
 /// where it stood: no clean exit (review-245-r6 F1). Stopped, then

@@ -855,7 +855,7 @@ impl Spread {
                 return self.by_record(&*open, datasets, again, read);
             }
         }
-        // INTERIM(v32): a read where no ownership record is wired -- a writer with no Lease takes no seat, and a reader is wired none -- is routed by every database's rows and refused, never read again, until every member is wired the record (DL 2026-12-20, CTO batch 2026-12-20b, P1) and the record alone routes it
+        // INTERIM(v32): a read where no ownership record is wired -- a writer with no Lease takes no seat -- is routed by every database's rows and refused, never read again, until every member is wired the record (DL 2026-12-20, CTO batch 2026-12-20b, P1) and the record alone routes it
         let mut followed = BTreeMap::new();
         for dataset in datasets {
             if !followed.contains_key(dataset) {

@@ -287,7 +287,7 @@ fn run() -> Result<(), String> {
     // a reader made it inside the runtime from stage C2, connecting in
     // block_in_place after PR CI 43014977978's "Cannot start a runtime from
     // within a runtime").
-    let replica: Option<Arc<dyn meridian_lake::Store>> = if member.is_reader() {
+    let replica = if member.is_reader() {
         lake_replica(&databases, groups)?
     } else {
         None
@@ -385,13 +385,35 @@ fn run() -> Result<(), String> {
             // every few seconds: a range is read where it is written (step
             // 3d; a reader that never read them took each range for its
             // dataset's rendezvous owner's once the count of databases was
-            // raised). It is wired to no ownership record, so this asks the
-            // lake's own databases, which answered above: a record that
-            // names no raise yet does not end it here.
+            // raised). Read from the ownership record, by its replicas too,
+            // which take no seat; a record that does not answer, or names no
+            // raise yet, is waited for.
+            let through = meridian_member::record::reading_from_env()?;
+            let (replica, replicas) = replica.clone().unzip();
+            let mut reads = every_database.clone();
+            reads.extend(replicas.into_iter().flatten());
+            let unseated: Arc<meridian_changes::assignment::Seated> = Arc::new(|| None);
+            PostgresStore::all_through_record(&reads, through.clone().map(|open| (open, unseated)));
+            let where_read = || {
+                tokio::task::block_in_place(|| -> Result<(), String> {
+                    if groups.several() {
+                        record
+                            .read_owners_again()
+                            .map_err(|failed| failed.to_string())?;
+                    }
+                    reads.iter().try_for_each(|store| store.look_out_of_reach())
+                })
+            };
+            while let Err(failed) = where_read() {
+                if through.is_none() {
+                    return Err(format!(
+                        "the ranges' writer groups could not be read: {failed}"
+                    ));
+                }
+                tracing::warn!(%failed, "waiting for the ownership record");
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
             if groups.several() {
-                tokio::task::block_in_place(|| record.read_owners_again()).map_err(|failed| {
-                    format!("the ranges' writer groups could not be read: {failed}")
-                })?;
                 let reading = Arc::clone(&record);
                 meridian_member::background(async move {
                     loop {
@@ -406,9 +428,11 @@ fn run() -> Result<(), String> {
                     }
                 });
             }
-            // Made before the runtime and held outside it (stage D): its
-            // connections close after the runtime has stopped.
-            let replica = replica.clone();
+            // What is in a database it does not run is refused by name, as a
+            // writer's is.
+            meridian_member::look_every_few_seconds(move || {
+                reads.iter().try_for_each(|store| store.look_out_of_reach())
+            });
             // Where it starts following from: the primary's heads before its
             // hot layer holds anything.
             let start = tokio::task::block_in_place(|| record.heads())
@@ -962,6 +986,9 @@ fn write_ahead_bounds(max_payload: u64) -> Result<meridian_lake::write_ahead::Bo
 /// their own records (step 3d; section 6.4).
 const SWEEP_SECONDS: u64 = 30;
 
+/// The lake over a reader's replicas, and each one's store.
+type Replicas = (Arc<dyn meridian_lake::Store>, Vec<Arc<PostgresStore>>);
+
 /// A reader's record-read replicas (contract v30, stage B; step 3d): one
 /// database's where the lake has one, else every database's, each read from
 /// its own replica where the chart names one -- database 0's from
@@ -971,7 +998,7 @@ const SWEEP_SECONDS: u64 = 30;
 fn lake_replica(
     databases: &meridian_changes::databases::Databases,
     groups: meridian_changes::groups::Groups,
-) -> Result<Option<Arc<dyn meridian_lake::Store>>, String> {
+) -> Result<Option<Replicas>, String> {
     let verify = |store: &PostgresStore| {
         store
             .verify()
@@ -989,7 +1016,13 @@ fn lake_replica(
         verify,
     )?;
     if !databases.several() {
-        return Ok(first.map(|store| Arc::new(store) as Arc<dyn meridian_lake::Store>));
+        return Ok(first.map(|store| {
+            let store = Arc::new(store);
+            (
+                Arc::clone(&store) as Arc<dyn meridian_lake::Store>,
+                vec![store],
+            )
+        }));
     }
     let Some(first) = first else {
         return Ok(None);
@@ -1009,9 +1042,8 @@ fn lake_replica(
             .in_database(d as u32),
         ));
     }
-    Ok(Some(Arc::new(meridian_lake::spread::Spread::new(
-        stores, groups,
-    ))))
+    let lake = meridian_lake::spread::Spread::new(stores.clone(), groups);
+    Ok(Some((Arc::new(lake), stores)))
 }
 
 /// The book's count of writer groups, as the chart gives the lake

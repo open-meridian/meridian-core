@@ -117,38 +117,70 @@ impl ReaderStore {
         }
     }
 
-    /// Where a read of the record's past is answered: the read replica, where
-    /// set and at or past the read's `read_after`, its heads kept for the
-    /// read's watermark; the primary otherwise, which the read's watermark
-    /// then says.
-    fn past(&self) -> &dyn Store {
-        let Some(replica) = self.replica.as_ref().filter(|_| !answering_from_primary()) else {
-            return self.primary_answers();
-        };
-        match replica.heads() {
-            Ok(heads) if reached(&heads) => {
-                REPLICA_ANSWERED.with(|held| {
-                    held.borrow_mut().get_or_insert(heads);
-                });
-                // Stamped from the snapshot it answers from (contract v30,
-                // stage C): the heads read in the same repeatable-read
-                // transaction as its rows ([`ReaderStore::stamped`]).
-                crate::postgres::stamp_from_snapshot();
-                replica.as_ref()
-            }
-            Ok(_) => self.primary_answers(),
-            Err(failed) => {
-                tracing::warn!(%failed, "the read replica could not be read; the primary answers");
-                self.primary_answers()
-            }
-        }
+    /// A read of the record's past (`read` asked of a store): from the read
+    /// replica, where set and at or past the read's `read_after`, its heads
+    /// kept for the read's watermark; from the primary otherwise, which the
+    /// read's watermark then says. One the replica refuses is the primary's
+    /// too: behind a move or a takeover the ownership record names already,
+    /// it answers nothing of the range until it has replayed it.
+    fn past<T>(&self, read: impl FnMut(&dyn Store) -> Result<T>) -> Result<T> {
+        self.past_unless(|| false, read)
     }
 
-    /// The primary, answering part of the read: its reply's watermark is the
-    /// primary's.
-    fn primary_answers(&self) -> &dyn Store {
+    /// [`Self::past`] handing each row on as it is read: refused as the
+    /// replica refused it once a row is handed, none ever handed twice.
+    fn past_each(
+        &self,
+        each: &mut dyn FnMut(Observation) -> Result<()>,
+        mut read: impl FnMut(&dyn Store, &mut dyn FnMut(Observation) -> Result<()>) -> Result<()>,
+    ) -> Result<()> {
+        let handed = Cell::new(false);
+        self.past_unless(
+            || handed.get(),
+            |store| {
+                read(store, &mut |row| {
+                    handed.set(true);
+                    each(row)
+                })
+            },
+        )
+    }
+
+    /// [`Self::past`], a read the replica refuses never made again once
+    /// `spent`.
+    fn past_unless<T>(
+        &self,
+        spent: impl Fn() -> bool,
+        mut read: impl FnMut(&dyn Store) -> Result<T>,
+    ) -> Result<T> {
+        if let Some(replica) = self.replica.as_ref().filter(|_| !answering_from_primary()) {
+            match replica.heads() {
+                Ok(heads) if reached(&heads) => {
+                    // Stamped from the snapshot it answers from (contract
+                    // v30, stage C): the heads read in the same
+                    // repeatable-read transaction as its rows ([`stamp`]).
+                    crate::postgres::stamp_from_snapshot();
+                    let answered = read(replica.as_ref());
+                    let snapshot = crate::postgres::snapshot_heads();
+                    match answered {
+                        Err(failed) if !spent() => {
+                            tracing::warn!(%failed, "the read replica refused a read; the primary answers")
+                        }
+                        answered => {
+                            stamp(heads, snapshot);
+                            return answered;
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(failed) => {
+                    tracing::warn!(%failed, "the read replica could not be read; the primary answers")
+                }
+            }
+        }
+        // Its reply's watermark is the primary's.
         primary_answered_part();
-        self.primary.as_ref()
+        read(self.primary.as_ref())
     }
 }
 
@@ -174,18 +206,14 @@ fn of_now(query: &Query) -> bool {
 /// spec's section 5): the head rows read in the same repeatable-read
 /// transaction as its rows, each partition it read held to them -- exact,
 /// with no write position mapped, since the head row replicates with the
-/// rows. Nothing depends on Postgres 19's WAIT FOR LSN.
-fn stamped<R>(answered: Result<R>) -> Result<R> {
-    if let Some(snapshot) = crate::postgres::snapshot_heads() {
-        REPLICA_ANSWERED.with(|held| {
-            let mut held = held.borrow_mut();
-            let held = held.get_or_insert_with(BTreeMap::new);
-            for (partition, head) in snapshot {
-                held.insert(partition, head);
-            }
-        });
-    }
-    answered
+/// rows; every other, to the replica's `heads` as first looked at for the
+/// read. Nothing depends on Postgres 19's WAIT FOR LSN.
+fn stamp(heads: BTreeMap<String, u64>, snapshot: Option<BTreeMap<String, u64>>) {
+    REPLICA_ANSWERED.with(|held| {
+        held.borrow_mut()
+            .get_or_insert(heads)
+            .extend(snapshot.into_iter().flatten())
+    });
 }
 
 fn written() -> StoreError {
@@ -237,7 +265,7 @@ impl Store for ReaderStore {
         if of_now(query) {
             self.now().read(query)
         } else {
-            stamped(self.past().read(query))
+            self.past(|store| store.read(query))
         }
     }
 
@@ -249,7 +277,7 @@ impl Store for ReaderStore {
         if of_now(query) {
             self.now().read_each(query, each)
         } else {
-            stamped(self.past().read_each(query, each))
+            self.past_each(each, |store, each| store.read_each(query, each))
         }
     }
 
@@ -262,7 +290,7 @@ impl Store for ReaderStore {
         if latest_cut(as_of_ns) {
             self.now().rows_at(data_type, places, as_of_ns)
         } else {
-            stamped(self.past().rows_at(data_type, places, as_of_ns))
+            self.past(|store| store.rows_at(data_type, places, as_of_ns))
         }
     }
 
@@ -275,7 +303,7 @@ impl Store for ReaderStore {
         if as_of_ns == 0 {
             self.now().listing(datasets, subjects, as_of_ns)
         } else {
-            stamped(self.past().listing(datasets, subjects, as_of_ns))
+            self.past(|store| store.listing(datasets, subjects, as_of_ns))
         }
     }
 
@@ -334,7 +362,7 @@ impl Store for ReaderStore {
     }
 
     fn priority_changes(&self) -> Result<Vec<SourcePriority>> {
-        self.past().priority_changes()
+        self.past(|store| store.priority_changes())
     }
 
     fn record_want(&self, _: &WantChange) -> Result<()> {
@@ -342,20 +370,20 @@ impl Store for ReaderStore {
     }
 
     fn want_changes(&self) -> Result<Vec<WantChange>> {
-        self.past().want_changes()
+        self.past(|store| store.want_changes())
     }
 
     /// A dataset's gaps, as the record keeps them (W10.14).
     fn dataset_gaps(&self) -> Result<Vec<meridian_domain::v1::DatasetGap>> {
-        self.past().dataset_gaps()
+        self.past(|store| store.dataset_gaps())
     }
 
     fn source_switches(&self) -> Result<Vec<meridian_domain::v1::SourceSwitched>> {
-        self.past().source_switches()
+        self.past(|store| store.source_switches())
     }
 
     fn served(&self) -> Result<Vec<Served>> {
-        self.past().served()
+        self.past(|store| store.served())
     }
 
     fn remove_before(&self, _: &str, _: i64, _: &str, _: i64) -> Result<u64> {
@@ -363,7 +391,7 @@ impl Store for ReaderStore {
     }
 
     fn removals(&self) -> Result<Vec<Removal>> {
-        self.past().removals()
+        self.past(|store| store.removals())
     }
 
     fn count_miss(&self, _: &str, _: i64) -> Result<()> {
@@ -387,7 +415,7 @@ impl Store for ReaderStore {
     }
 
     fn dated_range(&self, dataset: &str) -> Result<Option<(String, String)>> {
-        self.past().dated_range(dataset)
+        self.past(|store| store.dated_range(dataset))
     }
 
     fn dated_on(
@@ -397,7 +425,7 @@ impl Store for ReaderStore {
         after: u64,
         most: usize,
     ) -> Result<Vec<Observation>> {
-        self.past().dated_on(dataset, dates, after, most)
+        self.past(|store| store.dated_on(dataset, dates, after, most))
     }
 
     fn amend_closed_day(&self, _: &[ClosedDayAmendment]) -> Result<()> {
@@ -405,7 +433,7 @@ impl Store for ReaderStore {
     }
 
     fn closed_day_amendments(&self) -> Result<Vec<ClosedDayAmendment>> {
-        self.past().closed_day_amendments()
+        self.past(|store| store.closed_day_amendments())
     }
 
     fn closed_day_counts(&self) -> Result<BTreeMap<String, (u64, u64)>> {
@@ -431,8 +459,7 @@ impl Store for ReaderStore {
             self.now()
                 .read_dataset(dataset, data_type, as_of_ns, published_as_of_ns)
         } else {
-            self.past()
-                .read_dataset(dataset, data_type, as_of_ns, published_as_of_ns)
+            self.past(|store| store.read_dataset(dataset, data_type, as_of_ns, published_as_of_ns))
         }
     }
 
@@ -447,8 +474,9 @@ impl Store for ReaderStore {
             self.now()
                 .read_dataset_each(dataset, data_type, as_of_ns, each)
         } else {
-            self.past()
-                .read_dataset_each(dataset, data_type, as_of_ns, each)
+            self.past_each(each, |store, each| {
+                store.read_dataset_each(dataset, data_type, as_of_ns, each)
+            })
         }
     }
 
@@ -457,11 +485,11 @@ impl Store for ReaderStore {
         dataset: &str,
         data_type: DataType,
     ) -> Result<Vec<Observation>> {
-        self.past().read_dataset_versions(dataset, data_type)
+        self.past(|store| store.read_dataset_versions(dataset, data_type))
     }
 
     fn row_version(&self, dataset: &str, row_key: &str, version: u64) -> Result<Vec<Observation>> {
-        self.past().row_version(dataset, row_key, version)
+        self.past(|store| store.row_version(dataset, row_key, version))
     }
 
     fn assess(&self, _: &[Assessment]) -> Result<()> {
@@ -469,7 +497,7 @@ impl Store for ReaderStore {
     }
 
     fn assessments(&self) -> Result<Vec<Assessment>> {
-        self.past().assessments()
+        self.past(|store| store.assessments())
     }
 
     fn adopt(&self) -> Result<u64> {
