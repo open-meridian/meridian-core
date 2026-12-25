@@ -28,6 +28,7 @@ mod not_served;
 mod quality;
 mod read_from_writer;
 mod reader;
+mod replacements;
 mod row_24;
 mod shards;
 mod switches;

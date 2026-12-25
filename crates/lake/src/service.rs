@@ -77,6 +77,7 @@ use prost::Message;
 pub use meridian_clock::Clock;
 
 mod filings;
+mod replacements;
 
 use crate::config::{DataConfig, Reader};
 use crate::read::{self, Against, Read};
@@ -536,6 +537,8 @@ pub struct Lake {
     /// with what it answered and when: asked again after
     /// [`UNSETTLED_FOR_NS`].
     unsettled: Mutex<BTreeMap<String, Unsettled>>,
+    /// The replacements heard and not yet kept.
+    unkept: replacements::Unkept,
     cash: Mutex<CashInstruments>,
     versions: Mutex<(BTreeMap<String, String>, i64)>,
     /// Contract v27 (W10.4; ruling 418): the latest liveness per dataset
@@ -1126,6 +1129,7 @@ impl Lake {
             trades_recorded: std::sync::atomic::AtomicU64::new(0),
             held: Mutex::new(BTreeMap::new()),
             unsettled: Mutex::new(BTreeMap::new()),
+            unkept: replacements::Unkept::default(),
             cash: Mutex::new(CashInstruments::default()),
             versions: Mutex::new((BTreeMap::new(), 0)),
             liveness: Mutex::new(BTreeMap::new()),
@@ -4478,6 +4482,7 @@ impl Lake {
     /// (at least a minute), withdrawn (W10.7).
     pub fn sweep_wants(&self) {
         let now = self.clock.now_ns();
+        self.keep_replacements();
         self.sweep_gaps(now);
         let mut withdrawn = Vec::new();
         let mut again = Vec::new();
@@ -9128,15 +9133,8 @@ impl Lake {
                     if !event.replaced_instrument_id.is_empty() && !stays.is_empty() {
                         // A reader holds what it heard; the writer keeps it,
                         // group 0's (step 3d).
-                        // INTERIM(v32): a replacement heard while database 0 does not answer is warned of here and never kept, so a key first recorded under the replaced record and restated under the one that stays goes by its new subject's hash, to another range, and reads follow no alias; ended by rows PR 1c
                         if self.keeps() {
-                            if let Err(failed) =
-                                self.store
-                                    .keep_alias(&event.replaced_instrument_id, &stays, now)
-                            {
-                                tracing::warn!(%failed, "a replacement was not kept");
-                            }
-                            self.publish_control();
+                            self.heard_replaced(event.replaced_instrument_id, stays.clone(), now);
                         }
                         self.unsettled
                             .lock()
