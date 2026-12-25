@@ -361,6 +361,7 @@ impl PostgresStore {
             self.fence.forget_recorded();
             self.hold_away(&away);
             self.hold_short(&mut **conn, &by)?;
+            self.owe_taken_splits(conn, &by);
         }
         Ok(looked)
     }
@@ -381,7 +382,9 @@ impl PostgresStore {
         let alone = self.watch.alone();
         if self.fence.unraised(by) {
             self.fence.hold_taken(by);
-            return self.take_over_on(&mut conn, by).map(|_| true);
+            self.take_over_on(&mut conn, by)?;
+            self.owe_taken_splits(&mut conn, by);
+            return Ok(true);
         }
         drop(alone);
         if let Timeline::NotMine(above) = self.follow_on(&mut conn)? {

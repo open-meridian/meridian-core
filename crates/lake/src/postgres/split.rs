@@ -246,16 +246,15 @@ impl PostgresStore {
         }
     }
 
-    /// At this writer's take of its seat, `by`: each range split here whose
-    /// row the take still answered with is owed, whoever split it, and made
-    /// now under the seat as this take holds it. Where this writer's seat is
-    /// not `by`'s to the token, or nothing is wired, it is left owed for the
-    /// next write. The take never fails for it.
-    pub(super) fn finish_taken_splits(
+    /// The ranges split in this database whose row the take `by` still
+    /// answered with: the ownership record owes the split of each, whoever
+    /// made it. Asked of this database alone. None where it is not read,
+    /// which is said.
+    fn taken_unsplit(
         &self,
-        mut conn: Connection,
+        conn: &mut Connection,
         by: &meridian_changes::TookOver,
-    ) {
+    ) -> BTreeSet<String> {
         let held: BTreeSet<&str> = by
             .items
             .iter()
@@ -263,30 +262,53 @@ impl PostgresStore {
             .map(|held| held.item.as_str())
             .collect();
         if held.is_empty() {
-            return;
+            return BTreeSet::new();
         }
         let ranges = conn.query(
             "SELECT dataset FROM lake_partition WHERE closed_at IS NULL AND parent IS NOT NULL",
             &[],
         );
-        // Not held while the record is asked.
-        drop(conn);
-        let ranges = match ranges {
-            Ok(ranges) => ranges,
+        match ranges {
+            Ok(ranges) => ranges
+                .iter()
+                .flat_map(|row| crate::range::lineage(row.get(0)).into_iter().skip(1))
+                .filter(|above| held.contains(above.as_str()))
+                .collect(),
             Err(failed) => {
                 tracing::warn!(
                     %failed,
                     "the ranges split here were not read at the take: a split the ownership \
                      record does not hold is made at the next take"
                 );
-                return;
+                BTreeSet::new()
             }
-        };
-        let split: BTreeSet<String> = ranges
-            .iter()
-            .flat_map(|row| crate::range::lineage(row.get(0)).into_iter().skip(1))
-            .filter(|above| held.contains(above.as_str()))
-            .collect();
+        }
+    }
+
+    /// Each split `by`'s raise here found owed ([`Self::taken_unsplit`])
+    /// left for the next write of its dataset, on the look's own connection
+    /// and with the record not asked: every writer waits for the look (DL
+    /// 2026-12-24 22:37, 4).
+    pub(super) fn owe_taken_splits(&self, conn: &mut Connection, by: &meridian_changes::TookOver) {
+        for parent in self.taken_unsplit(conn, by) {
+            self.owed_splits
+                .owe(&parent, false, "found at this writer's raise");
+        }
+    }
+
+    /// At this writer's take of its seat, `by`: each split owed
+    /// ([`Self::taken_unsplit`]) made now under the seat as this take holds
+    /// it. Where this writer's seat is not `by`'s to the token, or nothing
+    /// is wired, it is left owed for the next write. The take never fails
+    /// for it.
+    pub(super) fn finish_taken_splits(
+        &self,
+        mut conn: Connection,
+        by: &meridian_changes::TookOver,
+    ) {
+        let split = self.taken_unsplit(&mut conn, by);
+        // Not held while the record is asked.
+        drop(conn);
         if split.is_empty() {
             return;
         }

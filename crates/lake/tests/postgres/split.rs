@@ -11,6 +11,7 @@ use meridian_changes::assignment::{self, Assigned, Change, Item};
 use meridian_changes::groups::Groups;
 use meridian_changes::moves::points;
 use meridian_changes::seat::Seat;
+use meridian_changes::timeline::Timeline;
 use meridian_changes::token::Token;
 use meridian_lake::partition_moves::{Asked, Ended, Mover, OpenRecord};
 use meridian_lake::store::StoreError;
@@ -296,62 +297,70 @@ fn a_split_whose_writer_stopped_before_the_record_is_made_by_the_next_take() {
 }
 
 /// The take raised by a look and not by the take itself, whose raise was
-/// lost: the split is owed still. Its rows are written and read whole
-/// meanwhile, and the next take makes it in the record.
+/// lost: the split is owed still, and the record isn't asked under the
+/// look, which every writer waits for. Its rows are read whole meanwhile,
+/// and the next write of this process makes it in the record (DL 2026-12-24
+/// 22:37, 4). The same by a raise held, and by a connection's own look.
 #[test]
-fn a_split_owed_past_a_raise_made_by_a_look_is_read_whole_until_a_take_makes_it() {
-    let lake = lake("looked");
-    lake.write("held");
-    lake.split_and_stopped();
-    let next = lake.one_more_of_group_0();
-    let held = Held::default();
-    wired(&next, opener(&lake.record), &held);
-    let seat = Seat {
-        store: "lake".into(),
-        writer_group: 0,
-        writer_groups: 2,
-    };
-    let (open, holder) = (opener(&lake.record), "lake-0_b2");
-    let taken = meridian_changes::seat::take_items(&*open, &seat, holder, "a look's").unwrap();
-    *held.lock().unwrap() = Some(assignment::Mover {
-        holder: holder.into(),
-        seat: taken.token,
-    });
-    let read = |store: &Arc<PostgresStore>| {
-        let groups = Groups::new(0, 2).unwrap();
-        let reader = meridian_lake::spread::Spread::new(vec![Arc::clone(store)], groups);
-        latest_keys(&reader, &lake.dataset, "BTC-USD").expect("read")
-    };
-    let before = read(&lake.zero);
-    assert!(before.contains(&"held".to_string()), "{before:?}");
-    let raised = next.raise_held(&meridian_changes::TookOver {
-        member: "lake-0".into(),
-        token: Some(taken.token),
-        items: taken.items,
-        ..meridian_changes::TookOver::unnamed("a look's")
-    });
-    assert!(raised.expect("raised"));
-    assert_eq!(
-        names(&lake.record, &lake.dataset),
-        std::slice::from_ref(&lake.dataset),
-        "owed still"
-    );
-    assert_eq!(read(&next), before, "read whole while it is owed");
-    // No write of this process makes it: a split is owed by the process that
-    // made it, or by the take it is found at.
-    next.record(
-        &lake.dataset,
-        vec![trade(&lake.dataset, "after", "BTC-USD", 20)],
-        2_000,
-    )
-    .expect("written on by the next writer");
-    assert!(read(&next).contains(&"after".to_string()), "written, read");
-    let last = lake.one_more_of_group_0();
-    wired(&last, opener(&lake.record), &held);
-    let written = read(&last);
-    taken_over(&last, &lake.record, (0, 2), "lake-0_c3", Some(&held));
-    assert_eq!(names(&lake.record, &lake.dataset), lake.halves());
-    assert_eq!(read(&last), written, "read whole once made");
+fn a_split_owed_past_a_raise_made_by_a_look_is_made_by_the_next_write() {
+    for by_connection in [false, true] {
+        let lake = lake("looked");
+        lake.write("held");
+        lake.split_and_stopped();
+        let next = lake.one_more_of_group_0();
+        let held = Held::default();
+        wired(&next, opener(&lake.record), &held);
+        let seat = Seat {
+            store: "lake".into(),
+            writer_group: 0,
+            writer_groups: 2,
+        };
+        let (open, holder) = (opener(&lake.record), "lake-0_b2");
+        let taken = meridian_changes::seat::take_items(&*open, &seat, holder, "a look's").unwrap();
+        *held.lock().unwrap() = Some(assignment::Mover {
+            holder: holder.into(),
+            seat: taken.token,
+        });
+        let read = |store: &Arc<PostgresStore>| {
+            let groups = Groups::new(0, 2).unwrap();
+            let reader = meridian_lake::spread::Spread::new(vec![Arc::clone(store)], groups);
+            latest_keys(&reader, &lake.dataset, "BTC-USD").expect("read")
+        };
+        let before = read(&lake.zero);
+        assert!(before.contains(&"held".to_string()), "{before:?}");
+        let by = meridian_changes::TookOver {
+            member: "lake-0".into(),
+            token: Some(taken.token),
+            items: taken.items,
+            ..meridian_changes::TookOver::unnamed("a look's")
+        };
+        if by_connection {
+            next.hold_taken(&by);
+            let looked = next.follow_timeline().expect("looked");
+            assert!(matches!(looked, Timeline::First), "{looked:?}");
+        } else {
+            assert!(next.raise_held(&by).expect("raised"));
+        }
+        assert_eq!(
+            names(&lake.record, &lake.dataset),
+            std::slice::from_ref(&lake.dataset),
+            "owed still"
+        );
+        assert_eq!(read(&next), before, "read whole while it is owed");
+        next.record(
+            &lake.dataset,
+            vec![trade(&lake.dataset, "after", "BTC-USD", 20)],
+            2_000,
+        )
+        .expect("written on by the next writer");
+        assert_eq!(names(&lake.record, &lake.dataset), lake.halves());
+        let mut whole = before;
+        whole.push("after".to_string());
+        whole.sort();
+        let mut now = read(&next);
+        now.sort();
+        assert_eq!(now, whole, "read whole once made");
+    }
 }
 
 /// The take where the seat this store is wired to answer is not the one it
