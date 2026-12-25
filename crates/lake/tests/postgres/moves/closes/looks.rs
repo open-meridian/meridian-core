@@ -408,6 +408,18 @@ fn each_kept(urls: &[String]) -> Vec<Vec<String>> {
         .collect()
 }
 
+/// `partition`'s rows of `lake_latest` among `rows` ([`kept`]), a range
+/// never split: each by its key, its dataset, data type and row key.
+fn latest_of(rows: &[String], partition: &str) -> std::collections::BTreeMap<String, String> {
+    rows.iter()
+        .filter_map(|row| {
+            let (_, tuple) = row.strip_prefix("lake_latest ")?.split_once(" (")?;
+            let key: Vec<&str> = tuple.split(',').take(3).collect();
+            (key[0] == partition).then(|| (key.join(","), row.clone()))
+        })
+        .collect()
+}
+
 /// `line`'s act stopped before its look, the record changed `to`, and let go
 /// on: every way it is not as the rule has it.
 fn faults(line: &Line, to: Changed, tag: &str) -> Vec<String> {
@@ -464,16 +476,31 @@ fn faults(line: &Line, to: Changed, tag: &str) -> Vec<String> {
         fault(format!("{words:?} not said:\n{said}"));
     }
     let urls: Vec<String> = made.urls.iter().map(|url| url.to_string()).collect();
+    let after = each_kept(&urls);
+    // The database that holds the range now, by the record and its own row.
     let placed = super::now(&made.record, &made.partition);
-    for (d, (was, now)) in was.iter().zip(each_kept(&urls)).enumerate() {
-        let new: Vec<_> = now.iter().filter(|row| !was.contains(row)).collect();
-        let mut gone: Vec<_> = was.iter().filter(|row| !now.contains(row)).collect();
-        // A range's latest versions go from a database the record does not
+    let home = (placed.database.filter(|_| placed.moving_to.is_none()))
+        .map(|named| named as usize)
+        .filter(|named| range_row(&made.urls[*named], &made.partition).3 == "open");
+    let latest = |rows: &[String]| latest_of(rows, &made.partition);
+    for (d, (was_here, now)) in was.iter().zip(&after).enumerate() {
+        let new: Vec<_> = now.iter().filter(|row| !was_here.contains(row)).collect();
+        let mut gone: Vec<_> = was_here.iter().filter(|row| !now.contains(row)).collect();
+        // The range's latest versions go from a database the record does not
         // name for it, on its word asked again under that let-go's own lock,
         // whoever holds the seat (M2 4.2, step 5 and Abort): what an undone
-        // move copied, or a finished one left. No act of this look's.
-        if placed.moving_to.is_none() && placed.database != Some(d as u32) {
-            gone.retain(|gone| !gone.starts_with("lake_latest "));
+        // move copied, or a finished one left. No act of this look's, and
+        // only where the database the record names has the range open, its
+        // own latest versions untouched, every key gone here among them (DL
+        // 2026-12-24 22:37, 5).
+        if let Some(home) = home.filter(|home| *home != d) {
+            let (stood, stands) = (latest(&was[home]), latest(&after[home]));
+            gone.retain(
+                |gone| match latest_of(&[gone.to_string()], &made.partition) {
+                    one if one.is_empty() => true,
+                    one => stood != stands || !one.keys().all(|key| stands.contains_key(key)),
+                },
+            );
         }
         if !(new.is_empty() && gone.is_empty()) {
             fault(format!(
