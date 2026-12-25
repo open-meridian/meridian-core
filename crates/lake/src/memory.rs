@@ -237,9 +237,9 @@ pub(crate) fn number(
 /// The-lake rule 5 (step 3d; ruled 2026-11-12): a row key fixes its valid
 /// time and its first subject. A part restating a key held -- or one an
 /// earlier part of the batch keeps -- under another valid time, or another
-/// first subject that is not the record replacing or merged into it
-/// (`same_record`, which follows the alias), is refused whole, naming the
-/// field. A key's every new version keeps it, a confirmation's too (a fact
+/// first subject that is another record's, not one replaced by or merged
+/// into the same (`same_record`, which follows the alias), is refused
+/// whole, naming the field. A key's every new version keeps it, a confirmation's too (a fact
 /// a later filing repeats or restates carries its own published time in
 /// its source times, under the key's first valid time). `None` for a part
 /// that keeps the rule; a refused part's keys are not held for the parts
@@ -302,23 +302,16 @@ pub(crate) fn rule_five(
         .collect()
 }
 
-/// Whether two subjects name one record: either replaced by, or merged
-/// into, the other, followed through `aliases` (replaced to the one that
-/// stays) as the lake follows a placeholder's replacement.
+/// Whether two subjects name one record: replaced by, or merged into, one
+/// another or one that stays, each followed through `aliases` (replaced to
+/// the one that stays) as the lake follows a placeholder's replacement. A
+/// record is replaced by one other, so two that meet stay as the same.
 pub(crate) fn same_record(aliases: &BTreeMap<String, String>, was: &str, is: &str) -> bool {
-    let reaches = |from: &str, to: &str| {
-        let mut at = from;
-        for _ in 0..64 {
-            match aliases.get(at) {
-                Some(next) if next == to => return true,
-                Some(next) => at = next,
-                None => return false,
-            }
-        }
-        false
+    let followed = |from| {
+        std::iter::successors(Some(from), |at: &&str| aliases.get(*at).map(String::as_str)).take(65)
     };
-    // INTERIM(v32): two records each replaced by a third are one record, but a key held under one and sent under the other is refused as another record's (INVALID_ARGUMENT; sent under the one that stays it is taken); ended by rows PR 1c, where `same_record` compares the records the two subjects stay as
-    was == is || reaches(was, is) || reaches(is, was)
+    let of_was: Vec<&str> = followed(was).collect();
+    followed(is).any(|at| of_was.contains(&at))
 }
 
 /// [`number`], for several batches of one dataset numbered in turn as one
