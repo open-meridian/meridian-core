@@ -478,6 +478,19 @@ def a_lapse_is_judged_by_the_look_that_saw_its_lease_pass_to_the_taker(holds):
                            {121: f"{b}|{moved.TAKEN_FREE[0]}|{round(154.2 * 1e9)}"})
         holds(why, False, f"a lapse whose taker's pod took the Lease again as its next process, begun after the lapse's "
               f"record: judged by the process begun by then, {said} ({why})")
+    # The other copy takes the free Lease +21 s, a look seeing it hold, and steps down +36 s, its release failed;
+    # its pod's next process takes that Lease lapsed +42 s and gives it up +46 s, no look 10 s apart seeing it
+    # hold. The look that saw the first take was judged for its record: the lapse falls to the first change after.
+    later = process(b, 36.4)
+    for times, said in (([0, 27, 37, 47, 56, 66, 76], "looks 10 s apart"), (range(78), "looks a second apart")):
+        why, roll = judged(times, lambda at: first if at < 20 else "" if at < 21 else second if at < 42 else later
+                           if at < 46 else "", lambda at: min(at, 35.5) if at < 42 else min(at, 45.5),
+                           {a: [20], b: [36, 46]}, (b, 42.2), {a: STEPPED, b: failed},
+                           {118: f"{b}|{moved.TAKEN_FREE[0]}|{round(121.2 * 1e9)}"})
+        holds(why, False, f"a lapse taken by the next process of a pod whose process before a look saw take the Lease "
+              f"free: not judged by that look again, {said} ({why})")
+        holds(any("epoch 120" in line and f"allowed: {b} stepped down" in line for line in roll["notes"]), True,
+              f"and the run says whose Lease lapsed, its own pod's, {said} ({roll.get('notes')})")
     # A renewal is known as of the look before the one that saw the take, so
     # looks 10 s apart cannot show a renewal inside the Lease's 6 s to a
     # taker seen before its record's time: looks a second apart do.

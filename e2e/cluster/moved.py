@@ -161,7 +161,7 @@ def holds(look, lease):
     return "" if ended(look, lease) else look["holders"].get(lease, "")
 
 
-def passed(roll, lease, member, at):
+def passed(roll, lease, member, at, judged=None):
     """The look's holder event in which `lease` passed to the process of
     `member` that recorded its take `at`; None where no look shows one. A
     member records its take after it, up to a lease duration later
@@ -169,9 +169,11 @@ def passed(roll, lease, member, at):
     is reached in between), so a look between the two saw that process
     hold before `at`. It is the member's process the looks saw take the
     Lease, begun by `at` (the latest such: a holder is `<pod>_<its start>`,
-    and its pod's next process begins after the record). Where no look
-    saw one hold -- taken, recorded and gone between two -- the first
-    change of holder seen at or after `at`."""
+    and its pod's next process begins after the record), and not one
+    `judged` for a record of that member's before: a look saw one take a
+    pod's process made, not its next. Where no look saw one hold -- taken,
+    recorded and gone between two -- the first change of holder seen at or
+    after `at`. An event of the member's own is kept in `judged`."""
     events = [e for e in roll.get("events") or [] if e["what"] == "holder" and e["who"] == lease and e.get("was")]
 
     def began(event):
@@ -179,7 +181,9 @@ def passed(roll, lease, member, at):
             return int(event.get("name", "").rpartition("_")[2], 16) / 1e9
         except ValueError:
             return 0
-    took = [e for e in events if e["held"] == member and began(e) <= at]
+    took = [e for e in events if e["held"] == member and began(e) <= at and id(e) not in (judged or ())]
+    if took and judged is not None:
+        judged.add(id(max(took, key=began)))
     return max(took, key=began) if took else next((e for e in events if e["at"] >= at), None)
 
 
@@ -193,11 +197,11 @@ def lapse_as_ruled(roll, lease, member, at, spent):
     process, whether that look came before `at` or after (`passed`); a
     container of its ended with STEPPED_DOWN, seen since a look before
     `at`, saying so; that exit not `spent` by a lapse before (one a failed
-    release); and the Lease's renewal that look saw at least its duration
+    release; `spent` keeps the looks' events judged for a record too); and the Lease's renewal that look saw at least its duration
     before the take, which was no later than `at` and than the look that
     saw it. Red: the named process still running (no such exit), a fresh
     renew, a lapse with no such line."""
-    seen = passed(roll, lease, member, at)
+    seen = passed(roll, lease, member, at, spent)
     if seen is None:
         return "no look saw its Lease pass to its taker, or at or after it from a holder it named whole", None
     named, renewed, lasts = seen["was"]
@@ -342,6 +346,8 @@ def lease_free(component, was, holder, raised, roll, ours, full):
         notes += [f"the {component}, held to nobody: {said}, allowed: {whose} stepped down saying its Lease was not "
                   f"given up, and it went unrenewed for its own duration"] if whose else []
         took.append((at, member))
+        if whose is None and at is not None:
+            passed(roll, lease, member, at, spent)  # the look that saw this take is not a later record's
         # Promise: the published copy cannot serve the newer schema, so a
         # raise is a pod's on our image (crates/member/src/lib.rs, `Wait`).
         # Then: a member stamps its record after its take
