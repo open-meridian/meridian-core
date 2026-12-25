@@ -349,7 +349,7 @@ impl Spread {
     ///   review, finding 3). A reader's replicas share it with its own
     ///   stores, and one behind a move would write the owner before it.
     ///
-    /// INTERIM(v32): a stop-gap for a view of the owners read on a timer, with one caller left, an account's `journal`, until PR 1c reads it where the record names it
+    /// INTERIM(v32): a stop-gap for a view of the owners read on a timer, with one caller left, an account's `journal`, which reads every database the member's partitions are in: while any is silent no account's journal is read and the sweep opens no close owed its open, until PR 1c reads it where the record names it
     fn follow_owner(&self, partition: &str) -> Result<u32> {
         if self.stores.len() == 1 || partition == crate::store::CONTROL_PARTITION {
             return Ok(self.of(partition));

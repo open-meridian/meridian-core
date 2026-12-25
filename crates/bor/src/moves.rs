@@ -642,6 +642,27 @@ pub fn record(
     }
 }
 
+/// The databases asked for the open of `moved`, a close, before the sweep
+/// makes it: those the record places the close's two partitions in now. An
+/// open is in the chain of the partition it opened in, and moves with it.
+/// Every one where the record is not wired, or places neither or only one.
+fn asked_for_its_open<'a>(
+    databases: &'a [std::sync::Arc<crate::postgres::PostgresStore>],
+    moved: &meridian_domain::v1::AccountMoved,
+) -> Result<Vec<&'a std::sync::Arc<crate::postgres::PostgresStore>>> {
+    let Some(asks) = databases.first() else {
+        return Ok(Vec::new());
+    };
+    let mut placed = std::collections::BTreeSet::new();
+    for partition in [&moved.from_partition, &moved.to_partition] {
+        match asks.database_in_record(partition)? {
+            Some(there) => placed.insert(there as usize),
+            None => return Ok(databases.iter().collect()),
+        };
+    }
+    Ok(placed.iter().filter_map(|d| databases.get(*d)).collect())
+}
+
 /// Every account move closed and never opened, its open made (step 3d;
 /// section 6.8): the control group's sweep, over every database of the
 /// book, for a close committed before `before_ns` -- its member stopped,
@@ -672,8 +693,18 @@ pub fn finish_opens(
                 &moved.from_partition,
                 moved.closing_sequence,
             );
-            // INTERIM(v32): every database is asked for the open, so while any is silent no close owed one is opened, not even one between two groups of a healthy database, and its account's acts are refused for the outage, until rows PR 1c asks only the databases of the close's two partitions (the second review of PR 257's hand-on, finding 2)
-            let elsewhere = databases
+            let asked = match asked_for_its_open(databases, &moved) {
+                Ok(asked) => asked,
+                Err(failed) => {
+                    tracing::warn!(
+                        account_id = moved.account_id,
+                        %failed,
+                        "whether an account's move is opened was not read"
+                    );
+                    continue;
+                }
+            };
+            let elsewhere = asked
                 .iter()
                 .any(|other| other.holds_entry(&moved.account_id, &key).unwrap_or(true));
             if elsewhere {
