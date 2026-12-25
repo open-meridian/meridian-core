@@ -789,33 +789,41 @@ test: tests-image
 # from the tests image, a leg each; the fast gate's rust stage, where a
 # change reaches meridian-sim, every one from its own build (SIM_FROM=fast:
 # Dockerfile.rust's sim-tests). Each search's states, depth and time are in
-# the log.
+# the log, and printed from it where all pass.
 #
 # `make test-sim-ownership` runs every search; SIM_LEG=1 or SIM_LEG=2, that
 # leg's alone. Each search is in exactly one leg (ci-tier-check fails on one
 # in neither or in both), and a leg that ran another number of tests than it
 # names fails. One after another they took up to 26.1 minutes of the CI job's
 # 28, and more than 28 once (run 51527790962). The legs are balanced by each
-# search's time in the build VM on 2026-12-23, CI's log giving only their
-# sum: 567 s and 566 s of 1133 (and 407 and 423 of 2026-12-19's 830). A
-# search added joins the shorter leg.
+# search's time in the quiet build VM on 2026-12-25: 456 s and 470 s of 926.
+# A search added joins the shorter leg; one over a minute there is split
+# (crates/sim/src/ownership/tests/parts.rs), its parts in one leg: a slow
+# runner has taken 2.3 times as long.
 SIM_LEG_1 := \
-	ownership::tests::a_lost_moving_commit_served_without_reconcile_is_red \
+	ownership::tests::a_lost_moving_commit_served_without_reconcile_is_red_item_0 \
+	ownership::tests::a_lost_moving_commit_served_without_reconcile_is_red_item_1 \
 	ownership::tests::record_control \
 	ownership::tests::record_control_one_group \
 	ownership::tests::record_control_twice \
 	ownership::tests::record_control_twice_one_group \
 	ownership::tests::record_lost_move_one_db \
-	ownership::tests::record_restore \
+	ownership::tests::record_restore_item_0 \
+	ownership::tests::record_restore_item_1 \
 	ownership::tests::record_restore_twice \
-	ownership::tests::record_restore_twice_one_group
+	ownership::tests::record_restore_twice_one_group_member_0 \
+	ownership::tests::record_restore_twice_one_group_member_1
 SIM_LEG_2 := \
-	ownership::tests::record_lost_move \
+	ownership::tests::record_lost_move_item_0 \
+	ownership::tests::record_lost_move_item_1 \
 	ownership::tests::review2::record_control_twice_shared \
 	ownership::tests::review2::record_lost_move_one_db_shared \
-	ownership::tests::review2::record_lost_move_shared \
-	ownership::tests::review2::record_restore_shared \
-	ownership::tests::review2::the_fence_finds_the_other_head_let_go_and_open \
+	ownership::tests::review2::record_lost_move_shared_item_0 \
+	ownership::tests::review2::record_lost_move_shared_item_1 \
+	ownership::tests::review2::record_restore_shared_item_0 \
+	ownership::tests::review2::record_restore_shared_item_1 \
+	ownership::tests::review2::the_fence_finds_the_other_head_let_go_and_open_item_0 \
+	ownership::tests::review2::the_fence_finds_the_other_head_let_go_and_open_item_1 \
 	ownership::tests::review2::the_undo_side_fence_alone_is_red
 SIM_LEG ?=
 SIM_LEG_SEARCHES = $(SIM_LEG_$(SIM_LEG))
@@ -832,6 +840,7 @@ test-sim-ownership: $(if $(filter fast,$(SIM_FROM)),sim-tests-image,tests-image)
 	    $(if $(filter fast,$(SIM_FROM)),$(SIM_TESTS_IMAGE),$(TESTS_IMAGE)) \
 	    run-tests -p meridian-sim --lib -- --ignored ownership:: $(if $(SIM_LEG),--exact $(SIM_LEG_SEARCHES)) >$(SIM_LOG) 2>&1; then \
 		echo "test-sim-ownership OK: the ownership model's heavy searches$(SIM_LEG:%=, leg %,) pass, each alone, in $$(( $$(date +%s) - began ))s"; \
+		grep -E -e ' PASS \[' -e '^ *ownership .* states \(' $(SIM_LOG) | cut -c1-200; \
 	else \
 		echo "test-sim-ownership FAILED after $$(( $$(date +%s) - began ))s; what failed, and the whole of it in $(SIM_LOG):" >&2; \
 		grep -E -A12 -e ' (FAIL|TIMEOUT) \[' -e 'panicked at' -e 'run-tests:' -e 'error:' $(SIM_LOG) \

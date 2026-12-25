@@ -22,8 +22,14 @@ fn record_control_twice_shared() {
 
 #[test]
 #[ignore = "a search too big for the lib tier at its PR budget, each run alone: make test-sim-ownership"]
-fn record_lost_move_shared() {
-    holds(shared(lost_move()));
+fn record_lost_move_shared_item_0() {
+    holds(item(0, shared(lost_move())));
+}
+
+#[test]
+#[ignore = "a search too big for the lib tier at its PR budget, each run alone: make test-sim-ownership"]
+fn record_lost_move_shared_item_1() {
+    holds(item(1, shared(lost_move())));
 }
 
 #[test]
@@ -39,8 +45,14 @@ fn record_lost_move_one_db_shared() {
 /// 1219b", item 2), green.
 #[test]
 #[ignore = "a search too big for the lib tier at its PR budget, each run alone: make test-sim-ownership"]
-fn record_restore_shared() {
-    holds(shared(restore()));
+fn record_restore_shared_item_0() {
+    holds(item(0, shared(restore())));
+}
+
+#[test]
+#[ignore = "a search too big for the lib tier at its PR budget, each run alone: make test-sim-ownership"]
+fn record_restore_shared_item_1() {
+    holds(item(1, shared(restore())));
 }
 
 /// Open line 10.14 as the model reached it at 57b65e56: item 1 moves to
@@ -357,20 +369,30 @@ fn the_undo_side_fence_alone_is_red() {
 
 /// The fence both ways reaches both of its cases in `lost move` at PR
 /// budget: the other database's head let go (raised to (g', 0)), and open
-/// (the item named).
-#[test]
-#[ignore = "a search too big for the lib tier at its PR budget, each run alone: make test-sim-ownership"]
-fn the_fence_finds_the_other_head_let_go_and_open() {
+/// (the item named). Each part finds both, whichever item moves.
+fn the_fence_finds_both(scope: Scope) {
     for witness in [
         "witness: the fence finds the other head let go",
         "witness: the fence finds the other head open",
     ] {
-        let checker = run(Design::Record, lost_move(), Amend::all(), Some(witness));
+        let checker = run(Design::Record, scope, Amend::all(), Some(witness));
         let path = checker
             .discovery(witness)
-            .unwrap_or_else(|| panic!("{witness}: not found in {}", lost_move().name));
+            .unwrap_or_else(|| panic!("{witness}: not found in {}", scope.name));
         eprintln!("{witness}: {}", trace(&path.into_actions()));
     }
+}
+
+#[test]
+#[ignore = "a search too big for the lib tier at its PR budget, each run alone: make test-sim-ownership"]
+fn the_fence_finds_the_other_head_let_go_and_open_item_0() {
+    the_fence_finds_both(item(0, lost_move()));
+}
+
+#[test]
+#[ignore = "a search too big for the lib tier at its PR budget, each run alone: make test-sim-ownership"]
+fn the_fence_finds_the_other_head_let_go_and_open_item_1() {
+    the_fence_finds_both(item(1, lost_move()));
 }
 
 /// The move's compare-and-sets (intent, switch, abort) are won only by the

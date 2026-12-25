@@ -38,6 +38,7 @@ impl Ownership {
             amends: self.amends,
             scope: Scope {
                 epochs: self.scope.epochs + SETTLE_EPOCHS,
+                part: Part::Whole,
                 ..self.scope
             },
         };
