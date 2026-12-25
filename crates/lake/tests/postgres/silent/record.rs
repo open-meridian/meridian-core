@@ -111,6 +111,32 @@ fn a_record_that_never_answers_refuses_a_read_in_time_and_holds_no_other() {
     assert_eq!(none.expect("the record answers"), [""; 0]);
 }
 
+/// What a read is marked at is the heads of every dataset it may choose
+/// from. Those the map lacks were each looked for in the record, a session
+/// each, and once more with their heads: they are looked for together,
+/// once. The record silent, that one look refuses them and no other.
+#[test]
+fn the_heads_of_datasets_never_written_cost_one_look_at_the_record() {
+    let (a, record, _mover, seated) = moved_away("lake-record-once");
+    let record = Record::behind(&record);
+    let reader = reader(&a, record.open.clone(), &seated);
+    let written = std::slice::from_ref(&a.dataset);
+    let head = reader.heads_apart(written).0;
+    assert!(head.contains_key(&a.dataset), "{head:?}");
+    let never: Vec<String> = (0..5).map(|n| format!("lake-never-{n}")).collect();
+    let of = [written, &never[..]].concat();
+    let before = record.opened();
+    assert_eq!(reader.heads_apart(&of), (head.clone(), BTreeMap::new()));
+    assert_eq!(record.opened() - before, 1, "sessions of the record");
+    record.hangs_after(0);
+    let (heads, unread) = reader.heads_apart(&of);
+    assert_eq!(heads, head, "the map holds it");
+    assert_eq!(unread.keys().cloned().collect::<Vec<_>>(), never);
+    let silent = |why: &String| why.contains(CONTROL_SILENT);
+    assert!(unread.values().all(silent), "{unread:?}");
+    assert_eq!(record.opened() - before, 2, "sessions of the record");
+}
+
 /// A split asks the record for its range's row, and a write for a split its
 /// writer still owes there: a record that never answers refuses the first
 /// in time, nothing split, and holds the second no longer, the split owed.

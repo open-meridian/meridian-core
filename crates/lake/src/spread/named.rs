@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use meridian_changes::assignment::Assigned;
 
-use super::{Answered, Routed, Spread};
+use super::{owners, Answered, Routed, Spread};
 use crate::postgres::{PostgresStore, Standing};
 use crate::row::{DataType, Observation};
 use crate::store::{Result, Store, StoreError};
@@ -299,6 +299,17 @@ impl Spread {
     ///
     /// With no record wired, every database's: nothing names one.
     pub(super) fn heads_where_named(&self, datasets: &[String]) -> Result<BTreeMap<String, u64>> {
+        self.heads_named_in(None, datasets)
+    }
+
+    /// [`Self::heads_where_named`], the first look by the map `held` where
+    /// the caller has one: the record is not asked again for a dataset that
+    /// map lacks.
+    fn heads_named_in(
+        &self,
+        held: Option<&owners::Items>,
+        datasets: &[String],
+    ) -> Result<BTreeMap<String, u64>> {
         if self.stores.len() == 1 {
             return self.own().heads_of(datasets);
         }
@@ -321,7 +332,10 @@ impl Spread {
             // The second pass's alone: what a stale map's database said is
             // not where the item is (DL 2026-12-25 03:56, 3).
             let mut read: BTreeMap<String, u64> = BTreeMap::new();
-            let routed = self.routed_by_record(&open, &named, fresh)?;
+            let routed = match held.filter(|_| !fresh) {
+                Some(held) => self.routed_in(held, &named)?,
+                None => self.routed_by_record(&open, &named, fresh)?,
+            };
             let mut databases: BTreeMap<u32, Vec<String>> = BTreeMap::new();
             for (dataset, among) in &routed.followed {
                 for d in among {
@@ -352,44 +366,65 @@ impl Spread {
         Ok(heads)
     }
 
+    /// The record's map as a read of `datasets` goes by it: as held, or
+    /// followed to the record's last change where it was never read, where
+    /// `fresh`, or where any of `datasets` has no item in it (a miss: placed
+    /// since the map was read, or never), all those together in one look. A
+    /// record that does not answer refuses, naming the control database
+    /// (T12); the map held is kept.
+    pub(super) fn map_of(
+        &self,
+        open: &Arc<crate::partition_moves::OpenRecord>,
+        datasets: &[String],
+        fresh: bool,
+    ) -> Result<Arc<owners::Items>> {
+        let has = |held: &Arc<owners::Items>| !fresh && datasets.iter().all(|of| held.holds(of));
+        match self.owners.held().filter(has) {
+            Some(held) => Ok(held),
+            None => self.owners.follow(open),
+        }
+    }
+
     /// [`Self::heads_where_named`] of the datasets the record names in the
-    /// same databases, together: one database silent, or a dataset the map
-    /// lacks while the record is, leaves out what it is asked of alone. Each
-    /// is waited for once.
+    /// same databases, together: one database silent, or the datasets the
+    /// map lacks while the record is, leave out what is asked of them alone.
+    /// Each is waited for once, and the record looked at once at most,
+    /// however many datasets the map lacks.
     pub(super) fn heads_by_database(
         &self,
         datasets: &[String],
     ) -> (BTreeMap<String, u64>, BTreeMap<String, String>) {
         let (mut heads, mut unread) = (BTreeMap::new(), BTreeMap::new());
         let mut together: BTreeMap<Vec<u32>, Vec<String>> = BTreeMap::new();
-        let mut silent: Option<String> = None;
+        let control = |dataset: &String| dataset == meridian_changes::CONTROL;
         let open = self.own().record_open().filter(|_| self.stores.len() > 1);
+        let mut silent: Option<String> = None;
+        let map = open.map(|open| {
+            let named: Vec<String> = datasets.iter().filter(|d| !control(d)).cloned().collect();
+            self.map_of(&open, &named, false).unwrap_or_else(|failed| {
+                silent = Some(failed.to_string());
+                self.owners.held().unwrap_or_default()
+            })
+        });
         for dataset in datasets {
-            let one = std::slice::from_ref(dataset);
-            let among = match &open {
-                None => Ok(Vec::new()),
-                Some(_) if dataset == meridian_changes::CONTROL => Ok(Vec::new()),
-                // The map lacks it, and the record did not answer for another.
-                Some(_) if silent.is_some() && !self.owners.holds(dataset) => {
-                    Err(silent.clone().unwrap_or_default())
-                }
-                Some(open) => self
-                    .routed_by_record(open, one, false)
+            let among = match (&map, &silent) {
+                (None, _) => Ok(Vec::new()),
+                (Some(_), _) if control(dataset) => Ok(Vec::new()),
+                (Some(map), Some(silent)) if !map.holds(dataset) => Err(silent.clone()),
+                (Some(map), _) => self
+                    .routed_in(map, std::slice::from_ref(dataset))
                     .map(|routed| routed.followed.into_values().flatten().collect())
                     .map_err(|failed| failed.to_string()),
             };
             match among {
                 Ok(among) => together.entry(among).or_default().push(dataset.clone()),
                 Err(failed) => {
-                    if failed.contains(meridian_changes::seat::CONTROL_SILENT) {
-                        silent = Some(failed.clone());
-                    }
                     unread.insert(dataset.clone(), failed);
                 }
             }
         }
         for of in together.into_values() {
-            match self.heads_where_named(&of) {
+            match self.heads_named_in(map.as_deref(), &of) {
                 Ok(held) => heads.extend(held),
                 Err(failed) => {
                     let failed = failed.to_string();

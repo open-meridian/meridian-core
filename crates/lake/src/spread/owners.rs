@@ -33,6 +33,11 @@ impl Items {
             .collect()
     }
 
+    /// Whether it has one of `dataset`'s.
+    pub(super) fn holds(&self, dataset: &str) -> bool {
+        !self.of(dataset).is_empty()
+    }
+
     pub(super) fn iter(&self) -> impl Iterator<Item = (&String, &Assigned)> {
         self.0.iter()
     }
@@ -68,12 +73,6 @@ impl Owners {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
-    }
-
-    /// Whether the items as last followed have one of `dataset`'s.
-    pub(super) fn holds(&self, dataset: &str) -> bool {
-        self.held()
-            .is_some_and(|items| !items.of(dataset).is_empty())
     }
 
     /// The items as of the record's last change when this was asked, or

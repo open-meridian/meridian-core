@@ -895,7 +895,7 @@ impl Spread {
                 Err(crossed) => {
                     if !fresh {
                         // For the next ask: refused, it is not read again.
-                        let _ = self.owner_map(open, datasets, true);
+                        let _ = self.map_of(open, datasets, true);
                     }
                     // Lowered past its group, asking again does not help.
                     return Err(answered.raised_past(&routed).unwrap_or(crossed));
@@ -916,20 +916,26 @@ impl Spread {
         datasets: &[String],
         fresh: bool,
     ) -> Result<Routed> {
+        let items = self.map_of(open, datasets, fresh)?;
+        self.routed_in(&items, datasets)
+    }
+
+    /// [`Self::routed_by_record`], by the map `items`.
+    fn routed_in(&self, items: &owners::Items, datasets: &[String]) -> Result<Routed> {
         let mut routed = Routed::default();
-        for (dataset, items) in self.owner_map(open, datasets, fresh)? {
+        for dataset in datasets {
             let mut databases = std::collections::BTreeSet::new();
-            for (item, assigned) in items {
+            for (item, assigned) in items.of(dataset) {
                 databases.insert(self.route(&mut routed, item, &assigned)?);
             }
             if databases.is_empty() {
                 let home = meridian_changes::databases::of_group(
-                    self.groups.owner_by(&dataset, &dataset),
+                    self.groups.owner_by(dataset, dataset),
                     self.count(),
                 );
                 databases.insert(home);
             }
-            routed.followed.insert(dataset, databases);
+            routed.followed.insert(dataset.clone(), databases);
         }
         Ok(routed)
     }
@@ -966,43 +972,6 @@ impl Spread {
         }
         routed.items.insert(item, (database, assigned.token));
         Ok(database)
-    }
-
-    /// Each of `datasets`' items as the record's map holds them: listed at
-    /// the first ask, followed to the record's last change where `fresh`,
-    /// or where one of `datasets` has no item in it (a miss: placed since
-    /// the map was read, or never). A record that does not answer refuses,
-    /// naming the control database (T12); the map held is kept.
-    #[allow(clippy::type_complexity)]
-    fn owner_map(
-        &self,
-        open: &Arc<crate::partition_moves::OpenRecord>,
-        datasets: &[String],
-        fresh: bool,
-    ) -> Result<
-        Vec<(
-            String,
-            Vec<(String, meridian_changes::assignment::Assigned)>,
-        )>,
-    > {
-        let has = |held: &Arc<owners::Items>| {
-            let missed = |dataset: &String| held.of(dataset).is_empty();
-            !fresh && !datasets.iter().any(missed)
-        };
-        let items = match self.owners.held().filter(has) {
-            Some(held) => held,
-            None => self.owners.follow(open)?,
-        };
-        let mut out: Vec<(
-            String,
-            Vec<(String, meridian_changes::assignment::Assigned)>,
-        )> = Vec::new();
-        for dataset in datasets {
-            if !out.iter().any(|(held, _)| held == dataset) {
-                out.push((dataset.clone(), items.of(dataset)));
-            }
-        }
-        Ok(out)
     }
 
     /// [`Self::standing`] for a read of one dataset, by its databases.
