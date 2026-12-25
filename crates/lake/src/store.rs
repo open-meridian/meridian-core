@@ -895,6 +895,18 @@ pub struct Listed {
     pub listed_type: meridian_domain::v1::InstrumentType,
 }
 
+/// What the ranges' moves between databases say of the write-ahead stream,
+/// as one read finds it ([`Store::least_point`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LeastPoint {
+    /// The least point, or place of a group past the count that a range's
+    /// row still names; none where there is neither.
+    pub at: Option<u64>,
+    /// Every range's group, state and token in each database: another where
+    /// a range was let go or opened since.
+    pub ranges: Vec<String>,
+}
+
 pub trait Store: Send + Sync {
     /// Record a batch of one dataset whole (W10.4, W10.5): each row a new
     /// row key, a restatement, or unchanged; recorded at `now_ns`.
@@ -1276,6 +1288,14 @@ pub trait Store: Send + Sync {
         let _ = group;
         self.write_ahead_position(key)
     }
+
+    /// The least place a take-back point holds in the write-ahead stream
+    /// kept as `stream`, and how the ranges stand as it is read, over every range, writer group and database: where
+    /// a move between databases takes its target back to at an open it may
+    /// still owe (spec 6.1). None where none is kept; an error where a
+    /// database does not answer, never less than all of them. Every store
+    /// says its own, as [`Store::read_owners_again`].
+    fn least_point(&self, stream: &str) -> Result<LeastPoint>;
 
     /// Whether a range of `dataset` is between two databases (step 3d;
     /// sections 6.4 and 6.8): a move's switch has let it go where it was,

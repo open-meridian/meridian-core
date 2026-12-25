@@ -418,3 +418,49 @@ fn a_raise_that_landed_unheard_is_taken_again_on_another_identity() {
         "each take raised once"
     );
 }
+
+/// M2 4.6: a take held in every database, raised here by a look before its
+/// own takeover reaches this one, and the database then on another identity:
+/// the seat is taken again, and the same take is never raised on both.
+/// Before, the takeover raised it a second time.
+#[test]
+fn a_take_a_look_raised_is_not_raised_again_by_its_takeover() {
+    let component = "lake-raise-test-looked";
+    let (a, record, _, store, own) = serving("lake_raise_looked", component);
+    let was = store.epoch();
+    let held = take_items_of(&record, 1, "lake-1");
+    let takes = counted_retakes(component, &record);
+    store.hold_taken(&held);
+    let looked = store.follow_timeline();
+    assert!(matches!(looked, Ok(Timeline::First)), "{looked:?}");
+    store.known_by("another/00000001");
+    let epoch = store.take_over(&held).expect("taken again, and raised");
+    assert_eq!(
+        takes.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "not the same take raised"
+    );
+    let token = held.token.expect("a token").epoch;
+    assert_eq!((epoch, store.epoch()), (token + 1, token + 1));
+    assert_eq!(raised_above(&a.urls[1], was), [token, token + 1]);
+    written(&*store, &own, "after").expect("raised, and written");
+    // Its takeover asked for once more finds it raised.
+    assert_eq!(store.take_over(&held).ok(), Some(epoch));
+    assert_eq!(takes.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// The same with another member's take raised over it since: the takeover is
+/// refused as fenced, not answered with the take a look raised.
+#[test]
+fn a_take_a_look_raised_is_refused_once_another_members_is_raised() {
+    let component = "lake-raise-test-looked-other";
+    let (a, record, _, store, _) = serving("lake_raise_looked_other", component);
+    let held = take_items_of(&record, 1, "lake-1");
+    store.hold_taken(&held);
+    store.follow_timeline().expect("raised by the look");
+    another_members(&a, &record)
+        .take_over(&take_items_of(&record, 1, "lake-2"))
+        .expect("the next member's");
+    let refused = store.take_over(&held).expect_err("passed").to_string();
+    assert!(refused.contains(meridian_changes::FENCED), "{refused}");
+}

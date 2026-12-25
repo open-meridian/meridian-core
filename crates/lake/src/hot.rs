@@ -980,6 +980,10 @@ impl Store for HotStore {
         self.inner.group_position(key, group)
     }
 
+    fn least_point(&self, stream: &str) -> Result<crate::store::LeastPoint> {
+        self.inner.least_point(stream)
+    }
+
     fn write_ahead_part(
         &self,
         key: &str,

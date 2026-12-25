@@ -4376,7 +4376,7 @@ fn a_held_answer_is_counted_at_what_it_holds() {
 fn isolated(tag: &str) -> (Scratch, PostgresStore) {
     clocked();
     let schema = unique(tag).replace(['-', ':'], "_").to_lowercase();
-    let url = own_schema(&schema);
+    let url = moves::raised::made(0, own_schema(&schema));
     let store = PostgresStore::connect(&url, 2).expect("could not reach the test database");
     store
         .migrate(&SystemClock)
@@ -6818,7 +6818,7 @@ fn databases(count: usize) -> Vec<Scratch> {
                 .unwrap()
                 .migrate(&SystemClock)
                 .unwrap();
-            made
+            moves::raised::made(d, made)
         })
         .collect()
 }
@@ -11307,7 +11307,7 @@ async fn a_target_taken_back_from_its_first_write_counts_no_run_before_the_strea
 /// The review of item 191's finding 4: a range's switch between databases
 /// stopped between its two rows keeps, beside the source's pointer, the
 /// place its target takes the range's rows from -- the source's -- under
-/// the target's key: group 0's place, with group 1 never committed.
+/// the range's own key: group 0's place, with group 1 never committed.
 fn a_switch_stopped_beside_a_pointer(tag: &str) -> Across {
     use meridian_changes::moves::points;
     use meridian_lake::partition_moves::Asked;
@@ -11341,14 +11341,16 @@ fn a_switch_stopped_beside_a_pointer(tag: &str) -> Across {
     assert!(mover.begin(&lower));
     let _ = mover.run(&lower, 1, &Asked::default());
     points::disarm("lake.switch.between", &lower);
-    // The point kept beside the source's pointer, in database 0.
+    // The point kept beside the source's pointer, in database 0: the
+    // range's own row, and nothing where the target's place would be.
+    let place = |key: &str| a.zeros[0].write_ahead_position(key).unwrap();
+    let key = group_key(STREAM, 1);
     assert_eq!(
-        a.zeros[0]
-            .write_ahead_position(&group_key(STREAM, 1))
-            .unwrap(),
+        place(&format!("{key} takes back {lower}")),
         Some(source),
         "the point kept beside the pointer"
     );
+    assert_eq!(place(&key), None, "the point kept as the group's place");
     a
 }
 

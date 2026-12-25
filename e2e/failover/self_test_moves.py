@@ -14,6 +14,27 @@ from stand_ins import Checks  # noqa: E402  (first: it puts the harness on the p
 import run  # noqa: E402
 
 
+class ATakeBackPointIsNoGroupsPlace(unittest.TestCase):
+    """`lake_write_ahead` holds two kinds of row in one table: a writer
+    group's place, and the point a move between databases left for its
+    target's open (the lake's `take_back.rs`)."""
+
+    KEY = "LAKE_WRITE_AHEAD.1798084038345680000"
+    SAID = (f"{KEY}|40\n"
+            f"{KEY}.group-1|38\n"
+            f"{KEY} takes back coinbase-1:trades|7\n"
+            f"{KEY}.group-1 takes back coinbase-1:trades.v1|12\n"
+            f"{KEY}.group-1 takes back kraken-1:trades|-1\n")
+
+    def test_the_places_are_the_groups_alone(self):
+        with mock.patch.object(run, "psql", lambda sql, **given: self.SAID):
+            self.assertEqual(run.write_ahead_places(), {"1798084038345680000": 38})
+
+    def test_the_points_are_named_apart_and_one_that_takes_nothing_back_is_none(self):
+        with mock.patch.object(run, "psql", lambda sql, **given: self.SAID):
+            self.assertEqual(run.write_ahead_points(), {"1798084038345680000": 7})
+
+
 class TakeoversAreOrderedByWhatTheirStampsShow(unittest.TestCase):
     """PR CI 49168594006, reconfigure, the second move to ha: the ha
     member won its lease while the database was still switching, and its

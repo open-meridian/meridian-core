@@ -5,14 +5,38 @@
 
 use super::*;
 
+#[path = "closes/absent.rs"]
+mod absent;
+#[path = "closes/as_read.rs"]
+mod as_read;
+#[path = "closes/back_open.rs"]
+mod back_open;
+#[path = "closes/counts.rs"]
+mod counts;
+#[path = "closes/elsewhere.rs"]
+mod elsewhere;
 #[path = "closes/forgets.rs"]
 mod forgets;
+#[path = "closes/holds.rs"]
+mod holds;
+#[path = "closes/looks.rs"]
+mod looks;
 #[path = "closes/lower.rs"]
 mod lower;
+#[path = "closes/mark.rs"]
+mod mark;
 #[path = "closes/reopens.rs"]
 mod reopens;
+#[path = "closes/strays.rs"]
+mod strays;
+#[path = "closes/takes.rs"]
+mod takes;
 #[path = "closes/unheld.rs"]
 mod unheld;
+#[path = "closes/unrecorded.rs"]
+mod unrecorded;
+#[path = "closes/writers_open.rs"]
+mod writers_open;
 
 /// A session on `url` that may take entries out, as a failover that lost
 /// them would.
@@ -320,7 +344,8 @@ pub(super) struct MovedAcross {
     closed: u64,
 }
 
-pub(super) fn moved_across(tag: &str, databases: usize) -> MovedAcross {
+/// The same partition before that move.
+fn written_in_the_first(tag: &str, databases: usize) -> MovedAcross {
     let (urls, stores, record) = seated_databases(tag, databases);
     for store in &stores {
         store.link_databases(&stores);
@@ -330,14 +355,6 @@ pub(super) fn moved_across(tag: &str, databases: usize) -> MovedAcross {
     for _ in 0..2 {
         super::super::seats::act_once(stores[0].as_ref(), &account).expect("written");
     }
-    let mover = mover_over(
-        stores.clone(),
-        stores[0].groups(),
-        &record,
-        mover_of(&record),
-    );
-    let ran = mover.run(&partition, 1, &Asked::default());
-    assert!(matches!(ran, Ok(Ended::Moved(_))), "{ran:?}");
     let closed = stores[0].tip(&partition).unwrap().expect("a head").head;
     MovedAcross {
         urls,
@@ -347,6 +364,29 @@ pub(super) fn moved_across(tag: &str, databases: usize) -> MovedAcross {
         account,
         closed,
     }
+}
+
+pub(super) fn moved_across(tag: &str, databases: usize) -> MovedAcross {
+    let moved = written_in_the_first(tag, databases);
+    let mover = mover_over(
+        moved.stores.clone(),
+        moved.stores[0].groups(),
+        &moved.record,
+        mover_of(&moved.record),
+    );
+    let ran = mover.run(&moved.partition, 1, &Asked::default());
+    assert!(matches!(ran, Ok(Ended::Moved(_))), "{ran:?}");
+    moved
+}
+
+/// A mover over the databases of `moved`, group 0's seat taken by `holder`.
+fn mover_by(moved: &MovedAcross, holder: &str) -> Mover {
+    mover_over(
+        moved.stores.clone(),
+        moved.stores[0].groups(),
+        &moved.record,
+        taken_by(&moved.record, holder),
+    )
 }
 
 impl MovedAcross {
@@ -401,6 +441,25 @@ impl MovedAcross {
                 "UPDATE book_partition_head SET sequence = 0, last_digest = NULL, state = 'open'
                   WHERE partition = $1",
                 &[&self.partition],
+            )
+            .unwrap();
+    }
+
+    /// Database `d` holds its entries and a head let go at its close too.
+    fn also_let_go_in(&self, d: usize) {
+        self.stores[d]
+            .copy_partition_from(&self.stores[0], &self.partition, 0)
+            .unwrap();
+        let source = self.stores[0].tip(&self.partition).unwrap().expect("one");
+        losing(&self.urls[d])
+            .execute(
+                "INSERT INTO book_partition_head (partition, sequence, epoch, origin, writer_group,
+                                                  state, last_digest)
+                 VALUES ($1, $2, 0, 'a test', 1, 'let-go', $3)
+                 ON CONFLICT (partition) DO UPDATE SET sequence = EXCLUDED.sequence,
+                    state = EXCLUDED.state, last_digest = EXCLUDED.last_digest,
+                    writer_group = EXCLUDED.writer_group",
+                &[&self.partition, &(self.closed as i64), &source.head_digest],
             )
             .unwrap();
     }
@@ -487,7 +546,8 @@ fn a_copy_is_made_again_from_a_source_whose_let_go_was_lost_too() {
     moved.accounts_lost();
     losing(&moved.urls[0])
         .execute(
-            "UPDATE book_partition_head SET writer_group = 0, state = 'open' WHERE partition = $1",
+            "UPDATE book_partition_head SET writer_group = 0, state = 'open', generation = 1
+              WHERE partition = $1",
             &[&moved.partition],
         )
         .unwrap();
@@ -500,25 +560,7 @@ fn a_copy_is_made_again_from_a_source_whose_let_go_was_lost_too() {
 #[test]
 fn a_copy_with_two_databases_at_its_close_is_not_made_again_and_both_are_named() {
     let moved = moved_across("bor_close_two_sources", 3);
-    moved.stores[2]
-        .copy_partition_from(&moved.stores[0], &moved.partition, 0)
-        .unwrap();
-    let source = moved.stores[0].tip(&moved.partition).unwrap().expect("one");
-    losing(&moved.urls[2])
-        .execute(
-            "INSERT INTO book_partition_head (partition, sequence, epoch, origin, writer_group,
-                                              state, last_digest)
-             VALUES ($1, $2, 0, 'a test', 1, 'let-go', $3)
-             ON CONFLICT (partition) DO UPDATE SET sequence = EXCLUDED.sequence,
-                state = EXCLUDED.state, last_digest = EXCLUDED.last_digest,
-                writer_group = EXCLUDED.writer_group",
-            &[
-                &moved.partition,
-                &(moved.closed as i64),
-                &source.head_digest,
-            ],
-        )
-        .unwrap();
+    moved.also_let_go_in(2);
     moved.accounts_lost();
     moved.sweep("bor-0-next");
     assert!(moved.accounts(1).is_empty(), "copied from one of two");
@@ -621,19 +663,32 @@ fn let_go_past_its_close(tag: &str) -> (Scratch, Scratch, String, i64) {
     (url, record, partition, past)
 }
 
-/// Its chain whole from 0, it is this database's own history: opened where
-/// it let go, at no earlier sequence.
+/// One sweep of the book in `url` alone, by group 0's next member.
+fn swept_alone(url: &Scratch, record: &Scratch) {
+    let mover = taken_by(record, "bor-0-next");
+    let stores = super::super::moved_in::members_stores(&[url], record, 0);
+    let groups = stores[0].groups();
+    mover_over(stores, groups, record, mover).finish_or_undo();
+}
+
+/// Its chain whole from 0, it is this database's own history: its writer
+/// leaves it to the mover, whose sweep opens it where it let go, at no
+/// earlier sequence.
 #[test]
-fn a_head_let_go_past_its_close_opens_where_it_let_go() {
+fn a_head_let_go_past_its_close_is_opened_where_it_let_go_by_the_sweep() {
     let (url, record, partition, past) = let_go_past_its_close("bor_close_past");
+    let was = head(&url, &partition);
     let (store, opened) =
         super::super::moved_in::open_asked_of_its_writer(&[&url], &record, &partition);
-    assert!(matches!(opened, Ok(Some(_))), "{opened:?}");
+    let refused = opened.expect_err("the mover's to open").to_string();
+    assert!(refused.contains(&partition), "{refused}");
+    assert_eq!(head(&url, &partition), was);
+    swept_alone(&url, &record);
     let tip = store.tip(&partition).unwrap().expect("a head");
     assert!(!tip.let_go && tip.head as i64 == past, "{tip:?}");
 }
 
-/// Its chain broken, it is not.
+/// Its chain broken, neither opens it.
 #[test]
 fn a_head_let_go_past_its_close_with_a_broken_chain_opens_nothing() {
     let (url, record, partition, _) = let_go_past_its_close("bor_close_past_broken");
@@ -645,10 +700,10 @@ fn a_head_let_go_past_its_close_with_a_broken_chain_opens_nothing() {
         )
         .unwrap();
     assert!(broken > 0);
-    let (store, opened) =
+    swept_alone(&url, &record);
+    let (_, opened) =
         super::super::moved_in::open_asked_of_its_writer(&[&url], &record, &partition);
     assert!(opened.is_err(), "{opened:?}");
-    assert!(store.serves(&partition).is_err(), "held unserved");
     assert_eq!(head(&url, &partition).3, "let-go");
 }
 
@@ -713,7 +768,9 @@ fn a_source_that_let_its_accounts_go_is_not_copied_from() {
     let moved = moved_across("bor_close_forgotten", 2);
     let (_, opened) = moved.open_asked();
     assert!(matches!(opened, Ok(Some(_))), "{opened:?}");
-    moved.stores[0].forget_partition(&moved.partition).unwrap();
+    moved.stores[0]
+        .forget_partition(&moved.partition, None, &|_| Ok(true))
+        .unwrap();
     let source = moved.stores[0].tip(&moved.partition).unwrap().expect("one");
     assert_eq!((source.head, source.let_go), (moved.closed, true));
     moved.accounts_lost();
@@ -819,10 +876,12 @@ fn a_head_whose_accounts_were_let_go_is_not_reopened_and_says_so() {
     let moved = moved_across("bor_close_reopen_gone", 2);
     let (_, opened) = moved.open_asked();
     assert!(matches!(opened, Ok(Some(_))), "{opened:?}");
-    moved.stores[0].forget_partition(&moved.partition).unwrap();
+    moved.stores[0]
+        .forget_partition(&moved.partition, None, &|_| Ok(true))
+        .unwrap();
     let token = now(&moved.record, &moved.partition).token;
     let words = moved.stores[0]
-        .reopen_let_go(&moved.partition, 0, token)
+        .reopen_let_go(&moved.partition, 0, token, None)
         .expect_err("reopened without its accounts")
         .to_string();
     assert!(words.contains("accounts were let go"), "{words}");
@@ -902,7 +961,9 @@ fn a_partition_closed_at_0_holds_accounts_and_is_not_copied_from_without_them() 
     );
     let (_, opened) = moved.open_asked();
     assert!(matches!(opened, Ok(Some(_))), "{opened:?}");
-    moved.stores[0].forget_partition(&moved.partition).unwrap();
+    moved.stores[0]
+        .forget_partition(&moved.partition, None, &|_| Ok(true))
+        .unwrap();
     // The whole copy lost, its head with it.
     let mut client = losing(&moved.urls[1]);
     for table in ["book_account", "book_partition_head"] {
@@ -984,7 +1045,9 @@ fn a_move_is_not_finished_to_a_copy_whose_accounts_were_let_go() {
     points::disarm("book.switch.copied", &partition);
     assert!(ran.is_err(), "its switch refused: {ran:?}");
     assert_eq!(now(&record, &partition).moving_to, Some((1, 1)));
-    stores[1].forget_partition(&partition).unwrap();
+    stores[1]
+        .forget_partition(&partition, None, &|_| Ok(true))
+        .unwrap();
     let ended = mover_over(
         stores.clone(),
         stores[0].groups(),

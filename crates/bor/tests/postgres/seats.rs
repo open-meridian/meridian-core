@@ -234,7 +234,10 @@ fn a_seated_book_writer_mints_nothing_and_an_equal_token_of_another_is_fenced() 
         41,
         "its own again"
     );
-    let refused = store
+    // Another writer's process, with a store of its own.
+    let refused = PostgresStore::connect(&url, 2)
+        .unwrap()
+        .retaking_as("bor-seat-test-mint")
         .take_over(&by("writer-b"))
         .expect_err("another writer's token at the epoch held");
     assert!(
@@ -388,6 +391,7 @@ fn with_items(epoch: u64, items: &[(&str, u64)]) -> meridian_changes::TookOver {
                         epoch: *epoch,
                     },
                     closed_sequence: None,
+                    item_epoch: None,
                 },
             })
             .collect(),
@@ -1137,6 +1141,7 @@ fn a_reopen_of_a_let_go_head_under_a_token_before_its_groups_take_is_refused_as_
             generation: 1,
             epoch: 44,
         },
+        None,
     );
     assert!(
         matches!(reopened, Err(meridian_bor::store::StoreError::Fenced(_))),

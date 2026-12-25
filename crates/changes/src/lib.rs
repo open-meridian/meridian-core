@@ -38,7 +38,9 @@ pub use meridian_domain::v1::{Change, ReadChangesReply, ReadChangesRequest};
 use prost::Message;
 
 pub mod account;
+pub mod as_read;
 pub mod assignment;
+pub mod back_open;
 pub mod busy;
 pub mod captured;
 #[cfg(feature = "scratch")]
@@ -48,6 +50,8 @@ pub mod feed;
 pub mod generation;
 pub mod group_commit;
 pub mod groups;
+#[cfg(test)]
+mod heads_written;
 pub mod integrity;
 pub mod members;
 pub mod moves;
@@ -764,10 +768,12 @@ impl Fence {
                 moving_to: None,
                 token,
                 closed_sequence: None,
+                item_epoch: None,
             };
             match by.items.iter_mut().find(|held| held.item == item) {
                 Some(held) => {
                     assigned.closed_sequence = held.assigned.closed_sequence;
+                    assigned.item_epoch = held.assigned.item_epoch;
                     held.assigned = assigned;
                 }
                 None => by.items.push(assignment::ItemToken { item, assigned }),
@@ -856,6 +862,19 @@ impl Fence {
             .lock()
             .unwrap_or_else(|held| held.into_inner());
         found > self.token()
+    }
+
+    /// Whether `by` is still to be raised in this database: above the token
+    /// held, or the one held with no raise of it made or sent here, and not
+    /// passed by a later take of this member's own ([`Fence::passed`]). Read
+    /// with no look beside it ([`timeline::Watch::alone`]), and held so until
+    /// its raise ends: one token is never raised twice (M2 4.6).
+    pub fn unraised(&self, by: &TookOver) -> bool {
+        let held = self.held().clone();
+        let nowhere = held.good_on.is_none() && held.sent_on.is_none();
+        by.token
+            .is_none_or(|token| held.token < token || (held.token == token && nowhere))
+            && !self.passed()
     }
 
     /// The seat's token and the identity it was made good on here, for a
@@ -1265,6 +1284,12 @@ pub struct Fenced {
 
 /// The words a fenced commit is refused with, everywhere.
 pub const FENCED: &str = "fenced: this writer's epoch is no longer the partition's";
+
+/// Why a take is refused where a look finds another writer's raise above it,
+/// at epoch `above`.
+pub fn passed_by(above: u64) -> String {
+    format!("{FENCED}: another writer took it over at epoch {above}")
+}
 
 /// The words a commit is refused with once its writer was told to stop.
 pub const STOPPED: &str = "this writer was told to stop and commits nothing more";

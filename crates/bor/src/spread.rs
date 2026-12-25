@@ -850,8 +850,9 @@ impl Store for Spread {
             return Ok(());
         };
         for (d, store) in self.stores.iter().enumerate() {
-            if d != at && store.account_row(account_id)?.is_some() {
-                let gone = store.forget_moved_out(account_id)?;
+            let left = store.account_row(account_id)?.filter(|_| d != at);
+            if let Some(partition) = left {
+                let gone = store.forget_moved_out(account_id, &partition)?;
                 tracing::info!(
                     account_id,
                     database = d,

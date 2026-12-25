@@ -922,6 +922,7 @@ fn held_in(dataset: &str, database: u32, closed: Option<u64>) -> assignment::Ite
                 epoch: 2,
             },
             closed_sequence: closed,
+            item_epoch: None,
         },
     }
 }

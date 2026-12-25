@@ -6,6 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 description = "The deployment's one clock: the trait every component reads time through, and its implementations"
 
-# Nothing. Every component depends on this, so it depends on nothing of
-# theirs and nothing of anybody else's.
+# Nothing of a component's. Every component depends on this, so it depends
+# on nothing of theirs.
 [dependencies]
+# A deadline is counted on the runtime's timer.
+tokio.workspace = true

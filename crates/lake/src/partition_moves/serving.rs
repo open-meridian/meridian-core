@@ -13,8 +13,10 @@ impl Mover {
         // Each move the record holds `moving` that no mover is under way of
         // -- its mover stopped, or its abort not made -- finished or undone
         // from the record first (M2 4.2, Crashes).
-        let mut ended = self.finish_or_undo();
-        let mut seen = BTreeSet::new();
+        let (mut ended, held) = self.finished_or_held();
+        // A range left as it is just now, held or not read, is not moved by
+        // the count in the same sweep.
+        let mut seen = held;
         for store in &self.stores {
             let ranges = match store.ranges() {
                 Ok(ranges) => ranges,
@@ -127,7 +129,7 @@ impl Mover {
     /// database: else a range is left to a later sweep -- the count raised,
     /// its writer not started -- never moved under an epoch no takeover
     /// recorded (the book's CI 43820357549).
-    fn target_ready(&self, partition: &str, target: u32) -> bool {
+    pub(super) fn target_ready(&self, partition: &str, target: u32) -> bool {
         match self.database_of(target).group_ready(target) {
             Ok(true) => true,
             Ok(false) => {

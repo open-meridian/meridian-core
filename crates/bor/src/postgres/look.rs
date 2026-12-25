@@ -202,8 +202,8 @@ impl PostgresStore {
         // Read from the record before the raise. The record silent: nothing
         // raised here and nothing committed, and the next connection looks
         // again.
-        let away = match self.placed_away(&mut **conn, &by) {
-            Ok(away) => away,
+        let unanswered = match self.placed_away(&mut **conn, &by) {
+            Ok(unanswered) => unanswered,
             Err(StoreError::Unavailable(why)) => {
                 self.watch.unsettled();
                 return Ok(Timeline::NotRetaken(why));
@@ -237,7 +237,7 @@ impl PostgresStore {
                 let (token, identity) = raise(
                     tx,
                     &by,
-                    &away,
+                    &unanswered,
                     self.groups,
                     self.retakes_as,
                     self.database_number(),
@@ -273,7 +273,7 @@ impl PostgresStore {
             },
         )?;
         if matches!(looked, Timeline::First | Timeline::Moved(_)) {
-            self.hold_short(&mut **conn, &by)?;
+            self.hold_short(conn, &unanswered.with(&by))?;
         }
         Ok(looked)
     }
@@ -287,20 +287,19 @@ impl PostgresStore {
     /// own is not raised: the look takes the seat again. No look runs beside it
     /// ([`meridian_changes::timeline::Watch::alone`]), which would raise the
     /// same take, or a later one, between what is read here and the raise.
-    /// Whether it is raised.
+    /// Whether it is raised; refused as fenced where another's is above it.
     pub fn raise_held(&self, by: &TookOver) -> Result<bool> {
         // The connection first: every writer waiting for a look holds one.
         let mut conn = self.pool.get().map_err(unavailable)?;
         let alone = self.watch.alone();
-        let (held, good_on) = self.fence.pair();
-        let nowhere = good_on.is_none() && self.fence.sent_on().is_none();
-        let unraised = |token| held < token || (held == token && nowhere);
-        if by.token.is_none_or(unraised) && !self.fence.passed() {
+        if self.fence.unraised(by) {
             self.fence.hold_taken(by);
             return self.take_over_on(&mut conn, by).map(|_| true);
         }
         drop(alone);
-        self.follow_on(&mut conn)?;
+        if let Timeline::NotMine(above) = self.follow_on(&mut conn)? {
+            return Err(StoreError::Unavailable(meridian_changes::passed_by(above)));
+        }
         Ok(self.fence.presented_seat().1.is_some())
     }
 
@@ -313,7 +312,7 @@ impl PostgresStore {
             self.learn_above(conn)?;
         }
         let by = &self.fence.with_learnt(by.clone(), self.groups.mine());
-        let away = self.placed_away(&mut **conn, by)?;
+        let unanswered = self.placed_away(&mut **conn, by)?;
         let (token, identity) = transaction::write(conn, unavailable, |tx| {
             // A deposed writer stopped mid-entry holds the head row it took.
             if self.groups.several() {
@@ -325,15 +324,15 @@ impl PostgresStore {
                     .map_err(unavailable)?;
             }
             let here = self.database_number();
-            let raised =
-                raise(tx, by, &away, self.groups, self.retakes_as, here).map_err(unavailable)?;
+            let raised = raise(tx, by, &unanswered, self.groups, self.retakes_as, here)
+                .map_err(unavailable)?;
             self.fence.raise_sent(raised.0, &raised.1);
             Ok(raised)
         })?;
         // With the identity it was made good on, and a token per item, as
         // the record answered them (M2 2.3, 4.6).
         self.fence.adopt_raised(by, token, identity);
-        self.hold_short(&mut **conn, by)?;
+        self.hold_short(conn, &unanswered.with(by))?;
         Ok(token.epoch)
     }
 

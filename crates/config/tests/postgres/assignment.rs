@@ -81,6 +81,7 @@ fn an_items_token_is_the_greater_of_its_epoch_and_its_seats_under_the_generation
             moving_to: None,
             token: token(9),
             closed_sequence: None,
+            item_epoch: Some(5),
         }),
         "the seat's epoch is the greater"
     );
@@ -723,6 +724,7 @@ fn a_move_is_intended_switched_or_aborted_by_the_movers_compare_and_sets() {
             moving_to: None,
             token: switched,
             closed_sequence: Some(7),
+            item_epoch: Some(switched.epoch),
         })
     );
 
@@ -1058,6 +1060,8 @@ fn an_item_is_assigned_once_and_a_second_assignment_is_refused() {
             moving_to: None,
             token,
             closed_sequence: None,
+            // Its first assignment mints none: the token is the seat's.
+            item_epoch: Some(0),
         })
     );
     for (writer_group, database, by) in [(1, 1, &one), (0, 0, &mover)] {

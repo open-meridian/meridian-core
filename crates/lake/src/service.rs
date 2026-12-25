@@ -2925,6 +2925,12 @@ impl Lake {
         self.store.group_position(key, group)
     }
 
+    /// The least place a range's open may still take its writer group back
+    /// to in the stream kept as `stream` ([`Store::least_point`]).
+    pub fn least_point(&self, stream: &str) -> crate::store::Result<crate::store::LeastPoint> {
+        self.store.least_point(stream)
+    }
+
     /// Whether a range of `dataset` is between two databases, let go by a
     /// move's switch and not yet opened (step 3d; sections 6.4 and 6.8).
     pub fn range_between(&self, dataset: &str) -> Result<bool, crate::store::StoreError> {

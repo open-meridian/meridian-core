@@ -476,7 +476,7 @@ fn read_back_with_a_take_since(tag: &str, since: &str) -> meridian_changes::seat
              RETURNS TABLE (watermark bigint, seat_epoch bigint, item text,
                  writer_group integer, database integer, state text, target_group integer,
                  target_database integer, generation integer, epoch bigint,
-                 closed_sequence bigint) LANGUAGE plpgsql AS $$
+                 closed_sequence bigint, item_epoch bigint) LANGUAGE plpgsql AS $$
              DECLARE held record;
              BEGIN
                  SELECT * INTO held FROM {schema}.ownership_seat_now(s, g);

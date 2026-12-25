@@ -6,7 +6,7 @@ use super::*;
 
 /// Three databases; the partition, its account placed and nothing written,
 /// moved from database 0 and open in database 1.
-fn moved_at_zero(tag: &str) -> MovedAcross {
+pub(super) fn moved_at_zero(tag: &str) -> MovedAcross {
     let (urls, stores, record) = seated_databases(tag, 3);
     for store in &stores {
         store.link_databases(&stores);
@@ -39,10 +39,8 @@ fn moved_at_zero(tag: &str) -> MovedAcross {
     moved
 }
 
-/// Database 1's copy lost whole: its accounts, and its head open at 0 and at
-/// epoch 0. Set by hand: databases are made with their heads at the control
-/// head's epoch, 1 or more, and a copy lost to one of those is not found by
-/// the epoch. These tests show nothing of it.
+/// Database 1's copy lost whole: its accounts, and its head as the database
+/// was made with it, open at 0 at the control head's epoch.
 fn copy_lost(moved: &MovedAcross) {
     let mut client = losing(&moved.urls[1]);
     client
@@ -54,7 +52,8 @@ fn copy_lost(moved: &MovedAcross) {
     client
         .execute(
             "UPDATE book_partition_head
-                SET state = 'open', sequence = 0, epoch = 0, last_digest = NULL, writer_group = 0
+                SET state = 'open', sequence = 0, epoch = 1, last_digest = NULL, writer_group = 0,
+                    copy_whole = false
               WHERE partition = $1",
             &[&moved.partition],
         )
@@ -70,7 +69,7 @@ fn opened_nowhere(moved: &MovedAcross) {
         moved.stores[1].tip(&moved.partition)
     );
     let tip = moved.stores[1].tip(&moved.partition).unwrap();
-    assert_eq!(tip.map(|tip| tip.epoch), Some(0), "opened or raised");
+    assert_eq!(tip.map(|tip| tip.epoch), Some(1), "opened or raised");
 }
 
 /// The source's accounts kept: copied again from it, and opened with them.
@@ -103,7 +102,9 @@ fn a_partition_closed_at_0_is_never_copied_from_an_open_head_that_places_no_acco
             &[&moved.partition],
         )
         .unwrap();
-    moved.stores[0].forget_partition(&moved.partition).unwrap();
+    moved.stores[0]
+        .forget_partition(&moved.partition, None, &|_| Ok(true))
+        .unwrap();
     copy_lost(&moved);
     moved.sweep("bor-0-next");
     opened_nowhere(&moved);
@@ -126,7 +127,7 @@ fn a_take_raises_no_head_its_groups_move_never_opened() {
     let store = moved.targets_store();
     store.take_over(&by).expect("raised");
     let tip = store.tip(&moved.partition).unwrap().expect("a head");
-    assert_eq!(tip.epoch, 0, "raised: {tip:?}");
+    assert_eq!(tip.epoch, 1, "raised: {tip:?}");
     let words = store.serves(&moved.partition).expect_err("held unserved");
     assert!(words.contains(&moved.partition), "{words}");
 }
@@ -137,7 +138,9 @@ fn a_take_raises_no_head_its_groups_move_never_opened() {
 #[test]
 fn a_partition_closed_at_0_is_never_copied_from_a_database_that_never_held_it() {
     let moved = moved_at_zero("bor_unheld_gone");
-    moved.stores[0].forget_partition(&moved.partition).unwrap();
+    moved.stores[0]
+        .forget_partition(&moved.partition, None, &|_| Ok(true))
+        .unwrap();
     copy_lost(&moved);
     moved.sweep("bor-0-next");
     opened_nowhere(&moved);
@@ -151,6 +154,26 @@ fn a_partition_closed_at_0_is_never_copied_from_a_database_that_never_held_it() 
     ] {
         assert!(words.contains(said), "{said} not said: {words}");
     }
+}
+
+/// A restore's stamp leaves every head at epoch 0, its state unchanged: a
+/// partition whole at a close of 0 is raised by the next take and served.
+#[test]
+fn a_take_raises_a_partition_closed_at_0_that_a_restore_stamped() {
+    let moved = moved_at_zero("bor_unheld_restored");
+    losing(&moved.urls[1])
+        .execute(
+            "UPDATE book_partition_head SET epoch = 0 WHERE partition = $1",
+            &[&moved.partition],
+        )
+        .unwrap();
+    let by = super::super::super::moved_in::take_of(&moved.record, 1, "bor-1-again");
+    let store = moved.targets_store();
+    store.take_over(&by).expect("raised");
+    store.serves(&moved.partition).expect("served");
+    assert!(moved.accounts(1).contains(&moved.account));
+    let tip = store.tip(&moved.partition).unwrap().expect("a head");
+    assert!(tip.epoch > 0, "not raised: {tip:?}");
 }
 
 /// A partition moved with an entry, and its head in database 1 at epoch 0

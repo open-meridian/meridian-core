@@ -1467,6 +1467,7 @@ from self_test_moves import (  # noqa: E402,F401
     ALogCorruptedOnPurposeIsLeftOutAlone,
     AMoveBetweenDatabasesIsReadInBoth,
     AMovesCloseIsWhatItsMembersSaid,
+    ATakeBackPointIsNoGroupsPlace,
     TakeoversAreOrderedByWhatTheirStampsShow,
     TheLakesAssignmentIsRecordedAtItsWritersSweep,
     TheLakesGroupOneHoldsARangeUnderItsToken,

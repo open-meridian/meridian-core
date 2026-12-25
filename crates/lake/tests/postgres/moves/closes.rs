@@ -6,16 +6,40 @@
 use super::*;
 use meridian_changes::moves::points;
 
+#[path = "closes/age_bound.rs"]
+mod age_bound;
+#[path = "closes/as_read.rs"]
+mod as_read;
+#[path = "closes/back_open.rs"]
+mod back_open;
 #[path = "closes/begun.rs"]
 mod begun;
+#[path = "closes/changed_counts.rs"]
+mod changed_counts;
 #[path = "closes/deposed.rs"]
 mod deposed;
+#[path = "closes/elsewhere.rs"]
+mod elsewhere;
+#[path = "closes/looks.rs"]
+mod looks;
 #[path = "closes/lower.rs"]
 mod lower;
+#[path = "closes/onward.rs"]
+mod onward;
+#[path = "closes/source_token.rs"]
+mod source_token;
+#[path = "closes/strays.rs"]
+mod strays;
 #[path = "closes/taken_back.rs"]
 mod taken_back;
 #[path = "closes/unheld.rs"]
 mod unheld;
+#[path = "closes/unrecorded.rs"]
+mod unrecorded;
+#[path = "closes/waits.rs"]
+mod waits;
+#[path = "closes/written_past.rs"]
+mod written_past;
 
 pub(super) fn session(url: &str) -> postgres::Client {
     postgres::Client::connect(url, postgres::NoTls).unwrap()
@@ -196,10 +220,20 @@ fn a_range_back_open_at_an_older_sequence_than_the_records_close_is_not_raised()
 /// ([`meridian_changes::seat::retake_through`]), and one that holds the
 /// [`Scratch`] keeps its schema with it.
 pub(super) fn take_items_of(record: &str, group: u32, holder: &str) -> meridian_changes::TookOver {
+    take_items_among(record, group, holder, 2)
+}
+
+/// [`take_items_of`], the lake's writer groups `writer_groups` in all.
+fn take_items_among(
+    record: &str,
+    group: u32,
+    holder: &str,
+    writer_groups: u32,
+) -> meridian_changes::TookOver {
     let seat = Seat {
         store: "lake".into(),
         writer_group: group,
-        writer_groups: 2,
+        writer_groups,
     };
     let open =
         || postgres::Client::connect(record, postgres::NoTls).map_err(|failed| failed.to_string());
@@ -397,10 +431,9 @@ pub(super) fn row_gone(url: &str, partition: &str) {
         .unwrap();
 }
 
-/// Copied again by one sweep and opened under the record's token, with the
-/// source's digest at its close; its group's writer, which took its seat
-/// before the sweep, writes to it with no take since.
-fn served_again(a: &Across, record: &Scratch, partition: &str, closed: i64) {
+/// Group 1's writer with its seat taken in `record`, and its take raised in
+/// database 1.
+fn group_1_seated(a: &Across, record: &Scratch) {
     let one = &a.ones[1];
     let by = take_items_of(record, 1, "lake-1");
     let seated = assignment::Mover {
@@ -409,6 +442,14 @@ fn served_again(a: &Across, record: &Scratch, partition: &str, closed: i64) {
     };
     one.places_through_record(opener(record), Arc::new(move || Some(seated.clone())));
     one.take_over(&by).expect("group 1's take raised");
+}
+
+/// Copied again by one sweep and opened under the record's token, with the
+/// source's digest at its close; its group's writer, which took its seat
+/// before the sweep, writes to it with no take since.
+fn served_again(a: &Across, record: &Scratch, partition: &str, closed: i64) {
+    let one = &a.ones[1];
+    group_1_seated(a, record);
     sweep(a, record);
     let source = a.zeros[0].range_tip(partition).unwrap().expect("a row");
     let target = a.zeros[1].range_tip(partition).unwrap().expect("a row");
@@ -476,7 +517,8 @@ fn a_copy_is_made_again_from_a_source_whose_let_go_was_lost_too() {
     no_stream(&a);
     session(&a.urls[0])
         .execute(
-            "UPDATE lake_partition SET writer_group = 0, state = 'open' WHERE dataset = $1",
+            "UPDATE lake_partition SET writer_group = 0, state = 'open', generation = 1
+              WHERE dataset = $1",
             &[&partition],
         )
         .unwrap();
@@ -553,7 +595,7 @@ fn a_copy_with_two_databases_at_its_close_is_not_made_again_and_both_are_named()
     let source = zeros[2].range_tip(&dataset).unwrap().expect("a row");
     zeros[1].copy_range_from(&zeros[2], &dataset, 0).unwrap();
     zeros[1]
-        .point_moved_in(&zeros[2], &dataset, source.head, 0)
+        .point_moved_in(&zeros[2], &dataset, source.head, 0, None)
         .unwrap();
     mover("lake-0-next").finish_or_undo();
     assert_eq!(
