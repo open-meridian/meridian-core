@@ -7,7 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use meridian_changes::token::Token;
 use postgres::Transaction;
 
-use super::{unavailable, PostgresStore};
+use super::{keep_snapshot, stamping, unavailable, PostgresStore, Replayed};
+use crate::book::Book;
 use crate::store::Result;
 
 thread_local! {
@@ -125,6 +126,16 @@ pub(super) fn sharing() -> bool {
     })
 }
 
+/// Whether a snapshot this thread's share was answered from was crossed.
+fn crossed_here() -> bool {
+    WRITTEN_HERE.with(|written| {
+        written
+            .borrow()
+            .as_ref()
+            .is_some_and(|(_, crossed)| !crossed.is_empty())
+    })
+}
+
 /// In a read's repeatable-read transaction, under [`answering_for`]: each
 /// partition of the share whose head, in this snapshot, is not open under
 /// the token it was routed by, noted as crossed (M2 section 5, rules
@@ -175,6 +186,28 @@ impl PostgresStore {
                 (row.get(0), token)
             });
         Ok(routed.stands(head))
+    }
+
+    /// A read's snapshot (v26's core; W9.10's note "when a snapshot is
+    /// taken", decided 2026-10-18): a book a read built by replaying past the
+    /// interval is kept as at its latest entry, so a quiet account -- one no
+    /// command writes to -- is not replayed whole on every read. A failure
+    /// to keep it is logged and the read answered: a snapshot is derived,
+    /// never the record.
+    ///
+    /// Kept after the read, so its transaction writes nothing: never from a
+    /// replica's, which takes no write, nor where the answer was crossed,
+    /// which is no answer.
+    pub(super) fn keep_read(&self, book: &Book, replayed: Replayed) {
+        if (replayed.entries as u64) < self.snapshot_interval || stamping() || crossed_here() {
+            return;
+        }
+        let kept = self
+            .conn()
+            .and_then(|mut conn| keep_snapshot(&mut *conn, book, replayed.last_committed_at_ns));
+        if let Err(failed) = kept {
+            tracing::warn!(account = book.account_id, %failed, "a read's snapshot was not kept");
+        }
     }
 }
 
