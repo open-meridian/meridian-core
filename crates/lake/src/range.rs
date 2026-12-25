@@ -39,6 +39,18 @@ pub fn is_of(partition: &str, dataset: &str) -> bool {
     dataset_of(partition) == dataset
 }
 
+/// Whether `partition` is one of `datasets`, or a range of one.
+pub fn is_of_any(partition: &str, datasets: &[String]) -> bool {
+    datasets.iter().any(|dataset| is_of(partition, dataset))
+}
+
+/// The datasets `partitions` are of, each once.
+pub fn datasets_of<'a>(partitions: impl IntoIterator<Item = &'a String>) -> Vec<String> {
+    let of = partitions.into_iter().map(|each| dataset_of(each));
+    let once: std::collections::BTreeSet<&str> = of.collect();
+    once.into_iter().map(str::to_string).collect()
+}
+
 /// A range's two halves at its midpoint, the lower first; none for a range
 /// of one hash value, which cannot halve.
 pub fn halves(lo: u16, hi: u16) -> Option<((u16, u16), (u16, u16))> {

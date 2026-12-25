@@ -182,6 +182,35 @@ impl ReaderStore {
         primary_answered_part();
         read(self.primary.as_ref())
     }
+
+    /// The position the read this thread answers was answered at
+    /// ([`Store::heads`] of a reader): the primary's by `primary`, or what
+    /// this member has applied of each partition `asked`.
+    fn answered_at(
+        &self,
+        primary: impl Fn(&dyn Store) -> Result<BTreeMap<String, u64>>,
+        asked: impl Fn(&str) -> bool,
+    ) -> Result<BTreeMap<String, u64>> {
+        if answering_from_primary() {
+            return primary(self.primary.as_ref());
+        }
+        let from_record = crate::hot::noted::peek().1 == "record";
+        let mut at = if answered_by_primary() || from_record {
+            primary(self.primary.as_ref())?
+        } else {
+            let mut applied = (self.applied)();
+            applied.retain(|partition, _| asked(partition));
+            applied
+        };
+        REPLICA_ANSWERED.with(|held| {
+            if let Some(replica) = held.borrow().as_ref() {
+                for (partition, sequence) in at.iter_mut() {
+                    *sequence = (*sequence).min(replica.get(partition).copied().unwrap_or(0));
+                }
+            }
+        });
+        Ok(at)
+    }
 }
 
 /// Whether the replica, at `heads`, has reached the read's `read_after`:
@@ -314,23 +343,14 @@ impl Store for ReaderStore {
     /// primary it loads from); otherwise what this member has applied. Either
     /// lowered to a read replica's where one answered part of the read.
     fn heads(&self) -> Result<BTreeMap<String, u64>> {
-        if answering_from_primary() {
-            return self.primary.heads();
-        }
-        let from_record = crate::hot::noted::peek().1 == "record";
-        let mut at = if answered_by_primary() || from_record {
-            self.primary.heads()?
-        } else {
-            (self.applied)()
-        };
-        REPLICA_ANSWERED.with(|held| {
-            if let Some(replica) = held.borrow().as_ref() {
-                for (partition, sequence) in at.iter_mut() {
-                    *sequence = (*sequence).min(replica.get(partition).copied().unwrap_or(0));
-                }
-            }
-        });
-        Ok(at)
+        self.answered_at(|store| store.heads(), |_| true)
+    }
+
+    fn heads_of(&self, datasets: &[String]) -> Result<BTreeMap<String, u64>> {
+        self.answered_at(
+            |store| store.heads_of(datasets),
+            |partition| crate::range::is_of_any(partition, datasets),
+        )
     }
 
     fn counts(&self) -> Result<BTreeMap<String, (u64, u64)>> {

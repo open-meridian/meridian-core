@@ -14,6 +14,8 @@ use meridian_changes::seat::Seat;
 use meridian_lake::spread::Spread;
 use meridian_lake::store::StoreError;
 
+#[path = "silent/heads.rs"]
+mod heads;
 #[path = "silent/passed_over.rs"]
 mod passed_over;
 #[path = "silent/sweeps.rs"]

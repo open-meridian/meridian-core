@@ -1655,6 +1655,10 @@ impl Store for Spread {
         Ok(out)
     }
 
+    fn heads_of(&self, datasets: &[String]) -> Result<BTreeMap<String, u64>> {
+        self.heads_where_named(datasets)
+    }
+
     fn counts(&self) -> Result<BTreeMap<String, (u64, u64)>> {
         // A dataset whose ranges are in several databases: each database's
         // count of the ranges read there, summed (step 3d).

@@ -2816,9 +2816,11 @@ impl Lake {
     /// again from its split.
     fn places(&self, written: &BTreeMap<String, Option<u64>>) -> Result<Watermark, String> {
         let mut heads: BTreeMap<String, u64> = BTreeMap::new();
-        if written.values().any(Option::is_none) {
-            // INTERIM(v32): the answer to a write of a dataset split into ranges reads every database's heads, so while any does not answer a write recorded is refused, UNAVAILABLE and saying so, and again each time it is sent, recorded once, but the rows of a dataset served and not kept, in one batch with it, are served again; ended by v32.2 (A2), whose answer names only the ranges written, each at its commit's own sequence and token, and closed ancestors at their close (M4 3.1 step 7)
-            heads = self.store.heads().map_err(|failed| {
+        let split = written.iter().filter(|(_, left_at)| left_at.is_none());
+        let split: Vec<String> = split.map(|(dataset, _)| dataset.clone()).collect();
+        if !split.is_empty() {
+            // INTERIM(v32): the answer to a write of a dataset split into ranges reads the heads of every database a range of it is in, so while one of them does not answer a write recorded is refused, UNAVAILABLE and saying so, and again each time it is sent, recorded once, but the rows of a dataset served and not kept, in one batch with it, are served again; ended by v32.2 (A2), whose answer names only the ranges written, each at its commit's own sequence and token, and closed ancestors at their close (M4 3.1 step 7)
+            heads = self.store.heads_of(&split).map_err(|failed| {
                 // Said here, not in the answer: the bus reads a cancelled
                 // query's words as a write refused for load.
                 tracing::warn!(%failed, "a recorded write's place was not read");
@@ -4978,7 +4980,10 @@ impl Lake {
         // watermark that retention removed.
         if let When::After(watermark) = &read.when {
             let readable = config.readable(&reader, read.data_type);
-            let heads = self.store.heads().map_err(|failed| failed.to_string())?;
+            let mut named = crate::range::datasets_of(watermark.iter().map(|(at, _)| at));
+            named.retain(|dataset| readable.contains(dataset));
+            let heads = self.store.heads_of(&named);
+            let heads = heads.map_err(|failed| failed.to_string())?;
             for (partition, sequence) in watermark {
                 // A range's dataset's (step 3d).
                 let dataset = &crate::range::dataset_of(partition).to_string();
@@ -5031,7 +5036,6 @@ impl Lake {
         drop(placed);
         noted_read(read.data_type, total, rows.len());
         let datasets: BTreeSet<String> = rows.iter().map(|r| r.dataset().to_string()).collect();
-        let heads = self.store.heads().map_err(|failed| failed.to_string())?;
         let mut answered_from: BTreeSet<String> = datasets.clone();
         answered_from.extend(
             answered
@@ -5040,6 +5044,9 @@ impl Lake {
                 .filter(|n| config.datasets.contains_key(&n.dataset))
                 .map(|n| n.dataset.clone()),
         );
+        let of: Vec<String> = answered_from.iter().cloned().collect();
+        let heads = self.store.heads_of(&of);
+        let heads = heads.map_err(|failed| failed.to_string())?;
         Ok(ReadAnswer {
             rows,
             unanswered: answered
@@ -5476,7 +5483,8 @@ impl Lake {
         let underlying = request.underlying_id;
         let config = self.config();
         let readable = config.readable(&reader_of(envelope), DataType::Series);
-        let heads = self.store.heads().map_err(|failed| failed.to_string())?;
+        let heads = self.store.heads_of(&readable);
+        let heads = heads.map_err(|failed| failed.to_string())?;
         if readable.is_empty() {
             // As every read answers a reader entitled to no dataset of its
             // kind: not entitled where one serves it, else not covered.
@@ -6015,7 +6023,8 @@ impl Lake {
                 "latest_recorded: {instance} declares no dataset of trades, and reads only its own rows"
             ));
         }
-        let heads = self.store.heads().map_err(|failed| failed.to_string())?;
+        let heads = self.store.heads_of(&own);
+        let heads = heads.map_err(|failed| failed.to_string())?;
         let now = self.clock.now_ns();
         let subjects: Vec<String> = request
             .subjects
@@ -6192,11 +6201,10 @@ impl Lake {
                 asks_source: false,
             },
         )?;
-        let heads = self.store.heads().map_err(|failed| failed.to_string())?;
-        let readable: BTreeSet<String> = config
-            .readable(&reader, DataType::Outcome)
-            .into_iter()
-            .collect();
+        let readable = config.readable(&reader, DataType::Outcome);
+        let heads = self.store.heads_of(&readable);
+        let heads = heads.map_err(|failed| failed.to_string())?;
+        let readable: BTreeSet<String> = readable.into_iter().collect();
         Ok(ListOutcomesReply {
             outcomes: answered
                 .rows

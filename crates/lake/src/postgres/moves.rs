@@ -352,6 +352,15 @@ impl PostgresStore {
     ///
     /// INTERIM(v32): read before every read of a dataset over several databases where no ownership record is wired, a member's view of the writer groups read on a timer; gone when every member is wired the record (DL 2026-12-20, CTO batch 2026-12-20b, P1)
     pub fn standing_of(&self, dataset: &str, bounded: bool) -> Result<Vec<Standing>> {
+        self.standing_among(&[dataset.to_string()], bounded)
+    }
+
+    /// [`Self::standing_of`] each of `datasets`, in one look.
+    pub(crate) fn standing_among(
+        &self,
+        datasets: &[String],
+        bounded: bool,
+    ) -> Result<Vec<Standing>> {
         let mut conn = if bounded {
             self.pool
                 .get_timeout(STANDING_CHECKOUT)
@@ -364,13 +373,15 @@ impl PostgresStore {
                 "SELECT dataset, head, state = 'open', writer_group, closed_at IS NOT NULL,
                         generation, epoch
                    FROM lake_partition
-                  WHERE dataset = $1 OR starts_with(dataset, $1 || '/')",
-                &[&dataset],
+                  WHERE dataset = ANY($1)
+                     OR EXISTS (SELECT 1 FROM unnest($1::text[]) AS asked (name)
+                                 WHERE starts_with(dataset, name || '/'))",
+                &[&datasets],
             )
             .map_err(unavailable)?
             .iter()
             .map(|row| self.standing_from(row))
-            .filter(|row| crate::range::is_of(&row.partition, dataset))
+            .filter(|row| crate::range::is_of_any(&row.partition, datasets))
             .collect())
     }
 

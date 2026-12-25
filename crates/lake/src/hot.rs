@@ -1210,6 +1210,10 @@ impl Store for HotStore {
         self.inner.heads()
     }
 
+    fn heads_of(&self, datasets: &[String]) -> Result<BTreeMap<String, u64>> {
+        self.inner.heads_of(datasets)
+    }
+
     fn counts(&self) -> Result<BTreeMap<String, (u64, u64)>> {
         self.inner.counts()
     }

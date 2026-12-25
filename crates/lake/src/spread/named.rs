@@ -286,6 +286,62 @@ impl Spread {
         }
     }
 
+    /// The heads of `datasets`' partitions, asked of the databases the
+    /// ownership record names for their items and of no other, each
+    /// partition's furthest among them, so one silent holds only what is
+    /// asked of the datasets it keeps (M2 6.2). A range not open there as
+    /// it was routed has moved, or was taken over: the map is followed once
+    /// and the heads asked again. One not open after that stands as it was
+    /// read, a sequence its database did commit; one whose row its database
+    /// lost is refused ([`Answered::none_lost`]). The control partition's,
+    /// where it is kept.
+    ///
+    /// With no record wired, every database's: nothing names one.
+    pub(super) fn heads_where_named(&self, datasets: &[String]) -> Result<BTreeMap<String, u64>> {
+        if self.stores.len() == 1 {
+            return self.own().heads_of(datasets);
+        }
+        let control = |dataset: &&String| *dataset == meridian_changes::CONTROL;
+        let Some(open) = self.own().record_open() else {
+            let mut heads = self.heads()?;
+            heads.retain(|partition, _| crate::range::is_of_any(partition, datasets));
+            return Ok(heads);
+        };
+        let mut heads = BTreeMap::new();
+        if let Some(control) = datasets.iter().find(control) {
+            let kept = self.database(self.of(control)?);
+            heads.extend(kept.heads_of(std::slice::from_ref(control))?);
+        }
+        let named: Vec<String> = datasets.iter().filter(|d| !control(d)).cloned().collect();
+        if named.is_empty() {
+            return Ok(heads);
+        }
+        for fresh in [false, true] {
+            let routed = self.routed_by_record(&*open, &named, fresh)?;
+            let mut databases: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+            for (dataset, among) in &routed.followed {
+                for d in among {
+                    databases.entry(*d).or_default().push(dataset.clone());
+                }
+            }
+            let answered = Answered::default();
+            for (d, of) in databases {
+                let rows = self.asked(d, &answered, |store| store.standing_among(&of, false))?;
+                for row in &rows {
+                    let at = heads.entry(row.partition.clone()).or_insert(row.head);
+                    *at = (*at).max(row.head);
+                }
+                answered.0.borrow_mut().extend(rows);
+            }
+            if fresh {
+                answered.none_lost(&routed)?;
+            } else if answered.stands(&routed).is_ok() {
+                break;
+            }
+        }
+        Ok(heads)
+    }
+
     /// Every item the record holds, at its database and its token: by the
     /// map held, followed first where `fresh` or never read. One in a
     /// database this member does not reach, or in none, refuses the sum by
