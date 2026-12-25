@@ -1264,6 +1264,49 @@ def the_second_upgrade_allows_a_moved_stores_published_copy_its_crash_loop_and_n
         holds(shown(said, words), False, f"planted: {what} is not shown")
 
 
+def a_standing_copys_wait_starts_at_its_last_stretch_not_ready_before_the_first_look(holds):
+    """A copy standing not ready at an upgrade's first look is timed from
+    the first word of its last stretch not ready before that look, and from
+    its last word where that is "ready" (the decisions log, 2026-12-25,
+    "Part 3a's harness after its second red round", 1). PR CI's second run
+    of PR 259: lt5h7 was ready for 61.7 s of the rollback, refused from 37 s
+    before the first look, and the check counted the 61.7 s as "ready said
+    and its pod not"."""
+    READY, REFUSED = "ready, it could take the lease", "not ready, the broker refused its ask on this connection"
+    AWAY, FIRST = "not ready, it has no connection to the broker now", "not ready, nothing asked yet on this connection"
+
+    def again(*said, takes=2):
+        stood = [pod("conductor-new-a", ready=False), pod("conductor-new-b", ready=False)]
+        back = [pod("conductor-new-a"), pod("conductor-new-b")]
+        looks = [([*stood, *upgraded(0)], {"conductor": ""}), ([*stood, *upgraded(3)], {"conductor": ""})]
+        looks += [([*stood, *upgraded(3)], {"conductor": ""})] * (takes - 2) + [([*back, *upgraded(3)],
+                                                                                 {"conductor": "conductor-new-a"})]
+        lines = [(at, word(at, why, connection)) for at, why, connection in said]
+        s = driven(looks, said={"conductor-new-a": lines, "conductor-new-b": lines}, leased=("conductor",),
+                   stepping=("conductor",), upgrade=True, nobody=("conductor",))[0]
+        return s, [what for what in s.failed() if "longer than each reason" in what], next(
+            what for _, what in s.checked if "longer than each reason" in what)
+    rollback = [(-100, FIRST, 1), (-99.9, READY, 1), (-38.3, AWAY, 1), (-37.2, FIRST, 2), (-37.1, REFUSED, 2)]
+    s, slow, line = again(*rollback, (1.4, FIRST, 3), (1.5, READY, 3))
+    holds(s.failed() == [] and "conductor-new-a was not ready from -38s, the first word of its last stretch not "
+          "ready before the first look" in line and f'"{READY}" 0.5s' in line, True,
+          f"a copy ready for 60 s of the rollback, then refused, then the first look, then a take, passes ({line})")
+    s, slow, line = again((-30, FIRST, 1), (-29.9, READY, 1))
+    holds(len(slow) == 1 and "its log said ready 31.9s before, and its pod was not, past 22s" in slow[0]
+          and "from -30s, its last word \"ready\" and its pod not" in slow[0], True,
+          f"planted: its last word \"ready\", 30 s before the first look, and its pod not ready, fails ({line})")
+    s, slow, line = again(*rollback, takes=12)
+    holds(len(slow) == 1 and "refused 11.0s after every server of the broker was rolled, past 7s" in slow[0], True,
+          f"planted: refused 11 s past the broker's roll fails, as it did ({line})")
+    s, slow, line = again((-50, REFUSED, 2), (1.5, READY, 3))
+    holds(s.failed() == [] and "from -50s, the oldest word its log's tail kept: the stretch may have begun "
+          "before it" in line, True, f"a tail that does not reach the stretch's start is said, and starts at its "
+          f"oldest word ({line})")
+    s, slow, line = again((-50, FIRST, 1), (-20, FIRST, 2), (1.5, READY, 3))
+    holds(len(slow) == 1 and "lasted 30.0s, past 22s" in slow[0], True,
+          f"planted: a connection settling 30 s before the first look, inside its last stretch, fails ({line})")
+
+
 def self_test(holds):
     the_words_a_standby_says_are_the_list(holds)
     the_ha_upgrade_runs_rolls_are_each_steered_watched_and_judged(holds)
@@ -1278,3 +1321,4 @@ def self_test(holds):
     the_published_lakes_end_on_its_streams_broker_is_allowed_by_name(holds)
     the_second_upgrades_first_look_allows_nobody_for_the_stores_named(holds)
     the_second_upgrade_allows_a_moved_stores_published_copy_its_crash_loop_and_no_other(holds)
+    a_standing_copys_wait_starts_at_its_last_stretch_not_ready_before_the_first_look(holds)

@@ -762,10 +762,32 @@ def held_up(said, start, end, rolled, turned=False, counted=None):
     return faults, ", ".join(f"\"{text}\" {for_:.1f}s" for text, for_ in lasted.items()) or "nothing said"
 
 
+def standing_from(readiness, began):
+    """`(when, which)`: from when a copy there and not ready at a roll's
+    first look (`began`) is timed, by its words of its readiness before it
+    (`of_readiness`); nothing where it said none by then. The first word of
+    its last stretch not ready; or its last word, where that is "ready" and
+    its pod is not. What it said before is the roll before's, judged there.
+    Where no "ready" comes before the stretch in the lines read, its oldest
+    word, and said so: the tail may not reach the stretch's start."""
+    before = [said for said in readiness if said[0] <= began]
+    if not before:
+        return None
+    if before[-1][1] == READY:
+        return before[-1][0], "its last word \"ready\" and its pod not"
+    stretch = []
+    for said in reversed(before):
+        if said[1] == READY:
+            return stretch[-1][0], "the first word of its last stretch not ready before the first look"
+        stretch.append(said)
+    return stretch[-1][0], "the oldest word its log's tail kept: the stretch may have begun before it"
+
+
 def slow_to_be_ready(roll, leased, ours, full, asking=None):
     """`(faults, waited)`, from a watched upgrade: each time a pod of a
     leased store on this checkout's image (`ours`) was not ready, from when
-    it first stood by or turned so to when it was ready, beside a Lease no
+    it first stood by or turned so -- one standing not ready at the first
+    look, from its last stretch so (`standing_from`) -- to when it was ready, beside a Lease no
     member of this release held: judged whole, by each reason and how long
     it lasted (`held_up`). By its last word alone, a standby that stalled
     for 900 s and then said "ready" passed (the review of
@@ -789,7 +811,8 @@ def slow_to_be_ready(roll, leased, ours, full, asking=None):
             readiness = [(said[0][0], READY, "standing by, which is its being ready", "")]
         there = roll["first"]["pods"].get(who)
         made = next((e["at"] for e in mine if e["what"] == "made"), began)
-        spells = [] if there and there["ready"] else [(said[0][0] if said else made, made, False)]
+        stood = standing_from(readiness, began) if there else None
+        spells = [] if there and there["ready"] else [(stood[0] if stood else said[0][0] if said else made, made, False)]
         for event in (e for e in mine if e["what"] == "not ready" and not e["going"]):
             # From the first word of the turn, said before the look saw it.
             turn = []
@@ -813,6 +836,7 @@ def slow_to_be_ready(roll, leased, ours, full, asking=None):
             # A Lease taken at the look that saw it ready ended the time.
             end, how = min(ends, key=lambda one: (one[0], one[1] != "held"), default=(last["at"], "end"))
             when = (f"{who} " + (f"turned not ready +{round(start - began)}s" if turned
+                                 else f"was not ready from {round(start - began)}s, {stood[1]}," if stood
                                  else f"stood by +{round(start - began)}s" if said else f"was made +{round(made - began)}s")
                     + " and was " + {"ready": "ready again" if turned else "first ready", "end": "never ready",
                                      "held": "not ready when a member of its release took the Lease"}.get(
