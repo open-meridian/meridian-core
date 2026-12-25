@@ -284,6 +284,7 @@ impl Lake {
         } as usize;
         let named = fields_named(kind, &request.fields)?;
         let now = self.clock.now_ns();
+        // INTERIM(v32): QueryLake here, and ListHoldings, fix their cut-off before the reads they make ask the heads they are marked at, so a row recorded between is left out and counted by the reply's watermark, and a catch-up from that watermark never gives it; ended by rows PR 1c, whose cut-off is the mark's
         let as_of = if request.as_of_ns == 0 {
             now
         } else {

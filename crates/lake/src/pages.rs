@@ -99,6 +99,7 @@ pub struct Placed {
 /// The heads an answer is marked at, read before its rows are chosen: a row
 /// written meanwhile is past the mark, and a catch-up from it is given that
 /// row, never misses it (M2 section 5 rule 3; DL 2026-12-25 03:56, 2).
+// INTERIM(v32): a read whose caller names no time is cut off at its member's clock and its rows are stamped by their writer's, so where the writer's is ahead by more than the time from a row's stamp to the cut-off, a row the mark counts is left out and no catch-up from that mark gives it: at a reader, with a read replica or none, at a writer for rows another member stamped, and at one whose clock was set back; ended by rows PR 1c, whose cursors carry the mark: such a read is then cut off by it, by sequence, and not by the clock
 #[derive(Debug, Clone, Default)]
 pub struct Marks {
     pub heads: BTreeMap<String, u64>,
