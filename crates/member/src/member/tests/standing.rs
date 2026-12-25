@@ -300,3 +300,28 @@ async fn a_standby_whose_look_failed_once_takes_a_released_lease_at_its_next_own
     );
     assert_eq!(api.holder(), "bor-b_1");
 }
+
+/// A standby on `record`, ready while its lag is under a second, once the
+/// writer has its interest.
+pub(super) async fn standing_by_on(
+    name: &str,
+    record: &Arc<Record>,
+) -> (Arc<Bus>, tokio::task::JoinHandle<()>) {
+    let bus = Arc::new(Bus::single(
+        name,
+        Arc::new(meridian_bus::MemoryBackend::new()),
+        Arc::new(meridian_clock::SystemClock),
+    ));
+    meridian_changes::serve(&bus, "book", record.clone());
+    let following = tokio::spawn(follow(
+        Arc::clone(&bus),
+        "book",
+        Duration::from_secs(1),
+        None,
+    ));
+    until("the standby's interest", || {
+        meridian_changes::followed(&bus, "book")
+    })
+    .await;
+    (bus, following)
+}

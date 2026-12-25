@@ -11,6 +11,7 @@ mod refused;
 mod standing;
 mod taking;
 mod waited;
+use standing::standing_by_on;
 use taking::seated_holding_its_lease;
 
 /// A writer's log of one partition, `P0`, whose head the test moves.
@@ -1087,31 +1088,6 @@ async fn a_gap_handed_to_the_read_back_keeps_the_reader_unready_while_it_goes_un
     })
     .await;
     until("ready once reloaded", || ready() && said().lag_ms() < 1_000).await;
-}
-
-/// A standby on `record`, ready while its lag is under a second, once the
-/// writer has its interest.
-async fn standing_by_on(
-    name: &str,
-    record: &Arc<Record>,
-) -> (Arc<Bus>, tokio::task::JoinHandle<()>) {
-    let bus = Arc::new(Bus::single(
-        name,
-        Arc::new(meridian_bus::MemoryBackend::new()),
-        Arc::new(meridian_clock::SystemClock),
-    ));
-    meridian_changes::serve(&bus, "book", record.clone());
-    let following = tokio::spawn(follow(
-        Arc::clone(&bus),
-        "book",
-        Duration::from_secs(1),
-        None,
-    ));
-    until("the standby's interest", || {
-        meridian_changes::followed(&bus, "book")
-    })
-    .await;
-    (bus, following)
 }
 
 /// A page heard while its partition is left to read back is not taken, and
