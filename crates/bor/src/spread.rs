@@ -1230,15 +1230,28 @@ impl Store for Spread {
         // An ID names one account wherever it is held, a copy a move let go
         // included, so the first database that names an owner is taken (DL
         // 2026-12-24 00:14, B).
-        // Refused only where no database holds it: one that does not answer,
-        // or holds no such record while an account is out of reach, says
-        // nothing of the others'.
+        // All asked at once, each within its bound: refused only where none
+        // names it and one gave no answer, or holds no such record while an
+        // account is out of reach, which says nothing of the others'.
+        if self.stores.len() == 1 {
+            return self.home().owner(record, id);
+        }
         let mut refused = Ok(None);
-        for store in &self.stores {
-            match store.owner(record, id) {
-                Ok(None) => {}
-                Ok(owner) => return Ok(owner),
-                Err(why) => refused = Err(why),
+        let looks = self.stores.iter().map(|store| {
+            let (asked, id) = (Arc::clone(store), id.to_string());
+            (store.asks(), move || asked.owner(record, &id))
+        });
+        for answer in meridian_changes::as_read::each_in_time(looks) {
+            match answer {
+                Ok(Ok(None)) => {}
+                Ok(Ok(owner)) => return Ok(owner),
+                Ok(Err(why)) => refused = Err(why),
+                Err(silent) => {
+                    refused = Err(StoreError::Unavailable(format!(
+                        "{id}'s account was not read from every database of the book ({silent}): \
+                         ask again in a moment"
+                    )))
+                }
             }
         }
         refused

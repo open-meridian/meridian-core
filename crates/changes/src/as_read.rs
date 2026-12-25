@@ -7,9 +7,10 @@
 //! each other where no database sees it. Every read of it here ends in
 //! [`ANSWERS_WITHIN`], whatever its server does.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::assignment::{self, Assigned, Item, Mover};
 use crate::seat::{self, silent, silent_where_cancelled, Seat};
@@ -49,6 +50,89 @@ pub fn elsewhere_in_time<T: Send + 'static>(
 ) -> Result<T, String> {
     let words = |failed: &str| format!("the store's other databases were not read: {failed}");
     answered(&LOOKING, words, move || Ok(look()))
+}
+
+/// The asks of one of a store's databases not answered yet, counted for it
+/// alone: one that never answers refuses no ask of another.
+#[derive(Clone, Default)]
+pub struct Asks(Arc<Mutex<BTreeMap<u64, Instant>>>);
+
+impl Asks {
+    /// What `look` reads of this database, its connection's checkout with
+    /// it, waited for no longer than [`ANSWERS_WITHIN`].
+    pub fn in_time<T: Send + 'static>(
+        &self,
+        look: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, String> {
+        each_in_time([(self, look)])
+            .next()
+            .unwrap_or_else(|| Err("not asked".into()))
+    }
+
+    /// One more ask, its number: none while [`UNANSWERED_AT_MOST`] are
+    /// given up on and still waiting. One within its time is not counted,
+    /// so many at once are refused nothing.
+    fn began(&self, now: Instant) -> Result<u64, String> {
+        let mut waiting = self.0.lock().expect("the asks poisoned");
+        let given_up = waiting
+            .values()
+            .filter(|began| now.saturating_duration_since(**began) >= ANSWERS_WITHIN)
+            .count();
+        if given_up >= UNANSWERED_AT_MOST {
+            return Err(format!("{given_up} reads are not answered"));
+        }
+        let ask = waiting.last_key_value().map_or(0, |(last, _)| last + 1);
+        waiting.insert(ask, now);
+        Ok(ask)
+    }
+}
+
+/// An ask of a database, over when dropped: answered, refused or panicked.
+struct Ask(Asks, u64);
+
+impl Drop for Ask {
+    fn drop(&mut self) {
+        if let Ok(mut waiting) = self.0 .0.lock() {
+            waiting.remove(&self.1);
+        }
+    }
+}
+
+/// Several databases asked at once, each on its own thread: the answers as
+/// they come, then why for each that gave none within [`ANSWERS_WITHIN`].
+pub fn each_in_time<'a, T: Send + 'static, L: FnOnce() -> T + Send + 'static>(
+    looks: impl IntoIterator<Item = (&'a Asks, L)>,
+) -> impl Iterator<Item = Result<T, String>> {
+    let (answer, answers) = mpsc::channel();
+    let now = Instant::now();
+    let until = now + ANSWERS_WITHIN;
+    let mut asked = 0;
+    for (asks, look) in looks {
+        asked += 1;
+        let begun = asks.began(now).and_then(|ask| {
+            let (ask, answer) = (Ask(asks.clone(), ask), answer.clone());
+            std::thread::Builder::new()
+                .name("database-read".into())
+                .spawn(move || {
+                    let _ask = ask;
+                    let _ = answer.send(Ok(look()));
+                })
+                .map_err(|failed| failed.to_string())
+        });
+        if let Err(why) = begun {
+            let _ = answer.send(Err(why));
+        }
+    }
+    (0..asked).map(move |_| {
+        answers
+            .recv_timeout(until.saturating_duration_since(Instant::now()))
+            .unwrap_or_else(|_| {
+                Err(format!(
+                    "not answered within {} ms",
+                    ANSWERS_WITHIN.as_millis()
+                ))
+            })
+    })
 }
 
 fn answered<T: Send + 'static>(
@@ -229,5 +313,45 @@ mod tests {
         let words = looked.unwrap_err();
         assert!(words.contains("other databases"), "{words}");
         assert!(!words.contains(seat::CONTROL_SILENT), "{words}");
+    }
+
+    /// A database that never answers holds up no other's answer, and asked
+    /// past the most, it alone is refused unasked.
+    #[test]
+    fn one_database_that_never_answers_holds_up_no_other() {
+        let (silent, healthy) = (Asks::default(), Asks::default());
+        let (release, held) = mpsc::channel::<()>();
+        let held = Arc::new(Mutex::new(held));
+        let ask = |answers: bool| {
+            let held = Arc::clone(&held);
+            move || {
+                if !answers {
+                    let _ = held.lock().map(|held| held.recv());
+                }
+                answers
+            }
+        };
+        let began = Instant::now();
+        let mut both = each_in_time([(&silent, ask(false)), (&healthy, ask(true))]);
+        assert_eq!(both.next(), Some(Ok(true)));
+        assert!(began.elapsed() < ANSWERS_WITHIN);
+        assert!(matches!(both.next(), Some(Err(_))));
+        assert_eq!(both.next(), None);
+        assert!(began.elapsed() < Duration::from_secs(1));
+
+        let many = (0..UNANSWERED_AT_MOST).map(|_| (&silent, ask(false)));
+        assert!(each_in_time(many).all(|answer| answer.is_err()));
+        let began = Instant::now();
+        let refused = silent.in_time(ask(true)).unwrap_err();
+        assert!(refused.contains("are not answered"), "{refused}");
+        assert!(began.elapsed() < ANSWERS_WITHIN);
+        assert_eq!(healthy.in_time(ask(true)), Ok(true));
+        // Answered again: each ask over, the next is asked.
+        drop(release);
+        let until = Instant::now() + Duration::from_secs(5);
+        while silent.in_time(ask(true)).is_err() && Instant::now() < until {
+            std::thread::yield_now();
+        }
+        assert_eq!(silent.in_time(ask(true)), Ok(true));
     }
 }

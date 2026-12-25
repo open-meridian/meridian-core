@@ -119,3 +119,71 @@ async fn owned_across_databases() -> Result<(), String> {
         Err(late.join("; "))
     }
 }
+
+/// An order and its placement of group 1's account, held by database 1
+/// alone, are named within the bound with database 0 silent, by either
+/// member; one no database that answers holds is refused, never "no such".
+#[test]
+fn an_id_only_a_later_database_holds_is_named_while_the_first_is_silent() {
+    run(owned_past_the_first());
+}
+
+async fn owned_past_the_first() -> Result<(), String> {
+    let silence = Arc::new(Silence::before(&url()));
+    let h = std::mem::ManuallyDrop::new(blocking({
+        let silence = Arc::clone(&silence);
+        move || {
+            databases_reached(2, None, &[], &|d, url| match d {
+                0 => silence.through(url),
+                _ => url.to_string(),
+            })
+        }
+    }));
+    let _swept = Swept::after(&h);
+    meridian_domain::money::learn("USD", "INS-CASH-USD");
+    resolving_the_call(&h.one.0);
+    let account = accounts_in(
+        "ACC-OWNER-1",
+        &partition_of(1, 0),
+        1,
+        &h.one.0,
+        h.one.1.as_ref(),
+    )
+    .await
+    .remove(0);
+    write_within(&h.one.0, &account, "before", SERVED_WITHIN).await?;
+    let order = call_released(&h.one.0, &account, SERVED_WITHIN).await?;
+    let placement = call_placed(&h.one.0, &order, SERVED_WITHIN).await?;
+
+    silence.falls();
+    let mut wrong = Vec::new();
+    for (who, member) in [("group 0's", &h.zero), ("group 1's", &h.one)] {
+        for (record, id, held) in [
+            (Record::Order, &order.order_id, true),
+            (Record::Placement, &placement.placement_id, true),
+            (Record::Order, &"ORD-NOWHERE".to_string(), false),
+        ] {
+            let (spread, id) = (Arc::clone(&member.1), id.clone());
+            let began = Instant::now();
+            let owner = tokio::time::timeout(
+                SERVED_WITHIN * 2,
+                tokio::task::spawn_blocking(move || spread.owner(record, &id)),
+            )
+            .await;
+            let took = began.elapsed();
+            let right = match &owner {
+                Ok(Ok(Ok(Some(named)))) => held && *named == account,
+                Ok(Ok(Err(meridian_bor::store::StoreError::Unavailable(_)))) => !held,
+                _ => false,
+            };
+            if !right || took >= Duration::from_millis(1_500) {
+                wrong.push(format!("{who} {record:?}: {took:?}: {owner:?}"));
+            }
+        }
+    }
+    if wrong.is_empty() {
+        Ok(())
+    } else {
+        Err(wrong.join("; "))
+    }
+}
