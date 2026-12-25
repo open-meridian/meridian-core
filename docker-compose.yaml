@@ -15,6 +15,19 @@
 # so compose builds nothing of its own; `docker compose up --build` still
 # builds them from here.
 
+# The ownership record (the conductor's database) and the generation floor,
+# told to the conductor and every store: each takes its seat through the
+# record. Compose has no Kubernetes API to keep a floor in, and says so: one
+# Postgres holds the record and every store, so neither is lost without the
+# other. The conductor alone raises for a new database; a store waits for it.
+#
+# `migrate` seeds each member's seat, the conductor's first (`make migrate`).
+# A database made before this holds none, and each member says so and stops:
+# `docker compose down -v` once, and migrate again.
+x-ownership-record: &ownership-record
+  MERIDIAN_CONTROL_DATABASE_URL: ${MERIDIAN_CONFIG_DATABASE_URL:-postgres://meridian:meridian@core-postgres:5432/meridian}
+  MERIDIAN_GENERATION_FLOOR_CONFIG_MAP: none
+
 services:
   postgres:
     image: postgres:16-alpine
@@ -178,6 +191,7 @@ services:
       nats:
         condition: service_started
     environment:
+      <<: *ownership-record
       MERIDIAN_STREET_DATABASE_URL: ${MERIDIAN_STREET_DATABASE_URL:-postgres://meridian:meridian@core-postgres:5432/meridian}
       MERIDIAN_BROKER_URL: nats://runtime:runtime-dev-only@nats:4222
       MERIDIAN_INSTANCE_ID: street-1
@@ -199,6 +213,7 @@ services:
       nats:
         condition: service_started
     environment:
+      <<: *ownership-record
       MERIDIAN_BOR_DATABASE_URL: ${MERIDIAN_BOR_DATABASE_URL:-postgres://meridian:meridian@core-postgres:5432/meridian}
       MERIDIAN_BROKER_URL: nats://runtime:runtime-dev-only@nats:4222
       MERIDIAN_INSTANCE_ID: bor-1
@@ -221,6 +236,7 @@ services:
       nats:
         condition: service_started
     environment:
+      <<: *ownership-record
       MERIDIAN_LAKE_DATABASE_URL: ${MERIDIAN_LAKE_DATABASE_URL:-postgres://meridian:meridian@core-postgres:5432/meridian}
       MERIDIAN_BROKER_URL: nats://runtime:runtime-dev-only@nats:4222
       MERIDIAN_INSTANCE_ID: lake-1
@@ -260,6 +276,7 @@ services:
       nats:
         condition: service_started
     environment:
+      <<: *ownership-record
       MERIDIAN_DATABASE_URL: postgres://meridian:meridian@core-postgres:5432/meridian
       # Its own credential (contract v20): the plugin catalogue is read by
       # the instrument store's own column, not the runtime's.
@@ -282,14 +299,10 @@ services:
       postgres:
         condition: service_healthy
     environment:
+      <<: *ownership-record
       # The configuration store: what a deployment admin authors. Its tables
       # are prefixed config_, so it can share a schema with the other stores.
       MERIDIAN_CONFIG_DATABASE_URL: ${MERIDIAN_CONFIG_DATABASE_URL:-postgres://meridian:meridian@core-postgres:5432/meridian}
-      # No ownership record is named here, to the conductor or any store: a
-      # member told one takes its seat through it, and the conductor, the
-      # raiser, would need a generation floor, which compose has no API
-      # server for (DL 2026-12-21). Every member adopts its epoch. A compose
-      # database made before this needs `docker compose down -v` once.
       MERIDIAN_BROKER_URL: nats://runtime:runtime-dev-only@nats:4222
       MERIDIAN_KEY_PATH: /var/lib/meridian/key.pem
       MERIDIAN_PLATFORM_ADDRESS: ${MERIDIAN_PLATFORM_ADDRESS:-http://site:8000}

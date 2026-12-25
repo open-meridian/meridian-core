@@ -127,6 +127,7 @@ async fn deployment() -> Deployment {
             meridian_domain::v1::PluginConfiguration::default().encode_to_vec(),
         ))
     });
+    answers_the_map(&bus, || {});
     let lake = {
         let bus = Arc::clone(&bus);
         tokio::spawn(async move {

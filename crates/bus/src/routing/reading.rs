@@ -377,6 +377,12 @@ impl OwnerMapReader {
                 continue;
             };
             if run.whole {
+                tracing::debug!(
+                    entries = run.entries.len(),
+                    shapes = run.shapes.len(),
+                    position = run.at.map(|at| at.sequence),
+                    "the owner map is read whole"
+                );
                 let left_out: BTreeSet<String> = needed
                     .into_iter()
                     .filter(|store| !run.shapes.contains_key(store))

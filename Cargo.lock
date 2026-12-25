@@ -2432,6 +2432,7 @@ dependencies = [
  "tokio-rustls",
  "tonic",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

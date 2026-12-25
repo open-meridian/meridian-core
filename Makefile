@@ -2452,11 +2452,10 @@ e2e-dashboard-accounts: network runtime-image
 # development broker traces every payload (-DV), the configuration reply that
 # carries a secret to its sidecar included, which a deployment's does not.
 #
-# The plugin and its sidecar start before the conductor: its sidecar cannot
-# yet read the declaration its version was uploaded with, refuses the
-# registration saying to register again, and the stand-in does, admitted once
-# the conductor serves; the conductor starts only once that refusal is in the
-# stand-in's log. Started together, which came first was the machine's.
+# The plugin and its sidecar start before the conductor: the sidecar holds no
+# owner map yet, so it binds nothing and says what it waits for, and the
+# stand-in asks on. The conductor starts only once that is in the sidecar's
+# log; the sidecar then reads the map, and the stand-in registers.
 E2E_SETTING_SECRET := sk-test-not-a-real-key-e2e-5c1d
 E2E_PLUGIN_PAGE := MERIDIAN_PLUGIN_FRONT_DOOR='http://sidecar-{instance}:9292' \
 	MERIDIAN_FRONT_DOOR_ADDRESS=0.0.0.0:9292 \
@@ -2476,14 +2475,16 @@ e2e-plugin-page: network runtime-image interop-image
 	$(E2E_PLUGIN_PAGE) run --rm -T settings-key >>.e2e-plugin-page.log 2>&1; \
 	$(E2E_PLUGIN_PAGE) run --rm -T conductor meridian-conductor migrate >>.e2e-plugin-page.log 2>&1; \
 	$(E2E_PLUGIN_PAGE) run --rm -T street meridian-street migrate >>.e2e-plugin-page.log 2>&1; \
+	$(E2E_PLUGIN_PAGE) run --rm -T bor meridian-bor migrate >>.e2e-plugin-page.log 2>&1; \
+	$(E2E_PLUGIN_PAGE) run --rm -T lake meridian-lake migrate >>.e2e-plugin-page.log 2>&1; \
 	$(E2E_PLUGIN_PAGE) run --rm -T dashboard meridian-dashboard migrate >>.e2e-plugin-page.log 2>&1; \
 	printf '%s\n' "INSERT INTO dashboard_local_account (name, display_name, password_hash, created_at_ns) VALUES ('bea', 'Bea Stone', :'hash', 0);" \
 		| $(E2E_PLUGIN_PAGE) exec -T postgres psql -v ON_ERROR_STOP=1 -v 'hash=$(E2E_ACCOUNT_HASH)' -U meridian -d meridian >>.e2e-plugin-page.log 2>&1; \
 	$(E2E_PLUGIN_PAGE) up -d street dashboard sidecar plugin-page >>.e2e-plugin-page.log 2>&1; \
-	tries=0; until $(E2E_PLUGIN_PAGE) logs plugin-page 2>&1 | grep -q "register again"; do \
+	tries=0; until $(E2E_PLUGIN_PAGE) logs sidecar 2>&1 | grep -q "waiting for the owner map"; do \
 		tries=$$((tries + 1)); \
 		if [ $$tries -ge 60 ]; then $(E2E_PLUGIN_PAGE) logs sidecar plugin-page >>.e2e-plugin-page.log 2>&1; \
-			echo "e2e-plugin-page FAILED: with no conductor serving, the stand-in was not told to register again in 60s; see .e2e-plugin-page.log" >&2; \
+			echo "e2e-plugin-page FAILED: with no conductor serving, the sidecar did not say in 60s that it waits for the owner map; see .e2e-plugin-page.log" >&2; \
 			$(E2E_PLUGIN_PAGE) down -v --remove-orphans >/dev/null 2>&1; exit 1; fi; \
 		sleep 1; done; \
 	$(E2E_PLUGIN_PAGE) up -d conductor >>.e2e-plugin-page.log 2>&1; \
@@ -4946,17 +4947,19 @@ install-hooks:
 
 # Migration before start, because a starting runtime verifies the street store's
 # schema and refuses to serve against one it does not recognise. One command
-# per release rather than every process racing to apply the same change.
+# per release rather than every process racing to apply the same change. The
+# conductor's first: it makes the ownership record, in which each store's
+# then seeds that store's seat.
 migrate: network
 	@DOCKER_BUILDKIT=1 $(DOCKER) build -q -t $(RUNTIME_IMAGE) . >/dev/null
 	@$(BROKER_CONFIG) --instances /w/deploy/nats/dev-instances.json \
 		--dev-users /w/deploy/nats/dev-users.json --out /w/deploy/nats/dev.conf
 	@$(COMPOSE) up -d postgres >/dev/null
+	@$(COMPOSE) run --rm --build -T conductor meridian-conductor migrate
 	@$(COMPOSE) run --rm --build -T instrument meridian-instrument migrate
 	@$(COMPOSE) run --rm --build -T street meridian-street migrate
 	@$(COMPOSE) run --rm --build -T bor meridian-bor migrate
 	@$(COMPOSE) run --rm --build -T lake meridian-lake migrate
-	@$(COMPOSE) run --rm --build -T conductor meridian-conductor migrate
 
 up: migrate
 	@$(COMPOSE) up --build
@@ -5012,11 +5015,16 @@ interop: network interop-image runtime-image
 	@# another version, whose heads its conductor would refuse to adopt.
 	@$(COMPOSE_TEST) --profile interop down --remove-orphans >/dev/null 2>&1 || true
 	@$(COMPOSE_TEST) up -d postgres >/dev/null 2>&1
-	@$(COMPOSE_TEST) run --rm -T instrument meridian-instrument migrate
 	@# Every service runs the one runtime image, built (or, in CI, pulled) for
 	@# this checkout before anything here starts: never an earlier run's.
-	@{ $(COMPOSE_TEST) run --rm -T street meridian-street migrate \
-	   && $(COMPOSE_TEST) run --rm -T conductor meridian-conductor migrate; } >/dev/null 2>&1 \
+	@# The conductor's schema first: it makes the ownership record, in which each
+	@# store's migrate seeds that store's seat. The book and the lake serve
+	@# nothing here; a sidecar waits for an owner map that names both.
+	@{ $(COMPOSE_TEST) run --rm -T conductor meridian-conductor migrate \
+	   && $(COMPOSE_TEST) run --rm -T instrument meridian-instrument migrate \
+	   && $(COMPOSE_TEST) run --rm -T street meridian-street migrate \
+	   && $(COMPOSE_TEST) run --rm -T bor meridian-bor migrate \
+	   && $(COMPOSE_TEST) run --rm -T lake meridian-lake migrate; } >/dev/null 2>&1 \
 		|| { echo "interop FAILED: the schema could not be applied" >&2; exit 1; }
 	@$(COMPOSE_TEST) exec -T postgres psql -U meridian -d meridian -v ON_ERROR_STOP=1 -q \
 		<e2e/interop/a-linked-account.sql >/dev/null \
@@ -5135,10 +5143,11 @@ e2e-book: network interop-image runtime-image
 		|| { echo "no SDK at $(SDK); set SDK=<path to meridian-python>" >&2; exit 1; }
 	@$(COMPOSE_TEST) --profile book down -v --remove-orphans >/dev/null 2>&1 || true
 	@$(COMPOSE_TEST) up -d postgres >/dev/null 2>&1
-	@{ $(COMPOSE_TEST) run --rm -T instrument meridian-instrument migrate \
+	@{ $(COMPOSE_TEST) run --rm -T conductor meridian-conductor migrate \
+	   && $(COMPOSE_TEST) run --rm -T instrument meridian-instrument migrate \
 	   && $(COMPOSE_TEST) run --rm -T street meridian-street migrate \
 	   && $(COMPOSE_TEST) run --rm -T bor meridian-bor migrate \
-	   && $(COMPOSE_TEST) run --rm -T conductor meridian-conductor migrate; } >.e2e-book.log 2>&1 \
+	   && $(COMPOSE_TEST) run --rm -T lake meridian-lake migrate; } >.e2e-book.log 2>&1 \
 		|| { echo "e2e-book FAILED: the schema could not be applied; see .e2e-book.log" >&2; exit 1; }
 	@$(COMPOSE_TEST) exec -T postgres psql -U meridian -d meridian -v ON_ERROR_STOP=1 -q \
 		<e2e/book/accounts.sql >/dev/null \
