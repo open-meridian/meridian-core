@@ -2488,7 +2488,13 @@ e2e-plugin-page: network runtime-image interop-image
 			$(E2E_PLUGIN_PAGE) down -v --remove-orphans >/dev/null 2>&1; exit 1; fi; \
 		sleep 1; done; \
 	$(E2E_PLUGIN_PAGE) up -d conductor >>.e2e-plugin-page.log 2>&1; \
-	status=0; $(E2E_PLUGIN_PAGE) run --rm -T plugin-page-runner || status=$$?; \
+	status=0; tries=0; until $(E2E_PLUGIN_PAGE) logs sidecar 2>&1 | grep -q "the sidecar is serving"; do \
+		tries=$$((tries + 1)); \
+		if [ $$tries -ge 60 ]; then status=1; \
+			echo "e2e-plugin-page FAILED: with the conductor started, the sidecar did not serve in 60s" >&2; break; fi; \
+		sleep 1; done; \
+	if [ $$status -eq 0 ]; then \
+		$(E2E_PLUGIN_PAGE) run --rm -T plugin-page-runner || status=$$?; fi; \
 	if [ $$status -eq 0 ]; then \
 		$(E2E_PLUGIN_PAGE) run --rm -T plugin-page-runner kept-before || status=$$?; fi; \
 	if [ $$status -eq 0 ]; then \
@@ -2605,9 +2611,9 @@ e2e-settings-page: runtime-image settings-binary-image
 # street` is the expected file exactly, nothing for the account left
 # unlinked; the dashboard counts that one not linked; a second plugin is
 # opened at write only once the admin is granted it; and `store book` prints
-# the book empty but for the upgrade's records, each once on its control
-# partition: v24's escape hatch, v26's agents' guard and v29's fixed-income
-# backfill begun and done (decisions/031).
+# the book empty but for the upgrade's records and its writer's take of its
+# seat, each once on its control partition: v24's escape hatch, v26's agents'
+# guard and v29's fixed-income backfill begun and done (decisions/031).
 HARNESS_IMAGE := meridian-harness:local
 HARNESS_FILES := README.md activity.sql book.sql compose.yaml harness.py lake.sql moves.sql platform.py street.sql tickets.sql
 HARNESS_SECRET := sk-test-harness-not-a-real-key
@@ -2724,7 +2730,10 @@ harness-check: runtime-image harness-image interop-image
 	done_='^entry|~control|fixed-income-backfill-done|[0-9]\{4\}-[0-9]\{2\}-[0-9]\{2\}|instance bor-1$$'; \
 	[ "$$(grep -c "$$begun" .harness/book || true)" = 1 ] && [ "$$(grep -c "$$done_" .harness/book || true)" = 1 ] \
 		|| fail "the book does not hold contract v29's fixed-income backfill begun and done exactly once each, on its control partition, written by bor (W11.11, W11.27, decisions/031): $$(head -4 .harness/book)"; \
-	grep -v -e "$$backfill" -e "$$guard" -e "$$begun" -e "$$done_" .harness/book >.harness/book-written || true; \
+	took='^entry|~control|meridian.v1.WriterTookOver|[0-9]\{4\}-[0-9]\{2\}-[0-9]\{2\}|instance bor-1$$'; \
+	[ "$$(grep -c "$$took" .harness/book || true)" = 1 ] \
+		|| fail "the book does not hold its writer's one take of its seat exactly once, on its control partition: $$(head -5 .harness/book)"; \
+	grep -v -e "$$backfill" -e "$$guard" -e "$$begun" -e "$$done_" -e "$$took" .harness/book >.harness/book-written || true; \
 	[ ! -s .harness/book-written ] || fail "the book holds something nobody wrote: $$(head -3 .harness/book-written)"; \
 	$(HARNESS_STORE) ledger >/dev/null 2>&1 && fail "store printed a store it does not have"; \
 	$(HARNESS) exec -T -u 65532 custody python -c 'import os, pathlib; pathlib.Path(os.environ["MERIDIAN_STORAGE_DIR"], "kept").write_text("a raw record")' \
