@@ -608,7 +608,8 @@ impl PostgresStore {
     /// the partition is: the ownership record alone says that (M2 4.2,
     /// Abort). A key of its own, never [`partition_lock`]'s: a copy holds it
     /// for as long as its accounts take, and a takeover ends every session
-    /// holding its group's partition locks.
+    /// holding its group's partition locks. Had, `tx` runs under the
+    /// session's own `statement_timeout` again: `bound` is the lock's alone.
     pub(super) fn lock_copies(
         tx: &mut Transaction<'_>,
         partition: &str,
@@ -621,7 +622,10 @@ impl PostgresStore {
                             set_config('statement_timeout', $2, true)) AS bounded",
             &[&copy_lock_key(partition), &bounded],
         ) {
-            Ok(_) => Ok(true),
+            Ok(_) => tx
+                .batch_execute("SET LOCAL statement_timeout TO DEFAULT")
+                .map(|()| true)
+                .map_err(unavailable),
             Err(failed)
                 if matches!(
                     failed.code(),
