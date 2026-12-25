@@ -1409,7 +1409,7 @@ impl Store for Spread {
         // Each counted write's parts by their places here; what its parts
         // committed elsewhere did, counted with them (spec 6.7), each range
         // by where its source stood when it last moved to this group.
-        // INTERIM(v32): a database that does not say where a range's source stood when it moved here is taken as holding no such move, so rows of a write found unchanged that the source counted before the move are counted again; ended by rows PR 1b
+        // INTERIM(v32): a database that does not say where a range's source stood when it moved here is taken as holding no such move, so rows of a write found unchanged that the source counted before the move are counted again; ended by rows PR 1c
         let taken_from = |range: &str| {
             self.stores
                 .iter()

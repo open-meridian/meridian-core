@@ -1153,7 +1153,7 @@ impl Store for Spread {
     }
 
     fn owner(&self, record: Record, id: &str) -> Result<Option<String>> {
-        // INTERIM(v32): an account a database holds a row of and the record none -- placed before the record's seed and never written -- is acted on by the member that finds that row with no row written in the record, so another group's member, finding none, places it first by its key: the same partition unless the partition count or its owner label changed since, where two databases would journal it, until rows PR 1b writes the record's row where the own row is adopted (the review of PR 257's hand-on, finding 7)
+        // INTERIM(v32): an account a database holds a row of and the record none -- placed before the record's seed and never written -- is acted on by the member that finds that row with no row written in the record, so another group's member, finding none, places it first by its key: the same partition unless the partition count or its owner label changed since, where two databases would journal it, until rows PR 1c writes the record's row where the own row is adopted (the review of PR 257's hand-on, finding 7)
         // An ID names one account wherever it is held, a copy a move let go
         // included, so the first database that names an owner is taken (DL
         // 2026-12-24 00:14, B).

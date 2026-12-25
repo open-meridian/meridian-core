@@ -277,7 +277,7 @@ pub(crate) fn anchors_of_rows(
     rows: &[Observation],
 ) -> crate::store::Result<Vec<u16>> {
     let key = |row: &Observation| (row.data_type().code(), row.meta().row_key.clone());
-    // INTERIM(v32): with one writer group a member knows no ranges of a dataset split into several, so a row served and not kept whose key was first recorded under another record of a replacement goes by its own subject and not by that anchor, and can be served in another range than its key's; so can one by a member of several groups that has not read the split yet, where its own group writes that range; ended by rows PR 1b
+    // INTERIM(v32): with one writer group a member knows no ranges of a dataset split into several, so a row served and not kept whose key was first recorded under another record of a replacement goes by its own subject and not by that anchor, and can be served in another range than its key's; so can one by a member of several groups that has not read the split yet, where its own group writes that range; ended by rows PR 1c
     let mut anchors = if groups.ranges_of(dataset).is_empty() {
         BTreeMap::new()
     } else {
@@ -9128,7 +9128,7 @@ impl Lake {
                     if !event.replaced_instrument_id.is_empty() && !stays.is_empty() {
                         // A reader holds what it heard; the writer keeps it,
                         // group 0's (step 3d).
-                        // INTERIM(v32): a replacement heard while database 0 does not answer is warned of here and never kept, so a key first recorded under the replaced record and restated under the one that stays goes by its new subject's hash, to another range, and reads follow no alias; ended by rows PR 1b
+                        // INTERIM(v32): a replacement heard while database 0 does not answer is warned of here and never kept, so a key first recorded under the replaced record and restated under the one that stays goes by its new subject's hash, to another range, and reads follow no alias; ended by rows PR 1c
                         if self.keeps() {
                             if let Err(failed) =
                                 self.store
