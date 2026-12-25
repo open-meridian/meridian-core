@@ -213,6 +213,7 @@ def lapse_as_ruled(roll, lease, member, at, spent):
     if not downs:
         return (f"{whose}, which its Lease named, did not step down before it: the named process still ran, and a "
                 f"running writer's Lease does not lapse"), None
+    # INTERIM(v33): a second takeover record of one lapse, a taker's raise made again under the same Lease, each record saying it lapsed, is a fault on a correct run ("one failed release leaves one lapse"): the first spends the one failed release that shows the lapse (the decisions log, 2026-12-25, "Part 3a's harness, session 8 accepted"); until the published chart is on the six-token grammar, when no writer is refused by a rolled-back broker
     left = [e for e in downs if any(line in said for said in e["said"] for line in NOT_GIVEN_UP) and id(e) not in spent]
     if not left:
         return (f"{whose}, which its Lease named, did not say \"{NOT_GIVEN_UP[0]}\" or \"{NOT_GIVEN_UP[1]}\" as it "
