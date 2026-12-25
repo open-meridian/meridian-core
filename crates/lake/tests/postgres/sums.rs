@@ -37,18 +37,28 @@ fn every_sum(reader: &Spread, dataset: &str) -> Vec<(&'static str, Result<String
     (0..5).map(|n| one_sum(reader, dataset, n)).collect()
 }
 
-/// `then` run on this thread the first `times` times a sum has asked
-/// database 0 and not yet database 1, with how often it was: answers how
-/// often. A sum another test of this process makes is not this thread's.
+/// [`at_a_point`], once a sum has asked database 0 and not yet database 1.
 fn once_zero_answered(
+    times: usize,
+    then: impl Fn(usize) + Send + Sync + 'static,
+) -> Arc<AtomicUsize> {
+    at_a_point("lake.sum.database", "0", times, then)
+}
+
+/// `then` run on this thread the first `times` times a sum reaches `point`
+/// of `database`, with how often it was: answers how often. A sum another
+/// test of this process makes is not this thread's.
+fn at_a_point(
+    point: &str,
+    database: &str,
     times: usize,
     then: impl Fn(usize) + Send + Sync + 'static,
 ) -> Arc<AtomicUsize> {
     let made = Arc::new(AtomicUsize::new(0));
     let (counted, mine) = (Arc::clone(&made), std::thread::current().id());
     points::arm(
-        "lake.sum.database",
-        "0",
+        point,
+        database,
         Arc::new(move |_: &str| -> Result<(), String> {
             let n = counted.load(Ordering::SeqCst);
             if std::thread::current().id() == mine && n < times {
@@ -163,5 +173,54 @@ fn a_sum_over_an_item_the_record_places_nowhere_is_refused_by_name() {
     let reader = reader(&a, opener(&record), &seated);
     for (sum, answered) in every_sum(&reader, &a.dataset) {
         refused(sum, &answered, &[&a.dataset, "in no database"]);
+    }
+}
+
+/// A range held in database 0, its group's home database 1 since the count
+/// was raised, copied home between database 1's heads and its rows: the
+/// copy's rows were counted beside the source's, the heads naming no such
+/// range. Each sum reads both in one snapshot (section 5 rule 3), so none
+/// counts the copy.
+#[test]
+fn a_copy_made_between_a_sums_heads_and_its_rows_is_not_counted() {
+    use meridian_changes::groups::{owner, Groups};
+    let urls = two_databases();
+    let dataset = (0..)
+        .map(|n| unique(&format!("coinbase-1:sum-copy{n}")))
+        .find(|dataset| owner(dataset, 2) == 1)
+        .unwrap();
+    // One database: group 1 writes it there.
+    let writer = PostgresStore::connect(&urls[0], 4)
+        .unwrap()
+        .with_groups(Groups::new(1, 2).unwrap());
+    writer.adopt().unwrap();
+    let subject = unique("LCL-SUM-COPY");
+    writer
+        .record(
+            &dataset,
+            vec![trade(&dataset, "before", &subject, 10)],
+            1_000,
+        )
+        .unwrap();
+    for n in 0..5 {
+        // Two databases: a member that has settled no range as home yet.
+        let [(zeros, zero), _] = members_over(&urls);
+        let (sum, before) = one_sum(&zero, &dataset, n);
+        let (from, to, copied) = (zeros[0].clone(), zeros[1].clone(), dataset.clone());
+        let made = at_a_point("lake.sum.heads", "1", 1, move |_| {
+            to.copy_range_from(&from, &copied, 0).unwrap();
+        });
+        let (_, counted) = one_sum(&zero, &dataset, n);
+        points::disarm("lake.sum.heads", "1");
+        assert_eq!(made.load(Ordering::SeqCst), 1, "{sum}: copied under it");
+        assert_eq!(format!("{counted:?}"), format!("{before:?}"), "{sum}");
+        let mut home = postgres::Client::connect(&urls[1], postgres::NoTls).unwrap();
+        for table in ["lake_row", "lake_latest", "lake_partition"] {
+            home.execute(
+                &format!("DELETE FROM {table} WHERE dataset = $1"),
+                &[&dataset],
+            )
+            .unwrap();
+        }
     }
 }

@@ -4851,67 +4851,29 @@ impl Store for PostgresStore {
     }
 
     fn counts(&self) -> Result<BTreeMap<String, (u64, u64)>> {
-        let mut conn = self.conn()?;
-        let Some(served) = self.served_everywhere(&mut *conn)? else {
-            return Ok(conn
-                .query(
-                    "SELECT dataset, count(*), count(*) FILTER (WHERE unconverted)
-                       FROM lake_row GROUP BY dataset",
-                    &[],
+        Ok(self
+            .counted(|_, several| {
+                format!(
+                    "SELECT {}, count(*), count(*) FILTER (WHERE r.unconverted)
+                       FROM lake_row r GROUP BY 1",
+                    counted::of_row(several)
                 )
-                .map_err(unavailable)?
-                .iter()
-                .map(|r| {
-                    (
-                        r.get::<_, String>(0),
-                        (r.get::<_, i64>(1) as u64, r.get::<_, i64>(2) as u64),
-                    )
-                })
-                .collect());
-        };
-        // Several databases (step 3d): each range's rows where it is read,
-        // a dataset's ranges summed here and across databases by the spread.
-        let mut out: BTreeMap<String, (u64, u64)> = BTreeMap::new();
-        for r in conn
-            .query(
-                "SELECT dataset, coalesce(partition, dataset), count(*),
-                        count(*) FILTER (WHERE unconverted)
-                   FROM lake_row GROUP BY 1, 2",
-                &[],
-            )
-            .map_err(unavailable)?
-        {
-            if !served(&r.get::<_, String>(1)) {
-                continue;
-            }
-            let at = out.entry(r.get(0)).or_default();
-            at.0 += r.get::<_, i64>(2) as u64;
-            at.1 += r.get::<_, i64>(3) as u64;
-        }
-        Ok(out)
+            })?
+            .into_iter()
+            .map(|(dataset, [rows, unconverted])| (dataset, (rows, unconverted)))
+            .collect())
     }
 
     fn rows_in_force(&self) -> Result<BTreeMap<String, u64>> {
         // The catalogue's own figure, kept as each batch commits: no row
         // read, no month table locked (v31a.17).
-        let mut conn = self.conn()?;
-        let served = self.served_everywhere(&mut *conn)?;
-        let mut out: BTreeMap<String, u64> = BTreeMap::new();
-        for row in conn
-            .query(
-                "SELECT dataset, in_force FROM lake_partition WHERE in_force > 0",
-                &[],
-            )
-            .map_err(unavailable)?
-        {
-            let partition: String = row.get(0);
-            if served.as_ref().is_some_and(|served| !served(&partition)) {
-                continue;
-            }
-            *out.entry(crate::range::dataset_of(&partition).to_string())
-                .or_default() += row.get::<_, i64>(1) as u64;
-        }
-        Ok(out)
+        Ok(self
+            .counted(|_, _| {
+                "SELECT dataset, in_force FROM lake_partition WHERE in_force > 0".to_string()
+            })?
+            .into_iter()
+            .map(|(dataset, [rows])| (dataset, rows))
+            .collect())
     }
 
     fn unconverted_counts(&self) -> Result<BTreeMap<String, u64>> {
@@ -7036,6 +6998,11 @@ impl PostgresStore {
             .map(|row| (row.partition.clone(), row.served))
             .collect();
         noted(rows);
+        // A test commits a copy here, between the heads and the rows.
+        if cfg!(debug_assertions) {
+            meridian_changes::moves::points::reached("lake.sum.heads", &self.database.to_string())
+                .map_err(StoreError::Unavailable)?;
+        }
         Ok(Some(move |partition: &str| {
             served
                 .get(partition)
