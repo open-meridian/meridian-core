@@ -3,6 +3,24 @@
 
 use super::*;
 
+/// A dataset [`Mover::begin`] marked as under way, freed as this is
+/// dropped: however its move ended, or stopped before it began.
+pub(super) struct UnderWay<'a>(&'a Mover, &'a str);
+
+impl<'a> UnderWay<'a> {
+    pub(super) fn until_dropped(mover: &'a Mover, partition: &'a str) -> Self {
+        Self(mover, crate::range::dataset_of(partition))
+    }
+}
+
+impl Drop for UnderWay<'_> {
+    fn drop(&mut self) {
+        let marked = self.0.under_way.lock();
+        let mut marked = marked.unwrap_or_else(std::sync::PoisonError::into_inner);
+        marked.remove(self.1);
+    }
+}
+
 impl Mover {
     /// The moves a changed count of writer groups calls for (section 6.8,
     /// Triggers; question 10): each open range whose row names another
@@ -36,16 +54,14 @@ impl Mover {
                 // Decided and run under the one-at-a-time lock, the moves by
                 // hand read then, so a move by hand that ended a moment ago
                 // is never undone (the review's C8).
+                let under_way = UnderWay::until_dropped(self, &partition);
                 let alone = self.one.lock().expect("moves poisoned");
                 let done = self.rebalance_one(&partition, &mut silent);
                 if let Some(Ok(done)) = &done {
                     self.log(done);
                 }
                 drop(alone);
-                self.under_way
-                    .lock()
-                    .expect("moves poisoned")
-                    .remove(crate::range::dataset_of(&partition));
+                drop(under_way);
                 match done {
                     Some(Ok(done)) => ended.push(done),
                     Some(Err(failed)) => tracing::warn!(

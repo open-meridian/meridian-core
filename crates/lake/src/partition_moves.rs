@@ -1095,7 +1095,9 @@ impl Mover {
 
     /// The move, start to end, after [`Mover::check`] and [`Mover::begin`]:
     /// how it ended, its record made, not yet logged.
+    /// However it ends, at its first look alike, its dataset is free after.
     pub fn run(&self, partition: &str, target: u32, asked: &Asked) -> Result<Ended> {
+        let _under_way = serving::UnderWay::until_dropped(self, partition);
         // To another database than the one it is written in: once every
         // member reads both.
         if self.rollout.is_some() && self.stores.len() > 1 {
@@ -1131,10 +1133,6 @@ impl Mover {
         if let (true, Ok(done)) = (self.logs, &ended) {
             self.log(done);
         }
-        self.under_way
-            .lock()
-            .expect("moves poisoned")
-            .remove(crate::range::dataset_of(partition));
         ended
     }
 

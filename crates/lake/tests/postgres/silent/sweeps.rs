@@ -152,3 +152,24 @@ fn the_counts_moves_of_a_split_datasets_ranges_wait_for_a_silent_database() {
         "{ended:?}"
     );
 }
+
+/// A move by hand that stops at its first look, the database the record
+/// names silent, frees its dataset: asked again, it is made. Before, every
+/// later move of the dataset, by hand or by the count, was refused as beside
+/// one under way until the mover started again.
+#[test]
+fn a_move_stopped_at_its_first_look_leaves_its_dataset_free_to_move() {
+    let lake = Lake::new();
+    let (mover, _zero, dataset) = beside(&lake, "freed");
+    assert!(mover.begin(&dataset));
+    let mut admin = lake.silent(0);
+    let stopped = mover.run(&dataset, 2, &Asked::default());
+    assert!(
+        matches!(stopped, Err(StoreError::Unavailable(_))),
+        "{stopped:?}"
+    );
+    admin.batch_execute("ROLLBACK").unwrap();
+    assert!(mover.begin(&dataset), "still under way: {stopped:?}");
+    let ended = mover.run(&dataset, 2, &Asked::default());
+    assert!(matches!(ended, Ok(Ended::Moved(_))), "{ended:?}");
+}
