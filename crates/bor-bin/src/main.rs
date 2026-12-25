@@ -253,6 +253,7 @@ fn run() -> Result<(), String> {
         groups.count(),
         Some(partitions),
     );
+    // INTERIM(v32): a writer's or a standby's start waits, not ready, until every book database has connected and verified, so while one of several does not answer no member started again comes up, though its own group's database answers: the accounts of a group with no other member running wait for the silent database, their acts refused or unanswered and asked again by their callers; one already running goes on, and nothing is lost; until it is ruled which version ends it
     let mut stores = Vec::new();
     for (d, url) in databases.urls().iter().enumerate() {
         stores.push(connect(d, url)?);
@@ -419,7 +420,7 @@ fn run() -> Result<(), String> {
                     .await;
                 }
             });
-            // INTERIM(v32): a reader starts by the heads of every book database, so while one is silent no reader started again comes up, and the reads of the others' accounts have the readers left and the writers alone; one running goes on, until PR 1c starts it on the databases that answer
+            // INTERIM(v32): a reader's start waits, not ready, until every book database has connected and verified, so while one of several does not answer no reader started again comes up; one already running goes on until it next reconciles with its writer (the writer's first answer or restart, or a read answered from the primary past its wait), which reads every database's heads and leaves it unready past its lag bound until the silent one answers; the writers answer for the accounts meanwhile, and nothing is lost or answered from behind; ended by the readers' start PR, before the release
             let start = tokio::task::block_in_place(|| meridian_bor::Store::heads(record.as_ref()))
                 .map_err(|failed| format!("the book's heads could not be read: {failed}"))?;
             let followed = meridian_member::member::Followed::from_heads(start);

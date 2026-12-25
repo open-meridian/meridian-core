@@ -226,6 +226,7 @@ fn run() -> Result<(), String> {
     // Every database's store, database 0 first: what the lake writes and
     // reads through, and what a move warms and switches (step 3d).
     let mut every_database: Vec<Arc<PostgresStore>> = Vec::new();
+    // INTERIM(v32): a writer's or a standby's start waits, not ready, until every lake database has connected and verified, so while one of several does not answer no member started again comes up, though its own group's database answers: the ranges of a group with no other member running wait for the silent database, their writes refused or unanswered and sent again by their writers; one already running goes on, and nothing is lost; until it is ruled which version ends it
     if databases.several() {
         for (d, url) in databases.urls().iter().enumerate() {
             every_database.push(Arc::new(connect(d as u32, url)?));
@@ -433,7 +434,7 @@ fn run() -> Result<(), String> {
             });
             // Where it starts following from: the primary's heads before its
             // hot layer holds anything.
-            // INTERIM(v32): a reader that starts while one of several lake databases does not answer ends, and is started again, until it does, so it serves no read of the datasets in those that answer either; one already started goes on; ended by rows PR 1c, a start from the databases that answer, whose follower takes up the silent one's partitions, refused retryably by name until then, once it answers
+            // INTERIM(v32): a reader's start waits, not ready, until every lake database has connected and verified, so while one of several does not answer no reader started again comes up; one already running goes on until it next reconciles with its writer (the writer's first answer or restart, or a read answered from the primary past its wait), which reads every database's heads and leaves it unready past its lag bound until the silent one answers; the writers answer meanwhile, and nothing is lost or answered from behind; ended by the readers' start PR, before the release
             let start = tokio::task::block_in_place(|| record.heads())
                 .map_err(|failed| format!("the lake's heads could not be read: {failed}"))?;
             let followed = meridian_member::member::Followed::from_heads(start);
