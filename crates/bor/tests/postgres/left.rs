@@ -63,7 +63,8 @@ pub(in super::super) async fn moved_and_never_let_go(h: &TwoDatabases, account: 
     ));
     let answered = super::super::placing::moved_by_request(h, 0, account, to).await;
     admin("DROP TRIGGER not_let_go ON book_account".into());
-    assert!(answered.is_err(), "its let-go failed after its open");
+    // Open where it went, whatever its let-go came to (DL 2026-12-25 03:48, 3).
+    assert!(answered.is_ok(), "{answered:?}");
     write_once(&h.one.0, account, 2).await.unwrap();
     let (stale, now) = blocking(|| (held_whole(h, 0, account), held_whole(h, 1, account)));
     assert_eq!(stale.0.as_deref(), Some(to), "a row never let go");

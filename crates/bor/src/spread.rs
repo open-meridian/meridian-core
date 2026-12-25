@@ -658,7 +658,7 @@ impl Store for Spread {
             .database(at)
             .journal_written_in(account_id, std::slice::from_ref(&held.partition))?;
         let opened = there.iter().rev().find_map(crate::journal::moved_of);
-        if !opened.is_some_and(|moved| moved.to_partition == held.partition) {
+        if opened.is_none_or(|moved| moved.to_partition != held.partition) {
             return Ok(());
         }
         for (d, store) in self.stores.iter().enumerate() {
