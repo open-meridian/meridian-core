@@ -102,3 +102,62 @@ fn a_partition_past_a_lowered_count_out_of_reach_is_held_after_the_seed_too() {
     let words = held.expect_err("held").to_string();
     assert!(words.contains("not raised by writer group 1"), "{words}");
 }
+
+/// Its head's sequence and epoch in database 0.
+fn recorded(book: &Lowered) -> (i64, i64) {
+    let read = "SELECT sequence, epoch FROM book_partition_head WHERE partition = $1";
+    let row = losing(&book.urls[0]).query_one(read, &[&book.partition]);
+    let row = row.unwrap();
+    (row.get(0), row.get(1))
+}
+
+/// Raised by an earlier writer of the placed group and seeded, a new writer
+/// of that group holding its seat, its take not raised: the database did
+/// not answer its raise. The head stands at its row's token and at what the
+/// group last raised to, so the sweep leaves it, as it does the same head
+/// not seeded. The new writer's acts are refused until its raise, nothing
+/// recorded under the old token, and taken after it, under its own.
+#[test]
+fn a_partition_past_a_lowered_count_seeded_waits_for_a_new_writers_raise() {
+    let book = three_lowered("bor_seeded_new_writer", 1, 2, 1);
+    book.swept_and_written_by(&book.members[1]);
+    book.seeded();
+    assert!(book.head_against_row().is_eq(), "seeded to its head's");
+    let mine = Groups::new(1, 2).unwrap();
+    let joined = if book.urls[0].contains('?') { "&" } else { "?" };
+    let bounded = format!(
+        "{}{joined}options=-c%20statement_timeout%3D1000",
+        &*book.urls[0]
+    );
+    let store = PostgresStore::connect(&bounded, 4).unwrap();
+    let store = store.with_groups(mine).with_partitions(8);
+    store.pin_owners().unwrap();
+    let stores = vec![Arc::new(store)];
+    let (seated, by) = crate::placing::seat_taken(&book.record, 1, 2);
+    crate::placing::through_record(&stores, &book.record, &seated);
+    let next = Spread::new(stores, mine);
+    let was = recorded(&book);
+    let taken = by.token.expect("a token").epoch as i64;
+    assert!(taken > was.1, "{taken}");
+    book.mover().finish_or_undo();
+    if let Err(held) = mover_store(&book).serves(&book.partition) {
+        panic!("held by the sweep: {held}");
+    }
+    let mut silent = losing(&book.urls[0]);
+    let lock = "BEGIN; LOCK TABLE book_partition_head IN ACCESS EXCLUSIVE MODE";
+    silent.batch_execute(lock).unwrap();
+    next.take_over(&by).expect_err("its raise not answered");
+    crate::seats::act_once(&next, &book.account).expect_err("refused before its raise");
+    silent.batch_execute("ROLLBACK").unwrap();
+    let refused = crate::seats::act_once(&next, &book.account);
+    let words = refused.expect_err("refused, answered").to_string();
+    assert!(words.contains("is not raised"), "{words}");
+    assert_eq!(recorded(&book), was, "recorded before its raise");
+    next.take_over(&by).expect("raised");
+    crate::seats::act_once(&next, &book.account).expect("written after its raise");
+    let (sequence, epoch) = recorded(&book);
+    assert!(sequence > was.0, "{sequence}");
+    assert_eq!(epoch, taken, "under its own token");
+    assert!(book.head_against_row().is_gt(), "raised above its row");
+    book.swept_and_written_by(&next);
+}
