@@ -173,3 +173,104 @@ fn a_move_stopped_at_its_first_look_leaves_its_dataset_free_to_move() {
     let ended = mover.run(&dataset, 2, &Asked::default());
     assert!(matches!(ended, Ok(Ended::Moved(_))), "{ended:?}");
 }
+
+/// Database `d` taking no session until [`Refusing::ends`]: a pool's
+/// connection is waited for until the pool gives up, half a minute.
+struct Refusing(postgres::Client, String);
+
+impl Refusing {
+    fn sessions_of(lake: &Lake, d: usize) -> Refusing {
+        let name: String = postgres::Client::connect(&lake.urls[d], postgres::NoTls)
+            .unwrap()
+            .query_one("SELECT current_database()::text", &[])
+            .unwrap()
+            .get(0);
+        let mut admin = postgres::Client::connect(&test_database(), postgres::NoTls).unwrap();
+        admin
+            .batch_execute(&format!(
+                "ALTER DATABASE \"{name}\" WITH ALLOW_CONNECTIONS false"
+            ))
+            .unwrap();
+        admin
+            .execute(
+                "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE datname = $1",
+                &[&name],
+            )
+            .unwrap();
+        Refusing(admin, name)
+    }
+
+    fn ends(mut self) {
+        let allowed = format!("ALTER DATABASE \"{}\" WITH ALLOW_CONNECTIONS true", self.1);
+        self.0.batch_execute(&allowed).unwrap();
+    }
+}
+
+/// The sweep beside a database that takes no session at all: one wait for a
+/// connection of its pool, whatever the datasets beside it. Before, each
+/// dataset's lineage waited one more out, at home already or not, under the
+/// lock every move takes.
+#[test]
+fn a_sweep_waits_for_one_connection_of_a_database_that_refuses_them_all() {
+    let lake = Lake::new();
+    let datasets: Vec<String> = (0..3)
+        .map(|n| lake.standing_in(0, &format!("refused{n}")).0)
+        .collect();
+    let named: Vec<&str> = datasets.iter().map(String::as_str).collect();
+    let record = super::super::split::seeded("lake_refused_sweep", 2, &named);
+    let (stores, _member) = lake.fresh();
+    let mover = Mover::new(
+        stores,
+        Groups::new(0, 2).unwrap(),
+        Settings::default(),
+        Arc::new(SystemClock),
+    )
+    .through_record(
+        super::super::moves::opener(&record),
+        super::super::moves::mover_of(&record),
+    );
+    let refusing = Refusing::sessions_of(&lake, 1);
+    let asked = now_ns();
+    let ended = mover.sweep();
+    let took = Duration::from_nanos((now_ns() - asked) as u64);
+    refusing.ends();
+    assert_eq!(ended.len(), 0, "nothing to move");
+    assert!(took >= Duration::from_secs(5), "not refused: {took:?}");
+    assert!(took < Duration::from_secs(45), "asked again: {took:?}");
+}
+
+/// The ownership record silent from a sweep's middle: the ranges the count
+/// would move wait for one session of it, not one each.
+#[test]
+fn a_record_that_goes_silent_in_a_sweep_is_asked_once_more_and_no_more() {
+    let lake = Lake::new();
+    let datasets: Vec<String> = (0..4)
+        .map(|n| lake.standing_in(1, &format!("unrecorded{n}")).0)
+        .collect();
+    let named: Vec<&str> = datasets.iter().map(String::as_str).collect();
+    let record = super::super::split::seeded("lake_record_silent", 2, &named);
+    let (stores, _member) = lake.fresh();
+    let opened = super::super::moves::opener(&record);
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = asked.clone();
+    let mover = Mover::new(
+        stores,
+        Groups::new(0, 2).unwrap(),
+        Settings::default(),
+        Arc::new(SystemClock),
+    )
+    .through_record(
+        Arc::new(move || {
+            // The sweep's list is answered, and nothing after it.
+            match counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                0 => opened(),
+                _ => Err("no session within its bound".to_string()),
+            }
+        }),
+        super::super::moves::mover_of(&record),
+    );
+    let ended = mover.sweep();
+    assert!(ended.is_empty(), "{ended:?}");
+    let asked = asked.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(asked, 2, "sessions of the record asked for");
+}

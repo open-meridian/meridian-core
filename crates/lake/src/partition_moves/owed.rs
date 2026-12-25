@@ -541,7 +541,7 @@ impl Mover {
             here.hold_one(partition, words.clone());
             return Err(StoreError::Unavailable(words));
         }
-        if !self.target_ready(partition, to) {
+        if !self.target_ready(partition, to, &mut Silent::default()) {
             return Err(StoreError::Unavailable(format!(
                 "{partition} is not moved on to writer group {to} yet: its writer has not taken \
                  over"

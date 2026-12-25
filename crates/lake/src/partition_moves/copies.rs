@@ -180,12 +180,12 @@ impl Mover {
                 continue;
             };
             // Nothing is let go but beside its open row there.
-            if silent.contains(&(named as usize)) {
+            if silent.holds(named as usize) {
                 continue;
             }
             for d in (0..self.stores.len()).filter(|d| *d != named as usize) {
                 let key = (d, partition.clone());
-                if silent.contains(&d) || self.is_let_gone(&key, row.token) {
+                if silent.holds(d) || self.is_let_gone(&key, row.token) {
                     continue;
                 }
                 let gone = match self.stores[d].holds_latest(partition) {
@@ -193,15 +193,15 @@ impl Mover {
                     // Its open owed still: that source is not asked for its
                     // lock, which one that does not answer holds up.
                     Ok(true) => match self.is_open(named as usize, partition) {
-                        Ok(true) => self.let_go_in(d, partition, row.token),
+                        Ok(true) => silent.ask_record(|| self.let_go_in(d, partition, row.token)),
                         Ok(false) => Ok(None),
                         Err(failed) => {
-                            silent.insert(named as usize);
+                            silent.databases.insert(named as usize);
                             Err(failed)
                         }
                     },
                     Err(failed) => {
-                        silent.insert(d);
+                        silent.databases.insert(d);
                         Err(failed)
                     }
                 };

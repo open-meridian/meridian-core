@@ -1,0 +1,59 @@
+//! What did not answer in one sweep, asked nothing more in it: a sweep holds
+//! the lock every move takes, and a pool gives a connection up only after
+//! half a minute, so one silent database asked of each range would hold
+//! every move for hours (M2 6.2; DL 2026-12-25 02:12, 4, and 03:56, 1).
+
+use super::*;
+
+/// The lake's databases, by number, and the ownership record, that did not
+/// answer in one sweep. The next asks them again.
+#[derive(Default)]
+pub(super) struct Silent {
+    pub(super) databases: BTreeSet<usize>,
+    record: bool,
+}
+
+impl Silent {
+    /// Whether database `d` did not answer.
+    pub(super) fn holds(&self, d: usize) -> bool {
+        self.databases.contains(&d)
+    }
+
+    /// What `ask` reads in `store`, database `d`: refused with nothing asked
+    /// where it did not answer before, and it is not asked again after this.
+    pub(super) fn ask<T>(
+        &mut self,
+        d: usize,
+        store: &PostgresStore,
+        ask: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        if self.holds(d) {
+            return Err(StoreError::Unavailable(format!(
+                "{} did not answer this sweep: the next asks it",
+                store.named_here()
+            )));
+        }
+        let answered = ask();
+        if answered.is_err() {
+            self.databases.insert(d);
+        }
+        answered
+    }
+
+    /// What `ask` reads or does by the record: [`Self::ask`]'s, only where
+    /// its refusal is the record's own silence. One range's refusal by it is
+    /// an answer.
+    pub(super) fn ask_record<T>(&mut self, ask: impl FnOnce() -> Result<T>) -> Result<T> {
+        use meridian_changes::seat::{silent, CONTROL_SILENT};
+        if self.record {
+            return Err(StoreError::Unavailable(silent(
+                "it did not answer this sweep, and the next asks it",
+            )));
+        }
+        let answered = ask();
+        if let Err(StoreError::Unavailable(words)) = &answered {
+            self.record = words.contains(CONTROL_SILENT);
+        }
+        answered
+    }
+}

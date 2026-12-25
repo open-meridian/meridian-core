@@ -41,7 +41,10 @@ impl Mover {
         };
         // Left in a database its group does not write (the hold), it moves
         // by hand to a group that does.
-        let (from, at) = match self.held_away(partition).map_err(unavailable)? {
+        let (from, at) = match self
+            .held_away(partition, &mut Silent::default())
+            .map_err(unavailable)?
+        {
             Some((group, d)) if group >= self.groups.count() => {
                 return Err(precondition(held::past_the_count(
                     partition,
@@ -52,7 +55,10 @@ impl Mover {
             }
             Some((group, d)) => (group, d as u32),
             None => {
-                let Some((from, tip)) = self.owner_now(partition).map_err(unavailable)? else {
+                let Some((from, tip)) = self
+                    .owner_now(partition, &mut Silent::default())
+                    .map_err(unavailable)?
+                else {
                     return Err(invalid(
                         "partition",
                         format!(

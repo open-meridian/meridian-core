@@ -36,13 +36,13 @@ impl Mover {
         // the count in the same sweep.
         let mut seen = held;
         for (d, store) in self.stores.iter().enumerate() {
-            if silent.contains(&d) {
+            if silent.holds(d) {
                 continue;
             }
             let ranges = match store.ranges() {
                 Ok(ranges) => ranges,
                 Err(failed) => {
-                    silent.insert(d);
+                    silent.databases.insert(d);
                     tracing::warn!(%failed, "the lake's ranges were not read");
                     continue;
                 }
@@ -82,7 +82,7 @@ impl Mover {
     /// owner's home: its move's ending, or none where it stays, as it does
     /// while a database that may hold it is in `silent`.
     fn rebalance_one(&self, partition: &str, silent: &mut Silent) -> Option<Result<Ended>> {
-        if silent.contains(&0) {
+        if silent.holds(0) {
             return None;
         }
         // Where a deployment admin moved a range by hand, it stays (section
@@ -91,7 +91,7 @@ impl Mover {
         let by_hand = match self.stores[0].moved_by_hand() {
             Ok(by_hand) => by_hand,
             Err(failed) => {
-                silent.insert(0);
+                silent.databases.insert(0);
                 tracing::warn!(%failed, "the moves by hand were not read: no range moved by the count");
                 return None;
             }
@@ -115,15 +115,17 @@ impl Mover {
                 .ok()
                 .flatten()
                 .is_some_and(|tip| !tip.let_go);
-            if written_there && (self.left_away(partition, away) || !self.rolled_out(partition)) {
+            if written_there
+                && (self.left_away(partition, away, silent) || !self.rolled_out(partition))
+            {
                 return None;
             }
-            if !self.target_ready(partition, away.0) {
+            if !self.target_ready(partition, away.0, silent) {
                 return None;
             }
-            return Some(self.run_alone(partition, away.0, &Asked::default(), Some(away)));
+            return self.run_by_count(partition, away.0, Some(away), silent);
         }
-        let now = match self.owner_now(partition) {
+        let now = match self.owner_now(partition, silent) {
             Ok(Some((now, _))) => now,
             Ok(None) => return None,
             Err(failed) => {
@@ -135,18 +137,20 @@ impl Mover {
             crate::range::dataset_of(partition),
             self.groups.count(),
         );
-        // Its lineage may be in a silent database alone, and with it that an
-        // admin placed it by hand: it stays until that database answers.
-        if !silent.is_empty() && super::held::of_a_split(partition) {
-            return None;
+        // A split's range alone came of another: its lineage as the database
+        // it was split in holds it, the longest. That may be a silent one
+        // alone, and with it that an admin placed the range by hand: it
+        // stays until every database answers.
+        let mut lineage = vec![partition.to_string()];
+        if super::held::of_a_split(partition) {
+            for (d, store) in self.stores.iter().enumerate() {
+                match silent.ask(d, store, || store.lineage_of(partition)) {
+                    Ok(held) if held.len() > lineage.len() => lineage = held,
+                    Ok(_) => {}
+                    Err(_) => return None,
+                }
+            }
         }
-        // Its lineage as the database it was split in holds it: the longest.
-        let lineage = self
-            .stores
-            .iter()
-            .filter_map(|store| store.lineage_of(partition).ok())
-            .max_by_key(Vec::len)
-            .unwrap_or_else(|| vec![partition.to_string()]);
         let placed = lineage
             .iter()
             .find_map(|range| by_hand.get(range))
@@ -155,19 +159,36 @@ impl Mover {
         if now == wanted
             || placed
             || self.left_where_it_is(partition, (now, at), wanted)
-            || !self.target_ready(partition, wanted)
+            || !self.target_ready(partition, wanted, silent)
         {
             return None;
         }
-        Some(self.run_alone(partition, wanted, &Asked::default(), None))
+        self.run_by_count(partition, wanted, None, silent)
+    }
+
+    /// [`Self::run_alone`] by the count, once the record answers for the
+    /// range: one silent stops the sweep's moves at the first, not at each.
+    fn run_by_count(
+        &self,
+        partition: &str,
+        target: u32,
+        away: Option<(u32, usize)>,
+        silent: &mut Silent,
+    ) -> Option<Result<Ended>> {
+        if let Err(failed) = silent.ask_record(|| self.assigned_now(partition)) {
+            tracing::warn!(partition, %failed, "a range is not moved by the count yet");
+            return None;
+        }
+        Some(self.run_alone(partition, target, &Asked::default(), away))
     }
 
     /// Whether writer group `target`'s writer has taken over in its
     /// database: else a range is left to a later sweep -- the count raised,
     /// its writer not started -- never moved under an epoch no takeover
     /// recorded (the book's CI 43820357549).
-    pub(super) fn target_ready(&self, partition: &str, target: u32) -> bool {
-        match self.database_of(target).group_ready(target) {
+    pub(super) fn target_ready(&self, partition: &str, target: u32, silent: &mut Silent) -> bool {
+        let to = self.database_of(target);
+        match silent.ask(self.number_of(to), to, || to.group_ready(target)) {
             Ok(true) => true,
             Ok(false) => {
                 tracing::info!(

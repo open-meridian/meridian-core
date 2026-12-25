@@ -12,7 +12,7 @@ impl Mover {
     /// ended by a later sweep.
     pub(super) fn points_kept(&self, silent: &Silent) -> Vec<Vec<(String, String)>> {
         let kept = self.stores.iter().enumerate().map(|(d, store)| {
-            if silent.contains(&d) {
+            if silent.holds(d) {
                 return Vec::new();
             }
             store.points_kept().unwrap_or_else(|failed| {

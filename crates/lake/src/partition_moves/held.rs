@@ -14,7 +14,7 @@
 
 use meridian_changes::databases::of_group;
 
-use super::Mover;
+use super::{Mover, Silent};
 use crate::store::Result;
 
 /// Whether `partition` came of a split.
@@ -72,11 +72,15 @@ impl Mover {
     /// The writer group and database a split dataset's range is open in,
     /// where that database is not its group's: a changed count left it
     /// there.
-    pub(super) fn held_away(&self, partition: &str) -> Result<Option<(u32, usize)>> {
+    pub(super) fn held_away(
+        &self,
+        partition: &str,
+        silent: &mut Silent,
+    ) -> Result<Option<(u32, usize)>> {
         if !of_a_split(partition) {
             return Ok(None);
         }
-        let Some((_, d)) = self.misplaced(partition, &mut super::Silent::new())? else {
+        let Some((_, d)) = self.misplaced(partition, silent)? else {
             return Ok(None);
         };
         Ok(self.stores[d]
@@ -115,8 +119,13 @@ impl Mover {
     /// [`Self::left_where_it_is`] of a range open in database `at`, away
     /// from the home of `owner`, its group at the count now. Not read, it
     /// is left too: the next sweep reads it again.
-    pub(super) fn left_away(&self, partition: &str, (owner, at): (u32, usize)) -> bool {
-        match self.held_away(partition) {
+    pub(super) fn left_away(
+        &self,
+        partition: &str,
+        (owner, at): (u32, usize),
+        silent: &mut Silent,
+    ) -> bool {
+        match self.held_away(partition, silent) {
             Ok(held) => {
                 let of = held.map_or(owner, |(group, _)| group);
                 self.left_where_it_is(partition, (of, at as u32), owner)

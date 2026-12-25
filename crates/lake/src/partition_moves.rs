@@ -33,9 +33,11 @@ mod owed;
 mod points;
 mod request;
 mod serving;
+mod silence;
 mod strays;
 mod undone;
 
+use silence::Silent;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -169,10 +171,6 @@ pub struct Mover {
     /// rows naming a group past the count: said again only where it changed.
     past: std::sync::atomic::AtomicUsize,
 }
-
-/// The databases, by number, that did not answer in one sweep: asked
-/// nothing more in it, so that no range of another waits for one again.
-type Silent = BTreeSet<usize>;
 
 /// A move intended in the record (M2 4.2 step 1): its item, and its row as
 /// the intent left it, which the switch or the abort compares.
@@ -485,15 +483,17 @@ impl Mover {
     /// [`Self::finish_or_undo`], and the ranges it left as they are: held,
     /// or not finished this time; and the databases that did not answer it.
     fn finished_or_held(&self) -> (Vec<Ended>, BTreeSet<String>, Silent) {
-        let (mut left, mut silent) = (BTreeSet::new(), Silent::new());
+        let (mut left, mut silent) = (BTreeSet::new(), Silent::default());
         let Some((open, _)) = &self.record else {
             return (Vec::new(), left, silent);
         };
         let alone = self.one.lock().expect("moves poisoned");
         let listed = open()
             .map_err(|failed| meridian_changes::seat::silent(&failed))
-            .and_then(|mut client| assignment::list(&mut client, "lake", None));
-        let listed = match listed {
+            .and_then(|mut client| assignment::list(&mut client, "lake", None))
+            .map_err(meridian_changes::seat::silent_where_cancelled)
+            .map_err(StoreError::Unavailable);
+        let listed = match silent.ask_record(|| listed) {
             Ok(listed) => listed,
             Err(failed) => {
                 tracing::warn!(%failed, "the record's moves were not read: none finished or undone");
@@ -512,7 +512,7 @@ impl Mover {
             .map(|(d, store)| match store.heads_held() {
                 Ok(heads) => Some(heads),
                 Err(failed) => {
-                    silent.insert(d);
+                    silent.databases.insert(d);
                     tracing::warn!(%failed, "a lake database's rows were not read");
                     None
                 }
@@ -524,7 +524,8 @@ impl Mover {
         for held in &listed.items {
             let partition = held.item.clone();
             let done = match held.assigned.moving_to {
-                Some(to) => self.finish_or_undo_one(&partition, &held.assigned, to, false),
+                Some(to) => silent
+                    .ask_record(|| self.finish_or_undo_one(&partition, &held.assigned, to, false)),
                 None => {
                     let here = held.assigned.database.unwrap_or(0) as usize;
                     let Some(listed) = heads.get(here).and_then(Option::as_ref) else {
@@ -550,7 +551,9 @@ impl Mover {
                     // Its last move's open was answered with that move; one
                     // moved on from there is a move of its own.
                     let named = held.assigned.writer_group;
-                    self.open_owed(&partition, &held.assigned, &Asked::default(), None)
+                    let by_count = Asked::default();
+                    silent
+                        .ask_record(|| self.open_owed(&partition, &held.assigned, &by_count, None))
                         .map(|ended| ended.filter(|ended| ended.moved_to() != Some(named)))
                 }
             };
@@ -982,28 +985,18 @@ impl Mover {
     ///
     /// A database in `silent` is not asked, and one that does not answer
     /// goes there: refused either way, but where the record names another.
+    /// The record alike, once it does not answer.
     fn misplaced(&self, partition: &str, silent: &mut Silent) -> Result<Option<(u32, usize)>> {
-        let mut tip_in = |store: &Arc<PostgresStore>| {
-            let d = self.number_of(store);
-            if silent.contains(&d) {
-                return Err(StoreError::Unavailable(format!(
-                    "{} did not answer this sweep: the next asks it",
-                    store.named_here()
-                )));
-            }
-            let tip = store.range_tip(partition);
-            if tip.is_err() {
-                silent.insert(d);
-            }
-            tip
+        let tip_in = |store: &Arc<PostgresStore>, silent: &mut Silent| {
+            silent.ask(self.number_of(store), store, || store.range_tip(partition))
         };
         let dataset = crate::range::dataset_of(partition);
         // The owner the row in `store` names, where it stands further on
         // than at that owner's home: once moved home, the home holds it
         // level, and it is not moved again. Or level with a home that is a
         // move's pointer to it: its open owed (the review's C3).
-        let mut from_home = |store: &Arc<PostgresStore>| -> Result<Option<u32>> {
-            let Some(tip) = tip_in(store)? else {
+        let from_home = |store: &Arc<PostgresStore>, silent: &mut Silent| -> Result<Option<u32>> {
+            let Some(tip) = tip_in(store, silent)? else {
                 return Ok(None);
             };
             let owner = tip
@@ -1011,7 +1004,7 @@ impl Mover {
                 .filter(|group| *group < self.groups.count())
                 .unwrap_or_else(|| meridian_changes::groups::owner(dataset, self.groups.count()));
             let home = self.database_of(owner);
-            let at_home = tip_in(home)?;
+            let at_home = tip_in(home, silent)?;
             let pointed = at_home.as_ref().is_some_and(|at| at.let_go);
             let further = !Arc::ptr_eq(store, home)
                 && !tip.closed
@@ -1021,7 +1014,7 @@ impl Mover {
         };
         let mut named = None;
         for (d, store) in self.stores.iter().enumerate() {
-            let owner = from_home(store);
+            let owner = from_home(store, silent);
             if matches!(owner, Ok(None)) {
                 continue;
             }
@@ -1030,7 +1023,7 @@ impl Mover {
             // nor is that database's silence.
             let of_record = match named {
                 Some(read) => read,
-                None => *named.insert(self.named_now(partition)?),
+                None => *named.insert(silent.ask_record(|| self.named_now(partition))?),
             };
             if of_record.is_none_or(|database| database as usize == d) {
                 if let Some(owner) = owner? {
@@ -1060,16 +1053,22 @@ impl Mover {
         open()
             .map_err(|failed| meridian_changes::seat::silent(&failed))
             .and_then(|mut client| assignment::now(&mut client, &item))
+            .map_err(meridian_changes::seat::silent_where_cancelled)
             .map_err(StoreError::Unavailable)
     }
 
-    fn owner_now(&self, partition: &str) -> Result<Option<(u32, crate::postgres::RangeTip)>> {
+    fn owner_now(
+        &self,
+        partition: &str,
+        silent: &mut Silent,
+    ) -> Result<Option<(u32, crate::postgres::RangeTip)>> {
         let dataset = crate::range::dataset_of(partition);
         let guess = self.groups.owner_by(partition, dataset);
         let mut asked = vec![self.database_of(guess)];
         asked.extend(self.stores.iter());
         for store in asked {
-            let Some(tip) = store.range_tip(partition)? else {
+            let tip = silent.ask(self.number_of(store), store, || store.range_tip(partition))?;
+            let Some(tip) = tip else {
                 continue;
             };
             self.groups.assign(partition, tip.writer_group);
@@ -1101,10 +1100,10 @@ impl Mover {
         // To another database than the one it is written in: once every
         // member reads both.
         if self.rollout.is_some() && self.stores.len() > 1 {
-            let written = match self.misplaced(partition, &mut Silent::new())? {
+            let written = match self.misplaced(partition, &mut Silent::default())? {
                 Some((_, d)) => Some(&self.stores[d]),
                 None => self
-                    .owner_now(partition)?
+                    .owner_now(partition, &mut Silent::default())?
                     .map(|(from, _)| self.database_of(from)),
             };
             if written.is_some_and(|written| !Arc::ptr_eq(written, self.database_of(target))) {
@@ -1113,7 +1112,7 @@ impl Mover {
         }
         // Held in a database its group does not write, it moves from there.
         let away = self
-            .held_away(partition)?
+            .held_away(partition, &mut Silent::default())?
             .filter(|(group, _)| *group < self.groups.count());
         self.run_from(partition, target, asked, away)
     }
@@ -1164,9 +1163,11 @@ impl Mover {
         let (from, source) = match away {
             Some((group, d)) => (group, &self.stores[d]),
             None => {
-                let (from, _) = self.owner_now(partition)?.ok_or_else(|| {
-                    StoreError::Unavailable(format!("the lake has no range {partition}"))
-                })?;
+                let (from, _) = self
+                    .owner_now(partition, &mut Silent::default())?
+                    .ok_or_else(|| {
+                        StoreError::Unavailable(format!("the lake has no range {partition}"))
+                    })?;
                 (from, self.database_of(from))
             }
         };
