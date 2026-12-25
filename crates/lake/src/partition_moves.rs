@@ -289,6 +289,7 @@ impl Mover {
             store: "lake".into(),
             item: partition.to_string(),
         };
+        // INTERIM(v32): a control database that takes a session and never answers still holds, for as long as its server keeps the session, a move's intent and every move behind it, a let-go's read of where its range is (`written_in`), a member's reads until it has first listed what it does not reach (`Reach`), a member's start as it pins the ranges the record does not name, a writer's raise over the ranges its take did not answer (`placed_away`), and each change of an item's row (`assignment::set`), whose lost answer has no rule; beside them, a plugin's last trades in a dataset never written look at the record once for each subject and window (`latest_recorded`), and a commit whose answer was lost is never taken into the writer's memory; ended by rows PR 1c, each read of the record bounded, a rule for a change's lost answer, one look a call, and a row found recorded taken into memory
         let mut client = open()
             .map_err(|failed| StoreError::Unavailable(meridian_changes::seat::silent(&failed)))?;
         // Split, and its split not in the record yet: whatever row it has is

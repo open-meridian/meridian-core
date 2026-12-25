@@ -156,6 +156,7 @@ pub fn serve(bus: &Arc<meridian_bus::Bus>, mover: &Arc<Mover>) {
             reason: request.reason.clone(),
         };
         let mover = mover.clone();
+        // INTERIM(v32): a move by hand whose thread the system does not start keeps its dataset marked as under a move, in the book its partition, so every later move of it is refused until the member starts again; ended by rows PR 1c, the mark's guard made before the thread and moved into it, in the lake and the book
         std::thread::spawn(move || {
             match mover.run(&request.partition, request.target_group, &asked) {
                 Ok(_) if mover.logs => {}
