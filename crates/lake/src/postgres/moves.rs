@@ -978,6 +978,34 @@ pub(crate) fn taken_from_of(
         .collect())
 }
 
+/// Each part of `answered` with rows found unchanged told where its ranges'
+/// sources stood ([`taken_from_of`]), in the transaction that found them:
+/// refused by `database`'s name where it does not say.
+pub(crate) fn say_taken_from(
+    client: &mut impl GenericClient,
+    answered: &mut [Result<Recorded>],
+    (database, stream): (u32, Option<i64>),
+) -> Result<()> {
+    let unchanged = (answered.iter().flatten()).flat_map(|part| &part.unchanged_in);
+    let ranges: std::collections::BTreeSet<String> =
+        unchanged.map(|(range, _)| range.clone()).collect();
+    if ranges.is_empty() {
+        return Ok(());
+    }
+    let taken = taken_from_of(client, &Vec::from_iter(ranges), stream).map_err(|failed| {
+        StoreError::Unavailable(format!(
+            "lake database {database} did not say where the sources of this write's ranges \
+             stood in the stream ({failed}): ask again"
+        ))
+    })?;
+    for part in answered.iter_mut().flatten() {
+        part.taken_from = (part.unchanged_in.iter())
+            .filter_map(|(range, _)| Some((range.clone(), *taken.get(range)?)))
+            .collect();
+    }
+    Ok(())
+}
+
 impl PostgresStore {
     /// This member seen in the lake's members (step 3d; ruled 2026-11-15):
     /// its row in this database, the lake's database 0, made or brought up

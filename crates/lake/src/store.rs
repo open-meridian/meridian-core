@@ -343,12 +343,11 @@ impl Counted {
     /// takes again finds the rows its first take counted unchanged too:
     /// those are taken off where the part is kept, by what it holds
     /// already.
-    pub fn did(
-        &self,
-        dataset: &str,
-        done: &Recorded,
-        taken_from: &dyn Fn(&str) -> Option<u64>,
-    ) -> Counts {
+    pub fn did(&self, dataset: &str, done: &Recorded) -> Counts {
+        let taken_from = |range: &str| {
+            let of = |(named, _): &&(String, u64)| named == range;
+            done.taken_from.iter().find(of).map(|(_, at)| *at)
+        };
         let named: u32 = done.unchanged_in.iter().map(|(_, rows)| *rows).sum();
         // Rows found unchanged that no range was named for: the dataset's
         // own full range.
@@ -375,13 +374,8 @@ impl Counted {
     /// counted the row its source had counted (PR CI 43684440785's shape,
     /// its answering group the move's target: recorded 1, unchanged 1 for
     /// one row).
-    pub fn did_and_answers(
-        &self,
-        dataset: &str,
-        done: &mut Recorded,
-        taken_from: &dyn Fn(&str) -> Option<u64>,
-    ) -> Counts {
-        let did = self.did(dataset, done, taken_from);
+    pub fn did_and_answers(&self, dataset: &str, done: &mut Recorded) -> Counts {
+        let did = self.did(dataset, done);
         done.unchanged = did.unchanged;
         did
     }
@@ -484,6 +478,10 @@ pub struct Recorded {
     /// were written apart (step 3d; spec 6.7): what a write's part counts
     /// by the range ([`Counted::did`]).
     pub unchanged_in: Vec<(String, u32)>,
+    /// Where the source of each range of `unchanged_in` stood in the stream
+    /// when the range last moved in (`lake_partition.taken_from`), as the
+    /// commit's own transaction read it; none for a range that never moved.
+    pub taken_from: Vec<(String, u64)>,
     /// The epoch each range's rows were committed under, by its partition:
     /// the token its head was admitted under, as its commit's own
     /// transaction read it (M2 3.3; 7.1 I1). What its rows say in the
@@ -536,6 +534,7 @@ impl Recorded {
                 .push((partition.to_string(), more.unchanged));
         }
         self.unchanged_in.extend(more.unchanged_in);
+        self.taken_from.extend(more.taken_from);
         for (range, epoch) in more.epochs {
             self.committed_under(&range, epoch);
         }

@@ -2775,6 +2775,9 @@ impl PostgresStore {
                 }
             }
         }
+        if self.groups.several() {
+            moves::say_taken_from(tx, &mut answered, (self.database, self.stream_identity()))?;
+        }
         Ok(answered)
     }
 }
@@ -3635,25 +3638,12 @@ impl PostgresStore {
             // a range moved in (`taken_from`), or this group's own earlier take
             // of a write taken again -- as many rows as its part holds
             // already, each of which this take found unchanged.
-            let taken_from = if batch.counted.is_empty() {
-                BTreeMap::new()
-            } else {
-                let ranges: Vec<String> = answered
-                    .iter()
-                    .flatten()
-                    .flat_map(|part| part.unchanged_in.iter().map(|(range, _)| range.clone()))
-                    .chain(part_datasets.iter().cloned())
-                    .collect();
-                moves::taken_from_of(&mut **tx, &ranges, self.stream_identity())?
-            };
             for counted in &mut batch.counted {
                 let mut did = counted.already;
                 for place in counted.parts.clone() {
                     match (answered.get_mut(place), part_datasets.get(place)) {
                         (Some(Ok(part)), Some(dataset)) => {
-                            did.add(counted.did_and_answers(dataset, part, &|range| {
-                                taken_from.get(range).copied()
-                            }));
+                            did.add(counted.did_and_answers(dataset, part));
                         }
                         // Refused by the lake's rule 5: kept with the part, for
                         // the group answering the write (ruled 2026-11-15).

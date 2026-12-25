@@ -26,6 +26,8 @@ mod passed_over;
 mod record;
 #[path = "silent/sweeps.rs"]
 mod sweeps;
+#[path = "silent/taken_from.rs"]
+mod taken_from;
 
 /// Two lake databases, the second's sessions of the fresh member's giving up
 /// after a second: writer group 0's home is the first.
