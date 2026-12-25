@@ -403,7 +403,13 @@ impl PostgresStore {
                     _ => Err(not_switched(words)),
                 }
             }
-            Err(failed) => Err(not_switched(failed.to_string())),
+            // It may have landed: asked again, the row read first says.
+            Err(meridian_changes::assignment::NotSet::Failed(words)) => {
+                Err(StoreError::Unavailable(format!(
+                    "account {account_id}'s move from {from} to {to} is not known to be switched \
+                     in the record: {words}: ask again"
+                )))
+            }
         }
     }
 

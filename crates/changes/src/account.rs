@@ -9,7 +9,7 @@
 //! rebuilt from. It is read on a member's cache miss only, never per act;
 //! only the book's login writes it (M2 2.1, A12).
 
-use crate::assignment::{Mover, NotSet};
+use crate::assignment::{self, Item, Mover, NotSet};
 use crate::generation::{end, said, session};
 
 /// Every refusal of the accounts' seed begins with this.
@@ -25,6 +25,9 @@ pub const MOVE_REFUSED: &str = "account move refused:";
 /// that places an account again where its partition's database holds no
 /// row of it ([`Recorded::placed_first`]).
 pub const FIRST_PLACEMENT: &str = "first-placement";
+
+/// The cause of a move's change row ([`move_to`]).
+const MOVED: &str = "AccountMoved";
 
 /// Seed the accounts' rows from the book's journals (M2 2.5): each
 /// `(account, partition)` the partition its open entry names. Set-based,
@@ -147,6 +150,12 @@ impl Recorded {
     pub fn placed_first(&self) -> bool {
         self.cause.as_deref() == Some(FIRST_PLACEMENT)
     }
+
+    /// Whether the record says the account never moved: its newest change
+    /// is there, and is no move's.
+    fn never_moved(&self) -> bool {
+        self.cause.as_deref().is_some_and(|cause| cause != MOVED)
+    }
 }
 
 /// `account`'s row in the record, with the cause of its newest change row
@@ -207,10 +216,14 @@ pub fn among(
 /// only by `holder`, the record's current holder of the seat of the writer
 /// group `from` is in, at the token it holds it under, under the book's
 /// login. On a session `open` makes; an answer not known is read back on
-/// another, the lost session ended first (M2 2.3): a row naming `to` then
-/// is this move's, as only the source's seat holder moves it out of `from`.
-/// Answers `to` where it was won or read back landed; why not otherwise,
-/// and nothing is written.
+/// another, the lost session ended first (M2 2.3). It has three ends:
+/// - made, the row naming `to`: answers it;
+/// - [`NotSet::Refused`], known not made: the row in `from`, the account
+///   never moved, and, read after it, the seat still `holder`'s at its
+///   token;
+/// - [`NotSet::Failed`], not known: any other row or none read. So is a row
+///   in `from` of an account that moved before: it holds no token, and `to`'s
+///   writer may have moved it back, under no seat of `holder`'s.
 pub fn move_to(
     open: &dyn Fn() -> Result<postgres::Client, String>,
     account: &str,
@@ -260,17 +273,36 @@ pub fn move_to(
             "{words}; the read-back could not connect: {connect}"
         ))
     })?;
-    end(&mut again, &sent_on)
-        .map_err(|ended| failed(format!("{words}; not known whether it landed: {ended}")))?;
-    match now(&mut again, account) {
-        Ok(Some(held)) if held == to => Ok(held),
-        Ok(held) => Err(NotSet::Refused(format!(
-            "{MOVE_REFUSED} not made: its answer was lost ({words}), and the read-back finds \
-             account {account} in {}",
-            held.as_deref().unwrap_or("no partition")
-        ))),
-        Err(read) => Err(failed(format!(
+    let unread = |read: String| {
+        failed(format!(
             "{words}; not known whether it landed: the read-back failed: {read}"
-        ))),
+        ))
+    };
+    end(&mut again, &sent_on).map_err(unread)?;
+    let held = recorded(&mut again, account).map_err(unread)?;
+    match held {
+        Some(held) if held.partition == to => return Ok(held.partition),
+        Some(held) if held.partition == from && held.never_moved() => {
+            let source = Item {
+                store: "bor".into(),
+                item: from.to_string(),
+            };
+            let group = assignment::now(&mut again, &source)
+                .map_err(unread)?
+                .map(|source| source.writer_group);
+            if let Some(group) = group {
+                if assignment::seated_still(&mut again, "bor", group, holder).map_err(unread)? {
+                    return Err(NotSet::Refused(format!(
+                        "{MOVE_REFUSED} not made: its answer was lost ({words}), and the \
+                         read-back finds account {account} in {from}, never moved"
+                    )));
+                }
+            }
+        }
+        _ => {}
     }
+    Err(failed(format!(
+        "{words}; not known whether it landed: account {account} was moved since it was placed, or \
+         the seat it was moved by has changed"
+    )))
 }

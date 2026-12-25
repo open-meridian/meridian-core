@@ -348,7 +348,7 @@ fn a_placement_and_a_miss_on_a_silent_record_name_the_control_database() {
 /// The book's partitions P0 and P2 in writer group 0 and P1 in group 1,
 /// each group's seat taken (`bor-0`, `bor-1`), and ACC-1 placed in P0:
 /// the record, and each seat's holder at its token.
-fn moving_accounts(tag: &str) -> (Scratch, PostgresStore, [assignment::Mover; 2]) {
+pub(super) fn moving_accounts(tag: &str) -> (Scratch, PostgresStore, [assignment::Mover; 2]) {
     use meridian_changes::account;
     let (url, kept) = store_at(tag);
     let mut record = client(&url);

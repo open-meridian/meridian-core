@@ -1489,3 +1489,5 @@ fn with_the_record_wired_the_owners_read_on_the_timer_are_the_records() {
 
 #[path = "placing/hand_on.rs"]
 mod hand_on;
+#[path = "placing/lost_switch.rs"]
+mod lost_switch;

@@ -17,19 +17,19 @@ pub fn once(
     then: impl Fn(&mut postgres::Client) + Send + Sync + 'static,
 ) -> Arc<Open> {
     let mut client = connected(url).expect("the record answers");
-    let arguments: String = client
+    let its = client
         .query_one(
-            "SELECT pg_get_function_arguments(oid) FROM pg_proc
+            "SELECT pg_get_function_arguments(oid), pg_get_function_result(oid) FROM pg_proc
               WHERE proname = $1 AND pronamespace = current_schema()::regnamespace",
             &[&function],
         )
-        .expect("one function of the name")
-        .get(0);
+        .expect("one function of the name");
+    let (arguments, result): (String, String) = (its.get(0), its.get(1));
     client
         .batch_execute(&format!(
             "CREATE SEQUENCE answers_lost;
              ALTER FUNCTION {function} RENAME TO {function}_answered;
-             CREATE FUNCTION {function}({arguments}) LANGUAGE plpgsql AS $$
+             CREATE FUNCTION {function}({arguments}) RETURNS {result} LANGUAGE plpgsql AS $$
              BEGIN
                  PERFORM nextval('answers_lost');
                  RAISE EXCEPTION 'the answer was lost' USING ERRCODE = 'connection_failure';

@@ -4099,6 +4099,8 @@ mod answered;
 mod assignment;
 #[path = "postgres/conformance.rs"]
 mod conformance;
+#[path = "postgres/lost_account_move.rs"]
+mod lost_account_move;
 #[path = "postgres/lost_change.rs"]
 mod lost_change;
 

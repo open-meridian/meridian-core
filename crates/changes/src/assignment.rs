@@ -853,8 +853,18 @@ fn not_made(
     if now(client, item)?.as_ref() != as_read {
         return Ok(false);
     }
+    seated_still(client, &item.store, writer_group, mover)
+}
+
+/// Whether the seat of `store`'s `writer_group` is `mover`'s at its token.
+pub(crate) fn seated_still(
+    client: &mut postgres::Client,
+    store: &str,
+    writer_group: u32,
+    mover: &Mover,
+) -> Result<bool, String> {
     let seat = crate::seat::Seat {
-        store: item.store.clone(),
+        store: store.into(),
         writer_group,
         // Not asked by: the read is of the seat's row.
         writer_groups: 0,
