@@ -5,11 +5,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use meridian_clock::Deadline;
 use meridian_domain::v1::Envelope;
 
 use super::Bus;
 use crate::backend::{BusError, Handler};
-use crate::routing::{self, Address, Heard, Next, OwnerMap, Retry};
+use crate::routing::{self, Address, Heard, Next, OwnerMap, OwnerMapReader, Retry};
 
 /// The items a request names, in its row's order: an account, a range, the
 /// sender's kept-state range. Given by the asker's caller, which reads its
@@ -17,12 +18,77 @@ use crate::routing::{self, Address, Heard, Next, OwnerMap, Retry};
 /// request is addressed `any`.
 pub type ItemsOf = Arc<dyn Fn(&str, &Envelope) -> Vec<String> + Send + Sync>;
 
+/// The map a bus routes its requests by.
+#[derive(Clone)]
+pub enum RoutedBy {
+    /// With its reader: an account it doesn't hold is looked up, and it is
+    /// read first where a refusal says to (M5 5.1, 5.4).
+    Reader(Arc<OwnerMapReader>),
+    /// Alone, on what it holds.
+    Map(Arc<OwnerMap>),
+}
+
+impl RoutedBy {
+    fn map(&self) -> &OwnerMap {
+        match self {
+            RoutedBy::Reader(reader) => reader.map(),
+            RoutedBy::Map(map) => map,
+        }
+    }
+}
+
+impl From<Arc<OwnerMapReader>> for RoutedBy {
+    fn from(reader: Arc<OwnerMapReader>) -> Self {
+        RoutedBy::Reader(reader)
+    }
+}
+
+impl From<Arc<OwnerMap>> for RoutedBy {
+    fn from(map: Arc<OwnerMap>) -> Self {
+        RoutedBy::Map(map)
+    }
+}
+
 /// What the asker's routing holds: its map, and how a request's items are
 /// read.
 #[derive(Clone)]
 pub(super) struct Asking {
-    pub(super) map: Arc<OwnerMap>,
-    pub(super) items_of: ItemsOf,
+    by: RoutedBy,
+    items_of: ItemsOf,
+}
+
+/// What one request names: its row, its item, and whether that is an
+/// account, routed by the partition the map holds it in (5.1).
+struct Asked<'a> {
+    row: &'a routing::Row,
+    item: &'a str,
+    account: bool,
+}
+
+impl RoutedBy {
+    /// Where the request that names `asked` goes: its account looked up
+    /// first where the map holds no owner for it, by `by` at the latest.
+    /// One the record places nowhere, or whose lookup is not answered, goes
+    /// to `any`.
+    async fn address(&self, asked: &Asked<'_>, by: &Deadline) -> Address {
+        let &Asked { row, item, account } = asked;
+        let map = self.map();
+        if let RoutedBy::Reader(reader) = self {
+            let owned = row.answerer != routing::Answerer::Any;
+            if account && owned && map.owner(row.store, item, true).is_none() {
+                if let Err(why) = reader.look_up(row.store, item, by).await {
+                    tracing::debug!("{item} of {} is asked of any: {why}", row.store);
+                }
+            }
+        }
+        routing::address(map, row, item, account)
+    }
+}
+
+/// When what a request asks of the map must have ended: its `deadline` less
+/// the time its answer needs to get back.
+fn before_answering(deadline: &Deadline) -> Deadline {
+    Deadline::after(routing::hold_budget(deadline.left()))
 }
 
 impl Bus {
@@ -161,14 +227,16 @@ impl Bus {
     /// Route each request this bus asks by `map` (M5 5.1, 5.2), its items
     /// read by `items_of`. Set once; unset, every request is addressed
     /// `any`, as before.
-    pub fn route_by(&self, map: Arc<OwnerMap>, items_of: ItemsOf) -> Result<(), String> {
+    pub fn route_by(&self, map: impl Into<RoutedBy>, items_of: ItemsOf) -> Result<(), String> {
+        let by = map.into();
         self.asking
-            .set(Asking { map, items_of })
+            .set(Asking { by, items_of })
             .map_err(|_| "this bus already routes by a map".to_string())
     }
 
     /// Ask `topic` of whoever owns what it names (M5 5.2, 5.4): to the
-    /// owner its map names, the routed token stamped; re-routed once on an
+    /// owner its map names, an account it doesn't hold looked up first, the
+    /// routed token stamped; re-routed once on an
     /// ownership refusal; held while nobody serves the owner asked, to the
     /// deadline less `ANSWER_BACK`. Unrouted, or a row the map says nothing
     /// of, asked of `any`.
@@ -182,6 +250,10 @@ impl Bus {
         let Some((asking, row)) = self.asking.get().zip(routing::row(topic)) else {
             return backend.request(topic, envelope, timeout).await;
         };
+        // One deadline for the lookup and for every attempt: each is given
+        // what is left of it, time spent inside an attempt counted as time
+        // spent holding is (5.4, "the time left travels with each attempt").
+        let deadline = Deadline::after(timeout);
         let items = (asking.items_of)(topic, &envelope);
         // The item, and whether it is an account: routed by the partition
         // the map holds it in everywhere after (5.1).
@@ -201,20 +273,21 @@ impl Bus {
             // asker's split and assembly land.
             _ => (String::new(), false),
         };
+        let asked = Asked {
+            row: &row,
+            item: &item,
+            account,
+        };
         let sent = if item.is_empty() {
             Address::any()
         } else {
-            routing::address(&asking.map, &row, &item, account)
+            asking
+                .by
+                .address(&asked, &before_answering(&deadline))
+                .await
         };
         self.asked_of(
-            &backend,
-            topic,
-            envelope,
-            timeout,
-            &asking.map,
-            &row,
-            (&item, account),
-            sent,
+            &backend, topic, envelope, &deadline, &asking.by, &asked, sent,
         )
         .await
     }
@@ -225,17 +298,14 @@ impl Bus {
         backend: &Arc<dyn crate::Backend>,
         topic: &str,
         envelope: Envelope,
-        timeout: Duration,
-        map: &OwnerMap,
-        row: &routing::Row,
-        (item, account): (&str, bool),
+        deadline: &Deadline,
+        by: &RoutedBy,
+        asked: &Asked<'_>,
         mut sent: Address,
     ) -> crate::Result<Envelope> {
+        let &Asked { row, item, account } = asked;
+        let map = by.map();
         let mut retry = Retry::default();
-        // One deadline for every attempt: each is given what is left of it,
-        // time spent inside an attempt counted as time spent holding is
-        // (5.4, "the time left travels with each attempt").
-        let deadline = meridian_clock::Deadline::after(timeout);
         loop {
             let left = deadline.left();
             let answered = backend

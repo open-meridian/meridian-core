@@ -11,6 +11,9 @@ use super::*;
 use crate::backend::{Answer, Backend, Subscription};
 use crate::routing::{Token, ANY};
 
+#[path = "asking_reading_tests.rs"]
+mod reading;
+
 /// What a fake broker heard: each request's topic, owner and routed tokens.
 type Heard = Arc<Mutex<Vec<(String, String, Vec<(String, u64)>)>>>;
 

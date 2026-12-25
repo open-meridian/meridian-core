@@ -291,6 +291,11 @@ impl OwnerMapReader {
         }
     }
 
+    /// The map it keeps.
+    pub fn map(&self) -> &OwnerMap {
+        &self.map
+    }
+
     /// What this asker may see changed: its roles, its entitlements, or the
     /// running instances that declare what it reads. What it gained changed
     /// before the position it holds, so it reads from the first entry, and a
@@ -457,8 +462,18 @@ impl OwnerMapReader {
         }
     }
 
-    /// The answer to `request`, of no generation below `newest`.
-    async fn ask(
+    /// The answer to `request`, of no generation below `newest`. Boxed: the
+    /// bus asks it for a request it routes by this map, and a future can't
+    /// hold itself.
+    fn ask(
+        &self,
+        request: ReadOwnerMapRequest,
+        newest: u32,
+    ) -> Pin<Box<dyn Future<Output = Result<ReadOwnerMapReply, Unread>> + Send + '_>> {
+        Box::pin(self.asked(request, newest))
+    }
+
+    async fn asked(
         &self,
         request: ReadOwnerMapRequest,
         newest: u32,

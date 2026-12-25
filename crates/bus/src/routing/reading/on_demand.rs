@@ -70,9 +70,10 @@ impl Drop for Waiting<'_> {
 impl OwnerMapReader {
     /// The partition that holds `account` in `store`, asked of the conductor
     /// for a request whose deadline is `by`: once for every request that
-    /// misses it meanwhile, each to its own deadline. The partition's entry
-    /// is corrected upward by token, as any other is; the answer's position
-    /// is not one the map was read to, and is not kept.
+    /// misses it meanwhile, each to its own deadline. The map holds the
+    /// account in it from then on, and the partition's entry is corrected
+    /// upward by token, as any other is; the answer's position is not one
+    /// the map was read to, and is not kept.
     pub async fn look_up(&self, store: &str, account: &str, by: &Deadline) -> LookedUp {
         let waiting = self.lookups.wait_for(store, account);
         let answered = async {
@@ -102,6 +103,7 @@ impl OwnerMapReader {
         let entry = reply.entries.into_iter().find(|entry| entry.store == store);
         Ok(entry.map(|entry| {
             self.map.seed(std::slice::from_ref(&entry), 0);
+            self.map.seed_account(store, account, &entry.item);
             entry.item
         }))
     }
