@@ -752,8 +752,9 @@ build:
 # Everything that needs nothing but a toolchain: the unit tests, and the
 # integration tests that stand up their own world in-process -- the conductor
 # binary crate's wiring module on its own run, since a filter after -- applies to every
-# binary a run selects, the unit tests' too -- run from the test binaries'
-# image, which nothing compiles again (ruling 1068).
+# binary a run selects, the unit tests' too, and the store binaries' refused
+# starts (tests/start.rs) -- run from the test binaries' image, which nothing
+# compiles again (ruling 1068).
 #
 # The run's own output is kept, and on a failure the failing tests' is
 # printed from it: a run on CI is not repeatable at will, and a test that
@@ -765,7 +766,9 @@ build:
 UNIT_TESTS ?= all
 UNIT_TESTS_SOME = $(filter-out all,$(or $(strip $(UNIT_TESTS)),all))
 WIRING := run-tests -p meridian-conductor-bin --test it -- wiring::
-UNIT_TESTS_RUN = $(if $(UNIT_TESTS_SOME),$(if $(filter none,$(UNIT_TESTS)),true,run-tests $(addprefix -p ,$(UNIT_TESTS)) --lib$(if $(filter meridian-conductor-bin,$(UNIT_TESTS)), && $(WIRING))),run-tests --workspace --lib && $(WIRING))
+STARTED := meridian-bor-bin meridian-lake-bin
+STARTS = run-tests $(addprefix -p ,$(or $(filter $(STARTED),$(UNIT_TESTS)),$(STARTED))) --test start
+UNIT_TESTS_RUN = $(if $(UNIT_TESTS_SOME),$(if $(filter none,$(UNIT_TESTS)),true,run-tests $(addprefix -p ,$(UNIT_TESTS)) --lib$(if $(filter meridian-conductor-bin,$(UNIT_TESTS)), && $(WIRING))$(if $(filter $(STARTED),$(UNIT_TESTS)), && $(STARTS))),run-tests --workspace --lib && $(WIRING) && $(STARTS))
 test: tests-image
 	@log=$$(mktemp); \
 	mkdir -p .junit; \
