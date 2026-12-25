@@ -88,7 +88,9 @@ impl PostgresStore {
     /// write was told the range is, its own where the range was held: the
     /// record's row is read then, so a hold ends at its move's switch with
     /// the target named, and one here for a range the record gives this
-    /// writer goes on until its head opens (M2 4.2 step 5). A row that is not
+    /// writer goes on until its head opens (M2 4.2 step 5) -- while this
+    /// member holds its seat: read as another's, it is "not the owner" at
+    /// once, and steps down. A row that is not
     /// read says nothing of the owner: a range not held here is "not the
     /// owner" naming none, or the group a try was told, never this member's
     /// own view; the row read and the seat not, the write is to be asked
@@ -111,7 +113,9 @@ impl PostgresStore {
             (routed, _) => (range, routed),
         };
         let found = finds(&asked, mine, held, routed);
-        // One group's range is no other's: nothing to read of a hold.
+        // One group's range is no other's: nothing to read of a hold. So a
+        // member that lost its seat holds the write at most
+        // `moves.holdSeconds`, then refuses it, to be asked again.
         if found == Finds::Holds && (tried.is_none() || !self.groups.several()) {
             return Ok(Routed::Served);
         }
@@ -159,6 +163,7 @@ impl PostgresStore {
             self.groups.assign(range, Some(row.writer_group));
         }
         match (answer, row.as_ref().zip(seat)) {
+            (Answers::Serves, Some((_, Ok(seat)))) if self.seat_lost(range, &seat)? => {}
             (Answers::Serves, _) => return Ok(Routed::Served),
             (Answers::In(there), _) => return Ok(Routed::In(there)),
             (Answers::Another(group), _) => return not_the_owner(group),

@@ -71,7 +71,7 @@ fn seated_through(
 
 /// Group `group`'s seat taken in the record by `holder`, and `store` taken
 /// over under the take's answer: the seat as held from then.
-fn taken_over(
+pub(super) fn taken_over(
     store: &dyn Store,
     record: &Scratch,
     group: u32,

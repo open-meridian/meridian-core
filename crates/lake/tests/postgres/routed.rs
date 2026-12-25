@@ -1,18 +1,20 @@
 //! What the lake answers a write routed to its writer group (M5 5.3), over
 //! two writer groups, the record wired.
 
-use super::moved_in::{mover, seated, two_groups, written_by};
-use super::moves::{now, record_of};
+use super::moved_in::{mover, seated, taken_over, two_groups, written_by};
+use super::moves::{now, opener, record_of};
 use super::*;
 use meridian_bus::routing::asked::{self, Asked, OwnershipFacts};
 use meridian_bus::routing::Token;
 use meridian_changes::moves::points;
-use meridian_lake::partition_moves::{Asked as Move, Ended};
+use meridian_changes::seat::Seat;
+use meridian_lake::partition_moves::{Asked as Move, Ended, Mover, Settings};
 use meridian_lake::store::StoreError;
 
 /// A row of `dataset` keyed `key` written by `store` as a write addressed
 /// `owner`, its dataset routed by `routed`: what the bus would carry back
-/// where it was refused.
+/// where it was refused. One held is looked at once more, as its service
+/// does between its tries.
 fn written_as(
     store: &dyn Store,
     owner: &str,
@@ -26,6 +28,12 @@ fn written_as(
             .and_then(|()| store.record(dataset, vec![trade(dataset, key, "BTC-USD", 10)], 5_000))
             .map(drop)
             .map_err(|failed| {
+                let mine = owner.trim_start_matches('g').parse().ok();
+                let looked = match failed {
+                    StoreError::Held(_) => store.answers_as_routed(dataset, mine),
+                    _ => Ok(()),
+                };
+                let failed = looked.err().unwrap_or(failed);
                 if matches!(failed, StoreError::Fenced(_)) {
                     store.says_owner(&[dataset.to_string()]);
                 }
@@ -155,12 +163,105 @@ fn a_routed_write_is_held_until_its_moves_switch_and_then_the_targets() {
     for held in said.iter() {
         hold_ended(held);
     }
+    assert!(!meridian_changes::fenced_seen(), "its seat is its own");
     let after = token_in(&record, &dataset);
     assert!(after > before, "{after:?} {before:?}");
     let refused = missed(&written_as(zero.as_ref(), "g0", &dataset, "m2", before).unwrap_err());
     assert_eq!(owner_of(&refused), ("g1", after));
     // Its view of the range's owner is still the source's.
     written_as(one.as_ref(), "g1", &dataset, "m3", after).expect("the target serves it");
+}
+
+/// What `source`, group 0's writer, answers a write of `dataset` let go by
+/// `moved`, its move, at the point `let_go`, before the switch, group 0's seat another member's by
+/// then, and whether it was told to step down.
+fn asked_deposed(
+    source: &Arc<dyn Store>,
+    record: &Scratch,
+    dataset: &str,
+    (let_go, moved): (&'static str, impl FnOnce()),
+) -> (String, bool) {
+    let routed = token_in(record, dataset);
+    let said: Arc<std::sync::Mutex<Vec<(String, bool)>>> = Default::default();
+    points::arm(let_go, dataset, {
+        let (source, said) = (Arc::clone(source), Arc::clone(&said));
+        let (record, held) = (record.to_string(), dataset.to_string());
+        Arc::new(move |_| {
+            let open =
+                || postgres::Client::connect(&record, postgres::NoTls).map_err(|e| e.to_string());
+            let seat = Seat {
+                store: "lake".into(),
+                writer_group: 0,
+                writer_groups: 2,
+            };
+            meridian_changes::seat::take(&open, &seat, "lake-0-next", "a test's").unwrap();
+            assert!(!meridian_changes::fenced_seen(), "nothing refused yet");
+            // On a thread of its own, as a request is.
+            let (source, held) = (Arc::clone(&source), held.clone());
+            let asked = std::thread::spawn(move || {
+                let refused = written_as(source.as_ref(), "g0", &held, "d1", routed);
+                (refused.unwrap_err(), meridian_changes::fenced_seen())
+            });
+            said.lock().unwrap().push(asked.join().unwrap());
+            Ok(())
+        })
+    });
+    moved();
+    points::disarm(let_go, dataset);
+    let mut said = said.lock().unwrap();
+    assert_eq!(said.len(), 1, "asked once, let go: {said:?}");
+    said.remove(0)
+}
+
+/// Finding 2 of the review of part 2b's merge (M5 5.3, "its seat lost"): a
+/// range let go and not switched, its writer's seat another member's since,
+/// is "not the owner" with the facts, and the writer steps down; never held
+/// to the end of the hold.
+#[test]
+fn a_deposed_source_of_a_range_let_go_is_not_the_owner_at_once() {
+    let (_url, zero, one) = two_groups("lake-routed-deposed");
+    let dataset = written_by(&zero, 0, "routeddeposed");
+    zero.pin_owners().unwrap();
+    let record = record_of("lake_routed_deposed_record", &dataset, 2, (0, 0));
+    let mine = seated(&zero, &record, 0, "lake-0");
+    seated(&one, &record, 1, "lake-1");
+    let mover = mover(&zero, &record, mine);
+    let source: Arc<dyn Store> = zero;
+    let run = || drop(mover.run(&dataset, 1, &Move::default()));
+    let moved = ("lake.switch.let-go", run);
+    let (refused, stepped_down) = asked_deposed(&source, &record, &dataset, moved);
+    assert_eq!(missed(&refused).item, dataset);
+    assert!(stepped_down, "told to step down");
+}
+
+/// The same of a range on its way home, between two databases of its own
+/// group.
+#[test]
+fn a_deposed_source_of_a_range_let_go_home_is_not_the_owner_at_once() {
+    let urls = two_databases();
+    let [(zeros, member), _ones] = members_over(&urls);
+    member.adopt().unwrap();
+    // Written in the second database: the first is group 0's home.
+    let dataset = written_by(&zeros[1], 0, "routedhome");
+    for store in &zeros {
+        store.pin_owners().unwrap();
+        store.read_owners().unwrap();
+    }
+    let record = record_of("lake_routed_home_record", &dataset, 2, (0, 1));
+    let mine = taken_over(member.as_ref(), &record, 0, "lake-0");
+    for store in &zeros {
+        store.places_through_record(opener(&record), Arc::clone(&mine));
+    }
+    let mover = Mover::new(zeros.clone(), zeros[0].groups(), Settings::default(), {
+        Arc::new(SystemClock)
+    })
+    .through_record(opener(&record), mine);
+    let source: Arc<dyn Store> = member;
+    let swept = || drop(mover.sweep());
+    let moved = ("lake.switch.committed", swept);
+    let (refused, stepped_down) = asked_deposed(&source, &record, &dataset, moved);
+    assert_eq!(missed(&refused).item, dataset);
+    assert!(stepped_down, "told to step down");
 }
 
 /// Review b2-part2b F11, the lake's (M5 5.5: the source serves until the

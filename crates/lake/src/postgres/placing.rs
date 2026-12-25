@@ -516,6 +516,16 @@ impl PostgresStore {
         Ok(true)
     }
 
+    /// Whether `now`, this group's seat as read, is another member's
+    /// ([`Self::still_seated`]): never where this member knows none of its
+    /// own.
+    pub(super) fn seat_lost(&self, item: &str, now: &Now) -> Result<bool> {
+        match self.placing.get().and_then(|placing| (placing.seated)()) {
+            Some(seated) => Ok(!self.still_seated(now, item, &seated)?),
+            None => Ok(false),
+        }
+    }
+
     /// Before the transaction of a write to `dataset` of rows with `anchors`:
     /// each range they go to that this writer holds as the record had it at
     /// its raise, asked of the record again ([`Self::ask_held`]). Nothing is
