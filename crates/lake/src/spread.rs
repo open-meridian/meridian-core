@@ -609,7 +609,13 @@ impl Spread {
     ///   not answer may hold the head, and is never one that holds none
     ///   (section 5 rule 8; DL 2026-12-22, "rows PR 1b session 3's traces",
     ///   ruling 1): refused, to be asked again, naming the item and that
-    ///   database. A row that is not written -- let go, closed by a split,
+    ///   database.
+    /// - **One with a row at its owner's home waits for no other** (DL
+    ///   2026-12-23, PR 257): open there, or closed there by a split, it is
+    ///   not begun again there, and that database's store asks the rest
+    ///   itself before it commits ([`PostgresStore`]'s same-group fence).
+    ///   Nothing is settled by it.
+    /// - **A row that is not written** -- let go, closed by a split,
     ///   or another group's -- is a head too: its database refuses the write
     ///   by what the row says, and the item is not begun beside it.
     pub fn of(&self, partition: &str) -> Result<u32> {
@@ -634,10 +640,9 @@ impl Spread {
             self.database(d)
                 .range_tip(partition)
                 .map_err(|failed| match failed {
-                    StoreError::Unavailable(words) => StoreError::Unavailable(format!(
-                        "where {partition} is written cannot be told: lake database {d}, which \
-                         may hold its head, did not answer ({words}): ask again"
-                    )),
+                    StoreError::Unavailable(_) => {
+                        crate::postgres::whereabouts_unread(partition, d, &failed)
+                    }
                     other => other,
                 })
         };
@@ -668,12 +673,20 @@ impl Spread {
                 None => return Ok(named),
             }
         }
-        // INTERIM(v32): every lake database is asked for a dataset's head before it is begun, and an item the ownership record does not name is refused while one is silent, until a missing row in the record proves the dataset begun nowhere (DL 2026-12-22, rows PR 1b session 3's traces, ruling 1)
+        // INTERIM(v32): every lake database is asked for a dataset's head before it is begun, and an item that the ownership record does not name and that has no row at its owner's home is refused while one is silent, until a missing row in the record proves the dataset begun nowhere (DL 2026-12-22, rows PR 1b session 3's traces, ruling 1)
         let mut tips = Vec::new();
+        let mut unread = None;
         for d in 0..self.count() {
-            if let Some(tip) = looked(d)? {
-                tips.push((d, tip));
+            match looked(d) {
+                Ok(tip) => tips.extend(tip.map(|tip| (d, tip))),
+                Err(failed) => unread = unread.or(Some(failed)),
             }
+        }
+        if let Some(failed) = unread {
+            let stands = |(d, tip): &(u32, crate::postgres::RangeTip)| {
+                *d == home && !tip.let_go && (tip.closed || written(tip))
+            };
+            return tips.iter().any(stands).then_some(home).ok_or(failed);
         }
         // The furthest on, home where two stand level.
         let furthest = |among: &mut dyn Iterator<Item = &(u32, crate::postgres::RangeTip)>| {
@@ -1060,7 +1073,16 @@ impl Spread {
             .0
             .borrow_mut()
             .extend(noted.into_iter().filter(|row| row.database == d));
-        answer
+        // Its session's own words name no database.
+        answer.map_err(|failed| match failed {
+            StoreError::Unavailable(words) if !words.contains("ask again") => {
+                StoreError::Unavailable(format!(
+                    "lake database {d}, which this read needs, could not be read ({words}): ask \
+                     again"
+                ))
+            }
+            other => other,
+        })
     }
 
     /// Database 0's own writes: refused on a member whose group writes

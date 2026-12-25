@@ -65,7 +65,10 @@ impl Spread {
                         break;
                     };
                     let store = self.database(*named);
-                    if !store.range_tip(partition)?.is_some_and(|tip| tip.let_go) {
+                    let tip = store.range_tip(partition).map_err(|failed| {
+                        crate::postgres::whereabouts_unread(partition, *named, &failed)
+                    })?;
+                    if !tip.is_some_and(|tip| tip.let_go) {
                         return Ok(store);
                     }
                     if fresh {
