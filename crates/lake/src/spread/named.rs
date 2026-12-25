@@ -8,12 +8,32 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use meridian_changes::assignment::Assigned;
+
 use super::{Answered, Spread};
 use crate::postgres::PostgresStore;
 use crate::row::{DataType, Observation};
 use crate::store::{Result, Store, StoreError};
 
 type Items = BTreeMap<String, (u32, meridian_changes::token::Token)>;
+
+/// Whether the record's row for `item` says the database it names held rows
+/// of it: a move's switch wrote its close, after the copy, or a split made
+/// it there before the record named it. A row that says neither may be a
+/// first placement nothing was written to.
+// INTERIM(v32): a range first placed here, written, then lost with its database is read as never written, and answers empty, until a restore's reconcile (M2 4.7) finds it
+pub(super) fn rows_were_there(item: &str, assigned: &Assigned) -> bool {
+    assigned.closed_sequence.is_some() || crate::partition_moves::held::of_a_split(item)
+}
+
+/// A read of `item` refused: the record says database `named` held rows of
+/// it, and it holds no row of it.
+pub(super) fn no_row_of(item: &str, named: u32) -> StoreError {
+    StoreError::Unavailable(format!(
+        "range {item} is in database {named} by the ownership record, which holds no row of it: \
+         its copy there is not made yet, or was lost with the database: ask again"
+    ))
+}
 
 impl Answered {
     /// Whether each of `items` was answered by the database the ownership
@@ -52,7 +72,8 @@ impl Answered {
 impl Spread {
     /// The store `partition` is read in, alone of the lake's: the one the
     /// ownership record names, where one is wired, its map followed once
-    /// more where the range is let go there; else [`Self::of`]'s, by this
+    /// more where the range is let go there, or not there though the record
+    /// says it was ([`rows_were_there`]); else [`Self::of`]'s, by this
     /// member's own counts.
     pub(super) fn holding(&self, partition: &str) -> Result<&Arc<PostgresStore>> {
         if self.stores.len() > 1 && partition != meridian_changes::CONTROL {
@@ -68,8 +89,12 @@ impl Spread {
                     let tip = store.range_tip(partition).map_err(|failed| {
                         crate::postgres::whereabouts_unread(partition, *named, &failed)
                     })?;
-                    if !tip.is_some_and(|tip| tip.let_go) {
+                    let lost = tip.is_none() && routed.begun.contains(partition);
+                    if !lost && !tip.is_some_and(|tip| tip.let_go) {
                         return Ok(store);
+                    }
+                    if fresh && lost {
+                        return Err(no_row_of(partition, *named));
                     }
                     if fresh {
                         return Err(StoreError::Unavailable(format!(

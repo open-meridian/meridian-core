@@ -2,6 +2,7 @@
 //! lost, is copied again, never begun again at 1 by its own writer.
 
 use super::*;
+use crate::let_go_latest::no_row_named;
 
 /// Group 1's member of database 1, its seat taken and raised there.
 fn member(a: &Across, record: &Scratch) -> Arc<PostgresStore> {
@@ -76,9 +77,10 @@ fn a_moved_range_whose_row_was_lost_under_its_writer_is_not_begun_again() {
     copied_never_begun(&a, &record, &one, &partition, closed);
 }
 
-/// Every ask refused, each past the first naming a half and that the record places it in
-/// database 1, with no row made of either half: by the writer that split the range, once a sweep has run,
-/// and by one that took the seat since.
+/// Every ask refused, each past the first naming a half and that the record
+/// places it in database 1, with no row made of either half: by the writer
+/// that split the range, once a sweep has run, and by one that took the
+/// seat since. A read of them by the record is refused so too.
 fn no_half_begun(a: &Across, record: &Scratch, one: &PostgresStore, of: &str) {
     let stood = rows_held(&a.urls[1], of);
     let asked = |by: &str, one: &PostgresStore| {
@@ -129,11 +131,19 @@ fn a_half_whose_split_was_lost_is_not_begun_by_its_writer() {
         row_gone(&a.urls[1], &range);
     }
     no_half_begun(&a, &record, &one, &partition);
+    for store in &a.zeros {
+        store.places_through_record(opener(&record), Arc::new(|| None));
+    }
+    let query = latest_query(&partition, &a.low, true);
+    no_row_named(&a, &halves(&partition)[0], &query);
 }
 
 /// The split alone lost, the range open here as before it: a restore of
 /// this database to between the range's open and its split. No write begins
-/// a half: what is taken goes on in the range itself, from its head.
+/// a half. A restore has every seat taken again: that take holds the range,
+/// which no row of the record names, by the half the record places here
+/// (DL 2026-12-24 23:16, 2). Every ask is refused so, as a read is, nothing
+/// is written on in it, and the next take says the same.
 #[test]
 fn a_half_whose_split_alone_was_lost_is_not_begun_beside_its_open_range() {
     let (a, record, partition, closed) = moved_across_then("lake-begun-unsplit", |_, _, _| {});

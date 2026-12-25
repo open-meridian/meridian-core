@@ -284,6 +284,8 @@ fn a_target_that_opened_and_lost_its_copy_is_held_without_its_latest_versions() 
         data_type: DataType::Trade,
         ..latest_query(&a.dataset, &a.low, true)
     };
+    // Before a sweep has copied it, too: the record says it had rows there.
+    no_row_named(&a, &partition, &query);
     for sweep in 0..2 {
         next.finish_or_undo();
         let open: i64 = target
@@ -310,6 +312,38 @@ fn a_target_that_opened_and_lost_its_copy_is_held_without_its_latest_versions() 
         .unwrap()
         .get(0);
     assert!(rows > 0, "the source keeps its rows");
+}
+
+/// Every read of `partition` by the record is refused, naming it and
+/// database 1, which the record places it in and which holds no row of it.
+pub(super) fn no_row_named(a: &Across, partition: &str, query: &Query) {
+    let read = a.zero.read(query).map(|rows| rows.len());
+    let kept = a.zero.lowest_kept(partition);
+    for refused in [
+        read.map_err(|failed| failed.to_string()).err(),
+        kept.map_err(|failed| failed.to_string()).err(),
+    ] {
+        let refused = refused.expect("answered with its rows missing");
+        for named in [partition, "database 1", "holds no row of it"] {
+            assert!(refused.contains(named), "{named}: {refused}");
+        }
+    }
+}
+
+/// A range the record places and nothing was written to has no row in its
+/// database either, and reads empty: the record names no close of it, and
+/// it is no split's (DL 2026-12-24 23:16, 4).
+#[test]
+fn a_dataset_the_record_places_that_was_never_written_reads_empty() {
+    let a = written_on("lake-placed-only");
+    let placed = unique("lake-placed-never-written");
+    let record = record_of("lake_placed_only", &placed, 2, (1, 1));
+    for store in &a.zeros {
+        store.places_through_record(opener(&record), Arc::new(|| None));
+    }
+    let query = latest_query(&placed, &a.low, true);
+    assert_eq!(a.zero.read(&query).unwrap().len(), 0);
+    assert_eq!(a.zero.lowest_kept(&placed).unwrap(), None);
 }
 
 /// How many of `partition`'s latest versions database `d` of `a` holds

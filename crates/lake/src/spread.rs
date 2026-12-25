@@ -106,6 +106,10 @@ const LAKE: &str = "lake";
 struct Routed {
     followed: BTreeMap<String, std::collections::BTreeSet<u32>>,
     items: BTreeMap<String, (u32, meridian_changes::token::Token)>,
+    /// Those of them the record's row says had rows there
+    /// ([`named::rows_were_there`]): no row of one there is its place lost
+    /// or not copied yet, never one not written.
+    begun: std::collections::BTreeSet<String>,
     /// Why a split dataset's range among them is refused, and the way back,
     /// where its writer group is past the count.
     past_the_count: Option<String>,
@@ -254,14 +258,19 @@ impl Answered {
     /// read was routed, and its rows were not answered there; a head under
     /// another token is an owner change the map had not seen, and the
     /// answer is not given under a token it was not routed by. An item
-    /// with no row there was never written.
-    fn under(&self, items: &BTreeMap<String, (u32, meridian_changes::token::Token)>) -> Result<()> {
+    /// with no row there was never written, unless the record says it had
+    /// rows there: its rows are missing from the answer (DL 2026-12-24
+    /// 23:16, 4).
+    fn under(&self, routed: &Routed) -> Result<()> {
         let rows = self.0.borrow();
-        for (item, (database, routed)) in items {
+        for (item, (database, held)) in &routed.items {
             let Some(row) = rows
                 .iter()
                 .find(|row| row.database == *database && row.partition == *item)
             else {
+                if routed.begun.contains(item) {
+                    return Err(named::no_row_of(item, *database));
+                }
                 continue;
             };
             if !row.written && !row.closed {
@@ -271,12 +280,12 @@ impl Answered {
                      the read: ask again"
                 )));
             }
-            if !row.closed && row.token != *routed {
+            if !row.closed && row.token != *held {
                 return Err(StoreError::Unavailable(format!(
                     "range {item}'s head in database {database} is at token ({}, {}), not the \
                      ({}, {}) the ownership record routed the read by: its owner changed under \
                      the read: ask again",
-                    row.token.generation, row.token.epoch, routed.generation, routed.epoch
+                    row.token.generation, row.token.epoch, held.generation, held.epoch
                 )));
             }
         }
@@ -913,7 +922,7 @@ impl Spread {
             match answered
                 .where_named(&routed.items)
                 .and_then(|()| answered.whole())
-                .and_then(|()| answered.under(&routed.items))
+                .and_then(|()| answered.under(&routed))
             {
                 Ok(()) => return Ok(answer),
                 Err(_) if again && !fresh => fresh = true,
@@ -947,6 +956,7 @@ impl Spread {
         let mut routed = Routed {
             followed: BTreeMap::new(),
             items: BTreeMap::new(),
+            begun: Default::default(),
             past_the_count: None,
         };
         for (dataset, items) in self.owner_map(open, datasets, fresh)? {
@@ -969,6 +979,9 @@ impl Spread {
                 if routed.past_the_count.is_none() {
                     routed.past_the_count =
                         self.past_the_count(&item, (Some(assigned.writer_group), database));
+                }
+                if named::rows_were_there(&item, &assigned) {
+                    routed.begun.insert(item.clone());
                 }
                 routed.items.insert(item, (database, assigned.token));
             }
