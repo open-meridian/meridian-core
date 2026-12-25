@@ -435,6 +435,7 @@ fn run() -> Result<(), String> {
             });
             // Where it starts following from: the primary's heads before its
             // hot layer holds anything.
+            // INTERIM(v32): a reader that starts while one of several lake databases does not answer ends, and is started again, until it does, so it serves no read of the datasets in those that answer either; one already started goes on; ended by rows PR 1c, a start from the databases that answer, whose follower takes up the silent one's partitions, refused retryably by name until then, once it answers
             let start = tokio::task::block_in_place(|| record.heads())
                 .map_err(|failed| format!("the lake's heads could not be read: {failed}"))?;
             let followed = meridian_member::member::Followed::from_heads(start);
