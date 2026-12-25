@@ -122,6 +122,23 @@ fn server(offers: Option<rustls::ServerConfig>) -> (u16, JoinHandle<Option<bool>
     (port, served)
 }
 
+/// A look whose caller's time is over is answered all the same: ended with
+/// it, it would leave a database that answers marked.
+#[test]
+fn a_check_is_given_its_bound_whatever_is_left_to_its_caller() {
+    let (port, served) = server(None);
+    let config = format!("host=localhost hostaddr=127.0.0.1 port={port} user=u");
+    let answers = Answers::of("database 7");
+    let opens = Opens::new(
+        config.parse().unwrap(),
+        made().1,
+        Some(Arc::clone(&answers)),
+    );
+    until(Deadline::after(Duration::ZERO), || opens.look());
+    assert!(answers.said().unanswered.is_none());
+    assert_eq!(served.join().unwrap(), None);
+}
+
 /// How a session with `mode` began on a server that `offers` TLS or not, by
 /// this module's stream and by the driver alone: the same.
 fn began(mode: &str, offers: bool) -> Option<bool> {

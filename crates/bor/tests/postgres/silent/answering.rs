@@ -152,6 +152,20 @@ fn a_waiter_keeps_its_place() {
     assert_eq!(*given.lock().unwrap(), [0, 1, 2, 3, 4]);
 }
 
+/// An ask waits for a session no longer than its caller does: past that time
+/// it would hold its thread, and end each session it was offered.
+#[test]
+fn an_ask_waits_for_a_session_no_longer_than_its_caller() {
+    let pool = sessions(&clear(&url()), 1);
+    let _held = pool.get().unwrap();
+    let began = Instant::now();
+    let end = meridian_clock::Deadline::after(ANSWERS_WITHIN);
+    let waited =
+        meridian_changes::answering::until(end, || pool.get_timeout(SERVED_WITHIN).map(drop));
+    assert!(matches!(waited, Err(NoSession::Busy(_))));
+    assert!(began.elapsed() < ANSWERS_WITHIN + LATE);
+}
+
 /// A COMMIT that takes longer than a serving statement may, its database
 /// heard from by nobody else meanwhile, is not ended by us: its answer comes.
 #[test]

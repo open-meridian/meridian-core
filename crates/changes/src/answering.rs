@@ -45,6 +45,10 @@ use crate::DATABASE_GIVE_UP;
 /// How often a waiter looks at whether its database still answers.
 const LOOKS_EVERY: Duration = Duration::from_millis(100);
 
+/// When a check is ended: just past its bound, its database known by then as
+/// not answering.
+const CHECKED_WITHIN: Duration = ANSWERS_WITHIN.saturating_add(LOOKS_EVERY);
+
 /// What a refusal says of a database that is not answering.
 pub const NOT_ANSWERING: &str = "does not answer";
 
@@ -58,15 +62,24 @@ thread_local! {
 /// `ask` made on this thread, each session it waits on ended at `end`: a
 /// blocking client's connection is read on the thread that asks.
 pub fn until<T>(end: Deadline, ask: impl FnOnce() -> T) -> T {
+    let sooner = UNTIL.get().filter(|before| before.left() < end.left());
+    ended_at(sooner.unwrap_or(end), ask)
+}
+
+/// A check, ended `within` whatever is left of its caller's time: ended
+/// sooner, it would leave a database that answers marked.
+fn check<T>(within: Duration, ask: impl FnOnce() -> T) -> T {
+    ended_at(Deadline::after(within), ask)
+}
+
+fn ended_at<T>(end: Deadline, ask: impl FnOnce() -> T) -> T {
     struct Before(Option<Deadline>);
     impl Drop for Before {
         fn drop(&mut self) {
             UNTIL.set(self.0);
         }
     }
-    let before = Before(UNTIL.get());
-    let sooner = before.0.filter(|before| before.left() < end.left());
-    UNTIL.set(Some(sooner.unwrap_or(end)));
+    let _before = Before(UNTIL.replace(Some(end)));
     ask()
 }
 
@@ -252,10 +265,12 @@ impl Sessions {
     }
 
     /// A session that has answered its check, waited for `wait` at most, in
-    /// the order asked. Its database not answering, then or meanwhile, it is
-    /// refused by name; held up by the pool alone, by itself.
+    /// the order asked, and no longer than its caller's own time ([`until`]).
+    /// Its database not answering, then or meanwhile, it is refused by name;
+    /// held up by the pool alone, by itself.
     pub fn get_timeout(&self, wait: Duration) -> Result<Session, NoSession> {
-        let end = Deadline::after(wait);
+        let caller = UNTIL.get().filter(|end| end.left() < wait);
+        let end = caller.unwrap_or_else(|| Deadline::after(wait));
         if self.answers.refusal().is_some() {
             self.look()?;
         }
@@ -263,41 +278,34 @@ impl Sessions {
         let mut waits = Context::from_waker(&waker);
         let mut turn = pin!(Arc::clone(&self.places).acquire_owned());
         let mut place = None;
-        loop {
-            let left = end.left();
+        let mut busy = "timed out waiting for connection: every session is held".to_string();
+        while !end.left().is_zero() {
+            let next = end.left().min(LOOKS_EVERY);
             if place.is_none() {
                 if let Poll::Ready(given) = turn.as_mut().poll(&mut waits) {
                     place = Some(given.expect("the places are never closed"));
                 }
             }
-            let busy = match place.take() {
-                Some(given) => match self.pool.get_timeout(left.min(LOOKS_EVERY)) {
+            match place.take() {
+                Some(given) => match self.pool.get_timeout(next) {
                     Ok(session) => {
                         return Ok(Session {
                             session,
                             _place: given,
                         })
                     }
-                    Err(none) => {
-                        place = Some(given);
-                        none.to_string()
-                    }
+                    Err(none) => (place, busy) = (Some(given), none.to_string()),
                 },
-                None => {
-                    thread::park_timeout(left.min(LOOKS_EVERY));
-                    "timed out waiting for connection: every session is held".into()
-                }
-            };
+                None => thread::park_timeout(next),
+            }
             if let Some(why) = self.answers.refusal() {
                 return Err(NoSession::NotAnswering(why));
-            }
-            if left.is_zero() {
-                return Err(NoSession::Busy(busy));
             }
             if self.answers.quiet() {
                 self.look()?;
             }
         }
+        Err(NoSession::Busy(busy))
     }
 
     /// One look at the database outside the pool, by one ask at a time:
@@ -355,30 +363,30 @@ impl Opens {
     /// A session, given up on where the server takes the connection and has
     /// not answered within [`DATABASE_GIVE_UP`].
     pub fn open(&self) -> Result<postgres::Client, postgres::Error> {
-        self.connects(&self.config, self.watched.clone(), DATABASE_GIVE_UP)
+        let end = Deadline::after(DATABASE_GIVE_UP);
+        until(end, || self.connects(&self.config, self.watched.clone()))
     }
 
     /// A connection closed at the server's first byte, whatever it says, or
-    /// at the end of [`ANSWERS_WITHIN`].
+    /// as a check ends.
     fn look(&self) {
         let mut config = self.config.clone();
         config.connect_timeout(ANSWERS_WITHIN);
         let mut watched = self.watched.clone();
         watched.looks = true;
-        let _ = self.connects(&config, watched, ANSWERS_WITHIN);
+        let _ = check(CHECKED_WITHIN, || self.connects(&config, watched));
     }
 
     fn connects(
         &self,
         config: &postgres::Config,
         watched: Watched,
-        within: Duration,
     ) -> Result<postgres::Client, postgres::Error> {
         let answers = watched.answers.clone();
         if let Some(answers) = &answers {
             answers.checked();
         }
-        let opened = until(Deadline::after(within), || config.connect(watched));
+        let opened = config.connect(watched);
         if let Some(answers) = answers {
             if opened.as_ref().err().is_none_or(|why| refused(why)) {
                 answers.heard();
@@ -413,17 +421,17 @@ impl r2d2::ManageConnection for Opens {
         self.open()
     }
 
-    /// The check each session taken from the pool is given, ended just past
-    /// its bound, its database known by then as not answering. The pool
-    /// drops one that failed and offers another, not waited for then.
+    /// The check each session taken from the pool is given. The pool drops
+    /// one that failed and offers another, not waited for where its database
+    /// is known by then as not answering.
     fn is_valid(&self, client: &mut postgres::Client) -> Result<(), postgres::Error> {
         let answers = self.watched.answers.as_ref();
         let within = match answers.and_then(|answers| answers.refusal()) {
             Some(_) => Duration::ZERO,
-            None => ANSWERS_WITHIN + LOOKS_EVERY,
+            None => CHECKED_WITHIN,
         };
         CHECKS.set(true);
-        let checked = until(Deadline::after(within), || client.simple_query(""));
+        let checked = check(within, || client.simple_query(""));
         CHECKS.set(false);
         checked.map(|_| ())
     }
