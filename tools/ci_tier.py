@@ -141,24 +141,21 @@ STORES_BINARIES = ["meridian-bor", "meridian-conductor", "meridian-dashboard", "
 
 # ci-local's stage legs after the images and compile jobs (ci.yaml `stages`).
 # A leg's limit in minutes is ci.yaml's 45 where none is given. The stores
-# leg's and the tests leg's, cut from one leg, by the rule for the cluster
-# runs below: half again the slowest green run, rounded up to five. Over the
-# 40 green runs of the one leg on 2026-12-05 to 08, the slowest was 31.1
-# minutes (run 47826709264), of which test-store took 17.8 and the steps
-# before make 1.9: the stores leg 1.9 + 17.8 + 0.1 for the gate and the
-# report = 19.8, half again 29.7, so 30; the tests leg the rest, 31.1 - 17.8
-# = 13.3, half again 19.95, so 20. Re-set by that rule, down as well as up,
-# once they have green runs of their own.
+# legs' 30 and the tests legs' 20 are the limits of the legs they were cut
+# from, unchanged. The last cut is from run 51838813698 (2026-12-25), which
+# stopped `tests dashboards` at 20 and the lake's leg, then four suites
+# longer, at 30. By its times the tests leg takes about 13 of its 20 and
+# `broker dashboards` about 11; the lake's suite alone, about 25 of its 30.
 SIM_TIMEOUT = 28
 STAGE_LEGS = [
     {"stage": "settings-page", "artifacts": "images settings-binary", "images": "runtime settings-binary",
      "binaries": ["meridian-dashboard"]},
-    {"stage": "tests dashboards", "artifacts": "images test-images", "images": "runtime tests interop", "timeout": 20,
+    {"stage": "tests", "artifacts": "images test-images", "images": "runtime tests", "timeout": 20,
+     "binaries": EVERY_BINARY},
+    {"stage": "broker dashboards", "artifacts": "images test-images", "images": "runtime tests interop", "timeout": 20,
      "binaries": EVERY_BINARY},
     # The stores' suites (make test-store), each in one leg (the Makefile's
-    # STORE_LEG_1 and STORE_LEG_2; store_check below). Each has the one leg's
-    # limit, unchanged: its slowest green run took 25.0 of it (51584223733, on
-    # 2026-12-24), and the next, 200 tests longer, was stopped at 30.
+    # STORE_LEG_1 and STORE_LEG_2; store_check below).
     {"stage": "stores-1", "artifacts": "test-images", "images": "tests", "timeout": 30, "binaries": STORES_BINARIES},
     {"stage": "stores-2", "artifacts": "test-images", "images": "tests", "timeout": 30, "binaries": STORES_BINARIES},
     # The ownership model's heavy searches (make test-sim-ownership), each in
@@ -310,7 +307,7 @@ FIRST = ["e2e-cluster-k3d (e2e-cluster-reconfigure)", "e2e-cluster-k3d (e2e-clus
 # unit and integration tests, the stores' and the dashboards' suites, and one
 # base install.
 FAST = {
-    "stages": ["tests dashboards", "stores-1", "stores-2"],
+    "stages": ["tests", "broker dashboards", "stores-1", "stores-2"],
     "harness": [],
     "clusters": ["e2e-cluster-k3d (e2e-cluster)"],
 }

@@ -608,7 +608,7 @@ def self_test() -> int:
     # A docs-only pull request: the fast tier alone.
     docs = plan("pull_request", ["INSTALL.md"])
     assert docs["full"] == "false"
-    assert [leg["stage"] for leg in json.loads(docs["stages"])["include"]] == ["tests dashboards", "stores-1", "stores-2"]
+    assert [leg["stage"] for leg in json.loads(docs["stages"])["include"]] == ["tests", "broker dashboards", "stores-1", "stores-2"]
     assert [cluster_name(r) for r in json.loads(docs["clusters"])["include"]] == ["e2e-cluster-k3d (e2e-cluster)"]
     assert docs["harness_any"] == "false" and docs["clusters_left_any"] == "true"
     assert docs["clusters_first_any"] == "false" and docs["clusters_short"] == docs["clusters"]

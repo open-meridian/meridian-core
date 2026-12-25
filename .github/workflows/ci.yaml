@@ -681,7 +681,11 @@ jobs:
           - stage: settings-page
             artifacts: images settings-binary
             images: runtime settings-binary
-          - stage: tests dashboards
+          - stage: tests
+            artifacts: images test-images
+            images: runtime tests
+            timeout: 20
+          - stage: broker dashboards
             artifacts: images test-images
             images: runtime tests interop
             timeout: 20

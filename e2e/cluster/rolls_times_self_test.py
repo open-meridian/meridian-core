@@ -636,6 +636,55 @@ def moves_withins_comment_gives_the_longest_spell_seen(holds):
           "MOVES_WITHIN is 7, and its comment gives the longest refused spell seen as 8.41 s")
 
 
+def a_read_that_gives_nothing_replaces_no_words_kept_of_a_restart_count(holds):
+    """PR CI 51838813698, the ha upgrade's second upgrade: 79f68, the
+    conductor's published copy, stood at the first look with 3 restarts, its
+    container ended at 20:25:52 on the schema, and the watch read those
+    words at count 3 from that look on. The kubelet started its next
+    container at 20:26:34.2 and found it ended at 20:26:38.8. The look of
+    +31 s (about 20:26:33) listed the pod at count 3 and read it later in
+    that look; the look of +37 s saw count 4, exit 1, and the kubelet no
+    longer had the ended container's words (062ce729). The newest read at
+    count 3 replaced the words kept there, and the correct run was red.
+    That this read gave nothing, the next container's before it said a word,
+    is inferred: the run printed none of what the watch kept. A read that
+    gives nothing replaces none; one that gives other words still does, and
+    the fault says which words."""
+    who = "conductor-old-79f68"
+    schema = ("2026-12-25T20:25:52.456363Z ERROR meridian_conductor: the configuration store's database is at schema "
+              f"version 49, which is {rolls.SCHEMA_AHEAD} (47). Run the release that migrated it, or restore a database at 47.")
+    gone = rolls.UNRETRIEVABLE + " for containerd://062ce729ad5202e93fcf80100fca7e3ea4376de4f43f1f9ef8e603f3b6bfd740"
+
+    def judged(later, sooner=(schema,)):
+        """The run's looks, by their seconds; `later` what the read of +31 s
+        gave, `sooner` what each read before it gave."""
+        now = {"at": 0}
+
+        def kubectl(args, **_):
+            if "pods" in args:
+                return SimpleNamespace(returncode=0, stdout=json.dumps({"items": [
+                    pod(who, THEIRS, ready=False, restarts=4 if now["at"] >= 37 else 3, ended=1)]}))
+            if "leases" in args:
+                return SimpleNamespace(returncode=0, stdout=json.dumps({"items": []}))
+            said = [gone] if "--previous" in args else later if now["at"] == 31 else sooner
+            return SimpleNamespace(returncode=0, stdout="\n".join(said))
+        watch = rolls.Watch("ns", "fo", run=kubectl, clock=lambda: 100.0 + now["at"])
+        for at in (0, 6, 12, 17, 25, 28, 31, 37):
+            now["at"] = at
+            watch.look()
+        return rolls.restarts_as_ruled(watch.stop(), ("conductor",), OURS, FULL, ahead=["conductor"])
+    faults, allowed = judged(later=())
+    holds(faults == [] and len(allowed) == 1 and "0 by its last words, 1 by words the watch read" in allowed[0], True,
+          f"the run's restart, the words kept at count 3 read again as nothing before it was seen: allowed ({faults} {allowed})")
+    faults, allowed = judged(later=("WARN meridian_conductor: the database did not answer",))
+    holds(len(faults) == 1 and allowed == [] and "those the watch read of this pod at restart count 3 end "
+          "\"WARN meridian_conductor: the database did not answer\"" in faults[0], True,
+          f"planted: the newest words read at count 3 saying something else is a fault that gives them ({faults} {allowed})")
+    faults, allowed = judged(later=(), sooner=())
+    holds(len(faults) == 1 and allowed == [] and "at restart count 3 are none (it read at count: none)" in faults[0], True,
+          f"planted: no read at count 3 giving a word is a fault that says so ({faults} {allowed})")
+
+
 def self_test(holds):
     a_pod_is_ready_from_its_ready_conditions_time(holds)
     the_broker_rolled_at_its_servers_latest_ready_transition(holds)
@@ -647,3 +696,4 @@ def self_test(holds):
     a_lease_gives_its_count_and_two_step_downs_in_one_gap_give_the_gap(holds)
     a_held_stores_records_are_read_once_more_after_the_first_look(holds)
     moves_withins_comment_gives_the_longest_spell_seen(holds)
+    a_read_that_gives_nothing_replaces_no_words_kept_of_a_restart_count(holds)
