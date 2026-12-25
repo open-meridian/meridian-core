@@ -7248,20 +7248,6 @@ impl PostgresStore {
             .collect())
     }
 
-    /// Those of `accounts` this database holds a row of.
-    pub fn accounts_held(&self, accounts: &[String]) -> Result<Vec<String>> {
-        Ok(self
-            .conn()?
-            .query(
-                "SELECT account_id FROM book_account WHERE account_id = ANY($1)",
-                &[&accounts],
-            )
-            .map_err(unavailable)?
-            .iter()
-            .map(|row| row.get(0))
-            .collect())
-    }
-
     /// `account_id`'s entries of `partitions` alone, by sequence, each
     /// verified (step 3d; section 6.4): the entries this database writes,
     /// never the copies a move brought it of another database's.

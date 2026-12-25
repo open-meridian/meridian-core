@@ -40,14 +40,15 @@ impl Spread {
 
     /// Each database's share of a read of every account: the accounts of
     /// the partitions it writes (the review's C5), and an account between
-    /// its move's close and its open -- its source's row naming a partition
-    /// another database writes, which holds no row of it yet -- answered at
-    /// its source and left out at its target (m9): never missed while its
-    /// target holds nothing of it, and never read twice, an open made
-    /// between this look and the target's read included. Each partition
-    /// with the token this member's map routes it by, held against its head
-    /// in the database's own snapshot (M2 section 5, rules 2 to 4): no head
-    /// is read here for that.
+    /// its move's close and its open -- closed in its source toward a
+    /// partition another database writes, which does not hold that open yet
+    /// -- answered at its source and left out at its target (m9): never
+    /// missed until its target opens it, and never read twice, an open made
+    /// between this look and the target's read included. A row a database
+    /// never let go of, its move opened since, counts for nothing. Each
+    /// partition with the token this member's map routes it by, held against
+    /// its head in the database's own snapshot (M2 section 5, rules 2 to 4):
+    /// no head is read here for that.
     fn shares(&self, found: &Found) -> Result<Look> {
         let written = self.written(found);
         let mut shares: Vec<Share> = written
@@ -78,11 +79,11 @@ impl Spread {
         }
         for (d, store) in self.stores.iter().enumerate() {
             // By the database that writes each named partition.
-            let mut toward: Vec<Vec<String>> = vec![Vec::new(); self.stores.len()];
+            let mut toward = vec![BTreeMap::new(); self.stores.len()];
             for (account, partition) in store.accounts_placed_outside(&written[d])? {
                 if let Some(e) = written.iter().position(|held| held.contains(&partition)) {
                     if e != d {
-                        toward[e].push(account);
+                        toward[e].insert(account, partition);
                     }
                 }
             }
@@ -90,12 +91,9 @@ impl Spread {
                 if accounts.is_empty() {
                     continue;
                 }
-                let opened = self.stores[e].accounts_held(&accounts)?;
-                for account in accounts {
-                    if !opened.contains(&account) {
-                        shares[e].not.push(account.clone());
-                        shares[d].also.push(account);
-                    }
+                for account in store.not_opened(&accounts, &self.stores[e], &written[e])? {
+                    shares[e].not.push(account.clone());
+                    shares[d].also.push(account);
                 }
             }
         }

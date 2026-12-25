@@ -494,7 +494,7 @@ impl PostgresStore {
 
     /// The key the open of `entry`'s move is kept under, where `entry` closes
     /// its account toward `partition`.
-    fn opens_toward(entry: &crate::journal::Entry, partition: &str) -> Option<String> {
+    pub(super) fn opens_toward(entry: &crate::journal::Entry, partition: &str) -> Option<String> {
         crate::journal::closes(entry)
             .is_some_and(|to| to == partition)
             .then(|| {

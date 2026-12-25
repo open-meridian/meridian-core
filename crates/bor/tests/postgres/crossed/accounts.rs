@@ -125,3 +125,41 @@ async fn a_read_an_account_moves_within_twice_is_refused_naming_it() {
     );
     blocking(move || drop(h));
 }
+
+/// Closed toward the database it had left, which never let go of its row,
+/// and not opened there yet: given once by every read, from where it closed.
+/// Before, the row left there was taken for its open, and neither database
+/// gave it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn every_read_gives_an_account_moving_back_over_a_row_not_let_go_once() {
+    let h = blocking(two_databases);
+    let (account, from, to) = placed(&h, "ACC-CROSSED-LEFT").await;
+    let whole: Vec<usize> = blocking(|| {
+        let reads = every_read().into_iter();
+        reads
+            .map(|(_, read)| read(h.zero.1.as_ref()).unwrap())
+            .collect()
+    });
+    let stop = |point: &'static str| {
+        let stopped = |_: &str| -> Result<(), String> { Err("stopped here".into()) };
+        points::arm(point, &account, Arc::new(stopped));
+    };
+    stop("book.account.left");
+    let moved = moved_by_request(&h, 1, &account, &to).await;
+    points::disarm("book.account.left", &account);
+    moved.expect("open, whatever is left where it was");
+    stop("book.account.switched");
+    let back = moved_by_request(&h, 0, &account, &from).await;
+    points::disarm("book.account.switched", &account);
+    assert!(back.is_err(), "closed, and not opened: {back:?}");
+    let mut wrong = Vec::new();
+    for ((name, read), whole) in every_read().into_iter().zip(whole) {
+        let given = blocking(|| read(h.zero.1.as_ref()));
+        if !matches!(&given, Ok(given) if *given == whole) {
+            wrong.push(format!("{name}: {whole}, then {given:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert!(blocking(|| swept_until_opened(&h, &account, &from)));
+    blocking(move || drop(h));
+}
