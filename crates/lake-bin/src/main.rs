@@ -383,7 +383,9 @@ fn run() -> Result<(), String> {
             // every few seconds: a range is read where it is written (step
             // 3d; a reader that never read them took each range for its
             // dataset's rendezvous owner's once the count of databases was
-            // raised).
+            // raised). It is wired to no ownership record, so this asks the
+            // lake's own databases, which answered above: a record that
+            // names no raise yet does not end it here.
             if groups.several() {
                 tokio::task::block_in_place(|| record.read_owners_again()).map_err(|failed| {
                     format!("the ranges' writer groups could not be read: {failed}")
@@ -509,12 +511,23 @@ fn run() -> Result<(), String> {
                         }
                     }
                 }
-                // By the furthest row over every database, a written row
-                // before a move's pointer (the review's C4).
-                record
-                    .read_owners_again()
-                    .map_err(|failed| failed.to_string())?;
-                Ok(Some(()))
+                // By the record's rows where one is wired, so by every
+                // group and not control's alone; else by the furthest row
+                // over every database, a written row before a move's
+                // pointer (the review's C4).
+                let read = || {
+                    record
+                        .read_owners_again()
+                        .map_err(|failed| failed.to_string())
+                };
+                if member.leased() {
+                    return read().map(Some);
+                }
+                meridian_member::wait_until_unless(
+                    "where the lake's ranges are to be read",
+                    &told,
+                    || read().map_err(Wait::NotYet),
+                )
             })?;
             if named.is_none() {
                 tracing::info!("stopping");
