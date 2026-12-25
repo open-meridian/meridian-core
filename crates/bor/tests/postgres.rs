@@ -10778,11 +10778,19 @@ async fn review_elle_an_account_between_its_close_and_its_open_reads_whole() {
     };
     blocking(|| {
         for (name, member) in [("zero", &zero), ("one", &one)] {
-            let held = member.positions(&read).unwrap().records;
-            assert!(
-                !held.is_empty(),
-                "{name} read the account as empty between its close and its open"
-            );
+            // Whole, or refused naming the account and its move: never
+            // empty, never short (DL 2026-12-25 01:49, 1; 02:07, 3).
+            match member.positions(&read) {
+                Ok(page) => assert!(
+                    !page.records.is_empty(),
+                    "{name} read the account as empty between its close and its open"
+                ),
+                Err(meridian_bor::store::StoreError::Unavailable(words)) => assert!(
+                    words.contains(&account) && words.contains("under way"),
+                    "{name}: {words}"
+                ),
+                Err(other) => panic!("{name}: {other:?}"),
+            }
             assert!(!member.journal(&account).unwrap().is_empty(), "{name}");
         }
     });
@@ -10798,6 +10806,14 @@ async fn review_elle_an_account_between_its_close_and_its_open_reads_whole() {
     });
     assert_eq!(opened, 1);
     blocking(|| {
+        // Once opened, whole through either member.
+        for (name, member) in [("zero", &zero), ("one", &one)] {
+            let held = member.positions(&read).unwrap().records;
+            assert!(
+                !held.is_empty(),
+                "{name} read the account as empty once opened"
+            );
+        }
         assert_eq!(
             Store::partition_of(zero.as_ref(), &account),
             Some(to.clone())
@@ -11603,9 +11619,11 @@ async fn a_read_naming_an_account_follows_its_partition_past_a_stale_view_of_its
             2,
             "a read after the order was acknowledged answered without it"
         );
-        // By the heads it read, for itself alone: the member's view is its
-        // sweep's to read again (the review of 2026-11-23, finding 3).
-        assert_eq!(view.of(&partition), 0);
+        // The read found the head it was sent to let go, and read the map
+        // again from the record, once: the view names where the record
+        // does (DL 2026-12-25 02:07, 2 and 3). Before, by the heads it
+        // read, for itself alone, and the view left as it was.
+        assert_eq!(view.of(&partition), 1);
         let journal = Store::journal(view.as_ref(), &account).unwrap();
         assert_eq!(
             journal.last().map(|entry| entry.last_sequence),
@@ -11661,7 +11679,10 @@ fn switched_to_one(h: &TwoDatabases, partition: &str) {
 
 /// `partition`'s row in `h`'s record set to its head open in the book --
 /// its writer group, database and epoch -- as a move by hand left it: the
-/// record names where the book now writes it.
+/// record names where the book now writes it. With the change every writer
+/// of the record leaves beside a row: a member's map is the record's feed,
+/// listed again only on a change (`Follower::follow`), and a row set with
+/// none was never read by a map read again.
 fn followed_in_record(h: &TwoDatabases, partition: &str) {
     let (database, group, epoch) = (0..h.urls.len())
         .find_map(|d| {
@@ -11678,8 +11699,9 @@ fn followed_in_record(h: &TwoDatabases, partition: &str) {
         })
         .expect("its head open in a database");
     // By hand, as the move was: the record's row set to it.
-    postgres::Client::connect(&h.record, postgres::NoTls)
-        .unwrap()
+    let mut record = postgres::Client::connect(&h.record, postgres::NoTls).unwrap();
+    let mut by_hand = record.transaction().unwrap();
+    by_hand
         .execute(
             "UPDATE ownership_assignment
                 SET writer_group = $2, database = $3, epoch = greatest(epoch, $4)
@@ -11687,6 +11709,18 @@ fn followed_in_record(h: &TwoDatabases, partition: &str) {
             &[&partition, &(group as i32), &(database as i32), &epoch],
         )
         .unwrap();
+    by_hand
+        .execute(
+            "WITH next AS (UPDATE ownership_change_head SET last_sequence = last_sequence + 1
+                           RETURNING last_sequence)
+             INSERT INTO ownership_change (sequence, at, what, was, became, who, cause)
+             SELECT last_sequence, clock_timestamp(), 'assignment:bor/' || $1, NULL, $2,
+                    session_user, 'a test moved it by hand'
+               FROM next",
+            &[&partition, &format!("{group}/{database}@{epoch}")],
+        )
+        .unwrap();
+    by_hand.commit().unwrap();
 }
 
 /// A read answered from a reader's replicas never writes the member's view
@@ -11779,7 +11813,9 @@ async fn a_read_naming_an_account_asks_one_head_where_its_partition_is_written()
         assert_eq!(Store::book(&view, &account).unwrap().entries.len(), 1);
         let before = asked();
         assert_eq!(Store::book(&view, &account).unwrap().entries.len(), 1);
-        assert_eq!(asked() - before, 1, "the heads a read of its book asked");
+        // None before the read: its partition's head is looked at in the
+        // answer's own snapshot (DL 2026-12-25 01:49, 3; 02:07, 3).
+        assert_eq!(asked() - before, 0, "the heads a read of its book asked");
         let before = asked();
         assert_eq!(Store::journal(&view, &account).unwrap().len(), 1);
         assert_eq!(asked() - before, 1, "the heads a read of its journal asked");
@@ -11865,9 +11901,11 @@ async fn a_database_out_of_reach_slows_no_read_of_a_partition_written_in_another
         for holder in held {
             holder.join().unwrap();
         }
-        // In reach again: read where it is written, the view as it was.
+        // In reach again: read where it is written. The view names the
+        // group the record does: the refused read had read the map again,
+        // once (DL 2026-12-25 02:07, 2). Before, the view as it was.
         assert_eq!(Store::book(&view, &gone).unwrap().entries.len(), 1);
-        assert_eq!(groups.owner(&moves), 0);
+        assert_eq!(groups.owner(&moves), 1);
     });
     blocking(move || drop(h));
 }
@@ -12018,7 +12056,20 @@ async fn a_head_left_written_behind_a_moves_pointers_is_never_read_as_the_partit
             3,
             "its journal, read where a head was left written behind the move's pointers"
         );
-        assert_eq!(Store::book(&view, &account).unwrap().entries.len(), 3);
+        // Its book: the database the map names holds its head let go, and
+        // the map read again names it still: refused by name, never from
+        // the database a head was left written in (M2 5 rule 2; DL
+        // 2026-12-25 02:07, 3). Before, read there.
+        let refused = Store::book(&view, &account).map(|book| book.entries.len());
+        match refused {
+            Err(meridian_bor::store::StoreError::Unavailable(words)) => {
+                assert!(
+                    words.contains(&partition) && words.contains(&account),
+                    "{words}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
     });
     blocking(move || drop(h));
 }
@@ -12153,9 +12204,11 @@ async fn a_database_out_of_reach_slows_no_first_read_of_a_partition_written_in_a
         for holder in held {
             holder.join().unwrap();
         }
-        // In reach again: read where it is written, the view as it was.
+        // In reach again: read where it is written. The view names the
+        // group the record does: the refused read had read the map again,
+        // once (DL 2026-12-25 02:07, 2). Before, the view as it was.
         assert_eq!(Store::book(&view, &gone).unwrap().entries.len(), 1);
-        assert_eq!(groups.owner(&moves), 0);
+        assert_eq!(groups.owner(&moves), 1);
     });
     blocking(move || drop(h));
 }
@@ -12344,7 +12397,10 @@ async fn a_read_follows_the_partition_its_account_went_to_past_a_stale_view_of_i
             written,
             "a read after the write was acknowledged answered from the copy its partition's move closed"
         );
-        assert_eq!(groups.owner(&second), 0, "the view, as it was");
+        // The read found the head it was sent to let go and read the map
+        // again from the record, once (DL 2026-12-25 02:07, 2): the view
+        // names the group the record does. Before, left as it was.
+        assert_eq!(groups.owner(&second), 1, "the view, read again");
     });
     blocking(move || drop((view, h)));
 }
@@ -12514,11 +12570,19 @@ async fn a_read_where_every_head_is_a_pointer_goes_to_the_pointer_furthest_on() 
         groups.assign(&partition, Some(0));
         assert_eq!(groups.owner(&partition), 0, "the member's view");
         let view = meridian_bor::spread::Spread::new(stores, groups);
-        assert_eq!(
-            Store::book(&view, &account).unwrap().entries.len(),
-            4,
-            "its book, read where every head of its partition is a pointer"
-        );
+        // Its book: no database holds its head open, the one the map
+        // names least of all: refused by name (M2 5 rule 2; DL 2026-12-25
+        // 02:07, 3). Before, read at the pointer furthest on.
+        let refused = Store::book(&view, &account).map(|book| book.entries.len());
+        match refused {
+            Err(meridian_bor::store::StoreError::Unavailable(words)) => {
+                assert!(
+                    words.contains(&partition) && words.contains(&account),
+                    "{words}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
         assert_eq!(Store::journal(&view, &account).unwrap().len(), 4);
     });
     blocking(move || drop(h));

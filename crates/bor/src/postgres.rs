@@ -57,7 +57,7 @@ pub(crate) mod whole;
 pub use conservation::{conservation_is_on, conservation_once};
 pub(crate) use heads::{not_changed, past_the_count, raised_again};
 pub use seed::SeedHeld;
-pub(crate) use shares::{answering_for, Answered, Routed, Share};
+pub(crate) use shares::{answering_for, answering_naming, Answered, Routed, Share};
 use shares::{sharing, text_array, written_here};
 
 thread_local! {

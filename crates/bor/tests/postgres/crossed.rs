@@ -10,6 +10,9 @@ use super::*;
 use meridian_bor::partition_moves::{opens_handed_on, Asked, Ended};
 use meridian_changes::moves::points;
 
+#[path = "crossed/one.rs"]
+pub(super) mod one;
+
 /// `read` made of a book of two databases while a partition of group 0's,
 /// holding an account, moves to database 1 between the read's look at which
 /// database answers for which partition and its reads of them: how many

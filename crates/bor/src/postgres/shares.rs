@@ -13,10 +13,22 @@ use crate::store::Result;
 
 thread_local! {
     /// This database's share of a read of every account that fans out over
-    /// several databases ([`answering_for`]), and the partitions of it found
-    /// crossed so far.
-    static WRITTEN_HERE: std::cell::RefCell<Option<(Share, BTreeSet<String>)>> =
+    /// several databases ([`answering_for`]), or of one naming an account
+    /// ([`answering_naming`]), and what its snapshots showed so far.
+    static WRITTEN_HERE: std::cell::RefCell<Option<Answering>> =
         const { std::cell::RefCell::new(None) };
+}
+
+/// A read answering a database's share, and what [`look`] noted of it.
+struct Answering {
+    share: Share,
+    /// The partitions of the share found crossed.
+    crossed: BTreeSet<String>,
+    /// The account the read names; none where it is of every account.
+    naming: Option<String>,
+    /// The partition that account's row here names, in each snapshot; none
+    /// in one that holds no row of it.
+    rows: Vec<Option<String>>,
 }
 
 /// A database's share of a read of every account over several databases
@@ -90,28 +102,49 @@ pub enum Answered<T> {
 /// was routed by, was crossed by a move or a takeover, and its accounts may
 /// be missing from the answer.
 pub fn answering_for<T>(share: &Share, read: impl FnOnce() -> Result<T>) -> Result<Answered<T>> {
-    struct Restore(Option<(Share, BTreeSet<String>)>);
+    Ok(answering(share, None, read)?.0)
+}
+
+/// [`answering_for`], of a read naming `account_id`: with the partition the
+/// account's row here names in each snapshot it was answered from, none
+/// where there is no row.
+pub fn answering_naming<T>(
+    share: &Share,
+    account_id: &str,
+    read: impl FnOnce() -> Result<T>,
+) -> Result<(Answered<T>, Vec<Option<String>>)> {
+    answering(share, Some(account_id.to_string()), read)
+}
+
+fn answering<T>(
+    share: &Share,
+    naming: Option<String>,
+    read: impl FnOnce() -> Result<T>,
+) -> Result<(Answered<T>, Vec<Option<String>>)> {
+    /// What stood before, put back however the read ends.
+    struct Restore(Option<Answering>);
     impl Drop for Restore {
         fn drop(&mut self) {
             let before = self.0.take();
             WRITTEN_HERE.with(|written| *written.borrow_mut() = before);
         }
     }
-    let _restore = Restore(
-        WRITTEN_HERE.with(|written| written.replace(Some((share.clone(), Default::default())))),
-    );
+    let restore = Restore(WRITTEN_HERE.with(|written| {
+        written.replace(Some(Answering {
+            share: share.clone(),
+            crossed: BTreeSet::new(),
+            naming,
+            rows: Vec::new(),
+        }))
+    }));
     let answer = read()?;
-    let crossed = WRITTEN_HERE.with(|written| {
-        let written = written.borrow();
-        written
-            .iter()
-            .flat_map(|(_, crossed)| crossed.iter().cloned())
-            .collect::<Vec<_>>()
-    });
+    let noted = WRITTEN_HERE.with(|written| written.take());
+    drop(restore);
+    let (crossed, rows) = noted.map_or_else(Default::default, |noted| (noted.crossed, noted.rows));
     Ok(if crossed.is_empty() {
-        Answered::Whole(answer)
+        (Answered::Whole(answer), rows)
     } else {
-        Answered::Crossed(crossed)
+        (Answered::Crossed(crossed.into_iter().collect()), rows)
     })
 }
 
@@ -122,7 +155,7 @@ pub(super) fn sharing() -> bool {
         written
             .borrow()
             .as_ref()
-            .is_some_and(|(share, _)| !share.routed.is_empty())
+            .is_some_and(|answering| !answering.share.routed.is_empty())
     })
 }
 
@@ -132,7 +165,7 @@ fn crossed_here() -> bool {
         written
             .borrow()
             .as_ref()
-            .is_some_and(|(_, crossed)| !crossed.is_empty())
+            .is_some_and(|answering| !answering.crossed.is_empty())
     })
 }
 
@@ -140,7 +173,8 @@ fn crossed_here() -> bool {
 /// partition of the share whose head, in this snapshot, is not open under
 /// the token it was routed by, noted as crossed (M2 section 5, rules
 /// 3 and 4). A partition outside the share is another database's to answer
-/// for, and is not looked at.
+/// for, and is not looked at. The row of the account the read names is noted
+/// beside them.
 pub(super) fn look(tx: &mut Transaction<'_>) -> Result<()> {
     if !sharing() {
         return Ok(());
@@ -157,15 +191,30 @@ pub(super) fn look(tx: &mut Transaction<'_>) -> Result<()> {
             (row.get(0), (row.get(1), token))
         })
         .collect();
-    WRITTEN_HERE.with(|written| {
-        if let Some((share, crossed)) = written.borrow_mut().as_mut() {
-            for (partition, routed) in &share.routed {
-                if !routed.stands(heads.remove(partition)) {
-                    crossed.insert(partition.clone());
-                }
+    let naming = WRITTEN_HERE.with(|written| {
+        let mut written = written.borrow_mut();
+        let answering = written.as_mut()?;
+        for (partition, routed) in &answering.share.routed {
+            if !routed.stands(heads.remove(partition)) {
+                answering.crossed.insert(partition.clone());
             }
         }
+        answering.naming.clone()
     });
+    if let Some(account) = naming {
+        let row = tx
+            .query_opt(
+                "SELECT partition FROM book_account WHERE account_id = $1",
+                &[&account],
+            )
+            .map_err(unavailable)?
+            .map(|row| row.get(0));
+        WRITTEN_HERE.with(|written| {
+            if let Some(answering) = written.borrow_mut().as_mut() {
+                answering.rows.push(row);
+            }
+        });
+    }
     Ok(())
 }
 
@@ -229,7 +278,7 @@ pub(super) fn text_array(values: &[String]) -> String {
 pub(super) fn written_here(column: &str) -> String {
     WRITTEN_HERE.with(|written| match &*written.borrow() {
         None => String::new(),
-        Some((share, _)) => {
+        Some(Answering { share, .. }) => {
             let mut placed = format!(
                 "{column} IN (SELECT account_id FROM book_account WHERE partition = ANY({}))",
                 text_array(&share.partitions)

@@ -23,10 +23,7 @@ impl Spread {
             .map(crate::store::partition_named)
             .chain([crate::store::CONTROL_PARTITION.to_string()]);
         for partition in partitions {
-            let d = found
-                .get(&partition)
-                .copied()
-                .unwrap_or_else(|| self.of(&partition));
+            let d = self.sent(&partition, found);
             written[d as usize].push(partition);
         }
         written
@@ -92,9 +89,18 @@ impl Spread {
         Ok(shares)
     }
 
+    /// The database this member's map, or `found`, sends a read of
+    /// `partition` to.
+    pub(super) fn sent(&self, partition: &str, found: &Found) -> u32 {
+        found
+            .get(partition)
+            .copied()
+            .unwrap_or_else(|| self.of(partition))
+    }
+
     /// What `partition`'s head must stand at where this member's map, or
     /// `found`, sends a read of it (M2 section 5, rule 2).
-    fn routed(&self, partition: &str, found: &Found) -> Routed {
+    pub(super) fn routed(&self, partition: &str, found: &Found) -> Routed {
         match self.groups.token(partition) {
             Some(token) if found.contains_key(partition) => Routed::From(token),
             Some(token) => Routed::At(token),
@@ -170,10 +176,7 @@ impl Spread {
                 return Ok(found);
             }
             for partition in crossed {
-                let d = found
-                    .get(partition)
-                    .copied()
-                    .unwrap_or_else(|| self.of(partition));
+                let d = self.sent(partition, &found);
                 let routed = self.routed(partition, &found);
                 if !self.database(d).stands(partition, routed)? {
                     return Err(StoreError::Held(partition.clone()));
@@ -195,7 +198,7 @@ impl Spread {
     /// is found by the heads, for this read alone: the view is never written
     /// from them here -- a reader's replicas share it with its own stores
     /// ([`Self::follow_owner`]).
-    fn found_again(&self, crossed: &[String]) -> Result<Found> {
+    pub(super) fn found_again(&self, crossed: &[String]) -> Result<Found> {
         for partition in crossed {
             self.route_again(partition);
         }

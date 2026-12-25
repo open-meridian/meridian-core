@@ -21,6 +21,7 @@
 //! With one database, the default, the book uses its one store as it always
 //! has, and none of this is built.
 
+mod naming;
 mod shares;
 
 use std::sync::Arc;
@@ -61,10 +62,6 @@ pub struct Spread {
 /// How many times an act is routed again to the database its partition's
 /// head is in: once moved home, it is there.
 const ROUTED_AGAIN: usize = 3;
-
-/// How many times a read naming an account is made again where the
-/// account went while it was read.
-const READ_AGAIN: usize = 3;
 
 impl Spread {
     /// The stores of every database, database 0 first, for a member of
@@ -455,107 +452,7 @@ impl Spread {
     /// refuses, never taken for "not placed" (M2 section 5 rule 8).
     fn holding(&self, account_id: &str) -> Result<&Arc<PostgresStore>> {
         let partition = self.placed_or_first(account_id)?;
-        Ok(self.held_from(account_id, self.database(self.of(&partition))))
-    }
-
-    /// `placed`, the database `account_id`'s partition is read in, or the
-    /// one holding the account where that one holds nothing of it.
-    fn held_from<'a>(
-        &'a self,
-        account_id: &str,
-        placed: &'a Arc<PostgresStore>,
-    ) -> &'a Arc<PostgresStore> {
-        // Between its move's close and its open across databases, its new
-        // database holds nothing of it yet: read where it is held, whole
-        // (step 3d; the Elle read of CI 43631481777, an account read as
-        // empty after its close).
-        if self.stores.len() > 1 && matches!(placed.account_row(account_id), Ok(None)) {
-            if let Some(held) = self
-                .stores
-                .iter()
-                .find(|store| matches!(store.account_row(account_id), Ok(Some(_))))
-            {
-                return held;
-            }
-        }
-        placed
-    }
-
-    /// A read naming `account_id`, from the database holding it, and from
-    /// the one it went to where it left that database while it was read
-    /// (step 3d; sections 6.4 and 6.8). Where it is held is looked up, and
-    /// then read: a move across databases that opened and let go between
-    /// the two left the read with a database that holds nothing of the
-    /// account any more, answered as though the account were empty. So the
-    /// database is asked again after the read, and a read of one the
-    /// account has left since is made again where it is now.
-    fn read_held<T>(
-        &self,
-        account_id: &str,
-        read: impl Fn(&PostgresStore) -> Result<T>,
-    ) -> Result<T> {
-        // The book's own `~control` is the control partition's, database
-        // 0's alone (step 3d), and never moves: read there, and no other
-        // database asked for a row of it. Asked, a silent one held every
-        // act that reads a setting or the kill gate before its lock, in
-        // every partition, wherever database 0 held no row of `~control`
-        // yet (PR 257; DL 2026-12-23 22:59, ruling 1).
-        if self.stores.len() == 1 || account_id == CONTROL_ACCOUNT {
-            return read(self.home());
-        }
-        // Its partition moved since this member last read the writer
-        // groups: by its heads, not the view, for this read alone.
-        let partition = self.placed_or_first(account_id)?;
-        let routed = self.follow_owner(&partition)?;
-        // And the partition its row names, where that is another: placed
-        // there since this member last found it (the review of 2026-11-23
-        // of this routing, finding 6).
-        let of = |named: &str| {
-            if named == partition {
-                Ok(routed)
-            } else {
-                self.follow_owner(named)
-            }
-        };
-        let mut store = self.held_from(account_id, self.database(routed));
-        for _ in 0..READ_AGAIN {
-            // What a test arms to move the account between the two.
-            if let Err(stopped) =
-                meridian_changes::moves::points::reached("book.read.held", account_id)
-            {
-                return Err(StoreError::Unavailable(stopped));
-            }
-            let answer = read(store)?;
-            // Where it is now: the database of the partition its row names
-            // where that database has opened it; else any that holds a row
-            // of it. Its row here still naming a partition of this
-            // database, or its move's open not yet made, or the account
-            // held nowhere (not yet written): the answer is its own.
-            let now = match store.account_row(account_id) {
-                Err(_) => return Ok(answer),
-                Ok(Some(named)) => {
-                    let placed = self.database(of(&named)?);
-                    if Arc::ptr_eq(placed, store)
-                        || !matches!(placed.account_row(account_id), Ok(Some(_)))
-                    {
-                        return Ok(answer);
-                    }
-                    placed
-                }
-                Ok(None) => {
-                    let Some(held) = self
-                        .stores
-                        .iter()
-                        .find(|other| matches!(other.account_row(account_id), Ok(Some(_))))
-                    else {
-                        return Ok(answer);
-                    };
-                    held
-                }
-            };
-            store = now;
-        }
-        read(store)
+        Ok(self.database(self.of(&partition)))
     }
 
     /// Each database's takeovers and findings owed to database 0's

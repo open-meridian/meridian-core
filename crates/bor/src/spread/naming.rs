@@ -1,0 +1,231 @@
+//! A read naming one account, over several databases (M2 section 5; DL
+//! 2026-12-25 01:49): read in the database the record names for the
+//! account's partition, and its answer held against what that database
+//! held in the answer's own snapshot -- the partition's head, and the
+//! account's own row. No other database is asked for the account.
+
+use super::shares::Found;
+use super::Spread;
+use crate::postgres::{answering_naming, Answered, PostgresStore, Share};
+use crate::store::{Result, StoreError, CONTROL_PARTITION};
+
+/// What the account's rows, beside its partition's head, say of an answer.
+enum Placed {
+    /// The answer is the account's, or the account is empty.
+    Here,
+    /// The account is in this partition: read there.
+    In(String),
+    /// The record names this database for the partition asked, another than
+    /// the one that answered: read there.
+    Named(u32),
+}
+
+/// A read of `account_id` held for its open in `partition`.
+fn unopened(account_id: &str, partition: &str) -> StoreError {
+    StoreError::Held(format!(
+        "account {account_id}'s move to partition {partition} is under way, and it is not opened \
+         there yet: ask again in a moment"
+    ))
+}
+
+impl Spread {
+    /// A read naming `account_id`, in the database the record names for its
+    /// partition. The partition moved or taken over under the read: made
+    /// again once by the map read again ([`Spread::found_again`]), then
+    /// refused, with no wait (DL 2026-12-25 02:07, 2). The account moved to
+    /// another partition under it, or the record naming another database for
+    /// its partition than this member's map: made again there, once.
+    /// Switched in the record and not opened yet: waited for
+    /// within the hold, as an act on it is, then refused to be asked again,
+    /// naming the account and its move -- never answered empty. Over replicas
+    /// nothing is waited for: the primary answers what its replica refuses.
+    ///
+    /// The book's own `~control` is the control partition's, database 0's
+    /// alone, and never moves: no other database is asked for a row of it
+    /// (PR 257; DL 2026-12-23 22:59, ruling 1).
+    pub(super) fn read_held<T>(
+        &self,
+        account_id: &str,
+        read: impl Fn(&PostgresStore) -> Result<T>,
+    ) -> Result<T> {
+        if self.count() == 1 {
+            return read(self.home());
+        }
+        let hold = if self.replicas {
+            std::time::Duration::ZERO
+        } else {
+            crate::moves::hold_now()
+        };
+        crate::moves::holding(hold, || self.read_where_placed(account_id, &read)).map_err(
+            |refused| match refused {
+                StoreError::Held(words) => StoreError::Unavailable(words),
+                refused => refused,
+            },
+        )
+    }
+
+    /// [`Self::read_held`], as the record and the databases stand now: held
+    /// ([`StoreError::Held`]) where the account's move is not opened yet.
+    fn read_where_placed<T>(
+        &self,
+        account_id: &str,
+        read: &impl Fn(&PostgresStore) -> Result<T>,
+    ) -> Result<T> {
+        let placed = self.placed_now(account_id)?;
+        let mut partition = placed
+            .clone()
+            .unwrap_or_else(|| crate::store::first_partition_of(account_id).to_string());
+        if partition == CONTROL_PARTITION {
+            return read(self.home());
+        }
+        let mut found = Found::new();
+        let (mut crossed_before, mut followed, mut named) = (false, false, false);
+        let mut last = None;
+        loop {
+            // What a test arms to move the account, or its partition,
+            // between the look and the read.
+            meridian_changes::moves::points::reached("book.read.held", account_id)
+                .map_err(StoreError::Unavailable)?;
+            let share = Share {
+                partitions: vec![partition.clone()],
+                // Closed here toward another partition, its row names that
+                // one: the read names the account, so its row takes nothing
+                // from the answer.
+                also: vec![account_id.to_string()],
+                not: Vec::new(),
+                routed: [(partition.clone(), self.routed(&partition, &found))].into(),
+            };
+            let asked = self.sent(&partition, &found);
+            // Made again in another database: its head asked first, on the
+            // short wait a head in a database the read was not sent to is
+            // asked within, so one out of reach refuses the read by name
+            // within the bound and never holds it for its pool's 30 s.
+            if last.is_some_and(|last| last != asked) {
+                self.database(asked)
+                    .head_at(&partition, false)
+                    .map_err(|failed| {
+                        StoreError::Unavailable(format!(
+                            "partition {partition}'s head in database {asked}, where account \
+                             {account_id} is read again, could not be read ({failed}): ask again"
+                        ))
+                    })?;
+            }
+            last = Some(asked);
+            let store = self.database(asked);
+            let (answered, rows) = answering_naming(&share, account_id, || read(store))?;
+            let answer = match answered {
+                Answered::Whole(answer) => answer,
+                Answered::Crossed(_) if crossed_before => {
+                    return Err(StoreError::Unavailable(format!(
+                        "partition {partition} moved, or was taken over, while account \
+                         {account_id} was read: ask again"
+                    )))
+                }
+                Answered::Crossed(crossed) => {
+                    crossed_before = true;
+                    found = self.found_again(&crossed).map_err(|failed| {
+                        StoreError::Unavailable(format!(
+                            "partition {partition} moved, or was taken over, while account \
+                             {account_id} was read, and where it is now could not be read: \
+                             {failed}"
+                        ))
+                    })?;
+                    continue;
+                }
+            };
+            let nowhere = placed.is_none() && !followed;
+            match self.placed_by(account_id, (&partition, asked), &rows, nowhere, followed)? {
+                Placed::Here => return Ok(answer),
+                Placed::Named(_) if named => {
+                    return Err(StoreError::Unavailable(format!(
+                        "partition {partition} moved again while account {account_id} was \
+                         read: ask again"
+                    )))
+                }
+                Placed::Named(database) => {
+                    named = true;
+                    found.insert(partition.clone(), database);
+                }
+                Placed::In(_) if followed => {
+                    return Err(StoreError::Unavailable(format!(
+                        "account {account_id} moved again while it was read: ask again"
+                    )))
+                }
+                Placed::In(other) => {
+                    followed = true;
+                    partition = other;
+                }
+            }
+        }
+    }
+
+    /// Whether an answer read in `partition`'s database is `account_id`'s,
+    /// by the account's row there in each of the answer's snapshots:
+    ///
+    /// - **It names the partition asked**: it is.
+    /// - **It names another**: closed there. The record still holding the
+    ///   account in the partition asked, its move is not switched yet, and
+    ///   nothing of it is anywhere else: it is. Else read where the record
+    ///   holds it.
+    /// - **The record names another database** for the partition asked than
+    ///   `asked`, the one that answered, where the answer is not the row's
+    ///   own: read there. A member whose map holds no word of a partition
+    ///   sends its read to its owner's home, where a head never written to
+    ///   stands open, and the account's book came back empty, a good answer
+    ///   (M2 5: only from the database the record names for the item).
+    /// - **There is none**: the account is empty where the record holds no
+    ///   row of it (`nowhere` where it was asked already) or its newest
+    ///   change is its first placement. Else its move was switched and is not
+    ///   opened yet: held. So is one `followed` here by another database's
+    ///   row alone.
+    fn placed_by(
+        &self,
+        account_id: &str,
+        (partition, asked): (&str, u32),
+        rows: &[Option<String>],
+        nowhere: bool,
+        followed: bool,
+    ) -> Result<Placed> {
+        debug_assert!(
+            !rows.is_empty(),
+            "a read naming an account looks at its row"
+        );
+        let none = rows.iter().any(Option::is_none);
+        // The book's own keys are where they start, and never move.
+        if rows.iter().all(|row| row.as_deref() == Some(partition))
+            || !crate::store::is_account(account_id)
+            || (nowhere && rows.iter().all(Option::is_none))
+        {
+            return Ok(Placed::Here);
+        }
+        let Some(held) = self.own().recorded_now(account_id)?.flatten() else {
+            // Its row's own word, where the record has none.
+            let named = rows.iter().rev().flatten().find(|row| *row != partition);
+            return match named {
+                Some(other) => Ok(Placed::In(other.clone())),
+                None if none && followed => Err(unopened(account_id, partition)),
+                None => Ok(Placed::Here),
+            };
+        };
+        if held.partition != partition {
+            // This member's caches named where it was: the record's word from
+            // now on, so the next read asks there first.
+            for store in &self.stores {
+                if store.placement_cached(account_id).is_some() {
+                    store.learn_recorded(account_id, &held.partition);
+                }
+            }
+            return Ok(Placed::In(held.partition));
+        }
+        if let Some(named) = held
+            .database
+            .filter(|named| *named != asked && *named < self.count())
+        {
+            return Ok(Placed::Named(named));
+        }
+        if none && !held.placed_first() {
+            return Err(unopened(account_id, partition));
+        }
+        Ok(Placed::Here)
+    }
+}
