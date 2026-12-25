@@ -517,6 +517,10 @@ impl Store for MemoryStore {
         Ok(state.epoch)
     }
 
+    fn forget_taken(&self) {
+        self.fence.forget_taken();
+    }
+
     fn head_epoch(&self) -> Result<u64> {
         Ok(self.state().epoch)
     }

@@ -428,7 +428,7 @@ fn a_re_take_refused_since_another_member_took_the_seat_is_seen_as_fenced() {
             || panic!("a record is named: nothing adopted"),
             || panic!("a record is named: nothing adopted"),
             || Ok(()),
-            |by| Ok(by.token.map_or(0, |token| token.epoch)),
+            (|by| Ok(by.token.map_or(0, |token| token.epoch)), || {}),
         )
         .expect("taken at its start");
     let retake = meridian_changes::seat::retake_of("street").expect("its re-take");

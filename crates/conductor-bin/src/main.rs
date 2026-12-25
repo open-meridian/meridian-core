@@ -302,11 +302,14 @@ fn run() -> Result<(), String> {
                             format!("the configuration store's database: {failed}")
                         })
                     },
-                    |by| {
-                        postgres.take_over(by).map_err(|failed| {
-                            format!("the configuration store could not take over: {failed}")
-                        })
-                    },
+                    (
+                        |by| {
+                            postgres.take_over(by).map_err(|failed| {
+                                format!("the configuration store could not take over: {failed}")
+                            })
+                        },
+                        || postgres.forget_taken(),
+                    ),
                 )
             })?;
             let Some(epoch) = adopted else {

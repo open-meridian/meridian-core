@@ -1465,6 +1465,16 @@ pub trait Store: Send + Sync {
     /// another writer commits under the old one is refused.
     fn take_over(&self, by: &meridian_changes::TookOver) -> Result<u64>;
 
+    /// Hold no token and no identity of a take from here: what a member's
+    /// store does where its attempt at the seat did not come through (the
+    /// take-over's rule A, CTO 2026-12-24), whichever of its databases'
+    /// raises committed. Called in one place, where the attempt is given up
+    /// (`seated_and_raised`, crates/member/src/member/taking.rs): a failed
+    /// [`Store::take_over`] keeps its take, for a raise sent and not
+    /// answered. Until its next take it follows no timeline and re-takes
+    /// nothing.
+    fn forget_taken(&self);
+
     /// The `control` partition's epoch now, as the record says (step 3b): a
     /// writer steps down once it moves past its own.
     fn head_epoch(&self) -> Result<u64>;

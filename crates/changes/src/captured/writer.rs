@@ -305,6 +305,18 @@ impl Writer {
         Ok(token.epoch)
     }
 
+    /// Hold no token and no identity of a take from here
+    /// ([`Fence::forget_taken`]): what this store does where its member's
+    /// attempt at the seat did not come through (the take-over's rule A,
+    /// CTO 2026-12-24). Called in one place, where the attempt is given up
+    /// (`seated_and_raised`, crates/member/src/member/taking.rs): a failed
+    /// [`Self::take_over`] keeps its take, for a raise sent and not
+    /// answered. No look runs beside it, and none in flight re-takes after.
+    pub fn forget_taken(&self) {
+        let _alone = self.watch.alone();
+        self.fence.forget_taken();
+    }
+
     /// Follow the database's timeline on `client` (M2 4.6): the pair held
     /// compared with the control row, one look at a time. Nothing where this
     /// store writes under no token.

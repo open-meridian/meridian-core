@@ -192,6 +192,17 @@ impl PostgresStore {
         self.numbered_shards()
     }
 
+    /// Hold no token and no identity of a take from here, in any of
+    /// `stores`, a member's ([`meridian_changes::Fence::forget_taken`]).
+    /// Under each watch's own exclusion, so no look at the timeline reads a
+    /// fence half dropped, and none in flight there re-takes after it.
+    pub(crate) fn forget_taken_in(stores: &[&Self]) {
+        for store in stores {
+            let _alone = store.watch.alone();
+            store.fence.forget_taken();
+        }
+    }
+
     /// Follow the database's timeline on `conn` for this writer (M2 4.6):
     /// the pair it holds compared with its group's row, one look at a time.
     /// Nothing where it writes under no token.

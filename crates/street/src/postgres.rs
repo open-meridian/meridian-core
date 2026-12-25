@@ -134,6 +134,12 @@ impl PostgresStore {
             .map_err(StoreError::Unavailable)
     }
 
+    /// Hold nothing of a take whose attempt did not come through
+    /// ([`meridian_changes::captured::Writer::forget_taken`]).
+    pub fn forget_taken(&self) {
+        self.writer.forget_taken();
+    }
+
     /// The epoch this writer commits under; 0 before it adopts one.
     pub fn epoch(&self) -> u64 {
         self.writer.epoch()

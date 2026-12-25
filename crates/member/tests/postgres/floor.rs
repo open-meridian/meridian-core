@@ -746,11 +746,14 @@ fn a_writer_with_no_lease_takes_its_seat_again_at_each_start() {
                 || panic!("a record is named: nothing adopted"),
                 || panic!("a record is named: nothing adopted"),
                 || Ok(()),
-                |by| {
-                    assert_eq!(by.why, meridian_changes::STARTED);
-                    *raised.lock().unwrap() = by.token;
-                    Ok(by.token.map_or(0, |token| token.epoch))
-                },
+                (
+                    |by| {
+                        assert_eq!(by.why, meridian_changes::STARTED);
+                        *raised.lock().unwrap() = by.token;
+                        Ok(by.token.map_or(0, |token| token.epoch))
+                    },
+                    || {},
+                ),
             )
             .unwrap()
             .expect("not told to stop");
@@ -850,7 +853,7 @@ fn a_writer_starting_before_its_stores_seed_has_passed_waits_and_nothing_is_plac
             || panic!("a record is named: nothing adopted"),
             || panic!("a record is named: nothing adopted"),
             || Ok(()),
-            |by| Ok(by.token.map_or(0, |token| token.epoch)),
+            (|by| Ok(by.token.map_or(0, |token| token.epoch)), || {}),
         );
         let _ = said.send(taken);
     });
@@ -1129,7 +1132,7 @@ pub(super) fn deposed_at_its_start_stops_and_never_takes_the_seat_again(
             || panic!("a record is named: nothing adopted"),
             || panic!("a record is named: nothing adopted"),
             || Ok(()),
-            |by| Ok(by.token.map_or(0, |token| token.epoch)),
+            (|by| Ok(by.token.map_or(0, |token| token.epoch)), || {}),
         );
         let _ = said.send(taken);
     });

@@ -520,17 +520,6 @@ impl PostgresStore {
         self
     }
 
-    /// Hold no token and no identity of a take from here
-    /// ([`meridian_changes::Fence::forget_taken`]): what this store does
-    /// where its member's attempt at a seat did not come through (the
-    /// take-over's rule A). Under the watch's own exclusion, so no look at
-    /// the timeline reads a fence half dropped, and none in flight re-takes
-    /// after it.
-    pub(crate) fn forget_taken(&self) {
-        let _alone = self.watch.alone();
-        self.fence.forget_taken();
-    }
-
     /// The store's watch on its database's identity: what a test marks
     /// moved, as a connection reaching a new timeline does.
     #[doc(hidden)]
@@ -701,8 +690,9 @@ impl PostgresStore {
         // Following it can take the seat again through the ownership
         // record (M2 4.6), but only for a store that writes under an
         // epoch: `follow_on` answers at once while this store's fence is
-        // still zero, and it is zero until its member's raise answers: one
-        // that fails drops what a store took (`forget_taken`). So the
+        // still zero, and it is zero until its member's raise holds the
+        // record's answer: an attempt that fails has the store drop it
+        // (`forget_taken`). So the
         // `reach` and the naming of owners of an attempt at a seat, which
         // come here, send the record no take, and its Lease may be let go
         // of under them (`meridian_member`'s taking.rs, `let_go_reaching`).
@@ -5957,6 +5947,10 @@ impl Store for PostgresStore {
             self.finish_taken_splits(conn, by);
         }
         Ok(self.fence.epoch())
+    }
+
+    fn forget_taken(&self) {
+        Self::forget_taken_in(&[self]);
     }
 
     fn follow_timeline(&self) -> Result<meridian_changes::timeline::Timeline> {

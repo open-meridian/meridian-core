@@ -31,6 +31,10 @@ fn left_by_a_raise_that_failed_at_home(component: &'static str) -> Left {
         matches!(failed, meridian_lake::store::StoreError::Unavailable(_)),
         "{failed:?}"
     );
+    // The attempt given up: a failed raise keeps its take in the store, and
+    // the attempt has the store forget it (`seated_and_raised`,
+    // crates/member/src/member/taking.rs).
+    meridian_lake::Store::forget_taken(&spread);
     home.batch_execute("ROLLBACK").unwrap();
     let mut away = postgres::Client::connect(&urls[1], postgres::NoTls).unwrap();
     let raised: i64 = away

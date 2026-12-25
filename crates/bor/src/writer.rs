@@ -519,6 +519,10 @@ impl Store for Writer {
         self.inner.take_over(by)
     }
 
+    fn forget_taken(&self) {
+        self.inner.forget_taken();
+    }
+
     fn head_epoch(&self) -> Result<u64> {
         self.inner.head_epoch()
     }

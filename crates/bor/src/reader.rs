@@ -221,6 +221,9 @@ impl Store for ReaderStore {
         Err(acted())
     }
 
+    /// It takes nothing over, so it holds nothing to forget.
+    fn forget_taken(&self) {}
+
     fn head_epoch(&self) -> Result<u64> {
         self.primary.head_epoch()
     }

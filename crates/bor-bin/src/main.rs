@@ -574,10 +574,13 @@ fn run() -> Result<(), String> {
                         .and_then(|()| read_owners().map(|_| ()))
                         .map_err(|failed| format!("the book's writer groups: {failed}"))
                 },
-                |by| {
-                    meridian_bor::Store::take_over(record.as_ref(), by)
-                        .map_err(|failed| format!("the book could not take over: {failed}"))
-                },
+                (
+                    |by| {
+                        meridian_bor::Store::take_over(record.as_ref(), by)
+                            .map_err(|failed| format!("the book could not take over: {failed}"))
+                    },
+                    || meridian_bor::Store::forget_taken(record.as_ref()),
+                ),
             )
         })?;
         let Some(epoch) = adopted else {

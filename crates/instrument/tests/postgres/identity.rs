@@ -265,3 +265,29 @@ fn a_raise_that_landed_unheard_is_taken_again_on_another_identity() {
     assert_eq!(store.head_epoch().unwrap(), 60);
     assert_eq!(raised(&mut admin), [50, 60], "each take raised once");
 }
+
+/// Rule A for a captured store, of one database always (DL 2026-12-25, the
+/// sync of PR 1b, point 1): a raise whose answer was lost keeps its take in
+/// the store. The attempt given up has the store forget it
+/// (`seated_and_raised`, crates/member/src/member/taking.rs), so its next
+/// reach, on another identity, takes no seat again, and the next seat's
+/// raise stands. Kept, that connection's look took the seat with no Lease
+/// read.
+#[test]
+fn a_raise_that_failed_and_was_given_up_takes_no_seat_again_from_a_reach() {
+    let (url, store, _admin) = seated();
+    let taken = retakes(60);
+    let mut admin = answers_lost(&url);
+    store.take_over(&handed(50)).expect_err("its answer lost");
+    assert_eq!(store.epoch(), 50, "kept, its answer perhaps heard yet");
+    store.forget_taken();
+    answered(&mut admin);
+    store.known_by(ANOTHER);
+    row_keeps_another(&mut admin);
+    store.head_epoch().expect("its reach");
+    assert_eq!(store.follow_timeline().unwrap(), Timeline::Same);
+    assert_eq!(taken.load(Ordering::SeqCst), 0, "a seat taken from a reach");
+    assert_eq!(store.epoch(), 0, "it holds no token");
+    assert_eq!(store.take_over(&handed(70)).expect("raised"), 70);
+    write(&store).expect("written under the next seat");
+}

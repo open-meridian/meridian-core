@@ -601,7 +601,7 @@ fn a_writer_with_no_lease_refused_not_yet_never_takes_the_seat_from_a_newer_star
                 || panic!("a record is named: nothing adopted"),
                 || panic!("a record is named: nothing adopted"),
                 || Ok(()),
-                |by| Ok(by.token.map_or(0, |token| token.epoch)),
+                (|by| Ok(by.token.map_or(0, |token| token.epoch)), || {}),
             ),
         );
     });

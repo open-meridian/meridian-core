@@ -181,7 +181,8 @@ pub(crate) async fn given_back_where_refused<L: Leases>(
 
 /// A writer that took its lease, its store's database reached by `reach`,
 /// seated through the record by `seat` (M2 4.1 step 1) and its store
-/// raised by `raise` (step 2): from its Lease to its first serve it is
+/// raised by `raise` (step 2), or made to hold nothing by `forget` where
+/// that failed: from its Lease to its first serve it is
 /// 4.1.1's writer (DL 2026-12-24, "PR 254, a take-over while the database
 /// changes its primary", R1 to R4, and "R3 while an attempt is only
 /// reaching its database").
@@ -250,7 +251,7 @@ pub(crate) async fn given_back_where_refused<L: Leases>(
 ///
 /// | State | After such an attempt |
 /// |---|---|
-/// | each store's fence (token, items, where placed, unserved) | none: dropped by the store's spread where its raise answered an error, though one database's committed (`Spread::take_over`, `Fence::forget_taken`). One store's own raise adopts last, after its commit, and cannot fail holding one |
+/// | each store's fence (token, items, where placed, unserved) | none, for a store of one database as of several: a raise that failed keeps its take in the store, one sent and not answered being raised again on the same identity (M2 4.6), and one database's may have committed though another's failed; so the attempt has the store forget it, here and nowhere else (`forget`: `Store::forget_taken`, `captured::Writer::forget_taken`) |
 /// | each store's watch (identity seen, moved) | kept: set by connections and by a look that settled, never by the attempt; with no token nothing follows it |
 /// | the spread's databases not raised | untouched: kept only by a raise that answered |
 /// | the seat its lost take read (`Seats`, `first`) | kept until a take wins or a new grant (`granted`) |
@@ -274,7 +275,10 @@ pub(crate) fn seated_and_raised<L: Leases + 'static>(
     mut granted: impl FnMut(),
     mut reach: impl FnMut() -> Result<(), String>,
     mut seat: impl FnMut(meridian_changes::TookOver) -> Result<meridian_changes::TookOver, NotSeated>,
-    mut raise: impl FnMut(&meridian_changes::TookOver) -> Result<u64, String>,
+    (mut raise, mut forget): (
+        impl FnMut(&meridian_changes::TookOver) -> Result<u64, String>,
+        impl FnMut(),
+    ),
 ) -> Result<Option<(meridian_changes::TookOver, u64)>, String> {
     let component = standing_by.component;
     // Blocking, as the take is: the caller is off the runtime's threads
@@ -382,7 +386,13 @@ pub(crate) fn seated_and_raised<L: Leases + 'static>(
                                 no_longer_said(&mut attempt_said);
                                 return Ok((by, epoch));
                             }
-                            Err(failed) => NotSeated::unsettled(failed),
+                            // The one place a store forgets (rule A): its
+                            // attempt is given up, and until the next one's
+                            // seat no reach, pin or look re-takes by it.
+                            Err(failed) => {
+                                forget();
+                                NotSeated::unsettled(failed)
+                            }
                         },
                         Err(not) => not,
                     }

@@ -682,11 +682,14 @@ fn run() -> Result<(), String> {
                     }
                     read_owners().map_err(|failed| format!("the lake's writer groups: {failed}"))
                 },
-                |by| {
-                    store
-                        .take_over(by)
-                        .map_err(|failed| format!("the lake could not take over: {failed}"))
-                },
+                (
+                    |by| {
+                        store
+                            .take_over(by)
+                            .map_err(|failed| format!("the lake could not take over: {failed}"))
+                    },
+                    || store.forget_taken(),
+                ),
             )
         })?;
         let Some(epoch) = adopted else {

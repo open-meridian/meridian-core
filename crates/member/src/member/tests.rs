@@ -4520,7 +4520,10 @@ fn a_writer_no_record_is_named_to_adopts_unless_its_heads_carry_a_records_genera
             || Ok(false),
             || Ok(4),
             || panic!("no seat is taken: nothing is reached"),
-            |_| Err("a sole member takes nothing over".to_string()),
+            (
+                |_| Err("a sole member takes nothing over".to_string()),
+                || {},
+            ),
         )
         .unwrap();
     assert_eq!(adopted, Some(4));
@@ -4530,7 +4533,7 @@ fn a_writer_no_record_is_named_to_adopts_unless_its_heads_carry_a_records_genera
             || Ok(true),
             || panic!("its heads are stamped: it adopts nothing"),
             || panic!("no seat is taken"),
-            |_| panic!("it takes nothing over"),
+            (|_| panic!("it takes nothing over"), || {}),
         )
         .expect_err("refused by name");
     assert!(
@@ -4553,7 +4556,10 @@ fn a_sole_writer_told_to_stop_adopts_nothing() {
             || panic!("told to stop: nothing is read"),
             || panic!("told to stop, it adopted its epoch"),
             || Ok(()),
-            |_| Err("a sole member takes nothing over".to_string()),
+            (
+                |_| Err("a sole member takes nothing over".to_string()),
+                || {},
+            ),
         )
         .unwrap();
     assert_eq!(adopted, None);
@@ -4589,7 +4595,10 @@ fn a_writer_with_no_lease_waits_in_place_for_its_seat_and_adopts_nothing() {
                 || panic!("a record is named: it adopts nothing"),
                 || panic!("a record is named: it adopts nothing"),
                 || Ok(()),
-                |_| panic!("its seat was never taken: it takes nothing over"),
+                (
+                    |_| panic!("its seat was never taken: it takes nothing over"),
+                    || {},
+                ),
             )
         });
         std::thread::sleep(crate::WAIT_AGAIN_AFTER + Duration::from_millis(500));

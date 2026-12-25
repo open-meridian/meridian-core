@@ -1,6 +1,9 @@
 //! What an attempt at the book's seat that did not come through leaves in
 //! its member's stores (the take-over's rule A, CTO 2026-12-24): no store
-//! holding a token or an identity, whichever database's raise committed.
+//! holding a token or an identity, whichever database's raise committed, of
+//! one database or several. A failed raise keeps its take in the store; the
+//! attempt, given up, has the store forget it (`seated_and_raised`,
+//! crates/member/src/member/taking.rs), as each test here does.
 
 use super::seats::{epoch_in, two_book_databases_as, with_items_in};
 use super::*;
@@ -31,6 +34,7 @@ fn left_by_a_raise_that_failed_at_home(
         matches!(failed, meridian_bor::store::StoreError::Unavailable(_)),
         "{failed:?}"
     );
+    Store::forget_taken(&spread);
     home.batch_execute("ROLLBACK").unwrap();
     assert_eq!(epoch_in(&urls[1], "P1"), 45, "database 1's raise committed");
     postgres::Client::connect(&urls[1], postgres::NoTls)
@@ -45,6 +49,12 @@ fn left_by_a_raise_that_failed_at_home(
         .timeline_watch()
         .opened("another/00000002");
     (urls, spread, record)
+}
+
+/// What a URL is joined with to bound its sessions' statements at 1 s.
+fn bounded(url: &str) -> String {
+    let joined = if url.contains('?') { '&' } else { '?' };
+    format!("{joined}options=-c%20statement_timeout%3D1000")
 }
 
 /// What the next attempt does before its seat take, on every database: the
@@ -132,4 +142,63 @@ fn a_raise_that_failed_at_home_holds_up_no_later_attempt_on_a_new_timeline() {
     );
     assert_eq!(epoch_in(&urls[0], "P0"), 47);
     assert_eq!(epoch_in(&urls[1], "P1"), 47);
+}
+
+/// Rule A for the book of one database (DL 2026-12-25, the sync of PR 1b,
+/// point 1): its raise at 45 sent and not answered, the store keeps the
+/// take. The attempt given up, the store holds nothing, so its next reach,
+/// on a new timeline and with a standby seated since, raises and re-takes
+/// nothing, and the next seat's raise commits. Kept, that reach's connection
+/// raised the heads to 45 under the standby, no Lease read.
+#[test]
+fn a_book_of_one_database_raises_nothing_from_a_reach_after_a_failed_raise() {
+    let component = "bor-attempt-one-database";
+    let (url, migrated) = isolated();
+    migrated.make_partitions(2).unwrap();
+    let store = PostgresStore::connect(&format!("{url}{}", bounded(&url)), 2)
+        .unwrap()
+        .with_partitions(2)
+        .retaking_as(component);
+    let record = super::placing::taken_book_record("bor_attempt_one", 1, 1);
+    let open = super::placing::opener(&record);
+    let mut home = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    home.batch_execute("BEGIN; LOCK TABLE book_partition_head IN ACCESS EXCLUSIVE MODE")
+        .unwrap();
+    let items = |epoch| with_items_in(epoch, &[("P0", 0, epoch), ("P1", 0, epoch)]);
+    Store::take_over(&store, &items(45)).expect_err("its database is silent");
+    assert_eq!(
+        Store::token(&store).epoch,
+        45,
+        "kept, its answer perhaps lost"
+    );
+    Store::forget_taken(&store);
+    home.batch_execute("ROLLBACK").unwrap();
+    store.timeline_watch().opened("another/00000002");
+    let standby = meridian_changes::seat::take_items(&*open, &seat(), "bor-standby", "a standby")
+        .expect("the standby is seated");
+    let re_takes = Arc::new(AtomicUsize::new(0));
+    let (counted, again) = (Arc::clone(&re_takes), Arc::clone(&open));
+    meridian_changes::seat::retake_through(
+        component,
+        Arc::new(move |_: &meridian_changes::TookOver, _: u64| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            meridian_changes::seat::take_items(&*again, &seat(), "bor-0", "a re-take")
+                .map_err(|refused| format!("{refused:?}"))
+        }),
+    );
+    let before = (epoch_in(&url, "control"), epoch_in(&url, "P0"));
+    Store::head_epoch(&store).expect("its reach");
+    store.pin_owners().expect("its naming");
+    let after = (epoch_in(&url, "control"), epoch_in(&url, "P0"));
+    assert_eq!(after, before, "a raise from a reach");
+    assert_eq!(Store::token(&store).epoch, 0, "it holds no token");
+    assert_eq!(re_takes.load(Ordering::SeqCst), 0, "a re-take from a reach");
+    let now = meridian_changes::seat::now(&mut open().unwrap(), &seat()).unwrap();
+    assert_eq!(
+        (now.holder.as_deref(), now.epoch),
+        (Some("bor-standby"), standby.token.epoch),
+        "the record names the standby still"
+    );
+    assert_eq!(Store::take_over(&store, &items(47)).expect("raised"), 47);
+    assert_eq!((epoch_in(&url, "P0"), epoch_in(&url, "P1")), (47, 47));
 }
