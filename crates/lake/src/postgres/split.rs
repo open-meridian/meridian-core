@@ -20,12 +20,12 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
-use std::time::Instant;
 
 use meridian_changes::as_read::in_time;
 use meridian_changes::assignment::{self, Assigned, Change, Item, Mover, NotSet};
 use meridian_changes::moves::points;
 use meridian_changes::seat::silent;
+use meridian_clock::Deadline;
 
 use super::placing::{Placing, LAKE};
 use super::*;
@@ -62,15 +62,15 @@ impl OwedSplits {
 
 /// When a write's asks of the record end: what is left of its deadline
 /// ([`meridian_changes::moves::hold_now`]), read on the write's own thread.
-fn the_writes_end() -> Instant {
-    Instant::now() + meridian_changes::moves::hold_now()
+fn the_writes_end() -> Deadline {
+    Deadline::after(meridian_changes::moves::hold_now())
 }
 
 /// A session `open` makes on the record, its statements bounded by what is
 /// left until `end`, never past the bound the session has; none once
 /// nothing is left. Its connect is bounded by its own timeout.
-fn ending_by(open: &OpenRecord, end: Instant) -> std::result::Result<postgres::Client, String> {
-    let left = || match end.saturating_duration_since(Instant::now()).as_millis() as i64 {
+fn ending_by(open: &OpenRecord, end: Deadline) -> std::result::Result<postgres::Client, String> {
+    let left = || match end.left().as_millis() as i64 {
         0 => Err("the write's deadline is too near to ask it".to_string()),
         left => Ok(left),
     };

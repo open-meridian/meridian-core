@@ -10,7 +10,9 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use meridian_clock::Deadline;
 
 use crate::assignment::{self, Assigned, Item, Mover};
 use crate::seat::{self, silent, silent_where_cancelled, Seat};
@@ -60,7 +62,7 @@ pub fn elsewhere_in_time<T: Send + 'static>(
 /// The asks of one of a store's databases not answered yet, counted for it
 /// alone: one that never answers refuses no ask of another.
 #[derive(Clone, Default)]
-pub struct Asks(Arc<Mutex<BTreeMap<u64, Instant>>>);
+pub struct Asks(Arc<Mutex<BTreeMap<u64, Deadline>>>);
 
 impl Asks {
     /// What `look` reads of this database, its connection's checkout with
@@ -92,8 +94,11 @@ impl Asks {
         open: &Arc<OpenRecord>,
         read: impl FnOnce(&mut postgres::Client) -> Result<T, String> + Send + 'static,
     ) -> Result<T, String> {
-        let began = Instant::now();
-        let asked = self.began(began, began + ANSWERS_WITHIN);
+        let (answered_by, listed_by) = (
+            Deadline::after(ANSWERS_WITHIN),
+            Deadline::after(LISTS_WITHIN),
+        );
+        let asked = self.began(answered_by);
         let ask = Ask(self.clone(), asked.map_err(|why| silent(&why))?);
         let (say, said) = mpsc::channel();
         let open = Arc::clone(open);
@@ -105,7 +110,7 @@ impl Asks {
                     client
                         .simple_query("SELECT 1")
                         .map_err(|failed| silent(&failed.to_string()))?;
-                    ask.waited_for_until(began + LISTS_WITHIN);
+                    ask.waited_for_until(listed_by);
                     let _ = say.send(None);
                     read(&mut client).map_err(silent_where_cancelled)
                 });
@@ -113,11 +118,11 @@ impl Asks {
                 drop(ask);
             })
             .map_err(|failed| silent(&failed.to_string()))?;
-        let mut within = ANSWERS_WITHIN;
+        let (mut within, mut until) = (ANSWERS_WITHIN, answered_by);
         loop {
-            match said.recv_timeout(within.saturating_sub(began.elapsed())) {
+            match said.recv_timeout(until.left()) {
                 Ok(Some(read)) => return read,
-                Ok(None) => within = LISTS_WITHIN,
+                Ok(None) => (within, until) = (LISTS_WITHIN, listed_by),
                 Err(_) => {
                     return Err(silent(&format!(
                         "not answered within {} ms",
@@ -131,9 +136,12 @@ impl Asks {
     /// One more ask, waited for until `until`, its number: none while
     /// [`UNANSWERED_AT_MOST`] are given up on and still waiting. One within
     /// its time is not counted, so many at once are refused nothing.
-    fn began(&self, now: Instant, until: Instant) -> Result<u64, String> {
+    fn began(&self, until: Deadline) -> Result<u64, String> {
         let mut waiting = self.0.lock().expect("the asks poisoned");
-        let given_up = waiting.values().filter(|until| now >= **until).count();
+        let given_up = waiting
+            .values()
+            .filter(|until| until.left().is_zero())
+            .count();
         if given_up >= UNANSWERED_AT_MOST {
             return Err(format!("{given_up} reads are not answered"));
         }
@@ -149,10 +157,10 @@ struct Ask(Asks, u64);
 impl Ask {
     /// Waited for until `until` from here on, where it is not given up on
     /// yet: its database has answered, and is slow, not silent.
-    fn waited_for_until(&self, until: Instant) {
+    fn waited_for_until(&self, until: Deadline) {
         let mut waiting = self.0 .0.lock().expect("the asks poisoned");
         if let Some(at) = waiting.get_mut(&self.1) {
-            if Instant::now() < *at {
+            if !at.left().is_zero() {
                 *at = until;
             }
         }
@@ -180,12 +188,11 @@ fn each_within<'a, T: Send + 'static, L: FnOnce() -> T + Send + 'static>(
     looks: impl IntoIterator<Item = (&'a Asks, L)>,
 ) -> impl Iterator<Item = Result<T, String>> {
     let (answer, answers) = mpsc::channel();
-    let now = Instant::now();
-    let until = now + bound;
+    let until = Deadline::after(bound);
     let mut asked = 0;
     for (asks, look) in looks {
         asked += 1;
-        let begun = asks.began(now, until).and_then(|ask| {
+        let begun = asks.began(until).and_then(|ask| {
             let (ask, answer) = (Ask(asks.clone(), ask), answer.clone());
             std::thread::Builder::new()
                 .name("database-read".into())
@@ -201,7 +208,7 @@ fn each_within<'a, T: Send + 'static, L: FnOnce() -> T + Send + 'static>(
     }
     (0..asked).map(move |_| {
         answers
-            .recv_timeout(until.saturating_duration_since(Instant::now()))
+            .recv_timeout(until.left())
             .unwrap_or_else(|_| Err(format!("not answered within {} ms", bound.as_millis())))
     })
 }
@@ -354,6 +361,7 @@ impl AsRead {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     /// A server that takes a connection and never answers is silent in time.
     #[test]
@@ -429,27 +437,29 @@ mod tests {
     /// Listings of a database that has answered are slow, not given up on,
     /// for as long as each is waited for: as many as may be given up on
     /// refuse no other ask of it. One given up on before it answered is.
-    #[test]
-    fn a_listing_still_waited_for_is_not_counted_as_given_up_on() {
+    #[tokio::test(start_paused = true)]
+    async fn a_listing_still_waited_for_is_not_counted_as_given_up_on() {
         let asks = Asks::default();
-        let now = Instant::now();
-        let many = |until: Instant| -> Vec<Ask> {
-            let asked = (0..UNANSWERED_AT_MOST).map(|_| asks.began(now, until).unwrap());
-            asked.map(|ask| Ask(asks.clone(), ask)).collect()
+        let ask = || {
+            let asked = asks.began(Deadline::after(ANSWERS_WITHIN));
+            asked.map(|ask| Ask(asks.clone(), ask))
         };
-        let past = now + ANSWERS_WITHIN;
-        let listing = many(past);
-        assert!(asks.began(past, past).is_err());
+        let many = || -> Vec<Ask> { (0..UNANSWERED_AT_MOST).map(|_| ask().unwrap()).collect() };
+        let listing = many();
         for ask in &listing {
-            ask.waited_for_until(now + LISTS_WITHIN);
+            ask.waited_for_until(Deadline::after(LISTS_WITHIN));
         }
-        assert!(asks.began(past, past + ANSWERS_WITHIN).is_ok());
-        assert!(asks.began(now + LISTS_WITHIN, past).is_err());
+        tokio::time::advance(ANSWERS_WITHIN).await;
+        assert!(ask().is_ok());
+        tokio::time::advance(LISTS_WITHIN).await;
+        assert!(ask().is_err());
         drop(listing);
-        let given_up = many(now);
+        let given_up = many();
+        tokio::time::advance(ANSWERS_WITHIN).await;
+        assert!(ask().is_err());
         for ask in &given_up {
-            ask.waited_for_until(now + LISTS_WITHIN);
+            ask.waited_for_until(Deadline::after(LISTS_WITHIN));
         }
-        assert!(asks.began(past, past).is_err());
+        assert!(ask().is_err());
     }
 }

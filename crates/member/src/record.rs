@@ -44,6 +44,14 @@ pub fn reading_from_env() -> Result<Option<Arc<Open>>, String> {
     })))
 }
 
+/// `read`, a reader's first look at the record, blocking, made again each
+/// second until it succeeds: a record that does not answer is waited for.
+pub async fn waited_for(read: impl Fn() -> Result<(), String>) {
+    let pause = std::time::Duration::from_secs(1);
+    let look = || std::future::ready(read());
+    crate::until_it_succeeds("the ownership record's first read", pause, pause, look).await;
+}
+
 /// The record at `url`, as a store's own database is reached: its connect
 /// timeout, its login and its TLS.
 fn reached(url: &str) -> Result<(postgres::Config, meridian_changes::tls::DatabaseTls), String> {

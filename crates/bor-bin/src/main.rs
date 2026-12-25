@@ -390,14 +390,16 @@ fn run() -> Result<(), String> {
                     store.places_through_record(Arc::clone(open), Arc::new(|| None));
                 }
             }
-            while let Err(failed) =
+            let owners_read = || {
                 tokio::task::block_in_place(|| PostgresStore::read_owners_from(&every_database))
-            {
-                if through.is_none() {
-                    return Err(format!("the writer groups could not be read: {failed}"));
-                }
-                tracing::warn!(%failed, "waiting for the ownership record");
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    .map(|_| ())
+                    .map_err(|failed| failed.to_string())
+            };
+            if through.is_some() {
+                meridian_member::record::waited_for(owners_read).await;
+            } else {
+                owners_read()
+                    .map_err(|failed| format!("the writer groups could not be read: {failed}"))?;
             }
             // What is in a database it does not run is refused by name,
             // as a writer's is.

@@ -404,14 +404,12 @@ fn run() -> Result<(), String> {
                     reads.iter().try_for_each(|store| store.look_out_of_reach())
                 })
             };
-            while let Err(failed) = where_read() {
-                if through.is_none() {
-                    return Err(format!(
-                        "the ranges' writer groups could not be read: {failed}"
-                    ));
-                }
-                tracing::warn!(%failed, "waiting for the ownership record");
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            if through.is_some() {
+                meridian_member::record::waited_for(where_read).await;
+            } else {
+                where_read().map_err(|failed| {
+                    format!("the ranges' writer groups could not be read: {failed}")
+                })?;
             }
             if groups.several() {
                 let reading = Arc::clone(&record);
