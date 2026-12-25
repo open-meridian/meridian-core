@@ -13,6 +13,15 @@ use crate::store::{Mark, Result, Store, StoreError};
 /// with the database it was found in.
 pub(super) type Found = BTreeMap<String, u32>;
 
+/// What a read of every account begins with.
+struct Look {
+    /// Each database's share.
+    shares: Vec<Share>,
+    /// The heads of each database's partitions, as they were before the
+    /// shares were decided; none over one database.
+    heads: Vec<Mark>,
+}
+
 impl Spread {
     /// Each database's partitions, those it writes: each partition at the
     /// database `found` says it was just found in, else the one
@@ -39,7 +48,7 @@ impl Spread {
     /// with the token this member's map routes it by, held against its head
     /// in the database's own snapshot (M2 section 5, rules 2 to 4): no head
     /// is read here for that.
-    fn shares(&self, found: &Found) -> Result<Vec<Share>> {
+    fn shares(&self, found: &Found) -> Result<Look> {
         let written = self.written(found);
         let mut shares: Vec<Share> = written
             .iter()
@@ -48,8 +57,16 @@ impl Spread {
                 ..Default::default()
             })
             .collect();
+        let mut heads = Vec::new();
         if self.stores.len() == 1 {
-            return Ok(shares);
+            return Ok(Look { shares, heads });
+        }
+        // Read before the accounts' rows are: a move made since either is
+        // past them.
+        for (store, partitions) in self.stores.iter().zip(&written) {
+            let mut begun: Mark = partitions.iter().map(|named| (named.clone(), 0)).collect();
+            super::merge_mark(&mut begun, store.heads_of(partitions)?);
+            heads.push(begun);
         }
         for share in &mut shares {
             share.routed = share
@@ -86,7 +103,7 @@ impl Spread {
         // none of them read yet.
         meridian_changes::moves::points::reached("book.read.shared", "book")
             .map_err(StoreError::Unavailable)?;
-        Ok(shares)
+        Ok(Look { shares, heads })
     }
 
     /// The database this member's map, or `found`, sends a read of
@@ -178,8 +195,8 @@ impl Spread {
     ) -> Result<Vec<T>> {
         self.whole(|shares| {
             let mut parts = Vec::with_capacity(shares.len());
-            for (store, share) in self.stores.iter().zip(shares) {
-                match answering_for(share, || read(store))? {
+            for (d, share) in shares.iter().enumerate() {
+                match self.share_read(d, share, &mut read)? {
                     Answered::Whole(part) => parts.push(part),
                     Answered::Crossed(crossed) => return Ok(Answered::Crossed(crossed)),
                 }
@@ -188,28 +205,87 @@ impl Spread {
         })
     }
 
+    /// `read` of database `d`, answering its `share`.
+    fn share_read<T>(
+        &self,
+        d: usize,
+        share: &Share,
+        read: impl FnOnce(&PostgresStore) -> Result<T>,
+    ) -> Result<Answered<T>> {
+        let answered = answering_for(share, || read(&self.stores[d]))?;
+        // A test moves an account here: between one database's read and the
+        // next's.
+        meridian_changes::moves::points::reached("book.read.database", &d.to_string())
+            .map_err(StoreError::Unavailable)?;
+        Ok(answered)
+    }
+
     /// `read` made of every database's share, whole or not at all (M2
     /// section 5, rule 4): where a partition of a share was let go there, or
     /// is held under another token than it was routed by, the whole answer
     /// is dropped, the map read again until it shows each open
     /// ([`Self::open_again`]), and the read made once more; crossed again,
-    /// refused to be asked again, naming the partition. A database that does
-    /// not answer refuses it too (rule 8).
+    /// refused to be asked again, naming the partition. So where an account
+    /// moved between two databases under it ([`Self::moved_since`]), naming
+    /// the account. A database that does not answer refuses it too (rule 8).
     fn whole<T>(&self, mut read: impl FnMut(&[Share]) -> Result<Answered<T>>) -> Result<T> {
-        let crossed = match read(&self.shares(&Found::new())?)? {
-            Answered::Whole(answer) => return Ok(answer),
-            Answered::Crossed(crossed) => crossed,
+        let mut look = self.shares(&Found::new())?;
+        let found = match read(&look.shares)? {
+            Answered::Whole(answer) => {
+                let moved = self.moved_since(&look)?;
+                if moved.is_empty() {
+                    return Ok(answer);
+                }
+                let accounts = moved.join(", ");
+                tracing::debug!(accounts, "a read of every account is made again");
+                Found::new()
+            }
+            Answered::Crossed(crossed) => {
+                let partition = crossed.join(", ");
+                tracing::debug!(partition, "a read of every account is made again");
+                self.open_again(&crossed)?
+            }
         };
-        let named = crossed.join(", ");
-        tracing::debug!(partition = named, "a read of every account is made again");
-        let found = self.open_again(&crossed)?;
-        match read(&self.shares(&found)?)? {
-            Answered::Whole(answer) => Ok(answer),
-            Answered::Crossed(crossed) => Err(StoreError::Unavailable(format!(
+        look = self.shares(&found)?;
+        let answer = match read(&look.shares)? {
+            Answered::Whole(answer) => answer,
+            Answered::Crossed(crossed) => {
+                return Err(StoreError::Unavailable(format!(
                 "partition {} moved, or was taken over, while every account was read: ask again",
                 crossed.join(", ")
+            )))
+            }
+        };
+        match self.moved_since(&look)? {
+            moved if moved.is_empty() => Ok(answer),
+            moved => Err(StoreError::Unavailable(format!(
+                "account {} moved between databases while every account was read: ask again",
+                moved.join(", ")
             ))),
         }
+    }
+
+    /// The accounts closed or opened since `look` by a move between two of
+    /// its databases: one may have been read in neither, or in both, and no
+    /// partition's head says so (M2 section 5, rule 4; DL 2026-12-25 03:47,
+    /// 1). By the moves' own entries, past the heads the look began with:
+    /// the accounts' rows say nothing of a move opened and let go meanwhile.
+    fn moved_since(&self, look: &Look) -> Result<Vec<String>> {
+        let written = |partition: &String| {
+            let holds = |share: &Share| share.partitions.contains(partition);
+            look.shares.iter().position(holds)
+        };
+        let mut accounts = Vec::new();
+        for (store, heads) in self.stores.iter().zip(&look.heads) {
+            for moved in store.accounts_moved_since(heads)? {
+                if written(&moved.from_partition) != written(&moved.to_partition) {
+                    accounts.push(moved.account_id);
+                }
+            }
+        }
+        accounts.sort();
+        accounts.dedup();
+        Ok(accounts)
     }
 
     /// The map read again for `crossed`, partitions not written where it
@@ -295,8 +371,8 @@ impl Spread {
             let mut page = P::default();
             while d < self.stores.len() {
                 let room = limit.saturating_sub(page.len()).max(1);
-                let part = match answering_for(&shares[d], || read(&self.stores[d], &inner, room))?
-                {
+                let answered = self.share_read(d, &shares[d], |store| read(store, &inner, room))?;
+                let part = match answered {
                     Answered::Whole(part) => part,
                     Answered::Crossed(crossed) => return Ok(Answered::Crossed(crossed)),
                 };

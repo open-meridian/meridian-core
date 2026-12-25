@@ -7,9 +7,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use meridian_changes::token::Token;
 use postgres::Transaction;
 
-use super::{keep_snapshot, stamping, unavailable, PostgresStore, Replayed};
+use super::{
+    entry_of, keep_snapshot, mark_params, stamping, unavailable, PostgresStore, Replayed,
+    ENTRY_COLUMNS,
+};
 use crate::book::Book;
-use crate::store::Result;
+use crate::store::{Mark, Result, StoreError};
 
 thread_local! {
     /// This database's share of a read of every account that fans out over
@@ -219,6 +222,37 @@ pub(super) fn look(tx: &mut Transaction<'_>) -> Result<()> {
 }
 
 impl PostgresStore {
+    /// Each account's move closed or opened here past the sequence `since`
+    /// names for its partition; a partition it does not name is not asked.
+    pub(crate) fn accounts_moved_since(
+        &self,
+        since: &Mark,
+    ) -> Result<Vec<meridian_domain::v1::AccountMoved>> {
+        let (partitions, sequences) = mark_params(since);
+        self.conn()?
+            .query(
+                &format!(
+                    "SELECT {ENTRY_COLUMNS} FROM book_entry
+                       JOIN unnest($1::text[], $2::bigint[]) AS since (held, read)
+                         ON partition = held AND first_sequence > read
+                      WHERE kind = $3"
+                ),
+                &[&partitions, &sequences, &crate::journal::ACCOUNT_MOVED],
+            )
+            .map_err(unavailable)?
+            .iter()
+            .map(|row| {
+                let entry = entry_of(row)?;
+                crate::journal::moved_of(&entry).ok_or_else(|| {
+                    StoreError::Unavailable(format!(
+                        "entry {} is a move's, and says none",
+                        entry.entry_id
+                    ))
+                })
+            })
+            .collect()
+    }
+
     /// Whether this database's head of `partition` stands open at what a
     /// read is `routed` here by, as [`look`] holds it.
     pub(crate) fn stands(&self, partition: &str, routed: Routed) -> Result<bool> {

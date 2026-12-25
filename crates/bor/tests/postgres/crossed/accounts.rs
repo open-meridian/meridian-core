@@ -1,0 +1,127 @@
+//! A read of every account crossed by an account's own move between
+//! databases (M2 section 5 rule 4; DL 2026-12-25 03:47, 1): no partition's
+//! head says so. The account is given once, or the read is refused to be
+//! asked again.
+
+use super::super::placing::{moved_by_request, swept_until_opened};
+use super::one::placed;
+use super::*;
+use meridian_bor::store::StoreError;
+
+/// `read` by group 0's member, `moves` run once, at `point`: how it was
+/// answered, and that `moves` ran.
+fn read_while<T>(
+    h: &Arc<TwoDatabases>,
+    (point, key): (&'static str, &str),
+    read: impl FnOnce(&dyn Store) -> Result<T, StoreError>,
+    moves: impl Fn(&TwoDatabases) + Send + Sync + 'static,
+) -> Result<T, StoreError> {
+    let ran = Arc::new(AtomicBool::new(false));
+    let (inner, then) = (Arc::downgrade(h), ran.clone());
+    points::arm(
+        point,
+        key,
+        Arc::new(move |_: &str| {
+            if !then.swap(true, Ordering::SeqCst) {
+                moves(&inner.upgrade().expect("the book"));
+            }
+            Ok(())
+        }),
+    );
+    let answered = blocking(|| read(h.zero.1.as_ref()));
+    points::disarm(point, key);
+    assert!(ran.load(Ordering::SeqCst), "moved within the read");
+    answered
+}
+
+/// Moved whole -- closed, switched, opened and let go -- once database 0 has
+/// answered and before database 1 has: from 1 to 0, both were read without
+/// it; from 0 to 1, both with it. Before, every read answered so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn every_read_an_account_moves_within_gives_it_once_or_is_refused() {
+    let h = Arc::new(blocking(two_databases));
+    let (account, from, to) = placed(&h, "ACC-CROSSED-ITSELF").await;
+    let mut wrong = Vec::new();
+    for (name, read) in every_read() {
+        for (group, target) in [(1, &to), (0, &from)] {
+            let before = blocking(|| read(h.zero.1.as_ref())).unwrap();
+            let runtime = tokio::runtime::Handle::current();
+            let (account, target) = (account.clone(), target.clone());
+            let answered = read_while(&h, ("book.read.database", "0"), read, move |h| {
+                let moved = runtime.block_on(moved_by_request(h, group, &account, &target));
+                moved.expect("moved and opened");
+            });
+            match answered {
+                Ok(given) if given == before => {}
+                Err(StoreError::Unavailable(_)) => {}
+                other => wrong.push(format!(
+                    "{name}, by group {group}: {before}, then {other:?}"
+                )),
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    blocking(move || drop(h));
+}
+
+/// Closed in database 1 between the look at the shares and their reads, and
+/// not opened yet: given from where it closed. Before, neither database
+/// gave it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_account_closed_within_a_read_of_every_account_is_given_where_it_closed() {
+    let h = Arc::new(blocking(two_databases));
+    let (account, _, to) = placed(&h, "ACC-CROSSED-CLOSED").await;
+    points::arm(
+        "book.account.switched",
+        &account,
+        Arc::new(|_| Err("its member stopped after the switch".into())),
+    );
+    let runtime = tokio::runtime::Handle::current();
+    let (moved, target) = (account.clone(), to.clone());
+    let accounts = read_while(
+        &h,
+        ("book.read.shared", "book"),
+        |book| book.accounts(),
+        move |h| {
+            let stopped = runtime.block_on(moved_by_request(h, 1, &moved, &target));
+            assert!(stopped.is_err(), "{stopped:?}");
+        },
+    );
+    points::disarm("book.account.switched", &account);
+    let accounts = accounts.expect("made again");
+    let given = accounts.iter().filter(|held| **held == account).count();
+    assert_eq!(given, 1, "{accounts:?}");
+    assert!(blocking(|| swept_until_opened(&h, &account, &to)));
+    blocking(move || drop(h));
+}
+
+/// Moved again under the second try: refused, naming it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_read_an_account_moves_within_twice_is_refused_naming_it() {
+    let h = Arc::new(blocking(two_databases));
+    let (account, from, to) = placed(&h, "ACC-CROSSED-TWICE").await;
+    let runtime = tokio::runtime::Handle::current();
+    let (inner, moved, tries) = (Arc::downgrade(&h), account.clone(), AtomicU64::new(0));
+    points::arm(
+        "book.read.database",
+        "0",
+        Arc::new(move |_: &str| {
+            let h = inner.upgrade().expect("the book");
+            let (group, target) = match tries.fetch_add(1, Ordering::SeqCst) % 2 {
+                0 => (1, &to),
+                _ => (0, &from),
+            };
+            let made = runtime.block_on(moved_by_request(&h, group, &moved, target));
+            made.expect("moved and opened");
+            Ok(())
+        }),
+    );
+    let read = blocking(|| Store::accounts(h.zero.1.as_ref()));
+    points::disarm("book.read.database", "0");
+    assert!(
+        matches!(&read, Err(StoreError::Unavailable(why))
+            if why.contains(&account) && why.contains("ask again")),
+        "{read:?}"
+    );
+    blocking(move || drop(h));
+}

@@ -78,7 +78,7 @@ fn wrong(book: &dyn Store, account: &str) -> Vec<String> {
 
 /// An account of group 1's in database 1, holding a position and an
 /// attribute, and a partition of group 0's in database 0 to move it to.
-async fn placed(h: &TwoDatabases, tag: &str) -> (String, String, String) {
+pub(super) async fn placed(h: &TwoDatabases, tag: &str) -> (String, String, String) {
     let (from, to) = (partition_of(1, 1), partition_of(0, 3));
     let account = accounts_in(tag, &from, 1, &h.one.0, h.one.1.as_ref())
         .await

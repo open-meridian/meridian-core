@@ -10,6 +10,8 @@ use super::*;
 use meridian_bor::partition_moves::{opens_handed_on, Asked, Ended};
 use meridian_changes::moves::points;
 
+#[path = "crossed/accounts.rs"]
+mod accounts;
 #[path = "crossed/one.rs"]
 pub(super) mod one;
 
