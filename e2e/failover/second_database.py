@@ -514,19 +514,39 @@ def commit_faults(cut, past, group_of, takes, read=None):
     return faults
 
 
-def other_faults(item, before, past, heads, group_of, takes, read=None):
+def idle_as_before(before, past, heads, group_of, takes, begun=None):
+    """The items of the database not killed whose seat was taken again and
+    whose head is not at that take, and need not be: never written (its head
+    where it began, `begun` as `written_there` reads it), nothing committed
+    since the kill, and open exactly as before it, the same sequence and the
+    same epoch. A re-take is handed to the seat's other databases, each
+    raised at its own next look (M2 4.6): an idle head there waits for the
+    first to connect, and nothing commits under the old token meanwhile."""
+    idle = []
+    for name, group in sorted(group_of.items()):
+        made = [taken[1] for taken, _ in takes.get(group, [])]
+        now = heads.get(name)
+        if (made and now is not None and now[2] == "open" and now[1] < max(made) and now == before.get(name)
+                and not past.get(name, (0, 0, 0))[2] and not written_there({0: heads}, {0: begun or {}}, 0, name)):
+            idle.append(name)
+    return idle
+
+
+def other_faults(item, before, past, heads, group_of, takes, read=None, begun=None):
     """7: the database not killed goes on. `item` is the driver's there;
     `before` and `heads` its heads before the kill and now, `past` its
     commits since. Each commit is under the token its head had or a take of
     its seat since; where its seat was taken again, its head is at that take
-    or above, and every epoch it admitted reaches it in order."""
-    faults = []
+    or above, and every epoch it admitted reaches it in order. One never
+    written and not written since may stand as it did (`idle_as_before`,
+    `begun` where each split's range there began)."""
+    faults, idle = [], idle_as_before(before, past, heads, group_of, takes, begun)
     if not past.get(item, (0, 0, 0))[2]:
         faults.append(f"wanted the driver's writes to {item} committed there since the kill, read none")
     for name, group in sorted(group_of.items()):
         made = [taken[1] for taken, _ in takes.get(group, [])]
         _, held, state = heads.get(name, (0, 0, "none"))
-        if made and (state != "open" or held < max(made)):
+        if made and (state != "open" or held < max(made)) and name not in idle:
             faults.append(f"wanted {name}'s head there open at its seat's take, epoch {max(made)}, or above, read "
                           f"{state} at epoch {held}")
         _, _, _, epochs = past.get(name, (0, 0, 0, []))
@@ -919,7 +939,10 @@ def lose(s, h, store, item):
     name = item[0]
     past, logs = changes_past(h, store, first_heads, first)
     _, now = heads_read(h.psql(heads_sql(store), pod=first))
-    faults = other_faults(name, first_heads, past, now, of_component(was["placed"], store, OTHER), read["takes"], logs)
+    others, begun = of_component(was["placed"], store, OTHER), moved_in_read(h.psql(begun_sql(store), pod=first))
+    print(f"    {what} first database: items never written, their heads as before the kill and not at their seat's "
+          f"take: {named(idle_as_before(first_heads, past, now, others, read['takes'], begun), len(others))}", flush=True)
+    faults = other_faults(name, first_heads, past, now, others, read["takes"], logs, begun)
     faults += pause_said(s, h, what, store, item, began_ms, ended_ms)
     s.check(not faults, f"{what} first database, not killed, goes on ({said_by(faults)})")
 

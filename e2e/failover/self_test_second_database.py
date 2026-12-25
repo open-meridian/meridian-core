@@ -236,6 +236,43 @@ class TheSecondDatabaseIsHeldToEachOfTheTen(unittest.TestCase):
         self.names(second.pause_faults("P1", [1000, 14000], 500, 14500, 10), "13.0 s")
         self.names(second.pause_faults("P1", [], 0, 20000, 10), "0 acknowledged")
 
+    def test_an_idle_item_after_a_re_take_stands_at_the_take_or_as_before_the_kill(self):
+        # PR 261: group 1's half, never written, in database 0; its seat
+        # taken again for database 1's new timeline, epoch 52. The driver's
+        # own item beside it is group 0's.
+        half, group_of = "drive-data:drive/0000-7fff", {"P1": 0, "drive-data:drive/0000-7fff": 1}
+        past, begun = {"P1": (11, 41, 5, [41])}, {half: 843}
+
+        def judged(was, now, past=past, begun=begun):
+            before, heads = {"P1": (10, 41, "open"), half: was}, {"P1": (15, 41, "open"), half: now}
+            return (second.other_faults("P1", before, past, heads, group_of, TAKES, None, begun),
+                    second.idle_as_before(before, past, heads, group_of, TAKES, begun))
+        old = (843, 18, "open")
+        self.assertEqual(judged(old, old), ([], [half]), "as before the kill: passed, and named")
+        self.assertEqual(judged(old, (843, 52, "open")), ([], []), "at the take")
+        self.assertEqual(judged(old, (843, 60, "open")), ([], []), "above it")
+        for what, now, words in (("a third epoch", (843, 30, "open"), "epoch 30"),
+                                 ("its sequence moved", (844, 18, "open"), "epoch 18"),
+                                 ("let go", (843, 18, "closed"), "closed"),
+                                 ("no head", None, "none")):
+            heads = {"P1": (15, 41, "open"), **({half: now} if now else {})}
+            before = {"P1": (10, 41, "open"), half: old}
+            self.names(second.other_faults("P1", before, past, heads, group_of, TAKES, None, begun), half, "epoch 52", words)
+            self.assertEqual(second.idle_as_before(before, past, heads, group_of, TAKES, begun), [], what)
+        # A written item at its old epoch, with or without a commit since:
+        # as before this arm.
+        written = (850, 18, "open")
+        faults, idle = judged(written, written)
+        self.names(faults, half, "epoch 52", "epoch 18")
+        self.assertEqual(idle, [])
+        self.names(judged(old, old, begun={})[0], half, "epoch 52")
+        self.names(judged(old, old, past={**past, half: (844, 18, 1, [18])})[0], half, "epoch 52")
+        # The run says each by name, from the first database's own read.
+        source = open(second.__file__, encoding="utf-8").read()
+        lose = source[source.index("def lose("):source.index("def desk_in_the_first(")]
+        self.assertIn("named(idle_as_before(first_heads, past, now, others, read['takes'], begun)", lose)
+        self.assertIn("moved_in_read(h.psql(begun_sql(store), pod=first))", lose)
+
     # 7, the lake's pause: the class's one known gap, and what holds beside it.
     def test_only_the_lakes_pause_is_expected_only_with_its_row_and_strictly(self):
         paused, row = second.pause_faults(second.FLOOD_ITEM, [1000], 0, 40000, 15), "v32\ta row"
