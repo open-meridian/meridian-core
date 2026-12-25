@@ -160,13 +160,14 @@ fn a_half_whose_split_alone_was_lost_is_not_begun_beside_its_open_range() {
     ] {
         at_target.execute(sql, &[&partition]).unwrap();
     }
-    let mut taken = 0;
-    let mut asked = |by: &str, one: &PostgresStore| {
+    // With no take, which no restore leaves: from the range's own head.
+    let mut stood = closed;
+    let mut asked = |by: &str| {
         for ask in 0..2 {
             let key = format!("{by}-{ask}");
-            let wrote = write(one, &partition, &key, &a.low);
-            taken += i64::from(wrote.is_ok());
-            let stands = [(partition.clone(), closed + taken)];
+            let wrote = write(&one, &partition, &key, &a.low);
+            stood += i64::from(wrote.is_ok());
+            let stands = [(partition.clone(), stood)];
             assert_eq!(
                 rows_held(&a.urls[1], &partition),
                 stands,
@@ -174,8 +175,26 @@ fn a_half_whose_split_alone_was_lost_is_not_begun_beside_its_open_range() {
             );
         }
     };
-    asked("splitter", &one);
+    asked("splitter");
     sweep(&a, &record);
-    asked("swept", &one);
-    asked("taken", &member(&a, &record));
+    asked("swept");
+    for store in &a.zeros {
+        store.places_through_record(opener(&record), Arc::new(|| None));
+    }
+    let half = &halves(&partition)[0];
+    let query = latest_query(&partition, &a.low, true);
+    for take in ["first", "second"] {
+        let one = member(&a, &record);
+        for ask in 0..3 {
+            let refused = write(&one, &partition, &format!("{take}-{ask}"), &a.low)
+                .expect_err("written beside its halves");
+            for named in [half.as_str(), "lake database 1", "holds no row of it"] {
+                assert!(refused.contains(named), "{take}, {ask}: {named}: {refused}");
+            }
+            let stands = [(partition.clone(), stood)];
+            assert_eq!(rows_held(&a.urls[1], &partition), stands, "{refused}");
+        }
+        no_row_named(&a, half, &query);
+        sweep(&a, &record);
+    }
 }

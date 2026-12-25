@@ -252,7 +252,8 @@ impl PostgresStore {
     /// Each open range here naming this writer's group that the take `by`
     /// did not answer and the record places in another group or database,
     /// naming where: as the book's (`placed_away`). One the record holds no
-    /// row of is raised with the rest, and one it places in a group past the
+    /// row of is raised with the rest, but where its split was lost here
+    /// ([`Self::split_lost`]), and one it places in a group past the
     /// count, but where it is short of its last move's close. Where the record does not answer,
     /// refused, nothing raised -- but for a split's child, which no take
     /// names where it was split after the seed: that child alone is passed
@@ -336,7 +337,18 @@ impl PostgresStore {
                     let short = row.short_of_close(&item.item, &self.named_here(), head);
                     away.extend(short.map(|words| (item.item, Ok(words))));
                 }
-                Ok(_) => {}
+                // Split, and the split lost here: its ranges are the
+                // record's, in the take's own answer.
+                Ok(None) => {
+                    let taken = by.items.iter().map(|held| (&held.item, &held.assigned));
+                    let lost = self.split_lost(&item.item, taken, |range| {
+                        let sql = "SELECT 1 FROM lake_partition WHERE dataset = $1";
+                        let held = client.query_opt(sql, &[&range]);
+                        Ok(held.map_err(unavailable)?.is_some())
+                    })?;
+                    away.extend(lost.map(|words| (item.item, Ok(words))));
+                }
+                Ok(Some(_)) => {}
                 Err(words) if crate::range::dataset_of(&item.item) != item.item => {
                     let held = not_asked(&item.item, &words);
                     away.insert(item.item, Err(held));
@@ -540,6 +552,12 @@ impl PostgresStore {
             self.fence.ask_again(item, unread.clone());
             StoreError::Unavailable(unread)
         })?;
+        if row.is_none() {
+            if let Some(words) = self.split_lost_now(item)? {
+                self.fence.record_answered(item, Err(words));
+                return Ok(());
+            }
+        }
         let (mine, count) = (self.groups.mine(), self.groups.count());
         if let Some(placing) = self.placing.get() {
             let mut answered = placing.answered.lock().expect("answers poisoned");
@@ -568,6 +586,63 @@ impl PostgresStore {
             Some(row) => self.fence.ask_again(item, elsewhere(item, &row)),
         }
         Ok(())
+    }
+
+    /// The words `item`, open here and in no row of the record, is held
+    /// with where one of `rows`, the record's, is a range it was split into,
+    /// placed with this writer in this database, which holds no row of it by
+    /// `held`: a restore to before the split, whose record names the split's
+    /// ranges and not the one they came of. What it held is reconciled, never
+    /// written on beside them nor split again (M2 2.3; 4.7 step 5; DL
+    /// 2026-12-24 23:16, 2).
+    // INTERIM(v32): a range split after the point its database is restored to is held unserved, with every row it holds, by the first take that raises it, and its split is never made again from the record, until a restore's reconcile (M2 4.7)
+    fn split_lost<'a>(
+        &self,
+        item: &str,
+        rows: impl Iterator<Item = (&'a String, &'a Assigned)>,
+        mut held: impl FnMut(&str) -> Result<bool>,
+    ) -> Result<Option<String>> {
+        let mine = (self.groups.mine(), Some(self.database));
+        let of_it = rows
+            .filter(|(range, row)| (row.writer_group, row.database) == mine && *range != item)
+            .filter(|(range, _)| crate::range::lineage(range).iter().any(|of| of == item));
+        for (range, _) in of_it {
+            if !held(range)? {
+                return Ok(Some(meridian_changes::not_served(
+                    item,
+                    &self.lost_here(&format!("{range}, split from it,")),
+                )));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Why a range is not served whose split this database lost: the record
+    /// places `what` here.
+    fn lost_here(&self, what: &str) -> String {
+        format!(
+            "the ownership record places {what} in {}, which holds no row of it: its split was \
+             lost there, and it is served again once that database is reconciled with the record",
+            self.named_here()
+        )
+    }
+
+    /// [`Self::split_lost`] of `item`, held so, by the record's rows now.
+    /// Refused, the hold kept, where they cannot be read.
+    fn split_lost_now(&self, item: &str) -> Result<Option<String>> {
+        let Some(placing) = self.placing.get() else {
+            return Ok(None);
+        };
+        let open = Arc::clone(&placing.open);
+        let rows = in_time(move || rows_of_all(&mut open().map_err(|failed| silent(&failed))?));
+        let rows = rows.map_err(|words| {
+            let unread = format!("{item}'s split cannot be read ({words}): ask again");
+            self.fence.ask_again(item, unread.clone());
+            StoreError::Unavailable(unread)
+        })?;
+        self.split_lost(item, rows.iter(), |range| {
+            Ok(self.range_tip(range)?.is_some())
+        })
     }
 
     /// Refused where this writer holds `item` and does not serve it (M2
@@ -840,12 +915,7 @@ impl PostgresStore {
             if self.range_tip(&range)?.is_none() {
                 return Err(StoreError::Unserved(meridian_changes::not_served(
                     &range,
-                    &format!(
-                        "the ownership record places it in {}, which holds no row of it: its \
-                         split was lost there, and it is served again once that database is \
-                         reconciled with the record",
-                        self.named_here()
-                    ),
+                    &self.lost_here("it"),
                 )));
             }
         }
