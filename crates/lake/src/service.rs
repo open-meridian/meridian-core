@@ -6158,6 +6158,7 @@ impl Lake {
             previous_holder: request.previous_holder,
             reason: request.reason,
             took_over_at_ns: self.clock.now_ns(),
+            generation: 0,
         };
         // Numbered first, raised in every group, and only then recorded and
         // answered (review c5a M4): a take not confirmed writes no record;
@@ -6383,7 +6384,10 @@ impl Lake {
             .store
             .raise_shard(&took.instance, took.shard, took.epoch, admit)
             .map_err(crate::store::StoreError::on_the_bus)?;
-        Ok(meridian_domain::v1::TakeShardReply { epoch })
+        Ok(meridian_domain::v1::TakeShardReply {
+            epoch,
+            generation: 0,
+        })
     }
 
     pub(crate) fn split_partition(
@@ -8756,7 +8760,10 @@ pub fn serve_grouped(
                         "a take's standing wants were not delivered again: the sweep's redelivery serves"
                     );
                 }
-                Ok(meridian_domain::v1::TakeShardReply { epoch: took.epoch })
+                Ok(meridian_domain::v1::TakeShardReply {
+                    epoch: took.epoch,
+                    generation: 0,
+                })
             },
         );
     }

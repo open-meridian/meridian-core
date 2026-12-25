@@ -724,6 +724,51 @@ fn entitled(instances: &mut serde_json::Value, path: &str) -> Result<(), String>
     Ok(())
 }
 
+/// The development identities a file names, as the broker's users; `from` is
+/// the file, for their notes.
+fn development_users(
+    extra: &serde_json::Value,
+    from: &str,
+) -> Result<Vec<meridian_member::broker::User>, String> {
+    let mut admitted = Vec::new();
+    for user in extra["users"].as_array().into_iter().flatten() {
+        let listed = |key: &str| {
+            user[key]
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.as_str())
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let name = user["user"].as_str().unwrap_or_default().to_string();
+        let password = match user["launched_password"].as_str() {
+            // Admitted as a launched plugin's password is, by its hash:
+            // what proves the broker takes one at that cost.
+            Some(password) => meridian_member::broker::Password::Bcrypt(
+                meridian_member::launched::hash(password)?,
+            ),
+            None => meridian_member::broker::Password::Env(
+                user["password_env"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+            ),
+        };
+        admitted.push(meridian_member::broker::User {
+            note: format!("{name}: a development identity, from {from}"),
+            password,
+            user: name,
+            publish: listed("publish"),
+            subscribe: listed("subscribe"),
+        });
+    }
+    Ok(admitted)
+}
+
 fn run() -> Result<(), String> {
     let mut instances = "deploy/instances.example.json".to_string();
     let mut out = String::new();
@@ -775,41 +820,7 @@ fn run() -> Result<(), String> {
     if !dev_users.is_empty() {
         let extra: serde_json::Value = serde_json::from_str(&read(&dev_users)?)
             .map_err(|failed| format!("the development identities are not JSON: {failed}"))?;
-        for user in extra["users"].as_array().into_iter().flatten() {
-            let listed = |key: &str| {
-                user[key]
-                    .as_array()
-                    .map(|items| {
-                        items
-                            .iter()
-                            .filter_map(|item| item.as_str())
-                            .map(String::from)
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            };
-            let name = user["user"].as_str().unwrap_or_default().to_string();
-            let password = match user["launched_password"].as_str() {
-                // Admitted as a launched plugin's password is, by its hash:
-                // what proves the broker takes one at that cost.
-                Some(password) => meridian_member::broker::Password::Bcrypt(
-                    meridian_member::launched::hash(password)?,
-                ),
-                None => meridian_member::broker::Password::Env(
-                    user["password_env"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_string(),
-                ),
-            };
-            admitted.push(meridian_member::broker::User {
-                note: format!("{name}: a development identity, from {dev_users}"),
-                password,
-                user: name,
-                publish: listed("publish"),
-                subscribe: listed("subscribe"),
-            });
-        }
+        admitted.extend(development_users(&extra, &dev_users)?);
     }
 
     let configuration = rendered(HEADER, &admitted);
@@ -881,6 +892,25 @@ mod tests {
         }
         let memory = super::clustered("", &[], "256MB", "/data/jetstream", "48MB", "");
         assert!(memory.contains("max_memory_store: 48MB\n"), "{memory}");
+    }
+
+    #[test]
+    fn a_development_identity_granted_nothing_on_a_side_is_denied_everything_there() {
+        // One side left out, one empty: the server reads an empty allow list
+        // as no limit, so each is written as everything denied.
+        let extra = serde_json::json!({"users": [
+            {"user": "hears", "password_env": "X", "subscribe": ["a.b"]},
+            {"user": "says", "password_env": "X", "publish": ["a.b"], "subscribe": []},
+        ]});
+        let users = super::development_users(&extra, "dev.json").expect("reads");
+        let written = super::rendered("", &users);
+        assert!(!written.contains("allow: []"), "{written}");
+        for said in [
+            "user: hears, password: $X, permissions: { publish: { deny: [\">\"] }, subscribe: { allow: [\"a.b\"] }",
+            "user: says, password: $X, permissions: { publish: { allow: [\"a.b\"] }, subscribe: { deny: [\">\"] }",
+        ] {
+            assert!(written.contains(said), "{written}");
+        }
     }
 
     #[test]

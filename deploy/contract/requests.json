@@ -1441,6 +1441,8 @@
       "owner_form": "any",
       "routing_key": "none",
       "sender": [
+        "analytics",
+        "dashboard",
         "sidecar"
       ],
       "topic": "platform.config.query.read-owner-map"

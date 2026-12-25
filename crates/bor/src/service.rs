@@ -1063,7 +1063,11 @@ pub fn serve_shard_raises(bus: &Bus, store: Arc<dyn Store>, group: u32) {
             .map_err(|failed| failed.on_the_bus())?;
         Ok((
             "meridian.v1.TakeShardReply".to_string(),
-            meridian_domain::v1::TakeShardReply { epoch }.encode_to_vec(),
+            meridian_domain::v1::TakeShardReply {
+                epoch,
+                generation: 0,
+            }
+            .encode_to_vec(),
         ))
     });
 }

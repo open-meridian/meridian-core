@@ -352,7 +352,8 @@ fn each_credential_holds_its_own_inboxes_and_no_one_holds_every_inbox() {
     ] {
         assert!(named.contains(&name), "{name} is admitted");
     }
-    for user in &users {
+    // The broker's has no inbox at all (rows_32.rs holds it).
+    for user in users.iter().filter(|user| user.user != "broker") {
         let own = format!("_INBOX.{}.>", user.user);
         for (granted, side) in [(&user.publish, "publish"), (&user.subscribe, "subscribe")] {
             assert!(
@@ -408,6 +409,7 @@ fn the_runtime_publishes_on_every_credentials_inboxes_and_hears_its_own_alone() 
     inboxes.sort_unstable();
     let mut every: Vec<String> = users
         .iter()
+        .filter(|user| user.user != "broker")
         .map(|user| format!("_INBOX.{}.>", user.user))
         .collect();
     every.sort_unstable();
@@ -440,7 +442,7 @@ fn the_runtime_publishes_on_every_credentials_inboxes_and_hears_its_own_alone() 
             "{} holds every inbox",
             user.user
         );
-        if user.user == "runtime" {
+        if ["runtime", "broker"].contains(&user.user.as_str()) {
             continue;
         }
         // Heard on its own alone; what else each publishes on is
@@ -832,6 +834,60 @@ fn an_answer_no_grant_names_is_allowed_the_brokers_two_minutes_alone() {
             .unwrap_or_else(|| panic!("no expiring answer allowance in {line}"));
         assert_eq!(said, 120, "{line}");
     }
+}
+
+/// A side granted nothing is rendered as everything denied, publish and
+/// subscribe alike: the server reads `allow: []` as no limit (run on
+/// nats:2.14.10-alpine, 2026-12-23).
+#[test]
+fn a_side_granted_nothing_is_rendered_as_everything_denied() {
+    let granted = |publish: &[&str], subscribe: &[&str]| {
+        rendered(
+            "",
+            &[User {
+                user: "someone".into(),
+                password: Password::Env("X".into()),
+                publish: publish.iter().map(|s| s.to_string()).collect(),
+                subscribe: subscribe.iter().map(|s| s.to_string()).collect(),
+                note: String::new(),
+            }],
+        )
+    };
+    let hears_nothing = granted(&["a.b"], &[]);
+    assert!(
+        hears_nothing.contains("publish: { allow: [\"a.b\"] }, subscribe: { deny: [\">\"] }"),
+        "{hears_nothing}"
+    );
+    let says_nothing = granted(&[], &["a.b"]);
+    assert!(
+        says_nothing.contains("publish: { deny: [\">\"] }, subscribe: { allow: [\"a.b\"] }"),
+        "{says_nothing}"
+    );
+    let neither = granted(&[], &[]);
+    assert!(
+        neither.contains("publish: { deny: [\">\"] }, subscribe: { deny: [\">\"] }"),
+        "{neither}"
+    );
+}
+
+/// Every plugin role, entitled to no dataset, and a plugin of no role: each
+/// is granted something on both sides, so none is ever rendered open.
+#[test]
+fn no_plugin_has_a_side_granted_nothing() {
+    let contract = Contract::embedded();
+    let mut plugins: Vec<Instance> = contract
+        .roles()
+        .map(|role| Instance::plugin(format!("{role}-1"), &[role]))
+        .collect();
+    assert!(plugins.len() >= 10, "{}", plugins.len());
+    plugins.push(Instance::plugin("no-role-1", &[]));
+    let users = users(contract, &plugins).expect("generates");
+    for plugin in &plugins {
+        let user = user(&users, plugin.id());
+        assert!(!user.publish.is_empty(), "{} publishes nothing", user.user);
+        assert!(!user.subscribe.is_empty(), "{} hears nothing", user.user);
+    }
+    assert!(!rendered("", &users).contains("allow: []"));
 }
 
 #[test]

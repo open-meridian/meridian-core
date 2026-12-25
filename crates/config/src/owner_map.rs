@@ -264,7 +264,9 @@ pub fn answered(
     Ok(ReadOwnerMapReply {
         entries,
         map_position: position.sequence,
+        generation: position.generation,
         shapes,
+        ..Default::default()
     })
 }
 

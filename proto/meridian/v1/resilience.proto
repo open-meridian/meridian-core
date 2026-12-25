@@ -158,6 +158,10 @@ message ShardTookOver {
   TakeoverReason reason = 6;
   // By the lake's clock, at the raise's commit.
   int64 took_over_at_ns = 7;
+  // The generation the epoch was raised under: the token is the generation,
+  // then the epoch, two fields and never packed. 0 where the generation isn't
+  // said; a reader then keeps to the epoch alone.
+  uint32 generation = 8;
 }
 
 // A sidecar that took a shard's Lease asks the lake to raise the shard's
@@ -191,6 +195,9 @@ message TakeShardRequest {
 message TakeShardReply {
   // The shard's new epoch, raised in every writer group. Never zero.
   uint64 epoch = 1;
+  // The generation the epoch was raised under. 0 where the generation isn't
+  // said; a reader then keeps to the epoch alone.
+  uint32 generation = 2;
 }
 
 // A store's record found changed where it rests (W6.39, plan 5j; the record
@@ -391,14 +398,37 @@ message ReadOwnerMapRequest {
   // One account looked up alone, with `store`: the reply holds the entry of
   // the partition that holds it.
   string account_id = 4;
+  // The generation `after_map_position` was read under: the reply's
+  // `generation` that gave it. Compared for equality, never order: one that
+  // differs from the record's, or 0, is answered whole, from the first entry.
+  uint32 after_generation = 5;
+  // `next_cursor` of the answer before; empty for none. Opaque: names the
+  // last entry told of the next position told to this asker, never a count.
+  // Good only with the position and generation of the answer that gave it:
+  // under another generation the read is answered whole; with another
+  // position it is refused.
+  string cursor = 6;
 }
 
 message ReadOwnerMapReply {
   repeated OwnerMapEntry entries = 1;
   // The ownership record's change sequence the reply was read at.
   uint64 map_position = 2;
-  // Each store's shape number the reply was read under.
+  // Each store's shape number the reply was read under. On an answer to an
+  // asker already at the record's newest position and generation, `shapes` is
+  // empty and means unchanged: a shape change moves the position. Every other
+  // answer carries them, one that stops inside a position included.
   repeated StoreShape shapes = 3;
+  // The generation `map_position` was read under, set on every answer, one
+  // with no entry too. An asker holding another replaces its map with the
+  // answer, never merges the two. 0 where the generation isn't said.
+  uint32 generation = 4;
+  // On an answer that stops inside a position, `map_position` is the newest
+  // position told whole, and `next_cursor` names the last entry told of the
+  // next. Where not even the first position fits, `map_position` is the
+  // request's own `after_map_position`. An empty `next_cursor` means the
+  // answer stops at the end of a position.
+  string next_cursor = 5;
 }
 
 // A store and the shape number its owner map was read under.

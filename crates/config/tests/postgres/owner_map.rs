@@ -636,7 +636,9 @@ fn one_listing_of_1608_ranges_is_one_answer_inside_the_deadline() {
     let reply = meridian_domain::v1::ReadOwnerMapReply {
         entries: page.entries,
         map_position: page.position.sequence,
+        generation: page.position.generation,
         shapes: page.shapes,
+        ..Default::default()
     };
     assert_eq!(reply.entries.len(), 1608);
     eprintln!(

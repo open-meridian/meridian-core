@@ -126,6 +126,7 @@ fn make(buses: &Arc<Buses>) -> MakeBus {
                     "meridian.v1.TakeShardReply".into(),
                     meridian_domain::v1::TakeShardReply {
                         epoch: takes.len() as u64,
+                        generation: 0,
                     }
                     .encode_to_vec(),
                 ))
