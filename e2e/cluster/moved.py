@@ -161,22 +161,45 @@ def holds(look, lease):
     return "" if ended(look, lease) else look["holders"].get(lease, "")
 
 
-def lapse_as_ruled(roll, lease, at, spent):
+def passed(roll, lease, member, at):
+    """The look's holder event in which `lease` passed to the process of
+    `member` that recorded its take `at`; None where no look shows one. A
+    member records its take after it, up to a lease duration later
+    (crates/member/src/member/taking.rs, the attempt: its store's database
+    is reached in between), so a look between the two saw that process
+    hold before `at`. It is the member's process the looks saw take the
+    Lease, begun by `at` (the latest such: a holder is `<pod>_<its start>`,
+    and its pod's next process begins after the record). Where no look
+    saw one hold -- taken, recorded and gone between two -- the first
+    change of holder seen at or after `at`."""
+    events = [e for e in roll.get("events") or [] if e["what"] == "holder" and e["who"] == lease and e.get("was")]
+
+    def began(event):
+        try:
+            return int(event.get("name", "").rpartition("_")[2], 16) / 1e9
+        except ValueError:
+            return 0
+    took = [e for e in events if e["held"] == member and began(e) <= at]
+    return max(took, key=began) if took else next((e for e in events if e["at"] >= at), None)
+
+
+def lapse_as_ruled(roll, lease, member, at, spent):
     """`(fault, whose)`: why a takeover record saying its Lease lapsed
-    (LAPSED), made `at` by its member's clock, is not as ruled, or the pod
-    whose Lease it was. A refused writer gives its Lease up, so a lapse is
-    allowed only where the member the Lease named stepped down saying its
-    release failed (NOT_GIVEN_UP): the pod named at the look before the
-    one that first saw another holder at or after `at`; a container of its
-    ended with STEPPED_DOWN, seen since a look before `at`, saying so;
-    that exit not `spent` by a lapse before (one a failed release); and
-    the Lease's renewal that look saw at least its duration before `at`.
-    Red: the named process still running (no such exit), a fresh renew, a
-    lapse with no such line."""
-    seen = next((e for e in roll.get("events") or []
-                 if e["what"] == "holder" and e["who"] == lease and e["at"] >= at and e.get("was")), None)
+    (LAPSED), made `at` by the clock of its `member`, the taker, is not as
+    ruled, or the pod whose Lease it was. A refused writer gives its Lease
+    up, so a lapse is allowed only where the member the Lease named
+    stepped down saying its release failed (NOT_GIVEN_UP): the pod named
+    at the look before the one that saw the Lease pass to the taker's
+    process, whether that look came before `at` or after (`passed`); a
+    container of its ended with STEPPED_DOWN, seen since a look before
+    `at`, saying so; that exit not `spent` by a lapse before (one a failed
+    release); and the Lease's renewal that look saw at least its duration
+    before the take, which was no later than `at` and than the look that
+    saw it. Red: the named process still running (no such exit), a fresh
+    renew, a lapse with no such line."""
+    seen = passed(roll, lease, member, at)
     if seen is None:
-        return "no look at or after it saw its Lease pass from a holder it named whole", None
+        return "no look saw its Lease pass to its taker, or at or after it from a holder it named whole", None
     named, renewed, lasts = seen["was"]
     whose, renewed = named.rpartition("_")[0], stamp(renewed)
     if not whose:
@@ -193,8 +216,9 @@ def lapse_as_ruled(roll, lease, at, spent):
                 f"up, and one failed release leaves one lapse"), None
     if renewed is None or not lasts:
         return "its Lease gave no renew time or duration at the look before: no lapse is shown", None
-    if at - renewed < lasts:
-        return (f"its Lease, naming {named}, was renewed {at - renewed:.1f}s before, inside its own {lasts}s: a fresh "
+    by = min(at, seen["at"])
+    if by - renewed < lasts:
+        return (f"its Lease, naming {named}, was renewed {by - renewed:.1f}s before, inside its own {lasts}s: a fresh "
                 f"renew, no lapse"), None
     spent.add(id(left[0]))
     return None, whose
@@ -289,7 +313,7 @@ def lease_free(component, was, holder, raised, roll, ours, full):
         said = f"epoch {each} raised by {member or 'no member recorded'}, {why or 'no cause recorded'}"
         if why == ON_A_NEW_TIMELINE and member in (was, *takers):
             continue
-        fault, whose = lapse_as_ruled(roll, lease, at, spent) if why == LAPSED and at is not None else (None, None)
+        fault, whose = lapse_as_ruled(roll, lease, member, at, spent) if why == LAPSED and at is not None else (None, None)
         if why not in TAKES and whose is None:
             left.append(f"{said}; only {was}'s own, {ON_A_NEW_TIMELINE}, or a kept copy's take of the Lease before the "
                         f"broker's last server was rolled back, wanted, that one saying \"{TAKEN_FREE[0]}\", "

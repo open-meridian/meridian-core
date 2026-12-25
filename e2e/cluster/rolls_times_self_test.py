@@ -342,6 +342,101 @@ def a_step_down_whose_release_failed_leaves_its_lease_to_lapse(holds):
     holds(moved.holds(look, lease) == a, True, "planted: a Lease that gives no renew time is its holder's")
 
 
+def a_lapse_is_judged_by_the_look_that_saw_its_lease_pass_to_the_taker(holds):
+    """The decisions log, 2026-12-25, "Part 3a's harness, session 6's
+    points", 5: a member records its take up to a lease duration after it
+    took the Lease, so a look between the two sees the taker hold before
+    the record's `at_ns`. A lapse is judged by the look that saw its Lease
+    pass to the taker's process, on either side of `at_ns`; by the first
+    holder seen at or after it where no look saw the taker hold. Red
+    still, the taker seen before `at_ns`: the named process running; a
+    fresh renew; a lapse with no such line."""
+    import moved
+    from rolls_self_test import STEPPED
+    a, b, old, lease = "conductor-new-a", "conductor-new-b", "conductor-old-x", f"{FULL}-conductor"
+    timeline = f"{a}|{moved.ON_A_NEW_TIMELINE}|101000000000"
+    failed = [*STEPPED, f" WARN meridian_member::member: {moved.NOT_GIVEN_UP[0]}; it lapses on its own"]
+
+    def process(name, since):
+        return f"{name}_{round((100 + since) * 1e9):x}"
+
+    def judged(times, holder, renewed, downs, record, before, more=None):
+        """As the case before this one's: `holder(at)` the process the
+        Lease names, `renewed(at)` its last renewal, `downs` when each
+        copy's container ended with 75, `record` the lapse's `(member,
+        at)`, `more` the records after it; the broker's last server is Ready +58 s."""
+        def copy(name, when, at):
+            made = pod(name, ready=not [d for d in when if d <= at], restarts=len([d for d in when if d <= at]),
+                       ended=75 if [d for d in when if d <= at] else None)
+            made["status"]["containerStatuses"][0]["state"] = {"running": {"startedAt": time.strftime(
+                "%Y-%m-%dT%H:%M:%SZ", time.gmtime(100 + max([-60, *(d for d in when if d <= at)])))}}
+            return made
+        looks = [(at, [*(copy(name, when, at) for name, when in downs.items()), pod(old, THEIRS, ready=False),
+                       *servers(*((THEIRS, since) if at >= since else (OURS, -50) for since in (30, 45, 58)))],
+                  {"conductor": (holder(at), len({holder(t / 10) for t in range(int(at * 10) + 1)} - {""}) - 1,
+                                 renewed(at))}) for at in times]
+        roll = watched(looks, before=before)
+        raised = {119: timeline, 120: f"{record[0]}|{moved.LAPSED}|{round((100 + record[1]) * 1e9)}", **(more or {})}
+        return (moved.lease_free("conductor", a, moved.holds(roll["last"], lease), raised, roll, OURS, FULL)
+                + rolls.restarts_as_ruled(roll, ["conductor"], OURS, FULL, across=True)[0]), roll
+    first, second, own = process(a, -59.7), process(b, -58.2), process(a, 39.4)
+
+    def other(at):  # the writer steps down +39 s, renewed last +38.5 s; the other copy takes +45.6 s, down +53 s
+        return first if at < 45.6 else second if at < 53 else ""
+
+    def again(at):  # the writer's pod's new process takes its own lapsed Lease +45.6 s; down +53 s, not given up again
+        return first if at < 45.6 else own
+
+    def stale(to):
+        return lambda at: min(at, 38.5) if at < 45.6 else min(at, to)
+    both, alone = {a: [39], b: [53]}, {a: [39, 53], b: []}
+    for times, said in (([0, 27, 37, 47, 56, 66, 76], "looks 10 s apart"), (range(78), "looks a second apart")):
+        # The record's time is +51 s, a look having seen the taker hold (+47 s, +46 s); or +45.8 s, none having.
+        for at, when in ((51.0, "before its record's time"), (45.8, "after its record's time")):
+            why, roll = judged(times, other, stale(99), both, (b, at), {a: failed, b: STEPPED})
+            holds(why, False, f"a lapse whose taker a look saw hold the Lease {when}, {said} ({why})")
+            holds(any("epoch 120" in line and f"allowed: {a} stepped down" in line for line in roll["notes"]), True,
+                  f"and the run says whose Lease lapsed, the taker seen {when}, {said} ({roll.get('notes')})")
+            why, roll = judged(times, again, stale(52.5), alone, (a, at), {a: failed})
+            holds(why, False, f"the same pod's new process taking its own lapsed Lease, seen holding it {when}, {said} "
+                  f"({why})")
+            holds(any("epoch 120" in line and f"allowed: {a} stepped down" in line for line in roll["notes"]), True,
+                  f"and the run says so, {said} ({roll.get('notes')})")
+        why, _ = judged(times, other, stale(99), {a: [], b: [53]}, (b, 51.0), {b: STEPPED})
+        holds(any("epoch 120" in line and "did not step down" in line for line in why), True,
+              f"planted: the named process still running, the taker seen before its record's time, fails, {said} ({why})")
+        why, _ = judged(times, other, stale(99), both, (b, 51.0), {a: STEPPED, b: STEPPED})
+        holds(any("epoch 120" in line and "did not say" in line for line in why), True,
+              f"planted: a lapse with no such line, the taker seen before its record's time, fails, {said} ({why})")
+        # The taker steps down +53 s, giving its Lease up; its pod's next process takes it free +54 s and records
+        # that: at looks 10 s apart the look that saw the first, +47 s, is the look before the one that saw the next.
+        next_one = process(b, 53.3)
+        why, roll = judged(times, lambda at: other(at) or (next_one if 54 <= at < 62 else ""), stale(99),
+                           {a: [39], b: [53, 62]}, (b, 51.0), {a: failed, b: STEPPED},
+                           {121: f"{b}|{moved.TAKEN_FREE[0]}|{round(154.2 * 1e9)}"})
+        holds(why, False, f"a lapse whose taker's pod took the Lease again as its next process, begun after the lapse's "
+              f"record: judged by the process begun by then, {said} ({why})")
+    # A renewal is known as of the look before the one that saw the take, so
+    # looks 10 s apart cannot show a renewal inside the Lease's 6 s to a
+    # taker seen before its record's time: looks a second apart do.
+    why, _ = judged(range(78), lambda at: first if at < 46.5 else second if at < 54 else "",
+                    lambda at: min(at, 43.9) if at < 46.5 else at, {a: [44], b: [54]}, (b, 52.0), {a: failed, b: STEPPED})
+    holds(any("epoch 120" in line and "renewed 3.1s before" in line for line in why), True,
+          f"planted: a Lease renewed +43.9 s, its taker seen holding it +47 s and its record timed +52 s, 8.1 s after "
+          f"the renewal: taken inside its 6 s, a fresh renew, by the look that saw the take, looks a second apart ({why})")
+    # The taker never seen: it took, recorded and was gone again between two looks.
+    for times, took, gone, said in (([0, 27, 37, 47, 56, 66, 76], 47.5, 55, "looks 10 s apart"),
+                                    (range(78), 47.2, 47.9, "looks a second apart")):
+        def unseen(at, took=took, gone=gone):
+            return first if at < took else second if at < gone else ""
+        for words, wanted in ((failed, False), (STEPPED, True)):
+            why, _ = judged(times, unseen, lambda at: min(at, 38.5), {a: [39], b: [gone]}, (b, took + 0.2),
+                            {a: words, b: STEPPED})
+            holds(any("epoch 120" in line and "did not say" in line for line in why) if wanted else why, wanted,
+                  ("planted: the same with no such line fails" if wanted else "a lapse whose taker no look saw hold the "
+                   "Lease, judged by the look that saw it leave the process that ended") + f", {said} ({why})")
+
+
 def a_lease_gives_its_count_and_two_step_downs_in_one_gap_give_the_gap(holds):
     """The decisions log, 2026-12-25, "Part 3a's harness, session 5's second
     half", 4 and 1: a held store's Lease that gives no `leaseTransitions`
@@ -450,6 +545,7 @@ def self_test(holds):
     the_broker_rolled_at_its_servers_latest_ready_transition(holds)
     a_held_stores_takes_are_judged_by_their_records_times(holds)
     a_step_down_whose_release_failed_leaves_its_lease_to_lapse(holds)
+    a_lapse_is_judged_by_the_look_that_saw_its_lease_pass_to_the_taker(holds)
     a_lease_gives_its_count_and_two_step_downs_in_one_gap_give_the_gap(holds)
     a_held_stores_records_are_read_once_more_after_the_first_look(holds)
     moves_withins_comment_gives_the_longest_spell_seen(holds)
