@@ -6428,15 +6428,7 @@ impl PostgresStore {
 
     /// Whether this database holds `account_id`'s entry kept by `key`.
     pub fn holds_entry(&self, account_id: &str, key: &str) -> Result<bool> {
-        Ok(self
-            .conn()?
-            .query_opt(
-                "SELECT 1 FROM book_entry WHERE account_id = $1 AND idempotency_key = $2
-                  AND sender IN ('book', '')",
-                &[&account_id, &key],
-            )
-            .map_err(unavailable)?
-            .is_some())
+        placing::entry_held(&mut *self.conn()?, account_id, key)
     }
 
     /// When the entry of `partition` at `sequence` was committed, as this
@@ -7424,6 +7416,18 @@ impl PostgresStore {
     /// copy made again adds nothing. Its row takes `from`'s placement. Says
     /// how many rows were added.
     pub fn copy_account_from(&self, from: &PostgresStore, account_id: &str) -> Result<u64> {
+        self.copy_account_for(from, account_id, None)
+    }
+
+    /// [`Self::copy_account_from`], for the open kept under `open` where
+    /// given: nothing where this database holds it by the time the account's
+    /// row here is locked, another having opened it meanwhile.
+    fn copy_account_for(
+        &self,
+        from: &PostgresStore,
+        account_id: &str,
+        open: Option<&str>,
+    ) -> Result<u64> {
         use std::io::{Read, Write};
         let quoted = format!("'{}'", account_id.replace('\'', "''"));
         let mut source = from.conn()?;
@@ -7461,9 +7465,19 @@ impl PostgresStore {
                         &[],
                     )
                     .map_err(unavailable)?;
+                // The first table is the account's row, locked from here on.
+                if let Some(open) = open.filter(|_| *table == "book_account") {
+                    if placing::entry_held(&mut **tx, account_id, open)? {
+                        tx.undo();
+                        return Ok(None);
+                    }
+                }
             }
-            Ok(added)
+            Ok(Some(added))
         })?;
+        let Some(added) = added else {
+            return Ok(0);
+        };
         if let Some(partition) = from.account_row(account_id)? {
             self.place(account_id, &partition);
         }

@@ -192,3 +192,42 @@ async fn an_account_back_toward_its_partition_while_the_others_are_let_go_is_kep
     assert_eq!(blocking(|| held_whole(&h, 0, other)).0, None, "let go");
     blocking(move || drop(h));
 }
+
+/// Two members open one account's move. The second copies it only once the
+/// first has opened it and the account has moved on, its old database not
+/// let go: nothing of the late copy is kept. Before, it set the account's
+/// row back to the partition it had left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_copy_for_an_open_made_meanwhile_leaves_the_account_where_it_is() {
+    let h = Arc::new(blocking(two_databases));
+    let (from, to, on) = (partition_of(0, 3), partition_of(1, 0), partition_of(1, 1));
+    let account = accounts_in("ACC-LATE-COPY", &from, 1, &h.zero.0, h.zero.1.as_ref())
+        .await
+        .remove(0);
+    stopped_after_its_close(&h, 0, &account, &from, &to).await;
+    let left = "book.account.left";
+    points::arm(left, &account, Arc::new(|_| Err("not let go".into())));
+    let runtime = tokio::runtime::Handle::current();
+    let (moving, there, onward) = (Arc::clone(&h), to.clone(), on.clone());
+    let point = "book.account.copying";
+    points::arm(
+        point,
+        &account,
+        Arc::new(move |account: &str| {
+            points::disarm(point, account);
+            let (h, to, on) = (&moving, &there, &onward);
+            let moves = async {
+                moved_by_request(h, 0, account, to).await?;
+                moved_by_request(h, 1, account, on).await.map(|_| ())
+            };
+            std::thread::scope(|scope| scope.spawn(|| runtime.block_on(moves)).join().unwrap())
+        }),
+    );
+    let opened = blocking(|| swept_until_opened(&h, &account, &on));
+    points::disarm(point, &account);
+    points::disarm(left, &account);
+    assert!(opened, "opened in {on}");
+    let held = blocking(|| held_whole(&h, 1, &account));
+    assert_eq!(held.0.as_deref(), Some(on.as_str()), "where it moved on to");
+    blocking(move || drop(h));
+}

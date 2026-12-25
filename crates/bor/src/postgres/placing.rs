@@ -40,6 +40,21 @@ fn copy_lock_key(partition: &str) -> i64 {
     COPY_LOCKS | (partition_lock(partition) & 0xffff_ffff)
 }
 
+/// Whether `client`'s database holds the book's own entry of `account_id`
+/// kept under `key`.
+pub(super) fn entry_held(
+    client: &mut impl GenericClient,
+    account_id: &str,
+    key: &str,
+) -> Result<bool> {
+    let held = client.query_opt(
+        "SELECT 1 FROM book_entry WHERE account_id = $1 AND idempotency_key = $2
+          AND sender IN ('book', '')",
+        &[&account_id, &key],
+    );
+    Ok(held.map_err(unavailable)?.is_some())
+}
+
 /// The record's store name for the book's partitions.
 const BOOK: &str = "bor";
 
@@ -448,7 +463,9 @@ impl PostgresStore {
                 "an account moved back to a database that had not let it go: what it kept is let go"
             );
         }
-        let added = self.copy_account_from(source, account_id)?;
+        meridian_changes::moves::points::reached("book.account.copying", account_id)
+            .map_err(StoreError::Unavailable)?;
+        let added = self.copy_account_for(source, account_id, Some(key))?;
         tracing::info!(
             account_id,
             from = source.database_number(),
