@@ -16911,6 +16911,8 @@ mod seed;
 #[path = "postgres/split.rs"]
 mod split;
 
+#[path = "postgres/served.rs"]
+mod served;
 #[path = "postgres/silent.rs"]
 mod silent;
 

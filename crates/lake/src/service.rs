@@ -244,7 +244,7 @@ pub fn ranges_of_rows(
     rows: &[Observation],
 ) -> crate::store::Result<Vec<String>> {
     let open = crate::range::leaves(&groups.ranges_of(dataset));
-    Ok(anchors_of_rows(groups, store, dataset, rows)?
+    Ok(anchors_of_rows(!open.is_empty(), store, dataset, rows)?
         .into_iter()
         .map(|anchor| holding(&open, dataset, anchor))
         .collect())
@@ -265,21 +265,20 @@ pub fn ranges_of_rows(
 /// another database, it is not found. So the replaced one counts as the one
 /// that stays does, and no anchor is read for a subject no alias names.
 ///
-/// Nothing is read of a dataset this member knows no ranges of. The aliases
+/// Nothing is read of a dataset not `split` into ranges. The aliases
 /// or the anchors unread, the rows' ranges are not known, and the write is
 /// refused, UNAVAILABLE, to be asked again: never taken for no alias or no
 /// anchor (M2 section 5 rule 8; the ruling of 2026-12-23). By its new
 /// subject alone a restated row's own group passed it over, and one group
 /// writing both ranges began it again in the wrong one.
 pub(crate) fn anchors_of_rows(
-    groups: meridian_changes::groups::Groups,
+    split: bool,
     store: &dyn Store,
     dataset: &str,
     rows: &[Observation],
 ) -> crate::store::Result<Vec<u16>> {
     let key = |row: &Observation| (row.data_type().code(), row.meta().row_key.clone());
-    // INTERIM(v32): with one writer group a member knows no ranges of a dataset split into several, so a row served and not kept whose key was first recorded under another record of a replacement goes by its own subject and not by that anchor, and can be served in another range than its key's; so can one by a member of several groups that has not read the split yet, where its own group writes that range; ended by rows PR 1c
-    let mut anchors = if groups.ranges_of(dataset).is_empty() {
+    let mut anchors = if !split {
         BTreeMap::new()
     } else {
         let unread = |failed| crate::store::StoreError::range_unread(dataset, &failed);

@@ -4376,8 +4376,11 @@ impl Store for PostgresStore {
         if !several {
             self.owned(dataset)?;
         }
-        // Read before the transaction, as its rows were routed here.
-        let anchors = crate::service::anchors_of_rows(self.groups, self, dataset, &rows)?;
+        // Read before the transaction, as its rows were routed here; split
+        // or not is the database's to say where this member knows no ranges.
+        let split = !self.groups.ranges_of(dataset).is_empty()
+            || open_ranges(&mut *self.conn()?, dataset)?.len() > 1;
+        let anchors = crate::service::anchors_of_rows(split, self, dataset, &rows)?;
         self.asked_first(dataset, || Ok(anchors.iter().copied().collect()))?;
         let mut conn = self.conn()?;
         self.placed_first(&mut conn, &[dataset])?;
@@ -4398,6 +4401,11 @@ impl Store for PostgresStore {
             } else {
                 (open_ranges(&mut **tx, dataset)?, BTreeMap::new())
             };
+            if ranges.len() > 1 && !split {
+                return Err(StoreError::Unavailable(format!(
+                    "{dataset} was split as its rows were taken; send them again"
+                )));
+            }
             let mut by_range: BTreeMap<String, Vec<Observation>> = BTreeMap::new();
             for (row, anchor) in rows.into_iter().zip(anchors) {
                 by_range
