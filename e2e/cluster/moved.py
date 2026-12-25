@@ -251,16 +251,23 @@ def lease_free(component, was, holder, raised, roll, ours, full):
     the store recorded since, `{epoch: "member|why"}`; `roll` is the
     rollback as watched (rolls.py).
 
+    Each fault rests on a promise of the product's, named beside its
+    check with the longest time that promise allows; what rests on none is
+    printed (`notes`), never a fault (the decisions log, 2026-12-25, "Part
+    3a's harness, a store held to nobody").
+
     Nobody holds it: an upgraded copy still holding it is a fault, and so is
     a published one, which cannot read the schema. Its takes are judged by
     the times the system recorded, not by when the watch looked (the
     decisions log, 2026-12-25, "Part 3a's harness after its second look",
     1). Each record that says a take (TAKES) is one: by a kept upgraded
     copy, a pod on `ours` the watch saw, at its own `at_ns`, no later than
-    the end of the Ready second of the broker's last server rolled back or
-    the look that saw it, whichever is sooner (`rolls.brokers_rolled`). A
-    published member never takes; a record with no time, or with the
-    servers never seen rolled, shows nothing. The first writer's raise on a
+    the Ready time of the broker's last server rolled back, as its
+    condition gives it (`rolls.brokers_rolled`), plus twice the Lease's own
+    `leaseDurationSeconds` as the watch last read it: a member stamps its
+    record after its take, and how late is said. A published member never
+    takes; a record with no time, with the servers never seen rolled, or of
+    a Lease that gives no duration, shows nothing. The first writer's raise on a
     new database timeline (ON_A_NEW_TIMELINE) is allowed, and that of a
     member with an allowed take before it; a lapse is a take too, allowed
     only after a step-down whose release failed (`lapse_as_ruled`), and
@@ -269,9 +276,10 @@ def lease_free(component, was, holder, raised, roll, ours, full):
 
     The records are not shown complete: a Lease can be taken and given up
     before a raise. So the Lease's own count of its takes is read too
-    (`rises`): one raise a take, so more records saying a take than the
-    count rose by is a fault; fewer is said (`notes`); a Lease that gives
-    no count is a fault, the product always writing it. A rise of the count,
+    (`rises`): the Lease passes between members only by a take, so more
+    members in turn in the records' order than the count rose by is a
+    fault; fewer, and a second raise by one member, are said (`notes`); a
+    Lease that gives no count is a fault, the product always writing it. A rise of the count,
     or a holder seen, between two looks both past the roll is a fault,
     recorded or not; so is a published holder seen at any look. What the
     records say of each take is kept for the watch (`took`:
@@ -280,6 +288,11 @@ def lease_free(component, was, holder, raised, roll, ours, full):
         return ["no holder before the rollback"]
     lease, left, began = f"{full}-{component}", [], (roll.get("first") or {}).get("at", 0)
     pods = roll.get("pods") or {}
+    # Promise: a refused writer steps down and gives its Lease up, or it
+    # lapses (crates/member/src/member/refused.rs, `while_writing`;
+    # crates/member/src/member.rs, `let_go_stepping_down`), within the
+    # rollout's 600 s; a published copy cannot serve the newer schema
+    # (crates/member/src/lib.rs, `Wait`: never, by waiting).
     if holder is None:
         left.append("no look of the watch's at its Lease was answered: who holds it is not known, and that is "
                     "never nobody")
@@ -293,6 +306,11 @@ def lease_free(component, was, holder, raised, roll, ours, full):
     past = rolled and min(rolled[0] + 1, rolled[1])
     never = "never saw every server of the broker rolled back: no take is shown to be before"
     after_it = "after every server of the broker was rolled back" + (f" (+{rolled[0] - began:.0f}s)" if rolled else "")
+    # Promise: no member takes a Lease with no connection the broker takes
+    # its traffic on (M2 4.1.1; crates/member/src/member/asked.rs,
+    # `not_taking`), and every take adds one to the Lease's count
+    # (crates/member/src/lease.rs, `look_once`): no bound, between two
+    # looks both past the roll.
     for event in roll.get("events") or []:
         if event["who"] != lease or event["what"] not in ("holder", "rise") or event["what"] == "holder" and not event["held"]:
             continue
@@ -306,6 +324,7 @@ def lease_free(component, was, holder, raised, roll, ours, full):
         elif seen_after >= past:
             left.append(f"{saw}, {after_it}; nobody takes then")
     takers, took, spent, notes = set(), [], set(), []
+    lasts = ((roll.get("last") or {}).get("lasts") or {}).get(lease)
     gone = "" if holder else ended(roll.get("last") or {}, lease)
     notes += [f"the {component}, held to nobody: {gone}: counted as nobody's, a step-down whose release failed"] if gone else []
     for each in sorted(raised):
@@ -323,30 +342,57 @@ def lease_free(component, was, holder, raised, roll, ours, full):
         notes += [f"the {component}, held to nobody: {said}, allowed: {whose} stepped down saying its Lease was not "
                   f"given up, and it went unrenewed for its own duration"] if whose else []
         took.append((at, member))
+        # Promise: the published copy cannot serve the newer schema, so a
+        # raise is a pod's on our image (crates/member/src/lib.rs, `Wait`).
+        # Then: a member stamps its record after its take
+        # (crates/member/src/member.rs, `taking_over`), having waited for
+        # its elector twice and reached its store, and gives its Lease
+        # back one duration after a take it got nothing through
+        # (crates/member/src/member/taking.rs, `seated_and_raised`,
+        # `its_own_still`, `let_go_reaching`); a renewal holds the elector
+        # one renew (member.rs, `renew_while_writing`), a third of a
+        # duration at most (crates/member/src/lease.rs, `check`). Bound: the
+        # roll's Ready time plus twice the Lease's own duration.
         if ours not in pods.get(member, {}).get("images", []):
             left.append(f"{said}: no pod of the upgraded release the watch saw; a published member never takes")
         elif at is None:
             left.append(f"{said}: its record carries no time, so it is not shown to be before the broker rolled")
         elif past is None:
             left.append(f"{said}, +{at - began:.1f}s by its record: the watch {never}")
-        elif at > past:
-            left.append(f"{said}, +{at - began:.1f}s by its record, {after_it}, its last server's Ready second ended; "
-                        f"nobody takes then")
+        elif not lasts:
+            left.append(f"{said}: its Lease gave no duration (leaseDurationSeconds) at the last look, so its record is "
+                        f"not shown to be within the time a take is recorded in")
+        elif at > rolled[0] + 2 * lasts:
+            left.append(f"{said}, +{at - began:.1f}s by its record, {after_it} by more than twice its Lease's own "
+                        f"{lasts}s, the longest a take is recorded after it; nobody takes then")
         else:
             takers.add(member)
+            notes.append(f"the {component}, held to nobody: {said}, recorded {at - rolled[0]:+.1f}s against the Ready "
+                         f"time of the broker's last server, {rolled[0] + 2 * lasts - at:.1f}s inside the bound, twice "
+                         f"its Lease's own {lasts}s" + ("; its take, made before its record, is not shown to be "
+                                                       "before the roll" if at > past else ""))
     roll.setdefault("took", {})[lease] = [one for one in took if one[0] is not None]
+    # Promise: a Lease passes between members only by a take, and each
+    # take adds one to its count (crates/member/src/lease.rs, `look_once`:
+    # `transitions + 1` for any holder but itself). A record names its pod
+    # (member.rs, `taking_over`), so a pod's two processes read as one
+    # member. How many raises a member made rests on no promise: printed.
     rose = [((roll.get(look) or {}).get("rises") or {}).get(lease) for look in ("first", "last")]
+    turns = [one[1] for n, one in enumerate(took) if not n or took[n - 1][1] != one[1]]
     if None in rose or rose[1] < rose[0]:
         told = ""
         left.append("its Lease gave no count of its takes (leaseTransitions) at the first look and the last, or one that "
                     f"fell ({rose[0]}, {rose[1]}): the product always writes it, and without it no raise is held to one take")
-    elif len(took) > rose[1] - rose[0]:
+    elif len(turns) > rose[1] - rose[0]:
         told = ""
-        left.append(f"{len(took)} raise(s) recorded saying a take of its Lease, and its Lease's own count of takes rose "
-                    f"by {rose[1] - rose[0]} in the rollback: one raise a take")
+        left.append(f"{len(turns)} member(s) in turn recorded a take of its Lease ({', '.join(turns)}), and its Lease's "
+                    f"own count of takes rose by {rose[1] - rose[0]} in the rollback: it passes between members only by "
+                    f"a take, each adding one")
     else:
-        told = (f"its Lease's count of takes rose by {rose[1] - rose[0]} in the rollback, {len(took)} of them recorded "
-                f"with a raise: {rose[1] - rose[0] - len(took)} taken and given up before one")
+        told = (f"its Lease's count of takes rose by {rose[1] - rose[0]} in the rollback, {len(turns)} of them recorded "
+                f"with a raise: {rose[1] - rose[0] - len(turns)} taken and given up before one"
+                + (f"; {len(took) - len(turns)} raise(s) more by a member whose own came just before, a second raise "
+                   f"by one member, not judged" if len(took) > len(turns) else ""))
     roll.setdefault("notes", []).extend(notes + ([f"the {component}, held to nobody: {told}"] if told else []))
     return left
 
