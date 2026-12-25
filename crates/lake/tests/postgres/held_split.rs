@@ -509,8 +509,6 @@ fn a_half_past_a_lowered_count_is_written_by_its_placed_group_and_read_once_it_i
     lowered("lake-heldwrite", true);
 }
 
-/// `a_half_whose_writes_a_lowered_count_refuses_says_the_way_back_which_recovers_it`
-/// until its writes were taken (Addition 3), its reads refused as before.
 #[test]
 fn a_half_whose_reads_a_lowered_count_refuses_says_the_way_back_which_recovers_it() {
     lowered("lake-heldread", false);
