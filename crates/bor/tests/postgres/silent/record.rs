@@ -149,6 +149,43 @@ fn a_first_placement_the_record_never_answers_is_refused_and_made_when_asked_aga
     assert_eq!(again.partition_of(account), Some(placed));
 }
 
+/// The same where as many reads of the record as may be are given up on by
+/// then, so that the placement is refused unasked: its session waits for the
+/// silent record as it is closed, and never on the thread that places.
+#[test]
+fn a_first_placement_refused_unasked_never_waits_to_close_its_session() {
+    let h = two_databases();
+    let silence = Arc::new(Silence::before(&h.record));
+    let through = silence.through(&h.record);
+    let member = asking(&h, move || session(&through));
+    let account = "ACC-PLACE-UNASKED";
+    let asks = Arc::clone(&member);
+    points::arm(
+        "book.place.asked",
+        account,
+        Arc::new(move |_: &str| {
+            silence.falls();
+            std::thread::scope(|threads| {
+                for n in 0..40 {
+                    let asks = &asks;
+                    threads.spawn(move || {
+                        let unplaced = format!("ACC-UNANSWERED-{n}");
+                        asks.placement_needed(&unplaced).expect_err("silent");
+                    });
+                }
+            });
+            Ok(())
+        }),
+    );
+    refused_in(
+        Duration::from_secs(5),
+        "a first placement refused unasked",
+        &member,
+        move |member| member.place_first(account, account),
+    );
+    points::disarm("book.place.asked", account);
+}
+
 /// More first placements at once than the reads given up on may be: each
 /// hears its own answer, however slow, and none is refused for the others.
 #[test]

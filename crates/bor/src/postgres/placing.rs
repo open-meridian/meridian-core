@@ -12,7 +12,7 @@
 
 use std::sync::Arc;
 
-use meridian_changes::as_read::{in_time, AsRead, Asks};
+use meridian_changes::as_read::{in_time, AsRead, Asks, Kept};
 use meridian_changes::assignment::{Assigned, Seated};
 use meridian_changes::reach::Reach;
 use meridian_changes::seat::{silent, silent_where_cancelled};
@@ -144,11 +144,11 @@ impl PostgresStore {
             StoreError::Unavailable(format!("account {account_id} cannot be placed: {words}"))
         };
         let account = account_id.to_string();
-        let (held, mut client) = placing
+        let (held, client) = placing
             .asked(move |mut client| {
                 Ok((
                     meridian_changes::account::recorded(&mut client, &account)?,
-                    client,
+                    Kept::new(client),
                 ))
             })
             .map_err(placed_not)?;
@@ -167,7 +167,7 @@ impl PostgresStore {
         placing
             .asks
             .within(PLACES_WITHIN, move || {
-                meridian_changes::account::place(&mut client, &account, &partition)
+                meridian_changes::account::place(&mut client.taken(), &account, &partition)
             })
             .unwrap_or_else(|why| Err(silent(&why)))
             .map_err(placed_not)

@@ -241,6 +241,7 @@ fn answered<T: Send + 'static>(
             let _asking = asking;
             answering::given_up_at(until);
             let _ = answer.send(ask());
+            close_left();
         })
         .map_err(|failed| silent(&failed.to_string()))?;
     answered.recv_timeout(until.left()).unwrap_or_else(|_| {
@@ -251,21 +252,48 @@ fn answered<T: Send + 'static>(
     })
 }
 
-/// The session the acts made on one reading ask on. Closed in the time a
-/// read has: closing it waits for its server, and whoever drops the reading
-/// may hold a lock.
-#[derive(Default)]
-struct Kept(Mutex<Option<postgres::Client>>);
+/// The kept sessions dropped and not closed yet.
+static LEFT: Mutex<Vec<postgres::Client>> = Mutex::new(Vec::new());
+
+/// A session on the record kept from one ask to the next, or by an ask that
+/// may be refused unasked. Closing one waits for its server, and whoever
+/// drops it may hold a lock: it is closed by a read of the record, in the
+/// time that has, never by the thread that drops it. No read to be had, the
+/// next one closes it.
+pub struct Kept(Option<postgres::Client>);
+
+impl Kept {
+    pub fn new(client: postgres::Client) -> Self {
+        Self(Some(client))
+    }
+
+    /// The session itself, for the thread of an ask, which may wait for it.
+    pub fn taken(mut self) -> postgres::Client {
+        self.0.take().expect("held until taken or dropped")
+    }
+}
 
 impl Drop for Kept {
     fn drop(&mut self) {
-        let kept = self.0.get_mut().unwrap_or_else(PoisonError::into_inner);
-        if let Some(client) = kept.take() {
-            let _ = in_time(move || {
-                drop(client);
-                Ok(())
-            });
+        if let Some(client) = self.0.take() {
+            let mut left = LEFT.lock().unwrap_or_else(PoisonError::into_inner);
+            left.push(client);
+            drop(left);
+            // Its thread closes what is left once it has answered.
+            let _ = in_time(|| Ok(()));
         }
+    }
+}
+
+/// Each session left is closed here, one at a time: another read closes the
+/// next while this one waits.
+fn close_left() {
+    let next = || {
+        let mut left = LEFT.lock().unwrap_or_else(PoisonError::into_inner);
+        left.pop()
+    };
+    while let Some(client) = next() {
+        drop(client);
     }
 }
 
@@ -278,7 +306,7 @@ pub struct AsRead {
     seat: Seat,
     actor: Mover,
     /// One session for the acts made on one reading.
-    session: Arc<Kept>,
+    session: Arc<Mutex<Option<Kept>>>,
 }
 
 impl AsRead {
@@ -347,20 +375,21 @@ impl AsRead {
                 let row = assignment::now(client, &ask.item)?;
                 Ok::<_, String>((row, seat::now(client, &ask.seat)?))
             };
-            let kept = ask.session.0.lock().ok().and_then(|mut kept| kept.take());
-            if let Some(mut client) = kept {
+            let keeps = |client| {
+                if let Ok(mut kept) = ask.session.lock() {
+                    *kept = Some(Kept::new(client));
+                }
+            };
+            let kept = ask.session.lock().ok().and_then(|mut kept| kept.take());
+            if let Some(mut client) = kept.map(Kept::taken) {
                 if let Ok(answer) = read(&mut client) {
-                    if let Ok(mut kept) = ask.session.0.lock() {
-                        *kept = Some(client);
-                    }
+                    keeps(client);
                     return Ok(answer);
                 }
             }
             let mut client = (ask.open)().map_err(|failed| silent(&failed))?;
             let answer = read(&mut client).map_err(silent_where_cancelled)?;
-            if let Ok(mut kept) = ask.session.0.lock() {
-                *kept = Some(client);
-            }
+            keeps(client);
             Ok(answer)
         })?;
         let item = &self.item.item;
