@@ -15,6 +15,7 @@ fn a_partition_is_in_the_database_the_record_names_with_its_owners_home_silent()
         1 => silence.through(url),
         _ => url.to_string(),
     });
+    let _swept = Swept::after(&h);
     silence.falls();
     let nowhere = (8..)
         .map(meridian_bor::store::partition_named)

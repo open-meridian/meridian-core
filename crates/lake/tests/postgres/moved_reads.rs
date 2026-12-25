@@ -637,4 +637,6 @@ fn a_replica_behind_the_takeover_the_record_names_leaves_the_past_to_the_primary
         }
         Err(failed) => panic!("{failed:?}"),
     }
+    // A look at the record still running holds it past this test's end.
+    record.drop_now();
 }

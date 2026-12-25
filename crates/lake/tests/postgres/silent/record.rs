@@ -304,4 +304,6 @@ fn a_record_that_never_ends_its_listing_refuses_a_read_in_five_seconds() {
         five <= waited && waited < five + Duration::from_secs(2),
         "{waited:?}"
     );
+    // The listing given up on holds the record past this test's end.
+    record.drop_now();
 }
