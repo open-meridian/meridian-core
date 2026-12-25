@@ -33,8 +33,9 @@ const NONE: Budget = Budget {
 };
 
 /// The scopes run at PR held about a million unique states each when
-/// sized; since review 2's F4 and F7 the largest hold 5 to 15 million, and
-/// their tests run alone under `make test-sim-ownership` (each `#[ignore]`
+/// sized; since review 2's F4 and F7 the largest hold 3 to 13 million, split
+/// in parts where the whole takes over a minute (`parts`), and their tests
+/// run alone under `make test-sim-ownership` (each `#[ignore]`
 /// names it), not in the lib tier. With `SIM_WIDE` set (NIGHT, or by hand),
 /// each runs at its wider budget.
 fn wide() -> bool {
