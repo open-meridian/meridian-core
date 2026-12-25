@@ -14,7 +14,7 @@
 
 use std::sync::Arc;
 
-use meridian_changes::as_read::in_time;
+use meridian_changes::as_read::{in_time, Asks};
 use meridian_changes::assignment::{self, Assigned, Change, Item, NotSet, Seated};
 use meridian_changes::reach::{out_of_reach, Reach};
 use meridian_changes::seat::{silent, silent_where_cancelled, Now, Seat};
@@ -23,13 +23,17 @@ use meridian_changes::token::Token;
 use super::*;
 use crate::partition_moves::OpenRecord;
 
+mod reach;
+
 /// The ownership record a writer places its new datasets through, and its
 /// own seat in it as held at each ask.
 pub(super) struct Placing {
     pub(super) open: Arc<OpenRecord>,
     pub(super) seated: Arc<Seated>,
     /// What this member does not reach.
-    reach: Reach,
+    reach: Arc<Reach>,
+    /// The listings of the record not answered yet, none under a lock.
+    asks: Asks,
     /// The record's row of each held range as it last answered before a
     /// write ([`PostgresStore::ask_held`]): what that write is compared
     /// with under the dataset's lock, the record not read there.
@@ -72,61 +76,10 @@ impl PostgresStore {
         let _ = self.placing.set(Placing {
             open,
             seated,
-            reach: Reach::new(LAKE),
+            reach: Arc::new(Reach::new(LAKE)),
+            asks: Asks::default(),
             answered: Default::default(),
         });
-    }
-
-    /// The record followed for what this member does not reach
-    /// ([`meridian_changes::reach`]): as it starts and every few seconds.
-    /// Nothing where no record is wired.
-    pub fn look_out_of_reach(&self) -> std::result::Result<(), String> {
-        let Some(placing) = self.placing.get() else {
-            return Ok(());
-        };
-        let mut client = (placing.open)()?;
-        placing.reach.look(&mut client, self.databases).map(|_| ())
-    }
-
-    /// Refused where one of the ranges `of` names is in a database this
-    /// member does not run, by the record as last followed: never answered
-    /// without it, nor from what a move left of it here.
-    pub(super) fn reaches(&self, of: impl Fn(&str) -> bool) -> Result<()> {
-        let Some(placing) = self.placing.get() else {
-            return Ok(());
-        };
-        let out = placing
-            .reach
-            .out(|| (placing.open)(), self.databases)
-            .map_err(|failed| {
-                StoreError::Unavailable(format!(
-                    "where the lake's ranges are could not be read: {}: ask again",
-                    silent(&failed)
-                ))
-            })?;
-        match out.refuses_among(of) {
-            Some(why) => Err(StoreError::Unavailable(why)),
-            None => Ok(()),
-        }
-    }
-
-    /// [`Self::reaches`] for a write to `partition`: by what is known, never
-    /// asking the record ([`Reach::known`]).
-    pub(super) fn writes_reach(&self, partition: &str) -> Result<()> {
-        let known = self.placing.get().and_then(|placing| placing.reach.known());
-        match known.and_then(|out| out.refuses(partition)) {
-            Some(why) => Err(StoreError::Unavailable(why)),
-            None => Ok(()),
-        }
-    }
-
-    /// [`Self::reaches`] for every range of `datasets`.
-    pub(super) fn reaches_all_of(&self, datasets: &[String]) -> Result<()> {
-        self.reaches(|item| {
-            datasets
-                .iter()
-                .any(|dataset| crate::range::is_of(item, dataset))
-        })
     }
 
     /// The ownership record this store's member reads where its items are
@@ -151,8 +104,7 @@ impl PostgresStore {
                  record's rows of them cannot be read ({words}): nothing is pinned"
             ))
         };
-        let mut client = (placing.open)().map_err(|failed| unread(silent(&failed)))?;
-        let rows = rows_of_all(&mut client).map_err(unread)?;
+        let rows = placing.listed(rows_of_all).map_err(unread)?;
         Ok(Some(
             rows.into_iter()
                 .map(|(item, row)| (item, row.writer_group))
@@ -300,36 +252,16 @@ impl PostgresStore {
                  cannot be read ({words}): nothing is raised"
             ))
         };
-        // Asked no more once it has not answered: each ask waits as long.
-        let mut record = (placing.open)().map_err(|failed| silent(&failed));
-        // One group's take names no dataset begun since the seed, which may
-        // be every one: their rows are read together.
-        let mut all = match &mut record {
-            Ok(client) if !self.groups.several() => Some(rows_of_all(client)),
-            _ => None,
-        };
+        // Read together, once: a take of one group names no dataset begun
+        // since the seed, which may be every one, and a range split from
+        // one is looked for among every row.
+        let recorded = placing.listed(rows_of_all);
         let (mine, count) = (self.groups.mine(), self.groups.count());
         for (range, head) in unanswered {
-            let item = Item {
-                store: LAKE.into(),
-                item: range,
-            };
-            let row = match (&all, &mut record) {
-                (Some(Ok(rows)), _) => Ok(rows.get(&item.item).cloned()),
-                (Some(Err(words)), _) => Err(words.clone()),
-                (None, Ok(client)) => {
-                    assignment::now(client, &item).map_err(silent_where_cancelled)
-                }
-                (None, Err(words)) => Err(words.clone()),
-            };
-            // No row of it: every row is read, once, for a range split from
-            // it, whichever writer that is with.
-            if let (Ok(None), None, Ok(client)) = (&row, &all, &mut record) {
-                all = Some(rows_of_all(client));
-            }
-            let row = match &all {
-                Some(Err(words)) => Err(words.clone()),
-                _ => row,
+            let item = lakes(&range);
+            let row = match &recorded {
+                Ok(rows) => Ok(rows.get(&range).cloned()),
+                Err(words) => Err(words.clone()),
             };
             match row {
                 Ok(Some(row)) if row.placed_away(mine, count, self.database) => {
@@ -349,7 +281,7 @@ impl PostgresStore {
                 // Split, and the split lost here: its ranges are the
                 // record's.
                 Ok(None) => {
-                    let rows = all.iter().flatten().flatten();
+                    let rows = recorded.iter().flatten();
                     let lost = self.split_lost(&item.item, rows, |range| {
                         let sql = "SELECT 1 FROM lake_partition WHERE dataset = $1";
                         let held = client.query_opt(sql, &[&range]);
@@ -361,7 +293,6 @@ impl PostgresStore {
                 Err(words) if crate::range::dataset_of(&item.item) != item.item => {
                     let held = not_asked(&item.item, &words);
                     away.insert(item.item, Err(held));
-                    record = Err(words);
                 }
                 Err(words) => return Err(unread(words)),
             }

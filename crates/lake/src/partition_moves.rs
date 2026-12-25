@@ -289,14 +289,14 @@ impl Mover {
             store: "lake".into(),
             item: partition.to_string(),
         };
-        // INTERIM(v32): a control database that takes a session and never answers still holds, for as long as its server keeps the session, a move's intent and every move behind it, a let-go's read of where its range is (`written_in`), a member's reads until it has first listed what it does not reach (`Reach`), a member's start as it pins the ranges the record does not name, a writer's raise over the ranges its take did not answer (`placed_away`), and each change of an item's row (`assignment::set`), whose lost answer has no rule; beside them, a plugin's last trades in a dataset never written look at the record once for each subject and window (`latest_recorded`), and a commit whose answer was lost is never taken into the writer's memory; ended by rows PR 1c, each read of the record bounded, a rule for a change's lost answer, one look a call, and a row found recorded taken into memory
-        let mut client = open()
-            .map_err(|failed| StoreError::Unavailable(meridian_changes::seat::silent(&failed)))?;
+        // INTERIM(v32): a control database that takes a session and never answers still holds, for as long as its server keeps the session, each change of an item's row (`assignment::set`: a move's intent, switch and abort, a dataset placed, a split), a move's with every move behind it, and what a change whose answer was lost is answered has no rule there; beside them, a plugin's last trades in a dataset never written look at the record once for each subject and window (`latest_recorded`), and a commit whose answer was lost is never taken into the writer's memory; ended by rows PR 1c, a rule for a change's lost answer and then a bound, one look a call, and a row found recorded taken into memory
+        let (above, read) = self.recorded_now(partition, |client, item| {
+            let above = crate::postgres::split::owed_above(client, &item.item)?;
+            Ok((above, assignment::now(client, item)?))
+        })?;
         // Split, and its split not in the record yet: whatever row it has is
         // not its own to move until its range's writer has recorded it.
-        if let Some((above, row)) = crate::postgres::split::owed_above(&mut client, partition)
-            .map_err(StoreError::Unavailable)?
-        {
+        if let Some((above, row)) = above {
             return Err(StoreError::Unavailable(format!(
                 "{partition} is not moved yet: the ownership record does not hold the split of \
                  {above} that made it, which writer group {}'s writer owes there: ask again in a \
@@ -304,16 +304,13 @@ impl Mover {
                 row.writer_group
             )));
         }
-        let read = assignment::now(&mut client, &item)
-            .map_err(StoreError::Unavailable)?
-            .ok_or_else(|| StoreError::FailedPrecondition {
-                field: "partition",
-                words: format!(
-                    "the ownership record holds no row for {partition}: a move is made only of a \
-                     range the record places"
-                ),
-            })?;
-        drop(client);
+        let read = read.ok_or_else(|| StoreError::FailedPrecondition {
+            field: "partition",
+            words: format!(
+                "the ownership record holds no row for {partition}: a move is made only of a \
+                 range the record places"
+            ),
+        })?;
         let to = (target, to_database);
         if (read.writer_group, read.database, read.moving_to) == (target, Some(to_database), None) {
             // Closed there by a move: what its row there lacks is owed
@@ -1044,11 +1041,24 @@ impl Mover {
     }
 
     /// `partition`'s row in the record now, none where it has none or none
-    /// is wired: waited for in time, whatever the record's server does.
+    /// is wired.
     fn assigned_now(&self, partition: &str) -> Result<Option<Assigned>> {
-        let Some((open, _)) = &self.record else {
+        if self.record.is_none() {
             return Ok(None);
-        };
+        }
+        self.recorded_now(partition, assignment::now)
+    }
+
+    /// What `read` reads of `partition` in the record moves go through,
+    /// waited for in time, whatever its server does.
+    fn recorded_now<T: Send + 'static>(
+        &self,
+        partition: &str,
+        read: impl FnOnce(&mut postgres::Client, &Item) -> std::result::Result<T, String>
+            + Send
+            + 'static,
+    ) -> Result<T> {
+        let (open, _) = self.record.as_ref().expect("moves through the record");
         let item = Item {
             store: "lake".into(),
             item: partition.to_string(),
@@ -1056,7 +1066,7 @@ impl Mover {
         let open = Arc::clone(open);
         meridian_changes::as_read::in_time(move || {
             let mut client = open().map_err(|failed| meridian_changes::seat::silent(&failed))?;
-            assignment::now(&mut client, &item)
+            read(&mut client, &item)
         })
         .map_err(meridian_changes::seat::silent_where_cancelled)
         .map_err(StoreError::Unavailable)

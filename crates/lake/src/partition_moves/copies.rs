@@ -35,17 +35,11 @@ impl Mover {
     /// The database `partition` is open in, by its row in the record, asked
     /// by the mover holding its seat.
     fn written_in(&self, partition: &str) -> Result<Written> {
-        let Some((open, seated)) = &self.record else {
+        let Some((_, seated)) = &self.record else {
             return Ok(Written::Unwired);
         };
         Self::seated(seated).map_err(StoreError::Unavailable)?;
-        let mut client = open()
-            .map_err(|failed| StoreError::Unavailable(meridian_changes::seat::silent(&failed)))?;
-        let item = Item {
-            store: "lake".into(),
-            item: partition.to_string(),
-        };
-        let row = assignment::now(&mut client, &item).map_err(StoreError::Unavailable)?;
+        let row = self.assigned_now(partition)?;
         let named = row
             .filter(|row| row.moving_to.is_none())
             .and_then(|row| Some((row.database? as usize, row.token)));

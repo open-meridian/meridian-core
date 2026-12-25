@@ -14,6 +14,8 @@ use meridian_changes::seat::Seat;
 use meridian_lake::spread::Spread;
 use meridian_lake::store::StoreError;
 
+#[path = "silent/asked.rs"]
+mod asked;
 #[path = "silent/frozen.rs"]
 mod frozen;
 #[path = "silent/heads.rs"]
