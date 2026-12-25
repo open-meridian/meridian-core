@@ -4980,7 +4980,7 @@ impl Lake {
         // watermark that retention removed.
         if let When::After(watermark) = &read.when {
             let readable = config.readable(&reader, read.data_type);
-            let mut named = crate::range::datasets_of(watermark.iter().map(|(at, _)| at));
+            let mut named = crate::range::datasets_of(watermark.keys());
             named.retain(|dataset| readable.contains(dataset));
             let heads = self.store.heads_of(&named);
             let heads = heads.map_err(|failed| failed.to_string())?;

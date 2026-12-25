@@ -167,7 +167,9 @@ fn a_lost_datasets_head_is_refused_never_left_out() {
             &[&a.dataset],
         )
         .unwrap();
-    let refused = reader.heads_of(&[a.dataset.clone()]).expect_err("lost");
+    let refused = reader
+        .heads_of(std::slice::from_ref(&a.dataset))
+        .expect_err("lost");
     assert!(
         refused.to_string().contains("holds no row of it"),
         "{refused}"
