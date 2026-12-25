@@ -15,8 +15,8 @@ use std::collections::BTreeMap;
 
 use postgres::{GenericClient, IsolationLevel, Transaction};
 use prost::Message;
-use r2d2_postgres::PostgresConnectionManager;
 
+use meridian_changes::answering::{Answers, Session as Connection, Sessions};
 use meridian_changes::timeline::IDENTITY;
 use meridian_changes::transaction;
 use meridian_domain::date::Date;
@@ -47,10 +47,6 @@ use crate::store::{
     When, WriteAheadBatch, WriteAheadPosition,
 };
 use crate::store::{shard_at, ShardFenced, ShardStamp};
-
-type Pool = r2d2::Pool<PostgresConnectionManager<meridian_changes::tls::DatabaseTls>>;
-type Connection =
-    r2d2::PooledConnection<PostgresConnectionManager<meridian_changes::tls::DatabaseTls>>;
 
 thread_local! {
     /// Whether a read on this thread is to say the heads of its own snapshot
@@ -152,7 +148,7 @@ fn note_snapshot(tx: &mut Transaction<'_>, datasets: &[String]) -> Result<()> {
 pub const SCHEMA_LOCK: i64 = 0x6c61_6b65_0000_0001_u64 as i64;
 
 pub struct PostgresStore {
-    pool: Pool,
+    pool: Sessions,
     /// The epoch this writer's batches commit under (step 3a).
     fence: meridian_changes::Fence,
     /// Its database's identity as its connections found it (contract v30,
@@ -462,16 +458,12 @@ impl PostgresStore {
             _ => "-c synchronous_commit=local".to_string(),
         };
         config.options(&options);
-        let manager = PostgresConnectionManager::new(
-            config,
-            meridian_changes::tls::database_tls().map_err(unavailable)?,
-        );
+        let tls = meridian_changes::tls::database_tls().map_err(unavailable)?;
         let watch = std::sync::Arc::new(meridian_changes::timeline::Watch::default());
-        let pool = meridian_changes::pool(pool_size)
-            .connection_customizer(Box::new(meridian_changes::timeline::Watching(
-                std::sync::Arc::clone(&watch),
-            )))
-            .build(manager)
+        let pool = meridian_changes::pool(pool_size).connection_customizer(Box::new(
+            meridian_changes::timeline::Watching(std::sync::Arc::clone(&watch)),
+        ));
+        let pool = Sessions::new(pool, config, tls, Answers::of("the lake's database"))
             .map_err(unavailable)?;
         Ok(Self {
             pool,
@@ -6709,6 +6701,9 @@ impl PostgresStore {
         let _ = self
             .linked
             .set(stores.iter().map(std::sync::Arc::downgrade).collect());
+        self.pool
+            .answers()
+            .named(format!("the lake's database {}", self.database));
     }
 
     /// The lake's other databases' stores; none where it has one database.

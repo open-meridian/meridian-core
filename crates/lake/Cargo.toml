@@ -19,8 +19,6 @@ prost.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 postgres.workspace = true
-r2d2.workspace = true
-r2d2_postgres.workspace = true
 base64.workspace = true
 uuid.workspace = true
 # The control partition's bodies (step 3b): assessments, amendments, aliases.

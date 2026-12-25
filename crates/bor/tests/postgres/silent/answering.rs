@@ -67,7 +67,7 @@ fn a_silent_database_refuses_at_once_but_one_that_looks_until_it_answers() {
     assert!(asked.iter().all(|(by_name, _)| *by_name), "{asked:?}");
     let looked = asked.iter().filter(|(_, took)| *took > ANSWERS_WITHIN / 2);
     assert!(looked.count() <= 1, "{asked:?}");
-    silence.fallen.store(false, Ordering::SeqCst);
+    silence.ends();
     let until = Instant::now() + SERVED_WITHIN;
     while pool.get().is_err() {
         assert!(Instant::now() < until, "never given a session again");
@@ -227,7 +227,7 @@ fn an_ask_given_up_on_is_ended_and_leaves_the_count() {
             threads.spawn(|| assert!(ask(&asks).is_err()));
         }
     });
-    silence.fallen.store(false, Ordering::SeqCst);
+    silence.ends();
     std::thread::sleep(LATE);
     let answered = ask(&asks);
     assert!(matches!(answered, Ok(Ok(_))), "{:?}", answered.err());

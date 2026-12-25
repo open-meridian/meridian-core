@@ -8,6 +8,8 @@
 
 use std::sync::Arc;
 
+pub mod silence;
+
 /// A schema or a database a test made, by the URL that reaches it.
 #[derive(Clone)]
 pub struct Scratch(Arc<Made>);
