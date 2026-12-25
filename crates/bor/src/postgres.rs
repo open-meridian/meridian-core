@@ -3414,8 +3414,13 @@ impl PostgresStore {
 }
 
 impl Store for PostgresStore {
+    /// Of `~control`, a partition move's look; of any other, an account
+    /// move's, held where its head is let go.
     fn answers_as_routed(&self, partition: &str) -> Result<()> {
-        self.routed_here(partition)
+        match partition == crate::store::CONTROL_PARTITION {
+            true => self.routed_here(partition),
+            false => self.first_look(partition),
+        }
     }
 
     fn act_stamped(

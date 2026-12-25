@@ -434,8 +434,9 @@ fn moved_by(
         .unwrap_or_else(|| crate::store::FIRST_PARTITION.to_string());
     let standing = standing(&journal, &placed);
     // Addressed to the owner of the account it names (M5 5.2): checked
-    // before its copy, its gate or an abort, and held as its acts are where
-    // its partition is moving (5.5). One closed and not opened is its new
+    // before its copy, its gate or an abort, and held where its partition is
+    // let go and not switched, up to the hold or its caller's deadline, then
+    // refused as held, nothing recorded (5.5). One closed and not opened is its new
     // partition's writer's, which its open's act checks.
     if let Standing::In(partition) = &standing {
         holding(hold_now(), || store.answers_as_routed(partition))?;
@@ -509,6 +510,7 @@ fn moved_by(
             // close. An act since is copied and compared again; its
             // partition held past the bound aborts the move, nothing closed.
             let key = close_key(account, &placed, target, &ctx.message_id);
+            let routed = meridian_bus::routing::asked::now().is_some();
             let switch = std::time::Instant::now();
             let timed_out = || {
                 aborted(
@@ -542,7 +544,13 @@ fn moved_by(
                     ));
                 }
                 let changed = std::cell::Cell::new(false);
-                let left = settings.switch.saturating_sub(switch.elapsed());
+                // A routed request's close is held as any routed act is
+                // (M5 5.5), never for the switch's bound, which its caller
+                // may not wait for.
+                let left = match routed {
+                    true => hold_now(),
+                    false => settings.switch.saturating_sub(switch.elapsed()),
+                };
                 let acted = holding(left, || {
                     store.act(account, "", &key, key.as_bytes(), &mut |book, head| {
                         if let Some(warmed) = &warmed {
@@ -564,7 +572,7 @@ fn moved_by(
                 match acted {
                     Err(_) if changed.get() && switch.elapsed() < settings.switch => continue,
                     Err(_) if changed.get() => return Err(timed_out()),
-                    Err(StoreError::Held(_)) => return Err(timed_out()),
+                    Err(StoreError::Held(_)) if !routed => return Err(timed_out()),
                     other => break other?,
                 }
             };

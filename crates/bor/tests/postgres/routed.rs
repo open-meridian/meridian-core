@@ -1134,6 +1134,205 @@ async fn a_routed_account_move_is_held_at_its_first_look_until_the_switch() {
     blocking(move || drop(h));
 }
 
+/// What a move's abort leaves in `h`'s book, on control or owed to it.
+fn aborts(h: &TwoDatabases) -> i64 {
+    let of = |url: &str| -> i64 {
+        let mut client = postgres::Client::connect(url, postgres::NoTls).unwrap();
+        let sql = "SELECT (SELECT count(*) FROM book_control_owed WHERE key LIKE $1)
+                        + (SELECT count(*) FROM book_entry WHERE idempotency_key LIKE $1)";
+        let key = "control-record:partition-move-aborted:%";
+        client.query_one(sql, &[&key]).unwrap().get(0)
+    };
+    h.urls.iter().map(|url| of(url)).sum()
+}
+
+/// [`moved_at`] of an account in `from`, routed at `routed`, its caller
+/// waiting two seconds, on a thread of its own as a request is: what it was
+/// answered, and whether inside those two seconds.
+fn moved_briefly(
+    h: &Arc<TwoDatabases>,
+    owner: &'static str,
+    (from, account, to): (&str, &str, &str),
+    routed: Token,
+) -> std::thread::JoinHandle<(Result<meridian_domain::v1::AccountMoved, String>, bool)> {
+    let h = Arc::clone(h);
+    let (from, account, to) = (from.to_string(), account.to_string(), to.to_string());
+    std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let answered = meridian_bus::read_after::within_deadline(Some(deadline), || {
+            asked::within(Asked::new(owner, &[routed.routed(&from)]), || {
+                moved_at(&h, owner, &account, &to)
+            })
+        });
+        (answered, std::time::Instant::now() < deadline)
+    })
+}
+
+/// A routed move of an account into the other group's database, asked of its
+/// partition's source once that is let go, the switch kept from finishing
+/// past the caller's deadline: refused as a hold that ended (M5 5.5) before
+/// the deadline, with nothing journalled and nothing copied (5.3, "before
+/// any work"). `learnt`: whether the source holds its token already.
+async fn a_move_whose_hold_ends(tag: &str, learnt: bool) {
+    use meridian_changes::moves::points;
+    let h = Arc::new(blocking(two_databases));
+    let partition = partition_of(0, 0);
+    let account = accounts_in(tag, &partition, 1, &h.zero.0, h.zero.1.as_ref())
+        .await
+        .remove(0);
+    blocking(|| {
+        // Of a source that has not learnt its token, group 1's: moved in and
+        // opened by group 1's seat in another process.
+        let (owner, to, next) = match learnt {
+            true => ("g0", partition_of(1, 0), 1),
+            false => ("g1", partition_of(0, 1), 0),
+        };
+        if !learnt {
+            let (ended, _) = moved_in::moved_counting_opens(&h, &partition, 1);
+            assert!(
+                matches!(ended, meridian_bor::partition_moves::Ended::Moved(..)),
+                "{ended:?}"
+            );
+            let urls: Vec<&str> = h.urls.iter().map(|url| &**url).collect();
+            moved_in::opened_by_its_writer(&urls, &h.record, &partition);
+        }
+        let routed = token_of(&h, &partition);
+        let before = aborts(&h);
+        let copies = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        points::arm("book.account.copying", &account, {
+            let copies = Arc::clone(&copies);
+            Arc::new(move |_| {
+                copies.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            })
+        });
+        let said: Arc<std::sync::Mutex<Vec<_>>> = Default::default();
+        points::arm("book.switch.committed", &partition, {
+            let (h, said) = (Arc::downgrade(&h), Arc::clone(&said));
+            let (from, account) = (partition.clone(), account.clone());
+            Arc::new(move |_| {
+                let h = h.upgrade().expect("the test runs");
+                let asked = moved_briefly(&h, owner, (&from, &account, &to), routed);
+                let (answered, in_time) = asked.join().unwrap();
+                said.lock().unwrap().push((answered, in_time, aborts(&h)));
+                Ok(())
+            })
+        });
+        moved_in::moved_counting_opens(&h, &partition, next);
+        points::disarm("book.switch.committed", &partition);
+        points::disarm("book.account.copying", &account);
+        let said = said.lock().unwrap();
+        assert_eq!(said.len(), 1, "asked once, let go: {said:?}");
+        let (answered, in_time, after) = &said[0];
+        hold_ended(answered.as_ref().unwrap_err());
+        assert!(*in_time, "answered after its caller's deadline");
+        assert_eq!(*after, before, "nothing journalled");
+        let copied = copies.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(copied, 0, "nothing copied");
+    });
+    blocking(move || drop(h));
+}
+
+/// Review b2-part2b-merge 1: a source that has not learnt its token.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_routed_account_move_whose_hold_ends_is_refused_and_records_nothing() {
+    a_move_whose_hold_ends("ACC-2B-ENDS", false).await;
+}
+
+/// The same of a source that holds its token, whose look read nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_routed_account_move_at_a_source_with_its_token_is_held_before_any_work() {
+    a_move_whose_hold_ends("ACC-2B-ENDS-HELD", true).await;
+}
+
+/// Review b2-part2b-merge 1: let go between an account move's first look and
+/// its close, which the lag gate keeps apart here. A routed one's close is
+/// held to its caller's deadline and refused as a hold that ended, nothing
+/// journalled; one that is not routed is answered by the head, as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_partition_let_go_before_an_account_moves_close_holds_a_routed_close_alone() {
+    use meridian_changes::moves::{points, Settings};
+    let h = Arc::new(blocking(two_databases));
+    let (partition, to) = (partition_of(0, 0), partition_of(1, 0));
+    let account = accounts_in("ACC-2B-CLOSE", &partition, 1, &h.zero.0, h.zero.1.as_ref())
+        .await
+        .remove(0);
+    let lag = std::env::temp_dir().join(unique("lag-2b-close"));
+    blocking(|| {
+        let routed = token_of(&h, &partition);
+        let before = aborts(&h);
+        std::fs::write(&lag, "60000").unwrap();
+        let ask = |addressed: bool| {
+            let (h, lag) = (Arc::clone(&h), lag.clone());
+            let (from, account, to) = (partition.clone(), account.clone(), to.clone());
+            std::thread::spawn(move || {
+                let (bus, book) = &h.zero;
+                let settings = Settings {
+                    switch: std::time::Duration::from_secs(6),
+                    lag_file: Some(lag),
+                    ..Default::default()
+                };
+                let ctx = meridian_bor::decide::Context {
+                    acting_for: PERSON.into(),
+                    message_id: unique("move-close"),
+                    ..Default::default()
+                };
+                let request = meridian_domain::v1::MoveAccountRequest {
+                    account_id: account,
+                    target_partition: to,
+                    reason: "to the other writer group".into(),
+                    idempotency_key: String::new(),
+                };
+                let moved = || {
+                    meridian_bor::moves::move_account_with(
+                        bus,
+                        book.as_ref(),
+                        &ctx,
+                        &request,
+                        &settings,
+                    )
+                    .map_err(|failed| failed.on_the_bus())
+                };
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                match addressed {
+                    true => meridian_bus::read_after::within_deadline(Some(deadline), || {
+                        asked::within(Asked::new("g0", &[routed.routed(&from)]), moved)
+                    }),
+                    false => moved(),
+                }
+            })
+        };
+        let asking = std::sync::Mutex::new(Some((ask(true), ask(false))));
+        // Time for their first looks, at the gate since.
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        let said: Arc<std::sync::Mutex<Vec<_>>> = Default::default();
+        points::arm("book.switch.committed", &partition, {
+            let (h, said, lag) = (Arc::downgrade(&h), Arc::clone(&said), lag.clone());
+            Arc::new(move |_| {
+                std::fs::remove_file(&lag).unwrap();
+                let (addressed, plain) = asking.lock().unwrap().take().expect("once");
+                let first = addressed.join().unwrap();
+                let h = h.upgrade().expect("the test runs");
+                let between = aborts(&h);
+                let second = plain.join().unwrap();
+                said.lock()
+                    .unwrap()
+                    .push((first, between, second, aborts(&h)));
+                Ok(())
+            })
+        });
+        moved_in::moved_counting_opens(&h, &partition, 1);
+        points::disarm("book.switch.committed", &partition);
+        let said = said.lock().unwrap();
+        let (first, between, second, after) = &said[0];
+        let second = second.as_ref().unwrap_err();
+        assert!(second.contains("group does not own it"), "{second}");
+        hold_ended(first.as_ref().unwrap_err());
+        assert_eq!((*between, *after), (before, before), "journalled");
+    });
+    blocking(move || drop(h));
+}
+
 /// The writer whose group's seat another member took: a command routed at
 /// the new token is "not the owner", one routed at its own is refused at
 /// the head as fenced, and both carry its token and the owner's.

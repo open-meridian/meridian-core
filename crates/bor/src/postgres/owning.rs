@@ -68,6 +68,19 @@ impl PostgresStore {
     /// partition its asker's map held the account in: tokens compare within
     /// one item (M2 2.3), and an account that moved is served where it is.
     pub(super) fn routed_here(&self, partition: &str) -> Result<()> {
+        self.answers_routed(partition, false)
+    }
+
+    /// [`Self::routed_here`] for a routed account move's first look, which
+    /// does more than act: `partition`'s head is read too, and one let go
+    /// while the record's row still names this writer is held (M5 5.3, "it
+    /// holds the request"), so nothing is copied, gated or closed under a
+    /// move's let-go. The record not read, it is to be asked again.
+    pub(super) fn first_look(&self, partition: &str) -> Result<()> {
+        self.answers_routed(partition, true)
+    }
+
+    fn answers_routed(&self, partition: &str, looks: bool) -> Result<()> {
         let Some(asked) = asked::now() else {
             return Ok(());
         };
@@ -81,11 +94,18 @@ impl PostgresStore {
             .groups
             .owns(partition)
             .then(|| self.fence.token_of(partition));
-        if finds(&asked, self.groups.mine(), held, routed) == Finds::Holds {
+        let holds = finds(&asked, self.groups.mine(), held, routed) == Finds::Holds;
+        let let_go = looks
+            && self.looks_up_in_record()
+            && self.tip(partition)?.is_some_and(|head| head.let_go);
+        if holds && !let_go {
             return Ok(());
         }
         let row = match self.row_in_record(partition) {
+            // No row of it: the head decides, as before.
+            Ok(None) if holds => return Ok(()),
             Ok(row) => row,
+            Err(unread) if holds => return Err(unread),
             Err(unread) => {
                 let words = format!(
                     "partition {partition} is not held here under the token asked by, and its \
@@ -100,12 +120,15 @@ impl PostgresStore {
                 (routed.generation, routed.epoch) <= (row.token.generation, row.token.epoch)
             });
             let addressed = asked.owner == meridian_bus::routing::writer(self.groups.mine());
-            if known
-                && addressed
-                && (self.mine_to_learn(partition, row)? || self.moving_from_here(partition, row)?)
-            {
-                self.fence.learn(partition, row.token, row.database);
-                return Ok(());
+            if known && addressed {
+                let mine = self.mine_to_learn(partition, row)?;
+                if mine || self.moving_from_here(partition, row)? {
+                    self.fence.learn(partition, row.token, row.database);
+                    return match let_go && !mine {
+                        true => Err(moving_away(partition)),
+                        false => Ok(()),
+                    };
+                }
             }
         }
         let group = row
