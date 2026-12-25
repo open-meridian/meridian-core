@@ -399,6 +399,10 @@ impl Mover {
         let Ok(here) = self.database_named(partition, row.database) else {
             return AsIs::Held;
         };
+        // A split dataset's range the count places in another database has a
+        // way back of its own, said once ([`held::past_the_count`]).
+        let at = (row.writer_group, self.number_of(here) as u32);
+        self.left_where_it_is(partition, at, self.placed(partition));
         if head.token > row.token {
             here.settled(partition);
             return AsIs::PastTheCount;
