@@ -492,6 +492,13 @@ async fn a_read_begun_between_a_partitions_let_go_and_its_open_answers_whole_onc
 /// The same read where the partition does not open: refused once the hold
 /// has run out, naming the partition; and before its caller's deadline,
 /// where that comes first.
+///
+/// The hold bounds the wait, not the read around it: the wait is timed from
+/// its first try's start to its last's (`book.read.again`), with the read of
+/// each database before it slowed, and the answer from the last try's start
+/// (PR CI 51790398317: 5.242 s for the whole call, against the hold's 5 s
+/// and 200 ms). One try more than the hold allows is not caught: it starts
+/// within the same 200 ms.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_read_of_a_partition_that_does_not_open_is_refused_by_the_hold_and_the_deadline() {
     use meridian_bus::read_after::within_deadline;
@@ -501,17 +508,44 @@ async fn a_read_of_a_partition_that_does_not_open_is_refused_by_the_hold_and_the
     let caller = Duration::from_millis(1_500);
     let refused = Arc::new(std::sync::Mutex::new(Vec::new()));
     let (book, said) = (h.zero.1.clone(), refused.clone());
+    // Each try's start, of the read this thread makes.
+    let tries = Arc::new(std::sync::Mutex::new((None, Vec::new())));
+    let tried = tries.clone();
+    points::arm(
+        "book.read.again",
+        "book",
+        Arc::new(move |_: &str| {
+            let mut tried = tried.lock().unwrap();
+            if tried.0 == Some(std::thread::current().id()) {
+                tried.1.push(Instant::now());
+            }
+            Ok(())
+        }),
+    );
+    // What the read does before its wait is no part of the hold.
+    points::arm(
+        "book.read.database",
+        "0",
+        Arc::new(|_: &str| {
+            std::thread::sleep(Duration::from_millis(300));
+            Ok(())
+        }),
+    );
     points::arm(
         "book.switch.between",
         &partition,
         Arc::new(move |_: &str| {
+            tries.lock().unwrap().0 = Some(std::thread::current().id());
             for waits in [None, Some(caller)] {
                 let began = Instant::now();
                 let read = within_deadline(waits.map(|waits| began + waits), || {
                     Store::accounts(book.as_ref())
                 });
-                said.lock().unwrap().push((read, began.elapsed()));
+                let ended = Instant::now();
+                let tries = std::mem::take(&mut tries.lock().unwrap().1);
+                said.lock().unwrap().push((read, began, ended, tries));
             }
+            tries.lock().unwrap().0 = None;
             Ok(())
         }),
     );
@@ -520,22 +554,45 @@ async fn a_read_of_a_partition_that_does_not_open_is_refused_by_the_hold_and_the
         h.mover.run(&partition, 1, &Asked::default())
     });
     points::disarm("book.switch.between", &partition);
+    points::disarm("book.read.database", "0");
+    points::disarm("book.read.again", "book");
     assert!(matches!(moved, Ok(Ended::Moved(_))), "{moved:?}");
     let refused = std::mem::take(&mut *refused.lock().unwrap());
     assert_eq!(refused.len(), 2, "read in the window");
     // Waited for to within its longest pause of the bound, and not past it.
     let pause = Duration::from_millis(200);
-    let bounds = [(hold(), hold() + pause), (caller - ANSWERED_BEFORE, caller)];
-    for ((read, took), (bound, latest)) in refused.into_iter().zip(bounds) {
+    for ((read, began, ended, tries), waits) in refused.into_iter().zip([None, Some(caller)]) {
         assert!(
             matches!(&read, Err(meridian_bor::store::StoreError::Unavailable(why))
                 if why.contains(&partition)),
             "{read:?}"
         );
-        assert!(
-            took + pause >= bound && took < latest,
-            "refused after {took:?}, its bound {bound:?}"
+        let took = ended - began;
+        let (first, last) = (tries[0], tries[tries.len() - 1]);
+        let parts = format!(
+            "refused after {took:?}: {:?} before its first try, {:?} from that to its last \
+             try's start ({} tries), {:?} from there to its answer",
+            first - began,
+            last - first,
+            tries.len(),
+            ended - last
         );
+        match waits {
+            // Its caller's deadline: answered before it, whatever came first.
+            Some(caller) => assert!(
+                took + pause >= caller - ANSWERED_BEFORE && took < caller,
+                "{parts}; its caller waits {caller:?}"
+            ),
+            // The hold: no try begun past it, and the last one answered as a
+            // held act is, in time to reach its caller.
+            None => assert!(
+                took + pause >= hold()
+                    && last - first < hold() + pause
+                    && ended - last < ANSWERED_BEFORE,
+                "{parts}; the hold {:?}",
+                hold()
+            ),
+        }
     }
     blocking(move || drop(h));
 }

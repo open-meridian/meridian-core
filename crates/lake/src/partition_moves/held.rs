@@ -10,7 +10,7 @@
 //! at the store, whose copy and switch are as they were. A move whose
 //! source let the range go already is finished: held there, nothing would
 //! write it.
-// INTERIM(v32): a split dataset's ranges are not moved between databases, so one dataset's halves can't sit in two and a changed count leaves them where they are; a half away from its group's home can't be split again until it is moved by hand to a group of the database it is in; a lake whose split range was moved between databases by an earlier release is not mended by this and still reads wrongly, until v32 item 2's stage 2 reads each key in one database
+// INTERIM(v32): a split dataset's ranges are not moved between databases, so one dataset's halves can't sit in two and a changed count leaves them where they are; the cluster check's second-database class kills no lake database that holds a split's range, as both halves stay in the first; a half away from its group's home can't be split again until it is moved by hand to a group of the database it is in; a lake whose split range was moved between databases by an earlier release is not mended by this and still reads wrongly, until v32 item 2's stage 2 reads each key in one database
 
 use meridian_changes::databases::of_group;
 

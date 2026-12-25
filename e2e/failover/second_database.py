@@ -178,7 +178,17 @@ def written_sql(store):
                 "union all select 'placement|' || partition || '|' || placement_id from book_placement "
                 "where account_id like 'ACC-DRIVE-%'")
     return ("select 'price|' || coalesce(nullif(partition, ''), dataset) || '|' || row_key from lake_row "
-            "where dataset = 'drive-data:drive'")
+            "where dataset in ('drive-data:drive', 'drive-data:unsplit')")
+
+
+def begun_sql(store):
+    """Where each open range of a split begins in a store's database: the
+    sequence its parent closed at, which its head numbers on from
+    (`split_partition`): `sequence|item`. The book splits nothing."""
+    if store == "book":
+        return "select '' where false"
+    return ("select p.closed_at || '|' || c.dataset from lake_partition c join lake_partition p on p.dataset = c.parent "
+            "where c.closed_at is null and p.closed_at is not null")
 
 
 def standby_sql(member):
@@ -353,7 +363,14 @@ def home_of(group, databases):
     return group % max(databases, 1)
 
 
-def away_faults(store, placed, heads):
+def written_there(heads, begun, at, item):
+    """Whether `item` was written in database `at`: its head there is past
+    where it began, a split's range at its parent's close (`begun`,
+    `{d: moved_in_read's of begun_sql}`) and any other at 0."""
+    return heads.get(at, {}).get(item, (0, 0, ""))[0] > (begun or {}).get(at, {}).get(item, 0)
+
+
+def away_faults(store, placed, heads, begun=None):
     """1: no item of the store sits written away from its owner's home.
     `heads` is each database's heads, `{d: heads_read's}`. One that does is
     due to move home: a kill would find its move, and its copy, in the
@@ -363,7 +380,7 @@ def away_faults(store, placed, heads):
     away = [f"{item} (writer group {group}'s, home {home_of(group, len(heads))}) in database {at}"
             for of, item, group, at, _ in placed
             if of == STORES[store]["component"] and item != "control" and at != home_of(group, len(heads))
-            and heads.get(at, {}).get(item, (0, 0, ""))[0] > 0]
+            and written_there(heads, begun, at, item)]
     return [f"wanted every written item of the {store} in its owner's home database, read {named(away)}"] if away else []
 
 
@@ -497,19 +514,39 @@ def commit_faults(cut, past, group_of, takes, read=None):
     return faults
 
 
-def other_faults(item, before, past, heads, group_of, takes, read=None):
+def idle_as_before(before, past, heads, group_of, takes, begun=None):
+    """The items of the database not killed whose seat was taken again and
+    whose head is not at that take, and need not be: never written (its head
+    where it began, `begun` as `written_there` reads it), nothing committed
+    since the kill, and open exactly as before it, the same sequence and the
+    same epoch. A re-take is handed to the seat's other databases, each
+    raised at its own next look (M2 4.6): an idle head there waits for the
+    first to connect, and nothing commits under the old token meanwhile."""
+    idle = []
+    for name, group in sorted(group_of.items()):
+        made = [taken[1] for taken, _ in takes.get(group, [])]
+        now = heads.get(name)
+        if (made and now is not None and now[2] == "open" and now[1] < max(made) and now == before.get(name)
+                and not past.get(name, (0, 0, 0))[2] and not written_there({0: heads}, {0: begun or {}}, 0, name)):
+            idle.append(name)
+    return idle
+
+
+def other_faults(item, before, past, heads, group_of, takes, read=None, begun=None):
     """7: the database not killed goes on. `item` is the driver's there;
     `before` and `heads` its heads before the kill and now, `past` its
     commits since. Each commit is under the token its head had or a take of
     its seat since; where its seat was taken again, its head is at that take
-    or above, and every epoch it admitted reaches it in order."""
-    faults = []
+    or above, and every epoch it admitted reaches it in order. One never
+    written and not written since may stand as it did (`idle_as_before`,
+    `begun` where each split's range there began)."""
+    faults, idle = [], idle_as_before(before, past, heads, group_of, takes, begun)
     if not past.get(item, (0, 0, 0))[2]:
         faults.append(f"wanted the driver's writes to {item} committed there since the kill, read none")
     for name, group in sorted(group_of.items()):
         made = [taken[1] for taken, _ in takes.get(group, [])]
         _, held, state = heads.get(name, (0, 0, "none"))
-        if made and (state != "open" or held < max(made)):
+        if made and (state != "open" or held < max(made)) and name not in idle:
             faults.append(f"wanted {name}'s head there open at its seat's take, epoch {max(made)}, or above, read "
                           f"{state} at epoch {held}")
         _, _, _, epochs = past.get(name, (0, 0, 0, []))
@@ -642,13 +679,13 @@ def timed_out(said, began_ms, ended_ms):
     return late, len(failed) - late
 
 
-def unwritten_away(store, placed, heads):
+def unwritten_away(store, placed, heads, begun=None):
     """The items of the store placed away from their owner's home and never
     written there: not asserted (`away_faults`), so said by name."""
     return [f"{item} (writer group {group}'s, home {home_of(group, len(heads))}) in database {at}"
             for of, item, group, at, _ in placed
             if of == STORES[store]["component"] and item != "control" and at != home_of(group, len(heads))
-            and heads.get(at, {}).get(item, (0, 0, ""))[0] == 0]
+            and not written_there(heads, begun, at, item)]
 
 
 def kept_faults(acked, each, counted_once):
@@ -758,10 +795,11 @@ def holds_work(h, store, since_ms):
         if key in acked:
             written[item] = written.get(item, 0) + 1
     heads = {d: heads_read(h.psql(heads_sql(store), pod=pod))[1] for d, pod in h.store_databases(store)}
-    faults = moving_faults(placed) + away_faults(store, placed, heads)
+    begun = {d: moved_in_read(h.psql(begun_sql(store), pod=pod)) for d, pod in h.store_databases(store)}
+    faults = moving_faults(placed) + away_faults(store, placed, heads, begun)
     faults += work_faults(store, placed, written, rows, seats)
     return {"victim": victim, "placed": placed, "feed": feed, "seats": seats, "identity": identity, "rows": rows,
-            "written": written, "unwritten_away": unwritten_away(store, placed, heads)}, faults
+            "written": written, "unwritten_away": unwritten_away(store, placed, heads, begun)}, faults
 
 
 def killed(h, store, victim, others, served):
@@ -901,7 +939,10 @@ def lose(s, h, store, item):
     name = item[0]
     past, logs = changes_past(h, store, first_heads, first)
     _, now = heads_read(h.psql(heads_sql(store), pod=first))
-    faults = other_faults(name, first_heads, past, now, of_component(was["placed"], store, OTHER), read["takes"], logs)
+    others, begun = of_component(was["placed"], store, OTHER), moved_in_read(h.psql(begun_sql(store), pod=first))
+    print(f"    {what} first database: items never written, their heads as before the kill and not at their seat's "
+          f"take: {named(idle_as_before(first_heads, past, now, others, read['takes'], begun), len(others))}", flush=True)
+    faults = other_faults(name, first_heads, past, now, others, read["takes"], logs, begun)
     faults += pause_said(s, h, what, store, item, began_ms, ended_ms)
     s.check(not faults, f"{what} first database, not killed, goes on ({said_by(faults)})")
 

@@ -650,3 +650,6 @@ fn a_writer_refused_at_its_raise_goes_on_once_the_head_is_right() {
         (45, 39)
     );
 }
+
+#[path = "identity/other_databases.rs"]
+mod other_databases;

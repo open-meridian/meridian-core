@@ -379,6 +379,9 @@ impl Spread {
     /// behind, and the primary answers a read its replica refuses.
     fn open_again(&self, crossed: &[String]) -> Result<Found> {
         let opened = crate::moves::holding(crate::moves::hold_now(), || {
+            // A test times the wait here: each try's start.
+            meridian_changes::moves::points::reached("book.read.again", "book")
+                .map_err(StoreError::Unavailable)?;
             let found = self.found_again(crossed).map_err(|failed| {
                 StoreError::Unavailable(format!(
                     "partition {} moved, or was taken over, while every account was read, and \
