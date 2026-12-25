@@ -15,12 +15,23 @@ use crate::store::{Expiring, Mark, Result, Store, StoreError};
 pub(super) type Found = BTreeMap<String, u32>;
 
 /// The orders due to expire in the partitions of `share` that stand open in
-/// `store` as they were routed, and in words the partitions that do not.
-fn due_in(store: &PostgresStore, mut share: Share, now_ns: i64) -> Result<Expiring> {
+/// `store`, database `d`, as they were routed, and in words the partitions
+/// that do not.
+fn due_in(d: usize, store: &PostgresStore, mut share: Share, now_ns: i64) -> Result<Expiring> {
+    // A test moves an account between one database's answer and another's
+    // read.
+    let reached = |point: &str| {
+        meridian_changes::moves::points::reached(point, &d.to_string())
+            .map_err(StoreError::Unavailable)
+    };
+    reached("book.expiring.asked")?;
     let mut left = Vec::new();
     loop {
         match answering_for(&share, || store.expiring(now_ns))? {
-            Answered::Whole(due) => return Ok(Expiring { left, ..due }),
+            Answered::Whole(due) => {
+                reached("book.expiring.answered")?;
+                return Ok(Expiring { left, ..due });
+            }
             // Fewer each time: what it crossed is not asked for again.
             Answered::Crossed(crossed) => {
                 share.partitions.retain(|held| !crossed.contains(held));
@@ -249,7 +260,7 @@ impl Spread {
                 ..Default::default()
             };
             let asked = Arc::clone(store);
-            (store.asks(), move || (d, due_in(&asked, share, now_ns)))
+            (store.asks(), move || (d, due_in(d, &asked, share, now_ns)))
         });
         let mut out = Expiring::default();
         let mut silent: BTreeMap<usize, String> = (0..self.stores.len())
