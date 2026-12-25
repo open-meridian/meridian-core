@@ -322,6 +322,13 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("../migrations/0047_ownership_split.sql"),
         then: None,
     },
+    // An item's last switch, read by the item (M2 4.2 step 5; rows PR 1c).
+    Migration {
+        version: 48,
+        name: "ownership_last_switch",
+        sql: include_str!("../migrations/0048_ownership_last_switch.sql"),
+        then: None,
+    },
 ];
 
 /// Migration 35 (decision 47, decisions/031): each user group and account

@@ -55,6 +55,7 @@ pub mod groups;
 #[cfg(test)]
 mod heads_written;
 pub mod integrity;
+pub mod last_switch;
 pub mod members;
 pub mod moves;
 pub mod reach;

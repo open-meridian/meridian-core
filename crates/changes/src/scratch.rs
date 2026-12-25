@@ -144,6 +144,10 @@ pub const OWNERSHIP_RECORD: &[(i64, &str)] = &[
         47,
         include_str!("../../config/migrations/0047_ownership_split.sql"),
     ),
+    (
+        48,
+        include_str!("../../config/migrations/0048_ownership_last_switch.sql"),
+    ),
 ];
 
 /// The record's two reads of an item as they stand before configuration

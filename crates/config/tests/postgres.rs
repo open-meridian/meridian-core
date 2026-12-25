@@ -4118,6 +4118,8 @@ mod identity;
 mod closed_sequence;
 #[path = "postgres/item_tokens.rs"]
 mod item_tokens;
+#[path = "postgres/last_switch.rs"]
+mod last_switch;
 #[path = "postgres/ownership.rs"]
 mod ownership;
 #[path = "postgres/raise.rs"]
