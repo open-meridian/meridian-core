@@ -4,14 +4,36 @@
 //! read, by the head in the same snapshot as its rows.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use super::{split_cursor, Filled, Spread};
 use crate::postgres::{answering_for, Answered, PostgresStore, Routed, Share};
-use crate::store::{Result, Store, StoreError};
+use crate::store::{Expiring, Result, Store, StoreError};
 
 /// Partitions a read found by the heads after its map sent it wrong, each
 /// with the database it was found in.
 pub(super) type Found = BTreeMap<String, u32>;
+
+/// The orders due to expire in the partitions of `share` that stand open in
+/// `store` as they were routed, and the partitions that do not.
+fn due_in(
+    store: &PostgresStore,
+    mut share: Share,
+    now_ns: i64,
+) -> Result<(Vec<(String, String)>, Vec<String>)> {
+    let mut left = Vec::new();
+    loop {
+        match answering_for(&share, || store.expiring(now_ns))? {
+            Answered::Whole(due) => return Ok((due.orders, left)),
+            // Fewer each time: what it crossed is not asked for again.
+            Answered::Crossed(crossed) => {
+                share.partitions.retain(|held| !crossed.contains(held));
+                share.routed.retain(|held, _| !crossed.contains(held));
+                left.extend(crossed);
+            }
+        }
+    }
+}
 
 impl Spread {
     /// Each database's partitions, those it writes: each partition at the
@@ -55,12 +77,7 @@ impl Spread {
             return Ok(shares);
         }
         for share in &mut shares {
-            share.routed = share
-                .partitions
-                .iter()
-                .filter(|partition| *partition != crate::store::CONTROL_PARTITION)
-                .map(|partition| (partition.clone(), self.routed(partition, found)))
-                .collect();
+            share.routed = self.routed_of(&share.partitions, found);
         }
         for (d, store) in self.stores.iter().enumerate() {
             // By the database that writes each named partition.
@@ -92,6 +109,15 @@ impl Spread {
         Ok(shares)
     }
 
+    /// [`Self::routed`] for each of `partitions` but `control`.
+    fn routed_of(&self, partitions: &[String], found: &Found) -> BTreeMap<String, Routed> {
+        partitions
+            .iter()
+            .filter(|partition| *partition != crate::store::CONTROL_PARTITION)
+            .map(|partition| (partition.clone(), self.routed(partition, found)))
+            .collect()
+    }
+
     /// What `partition`'s head must stand at where this member's map, or
     /// `found`, sends a read of it (M2 section 5, rule 2).
     fn routed(&self, partition: &str, found: &Found) -> Routed {
@@ -121,6 +147,50 @@ impl Spread {
             }
             Ok(Answered::Whole(parts))
         })
+    }
+
+    /// The orders due to expire in every database that answers
+    /// ([`Store::expiring`]). No look between the databases: an account
+    /// between its close and its open is another look's to find, and one
+    /// found where a move left it is decided where it is now.
+    pub(super) fn expiring_in_each(&self, now_ns: i64) -> Result<Expiring> {
+        if self.stores.len() == 1 {
+            return self.home().expiring(now_ns);
+        }
+        let written = self.written(&Found::new());
+        let looks = self.stores.iter().zip(written).enumerate();
+        let looks = looks.map(|(d, (store, partitions))| {
+            let share = Share {
+                routed: self.routed_of(&partitions, &Found::new()),
+                partitions,
+                ..Default::default()
+            };
+            let asked = Arc::clone(store);
+            (store.asks(), move || (d, due_in(&asked, share, now_ns)))
+        });
+        let mut out = Expiring::default();
+        let mut silent: BTreeMap<usize, String> = (0..self.stores.len())
+            .map(|d| (d, "it did not answer in time".to_string()))
+            .collect();
+        for (d, answer) in meridian_changes::as_read::each_in_time(looks).flatten() {
+            match answer {
+                Ok((orders, crossed)) => {
+                    silent.remove(&d);
+                    out.orders.extend(orders);
+                    out.left.extend(crossed.into_iter().map(|partition| {
+                        format!(
+                            "partition {partition}, moved or taken over since this member's map"
+                        )
+                    }));
+                }
+                Err(failed) => {
+                    silent.insert(d, failed.to_string());
+                }
+            }
+        }
+        let unread = |(d, why)| format!("the book's database {d}: {why}");
+        out.left.extend(silent.into_iter().map(unread));
+        Ok(out)
     }
 
     /// `read` made of every database's share, whole or not at all (M2

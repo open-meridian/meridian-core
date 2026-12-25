@@ -1454,7 +1454,7 @@ async fn instructions_stand_in_their_partitions_and_a_day_order_comes_due() {
     )
     .await
     .unwrap();
-    let due = |at: i64| blocking(|| store.expiring(at).unwrap());
+    let due = |at: i64| blocking(|| store.expiring(at).unwrap().orders);
     let now = meridian_clock::Clock::now_ns(&meridian_clock::SystemClock);
     assert!(!due(now).iter().any(|(_, id)| *id == order.order_id));
     let later = now + 2 * 86_400 * 1_000_000_000;

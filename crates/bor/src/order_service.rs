@@ -1607,18 +1607,21 @@ fn execution_owners(
 
 /// The book's own expiry (W11.13, row i4): every order whose time in force
 /// ended by the deployment's clock, each in its own entry, actor the
-/// system. Says how many it acted on.
+/// system. Says how many it acted on. What of the book was not read, and an
+/// order whose act failed, keep no other back: named in the log, and due
+/// still at the next pass.
 pub fn expire_due(bus: &Bus, store: &Arc<dyn Store>) -> Result<usize, String> {
     let now = bus.clock().now_ns();
     let due = store.expiring(now).map_err(|failed| failed.to_string())?;
-    let mut acted = 0;
-    for (account, order_id) in due {
+    let (mut acted, mut left) = (0, due.left);
+    for (account, order_id) in due.orders {
         let ctx = Context {
             instance_id: bus.instance_id().to_string(),
             event_time_ns: now,
             received_at_ns: now,
             committed_at_ns: now,
             // Never recorded as none because its read failed.
+            // INTERIM(v32): the control head is read in database 0 for each order, so while that database is silent no order past its expiry is expired, in a healthy database too, until v32's B2 decides it on the sequence held in memory within its bound (M2 section 5 rule 5)
             control_sequence: store
                 .control_head()
                 .map_err(|failed| failed.to_string())?
@@ -1644,8 +1647,12 @@ pub fn expire_due(bus: &Bus, store: &Arc<dyn Store>) -> Result<usize, String> {
             Err(StoreError::Invalid(said)) if said == NOTHING_DUE => {}
             // Another writer group's account (step 3d): its own writer does it.
             Err(StoreError::NotOwned { .. }) => {}
-            Err(failed) => return Err(failed.to_string()),
+            Err(failed) => left.push(format!("order {order_id} of account {account}: {failed}")),
         }
+    }
+    if !left.is_empty() {
+        let left = left.join("; ");
+        tracing::warn!(left, "orders due to expire may be left to the next pass");
     }
     Ok(acted)
 }

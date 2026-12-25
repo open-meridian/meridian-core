@@ -160,7 +160,14 @@ fn every_read() -> Vec<EveryRead> {
             Ok(b.accounts_holding("INS-AAPL")?.len())
         }),
         ("instruments_held", |b| Ok(b.instruments_held()?.len())),
-        ("expiring", |b| Ok(b.expiring(i64::MAX)?.len())),
+        // What it did not read it names beside the rest.
+        ("expiring", |b| {
+            let due = b.expiring(i64::MAX)?;
+            match due.left.is_empty() {
+                true => Ok(due.orders.len()),
+                false => Err(StoreError::Unavailable(due.left.join("; "))),
+            }
+        }),
         ("blocks_naming", |b| Ok(b.blocks_naming("ORD-1")?.len())),
         ("live_order_instruments", |b| {
             Ok(b.live_order_instruments()?.len())

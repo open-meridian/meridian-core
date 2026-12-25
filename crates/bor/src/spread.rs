@@ -1322,13 +1322,12 @@ impl Store for Spread {
         })
     }
 
-    fn expiring(&self, now_ns: i64) -> Result<Vec<(String, String)>> {
-        // INTERIM(v32): the pass reads every database, and the control head in database 0, so while one is silent it fails and an order past its expiry stays working in the book, in a healthy database too, until rows PR 1b
-        Ok(self
-            .each_written(|store| store.expiring(now_ns))?
-            .into_iter()
-            .flatten()
-            .collect())
+    /// Every database asked at once for its share, each within its bound
+    /// and for itself: one that does not answer, and a partition moved or
+    /// taken over since this member's map, are left and named, and the
+    /// others' orders are given.
+    fn expiring(&self, now_ns: i64) -> Result<crate::store::Expiring> {
+        self.expiring_in_each(now_ns)
     }
 
     fn bookings(

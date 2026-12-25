@@ -371,7 +371,7 @@ impl Store for ReaderStore {
         self.now().instructions(read)
     }
 
-    fn expiring(&self, now_ns: i64) -> Result<Vec<(String, String)>> {
+    fn expiring(&self, now_ns: i64) -> Result<crate::store::Expiring> {
         self.now().expiring(now_ns)
     }
 

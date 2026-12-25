@@ -540,6 +540,17 @@ impl InReach {
     }
 }
 
+/// The orders due to expire where the book answered: each is decided again
+/// under its account's lock, so what did not answer keeps none back.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Expiring {
+    /// Each order's account and its ID.
+    pub orders: Vec<(String, String)>,
+    /// What was not read, and why, in words: its orders are found by the
+    /// next look that reads it.
+    pub left: Vec<String>,
+}
+
 /// Whose accounts a read answers for (W4.11).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Scope {
@@ -1193,8 +1204,9 @@ pub trait Store: Send + Sync {
     ) -> Result<Page<meridian_domain::v1::TradingInstruction>>;
 
     /// Each live order whose own time in force ended at or before `now_ns`
-    /// and is not yet ending, with its account (W11.13).
-    fn expiring(&self, now_ns: i64) -> Result<Vec<(String, String)>>;
+    /// and is not yet ending, with its account (W11.13), and what of the
+    /// book was not read for them.
+    fn expiring(&self, now_ns: i64) -> Result<Expiring>;
 
     // ── Booking (W11.26 to W11.37, contract v24) ──
 

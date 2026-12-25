@@ -1024,3 +1024,31 @@ async fn an_expiry_is_never_recorded_as_decided_before_any_instruction() {
     let journal = w.store.journal(ACC).unwrap();
     assert_eq!(journal.last().unwrap().meta.control_sequence, head);
 }
+
+/// An order whose act fails keeps no other back: the rest expire, and it is
+/// expired by the next pass.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expiry_that_fails_for_one_account_goes_on_to_the_others() {
+    const OTHER: &str = "ACC-OTHER";
+    let w = wired();
+    let mut orders = Vec::new();
+    for account in [ACC, OTHER] {
+        waits(&w, account, false).await;
+        let mut order = buy("10");
+        order.account_id = account.into();
+        orders.push(propose(&w, &order).await.unwrap().order_id);
+    }
+    w.clock.advance(12 * 3_600 * 1_000_000_000);
+    let store: Arc<dyn Store> = w.store.clone();
+    let pass = || tokio::task::block_in_place(|| expire_due(&w.bus, &store));
+    let due = store.expiring(w.bus.clock().now_ns()).unwrap().orders;
+    assert_eq!(due.len(), 2, "{due:?}");
+    w.store.unreadable(Some(&due[0].0));
+    let passed = pass();
+    w.store.unreadable(None);
+    assert_eq!(passed, Ok(1));
+    let expired = |id: &str| state(&order_now(&w, id)) == OrderState::Expired;
+    assert_eq!((expired(&due[0].1), expired(&due[1].1)), (false, true));
+    assert_eq!(pass(), Ok(1));
+    assert!(orders.iter().all(|id| expired(id)));
+}

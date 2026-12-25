@@ -11,6 +11,8 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
+#[path = "silent/expiry.rs"]
+mod expiry;
 #[path = "silent/owners.rs"]
 mod owners;
 #[path = "silent/places.rs"]

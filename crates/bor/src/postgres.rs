@@ -4563,9 +4563,9 @@ impl Store for PostgresStore {
         })
     }
 
-    fn expiring(&self, now_ns: i64) -> Result<Vec<(String, String)>> {
+    fn expiring(&self, now_ns: i64) -> Result<crate::store::Expiring> {
         self.reading(|tx| {
-            Ok(tx
+            let orders = tx
                 .query(
                     &format!(
                         "SELECT account_id, order_id FROM book_order
@@ -4586,7 +4586,11 @@ impl Store for PostgresStore {
                 .map_err(unavailable)?
                 .into_iter()
                 .map(|row| (row.get(0), row.get(1)))
-                .collect())
+                .collect();
+            Ok(crate::store::Expiring {
+                orders,
+                left: Vec::new(),
+            })
         })
     }
 

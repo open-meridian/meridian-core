@@ -604,7 +604,7 @@ impl Store for Writer {
         self.inner.instructions(read)
     }
 
-    fn expiring(&self, now_ns: i64) -> Result<Vec<(String, String)>> {
+    fn expiring(&self, now_ns: i64) -> Result<crate::store::Expiring> {
         self.inner.expiring(now_ns)
     }
 
