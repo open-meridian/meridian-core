@@ -44,8 +44,14 @@ fn write(store: &PostgresStore) -> Result<(), StoreError> {
 
 /// A store whose writer took its seat at (1, 41), wrote under it, and
 /// settled its look.
+///
+/// A pool of one: one that may grow opens a connection of its own as the
+/// first is taken, and one opened after a test's failover sights the new
+/// identity, so the store looks before the commit the test means to refuse.
 fn seated() -> (Scratch, PostgresStore, postgres::Client) {
-    let (url, store) = isolated();
+    let (url, migrated) = isolated();
+    drop(migrated);
+    let store = PostgresStore::connect(&url, 1).unwrap();
     assert_eq!(store.take_over(&handed(41)).unwrap(), 41);
     write(&store).unwrap();
     store.follow_timeline().unwrap();
