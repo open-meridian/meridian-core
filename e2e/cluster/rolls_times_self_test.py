@@ -302,6 +302,9 @@ def a_held_stores_takes_rest_on_the_products_promises(holds):
         why, _ = judged(times, {119: timeline, 120: record(b, 60)}, lasts=None)
         holds(any("epoch 120" in line and "gave no duration (leaseDurationSeconds)" in line for line in why), True,
               f"planted: a take's record on a Lease that gives no duration is a fault, {said} ({why})")
+        why, _ = judged(times, {119: timeline, 120: f"{b}|{free[0]}"})
+        holds(any("epoch 120" in line and "its record carries no time" in line for line in why), True,
+              f"planted: a take's record that carries no time is a fault, the broker seen rolled, {said} ({why})")
         why, notes = judged(times, {119: timeline, 120: record(b, 60), 121: record(b, 61)})
         holds(why, False, f"two records by one member on one rise of the Lease's count, {said} ({why})")
         holds(any("rose by 1 in the rollback, 1 of them recorded" in line and "1 raise(s) more by a member" in line
