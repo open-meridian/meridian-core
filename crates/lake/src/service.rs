@@ -4983,12 +4983,7 @@ impl Lake {
         let (Some(placed), Some(rows)) = (placed, page_rows) else {
             return Err("the rows this page would answer are no longer kept; read it again".into());
         };
-        // A test records a row here, its answer's rows chosen.
-        if cfg!(debug_assertions) {
-            for dataset in rows.iter().map(Observation::dataset) {
-                meridian_changes::moves::points::reached("lake.read.chosen", dataset)?;
-            }
-        }
+        crate::pages::chosen(rows.iter().map(Observation::dataset))?;
         // Where the store that answered was, before it did.
         crate::reader::answered(&mut marks.heads);
         let mut answered = read::Answered {
@@ -6106,6 +6101,7 @@ impl Lake {
                 }
             }
         }
+        crate::pages::chosen(own.iter().map(String::as_str))?;
         crate::reader::answered(&mut heads);
         Ok(ListTradesReply {
             trades: latest.into_values().collect(),
@@ -6225,6 +6221,7 @@ impl Lake {
                 asks_source: false,
             },
         )?;
+        crate::pages::chosen(readable.iter().map(String::as_str))?;
         crate::reader::answered(&mut heads);
         let readable: BTreeSet<String> = readable.into_iter().collect();
         Ok(ListOutcomesReply {

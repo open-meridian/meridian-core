@@ -496,3 +496,82 @@ async fn a_reader_answering_from_the_primary_unwaited_says_the_primarys_position
     assert_eq!(past.rows.len(), 1);
     assert_eq!(answered_at(&past), ahead, "the primary's, which answered");
 }
+
+/// `then` run once, on this thread, as an answer of `dataset` made on it has
+/// its rows and is not given yet; and `read` meanwhile.
+fn as_its_rows_are_chosen<T>(
+    dataset: &str,
+    then: impl Fn() + Send + Sync + 'static,
+    read: impl FnOnce() -> T,
+) -> T {
+    use meridian_changes::moves::points;
+    let (mine, once) = (std::thread::current().id(), std::sync::Once::new());
+    let arrived = move |_: &str| {
+        if std::thread::current().id() == mine {
+            once.call_once(&then);
+        }
+        Ok(())
+    };
+    points::arm("lake.read.chosen", dataset, Arc::new(arrived));
+    let answer = read();
+    points::disarm("lake.read.chosen", dataset);
+    answer
+}
+
+/// An outcome recorded between a list's heads and its answer is past the
+/// mark the list is answered at: the next catch-up is given it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_outcome_recorded_as_outcomes_are_listed_is_given_by_the_next_catch_up() {
+    use meridian_domain::v1::{OutcomeDetermination as D, OutcomeStage as S};
+    let h = Arc::new(harness());
+    h.lake.configured(&outcomes_configuration());
+    record_outcomes(&h, vec![outcome(NOW, S::Determined, D::Pays, "1.00")]).unwrap();
+    h.clock.advance(1_000);
+    let writer = h.clone();
+    let recorded = move || {
+        record_outcomes(&writer, vec![outcome(NOW, S::Final, D::Pays, "1.00")]).unwrap();
+    };
+    let first = as_its_rows_are_chosen("kalshi-1:outcomes", recorded, || {
+        read_outcomes(&h, "reporting-1", 0, None).unwrap()
+    });
+    assert_eq!(stages(&first), [(S::Determined as i32, 1)]);
+    h.clock.advance(1_000);
+    let next = read_outcomes(&h, "reporting-1", 0, first.watermark).unwrap();
+    assert_eq!(stages(&next), [(S::Final as i32, 2)], "never given");
+}
+
+/// The same of a data plugin's own last trades.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trade_recorded_as_a_plugin_reads_its_last_is_given_by_the_next_catch_up() {
+    let h = Arc::new(harness());
+    h.lake.configured(&live_configuration());
+    let sold = |key: &str, at| Observation::Trade(Box::new(trade(key, NOW + at, "62000")));
+    record_rows(&h, "trades", vec![sold("t1", 1_000)]).unwrap();
+    h.clock.advance(3_000);
+    let (writer, later) = (h.clone(), sold("t2", 2_000));
+    let recorded = move || {
+        record_rows(&writer, "trades", vec![later.clone()]).unwrap();
+    };
+    let asked = meridian_domain::v1::ListTradesRequest {
+        subjects: vec![SubjectRef {
+            entity_id: BTC.into(),
+            ..Default::default()
+        }],
+        latest_recorded: true,
+        ..Default::default()
+    };
+    let own = as_its_rows_are_chosen("coinbase-1:live", recorded, || {
+        let plugin = envelope("coinbase-1", true, "");
+        tokio::task::block_in_place(|| h.lake.latest_recorded(&asked, &plugin)).unwrap()
+    });
+    let key = |trade: &meridian_domain::v1::Trade| trade.meta.as_ref().unwrap().row_key.clone();
+    assert_eq!(own.trades.iter().map(key).collect::<Vec<_>>(), ["t1"]);
+    h.clock.advance(1_000);
+    let next = live_read(&h, DataType::Trade, (0, 0), 0, own.watermark).unwrap();
+    let given: Vec<String> = next
+        .rows
+        .iter()
+        .map(|row| row.meta().row_key.clone())
+        .collect();
+    assert_eq!(given, ["t2"], "never given");
+}

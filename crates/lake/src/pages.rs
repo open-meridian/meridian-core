@@ -142,6 +142,16 @@ pub fn marked(
     of
 }
 
+/// An answer's rows are chosen, of `datasets`: a test records one more here.
+pub fn chosen<'a>(datasets: impl IntoIterator<Item = &'a str>) -> Result<(), String> {
+    if cfg!(debug_assertions) {
+        for dataset in datasets {
+            meridian_changes::moves::points::reached("lake.read.chosen", dataset)?;
+        }
+    }
+    Ok(())
+}
+
 impl Marks {
     pub fn before(store: &dyn crate::store::Store, of: Vec<String>) -> Marks {
         let (heads, unread) = store.heads_apart(&of);
