@@ -932,6 +932,7 @@ impl Spread {
                         let _ = self.owner_map(open, datasets, true);
                     }
                     // Lowered past its group, asking again does not help.
+                    // INTERIM(v32): past a lowered count of writer groups, in a lake of several databases, a range that the group the count places it in has written is refused to every read until the count is raised again, its head above the token of the record's row for it; ended by rows part 6, a lowering refused while a going group holds an item (M2 4.3 step 8)
                     return Err(match routed.past_the_count {
                         Some(words) => StoreError::Unavailable(words),
                         None => crossed,

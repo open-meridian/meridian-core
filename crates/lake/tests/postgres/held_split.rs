@@ -427,10 +427,11 @@ fn a_raised_database_count_leaves_a_split_dataset_which_moves_by_hand_to_split_a
 
 /// Groups lowered 3 to 2 before the going group's halves are moved: their
 /// writes are taken by the group the count places them in (Addition 3; DL
-/// 2026-12-24 22:37, 3), which `holds` an item of its own or none; their
-/// reads are refused where it holds none, and a move of either whatever it
-/// holds, naming why and the way back; the count raised to 3 again, both are written and read
-/// rightly, and moved and lowered as the words say.
+/// 2026-12-24 22:37, 3), which `holds` an item of its own or none. Their
+/// heads are then above the token the record routes a read by, so a read of
+/// either is refused, as a move of it is, naming why and the way back (DL
+/// 2026-12-24 23:16, 1); the count raised to 3 again, both are written and
+/// read rightly, and moved and lowered as the words say.
 fn lowered(tag: &str, holds: bool) {
     clocked();
     let urls = databases(2);
@@ -480,14 +481,10 @@ fn lowered(tag: &str, holds: bool) {
             assert_eq!((done.recorded, done.restated), (1, 1), "start {start}");
         }
         for member in &members {
-            for (subject, keys) in split.subjects.iter().zip(&split.keys) {
-                match latest_keys(&member.lake, &split.dataset, subject) {
-                    Err(refused) if !holds => says(&refused.to_string(), &way_back),
-                    read => assert!(
-                        holds && read.as_ref().is_ok_and(|read| read == keys),
-                        "start {start}: {read:?}, not {keys:?}"
-                    ),
-                }
+            for subject in &split.subjects {
+                let read = latest_keys(&member.lake, &split.dataset, subject);
+                let refused = read.expect_err("read under a token it was not routed by");
+                says(&refused.to_string(), &way_back);
             }
         }
         split.stands_in(&urls, &record, (2, 0));
@@ -508,7 +505,7 @@ fn lowered(tag: &str, holds: bool) {
 }
 
 #[test]
-fn a_half_past_a_lowered_count_is_written_and_read_by_the_group_it_places_it_in() {
+fn a_half_past_a_lowered_count_is_written_by_its_placed_group_and_read_once_it_is_raised() {
     lowered("lake-heldwrite", true);
 }
 
