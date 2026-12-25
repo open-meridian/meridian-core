@@ -11,6 +11,9 @@
 --   passes over is the item's own changes since that switch, never the
 --   feed's.
 --
+-- Any seat holder's login can read any store's item's last switch by it,
+-- which is placement only.
+--
 -- Same rules as 0046's and 0047's: SECURITY DEFINER, search path pinned to
 -- this schema with pg_temp last, REVOKE FROM PUBLIC; each serving migrate's
 -- narrowing grants EXECUTE to the seat holders' logins, which hold no right

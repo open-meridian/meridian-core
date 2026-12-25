@@ -242,10 +242,29 @@ fn not_finished_where_the_copy_is_not_whole() {
     made.stays_held("is not let go and whole");
 }
 
-/// 3: open in two other databases, each whole at the close.
+/// 3: open in two other databases, each whole at the close: finished from
+/// the one the record says its last move came from, and the other judged by
+/// the sweep after, as an earlier move's.
+#[test]
+fn finished_from_its_source_where_two_other_databases_hold_it_open() {
+    let made = beside("lake-beside-3-known");
+    made.also_in_the_third();
+    made.set(
+        1,
+        "state = 'open', writer_group = 1, generation = 1, epoch = 1",
+    );
+    made.mover("lake-0-next").finish_or_undo();
+    made.finished(&now(&made.record, &made.range));
+    made.mover("lake-0-later").finish_or_undo();
+    let state = |d: usize| made.rows()[d].clone().expect("a row").3;
+    assert_eq!((state(0).as_str(), state(1).as_str()), ("open", "let-go"));
+}
+
+/// The same where the record does not say which: a seed raised its row since.
 #[test]
 fn not_finished_where_two_other_databases_hold_it_open() {
     let made = beside("lake-beside-3");
+    in_record(&made, "epoch = epoch + 1");
     made.also_in_the_third();
     made.set(
         1,
@@ -308,41 +327,103 @@ fn not_finished_where_the_record_does_not_answer_the_items_own_epoch() {
     made.stays_held("configuration migration 0046");
 }
 
-/// 5: a third database that does not answer, once the sweep has listed the
-/// ranges.
+/// `made`'s database `d` silent from the sweep's listing of the ranges on,
+/// for one sweep.
+fn swept_with_silent(made: &Beside, d: usize) {
+    let url = made.urls[d].to_string();
+    once_at("lake.owed.asked", &made.range, move || {
+        session(&url)
+            .batch_execute("ALTER TABLE lake_partition RENAME TO lake_partition_away")
+            .unwrap();
+    });
+    made.mover("lake-0-next").finish_or_undo();
+    session(&made.urls[d])
+        .batch_execute("ALTER TABLE lake_partition_away RENAME TO lake_partition")
+        .unwrap();
+}
+
+fn swept_with_the_third_silent(made: &Beside) {
+    swept_with_silent(made, 1);
+}
+
+/// 7: a third database that holds it past the close and answers late, within
+/// the time it has, once the others have: not opened, whether the source is
+/// back open or not.
+#[test]
+fn not_opened_where_a_third_database_past_the_close_answers_late() {
+    for back_open in [true, false] {
+        let made = beside("lake-beside-7-late");
+        if !back_open {
+            made.set(2, "state = 'let-go', writer_group = 0");
+        }
+        made.also_in_the_third();
+        made.set(1, "head = head + 1");
+        let before = made.rows();
+        let url = made.urls[1].to_string();
+        once_at("lake.owed.asked", &made.range, move || {
+            let mut client = session(&url);
+            client
+                .batch_execute("BEGIN; LOCK TABLE lake_partition IN ACCESS EXCLUSIVE MODE")
+                .unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(350));
+                drop(client);
+            });
+        });
+        made.mover("lake-0-next").finish_or_undo();
+        assert_eq!(made.rows(), before, "a row changed");
+        let words = made.said();
+        for said in [
+            "lake database 1 holds it through",
+            "no command settles this yet",
+        ] {
+            assert!(words.contains(said), "{said} not said: {words}");
+        }
+    }
+}
+
+/// 5: the source does not answer.
 #[test]
 fn not_finished_where_a_database_does_not_answer() {
     let made = beside("lake-beside-5");
     let before = made.rows();
-    let url = made.urls[1].to_string();
-    once_at("lake.owed.asked", &made.range, move || {
-        session(&url)
-            .batch_execute("ALTER TABLE lake_partition RENAME TO lake_partition_away")
-            .unwrap();
-    });
-    made.mover("lake-0-next").finish_or_undo();
-    session(&made.urls[1])
-        .batch_execute("ALTER TABLE lake_partition_away RENAME TO lake_partition")
-        .unwrap();
+    swept_with_silent(&made, 2);
     assert_eq!(made.rows(), before, "a row changed");
     let words = made.said();
-    assert!(words.contains("lake database 1 did not answer"), "{words}");
-    assert_eq!(made.zeros[2].item_served(&made.range), Err(words));
+    assert!(words.contains("lake database 2 did not answer"), "{words}");
 }
 
-/// `made`'s database 1 silent from the sweep's listing of the ranges on,
-/// for one sweep.
-fn swept_with_the_third_silent(made: &Beside) {
-    let url = made.urls[1].to_string();
-    once_at("lake.owed.asked", &made.range, move || {
-        session(&url)
-            .batch_execute("ALTER TABLE lake_partition RENAME TO lake_partition_away")
-            .unwrap();
-    });
-    made.mover("lake-0-next").finish_or_undo();
-    session(&made.urls[1])
-        .batch_execute("ALTER TABLE lake_partition_away RENAME TO lake_partition")
-        .unwrap();
+/// 5: a third database does not answer, and has nothing to do with the move.
+#[test]
+fn finished_where_a_third_database_does_not_answer() {
+    let made = beside("lake-beside-5-third");
+    swept_with_the_third_silent(&made);
+    made.finished(&now(&made.record, &made.range));
+}
+
+/// The copy whose source kept its let-go, a third database silent: opened.
+#[test]
+fn a_copy_is_opened_where_a_third_database_does_not_answer() {
+    let made = beside("lake-beside-none-third");
+    made.set(2, "state = 'let-go', writer_group = 0");
+    swept_with_the_third_silent(&made);
+    made.finished(&now(&made.record, &made.range));
+}
+
+/// 7: the source itself written on since it came back open, a third database
+/// silent: found, and nothing opened over it.
+#[test]
+fn not_finished_where_the_source_was_written_on_beside_a_silent_database() {
+    let made = beside("lake-beside-7-source");
+    made.set(2, "head = head + 1");
+    let before = made.rows();
+    swept_with_the_third_silent(&made);
+    assert_eq!(made.rows(), before, "a row changed");
+    let words = made.said();
+    assert!(
+        words.contains("lake database 2 holds it through"),
+        "{words}"
+    );
 }
 
 /// The copy again rests on every database too, and names the silent one.

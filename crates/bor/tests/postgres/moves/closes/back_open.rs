@@ -243,12 +243,33 @@ fn not_finished_where_the_copy_is_not_known_whole() {
     moved.stays_held("is not let go and whole");
 }
 
-/// 3: open in two other databases, each whole at the close.
+/// 3: open in two other databases, each whole at the close: finished from
+/// the one the record says its last move came from, and the other judged by
+/// the sweep after, as an earlier move's.
+#[test]
+fn finished_from_its_source_where_two_other_databases_hold_it_open() {
+    let moved = beside(moved_across("bor_beside_3_known", 3));
+    moved.also_let_go_in(2);
+    moved.set(2, "state = 'open', generation = 1, epoch = 1");
+    moved.sweep("bor-0-next");
+    assert_eq!(
+        head(&moved.urls[2], &moved.partition).3,
+        "open",
+        "judged first"
+    );
+    moved.is_finished();
+    moved.sweep("bor-0-later");
+    assert_eq!(head(&moved.urls[2], &moved.partition).3, "let-go");
+    assert_eq!(head(&moved.urls[1], &moved.partition).3, "open");
+}
+
+/// The same where the record does not say which: a seed raised its row since.
 #[test]
 fn not_finished_where_two_other_databases_hold_it_open() {
     let moved = beside(moved_across("bor_beside_3", 3));
     moved.also_let_go_in(2);
     moved.set(2, "state = 'open', generation = 1, epoch = 1");
+    in_record(&moved, "epoch = epoch + 1");
     moved.stays_held("more than one other database holds it open");
     assert!(moved
         .said(1)
@@ -323,36 +344,139 @@ fn not_finished_where_the_record_does_not_answer_the_items_own_epoch() {
     moved.stays_held("configuration migration 0046");
 }
 
-/// 5: a third database that does not answer, once the sweep has listed the
-/// partitions.
-#[test]
-fn not_finished_where_a_database_does_not_answer() {
-    let moved = beside(moved_across("bor_beside_5", 3));
-    let before = moved.heads();
-    let url = moved.urls[2].to_string();
+/// One sweep of `moved`, its database `d` silent once the sweep has listed
+/// the partitions; answers when it fell silent.
+fn swept_with_silent(moved: &MovedAcross, d: usize) -> std::time::Instant {
+    let url = moved.urls[d].to_string();
+    let silent = Arc::new(std::sync::Mutex::new(None));
+    let kept = Arc::clone(&silent);
     points::arm(
         "book.owed.asked",
         &moved.partition,
         Arc::new(move |_: &str| -> Result<(), String> {
-            losing(&url)
-                .batch_execute("ALTER TABLE book_partition_head RENAME TO head_away")
+            let mut client = losing(&url);
+            client
+                .batch_execute("BEGIN; LOCK TABLE book_partition_head IN ACCESS EXCLUSIVE MODE")
                 .unwrap();
+            *kept.lock().unwrap() = Some((client, std::time::Instant::now()));
             Ok(())
         }),
     );
     moved.sweep("bor-0-next");
     points::disarm("book.owed.asked", &moved.partition);
-    losing(&moved.urls[2])
-        .batch_execute("ALTER TABLE head_away RENAME TO book_partition_head")
-        .unwrap();
+    let (_client, since) = silent.lock().unwrap().take().expect("the sweep asked");
+    since
+}
+
+/// 7: a third database that holds it past the close and answers late, within
+/// the time it has, once the others have: not opened, whether the source is
+/// back open or not.
+#[test]
+fn not_opened_where_a_third_database_past_the_close_answers_late() {
+    for back_open in [true, false] {
+        let mut moved = moved_across("bor_beside_7_late", 3);
+        if back_open {
+            moved = beside(moved);
+        }
+        moved.also_let_go_in(2);
+        moved.set(2, "sequence = sequence + 1");
+        let before = moved.heads();
+        let url = moved.urls[2].to_string();
+        points::arm(
+            "book.owed.asked",
+            &moved.partition,
+            Arc::new(move |_: &str| -> Result<(), String> {
+                let mut client = losing(&url);
+                client
+                    .batch_execute("BEGIN; LOCK TABLE book_partition_head IN ACCESS EXCLUSIVE MODE")
+                    .unwrap();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(350));
+                    drop(client);
+                });
+                Ok(())
+            }),
+        );
+        moved.sweep("bor-0-next");
+        points::disarm("book.owed.asked", &moved.partition);
+        assert_eq!(moved.heads(), before, "a head changed");
+        let words = moved.said(1);
+        for said in [
+            "book database 2 holds it through",
+            "no command settles this yet",
+        ] {
+            assert!(words.contains(said), "{said} not said: {words}");
+        }
+    }
+}
+
+/// 5: the source does not answer.
+#[test]
+fn not_finished_where_a_database_does_not_answer() {
+    let moved = beside(moved_across("bor_beside_5", 3));
+    let before = moved.heads();
+    swept_with_silent(&moved, 0);
     assert_eq!(moved.heads(), before, "a head changed");
     let words = moved.said(1);
     assert!(
-        words.contains("book database 2 did not answer"),
+        words.contains("book database 0 did not answer"),
         "the silent one is not named: {words}"
     );
     // It answers again: the next sweep finishes the move.
     moved.is_finished();
+}
+
+/// 5: a third database does not answer, and has nothing to do with the move.
+#[test]
+fn finished_where_a_third_database_does_not_answer() {
+    use meridian_changes::as_read::ANSWERS_WITHIN;
+    let moved = beside(moved_across("bor_beside_5_third", 3));
+    let decided = Arc::new(std::sync::Mutex::new(None));
+    let at = Arc::clone(&decided);
+    points::arm(
+        "book.again.read",
+        &moved.partition,
+        Arc::new(move |_: &str| -> Result<(), String> {
+            at.lock().unwrap().get_or_insert(std::time::Instant::now());
+            Ok(())
+        }),
+    );
+    let asked = swept_with_silent(&moved, 2);
+    points::disarm("book.again.read", &moved.partition);
+    let decided = decided.lock().unwrap().expect("the move is finished");
+    // One bound for the one that is silent, not one for each asked.
+    let waited = decided - asked;
+    assert!(waited >= ANSWERS_WITHIN, "not waited for: {waited:?}");
+    assert!(waited < 2 * ANSWERS_WITHIN, "waited {waited:?}");
+    assert_eq!(head(&moved.urls[0], &moved.partition).3, "let-go");
+    moved.is_finished();
+}
+
+/// The copy whose source kept its let-go, a third database silent: not held,
+/// and its writer opens it.
+#[test]
+fn a_copy_is_opened_where_a_third_database_does_not_answer() {
+    let moved = moved_across("bor_beside_none_third", 3);
+    swept_with_silent(&moved, 2);
+    assert_eq!(moved.said(1), "not held");
+    let (_, opened) = moved.open_asked();
+    assert!(matches!(opened, Ok(Some(_))), "{opened:?}");
+}
+
+/// 7: the source itself written on since it came back open, a third database
+/// silent: found, and nothing opened over it.
+#[test]
+fn not_finished_where_the_source_was_written_on_beside_a_silent_database() {
+    let moved = beside(moved_across("bor_beside_7_source", 3));
+    moved.set(0, "sequence = sequence + 1");
+    let before = moved.heads();
+    swept_with_silent(&moved, 2);
+    assert_eq!(moved.heads(), before, "a head changed");
+    let words = moved.said(1);
+    assert!(
+        words.contains("book database 0 holds it through"),
+        "{words}"
+    );
 }
 
 /// A move within one database, switched and its open not made: the sweep

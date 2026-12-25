@@ -800,13 +800,14 @@ impl Mover {
         if let Some(words) = row.short_of_close(partition, &source.named_here(), holds) {
             return Err(source.hold_as_found(partition, read.as_ref(), tip.as_ref(), words));
         }
+        let from = read.as_ref().map_or(Ok(None), |read| read.moved_from());
         meridian_changes::moves::points::reached("book.reopen.asked", partition)
             .map_err(StoreError::Unavailable)?;
         let settled = || {
             let tip = tip.as_ref().ok_or_else(|| {
                 StoreError::Unavailable(format!("{partition} has no head to reopen"))
             })?;
-            self.open_nowhere_else(partition, row, here, tip)
+            self.open_nowhere_else(partition, row, here, tip, &from)
         };
         let reopened = source.reopen_settled(
             partition,

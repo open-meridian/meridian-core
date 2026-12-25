@@ -103,6 +103,10 @@ fn raised_as_placed(row: &Assigned, held: Token, raised: Option<Token>) -> bool 
     held > row.token || (held == row.token && raised == Some(held))
 }
 
+/// The database a partition's last move left, none where the record does not
+/// say, or why it did not answer ([`AsRead::moved_from`]).
+pub(super) type From = std::result::Result<Option<u32>, String>;
+
 /// Where a partition is copied again from.
 enum Again {
     /// Nowhere: what was found missing is here by now.
@@ -142,6 +146,7 @@ impl Mover {
         let read = self.reading(partition, row)?.expect("through the record");
         meridian_changes::moves::points::reached("book.owed.asked", partition)
             .map_err(StoreError::Unavailable)?;
+        let from = read.moved_from();
         let owed = named.under_its_lock(
             "book.look.owed",
             partition,
@@ -150,7 +155,7 @@ impl Mover {
                 let whole = tip
                     .as_ref()
                     .is_some_and(|tip| tip.held == tip.head && tip.whole && of_the_copy(row, tip));
-                let owed = self.let_go_owed(partition, row, here, tip)?;
+                let owed = self.let_go_owed(partition, row, here, tip, &from)?;
                 Ok(self.or_moved_on(partition, row, owed, whole))
             },
             |owed| {
@@ -275,23 +280,19 @@ impl Mover {
         row: &Assigned,
         here: usize,
         tip: Option<Tip>,
+        from: &From,
     ) -> Result<Owed> {
         let Some(tip) = tip.filter(|tip| tip.let_go) else {
             return Ok(Owed::Nothing);
         };
-        let of = partition.to_string();
-        let held = self.each_elsewhere(self.asked_of(row, here, &tip), move |store| {
-            Ok((held_in(store, &of)?, open_in(store, &of)?))
-        });
-        let held = match held {
-            Ok(held) => held,
+        let (held, open) = match self.counted(partition, row, here, &tip, from) {
+            Ok(counted) => counted,
             Err(silent) => {
                 let why = format!("whether it is opened in book database {here} is not known: ");
                 let words = meridian_changes::not_served(partition, &(why + &silent));
                 return Ok(Owed::Waits(words, Vec::new()));
             }
         };
-        let (held, open): (Vec<_>, Vec<_>) = held.into_iter().unzip();
         if let Some(there) = opened_in(&open, here) {
             if row.writer_group == self.groups.mine() && whole_over(row, here, &tip, &held) {
                 return Ok(Owed::Switched);
@@ -355,43 +356,85 @@ impl Mover {
         })
     }
 
-    /// The databases asked before `partition`'s head let go in `here`, its
+    /// The databases asked before a head let go as `tip` in `here`, its
     /// `row`'s database, is opened there. For the copy its last move made,
-    /// every one: its source may be back open. For any other let-go, the
+    /// every one, and the one that move left where the record says it, `from`
+    /// ([`AsRead::moved_from`]): the open rests on that one and its own alone
+    /// ([`back_open::counts_for_the_open`]). For any other let-go, the
     /// one its head names, where it was let go toward; none where it names
     /// another group than the row's here, as a move within one database
     /// leaves it, which waits for no other; every one where it says neither.
-    fn asked_of(&self, row: &Assigned, here: usize, tip: &Tip) -> Vec<usize> {
-        // INTERIM(v32): for its last move's copy every database is asked, so one silent that has nothing to do with the partition leaves the copy unopened and held, and its writes refused, though the database it is in is healthy and holds it whole; it ends when that one answers, until PR 1c says what is asked before an open (M2 6.2; the review of how PR 1b places, finding 4)
-        let named = tip
-            .writer_group
-            .filter(|to| *to < self.groups.count() && !of_the_copy(row, tip));
+    fn asked_of(
+        &self,
+        row: &Assigned,
+        here: usize,
+        tip: &Tip,
+        from: &From,
+    ) -> std::result::Result<(Vec<usize>, Option<usize>), String> {
+        let every = || (0..self.stores.len()).collect();
+        if of_the_copy(row, tip) {
+            let source = from.clone()?.map(|source| source as usize);
+            return match source.filter(|source| *source >= self.stores.len()) {
+                Some(source) => Err(format!(
+                    "its last move left book database {source}, which this book does not reach"
+                )),
+                None => Ok((every(), source)),
+            };
+        }
+        let named = tip.writer_group.filter(|to| *to < self.groups.count());
         let count = self.stores.len() as u32;
         let toward = named.map(|to| meridian_changes::databases::of_group(to, count) as usize);
-        match toward {
+        let asked = match toward {
             Some(there) if there != here => vec![here, there],
             Some(_) if named != Some(row.writer_group) => vec![here],
-            _ => (0..self.stores.len()).collect(),
-        }
+            _ => every(),
+        };
+        Ok((asked, None))
+    }
+
+    /// What counts of `partition` in each database, about to be opened in
+    /// `here` from its head there as `tip` is, and whether it is open and
+    /// written there ([`Self::asked_of`]); or which that the open rests on
+    /// did not answer.
+    fn counted(
+        &self,
+        partition: &str,
+        row: &Assigned,
+        here: usize,
+        tip: &Tip,
+        from: &From,
+    ) -> std::result::Result<(Vec<Option<Held>>, Vec<bool>), String> {
+        let (asked, source) = self.asked_of(row, here, tip, from)?;
+        let of = partition.to_string();
+        let read = self.each_elsewhere(asked, move |store| {
+            Ok((held_in(store, &of)?, open_in(store, &of)?))
+        });
+        let counted = read.into_iter().enumerate().map(|(d, read)| {
+            let held = read.as_ref().and_then(|read| read.as_ref().ok());
+            let held = held.and_then(|(held, _)| held.as_ref());
+            match back_open::counts_for_the_open(d, here, source, tip.head, held) {
+                true => read.unwrap_or(Ok((None, false))),
+                false => Ok((None, false)),
+            }
+        });
+        let counted: std::result::Result<Vec<_>, String> = counted.collect();
+        Ok(counted?.into_iter().unzip())
     }
 
     /// Refused where `partition`, about to be opened in database `here` from
     /// its head there as `tip` was, is open, or held further on, in another
-    /// that is asked of it ([`Self::asked_of`]): asked under the lock of that head.
+    /// that counts ([`Self::counted`]): asked under the lock of that head.
     pub(super) fn open_nowhere_else(
         &self,
         partition: &str,
         row: &Assigned,
         here: usize,
         tip: &Tip,
+        from: &From,
     ) -> Result<()> {
-        let of = partition.to_string();
-        let held = self
-            .each_elsewhere(self.asked_of(row, here, tip), move |store| {
-                Ok((held_in(store, &of)?, open_in(store, &of)?))
-            })
+        let (held, open) = self
+            .counted(partition, row, here, tip, from)
             .map_err(StoreError::Unavailable)?;
-        let (held, open): (Vec<_>, Vec<_>) = held.into_iter().unzip();
         let refused = match opened_in(&open, here) {
             Some(there) => Some(open_in_both(partition, here, &[there], None)),
             None => further_on(partition, here, tip, &held).map(|(_, words)| words),
@@ -399,35 +442,36 @@ impl Mover {
         refused.map_or(Ok(()), |words| Err(StoreError::Unavailable(words)))
     }
 
-    /// What `one` reads in each database of `asked`, and nothing for the
-    /// others, under a head's lock in one of them: waited for as a read of
-    /// the record there is. One that does not answer, or not in time, is no
-    /// answer for any, and is named.
-    fn each_elsewhere<T: Clone + Default + Send + 'static>(
+    /// What `one` reads in each database of `asked`, none for the others,
+    /// under a head's lock in one of them: asked of all at once, and waited
+    /// for as a read of the record there is. One that does not answer, or not
+    /// in time, is named in its own place, and answers for no other.
+    fn each_elsewhere<T: Send + 'static>(
         &self,
         asked: Vec<usize>,
-        one: impl Fn(&PostgresStore) -> Result<T> + Send + 'static,
-    ) -> std::result::Result<Vec<T>, String> {
-        let stores = self.stores.clone();
-        let reading = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let order = std::sync::atomic::Ordering::SeqCst;
-        let at = Arc::clone(&reading);
-        let read = meridian_changes::as_read::elsewhere_in_time(move || {
-            let mut read = vec![T::default(); stores.len()];
-            for d in asked {
-                at.store(d, order);
-                read[d] = one(&stores[d])?;
-            }
-            Ok(read)
+        one: impl Fn(&PostgresStore) -> Result<T> + Send + Sync + 'static,
+    ) -> Vec<Option<std::result::Result<T, String>>> {
+        let one = Arc::new(one);
+        let looks = asked.iter().map(|d| {
+            let (d, store, one) = (*d, Arc::clone(&self.stores[*d]), Arc::clone(&one));
+            (self.stores[d].asks(), move || (d, one(&store)))
         });
-        let silent = |failed: String| {
-            let place = self.stores[reading.load(order)].named_here();
-            format!("{place} did not answer ({failed}); asked again by the next sweep")
-        };
-        match read {
-            Ok(read) => read.map_err(|failed: StoreError| silent(failed.to_string())),
-            Err(failed) => Err(silent(failed)),
+        let mut read: Vec<_> = self.stores.iter().map(|_| None).collect();
+        let mut silent = String::new();
+        for answer in meridian_changes::as_read::each_in_time(looks) {
+            match answer {
+                Ok((d, answer)) => read[d] = Some(answer.map_err(|failed| failed.to_string())),
+                Err(why) => silent = why,
+            }
         }
+        for d in asked {
+            let place = self.stores[d].named_here();
+            let answer = read[d].take().unwrap_or_else(|| Err(silent.clone()));
+            read[d] = Some(answer.map_err(|failed| {
+                format!("{place} did not answer ({failed}); asked again by the next sweep")
+            }));
+        }
+        read
     }
 
     /// What `look` finds in this book's databases, asked under a head's lock
@@ -779,6 +823,7 @@ impl Mover {
             let tip = store.tip(&of)?.unwrap_or_default();
             Ok(Some((held_in(store, &of)?, head, left, tip)))
         });
+        let each: std::result::Result<Vec<_>, String> = each.into_iter().flatten().collect();
         let each = match each {
             Ok(each) => each,
             Err(silent) => {
@@ -897,10 +942,11 @@ fn further_on(
         &format!(
             "the record names book database {here}, where its head is let go at {}, and {} holds it \
              through {}: written after a move the record does not hold, and unserved until it is \
-             reconciled",
+             reconciled ({})",
             tip.head,
             past.place,
-            holds(past)
+            holds(past),
+            back_open::NO_COMMAND_YET
         ),
     );
     Some((there, words))

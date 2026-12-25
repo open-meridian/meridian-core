@@ -51,6 +51,10 @@ enum Found {
     Waits,
 }
 
+/// The database a range's last move left, none where the record does not say,
+/// or why it did not answer ([`AsRead::moved_from`]).
+type From = std::result::Result<Option<u32>, String>;
+
 /// One database's row of a range and the token it is held at, none where it
 /// has none, or why it did not answer.
 pub(super) struct Row(std::result::Result<Option<(RangeTip, Token)>, String>);
@@ -169,10 +173,11 @@ impl Mover {
         let read = self.reading(partition, row)?;
         meridian_changes::moves::points::reached("lake.owed.asked", partition)
             .map_err(StoreError::Unavailable)?;
+        let from = read.moved_from();
         let owed = here.under_its_lock(
             partition,
             &read,
-            |tip, by| self.owed_now(partition, row, here, tip.as_ref(), by),
+            |tip, by| self.owed_now(partition, row, here, tip.as_ref(), by, &from),
             |owed| {
                 if let Owed::Hold(words, stores, found) = owed {
                     for store in stores {
@@ -217,6 +222,7 @@ impl Mover {
                     here,
                     Some(tip),
                     by,
+                    &from,
                 )? {
                     Owed::Reopen => Ok(()),
                     Owed::Hold(words, ..) => Err(StoreError::Unavailable(words)),
@@ -267,8 +273,9 @@ impl Mover {
         here: &Arc<PostgresStore>,
         tip: Option<&RangeTip>,
         by: Deadline,
+        from: &From,
     ) -> Result<Owed<'_>> {
-        let owed = self.owed(partition, row, here, tip, by)?;
+        let owed = self.owed(partition, row, here, tip, by, from)?;
         if row.writer_group < self.groups.count() {
             return Ok(owed);
         }
@@ -554,9 +561,11 @@ impl Mover {
     /// names, where its row, under its lock, is as `tip`
     /// ([`Self::open_owed`]). What it reads of the others is answered by
     /// `by`. One that is not is named in the hold, where the act rests on
-    /// it: every one for a finish or a copy again, whose source has to be
-    /// found; for a reopen, the one the row let go points to, or every one
-    /// where it points nowhere; none for a switch within this database.
+    /// it: for its last move's copy, the database that move left, `from`, as
+    /// the record says it ([`back_open::counts_for_the_open`]); every one for
+    /// a copy again, or where the record doesn't say; for a reopen, the one
+    /// the row let go points to, or every one where it points nowhere; none
+    /// for a switch within this database.
     fn owed(
         &self,
         partition: &str,
@@ -564,6 +573,7 @@ impl Mover {
         here: &Arc<PostgresStore>,
         tip: Option<&RangeTip>,
         by: Deadline,
+        from: &From,
     ) -> Result<Owed<'_>> {
         if tip.is_some_and(|tip| tip.closed) {
             return Ok(Owed::Nothing);
@@ -592,7 +602,27 @@ impl Mover {
                 .unwrap_or(Owed::Nothing));
         }
         let group = row.writer_group;
-        let rows = self.rows_held(partition, by);
+        let mut rows = self.rows_held(partition, by);
+        if tip.writer_group == Some(group) && row.closed_sequence == Some(tip.head) {
+            match from {
+                Ok(source) => {
+                    let (at, source) = (self.number_of(here), source.map(|d| d as usize));
+                    let held = self.as_held(&rows);
+                    for (d, held) in held.iter().enumerate() {
+                        let (closed, held) = (tip.head, held.as_ref());
+                        if !back_open::counts_for_the_open(d, at, source, closed, held) {
+                            rows[d] = Row(Ok(None));
+                        }
+                    }
+                }
+                Err(why) => {
+                    let why = format!("the database its last move left is not known: {why}");
+                    let words = meridian_changes::not_served(partition, &why);
+                    let stores = self.beside(here, Vec::new());
+                    return Ok(Owed::Hold(words, stores, Found::Waits));
+                }
+            }
+        }
         let points_to = tip
             .writer_group
             .filter(|named| *named != group)
@@ -622,11 +652,12 @@ impl Mover {
         {
             let why = format!(
                 "{} let it go at sequence {}, and {} holds it through {}: opened nowhere until it \
-                 is reconciled",
+                 is reconciled ({})",
                 here.named_here(),
                 tip.head,
                 past.place,
-                past.head.max(past.rows)
+                past.head.max(past.rows),
+                back_open::NO_COMMAND_YET
             );
             let words = meridian_changes::not_served(partition, &why);
             return Ok(Owed::Hold(

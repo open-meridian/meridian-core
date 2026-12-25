@@ -16,6 +16,7 @@ use meridian_clock::Deadline;
 
 use crate::answering;
 use crate::assignment::{self, Assigned, Item, Mover};
+use crate::last_switch;
 use crate::seat::{self, silent, silent_where_cancelled, Seat};
 use crate::token::Token;
 
@@ -379,15 +380,23 @@ impl AsRead {
         })
     }
 
-    /// Whether the record still says what this act goes by, or why the act
-    /// is not made: its row or its actor's seat changed, or the record silent.
-    pub fn still(&self) -> Result<(), String> {
+    /// The database the item's last move came from, where the change of its
+    /// switch says so ([`last_switch::source_of`]), read before a lock is
+    /// held on what it is for: a row still as this reading has it, asked
+    /// under the lock ([`Self::still`]), was switched by no other since.
+    pub fn moved_from(&self) -> Result<Option<u32>, String> {
+        let (item, row) = (self.item.clone(), self.row.clone());
+        self.ask(move |client| last_switch::source_of(client, &item, &row))
+    }
+
+    /// What `read` answers in this reading's session, or in a new one where
+    /// it has none that answers, in the time a read of the record has.
+    fn ask<T: Send + 'static>(
+        &self,
+        read: impl Fn(&mut postgres::Client) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
         let ask = self.clone();
-        let (row, held) = in_time(move || {
-            let read = |client: &mut postgres::Client| {
-                let row = assignment::now(client, &ask.item)?;
-                Ok::<_, String>((row, seat::now(client, &ask.seat)?))
-            };
+        in_time(move || {
             let keeps = |client| {
                 if let Ok(mut kept) = ask.session.lock() {
                     *kept = Some(Kept::new(client));
@@ -404,6 +413,16 @@ impl AsRead {
             let answer = read(&mut client).map_err(silent_where_cancelled)?;
             keeps(client);
             Ok(answer)
+        })
+    }
+
+    /// Whether the record still says what this act goes by, or why the act
+    /// is not made: its row or its actor's seat changed, or the record silent.
+    pub fn still(&self) -> Result<(), String> {
+        let (item, seat) = (self.item.clone(), self.seat.clone());
+        let (row, held) = self.ask(move |client| {
+            let row = assignment::now(client, &item)?;
+            Ok((row, seat::now(client, &seat)?))
         })?;
         let item = &self.item.item;
         if row.as_ref() != Some(&self.row) {
