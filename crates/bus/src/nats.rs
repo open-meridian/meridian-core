@@ -886,15 +886,17 @@ pub fn servers_asked() -> u64 {
 /// answer, before it is passed over as one that routes nobody's call.
 const OTHER_SERVER_WITHIN: Duration = Duration::from_secs(2);
 
-/// End a subscription at the broker, and have the broker know it before
-/// anything more is done: what it had already sent is still read.
-async fn leave(client: &async_nats::Client, subscription: &mut async_nats::Subscriber, what: &str) {
-    if let Err(failed) = subscription.unsubscribe().await {
+/// End a subscription at the broker, what it had already sent still read:
+/// a drain (M5 5.5). An `unsubscribe` drops the subscription here at once, and
+/// what the broker sends before it hears so is lost, its asker unanswered. The
+/// client keeps a drained one until its next turn, so nothing here asks a
+/// turn of it: no flush. That turn may still come before the broker has heard
+/// (async-nats 0.47), and what it sends between the two is lost as before: far
+/// fewer, "not known" to their askers at their deadlines, and never run.
+async fn leave(subscription: &mut async_nats::Subscriber, what: &str) {
+    if let Err(failed) = subscription.drain().await {
         tracing::warn!(topic = what, %failed, "could not leave a subscription at the broker");
         return;
-    }
-    if let Err(failed) = client.flush().await {
-        tracing::warn!(topic = what, %failed, "the broker was not told a subscription was left");
     }
     tracing::info!(
         topic = what,
@@ -956,7 +958,7 @@ impl NatsBackend {
                             watching = false;
                         } else if leaves {
                             watching = false;
-                            leave(&client, &mut messages, &owned).await;
+                            leave(&mut messages, &owned).await;
                         }
                         continue;
                     }
@@ -1178,7 +1180,7 @@ impl NatsBackend {
                     told = left.changed(), if owning => {
                         owning = false;
                         if told.is_ok() && *left.borrow() {
-                            leave(&client, &mut requests, &subject).await;
+                            leave(&mut requests, &subject).await;
                         }
                         continue;
                     }
@@ -1191,7 +1193,7 @@ impl NatsBackend {
                             watching = false;
                         } else if leaves {
                             watching = false;
-                            leave(&client, &mut requests, &subject).await;
+                            leave(&mut requests, &subject).await;
                         }
                         continue;
                     }

@@ -701,7 +701,10 @@ pub fn hold_budget(wait: Duration) -> Duration {
 /// is never one: its receiver stands down (`SHARD_FENCED`, 5.4).
 pub fn is_ownership_refusal(detail: &str) -> bool {
     use meridian_pb::v1::RefusalReason;
-    let fenced = |words: &str| words.starts_with(FENCED) && !words.starts_with(SHARD_FENCED);
+    let fenced = |words: &str| {
+        words.starts_with(STOPPED)
+            || (words.starts_with(FENCED) && !words.starts_with(SHARD_FENCED))
+    };
     if let Some((reason, _)) = crate::backend::read_refusal(detail) {
         return reason == RefusalReason::NotTheOwner as i32 || reason == WRITER_FENCED;
     }
@@ -713,6 +716,11 @@ pub fn is_ownership_refusal(detail: &str) -> bool {
 
 /// The words a fenced writer's refusal begins with (M2 3.4).
 pub const FENCED: &str = "fenced:";
+
+/// The words a commit is refused with once its writer was told to stop: a
+/// fence too (M5 5.5), so what it was delivered before it left `g<n>` is
+/// sent once more, to the member that holds it by then.
+pub const STOPPED: &str = "this writer was told to stop and commits nothing more";
 
 /// The words a shard's fence begins with (`meridian_changes::shard_fence`):
 /// never an ownership refusal.

@@ -531,6 +531,14 @@ fn fenced_is_known_in_one_place_by_its_value_or_its_prefix_and_not_the_owner_by_
     );
     assert!(is_ownership_refusal(&fenced));
     assert!(is_ownership_refusal("fenced: words alone"));
+    // Its writer told to stop, as a store says it (`Fenced::on_the_bus`).
+    let stopped = crate::refusal_status_retrying(
+        crate::RefusalStatus::Unavailable,
+        1,
+        "this writer was told to stop and commits nothing more; its group's writer that \
+         replaces it commits it: ask again",
+    );
+    assert!(is_ownership_refusal(&stopped));
     for other in [
         crate::refusal(RefusalReason::ShardFenced as i32, "fenced: a shard"),
         "fenced: this shard's epoch is no longer the instance's".to_string(),
