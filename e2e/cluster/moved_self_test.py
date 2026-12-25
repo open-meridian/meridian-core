@@ -5,6 +5,7 @@ must stay a fault. Run by `rollout.py --self-test`."""
 
 import json
 import os
+import pathlib
 
 import moved
 from rollout import (BROKER_REFUSED, DISCONNECTED, NO_SURGE, SCHEMA_AHEAD, SURGE, deployment, lease_kept,
@@ -214,7 +215,7 @@ def a_moved_leased_stores_lease_is_nobodys_while_rolled_back(holds, judge=None):
     # The review's finding 2, by hand: the writer, refused, steps down; the
     # other copy, still taken by a server not rolled back, takes the free
     # Lease, is refused in turn and steps down. A correct run.
-    took = f"{other}|the lease was free"
+    took = f"{other}|{moved.TAKEN_FREE[0]}"
 
     def sequence(take, give=None, taker=other, rolled=4, end=8):
         """Looks a second apart: the broker's last server rolled back at
@@ -230,7 +231,7 @@ def a_moved_leased_stores_lease_is_nobodys_while_rolled_back(holds, judge=None):
     judged(True, "the same, the take seen at the look that saw the last server rolled",
            watched=sequence(4, 6), raised={119: timeline, 120: took})
     judged(True, "the same, the writer itself taking it again", watched=sequence(3, 6, taker=was),
-           raised={119: timeline, 120: f"{was}|the lease was free"})
+           raised={119: timeline, 120: f"{was}|{moved.TAKEN_FREE[1]}"})
     judged(False, "a take after the last server of the broker was rolled back", watched=sequence(5, 7),
            raised={119: timeline, 120: took})
     judged(False, "a take with the last server never seen rolled", watched=sequence(3, 6, rolled=99),
@@ -239,7 +240,27 @@ def a_moved_leased_stores_lease_is_nobodys_while_rolled_back(holds, judge=None):
            raised={119: timeline})
     judged(False, "an allowed take never given up", holder=other, watched=sequence(3), raised={119: timeline, 120: took})
     judged(False, "an allowed take, and a raise recorded by a member that took nothing", watched=sequence(3, 6),
-           raised={119: timeline, 120: f"{old}|the lease was free"})
+           raised={119: timeline, 120: f"{old}|{moved.TAKEN_FREE[0]}"})
+    # The cause of an allowed take's raise is the product's own for a take
+    # of a free Lease (the decisions log, 2026-12-25, "the third session's
+    # points", 4), read here from the product.
+    changes = (pathlib.Path(__file__).resolve().parents[2] / "crates/changes/src/lib.rs").read_text()
+    lease = (pathlib.Path(__file__).resolve().parents[2] / "crates/member/src/lease.rs").read_text()
+    holds([f'pub const {name}: &str = "{said}";' in changes and f"meridian_changes::{name}" in lease.split(
+        "pub fn takeover(&self)")[1].split("\n    }\n")[0] for name, said in zip(("LEASE_RELEASED", "LEASE_FREE"), moved.TAKEN_FREE)]
+          == [True, True] and f'pub const DATABASE_TIMELINE: &str = "{moved.ON_A_NEW_TIMELINE}";' in (
+              pathlib.Path(__file__).resolve().parents[2] / "crates/changes/src/timeline.rs").read_text(), True,
+          f"the causes allowed are the product's words for a take of a released Lease and of a free one "
+          f"(crates/changes/src/lib.rs; crates/member/src/lease.rs, `takeover`): {moved.TAKEN_FREE}")
+    judged(True, "an allowed take of a Lease its taker never saw held", watched=sequence(3, 6),
+           raised={119: timeline, 120: f"{other}|{moved.TAKEN_FREE[1]}"})
+    judged(True, "an allowed take, its taker raising again on a new timeline while it held", watched=sequence(3, 6),
+           raised={119: timeline, 120: took, 121: f"{other}|{moved.ON_A_NEW_TIMELINE}"})
+    for cause in ("the writer's lease lapsed", "the writer started, holding no lease", "the lease was free", ""):
+        why = judge("conductor", was, "", {119: timeline, 120: f"{other}|{cause}"}, sequence(3, 6), OURS, FULL)
+        holds(len(why) == 1 and "epoch 120 raised by conductor-new-b" in why[0], True,
+              f"planted: an allowed take whose raise is recorded as \"{cause or 'no cause'}\" fails: a refused writer "
+              f"gives its Lease up, and a take of it is of a free Lease ({why})")
     judged(False, "a take-over recorded by the published copy", raised={120: f"{old}|the lease lapsed"})
     judged(False, "the writer's raise with another cause", raised={119: f"{was}|the lease lapsed"})
     judged(False, "a raise naming no member", raised={119: ""})

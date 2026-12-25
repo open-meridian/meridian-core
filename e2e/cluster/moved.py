@@ -88,6 +88,12 @@ def refused_not_waiting(pod, phase, restarts, exits, now):
 # What a writer's takeover record says where it raised its epoch on a new
 # database timeline (crates/changes/src/timeline.rs, DATABASE_TIMELINE).
 ON_A_NEW_TIMELINE = "the writer's database is on a new timeline"
+# What a takeover record says where its member took a Lease that was free:
+# released by its holder, as a refused writer gives its up; or held by
+# nobody the taker saw, as its own name's is to a container restarted
+# (crates/changes/src/lib.rs, LEASE_RELEASED and LEASE_FREE;
+# crates/member/src/lease.rs, `takeover`).
+TAKEN_FREE = ("the writer released its lease", "no member held the lease")
 
 
 def held_to_nobody(leases, stepping, across):
@@ -116,7 +122,10 @@ def lease_free(component, was, holder, raised, roll, ours, full):
     (`rolls.brokers_rolled_at`) is a fault, and so is any where it never
     saw that. A published member never takes. Each recorded raise is the
     first writer's on a new database timeline (ON_A_NEW_TIMELINE), or a
-    member's the watch saw make such an allowed take."""
+    member's the watch saw make such an allowed take, with the product's
+    own cause for a take of a free Lease (TAKEN_FREE), or that member's on
+    a new timeline while it held: a lapse recorded there is a fault, since
+    a refused writer gives its Lease up."""
     if not was:
         return ["no holder before the rollback"]
     lease, left, began = f"{full}-{component}", [], (roll.get("first") or {}).get("at", 0)
@@ -145,10 +154,11 @@ def lease_free(component, was, holder, raised, roll, ours, full):
             took.add(event["held"])
     for each in sorted(raised):
         member, _, why = (raised[each] or "").partition("|")
-        if not (member == was and why == ON_A_NEW_TIMELINE or member in took):
+        if not (member == was and why == ON_A_NEW_TIMELINE or member in took and why in (*TAKEN_FREE, ON_A_NEW_TIMELINE)):
             left.append(f"epoch {each} raised by {member or 'no member recorded'}, {why or 'no cause recorded'}; "
                         f"only {was}'s own, {ON_A_NEW_TIMELINE}, or a kept copy's the watch saw take the Lease "
-                        f"before the broker's last server was rolled back, wanted")
+                        f"before the broker's last server was rolled back, wanted, that one saying "
+                        f"\"{TAKEN_FREE[0]}\", \"{TAKEN_FREE[1]}\" or a new timeline's words")
     return left
 
 
