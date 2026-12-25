@@ -241,6 +241,31 @@ fn a_record_slow_to_list_is_waited_for_at_a_change_of_the_lakes() {
     assert_eq!(read("lake-record-never-written").unwrap(), [""; 0]);
 }
 
+/// The feed is every store's, and a look at it reads a thousand changes at
+/// a time: a range moved behind a thousand of others' is found by the one
+/// look its read makes.
+#[test]
+fn a_range_moved_behind_a_thousand_changes_of_others_is_read_at_once() {
+    let (a, record, mover, seated) = moved_away("lake-record-behind");
+    let reader = reader(&a, opener(&record), &seated);
+    assert_eq!(latest_keys(&reader, &a.dataset, &a.low).unwrap(), ["l0"]);
+    let mut others = postgres::Client::connect(&record, postgres::NoTls).unwrap();
+    others
+        .batch_execute("SELECT ownership_seed_seat('bor', 1, 0, 1)")
+        .unwrap();
+    for n in 0..1_001 {
+        let item = meridian_changes::assignment::Item {
+            store: "bor".into(),
+            item: format!("0000-{n:04x}"),
+        };
+        meridian_changes::assignment::seed(&mut others, &item, 0, 0, 1).unwrap();
+    }
+    let home = mover.run(&a.dataset, 0, &Asked::default());
+    assert!(matches!(home, Ok(Ended::Moved(_))), "{home:?}");
+    let read = latest_keys(&reader, &a.dataset, &a.low);
+    assert_eq!(read.expect("one read"), ["l0"]);
+}
+
 /// One that answers and does not end its listing is given up on 5 s after
 /// it was asked, in all, and named silent.
 #[test]
