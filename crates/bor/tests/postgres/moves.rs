@@ -1482,3 +1482,5 @@ mod raises;
 
 #[path = "moves/seeded.rs"]
 mod seeded;
+#[path = "moves/settles.rs"]
+mod settles;

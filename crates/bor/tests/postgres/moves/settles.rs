@@ -1,0 +1,106 @@
+//! An account's move between databases settled: the database it left lets
+//! go of its rows, by where the ownership record names it (DL 2026-12-25
+//! 03:48).
+
+use super::*;
+use meridian_changes::moves::points;
+
+/// An account of group 0's moved to a partition of group 1's, asked of
+/// group 0's member: the member, the request, and the row each database
+/// holds of the account.
+struct Moving {
+    h: TwoDatabases,
+    bus: Arc<meridian_bus::Bus>,
+    spread: Arc<meridian_bor::spread::Spread>,
+    asked: MoveAccountRequest,
+}
+
+impl Moving {
+    async fn begun(account: &str) -> Moving {
+        let h = blocking(two_databases);
+        let (bus, spread) = member_of(&h, 0);
+        let account = accounts_in(account, &partition_of(0, 1), 1, &bus, spread.as_ref())
+            .await
+            .remove(0);
+        let asked = MoveAccountRequest {
+            account_id: account,
+            target_partition: partition_of(1, 1),
+            reason: "there".into(),
+            idempotency_key: String::new(),
+        };
+        Moving {
+            h,
+            bus,
+            spread,
+            asked,
+        }
+    }
+
+    async fn ask(&self) -> Result<Vec<u8>, String> {
+        let kind = meridian_bor::moves::MOVE_ACCOUNT;
+        send(&self.bus, kind, &self.asked, Some(PERSON)).await
+    }
+
+    fn rows(&self) -> [Option<String>; 2] {
+        let row = |d| self.spread.database(d).account_row(&self.asked.account_id);
+        blocking(|| [0, 1].map(|d| row(d).unwrap()))
+    }
+
+    fn there(&self) -> Option<String> {
+        Some(self.asked.target_partition.clone())
+    }
+}
+
+/// Open in database 1, its row in database 0 not let go, and this member's
+/// view still placing its partition in database 0: the request sent again
+/// lets go of the row in database 0. Before, it deleted the live one, and
+/// every later act of the account was refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_settle_by_an_old_view_keeps_the_row_the_record_names() {
+    let m = Moving::begun("ACC-SETTLE-VIEW").await;
+    m.ask().await.expect("moved there and opened");
+    let (source, target) = (m.spread.database(0).clone(), m.spread.database(1).clone());
+    let account = m.asked.account_id.clone();
+    blocking(|| source.copy_account_from(&target, &account)).expect("the copy not let go");
+    assert_eq!(m.rows(), [m.there(), m.there()]);
+    source.groups().place(&m.asked.target_partition, 1, Some(0));
+    m.ask().await.expect("answered as it opened");
+    assert_eq!(m.rows(), [None, m.there()], "database 1 holds it, open");
+    let (one_bus, _one) = member_of(&m.h, 1);
+    let wrote = write_once(&one_bus, &account, 1).await;
+    wrote.expect("written where it is open");
+    blocking(move || drop(m));
+}
+
+/// Opened, and its source not let go for a failure there: the move is
+/// answered as made, and the same request sent again lets go. Before, it
+/// was answered as failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_move_opened_and_not_settled_is_answered_as_made_and_settled_when_asked_again() {
+    let m = Moving::begun("ACC-SETTLE-LATER").await;
+    let (point, account) = ("book.account.left", m.asked.account_id.clone());
+    let stop = Arc::new(|_: &str| -> Result<(), String> { Err("its source fell silent".into()) });
+    points::arm(point, &account, stop);
+    let moved = m.ask().await;
+    points::disarm(point, &account);
+    moved.expect("open, whatever is left where it was");
+    assert_eq!(m.rows(), [m.there(), m.there()], "not let go");
+    m.ask().await.expect("answered as it opened");
+    assert_eq!(m.rows(), [None, m.there()]);
+    blocking(move || drop(m));
+}
+
+/// Switched in the record and not opened yet: nothing is let go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_account_not_opened_where_the_record_names_it_is_let_go_nowhere() {
+    let m = Moving::begun("ACC-SETTLE-UNOPENED").await;
+    let (point, account) = ("book.account.switched", m.asked.account_id.clone());
+    let stop = Arc::new(|_: &str| -> Result<(), String> { Err("the mover stopped here".into()) });
+    points::arm(point, &account, stop);
+    let stopped = m.ask().await;
+    points::disarm(point, &account);
+    assert!(stopped.is_err(), "{stopped:?}");
+    blocking(|| m.spread.settle_move(&account)).unwrap();
+    assert_eq!(m.rows(), [m.there(), None], "kept until it is open");
+    blocking(move || drop(m));
+}

@@ -104,11 +104,11 @@ fn a_copy_whose_head_is_not_read_keeps_its_accounts() {
 /// where it was open.
 #[test]
 fn an_account_moved_back_since_its_move_was_settled_is_kept() {
-    use meridian_bor::Store as _;
     let moved = moved_across("bor_settle_back", 2);
     let (_, opened) = moved.open_asked();
     assert!(matches!(opened, Ok(Some(_))), "{opened:?}");
-    let spread = meridian_bor::spread::Spread::new(moved.stores.clone(), moved.stores[0].groups());
+    // As a settle that read the row there a moment ago asks it.
+    let let_go = || moved.stores[0].forget_moved_out(&moved.account, &moved.partition);
     let back = group_zeros(&moved.record, 1);
     let named = || -> Vec<String> {
         losing(&moved.urls[0])
@@ -144,7 +144,7 @@ fn an_account_moved_back_since_its_move_was_settled_is_kept() {
             Ok(())
         }),
     );
-    spread.settle_move(&moved.account).unwrap();
+    let_go().unwrap();
     meridian_changes::moves::points::disarm("book.account.left", &moved.account);
     assert_eq!(named(), [back], "let go where it is open");
     // Its row there naming the partition it left for: let go.
@@ -154,7 +154,7 @@ fn an_account_moved_back_since_its_move_was_settled_is_kept() {
             &[&moved.account, &moved.partition],
         )
         .unwrap();
-    spread.settle_move(&moved.account).unwrap();
+    let_go().unwrap();
     assert!(named().is_empty(), "{:?}", named());
 }
 

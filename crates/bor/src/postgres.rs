@@ -2325,7 +2325,7 @@ impl PostgresStore {
     }
 
     /// [`Self::account_row`], asked for another database's act.
-    fn account_row_asked(&self, account_id: &str) -> Result<Option<String>> {
+    pub(crate) fn account_row_asked(&self, account_id: &str) -> Result<Option<String>> {
         let account = account_id.to_string();
         self.asked(account_id, move |tx| {
             Ok(tx

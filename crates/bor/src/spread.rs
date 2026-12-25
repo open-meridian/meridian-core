@@ -641,21 +641,31 @@ impl Store for Spread {
     }
 
     fn settle_move(&self, account_id: &str) -> Result<()> {
-        // Its database: where its row names a partition placed in the
-        // database holding that row, and holds its open.
-        let Some(at) = self.stores.iter().enumerate().find_map(|(d, store)| {
-            store
-                .account_row(account_id)
-                .ok()
-                .flatten()
-                .filter(|partition| self.of(partition) == d as u32)
-                .map(|_| d)
-        }) else {
+        if self.stores.len() == 1 {
+            return Ok(());
+        }
+        // Its database: the one the record names for its partition, read
+        // now, never this member's view, which may be from before a move
+        // (DL 2026-12-25 03:48). Nothing is let go before that database is
+        // seen to hold its open there.
+        let Some(held) = self.own().recorded_now(account_id)?.flatten() else {
             return Ok(());
         };
+        let Some(at) = held.database.filter(|d| *d < self.count()) else {
+            return Ok(());
+        };
+        let there = self
+            .database(at)
+            .journal_written_in(account_id, std::slice::from_ref(&held.partition))?;
+        let opened = there.iter().rev().find_map(crate::journal::moved_of);
+        if !opened.is_some_and(|moved| moved.to_partition == held.partition) {
+            return Ok(());
+        }
         for (d, store) in self.stores.iter().enumerate() {
-            let left = store.account_row(account_id)?.filter(|_| d != at);
-            if let Some(partition) = left {
+            if d == at as usize {
+                continue;
+            }
+            if let Some(partition) = store.account_row_asked(account_id)? {
                 let gone = store.forget_moved_out(account_id, &partition)?;
                 tracing::info!(
                     account_id,
