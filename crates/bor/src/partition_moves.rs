@@ -226,11 +226,12 @@ impl Mover {
     /// its group -> `moving` to `target` in database `to_database`. None
     /// where the moves are not run through the record. Refused by name
     /// where the record holds no row for it, or refuses the intent, or
-    /// where `source` holds it short of its last move's close.
+    /// where its source ([`Self::source_of`], `unnamed` where the row names
+    /// none) holds it short of its last move's close.
     fn intend(
         &self,
         partition: &str,
-        source: &PostgresStore,
+        unnamed: &Arc<PostgresStore>,
         target: u32,
         to_database: u32,
         asked: &Asked,
@@ -264,6 +265,7 @@ impl Mover {
                 ),
             })?;
         drop(client);
+        let source = self.source_of(partition, &read, unnamed)?;
         if let Some(refused) = self.short_of_close(partition, &read, source)? {
             return Err(refused);
         }
@@ -1002,6 +1004,21 @@ impl Mover {
             .map(|_| home))
     }
 
+    /// The database a move of `partition` closes it in: the one its `row`
+    /// names, wherever its owner's home is and whoever asks for the move (DL
+    /// 2026-12-25 01:32); `unnamed` where the row names none yet.
+    fn source_of<'a>(
+        &'a self,
+        partition: &str,
+        row: &Assigned,
+        unnamed: &'a Arc<PostgresStore>,
+    ) -> Result<&'a Arc<PostgresStore>> {
+        match row.database {
+            Some(here) => self.named(partition, here as usize),
+            None => Ok(unnamed),
+        }
+    }
+
     /// Whether the record's row of `partition` names database `d` now, or no
     /// row or no record says.
     fn in_record(&self, partition: &str, d: usize) -> Result<bool> {
@@ -1090,9 +1107,13 @@ impl Mover {
         // member reads both.
         if self.rollout.is_some() && self.stores.len() > 1 {
             let from = self.owner_now(partition)?;
-            let written = match self.misplaced(partition, from)? {
+            let found = match self.misplaced(partition, from)? {
                 Some(d) => &self.stores[d],
                 None => self.database_of(from),
+            };
+            let written = match self.assigned_now(partition)? {
+                Some(row) => self.source_of(partition, &row, found)?,
+                None => found,
             };
             if !Arc::ptr_eq(written, self.database_of(target)) {
                 self.wait_for_rollout(partition);
@@ -1101,9 +1122,10 @@ impl Mover {
         self.run_from(partition, target, asked, None)
     }
 
-    /// [`Self::run`], from database `from_database` where its records are
-    /// there rather than in its owner's (a database count raised: a move to
-    /// the owner's own database, its group unchanged).
+    /// [`Self::run`]. `from_database` is where its records are when not in
+    /// its owner's home (a database count raised: a move to the owner's own
+    /// database, its group unchanged): the source only where the record
+    /// names none ([`Self::source_of`]).
     fn run_from(
         &self,
         partition: &str,
@@ -1135,6 +1157,10 @@ impl Mover {
         let to = self.database_of(target);
         let to_database = meridian_changes::databases::of_group(target, self.stores.len() as u32);
         let intended = self.intend(partition, source, target, to_database, asked)?;
+        let source = match &intended {
+            Some(intended) => self.source_of(partition, &intended.moving, source)?,
+            None => source,
+        };
         // A mover stopped here leaves the record `moving` and its source
         // open, undone from the record (M2 4.2, Crashes): a test stops it
         // here.
