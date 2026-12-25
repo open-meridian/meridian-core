@@ -3698,19 +3698,9 @@ impl Store for PostgresStore {
             return Ok(Shown::Other);
         };
         let mut conn = self.conn()?;
-        // A take raises the control partition's head where the record names
-        // it alone: in another database, the head of one of the items the
-        // record names there speaks for the seat.
-        if self.groups.holds_control()
-            && self
-                .fence
-                .placed_in(CONTROL_PARTITION)
-                .is_some_and(|d| d != self.database_number())
-        {
-            return self.item_head_shows(&mut *conn, held);
-        }
         // The whole token compared in the statement (review-b2-part1 F8);
-        // neither row is one a move lets go.
+        // neither row is one a move lets go. The control head is group 0's
+        // own row in every database, and a take raises it in each (3.3).
         let row = if self.groups.several() && !self.groups.holds_control() {
             // A group past the first: its own row's (step 3d).
             conn.query_opt(

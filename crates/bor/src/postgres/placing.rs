@@ -14,10 +14,8 @@ use std::sync::Arc;
 
 use meridian_changes::as_read::{in_time, AsRead, Asks};
 use meridian_changes::assignment::{Assigned, Seated};
-use meridian_changes::held::Shown;
 use meridian_changes::reach::Reach;
 use meridian_changes::seat::{silent, silent_where_cancelled};
-use meridian_changes::token::Token;
 
 use super::*;
 use crate::partition_moves::OpenRecord;
@@ -1092,46 +1090,6 @@ impl PostgresStore {
             )));
         }
         Ok(true)
-    }
-
-    /// [`crate::Store::head_shows`] in a database the control partition is
-    /// not in: whether one open head here, of an item the record named here
-    /// for this writer, shows the token held for that item (M2 section 5
-    /// rule 5, "The grain"). It confirms or it does not, and never says
-    /// another holds the seat: a head above may be a move's, not learnt
-    /// yet. The seat's own database says that.
-    pub(super) fn item_head_shows(
-        &self,
-        conn: &mut impl postgres::GenericClient,
-        held: Token,
-    ) -> Result<Shown> {
-        let here = Some(self.database_number());
-        let item = conn
-            .query(
-                "SELECT partition, writer_group FROM book_partition_head
-                  WHERE state = 'open' ORDER BY partition",
-                &[],
-            )
-            .map_err(unavailable)?
-            .iter()
-            .filter(|row| super::owned_in_row(self.groups, row))
-            .map(|row| row.get::<_, String>(0))
-            .find(|item| self.fence.placed_in(item) == here);
-        let Some(item) = item else {
-            return Ok(Shown::Other);
-        };
-        let Ok((generation, epoch)) = self.fence.token_of(&item).max(held).stored() else {
-            return Ok(Shown::Other);
-        };
-        let shown = conn
-            .query_opt(
-                "SELECT 1 FROM book_partition_head
-                  WHERE partition = $3 AND state = 'open'
-                    AND (generation, epoch) = ($1::integer, $2::bigint)",
-                &[&generation, &epoch, &item],
-            )
-            .map_err(unavailable)?;
-        Ok(shown.map_or(Shown::Other, |_| Shown::Held))
     }
 
     /// `partition` moved into this writer's group, opened here by this

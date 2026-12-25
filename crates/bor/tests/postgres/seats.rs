@@ -664,38 +664,43 @@ fn each_item_is_raised_in_the_database_the_record_names_and_only_there() {
     );
 }
 
-/// M2 section 5 rule 5, "The grain": in a database the record names for
-/// some of its items and not for the control partition, whose head a take
-/// leaves as it is there, the bound's head read is of one of those items
-/// at the token held for it, above the seat's or not. It never says another
-/// holds the seat: that is the seat's own database's to say.
+/// M2 section 5 rule 5, "The grain", and 4.6: the bound's head read of
+/// group 0 is of the control row in every database, one the record does not
+/// place the control partition in too. Each take raises it there with its
+/// items, so another's take shows as a higher head in whichever database it
+/// raised. An item's own head above it, a move's raise, takes no seat.
 #[test]
-fn a_head_read_where_the_control_partition_is_not_is_of_an_item_there() {
+fn group_0s_head_read_is_of_the_control_row_in_every_database() {
     use meridian_changes::held::Shown;
     let (urls, spread, _record) = two_book_databases(2, None);
     let shows = |d: u32| {
         let store = spread.database(d);
         store.head_shows(Store::token(store.as_ref())).unwrap()
     };
-    for (seat, item) in [(45, 45), (47, 50)] {
-        let by = with_items_in(seat, &[("control", 0, seat), ("P1", 1, item)]);
-        assert_eq!(Store::take_over(&spread, &by).unwrap(), seat);
-        assert!(epoch_in(&urls[1], "control") < 45, "not raised there");
-        assert_eq!([shows(0), shows(1)], [Shown::Held, Shown::Held]);
-    }
-    // Another holder's raise, at both.
-    let raise = |d: usize, partition: &str| {
+    let raise = |d: usize, partition: &str, epoch: i64| {
         postgres::Client::connect(&urls[d], postgres::NoTls)
             .unwrap()
             .execute(
-                "UPDATE book_partition_head SET epoch = 60 WHERE partition = $1",
-                &[&partition],
+                "UPDATE book_partition_head SET epoch = $2 WHERE partition = $1",
+                &[&partition, &epoch],
             )
             .unwrap();
     };
-    raise(1, "P1");
-    raise(0, "control");
-    assert_eq!([shows(0), shows(1)], [Shown::Higher, Shown::Other]);
+    for (seat, item) in [(45, 45), (47, 50)] {
+        let by = with_items_in(seat, &[("control", 0, seat), ("P1", 1, item)]);
+        assert_eq!(Store::take_over(&spread, &by).unwrap(), seat);
+        let control = [0, 1].map(|d| epoch_in(&urls[d], "control"));
+        assert_eq!(control, [seat as i64; 2], "raised in both");
+        assert_eq!([shows(0), shows(1)], [Shown::Held, Shown::Held]);
+    }
+    // A move's raise of the item there: the seat is held still.
+    raise(1, "P1", 60);
+    assert_eq!([shows(0), shows(1)], [Shown::Held, Shown::Held]);
+    // Another take's raise, in the one database and then in the other.
+    raise(1, "control", 60);
+    assert_eq!([shows(0), shows(1)], [Shown::Held, Shown::Higher]);
+    raise(0, "control", 60);
+    assert_eq!([shows(0), shows(1)], [Shown::Higher, Shown::Higher]);
 }
 
 /// T11 and E3 (M2 4.1 step 2, 6.2; DL 2026-12-19, an act needing an item
