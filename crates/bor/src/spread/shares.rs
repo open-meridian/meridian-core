@@ -45,7 +45,8 @@ impl Spread {
     /// -- answered at its source and left out at its target (m9): never
     /// missed until its target opens it, and never read twice, an open made
     /// between this look and the target's read included. A row a database
-    /// never let go of, its move opened since, counts for nothing. Each
+    /// never let go of counts for nothing: the account's move opened since,
+    /// or its partition moved out from under it, with no close there. Each
     /// partition with the token this member's map routes it by, held against
     /// its head in the database's own snapshot (M2 section 5, rules 2 to 4):
     /// no head is read here for that.
@@ -91,7 +92,7 @@ impl Spread {
                 if accounts.is_empty() {
                     continue;
                 }
-                for account in store.not_opened(&accounts, &self.stores[e], &written[e])? {
+                for account in store.not_opened(&accounts, &self.stores[e])? {
                     shares[e].not.push(account.clone());
                     shares[d].also.push(account);
                 }

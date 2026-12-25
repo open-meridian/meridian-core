@@ -3,6 +3,7 @@
 //! head says so. The account is given once, or the read is refused to be
 //! asked again.
 
+use super::super::moved_in::left::{held_whole, moved_and_written};
 use super::super::placing::{moved_by_request, swept_until_opened};
 use super::one::placed;
 use super::*;
@@ -161,5 +162,63 @@ async fn every_read_gives_an_account_moving_back_over_a_row_not_let_go_once() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
     assert!(blocking(|| swept_until_opened(&h, &account, &from)));
+    blocking(move || drop(h));
+}
+
+/// Its partition moved from database 0 to 1, which let none of its accounts
+/// go, and the account moved on from it to a partition in database 2: given
+/// once by every read, both while it is closed in 1 and not opened in 2, and
+/// once it is open there. Before, database 0 took it for one between its
+/// close and its open, and gave it beside the database that holds it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn every_read_gives_an_account_moved_on_from_a_partition_not_let_go_once() {
+    let (from, to) = (partition_of(0, 3), partition_of(1, 1));
+    let placed = [(to.clone(), 2)];
+    let h = blocking(|| databases_placing(3, None, &placed));
+    let account = accounts_in("ACC-CROSSED-ON", &from, 1, &h.zero.0, h.zero.1.as_ref())
+        .await
+        .remove(0);
+    write_once(&h.zero.0, &account, 2).await.unwrap();
+    let whole: Vec<usize> = blocking(|| {
+        let reads = every_read().into_iter();
+        reads
+            .map(|(_, read)| read(h.zero.1.as_ref()).unwrap())
+            .collect()
+    });
+    let stop = |point: &'static str, key: &str| {
+        let stopped = |_: &str| -> Result<(), String> { Err("stopped here".into()) };
+        points::arm(point, key, Arc::new(stopped));
+    };
+    let rows = |h: &TwoDatabases| -> Vec<Option<String>> {
+        blocking(|| (0..3).map(|d| held_whole(h, d, &account).0).collect())
+    };
+    let mut wrong = Vec::new();
+    let mut look = |h: &TwoDatabases, when: &str| {
+        for ((name, read), whole) in every_read().into_iter().zip(&whole) {
+            let given = blocking(|| read(h.zero.1.as_ref()));
+            if !matches!(&given, Ok(given) if given == whole) {
+                wrong.push(format!("{when}, {name}: {whole}, then {given:?}"));
+            }
+        }
+    };
+    let (on, there) = (Some(from.clone()), Some(to.clone()));
+    stop("book.forget.listed", &from);
+    moved_and_written(&h, &from, 1, &account).await;
+    points::disarm("book.forget.listed", &from);
+    assert_eq!(rows(&h), [on.clone(), on.clone(), None], "not let go in 0");
+    look(&h, "its partition moved");
+    stop("book.account.switched", &account);
+    let closed = moved_by_request(&h, 1, &account, &to).await;
+    points::disarm("book.account.switched", &account);
+    assert!(closed.is_err(), "closed, and not opened: {closed:?}");
+    assert_eq!(rows(&h), [on.clone(), there.clone(), None], "closed in 1");
+    look(&h, "closed");
+    stop("book.account.left", &account);
+    let opened = moved_by_request(&h, 1, &account, &to).await;
+    points::disarm("book.account.left", &account);
+    opened.expect("open, whatever is left where it was");
+    assert_eq!(rows(&h), [on, there.clone(), there], "let go nowhere");
+    look(&h, "opened");
+    assert!(wrong.is_empty(), "{wrong:#?}");
     blocking(move || drop(h));
 }

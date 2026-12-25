@@ -254,17 +254,17 @@ impl PostgresStore {
     }
 
     /// Those of `placed`, each with the partition its row here names, that
-    /// are not open in `elsewhere`, the database that writes `written`,
-    /// theirs among them. One closed here toward its partition is open there
-    /// where that one holds the open of the close: never by a row alone,
-    /// which one that never let go of it has too, nor by its row here, which
-    /// stays so after its open. One never closed here is where that one's
-    /// row names a partition written there (DL 2026-12-25 05:02, 2).
+    /// closed here toward it and are not open in `elsewhere`, the database
+    /// that writes it: that one holds no open of a close made here. Never by
+    /// a row there, which one that never let go of the account has too, nor
+    /// by its row here, which stays so after its open. One with no close here
+    /// toward its partition is between no close and open of this database's,
+    /// wherever it is by now: its partition moved out from under its row (DL
+    /// 2026-12-25 05:02, 2, and 05:30, 4).
     pub(crate) fn not_opened(
         &self,
         placed: &BTreeMap<String, String>,
         elsewhere: &PostgresStore,
-        written: &[String],
     ) -> Result<Vec<String>> {
         let accounts: Vec<&String> = placed.keys().collect();
         let moves = self
@@ -285,31 +285,20 @@ impl PostgresStore {
             }
         }
         let keys: Vec<&String> = opens.values().flatten().collect();
-        let mut there = elsewhere.conn()?;
-        let mut held = |held: &str, by: &[&(dyn postgres::types::ToSql + Sync)]| {
-            let rows = there.query(held, by).map_err(unavailable)?;
-            Ok::<_, StoreError>(
-                rows.iter()
-                    .map(|row| row.get(0))
-                    .collect::<BTreeSet<String>>(),
+        let opened: BTreeSet<String> = elsewhere
+            .conn()?
+            .query(
+                "SELECT idempotency_key FROM book_entry
+                  WHERE account_id = ANY($1) AND idempotency_key = ANY($2)
+                    AND sender IN ('book', '')",
+                &[&accounts, &keys],
             )
-        };
-        let opened = held(
-            "SELECT idempotency_key FROM book_entry
-              WHERE account_id = ANY($1) AND idempotency_key = ANY($2)
-                AND sender IN ('book', '')",
-            &[&accounts, &keys],
-        )?;
-        let rows = held(
-            "SELECT account_id FROM book_account
-              WHERE account_id = ANY($1) AND partition = ANY($2)",
-            &[&accounts, &written],
-        )?;
-        let open = |account: &String| match opens.get(account) {
-            Some(opens) => opens.iter().all(|open| opened.contains(open)),
-            None => rows.contains(account),
-        };
-        Ok(placed.keys().filter(|a| !open(a)).cloned().collect())
+            .map_err(unavailable)?
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        opens.retain(|_, opens| !opens.iter().all(|open| opened.contains(open)));
+        Ok(opens.into_keys().collect())
     }
 
     /// Whether this database's head of `partition` stands open at what a
