@@ -3,6 +3,7 @@
 //! what it does not run is refused by name, and is as it was once the count
 //! is raised again.
 
+use super::held_split::{migrated, started};
 use super::moved_reads::priced;
 use super::moves::{opener, record_of, taken_of};
 use super::*;
@@ -116,8 +117,12 @@ fn a_dataset_in_a_database_the_lake_no_longer_runs_is_refused_by_name_until_it_d
     // Raised again: as it was, and written on.
     let after = a.one.read(&latest_query(&a.dataset, &a.low, true)).unwrap();
     assert_eq!(keys_of(&after), keys_of(&before));
+    // By its owner seated in the record again: the head there is under the
+    // record's token, which a writer of no seat is fenced by.
+    migrated(&record, &a.urls, 2);
     let row = priced(&a.dataset, "l9", &a.low, 9);
-    a.one.record(&a.dataset, vec![row], 10_000).unwrap();
+    let owner = started(&a.urls, 1, 2, &record);
+    owner.lake.record(&a.dataset, vec![row], 10_000).unwrap();
 }
 
 /// A dataset moved to database 1 leaves its latest rows where it was: the

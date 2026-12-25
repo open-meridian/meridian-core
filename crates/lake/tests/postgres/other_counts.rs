@@ -164,7 +164,9 @@ fn read_at_other_counts(tag: &str, count: u32, target: u32, groups: u32, databas
         assert!(wrong.is_empty(), "{when}:\n{}", wrong.join("\n"));
     };
     judged("moved");
-    restated(&a, &writer(target));
+    // By its owner seated in the record: the switch left the head under the
+    // record's token, which a writer of no seat is fenced by.
+    restated(&a, &started(&a.urls, target, count, &record).lake);
     taken(1);
     judged("restated");
 }
@@ -227,11 +229,14 @@ fn write_at_other_counts(tag: &str, count: u32, target: u32, groups: u32, databa
     let stale = started(&urls, 0, groups, &record);
     let wrote = stale.lake.record(&dataset, row("late"), 3_000);
     assert_eq!(now(&record, &dataset), named, "{wrote:?}");
+    // Or, before any token is compared, for a database its take never
+    // raised: no identity of it is held (M2 3.3).
+    let not_raised = |words: &String| words == meridian_changes::timeline::NOT_GOOD_HERE;
     assert!(
         matches!(
-            wrote,
+            &wrote,
             Err(StoreError::Fenced(_) | StoreError::NotOwned { .. })
-        ),
+        ) || matches!(&wrote, Err(StoreError::Unavailable(words)) if not_raised(words)),
         "{wrote:?}"
     );
     assert_eq!(held(), before, "{wrote:?}");

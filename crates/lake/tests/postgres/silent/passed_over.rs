@@ -94,55 +94,12 @@ fn recorded_in(lake: &Lake, d: usize, dataset: &str, subject: &str, n: i64) {
     }
 }
 
-/// Database `d` silent from now until a transaction in database `other`,
-/// open while `d` is asked, has ended: `d` answers what follows it. That
-/// transaction by its session and its start, whatever it runs meanwhile.
-fn silent_until_answered(lake: &Lake, d: usize, other: usize) -> std::thread::JoinHandle<()> {
-    let mut silence = lake.silent(d);
-    let asked: String = silence
-        .query_one("SELECT current_database()::text", &[])
-        .unwrap()
-        .get(0);
-    let mut watch = postgres::Client::connect(&lake.urls[other], postgres::NoTls).unwrap();
-    std::thread::spawn(move || {
-        let until = std::time::Instant::now() + Duration::from_secs(30);
-        let mut seen: Option<(i32, String)> = None;
-        while std::time::Instant::now() < until {
-            let open: Vec<(i32, String, bool)> = watch
-                .query(
-                    "SELECT pid, xact_start::text,
-                            state = 'idle in transaction' AND EXISTS (
-                                SELECT 1 FROM pg_stat_activity asked
-                                 WHERE asked.datname = $1 AND asked.wait_event_type = 'Lock')
-                       FROM pg_stat_activity
-                      WHERE datname = current_database() AND xact_start IS NOT NULL",
-                    &[&asked],
-                )
-                .unwrap()
-                .iter()
-                .map(|row| (row.get(0), row.get(1), row.get(2)))
-                .collect();
-            match &seen {
-                Some((pid, began)) if !open.iter().any(|(p, b, _)| (p, b) == (pid, began)) => break,
-                Some(_) => {}
-                None => {
-                    let waits = open.into_iter().find(|(.., waits)| *waits);
-                    seen = waits.map(|(pid, began, _)| (pid, began));
-                }
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        drop(silence);
-        assert!(seen.is_some(), "database {other} was never written to");
-    })
-}
-
 /// A dataset the record places in this writer group's own database, an old
-/// open row of it left in its other one by a failover: the first look finds
-/// its own database silent and goes to the old row. "Placed elsewhere" is
-/// then this same writer's to record, so the batch is refused, its place not
-/// moved, and recorded at home once that answers. Before, the write was
-/// passed over as another writer's.
+/// open row of it left in its other one by a failover: its own database is
+/// silent, and the write never goes to the old row. The batch is refused,
+/// its place not moved, and recorded at home once that answers. Before the
+/// record routed it, the first look went to the old row, and the write was
+/// passed over as placed elsewhere, another writer's.
 #[test]
 fn a_write_routed_to_this_writers_other_database_is_never_passed_over_as_placed_elsewhere() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -155,9 +112,9 @@ fn a_write_routed_to_this_writers_other_database_is_never_passed_over_as_placed_
     let (_record, _stores, member) = seated(&lake, &[(&dataset, 0), (&other, 1)], &[]);
     let (_served, mut writer) = streaming(member, &[&dataset]);
     let write = a_callers_write(&dataset, "p1", &subject, 1, 5_000);
-    let silence = silent_until_answered(&lake, 0, 1);
+    let silence = lake.silent(0);
     let taken = writer.take(vec![write.clone()]).map(drop);
-    silence.join().unwrap();
+    drop(silence);
     assert!(
         taken.is_err() && writer.next() == 1,
         "p1 passed over: {taken:?}, next {}",
