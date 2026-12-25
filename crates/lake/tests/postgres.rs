@@ -16863,10 +16863,20 @@ impl Carried {
     /// `url`, at this address in place of the test database's own.
     fn at(&self, url: &str) -> String {
         let config: postgres::Config = url.parse().expect("a postgres url");
+        let host = match &config.get_hosts()[0] {
+            postgres::config::Host::Tcp(host) => host,
+            #[cfg(unix)]
+            other => panic!("the test database is not on TCP: {other:?}"),
+        };
         let own = config.get_ports().first().copied().unwrap_or(5432);
-        let here = url.replacen(&format!(":{own}/"), &format!(":{}/", self.port), 1);
-        assert_ne!(here, url, "the URL names its port");
-        here.replacen("localhost", "127.0.0.1", 1)
+        // The host with the port: CI's is not this machine's.
+        let here = url.replacen(
+            &format!("@{host}:{own}/"),
+            &format!("@127.0.0.1:{}/", self.port),
+            1,
+        );
+        assert_ne!(here, url, "the URL names its user, host and port");
+        here
     }
 
     fn cut(&mut self) {
