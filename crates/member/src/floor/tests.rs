@@ -623,3 +623,34 @@ fn a_session_refused_by_a_database_shutting_down_says_the_servers_words_and_sqls
         "it does not say the SQLSTATE: {refused}"
     );
 }
+
+/// Where no floor is kept, the record alone says whether an identity is
+/// answered: a member started again raises nothing, a new timeline raises
+/// once, and a raise another made first is refused.
+#[tokio::test]
+async fn with_no_floor_an_identity_is_raised_for_once_by_the_record() {
+    let api = Api::holding(0);
+    let mut record = Record::at(&api, 1);
+    let first = identity("7350000000000000001", 1);
+    let raise = raise_by_the_record(&mut record, &first).await;
+    assert!(matches!(raise, Ok(Raised::Won(2))), "{raise:?}");
+    let again = raise_by_the_record(&mut record, &first).await;
+    assert!(matches!(again, Ok(Raised::Answered(2))), "{again:?}");
+    // A new timeline: the record names another.
+    record.named = false;
+    record.read_as = Some(1);
+    let next = identity("7350000000000000001", 2);
+    let refused = raise_by_the_record(&mut record, &next).await;
+    assert!(matches!(refused, Ok(Raised::Refused(_))), "{refused:?}");
+    let raise = raise_by_the_record(&mut record, &next).await;
+    assert!(matches!(raise, Ok(Raised::Won(3))), "{raise:?}");
+    assert_eq!(
+        record.causes,
+        [
+            CONTROL_FIRST_IDENTITY,
+            CONTROL_FIRST_IDENTITY,
+            CONTROL_TIMELINE
+        ]
+    );
+    assert!(raise_by_the_record(&mut record, "").await.is_err());
+}

@@ -310,7 +310,7 @@ pub(super) fn as_a_member<T>(f: impl FnOnce() -> T) -> T {
 }
 
 /// The record's generation, and the cause of its newest raise.
-fn generation_and_cause(url: &str) -> (i32, Option<String>) {
+pub(super) fn generation_and_cause(url: &str) -> (i32, Option<String>) {
     let mut client = postgres::Client::connect(url, postgres::NoTls).unwrap();
     let generation: i32 = client
         .query_one("SELECT generation FROM ownership_generation", &[])
@@ -968,7 +968,7 @@ fn a_take_whose_statement_on_the_record_times_out_is_refused_naming_the_control_
 /// The record's answered identity set to `identity`, none where `None`: as
 /// a raise on another identity, or one made before the record kept it,
 /// leaves it.
-fn plant_named(url: &str, identity: Option<&str>) {
+pub(super) fn plant_named(url: &str, identity: Option<&str>) {
     postgres::Client::connect(url, postgres::NoTls)
         .unwrap()
         .execute(

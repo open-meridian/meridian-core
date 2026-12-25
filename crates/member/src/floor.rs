@@ -51,6 +51,9 @@ pub const WAITS_FOR_THE_RAISE: &str = "the record names no raise answering it ye
 /// How many raises the floor lists, newest last.
 pub const RAISES_KEPT: usize = 64;
 
+/// The generation the record is made at.
+const FIRST_GENERATION: u32 = 1;
+
 /// How many times a raise reads the floor again after losing the write to
 /// another raise, before it says so and waits.
 const RACES_AT_MOST: usize = 8;
@@ -395,26 +398,72 @@ pub async fn raise_for_new_timeline(
                 (cause, raised)
             }
         };
-        return match record.raise(cause, row, raised).await {
-            Raise::Won(written) => Ok(Raised::Won(written)),
-            Raise::Refused(words) => Ok(Raised::Refused(words)),
-            Raise::NoRight(words) => Err(Unread::NoRight(words)),
-            Raise::NotKnown(why) => match record.landed(raised).await {
-                Ok(true) => Ok(Raised::Won(raised)),
-                // The floor is ahead of the row: harmless, generations may
-                // skip (M2 2.3).
-                Ok(false) => Err(format!("the raise to generation {raised} did not land: {why}").into()),
-                Err(failed) => Err(format!(
-                    "the raise to generation {raised} is not known ({why}) and was not read back: {failed}"
-                )
-                .into()),
-            },
-        };
+        return landed(record, cause, row, raised).await;
     }
     Err(
         format!("the generation floor was written by another raise {RACES_AT_MOST} times running")
             .into(),
     )
+}
+
+/// The raise from `row` to `raised` called, and read back where its outcome
+/// is not known.
+async fn landed(
+    record: &mut impl ControlRecord,
+    cause: &'static str,
+    row: u32,
+    raised: u32,
+) -> Result<Raised, Unread> {
+    match record.raise(cause, row, raised).await {
+        Raise::Won(written) => Ok(Raised::Won(written)),
+        Raise::Refused(words) => Ok(Raised::Refused(words)),
+        Raise::NoRight(words) => Err(Unread::NoRight(words)),
+        Raise::NotKnown(why) => match record.landed(raised).await {
+            Ok(true) => Ok(Raised::Won(raised)),
+            // A floor is ahead of the row: harmless, generations may skip
+            // (M2 2.3).
+            Ok(false) => Err(format!("the raise to generation {raised} did not land: {why}").into()),
+            Err(failed) => Err(format!(
+                "the raise to generation {raised} is not known ({why}) and was not read back: {failed}"
+            )
+            .into()),
+        },
+    }
+}
+
+/// [`raise_for_new_timeline`] where the deployment keeps no floor
+/// ([`crate::record::NO_FLOOR`]): an identity the record names is answered,
+/// and any other raises one above the row, once, by the record's own compare.
+///
+/// The floor is for a generation that outlives the control database's loss
+/// of it: a store in another database still holds heads at it, and a raise
+/// from the row alone would issue it twice. Where one Postgres holds the
+/// record and every store, the loss takes the heads with the row, so no head
+/// is at a generation the row does not hold or pass. What a process still
+/// running holds in memory is not covered: a database restored to an earlier
+/// point is started with its members stopped.
+///
+/// With no floor to say whether a timeline was answered before, a record
+/// still at its first generation answers its first identity, and any later
+/// one a new timeline.
+pub async fn raise_by_the_record(
+    record: &mut impl ControlRecord,
+    identity: &str,
+) -> Result<Raised, Unread> {
+    if identity.is_empty() {
+        return Err(IN_RECOVERY.to_string().into());
+    }
+    let row = record.generation().await?;
+    if record.names().await? {
+        return Ok(Raised::Answered(row));
+    }
+    let raised = next_generation(row).map_err(|past| past.to_string())?;
+    let cause = if row <= FIRST_GENERATION {
+        CONTROL_FIRST_IDENTITY
+    } else {
+        CONTROL_TIMELINE
+    };
+    landed(record, cause, row, raised).await
 }
 
 /// The generation of a raise the floor lists for `identity` that the record
@@ -654,6 +703,27 @@ impl Look {
             identity: std::sync::Arc::clone(&own),
             raised_on: own,
             answered: std::sync::Mutex::default(),
+        })
+    }
+
+    /// The look of the conductor where no floor is kept: raising the record at
+    /// `url` by the record alone ([`raise_by_the_record`]), with no API
+    /// client.
+    pub fn keeping_none(url: &str) -> Result<Self, String> {
+        let config = meridian_changes::database_config(url)
+            .map_err(|failed| format!("the record's database URL: {failed}"))?;
+        let tls = meridian_changes::tls::database_tls()
+            .map_err(|failed| format!("the record's database TLS: {failed}"))?;
+        Ok(Self {
+            raise: Some(Box::new(
+                move |identity: &str, read: &std::sync::Arc<IdentityOf>| {
+                    let mut record = Reconnecting::with(config.clone(), tls.clone())
+                        .answering(identity, std::sync::Arc::clone(read));
+                    let identity = identity.to_string();
+                    blocking(async move { raise_by_the_record(&mut record, &identity).await })
+                },
+            )),
+            ..Self::waiting()
         })
     }
 

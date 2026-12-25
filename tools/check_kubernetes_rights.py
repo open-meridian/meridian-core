@@ -108,6 +108,9 @@ MEMBER_KINDS = ("Deployment", "StatefulSet", "DaemonSet")
 # with a lease in the ha profile: the containers the ha render must show.
 SEAT_HOLDERS = ("bor", "conductor", "instrument", "lake", "street")
 FLOOR_VAR = "MERIDIAN_GENERATION_FLOOR_CONFIG_MAP"
+# The value that says a deployment keeps no floor (record.rs, NO_FLOOR): a
+# compose file's, and no container's of a render, a Job's included.
+NO_FLOOR = re.compile(rf"^\s+- name: {FLOOR_VAR}\n\s+value:[ \t]*[\"']?none[\"']?\s*$", re.M)
 DEPLOYMENT_VAR = "MERIDIAN_DEPLOYMENT_ID"
 POD_KINDS = ("Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob")
 CONTAINER = re.compile(r"^(\s+)- name: (\S+)\n\1  image:", re.M)
@@ -328,6 +331,10 @@ def floor_wiring(render: str, fullname: str, profile: str = "default") -> list[s
                         f"named {', '.join(sorted(set(SEAT_HOLDERS) - leased))}: found "
                         f"{', '.join(sorted(leased)) or 'none'}, so the floor's wiring was held to less than the "
                         f"five seat holders")
+    for doc in documents(render):
+        if NO_FLOOR.search(doc):
+            problems.append(f"{top(doc, 'kind')} {name_of(doc)} is told that no floor is kept ({FLOOR_VAR} is "
+                            f"none): that is a compose file's to say, and a pod told it does not start")
     if "conductor" not in found:
         problems.append("the render shows no conductor told the record, so the raiser's wiring was not held")
     return problems
@@ -446,6 +453,7 @@ def self_test() -> int:
         "a store with no lease told the floor": tolerant(FULLNAME, store_told=True, store_account="{fullname}-conductor"),
         "a store bound to the floor and not told it": tolerant(FULLNAME, store_account="{fullname}-conductor"),
         "the conductor not told the floor": tolerant(FULLNAME, conductor_told=False),
+        "a Job told that no floor is kept": wired(FULLNAME) + wired(FULLNAME, floor="none", lease=False, kind="Job"),
         "a seat holder not told the record": tolerant(FULLNAME).replace(RECORD_VAR, "MERIDIAN_RECORD_URL", 2),
     }
     for what, render in wiring.items():

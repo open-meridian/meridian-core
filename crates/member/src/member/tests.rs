@@ -4609,17 +4609,17 @@ fn a_writer_with_no_lease_waits_in_place_for_its_seat_and_adopts_nothing() {
     );
 }
 
-/// DL 2026-12-21, condition 5 (the CTO's red 10): the conductor told the
-/// record and no floor does not start, by name; a store told none waits
-/// for the raise; told the floor, either raises.
+/// DL 2026-12-21, condition 5: the conductor told the record and no floor
+/// does not start, by name; a store waits; told the floor, either raises.
 #[test]
 fn the_conductor_told_the_record_and_no_floor_does_not_start() {
-    let said = crate::record::raises("conductor", false).expect_err("no floor");
+    use crate::record::{raises, Floor};
+    let said = raises("conductor", &Floor::NotTold).expect_err("no floor");
     assert!(
         said.contains("conductor") && said.contains("MERIDIAN_GENERATION_FLOOR_CONFIG_MAP"),
         "{said}"
     );
-    assert_eq!(crate::record::raises("conductor", true), Ok(true));
-    assert_eq!(crate::record::raises("bor", false), Ok(false));
-    assert_eq!(crate::record::raises("lake", true), Ok(true));
+    assert_eq!(raises("conductor", &Floor::Kept("a".into())), Ok(true));
+    assert_eq!(raises("bor", &Floor::NotTold), Ok(false));
+    assert_eq!(raises("lake", &Floor::Kept("a".into())), Ok(true));
 }
