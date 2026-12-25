@@ -987,7 +987,7 @@ async fn handed_on_beside_a_silent_database(landed: Landed) -> Result<(), String
             )),
             // Refused by name within the bound, to be asked again (M2 6.2).
             (Landed::InTheSilent, Err(why))
-                if why.contains("database 1 does not answer")
+                if why.contains("the book's database 1")
                     && took < 3 * meridian_changes::as_read::ANSWERS_WITHIN => {}
             (_, Ok(())) if took < SERVED_WITHIN => done += 1,
             _ => faults.push(format!(

@@ -5508,6 +5508,11 @@ impl PostgresStore {
         &self.asks
     }
 
+    /// Whether this database answers.
+    pub(crate) fn answers(&self) -> &Answers {
+        self.pool.answers()
+    }
+
     /// How many heads [`Self::head_at`] has been asked here.
     #[doc(hidden)]
     pub fn heads_asked(&self) -> u64 {

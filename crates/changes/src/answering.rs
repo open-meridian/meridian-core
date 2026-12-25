@@ -143,6 +143,15 @@ impl Answers {
         silent.then(|| self.words())
     }
 
+    /// Why an ask of it that was given up on, for `why`, is refused: by its
+    /// name, whether it is not answering or its sessions are all held.
+    pub fn given_up_on(&self, why: &str) -> String {
+        self.refusal().unwrap_or_else(|| {
+            let name = self.name.lock().unwrap_or_else(PoisonError::into_inner);
+            format!("{name}: {why}")
+        })
+    }
+
     /// Why an ask of it is refused.
     fn words(&self) -> String {
         let name = self.name.lock().unwrap_or_else(PoisonError::into_inner);

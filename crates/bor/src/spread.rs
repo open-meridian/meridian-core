@@ -1164,16 +1164,24 @@ impl Store for Spread {
             return self.home().owner(record, id);
         }
         let mut refused = Ok(None);
-        let looks = self.stores.iter().map(|store| {
+        let looks = self.stores.iter().enumerate().map(|(d, store)| {
             let (asked, id) = (Arc::clone(store), id.to_string());
-            (store.asks(), move || asked.owner(record, &id))
+            (store.asks(), move || (d, asked.owner(record, &id)))
         });
+        // Those not answered yet, for a refusal to name.
+        let mut waits: std::collections::BTreeSet<usize> = (0..self.stores.len()).collect();
         for answer in meridian_changes::as_read::each_in_time(looks) {
+            let answer = answer.map(|(d, owner)| {
+                waits.remove(&d);
+                owner
+            });
             match answer {
                 Ok(Ok(None)) => {}
                 Ok(Ok(owner)) => return Ok(owner),
                 Ok(Err(why)) => refused = Err(why),
                 Err(silent) => {
+                    let first = waits.first().and_then(|d| self.stores.get(*d));
+                    let silent = first.map_or(silent.clone(), |s| s.answers().given_up_on(&silent));
                     refused = Err(StoreError::Unavailable(format!(
                         "{id}'s account was not read from every database of the book ({silent}): \
                          ask again in a moment"
