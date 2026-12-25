@@ -2488,10 +2488,10 @@ e2e-plugin-page: network runtime-image interop-image
 			$(E2E_PLUGIN_PAGE) down -v --remove-orphans >/dev/null 2>&1; exit 1; fi; \
 		sleep 1; done; \
 	$(E2E_PLUGIN_PAGE) up -d conductor >>.e2e-plugin-page.log 2>&1; \
-	status=0; tries=0; until $(E2E_PLUGIN_PAGE) logs sidecar 2>&1 | grep -q "the sidecar is serving"; do \
+	status=0; tries=0; until $(E2E_PLUGIN_PAGE) logs plugin-page 2>&1 | grep -q "registered, serving a page"; do \
 		tries=$$((tries + 1)); \
 		if [ $$tries -ge 60 ]; then status=1; \
-			echo "e2e-plugin-page FAILED: with the conductor started, the sidecar did not serve in 60s" >&2; break; fi; \
+			echo "e2e-plugin-page FAILED: with the conductor started, the plugin was not registered in 60s" >&2; break; fi; \
 		sleep 1; done; \
 	if [ $$status -eq 0 ]; then \
 		$(E2E_PLUGIN_PAGE) run --rm -T plugin-page-runner || status=$$?; fi; \
