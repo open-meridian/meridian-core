@@ -1112,19 +1112,23 @@ impl Mover {
     }
 
     /// The move, start to end, after [`Mover::check`] and [`Mover::begin`]:
-    /// how it ended, its record made, not yet journalled.
+    /// how it ended, its record made, not yet journalled. However it ends,
+    /// `partition` is under way no more.
     pub fn run(&self, partition: &str, target: u32, asked: &Asked) -> Result<Ended> {
-        // To another database than the one it is written in: once every
-        // member reads both.
+        let _freed = self.freed_after(partition);
+        // To another database than the one it is written in, the record's
+        // where its row names one: once every member reads both.
         if self.rollout.is_some() && self.stores.len() > 1 {
-            let from = self.owner_now(partition)?;
-            let found = match self.misplaced(partition, from)? {
-                Some(d) => &self.stores[d],
-                None => self.database_of(from),
-            };
-            let written = match self.assigned_now(partition)? {
-                Some(row) => self.source_of(partition, &row, found)?,
-                None => found,
+            let named = self.assigned_now(partition)?.and_then(|row| row.database);
+            let written = match named {
+                Some(d) => self.named(partition, d as usize)?,
+                None => {
+                    let from = self.owner_now(partition)?;
+                    match self.misplaced(partition, from)? {
+                        Some(d) => &self.stores[d],
+                        None => self.database_of(from),
+                    }
+                }
             };
             if !Arc::ptr_eq(written, self.database_of(target)) {
                 self.wait_for_rollout(partition);
@@ -1149,10 +1153,6 @@ impl Mover {
         if let (Ok(done), Some((bus, store))) = (&ended, &self.journalling) {
             journal(bus, store.as_ref(), done);
         }
-        self.under_way
-            .lock()
-            .expect("moves poisoned")
-            .remove(partition);
         ended
     }
 
