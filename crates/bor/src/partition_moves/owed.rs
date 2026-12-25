@@ -473,9 +473,12 @@ impl Mover {
         let past = row.writer_group >= self.groups.count();
         let head = heads.get(partition);
         let placed = meridian_changes::groups::owner(partition, self.groups.count());
-        // What that group raised to there, read before the head's lock is
-        // asked for: a raise since lifts the head above its row's token.
-        let raised = match head.filter(|head| past && !head.let_go) {
+        // What that group raised to there, asked only of a head at exactly
+        // its row's token, which the two tokens alone do not tell, and read
+        // before the head's lock is asked for: a raise since lifts the head
+        // above its row's token.
+        let at_its_rows = |head: &&Head| past && !head.let_go && head.token == row.token;
+        let raised = match head.filter(at_its_rows) {
             Some(_) => self.named(partition, here)?.raised_to(placed)?,
             None => None,
         };
