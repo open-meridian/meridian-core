@@ -9991,7 +9991,7 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, b
     began = time.time()
     repository, _, tag = IMAGE.rpartition(":")
     images_on_every_node(s, "before the second upgrade")
-    ROLLS.begin(s, "the second upgrade", nobody=free)
+    ROLLS.begin(s, "the second upgrade", nobody=free, ahead=[rollout.RULED_AHEAD[store] for store in moved])
     with HookLog("preflight") as preflight:
         upgraded = upgrade(f"image.repository={repository}", f"image.tag={tag}",
                            f"database.brought.patroniImage={POSTGRES_IMAGE}")

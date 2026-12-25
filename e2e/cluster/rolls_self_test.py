@@ -322,7 +322,7 @@ class Checks:
 
 
 def driven(looks, said=None, before=(), leased=("bor",), stepping=("bor",), unanswered=0, published="", kept=None,
-           podless=(), jobs_read=True, nobody=(), **how):
+           podless=(), jobs_read=True, nobody=(), ahead=(), **how):
     """`Rolls` driven over `looks` as e2e/failover/run.py drives it, a look
     a second: `(checks, asked, printed, seats)`. `said` is each pod's log,
     `(at, line)` in order, read as far as the look's time; `before` what a
@@ -366,7 +366,7 @@ def driven(looks, said=None, before=(), leased=("bor",), stepping=("bor",), unan
                       published=lambda: published, kept_at=kept,
                       clock=lambda: 100.0 + now["at"] + now["waited"],
                       wait=lambda seconds: now.update(waited=now["waited"] + seconds))
-    run.begin(s, "the roll", **({"nobody": nobody} if nobody else {}))
+    run.begin(s, "the roll", **({"nobody": nobody} if nobody else {}), **({"ahead": ahead} if ahead else {}))
     now["waited"], seats = 0, []
     for at in range(1, len(looks)):
         now["at"] = at
@@ -1189,6 +1189,57 @@ def the_second_upgrades_first_look_allows_nobody_for_the_stores_named(holds):
           True, f"a store named that is held at the first look is said, and held to the same end ({s.checked})")
 
 
+def the_second_upgrade_allows_a_moved_stores_published_copy_its_crash_loop_and_no_other(holds):
+    """While rolled back across a moved store's migration its published copy
+    ends on the schema again and again until the second upgrade deletes it
+    (PR CI 51739735267: 7gjkm, seven times, gone 56 s into the second
+    upgrade). One more of those exits inside the second upgrade's watch is
+    allowed by all of: a store named, a pod there at the first look that had
+    restarted before it, one exit with 1, saying SCHEMA_AHEAD (the decisions
+    log, 2026-12-25)."""
+    ahead = ["2026-12-25T07:10:40Z ERROR meridian_conductor: the configuration store's database is at schema version "
+             f"46, which is {rolls.SCHEMA_AHEAD} (44)."]
+
+    def again(said=ahead, name="conductor-old-x", before=3, after=4, ended=1, named=("conductor",), at_first=True,
+              image=THEIRS, twice=False, component=None):
+        new = [pod("conductor-new-a", ready=False), pod("conductor-new-b", ready=False)]
+        was = [pod(name, image, ready=False, restarts=before, ended=1 if before else None, component=component)]
+        now = [pod(name, image, ready=False, restarts=after, ended=ended, component=component)]
+        more = [pod(name, image, ready=False, restarts=after + 1, ended=ended, component=component)]
+        hold = {"bor": "bor-old-1", "conductor": ""}
+        return driven([([pod("bor-old-1", THEIRS), *new, *(was if at_first else []), *upgraded(0)], hold),
+                       ([pod("bor-old-1", THEIRS), *new, *now, *upgraded(3)], hold),
+                       ([pod("bor-old-1", THEIRS), *new, *(more if twice else now), *upgraded(3)], hold),
+                       ([pod("bor-old-1", THEIRS), pod("conductor-new-a"), pod("conductor-new-b"), *upgraded(3)],
+                        {**hold, "conductor": "conductor-new-a"})],
+                      before=[(name, said)], leased=("bor", "conductor"), stepping=("bor", "conductor"), upgrade=True,
+                      nobody=("conductor",), ahead=named)[0]
+
+    def restarted(s):
+        return [what for what in s.failed() if "no container of the runtime restarted" in what]
+    s = again()
+    holds(restarted(s) == [] and any("conductor-old-x/conductor restarted, exit 1" in note and "1 so far" in note
+                                     for note in s.noted), True,
+          f"the published copy of a store named ending on the schema once more is allowed, and said ({s.failed()} {s.noted})")
+    s = again(twice=True)
+    holds(restarted(s) == [] and any("2 so far" in note for note in s.noted), True,
+          f"and twice in the roll, each counted and said ({s.failed()} {s.noted})")
+    s = again(name="conductor-reader-old-x", component="conductor-reader")
+    holds(restarted(s) == [], True, f"and the store's published reader's ({s.failed()})")
+    # What must stay a fault, each by itself.
+    for what, how in (("exit 1 without saying the schema is ahead", {"said": ["ERROR meridian_conductor: the key could not be read"]}),
+                      ("its last words not read", {"said": []}),
+                      ("a store not held as moved", {"named": ("bor",)}),
+                      ("no store named: any other roll", {"named": ()}),
+                      ("a pod made in the second upgrade", {"at_first": False}),
+                      ("a pod whose first failure falls inside it", {"before": 0, "after": 1}),
+                      ("two exits between two looks", {"after": 5}),
+                      ("another exit code", {"ended": 75}),
+                      ("a restart of the upgraded release's replacement", {"image": OURS})):
+        s = again(**how)
+        holds(len(restarted(s)) == 1, True, f"planted: {what} fails ({s.failed()})")
+
+
 def self_test(holds):
     the_words_a_standby_says_are_the_list(holds)
     the_ha_upgrade_runs_rolls_are_each_steered_watched_and_judged(holds)
@@ -1202,3 +1253,4 @@ def self_test(holds):
     the_published_releases_restarts_are_allowed_by_name_and_no_others(holds)
     the_published_lakes_end_on_its_streams_broker_is_allowed_by_name(holds)
     the_second_upgrades_first_look_allows_nobody_for_the_stores_named(holds)
+    the_second_upgrade_allows_a_moved_stores_published_copy_its_crash_loop_and_no_other(holds)

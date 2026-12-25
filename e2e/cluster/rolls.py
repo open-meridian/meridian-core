@@ -201,6 +201,8 @@ RECOVERS_WITHIN = MOVES_WITHIN + SETTLES_WITHIN + TURNS_WITHIN
 # refused for a lease duration, and a refused writer of its second
 # connection (crates/bus/src/nats/refused.rs; member/asked.rs, refused.rs).
 BROKER = "broker"
+# What a component says as it refuses a schema ahead of it.
+SCHEMA_AHEAD = "newer than this binary understands"
 BUS_REFUSED = ("the broker refused a subscription", "the broker refused a publish")
 CONNECTING_AGAIN = "making its connection again"
 # How many of a restarted container's last lines are read.
@@ -518,7 +520,20 @@ def refused_twice(said):
     return False if whole or len(again) > 1 else None
 
 
-def restarts_as_ruled(roll, leased, ours, full, across=False, refusing=(), published=None):
+def ended_ahead(roll, event, pod, ahead):
+    """Whether a published pod's restart in a second upgrade is its store's
+    crash loop on a schema ahead of it, going on from the rollback: all of
+    its store one of `ahead` (the moved stores' workloads the rollback held,
+    by name) or that store's reader; the pod there at the roll's first look,
+    not made in it, and restarted at least once by then; one exit in the
+    event, with 1; and its last words saying SCHEMA_AHEAD."""
+    first = roll["first"]["pods"].get(event["who"])
+    return bool(pod.get("component", "").removesuffix("-reader") in ahead and first and first["uid"] == pod.get("uid")
+                and first["runs"].get(event["container"], (0, None))[0] >= 1 and event["by"] == 1
+                and event["exit"] == 1 and any(SCHEMA_AHEAD in line for line in event["said"]))
+
+
+def restarts_as_ruled(roll, leased, ours, full, across=False, refusing=(), published=None, ahead=()):
     """`(faults, allowed)`: why the runtime's containers that restarted in
     a watched roll are not as ruled, and the restarts allowed, a line each.
 
@@ -541,7 +556,9 @@ def restarts_as_ruled(roll, leased, ours, full, across=False, refusing=(), publi
     nor are the pods off this checkout's image of the workloads
     `refusing`, and their readers', which a rollback across a ruled
     migration holds to ending with exit 1 on a schema ahead of them
-    (rollout.refused_as_ruled)."""
+    (rollout.refused_as_ruled). In the second upgrade after it those pods
+    are read: one of a store in `ahead` may end so again, more than once,
+    each counted (`ended_ahead`)."""
     if not roll["looks"]:
         return ["the roll was never looked at: no restart could have been seen"], []
     servers = sum(1 for pod in roll["first"]["pods"].values() if pod["component"] == BROKER)
@@ -552,6 +569,13 @@ def restarts_as_ruled(roll, leased, ours, full, across=False, refusing=(), publi
         if pod.get("job") or ours not in pod.get("images", []) and component.removesuffix("-reader") in refusing:
             continue
         ended = f"{who}/{event['container']} restarted {event['by']} time(s), ended with exit {event['exit']}"
+        # INTERIM(v33): in the second upgrade after a rollback across a moved store's migration, that store's published copy, crash-looping on the schema since the rollback, may end with exit 1 naming the schema again before the upgrade deletes it (PR CI 51739735267: seven times while rolled back, gone 56 s into the second upgrade), each counted and said; until v33 item 2, when the release before no longer meets a schema ahead of it
+        if ahead and ours not in pod.get("images", []) and ended_ahead(roll, event, pod, ahead):
+            stepped[who] = stepped.get(who, 0) + 1
+            allowed.append(f"{who}/{event['container']} restarted, exit 1, saying its schema is \"{SCHEMA_AHEAD}\": "
+                           f"the {component}'s published copy, on a schema ahead of it since the rollback, "
+                           f"{stepped[who]} so far in this roll")
+            continue
         if published and ours not in pod.get("images", []):
             why = published.restart(component, event)
             faults += [f"{ended}: {why}"] if why else []
@@ -1025,9 +1049,9 @@ class Rolls:
         self.leased, self.stepping, self.run, self.say, self.threaded = list(leased), stepping, run, say, threaded
         self.clock, self.wait = clock, wait
         self.published, self.kept_at, self.wrote = published, kept_at, False
-        self.watch, self.kept, self.nobody = None, {}, []
+        self.watch, self.kept, self.nobody, self.ahead = None, {}, [], []
 
-    def begin(self, s, what, nobody=()):
+    def begin(self, s, what, nobody=(), ahead=()):
         """Before a roll is applied: the watch started, and each leased
         store's writer steered to be the pod its Deployment keeps. A first
         look the cluster does not answer is tried again, once a second for
@@ -1037,8 +1061,10 @@ class Rolls:
         ebbdb1e5..c2c7e322, F3). The stores named in `nobody` alone are
         allowed no holder: each a moved store rolled back across the grammar
         change, ruled to serve nothing until this upgrade (moved.py), and
-        held by `end` to a holder again."""
-        self.nobody = [c for c in self.leased if c in nobody]
+        held by `end` to a holder again. `ahead` are the moved stores'
+        workloads the rollback held, by name: in an upgrade, the published
+        copy of one may end on the schema again (`ended_ahead`)."""
+        self.nobody, self.ahead = [c for c in self.leased if c in nobody], list(ahead)
         self.watch = Watch(self.namespace, self.release, self.run, clock=self.clock)
         began = self.clock()
         while not self.watch.look() and self.clock() - began < FIRST_LOOK_WITHIN:
@@ -1136,7 +1162,10 @@ class Rolls:
         published = Published(self.published(), {DATABASE: again, BROKER: replaced(roll, BROKER)}, self.stepping,
                               lambda line: away_when(roll, line))
         faults, allowed = restarts_as_ruled(roll, self.stepping if across else (), self.ours, self.full,
-                                            across=across, refusing=but, published=published)
+                                            across=across, refusing=but, published=published,
+                                            ahead=self.ahead if upgrade else ())
+        for line in () if across else allowed:
+            s.note(f"{what}: allowed, in the second upgrade after a rollback across a migration alone: {line}")
         s.check(not faults, f"{what}: no container of the runtime restarted"
                 + (f", but a writer the rolled-back broker refused, each time ended with {STEPPED_DOWN} saying "
                    f"\"{REFUSED_BY_THE_BROKER}\" after the watch saw it hold its Lease: {len(allowed)} step-down(s) "

@@ -39,7 +39,7 @@ import sys
 import time
 
 import moved as ruled_moved
-from rolls import REFUSED_BY_THE_BROKER, STEPPED_DOWN
+from rolls import REFUSED_BY_THE_BROKER, SCHEMA_AHEAD, STEPPED_DOWN
 
 
 def unfinished(deployments, statefulsets):
@@ -112,8 +112,6 @@ READER = "-reader"
 # access records from the conductor (PR CI 49017863672, the single-copy
 # upgrade: "no handler is serving platform.config.query.read-access-records").
 WAITS_ON = {"conductor": ("dashboard",)}
-# What a component says as it refuses a schema ahead of it.
-SCHEMA_AHEAD = "newer than this binary understands"
 # What a member told no generation floor says while the ownership record
 # names no raise for the control database's identity
 # (crates/member/src/floor.rs, WAITS_FOR_THE_RAISE): it takes no seat, and

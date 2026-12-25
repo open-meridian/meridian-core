@@ -359,15 +359,15 @@ and a blocked check stops `helm upgrade` -- and `meridian upgrade-deployment`
   blocks the upgrade; stop that plugin, upgrade, then launch it again;
 - the newest backup's age, where backups are kept on the chart's own volume.
 
-While rolled back across this release, the configuration store's older copy
-restarts naming the schema, its newer copies stay and are not ready, and nobody
-holds its Lease. The dashboard can't be used, though its pod may show as ready
-for a time. This is expected. Apply this release again; it returns in about a
-minute.
-
 It changes nothing: its database sessions are read-only, it holds no RBAC and
 calls nothing on the bus, and its report names stores, sizes and counts, never
 an account or a person. The last line of its log is the report as JSON; a
 blocked run's Job is kept until the next upgrade, so why it stopped can be
 read: `kubectl logs job/<release>-meridian-runtime-preflight`. Run the same
 checks by hand from the release's image with `meridian-conductor preflight`.
+
+While rolled back across this release, the configuration store's older copy
+restarts naming the schema, its newer copies stay and are not ready, and nobody
+holds its Lease. The dashboard can't be used, though its pod may show as ready
+for a time. This is expected. Apply this release again; it returns in about a
+minute.
