@@ -25,6 +25,8 @@ mod looks;
 mod lower;
 #[path = "closes/mark.rs"]
 mod mark;
+#[path = "closes/not_known.rs"]
+mod not_known;
 #[path = "closes/reopens.rs"]
 mod reopens;
 #[path = "closes/strays.rs"]

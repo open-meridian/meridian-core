@@ -48,6 +48,16 @@ fn placing(tag: &str) -> Placing {
 /// `group`'s writer of the lake at `url`, taken over under its seat's token
 /// from `record`, placing its new datasets through it.
 fn writer_of(group: u32, url: &str, record: &Scratch) -> (Arc<PostgresStore>, Token) {
+    writer_opening(group, url, record, opener(record))
+}
+
+/// The same, its store opening the record by `open`.
+fn writer_opening(
+    group: u32,
+    url: &str,
+    record: &Scratch,
+    open: Arc<OpenRecord>,
+) -> (Arc<PostgresStore>, Token) {
     let member = format!("lake-{group}");
     let one = Arc::new(
         PostgresStore::connect(url, 4)
@@ -76,7 +86,7 @@ fn writer_of(group: u32, url: &str, record: &Scratch) -> (Arc<PostgresStore>, To
     .unwrap();
     let seat = taken.token;
     one.places_through_record(
-        opener(record),
+        open,
         Arc::new(move || {
             Some(assignment::Mover {
                 holder: member.clone(),
@@ -247,6 +257,69 @@ fn a_new_dataset_another_group_owns_or_won_is_answered_not_the_owner_naming_it()
     assert_eq!((row.writer_group, row.database), (0, Some(0)), "one row");
     assert_eq!(causes(&lake.record, &raced), ["ItemAssigned"]);
     assert_eq!(head_row(&lake.url, &raced), None, "nothing begun here");
+}
+
+/// A new dataset's row that landed, its answer lost and its move intended by
+/// then: not known, so the write is asked again and begins nothing, under
+/// the move neither; the move undone, it reads the one row and is written.
+/// Before, the head was begun in the lake under the move.
+#[test]
+fn a_first_row_not_known_to_have_landed_is_read_by_the_write_asked_again() {
+    let lake = placing("place_not_known");
+    let dataset = owned_by(1, "notknown");
+    let zero =
+        meridian_changes::seat::take(&*opener(&lake.record), &seat_of(0), "lake-0", "a test")
+            .unwrap();
+    let holding = |holder: &str, seat| assignment::Mover {
+        holder: holder.into(),
+        seat,
+    };
+    let mover = holding("lake-0", zero);
+    let open =
+        meridian_changes::scratch::unanswered::once(&lake.record, "ownership_assign_item", {
+            let of = item(&dataset);
+            move |client| {
+                let seat = meridian_changes::seat::now(client, &seat_of(1)).unwrap();
+                let by = holding(
+                    "lake-1",
+                    Token {
+                        generation: seat.generation,
+                        epoch: seat.epoch,
+                    },
+                );
+                let first = assignment::Change::Assign {
+                    writer_group: 1,
+                    database: 0,
+                };
+                let made = assignment::call(client, &of, &first, &by);
+                assert!(matches!(made, assignment::Set::Won(_)), "{made:?}");
+                let moved = assignment::Change::Intent {
+                    read: assignment::now(client, &of).unwrap().unwrap(),
+                    to: (0, 0),
+                    why: "a test's move".into(),
+                };
+                let made = assignment::call(client, &of, &moved, &mover);
+                assert!(matches!(made, assignment::Set::Won(_)), "{made:?}");
+            }
+        });
+    let (one, _) = writer_opening(1, &lake.url, &lake.record, open);
+    match write(&one, &dataset, "n0") {
+        Err(StoreError::Unavailable(words)) => {
+            assert!(words.contains("not known whether it landed"), "{words}");
+        }
+        other => panic!("not asked again: {other:?}"),
+    }
+    assert_eq!(head_row(&lake.url, &dataset), None, "nothing begun");
+    let again = write(&one, &dataset, "n0").expect_err("under a move");
+    assert!(again.to_string().contains("under a move"), "{again}");
+    let undo = assignment::Change::Abort {
+        read: held(&lake.record, &dataset).unwrap(),
+    };
+    let by = holding("lake-0", zero);
+    assignment::set(&*opener(&lake.record), &item(&dataset), &undo, &by).expect("undone");
+    write(&one, &dataset, "n0").expect("written when asked again");
+    assert_eq!(held(&lake.record, &dataset).unwrap().writer_group, 1);
+    assert_eq!(head_row(&lake.url, &dataset).unwrap().0, Some(1));
 }
 
 /// L9 (CTO condition 3): a crash between the row and the head -- the row

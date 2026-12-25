@@ -1224,3 +1224,48 @@ fn a_split_inside_one_made_is_owed_where_the_record_falls_silent_between() {
 fn client_of(url: &str) -> postgres::Client {
     postgres::Client::connect(url, postgres::NoTls).unwrap()
 }
+
+/// A split whose change to the record landed, its answer lost and one of its
+/// halves split on by then: not known, so owed; the next write finds the
+/// range gone from the record and owes nothing more.
+#[test]
+fn a_split_not_known_to_be_in_the_record_is_owed_and_found_made() {
+    let lake = lake("notknown");
+    let (record, dataset, halves) = (lake.record.clone(), lake.dataset.clone(), lake.halves());
+    let held = Arc::clone(&lake.held);
+    let open = meridian_changes::scratch::unanswered::once(
+        &lake.record,
+        "ownership_split_item",
+        move |client| {
+            let by = held.lock().unwrap().clone().expect("seated");
+            for (parent, children) in [
+                (dataset.clone(), halves.clone()),
+                (
+                    halves[0].clone(),
+                    ["0000-3fff", "4000-7fff"].map(|half| format!("{dataset}/{half}")),
+                ),
+            ] {
+                let read = now(&record, &parent);
+                let of = Item {
+                    store: "lake".into(),
+                    item: parent,
+                };
+                let made = assignment::call(client, &of, &Change::Split { read, children }, &by);
+                assert!(matches!(made, assignment::Set::Won(_)), "{made:?}");
+            }
+        },
+    );
+    let next = lake.one_more_of_group_0();
+    wired(&next, open, &lake.held);
+    let holder = "lake-0_b2";
+    taken_over(&next, &lake.record, (0, 2), holder, Some(&lake.held));
+    next.split_partition(&lake.dataset, "tests", "a test", 1_500)
+        .expect("split in the store");
+    let after = names(&lake.record, &lake.dataset);
+    assert_eq!(after.len(), 3, "{after:?}");
+    for key in ["first", "second"] {
+        let rows = vec![trade(&lake.dataset, key, "BTC-USD", 20)];
+        next.record(&lake.dataset, rows, 2_000).expect("written");
+        assert_eq!(names(&lake.record, &lake.dataset), after, "{key}");
+    }
+}

@@ -820,7 +820,11 @@ pub fn landed(
         Change::Assign {
             writer_group,
             database,
-        } => after.writer_group == *writer_group && after.database == Some(*database),
+        } => {
+            after.writer_group == *writer_group
+                && after.database == Some(*database)
+                && after.moving_to.is_none()
+        }
         Change::Split { .. } => false,
     };
     Ok(landed.then_some(after.token))

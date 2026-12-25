@@ -387,8 +387,8 @@ impl Mover {
             tracing::warn!(
                 partition = intended.item.item,
                 %failed,
-                "a move that did not switch is not aborted in the record yet: it stays moving, \
-                 undone from the record"
+                "a move that did not switch is not known aborted in the record: undone from the \
+                 record while it holds it moving"
             );
         }
     }

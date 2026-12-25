@@ -9,6 +9,7 @@
 use std::sync::Arc;
 
 pub mod silence;
+pub mod unanswered;
 
 /// A schema or a database a test made, by the URL that reaches it.
 #[derive(Clone)]

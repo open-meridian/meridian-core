@@ -24,6 +24,8 @@ mod elsewhere;
 mod looks;
 #[path = "closes/lower.rs"]
 mod lower;
+#[path = "closes/not_known.rs"]
+mod not_known;
 #[path = "closes/onward.rs"]
 mod onward;
 #[path = "closes/source_token.rs"]

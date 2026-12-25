@@ -164,6 +164,30 @@ fn a_first_row_whose_answer_was_lost_is_not_made_only_under_the_seat_it_was_aske
     not_known(lost(&url, &p9, &change, &mover, |record| {
         holder_of_seat(record, "bor", 0, "bor-9");
     }));
+    let p8 = item("bor", "P8");
+    not_known(lost(&url, &p8, &change, &lately(&url), |record| {
+        let holder = lately(&url);
+        made(record, &p8, &change, &holder);
+        let read = assignment::now(record, &p8).unwrap().unwrap();
+        made(record, &p8, &intent(&read, (1, 1), "on"), &holder);
+    }));
+}
+
+/// The book's group-0 seat as its last holder has it.
+fn lately(url: &Scratch) -> Mover {
+    let seat = meridian_changes::seat::Seat {
+        store: "bor".into(),
+        writer_group: 0,
+        writer_groups: 2,
+    };
+    let now = meridian_changes::seat::now(&mut client(url), &seat).unwrap();
+    Mover {
+        holder: now.holder.expect("held"),
+        seat: Token {
+            generation: now.generation,
+            epoch: now.epoch,
+        },
+    }
 }
 
 /// A split: its parent's row as read is not made; one changed since, or gone
