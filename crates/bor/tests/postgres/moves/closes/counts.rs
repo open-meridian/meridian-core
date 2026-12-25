@@ -558,7 +558,7 @@ fn a_read_of_every_account_past_a_lowered_count_is_refused_until_it_is_raised() 
     let started: Vec<_> = (0..3).map(|g| started(&at, &book.record, g, 3)).collect();
     book.written_by(&started[2]);
     for member in &started {
-        assert_eq!(member.accounts().unwrap(), [book.account.clone()]);
+        assert_eq!(member.accounts().unwrap(), vec![book.account.clone()]);
     }
 }
 
