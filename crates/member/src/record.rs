@@ -25,6 +25,35 @@ pub const FLOOR_VAR: &str = "MERIDIAN_GENERATION_FLOOR_CONFIG_MAP";
 /// How a member opens a session on the record.
 pub type Open = dyn Fn() -> Result<postgres::Client, String> + Send + Sync;
 
+/// How a member holding no seat, a reader, reads the record at [`URL_VAR`]:
+/// as its component's own login, which may ([`Seats::from_env`]'s). Each
+/// session passes only where the record names its control timeline as
+/// answered (M2 6.4): a token read before the raise is of a generation
+/// about to end. The look raises nothing and holds no API client. None
+/// where the URL is unset. Nothing is connected here.
+pub fn reading_from_env() -> Result<Option<Arc<Open>>, String> {
+    let Some(url) = crate::var(URL_VAR) else {
+        return Ok(None);
+    };
+    let (config, tls) = reached(&url)?;
+    let look = crate::floor::Look::waiting();
+    Ok(Some(Arc::new(move || {
+        let mut client = crate::floor::opened(&config, tls.clone())?;
+        look.on(&mut client)?;
+        Ok(client)
+    })))
+}
+
+/// The record at `url`, as a store's own database is reached: its connect
+/// timeout, its login and its TLS.
+fn reached(url: &str) -> Result<(postgres::Config, meridian_changes::tls::DatabaseTls), String> {
+    let config = meridian_changes::database_config(url)
+        .map_err(|failed| format!("the record's database URL: {failed}"))?;
+    let tls = meridian_changes::tls::database_tls()
+        .map_err(|failed| format!("the record's database TLS: {failed}"))?;
+    Ok((config, tls))
+}
+
 /// A member's seat, and the record it takes it through. Every session its
 /// take path opens is looked at first ([`crate::floor::Look`], M2 6.4):
 /// no `Seats` is made without the look -- [`Self::from_env`] makes the
@@ -88,10 +117,7 @@ impl Seats {
             crate::floor::Look::waiting()
         };
         let groups = meridian_changes::groups::Groups::from_env()?;
-        let config = meridian_changes::database_config(&url)
-            .map_err(|failed| format!("the record's database URL: {failed}"))?;
-        let tls = meridian_changes::tls::database_tls()
-            .map_err(|failed| format!("the record's database TLS: {failed}"))?;
+        let (config, tls) = reached(&url)?;
         Ok(Some(Self {
             seat: Seat {
                 store: component.to_string(),
@@ -514,6 +540,20 @@ fn seed_store_once(
     )?
     .generation;
     Ok(generation)
+}
+
+/// Refuses a start of `component` whose own configured counts cannot be
+/// served ([`meridian_changes::databases::refuse_unserved`]): asked by each
+/// of a store's processes that serves its databases or seeds them, before
+/// any database is.
+pub fn refuse_unserved_counts(component: &str) -> Result<(), String> {
+    meridian_changes::databases::refuse_unserved(
+        component,
+        meridian_changes::databases::count_from_env(component)?,
+        meridian_changes::groups::Groups::from_env()?.count(),
+        URL_VAR,
+        crate::var(URL_VAR).is_some(),
+    )
 }
 
 /// How many databases the chart gives `component`'s store

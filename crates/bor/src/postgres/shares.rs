@@ -48,7 +48,9 @@ pub enum Routed {
     /// That token or a later one: found here by the heads, the map's read
     /// before. One behind it is a replica's that has not reached the map.
     From(Token),
-    /// Any: the map holds no token of it.
+    /// Any: the map holds no token of it. Its owner's home answers for it
+    /// with an open head there alone: none there is no word that the book
+    /// holds nothing of it (DL 2026-12-25).
     Open,
 }
 
@@ -57,11 +59,10 @@ impl Routed {
     /// where the database holds none of it -- is what the read was routed by.
     fn stands(self, head: Option<(bool, Token)>) -> bool {
         match (self, head) {
-            (_, Some((false, _))) => false,
+            (_, None | Some((false, _))) => false,
             (Routed::At(token), Some((true, at))) => at == token,
             (Routed::From(token), Some((true, at))) => at >= token,
-            (Routed::Open, _) => true,
-            (_, None) => false,
+            (Routed::Open, Some((true, _))) => true,
         }
     }
 }

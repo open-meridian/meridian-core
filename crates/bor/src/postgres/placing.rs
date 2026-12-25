@@ -37,9 +37,15 @@ fn copy_lock_key(partition: &str) -> i64 {
 /// The record's store name for the book's partitions.
 const BOOK: &str = "bor";
 
-/// A partition, its writer group and its token by the record's feed, and
-/// whether that token is another than at the last look.
-type Owned = (String, u32, meridian_changes::token::Token, bool);
+/// A partition, its writer group, its database and its token by the record's
+/// feed, and whether that token is another than at the last look.
+type Owned = (
+    String,
+    u32,
+    Option<u32>,
+    meridian_changes::token::Token,
+    bool,
+);
 
 /// The ownership record a writer places and looks up its accounts
 /// through, and its own seat in it as held at each ask.
@@ -412,9 +418,11 @@ impl PostgresStore {
 
     /// The database `partition` is written in: the one the record's item
     /// row names (`named`, M2 2.3), else the one this member took it in
-    /// with its seat, where its group owns it still by the view, else its
-    /// owner's home: once moved to another group, where this member took it
-    /// says nothing (review rows PR 1, R5 F4). No database is asked.
+    /// with its seat, where its group owns it still by the view: once moved
+    /// to another group, where this member took it says nothing (review
+    /// rows PR 1, R5 F4). Else the one the record's feed last named for it,
+    /// and its owner's home where the record names none. No database is
+    /// asked.
     pub(crate) fn database_of_partition(&self, partition: &str, named: Option<u32>) -> u32 {
         let count = self.databases_run();
         named
@@ -423,6 +431,7 @@ impl PostgresStore {
                 self.placed_in(partition)
                     .filter(|d| *d < count && self.groups.owns(partition))
             })
+            .or_else(|| self.groups.database(partition).filter(|d| *d < count))
             .unwrap_or_else(|| {
                 meridian_changes::databases::of_group(self.groups.owner(partition), count)
             })
@@ -931,7 +940,7 @@ impl PostgresStore {
                 .is_some_and(|home| !std::ptr::eq(home.as_ref(), self))
     }
 
-    /// Each of the book's partitions with its writer group and its token as
+    /// Each of the book's partitions with its writer group, its database and its token as
     /// the record's feed holds them (M2 2.3, "the feed": list-then-watch), read where
     /// the record is wired: listed at the first ask, then the changes
     /// after the watermark followed, the items listed again only where
@@ -980,6 +989,7 @@ impl PostgresStore {
                     (
                         held.item.clone(),
                         held.assigned.writer_group,
+                        held.assigned.database,
                         token,
                         reassigned,
                     )

@@ -338,10 +338,10 @@ async fn every_read_on_a_replica_behind_a_partitions_move_is_refused() {
     blocking(move || drop((h, behind)));
 }
 
-/// Guard: a member with no record wired (a reader's replicas) reads its map
-/// again from the heads. A head raised since its last look -- a takeover's
-/// -- answers; one behind the map's token is a replica that has not reached
-/// it, and refuses.
+/// Guard: a reader's replicas read their map again from the record. A head
+/// raised since the member's last look -- a takeover's -- answers; one
+/// behind the record's token is a replica that has not reached it, and
+/// refuses.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_replica_ahead_of_the_map_answers_every_account_and_one_behind_it_refuses() {
     use meridian_changes::token::Token;
@@ -358,18 +358,27 @@ async fn a_replica_ahead_of_the_map_answers_every_account_and_one_behind_it_refu
     .remove(0);
     write_once(&h.zero.0, &account, 1).await.unwrap();
     blocking(|| {
-        let groups = meridian_changes::groups::Groups::new(0, 2).unwrap();
-        let replicas: Vec<_> = h
-            .urls
-            .iter()
-            .map(|url| {
-                let store = PostgresStore::connect(url, 2).unwrap();
-                Arc::new(store.with_groups(groups).with_partitions(8))
-            })
-            .collect();
-        PostgresStore::read_owners_from(&replicas).unwrap();
+        let reader = || {
+            let groups = meridian_changes::groups::Groups::new(0, 2).unwrap();
+            let replicas: Vec<_> = h
+                .urls
+                .iter()
+                .map(|url| {
+                    let store = PostgresStore::connect(url, 2).unwrap();
+                    let store = store.with_groups(groups).with_partitions(8);
+                    store.places_through_record(
+                        super::placing::opener(&h.record),
+                        Arc::new(|| None),
+                    );
+                    Arc::new(store)
+                })
+                .collect();
+            PostgresStore::read_owners_from(&replicas).unwrap();
+            let book = meridian_bor::spread::Spread::new(replicas, groups).over_replicas();
+            (groups, book)
+        };
+        let (groups, book) = reader();
         let held = groups.token(&partition).expect("written, so its token");
-        let book = meridian_bor::spread::Spread::new(replicas, groups);
         let at = |epoch: u64| {
             groups.hold_token(&partition, Some(Token { epoch, ..held }));
             Store::accounts(&book)
@@ -381,7 +390,18 @@ async fn a_replica_ahead_of_the_map_answers_every_account_and_one_behind_it_refu
                 "the map at {map}, the head at {held:?}: {read:?}"
             );
         }
-        let behind = at(held.epoch + 1);
+        // The record raised past the head, and past its group's seat, the
+        // greater of the two being its token: the replicas have not
+        // reached it.
+        postgres::Client::connect(&h.record, postgres::NoTls)
+            .unwrap()
+            .execute(
+                "UPDATE ownership_assignment SET epoch = epoch + 100
+                  WHERE store = 'bor' AND item = $1",
+                &[&partition],
+            )
+            .unwrap();
+        let behind = Store::accounts(&reader().1);
         assert!(
             matches!(&behind, Err(meridian_bor::store::StoreError::Unavailable(why))
                 if why.contains(&partition)),

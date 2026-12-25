@@ -223,7 +223,9 @@ impl Spread {
     }
 
     /// The database holding `partition`'s head (`control` is database
-    /// 0's; step 3d, ruled 2026-11-14): among the databases whose head of it
+    /// 0's; step 3d, ruled 2026-11-14): the one the record names for it, as
+    /// this member last read it, or its owner's home where the record names
+    /// none. With no record wired, among the databases whose head of it
     /// names its owner, the one furthest on, its owner's home where two
     /// stand level -- a move home switched -- or none has begun it. Once
     /// there, it is read there until its owner changes.
@@ -231,9 +233,12 @@ impl Spread {
         if partition == crate::store::CONTROL_PARTITION {
             return 0;
         }
-        // An item of this group's the record names: the database it names
-        // (A11; rows part 4a), no head read in any database. Never one that
-        // moved to another group since (R5 F4).
+        // Where the record is wired, the database it names, for any group's
+        // partition: no head read, so no database waited on (M2 2.2, 6.2).
+        if self.own().looks_up_in_record() {
+            return self.own().database_of_partition(partition, None);
+        }
+        // Not wired: the one this member took its own group's item in.
         if let Some(named) = self
             .own()
             .placed_in(partition)
@@ -593,6 +598,7 @@ impl Store for Spread {
         let cut_short = held_for < meridian_changes::moves::hold();
         let mut routed = 0;
         let mut raised_again = false;
+        let mut read_again = false;
         while routed < ROUTED_AGAIN {
             // Its partition's head's database (step 3d; ruled 2026-11-14):
             // where its group writes it until it moves home.
@@ -639,6 +645,12 @@ impl Store for Spread {
                 // again, to the partition the store names.
                 Err(StoreError::NotOwned { partition, group }) if group == self.groups.mine() => {
                     self.route_again(&partition);
+                    // The map read again from the record, once an act (DL
+                    // 2026-12-25).
+                    if !read_again && self.own().looks_up_in_record() {
+                        read_again = true;
+                        PostgresStore::read_owners_from(&self.stores)?;
+                    }
                     placed = Some(partition);
                     routed += 1;
                     false
@@ -860,7 +872,6 @@ impl Store for Spread {
         // Its item not served (E3): its database raised again, once, and
         // placed there if it answers; else refused by name, never waited on
         // -- an item a move holds too, its words naming it (M2 4.2 step 5).
-        // INTERIM(v32): the database of another group's partition this member has not settled is looked for by its head in every database, so a first placement in a healthy one waits the pool's 30 s for an unrelated silent one, until rows PR 1b takes the database the record names for the partition (M2 6.2; the second review of PR 257's hand-on, finding 3)
         let served = |partition: &str| -> Result<()> {
             let store = self.database(self.of(partition));
             if let Err(why) = store.serves(partition) {
@@ -1227,15 +1238,31 @@ impl Store for Spread {
 
     fn owner(&self, record: Record, id: &str) -> Result<Option<String>> {
         // INTERIM(v32): an account a database holds a row of and the record none -- placed before the record's seed and never written -- is acted on by the member that finds that row with no row written in the record, so another group's member, finding none, places it first by its key: the same partition unless the partition count or its owner label changed since, where two databases would journal it, until rows PR 1b writes the record's row where the own row is adopted (the review of PR 257's hand-on, finding 7)
-        // Refused only where no database holds it: one that does not answer,
-        // or holds no such record while an account is out of reach, says
-        // nothing of the others'.
+        // An ID names one account wherever it is held, a copy a move let go
+        // included, so the first database that names an owner is taken (DL
+        // 2026-12-24 00:14, B).
+        // All asked at once, each within its bound: refused only where none
+        // names it and one gave no answer, or holds no such record while an
+        // account is out of reach, which says nothing of the others'.
+        if self.stores.len() == 1 {
+            return self.home().owner(record, id);
+        }
         let mut refused = Ok(None);
-        for store in &self.stores {
-            match store.owner(record, id) {
-                Ok(None) => {}
-                Ok(owner) => return Ok(owner),
-                Err(why) => refused = Err(why),
+        let looks = self.stores.iter().map(|store| {
+            let (asked, id) = (Arc::clone(store), id.to_string());
+            (store.asks(), move || asked.owner(record, &id))
+        });
+        for answer in meridian_changes::as_read::each_in_time(looks) {
+            match answer {
+                Ok(Ok(None)) => {}
+                Ok(Ok(owner)) => return Ok(owner),
+                Ok(Err(why)) => refused = Err(why),
+                Err(silent) => {
+                    refused = Err(StoreError::Unavailable(format!(
+                        "{id}'s account was not read from every database of the book ({silent}): \
+                         ask again in a moment"
+                    )))
+                }
             }
         }
         refused

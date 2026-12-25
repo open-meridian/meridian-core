@@ -577,6 +577,23 @@ pub(super) fn two_book_databases_as(
     (urls, spread, record)
 }
 
+/// The book over `urls` with no record wired: a partition is found by its
+/// heads alone.
+fn with_no_record(urls: &[Scratch], bound: Option<u64>) -> meridian_bor::spread::Spread {
+    let stores = urls
+        .iter()
+        .map(|url| {
+            let joined = if url.contains('?') { '&' } else { '?' };
+            let bound = bound.map_or(String::new(), |ms| {
+                format!("{joined}options=-c%20statement_timeout%3D{ms}")
+            });
+            let store = PostgresStore::connect(&format!("{}{bound}", &**url), 2);
+            Arc::new(store.unwrap().with_partitions(2))
+        })
+        .collect();
+    meridian_bor::spread::Spread::new(stores, meridian_changes::groups::Groups::one())
+}
+
 /// `with_items`, each item in the database the record names for it.
 pub(super) fn with_items_in(epoch: u64, items: &[(&str, u32, u64)]) -> meridian_changes::TookOver {
     let mut by = with_items(
@@ -802,7 +819,8 @@ fn a_record_named_item_is_routed_to_its_database_and_a_silent_one_holds_up_no_ot
 /// the commit's own look at the other heads.
 #[test]
 fn a_silent_head_read_settles_nothing() {
-    let (urls, spread, _record) = two_book_databases(2, None);
+    let (urls, _, _record) = two_book_databases(2, None);
+    let spread = with_no_record(&urls, None);
     let mut one = postgres::Client::connect(&urls[1], postgres::NoTls).unwrap();
     one.execute(
         "UPDATE book_partition_head SET sequence = 5, writer_group = 0 WHERE partition = 'P1'",
@@ -810,7 +828,8 @@ fn a_silent_head_read_settles_nothing() {
     )
     .unwrap();
     assert_eq!(spread.of("P1"), 1, "found where its head is furthest on");
-    let (urls, spread, _record) = two_book_databases(2, Some(1000));
+    let (urls, _, _record) = two_book_databases(2, Some(1000));
+    let spread = with_no_record(&urls, Some(1000));
     let mut one = postgres::Client::connect(&urls[1], postgres::NoTls).unwrap();
     one.execute(
         "UPDATE book_partition_head SET sequence = 5, writer_group = 0 WHERE partition = 'P1'",

@@ -161,6 +161,8 @@ pub struct PostgresStore {
     /// How many times a read asked this database a partition's head before
     /// its answer ([`Self::head_at`]): what a test counts.
     head_asks: std::sync::atomic::AtomicU64,
+    /// The bounded reads of this database not answered yet.
+    asks: meridian_changes::as_read::Asks,
     /// The ownership record its accounts are placed and looked up in (M2
     /// 4.5), where its writer holds a seat there.
     placing: std::sync::OnceLock<placing::Placing>,
@@ -235,6 +237,7 @@ impl PostgresStore {
             databases: std::sync::OnceLock::new(),
             home_settled: Mutex::default(),
             head_asks: Default::default(),
+            asks: Default::default(),
             retakes_as: "bor",
             placing: std::sync::OnceLock::new(),
         })
@@ -2307,42 +2310,47 @@ impl PostgresStore {
     /// 2026-11-24, findings 1 and 3): on a connection waited for
     /// [`HEAD_CHECKOUT`] at most, each statement given as long, and any
     /// failure the act's refusal to be asked again -- never an answer.
-    /// The bound is on the wait for a connection and on the statement, not
-    /// on the pool's own check of an idle session it hands out: one of a
-    /// database gone silent since is held until the network ends it
-    /// (`tcp_user_timeout`, 5 s in the cluster), each idle session once.
-    // INTERIM(v32): the pool's check of an idle session is outside this read's bound, so the first reads of a database gone silent wait for the network to end each idle session (`tcp_user_timeout`) and not for HEAD_CHECKOUT, until the whole checkout is bounded (the review of PR 257's hand-on, finding 3)
-    fn asked<T>(
+    /// The whole of it, the pool's check of an idle session with it, is
+    /// given up on within [`meridian_changes::as_read::ANSWERS_WITHIN`].
+    fn asked<T: Send + 'static>(
         &self,
         account_id: &str,
-        read: impl FnOnce(&mut Transaction<'_>) -> std::result::Result<T, postgres::Error>,
+        read: impl FnOnce(&mut Transaction<'_>) -> std::result::Result<T, postgres::Error>
+            + Send
+            + 'static,
     ) -> Result<T> {
-        let failed = |failed: &dyn std::fmt::Display| unread(account_id, failed);
-        let mut conn = self
-            .pool
-            .get_timeout(HEAD_CHECKOUT)
-            .map_err(|refused| failed(&refused))?;
-        transaction::read(
-            &mut conn,
-            |refused| failed(&refused),
-            |tx| {
-                tx.batch_execute(&format!(
-                    "SET LOCAL statement_timeout = {}",
-                    HEAD_CHECKOUT.as_millis()
-                ))
+        let (pool, account) = (self.pool.clone(), account_id.to_string());
+        let look = move || {
+            let failed = |failed: &dyn std::fmt::Display| unread(&account, failed);
+            let mut conn = pool
+                .get_timeout(HEAD_CHECKOUT)
                 .map_err(|refused| failed(&refused))?;
-                read(tx).map_err(|refused| failed(&refused))
-            },
-        )
+            transaction::read(
+                &mut conn,
+                |refused| failed(&refused),
+                |tx| {
+                    tx.batch_execute(&format!(
+                        "SET LOCAL statement_timeout = {}",
+                        HEAD_CHECKOUT.as_millis()
+                    ))
+                    .map_err(|refused| failed(&refused))?;
+                    read(tx).map_err(|refused| failed(&refused))
+                },
+            )
+        };
+        self.asks
+            .in_time(look)
+            .unwrap_or_else(|silent| Err(unread(account_id, silent)))
     }
 
     /// [`Self::account_row`], asked for another database's act.
     fn account_row_asked(&self, account_id: &str) -> Result<Option<String>> {
-        self.asked(account_id, |tx| {
+        let account = account_id.to_string();
+        self.asked(account_id, move |tx| {
             Ok(tx
                 .query_opt(
                     "SELECT partition FROM book_account WHERE account_id = $1",
-                    &[&account_id],
+                    &[&account],
                 )?
                 .map(|row| row.get(0)))
         })
@@ -2355,12 +2363,13 @@ impl PostgresStore {
     /// its key's shape, which a caller's command kept before such keys
     /// were refused may have (the second review of #149, 2026-11-24).
     fn closed_unopened(&self, account_id: &str, partition: &str) -> Result<bool> {
-        let rows = self.asked(account_id, |tx| {
+        let account = account_id.to_string();
+        let rows = self.asked(account_id, move |tx| {
             tx.query(
                 &format!(
                     "SELECT {ENTRY_COLUMNS} FROM book_entry WHERE account_id = $1 AND kind = $2"
                 ),
-                &[&account_id, &crate::journal::ACCOUNT_MOVED],
+                &[&account, &crate::journal::ACCOUNT_MOVED],
             )
         })?;
         let mut closes = Vec::new();
@@ -2385,13 +2394,14 @@ impl PostgresStore {
             let key = crate::moves::open_key(account_id, &from, closing);
             let mut opened = false;
             for database in &databases {
-                opened |= database.asked(account_id, |tx| {
+                let (account, key) = (account_id.to_string(), key.clone());
+                opened |= database.asked(account_id, move |tx| {
                     Ok(tx
                         .query_opt(
                             "SELECT 1 FROM book_entry
                               WHERE account_id = $1 AND idempotency_key = $2 AND kind = $3
                                 AND sender IN ('book', '')",
-                            &[&account_id, &key, &crate::journal::ACCOUNT_MOVED],
+                            &[&account, &key, &crate::journal::ACCOUNT_MOVED],
                         )?
                         .is_some())
                 })?;
@@ -5574,6 +5584,11 @@ impl PostgresStore {
             .map(|row| (row.get::<_, i64>(0).max(0) as u64, row.get(1))))
     }
 
+    /// What bounds a read of this database made for another's act.
+    pub(crate) fn asks(&self) -> &meridian_changes::as_read::Asks {
+        &self.asks
+    }
+
     /// How many heads [`Self::head_at`] has been asked here.
     #[doc(hidden)]
     pub fn heads_asked(&self) -> u64 {
@@ -7158,8 +7173,8 @@ impl PostgresStore {
         // record holds it, no database's head read.
         if let Some(named) = stores[0].owners_in_record()? {
             for store in stores {
-                for (partition, group, token, reassigned) in &named {
-                    store.groups.assign(partition, Some(*group));
+                for (partition, group, database, token, reassigned) in &named {
+                    store.groups.place(partition, *group, *database);
                     store.groups.hold_token(partition, Some(*token));
                     if *reassigned {
                         store.groups.reassigned(partition);

@@ -322,6 +322,7 @@ fn started(urls: &[&str], record: &Scratch, group: u32, groups: u32) -> Arc<Spre
     let stores: Vec<_> = urls.iter().map(store).collect();
     let (seated, by) = placing::seat_taken(record, group, groups);
     placing::through_record(&stores, record, &seated);
+    PostgresStore::read_owners_from(&stores).unwrap();
     let member = Arc::new(Spread::new(stores, mine));
     member.take_over(&by).expect("raised");
     member
