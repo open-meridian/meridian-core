@@ -258,19 +258,16 @@ impl Answered {
     /// read was routed, and its rows were not answered there; a head under
     /// another token is an owner change the map had not seen, and the
     /// answer is not given under a token it was not routed by. An item
-    /// with no row there was never written, unless the record says it had
-    /// rows there: its rows are missing from the answer (DL 2026-12-24
-    /// 23:16, 4).
+    /// with no row there was never written, unless its row was lost
+    /// ([`Self::none_lost`]).
     fn under(&self, routed: &Routed) -> Result<()> {
+        self.none_lost(routed)?;
         let rows = self.0.borrow();
         for (item, (database, held)) in &routed.items {
             let Some(row) = rows
                 .iter()
                 .find(|row| row.database == *database && row.partition == *item)
             else {
-                if routed.begun.contains(item) {
-                    return Err(named::no_row_of(item, *database));
-                }
                 continue;
             };
             if !row.written && !row.closed {

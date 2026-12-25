@@ -318,12 +318,19 @@ fn a_target_that_opened_and_lost_its_copy_is_held_without_its_latest_versions() 
 /// database 1, which the record places it in and which holds no row of it.
 pub(super) fn no_row_named(a: &Across, partition: &str, query: &Query) {
     let read = a.zero.read(query).map(|rows| rows.len());
-    let kept = a.zero.lowest_kept(partition);
-    for refused in [
-        read.map_err(|failed| failed.to_string()).err(),
-        kept.map_err(|failed| failed.to_string()).err(),
-    ] {
-        let refused = refused.expect("answered with its rows missing");
+    let refusals = [
+        read.err(),
+        a.zero.lowest_kept(partition).err(),
+        a.zero.counts().err(),
+        a.zero.rows_in_force().err(),
+        a.zero.unconverted_counts().err(),
+        a.zero.closed_day_counts().err(),
+        a.zero.quality_counts().err(),
+    ];
+    for (nth, refused) in refusals.into_iter().enumerate() {
+        let refused = refused
+            .unwrap_or_else(|| panic!("read {nth} answered with its rows missing"))
+            .to_string();
         for named in [partition, "database 1", "holds no row of it"] {
             assert!(refused.contains(named), "{named}: {refused}");
         }
@@ -343,6 +350,7 @@ fn a_dataset_the_record_places_that_was_never_written_reads_empty() {
     }
     let query = latest_query(&placed, &a.low, true);
     assert_eq!(a.zero.read(&query).unwrap().len(), 0);
+    assert_eq!(a.zero.counts().unwrap().get(&placed), None);
     assert_eq!(a.zero.lowest_kept(&placed).unwrap(), None);
 }
 

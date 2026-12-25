@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use meridian_changes::assignment::Assigned;
 
-use super::{Answered, Routed, Spread};
+use super::{Answered, Routed, Spread, LAKE};
 use crate::postgres::PostgresStore;
 use crate::row::{DataType, Observation};
 use crate::store::{Result, Store, StoreError};
@@ -64,6 +64,26 @@ impl Answered {
                  it went by under the read, or this member's counts of writer groups and databases \
                  are not the record's: ask again"
             )));
+        }
+        Ok(())
+    }
+
+    /// Whether each item the record says had rows where it names it
+    /// ([`rows_were_there`]) has a row there: one with none was lost with
+    /// its database, or is not copied yet, and what was answered lacks its
+    /// rows without saying so (DL 2026-12-24 23:16, 4).
+    pub(super) fn none_lost(&self, routed: &Routed) -> Result<()> {
+        let rows = self.0.borrow();
+        for item in &routed.begun {
+            let Some((named, _)) = routed.items.get(item) else {
+                continue;
+            };
+            if !rows
+                .iter()
+                .any(|row| row.database == *named && row.partition == *item)
+            {
+                return Err(no_row_of(item, *named));
+            }
         }
         Ok(())
     }
@@ -131,7 +151,8 @@ impl Spread {
     /// each database counts what is read there, so nothing twice. Where the
     /// ownership record is wired, each item is counted in the database it
     /// names or the sum is refused, made once more first with the map
-    /// followed ([`Answered::where_named`]).
+    /// followed ([`Answered::where_named`]); and one whose row that database
+    /// lost is refused by name, never left out ([`Answered::none_lost`]).
     pub(super) fn summed<V: Default>(
         &self,
         each: impl Fn(&PostgresStore) -> Result<BTreeMap<String, V>>,
@@ -152,10 +173,13 @@ impl Spread {
         };
         let mut fresh = false;
         loop {
-            let named = self.every_item(&*open, fresh)?;
+            let routed = self.every_item(&*open, fresh)?;
             let answered = Answered::default();
             let out = sum(&answered)?;
-            match answered.where_named(&named) {
+            match answered
+                .where_named(&routed.items)
+                .and_then(|()| answered.none_lost(&routed))
+            {
                 Ok(()) => return Ok(out),
                 Err(_) if !fresh => fresh = true,
                 Err(crossed) => return Err(crossed),
@@ -164,17 +188,35 @@ impl Spread {
     }
 
     /// Every item the record places in a database, at it and its token: by
-    /// the map held, followed first where `fresh` or never read.
-    fn every_item(&self, open: &crate::partition_moves::OpenRecord, fresh: bool) -> Result<Items> {
+    /// the map held, followed first where `fresh` or never read. One in a
+    /// database this member does not reach is refused by name, as a read of
+    /// it is.
+    fn every_item(&self, open: &crate::partition_moves::OpenRecord, fresh: bool) -> Result<Routed> {
         let mut owners = self.owners.lock().expect("owners poisoned");
         if fresh || owners.follower.is_none() {
             Self::followed(&mut owners, open)?;
         }
-        Ok(owners
-            .by_item
-            .iter()
-            .filter_map(|(item, held)| Some((item.clone(), (held.database?, held.token))))
-            .collect())
+        let mut routed = Routed {
+            followed: BTreeMap::new(),
+            items: BTreeMap::new(),
+            begun: Default::default(),
+            past_the_count: BTreeMap::new(),
+        };
+        for (item, held) in &owners.by_item {
+            let Some(database) = held.database else {
+                continue;
+            };
+            if database >= self.count() {
+                return Err(StoreError::Unavailable(
+                    meridian_changes::reach::out_of_reach(LAKE, item, database),
+                ));
+            }
+            if rows_were_there(item, held) {
+                routed.begun.insert(item.clone());
+            }
+            routed.items.insert(item.clone(), (database, held.token));
+        }
+        Ok(routed)
     }
 
     /// The first and last business date `dataset`'s kept rows name, over
