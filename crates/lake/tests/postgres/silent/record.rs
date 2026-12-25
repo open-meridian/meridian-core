@@ -78,14 +78,14 @@ fn a_record_that_never_answers_refuses_a_read_in_time_and_holds_no_other() {
     let (a, record, _mover, seated) = moved_away("lake-record-hangs");
     let record = Record::behind(&record);
     let reader = Arc::new(reader(&a, record.open.clone(), &seated));
-    assert_eq!(latest_keys(&*reader, &a.dataset, &a.low).unwrap(), ["l0"]);
+    assert_eq!(latest_keys(&reader, &a.dataset, &a.low).unwrap(), ["l0"]);
     let before = record.opened();
     record.hangs_after(0);
     let (said, answered) = mpsc::channel();
     let ask = || {
         let (reader, low, said) = (reader.clone(), a.low.clone(), said.clone());
         std::thread::spawn(move || {
-            let read = latest_keys(&*reader, "lake-record-never-written", &low);
+            let read = latest_keys(&reader, "lake-record-never-written", &low);
             let _ = said.send(read.map_err(|failed| failed.to_string()));
         });
     };
@@ -95,7 +95,7 @@ fn a_record_that_never_answers_refuses_a_read_in_time_and_holds_no_other() {
         std::thread::sleep(Duration::from_millis(2));
     }
     (0..3).for_each(|_| ask());
-    let held = latest_keys(&*reader, &a.dataset, &a.low);
+    let held = latest_keys(&reader, &a.dataset, &a.low);
     assert_eq!(held.unwrap(), ["l0"], "the map holds it");
     for _ in 0..4 {
         let refused = answered
@@ -107,7 +107,7 @@ fn a_record_that_never_answers_refuses_a_read_in_time_and_holds_no_other() {
     }
     assert_eq!(record.opened() - before, 1, "one look, shared");
     record.answers();
-    let none = latest_keys(&*reader, "lake-record-never-written", &a.low);
+    let none = latest_keys(&reader, "lake-record-never-written", &a.low);
     assert_eq!(none.expect("the record answers"), [""; 0]);
 }
 
