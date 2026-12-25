@@ -1,6 +1,9 @@
 //! What the book answers a command routed to its writer group (M5 5.3), over
 //! two writer groups and a database each, the record wired.
 
+#[path = "routed/deposed.rs"]
+mod deposed;
+
 use super::*;
 use meridian_bor::spread::Spread;
 use meridian_bor::store::StoreError;
@@ -613,6 +616,7 @@ async fn a_routed_command_is_held_until_its_moves_switch_and_then_the_targets() 
         assert_eq!(said.len(), 1, "asked once, let go: {said:?}");
         let held = said[0].as_ref().unwrap_err();
         hold_ended(held);
+        assert!(!meridian_changes::fenced_seen(), "its seat is its own");
         asked_of(&h.one.1, "g1", (&partition, &account), token())
             .expect("served by the target once open");
     });
@@ -887,18 +891,32 @@ async fn a_head_let_go_with_the_record_unread_is_told_to_ask_again() {
 /// answered by their own route, never their leader's. At a head its move
 /// let go and has not switched, the routed one is held and the unrouted one
 /// answered as before, whichever leads.
-async fn answered_by_their_own_routes(tag: &str, routed_leads: bool) {
+/// `routes` is which of the two are routed, in the batch's order. `deposed`,
+/// the partition is let go by its move home, its writer's seat another
+/// member's by then, and a routed one is "not the owner" with its facts
+/// instead of held.
+async fn answered_by_their_own_routes(tag: &str, routes: [bool; 2], deposed: bool) {
     use meridian_changes::moves::points;
-    let h = blocking(two_databases);
-    let partition = partition_of(0, 0);
-    let accounts = accounts_in(tag, &partition, 3, &h.zero.0, h.zero.1.as_ref()).await;
+    let (h, partition) = match deposed {
+        true => blocking(moving_home),
+        false => (Arc::new(blocking(two_databases)), partition_of(0, 0)),
+    };
+    let ((bus, book), owner) = match deposed {
+        true => (&h.one, "g1"),
+        false => (&h.zero, "g0"),
+    };
+    let accounts = accounts_in(tag, &partition, 3, bus, book.as_ref()).await;
     blocking(|| {
         let token = token_of(&h, &partition);
         let said: Arc<std::sync::Mutex<Vec<(bool, String)>>> = Default::default();
         points::arm("book.switch.committed", &partition, {
-            let (zero, said, url) = (h.zero.1.clone(), Arc::clone(&said), h.urls[0].to_string());
+            let (book, said, url) = (book.clone(), Arc::clone(&said), h.urls[0].to_string());
             let (partition, accounts) = (partition.clone(), accounts.clone());
+            let h = Arc::downgrade(&h);
             Arc::new(move |_| {
+                if deposed {
+                    seat_taken(&h);
+                }
                 // Its lane busy with a first command, alone, waiting for the
                 // partition's lock.
                 let mut other = postgres::Client::connect(&url, postgres::NoTls).unwrap();
@@ -907,8 +925,8 @@ async fn answered_by_their_own_routes(tag: &str, routed_leads: bool) {
                     .execute("SELECT pg_advisory_lock($1)", &[&key])
                     .unwrap();
                 let first = {
-                    let (zero, account) = (zero.clone(), accounts[0].clone());
-                    std::thread::spawn(move || acted(&zero, &account))
+                    let (book, account) = (book.clone(), accounts[0].clone());
+                    std::thread::spawn(move || acted(&book, &account))
                 };
                 until("the lane's first command waits for the lock", || {
                     let waits = "SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
@@ -916,19 +934,19 @@ async fn answered_by_their_own_routes(tag: &str, routed_leads: bool) {
                                   AND ((classid::bigint << 32) | objid::bigint) = $1";
                     other.query_opt(waits, &[&key]).unwrap().is_some()
                 });
-                let (lane, at) = (zero.database(0).clone(), partition.clone());
+                let (lane, at) = (book.database(0).clone(), partition.clone());
                 // The next batch, in this order; each caller's hold is over
                 // by the time it runs, so none is tried again after it.
                 let mut next = Vec::new();
-                for (n, routed) in [routed_leads, !routed_leads].into_iter().enumerate() {
-                    let (zero, partition) = (zero.clone(), partition.clone());
+                for (n, routed) in routes.into_iter().enumerate() {
+                    let (book, partition) = (book.clone(), partition.clone());
                     let account = accounts[n + 1].clone();
                     let asked = std::thread::spawn(move || {
                         let deadline =
                             std::time::Instant::now() + std::time::Duration::from_secs(1);
                         meridian_bus::read_after::within_deadline(Some(deadline), || match routed {
-                            true => asked_of(&zero, "g0", (&partition, &account), token),
-                            false => acted(&zero, &account),
+                            true => asked_of(&book, owner, (&partition, &account), token),
+                            false => acted(&book, &account),
                         })
                     });
                     next.push((routed, asked));
@@ -946,17 +964,25 @@ async fn answered_by_their_own_routes(tag: &str, routed_leads: bool) {
                 Ok(())
             })
         });
-        let (ended, _) = moved_in::moved_counting_opens(&h, &partition, 1);
+        let moved = if deposed {
+            // Its target's seat taken since: how it ends is not asked here.
+            moved_in::swept(&h);
+            true
+        } else {
+            let (ended, _) = moved_in::moved_counting_opens(&h, &partition, 1);
+            matches!(ended, meridian_bor::partition_moves::Ended::Moved(..))
+        };
         points::disarm("book.switch.committed", &partition);
-        assert!(
-            matches!(ended, meridian_bor::partition_moves::Ended::Moved(..)),
-            "{ended:?}"
-        );
+        assert!(moved, "its move ended otherwise");
         let said = said.lock().unwrap();
         assert_eq!(said.len(), 2, "{said:?}");
         for (routed, refused) in said.iter() {
-            if *routed {
+            if *routed && deposed {
+                assert_eq!(facts_of(refused).item, partition);
+            } else if *routed {
                 hold_ended(refused);
+            } else if deposed {
+                assert!(refused.contains("moving between databases"), "{refused}");
             } else {
                 assert!(
                     refused.contains("is writer group 1's to write"),
@@ -971,15 +997,43 @@ async fn answered_by_their_own_routes(tag: &str, routed_leads: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_routed_command_in_an_unrouted_leaders_batch_is_held() {
-    answered_by_their_own_routes("ACC-2B-FOLLOWS", false).await;
+    answered_by_their_own_routes("ACC-2B-FOLLOWS", [false, true], false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn an_unrouted_command_in_a_routed_leaders_batch_is_answered_as_before() {
-    answered_by_their_own_routes("ACC-2B-LEADS", true).await;
+    answered_by_their_own_routes("ACC-2B-LEADS", [true, false], false).await;
 }
 
 /// Waits for `done`, at most ten seconds.
+/// Finding 2 of the review of part 2b's merge: the facts of a batch refused
+/// whole are each of its commands'.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_routed_batch_at_a_deposed_source_is_refused_with_its_facts() {
+    answered_by_their_own_routes("ACC-2B-LOST", [true, true], true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_routed_command_in_an_unrouted_leaders_batch_at_a_deposed_source_keeps_its_facts() {
+    answered_by_their_own_routes("ACC-2B-LOST-FOLLOWS", [false, true], true).await;
+}
+
+/// Group 1's partition placed in database 0, for its move home, which lets
+/// it go there and leaves its group unchanged.
+fn moving_home() -> (Arc<TwoDatabases>, String) {
+    let partition = partition_of(1, 0);
+    let placed = [(partition.clone(), 0)];
+    (Arc::new(databases_placing(2, None, &placed)), partition)
+}
+
+/// Group 1's seat taken in the record by another member of it.
+fn seat_taken(h: &std::sync::Weak<TwoDatabases>) {
+    let h = h.upgrade().expect("the test runs");
+    moved_in::next_member(&h, 1)
+        .takes()
+        .expect("group 1's seat taken");
+}
+
 fn until(what: &str, mut done: impl FnMut() -> bool) {
     let began = std::time::Instant::now();
     while !done() {

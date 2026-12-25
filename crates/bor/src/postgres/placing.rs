@@ -1081,11 +1081,17 @@ impl PostgresStore {
             && self.seat_still_held(partition, row)?)
     }
 
+    /// Whether this member says which seat it holds.
+    pub(super) fn knows_its_seat(&self) -> bool {
+        let placing = self.placing.get();
+        placing.is_some_and(|placing| (placing.seated)().is_some())
+    }
+
     /// Whether `row` names this writer's group, and this member still holds
     /// that group's seat at the token it took it under, read after the row.
     /// One that reads the seat is another member's steps down, as one
     /// refused at the head does (M2 3.4).
-    fn seat_still_held(&self, partition: &str, row: &Assigned) -> Result<bool> {
+    pub(super) fn seat_still_held(&self, partition: &str, row: &Assigned) -> Result<bool> {
         if row.writer_group != self.groups.mine() {
             return Ok(false);
         }

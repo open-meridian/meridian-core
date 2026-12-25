@@ -164,8 +164,10 @@ impl PostgresStore {
     /// What the commands of `batch` routed to an owner value are answered,
     /// its partition's head let go here, while `row` still names this writer
     /// until the switch: held, whatever group the head names (M5 5.3), or
-    /// asked again where its seat is not read. None where the row does not,
-    /// or none was routed. Refuses the batch itself where every one was.
+    /// asked again where its seat is not read; its seat another's by now,
+    /// "not the owner" with the facts, never held to the end of the hold.
+    /// None where the row does not, this member knows no seat of its own, or
+    /// none was routed. Refuses the batch itself where every one was.
     pub(super) fn holds_routed(
         &self,
         partition: &str,
@@ -175,10 +177,20 @@ impl PostgresStore {
         if !batch.iter().any(|pending| pending.command.routed) {
             return Ok(None);
         }
-        let held = match self.moving_from_here(partition, row) {
-            Ok(false) => return Ok(None),
-            Ok(true) => moving_away(partition),
-            Err(unread) => unread,
+        let mine = self.groups.mine();
+        let moving = row.moving_to.is_some() && row.database == Some(self.database_number());
+        let held = match self.seat_still_held(partition, row) {
+            Ok(true) if moving => moving_away(partition),
+            Err(unread) if moving => unread,
+            Ok(false) if row.writer_group == mine && self.knows_its_seat() => {
+                let token = self.fence.token_of(partition);
+                let words = format!(
+                    "partition {partition} is writer group {mine}'s, whose seat this \
+                     member no longer holds"
+                );
+                not_the_owner(facts(partition, Some(token), Some(row), Some(mine)), words)
+            }
+            _ => return Ok(None),
         };
         match batch.iter().all(|pending| pending.command.routed) {
             true => Err(Unbatched::Whole(held)),

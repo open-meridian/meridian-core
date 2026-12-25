@@ -2128,6 +2128,15 @@ fn again(failed: &StoreError) -> StoreError {
             partition: partition.clone(),
             group: *group,
         },
+        StoreError::RefusedWithFacts {
+            reason,
+            facts,
+            words,
+        } => StoreError::RefusedWithFacts {
+            reason: *reason,
+            facts: facts.clone(),
+            words: words.clone(),
+        },
         other => StoreError::Unavailable(other.to_string()),
     }
 }
