@@ -3004,7 +3004,19 @@ fn a_raise_on_a_new_timeline_is_the_books_epoch_before_its_commit_can_be_read() 
         "the raise's commit failed"
     );
     assert_eq!(store.epoch(), epoch + 1);
-    assert_eq!(store.head_epoch().unwrap(), epoch + 1);
+    // The next connection taken looks again: refused as long as its raise
+    // fails too, and the epoch raised once it does not.
+    let refused = store.head_epoch().expect_err("the raise did not commit");
+    assert!(
+        refused.to_string().contains("the raise's commit fails"),
+        "{refused}"
+    );
+    assert_eq!(store.epoch(), epoch + 1);
+    admin
+        .execute("UPDATE raise_fails SET fails = false", &[])
+        .unwrap();
+    assert_eq!(store.head_epoch().unwrap(), epoch + 2);
+    assert_eq!(store.epoch(), epoch + 2);
 }
 
 /// A record read on a read replica is stamped from its own snapshot

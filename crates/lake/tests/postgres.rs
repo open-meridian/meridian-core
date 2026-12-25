@@ -15090,20 +15090,20 @@ fn a_raise_on_a_new_timeline_is_the_writers_epoch_before_its_commit_can_be_read(
         "the raise's commit failed"
     );
     assert_eq!(writer.epoch(), 2);
-    admin
-        .execute("UPDATE raise_fails SET fails = false", &[])
-        .unwrap();
+    // The next connection taken looks again, so a write raises first, and
+    // is refused as long as that raise fails too.
     let third = || vec![close(&dataset, "c", &subject, "2026-10-03", 3)];
     let refused = writer
         .record(&dataset, third(), 30)
         .expect_err("the raise did not commit");
     assert!(
-        refused
-            .to_string()
-            .contains(meridian_changes::timeline::NOT_GOOD_HERE),
+        refused.to_string().contains("the raise's commit fails"),
         "{refused}"
     );
     assert_eq!(writer.epoch(), 2);
+    admin
+        .execute("UPDATE raise_fails SET fails = false", &[])
+        .unwrap();
     writer.record(&dataset, third(), 30).unwrap();
     assert_eq!(writer.epoch(), 3);
 }

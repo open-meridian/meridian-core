@@ -64,20 +64,14 @@ impl By {
 fn held_after_a_lost_session(tag: &str, component: &'static str, by: By) {
     let s = short(tag, component);
     let head = head_of(&s);
-    points::arm("book.hold.found", &s.moved, {
-        let url = s.url.to_string();
-        Arc::new(move |partition: &str| {
+    points::arm(
+        "book.hold.found",
+        &s.moved,
+        Arc::new(|partition: &str| {
             points::disarm("book.hold.found", partition);
-            session(&url)
-                .execute(
-                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
-                      WHERE datname = current_database() AND pid <> pg_backend_pid()",
-                    &[],
-                )
-                .unwrap();
-            Ok(())
-        })
-    });
+            Err("the session was lost".into())
+        }),
+    );
     by.raised(component, &s)
         .expect_err("its session lost before its holds");
     let raised = raised_by(&s.url, "bor-1").0;

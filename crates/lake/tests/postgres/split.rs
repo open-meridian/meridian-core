@@ -340,14 +340,12 @@ fn a_split_owed_past_a_raise_made_by_a_look_is_made_by_the_next_write() {
             ..meridian_changes::TookOver::unnamed("a look's")
         };
         if lost {
-            let url = lake.url.to_string();
             points::arm(
                 "lake.hold.look",
                 &lake.dataset,
-                Arc::new(move |of: &str| {
+                Arc::new(|of: &str| {
                     points::disarm("lake.hold.look", of);
-                    crate::moves::raises::owed::sessions_ended(&url);
-                    Ok(())
+                    Err("the session was lost".into())
                 }),
             );
         }

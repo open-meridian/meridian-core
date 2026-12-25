@@ -16,17 +16,6 @@ fn short(tag: &str, component: &'static str) -> (Across, Scratch, String, Arc<Po
     (a, record, partition, store)
 }
 
-/// Every other session of the database at `url` ended.
-pub(crate) fn sessions_ended(url: &str) {
-    session(url)
-        .execute(
-            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
-              WHERE datname = current_database() AND pid <> pg_backend_pid()",
-            &[],
-        )
-        .unwrap();
-}
-
 /// How the member raises: at a look on a new timeline, or at a take.
 #[derive(Clone, Copy)]
 enum By {
@@ -70,14 +59,14 @@ impl By {
 fn held_after_a_lost_session(tag: &str, component: &'static str, by: By) {
     let (a, record, partition, store) = short(tag, component);
     let head = head_of(&a.urls[1], &partition);
-    points::arm("lake.hold.look", &partition, {
-        let url = a.urls[1].to_string();
-        Arc::new(move |partition: &str| {
+    points::arm(
+        "lake.hold.look",
+        &partition,
+        Arc::new(|partition: &str| {
             points::disarm("lake.hold.look", partition);
-            sessions_ended(&url);
-            Ok(())
-        })
-    });
+            Err("the session was lost".into())
+        }),
+    );
     by.raised(component, &record, &store)
         .expect_err("its session lost before its holds");
     let raised = raised_by(&a.urls[1], "lake-1").0;
