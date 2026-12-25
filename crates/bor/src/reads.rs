@@ -228,6 +228,52 @@ fn accounts_from(mut accounts: Vec<String>, from: Option<&str>) -> Vec<String> {
     accounts
 }
 
+/// Whole books read one after another, marked by their partitions' heads as
+/// they were before the books were read: what is written meanwhile is past
+/// the mark, so a caller that asks again since it is given that again, and
+/// never misses it (M2 section 5, rule 3; DL 2026-12-25 03:47, 4).
+pub struct MarkedBefore<'a> {
+    store: &'a dyn Store,
+    asked: std::collections::BTreeSet<String>,
+    heads: Mark,
+    /// The partitions of the books read, each at its head.
+    pub mark: Mark,
+}
+
+impl<'a> MarkedBefore<'a> {
+    /// Before the books of `named`, or of every account where it is empty.
+    pub fn reading(store: &'a dyn Store, named: &str) -> Result<Self> {
+        let partitions: Vec<String> = if named.is_empty() {
+            let all = 0..store.partition_count();
+            all.map(crate::store::partition_named).collect()
+        } else {
+            store.partition_of(named).into_iter().collect()
+        };
+        Ok(MarkedBefore {
+            store,
+            heads: store.heads_of(&partitions)?,
+            asked: partitions.into_iter().collect(),
+            mark: Mark::new(),
+        })
+    }
+
+    /// `account`'s book: read again where it is in a partition whose head
+    /// was not read before it. One moved again by then leaves its partition
+    /// out of the mark, which is then read from its start.
+    pub fn book(&mut self, account: &str) -> Result<crate::book::Book> {
+        let mut book = self.store.book(account)?;
+        if self.asked.insert(book.partition.clone()) {
+            let heads = self.store.heads_of(std::slice::from_ref(&book.partition))?;
+            self.heads.extend(heads);
+            book = self.store.book(account)?;
+        }
+        if let Some(head) = self.heads.get(&book.partition) {
+            self.mark.insert(book.partition.clone(), *head);
+        }
+        Ok(book)
+    }
+}
+
 /// The accounts a replayed read answers for: the one it names, which its own
 /// read holds to this member's reach, and no other listed for it (DL
 /// 2026-12-25 03:47, 3); else each of its scope's.

@@ -999,11 +999,11 @@ fn serve_lifecycle(bus: &Arc<Bus>, store: &Arc<dyn Store>, clock: &Arc<dyn Clock
             // 2026-11-09, item 7): never every account's events held.
             let mut page: Vec<LifecycleEvent> = Vec::new();
             let mut counted = 0usize;
-            let mut partitions = Vec::new();
-            for account in &accounts {
-                let book = reading
-                    .book(account)
+            let mut marked =
+                crate::reads::MarkedBefore::reading(reading.as_ref(), &request.account_id)
                     .map_err(|failed| failed.on_the_bus())?;
+            for account in &accounts {
+                let book = marked.book(account).map_err(|failed| failed.on_the_bus())?;
                 let since = since_mark
                     .as_ref()
                     .and_then(|mark| mark.get(&book.partition).copied())
@@ -1021,21 +1021,11 @@ fn serve_lifecycle(bus: &Arc<Bus>, store: &Arc<dyn Store>, clock: &Arc<dyn Clock
                     }
                     counted += 1;
                 }
-                if !partitions.contains(&book.partition) {
-                    partitions.push(book.partition.clone());
-                }
             }
             let next = offset + page.len();
-            let heads = reading.heads().map_err(|failed| failed.on_the_bus())?;
-            let mut as_of = crate::store::Mark::new();
-            for partition in &partitions {
-                if let Some(head) = heads.get(partition) {
-                    as_of.insert(partition.clone(), *head);
-                }
-            }
             let mut reply = ListLifecycleEventsReply {
                 events: page,
-                watermark: Some(crate::store::watermark_of(&as_of)),
+                watermark: Some(crate::store::watermark_of(&marked.mark)),
                 next_cursor: if next < counted {
                     next.to_string()
                 } else {

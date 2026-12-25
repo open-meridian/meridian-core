@@ -44,6 +44,29 @@ fn each_read_naming_an_account_is_answered_while_another_database_is_silent() {
     assert!(late.is_empty(), "{late:?}");
 }
 
+/// Its lifecycle events too, asked over the bus: marked by its partition's
+/// head, and no other database's asked. Before, every database's heads were.
+#[test]
+fn an_accounts_lifecycle_events_are_listed_while_another_database_is_silent() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(8)
+        .enable_all()
+        .build()
+        .unwrap();
+    let listed = runtime.block_on(async {
+        let (h, _swept, account) = beside_a_silent_database("ACC-SILENT-L").await;
+        let asked = meridian_domain::v1::ListLifecycleEventsRequest {
+            account_id: account,
+            ..Default::default()
+        };
+        let kind = meridian_bor::service::LIST_LIFECYCLE_EVENTS;
+        let listed = send(&h.one.0, kind, &asked, Some(PERSON));
+        tokio::time::timeout(SERVED_WITHIN, listed).await
+    });
+    runtime.shutdown_background();
+    assert!(matches!(&listed, Ok(Ok(_))), "{listed:?}");
+}
+
 /// The book of [`an_item_in_the_first_database_is_served_while_its_owners_home_is_silent`]:
 /// an account in group 1's partition in database 0, written once, and
 /// database 1 fallen silent since.
