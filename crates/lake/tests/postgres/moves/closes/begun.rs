@@ -138,19 +138,13 @@ fn a_half_whose_split_was_lost_is_not_begun_by_its_writer() {
     no_row_named(&a, &halves(&partition)[0], &query);
 }
 
-/// The split alone lost, the range open here as before it: a restore of
-/// this database to between the range's open and its split. No write begins
-/// a half. A restore has every seat taken again: that take holds the range,
-/// which no row of the record names, by the half the record places here
-/// (DL 2026-12-24 23:16, 2). Every ask is refused so, as a read is, nothing
-/// is written on in it, and the next take says the same.
-#[test]
-fn a_half_whose_split_alone_was_lost_is_not_begun_beside_its_open_range() {
-    let (a, record, partition, closed) = moved_across_then("lake-begun-unsplit", |_, _, _| {});
-    no_stream(&a);
-    sweep(&a, &record);
-    let one = member(&a, &record);
-    one.split_partition(&partition, "admin-1", "two halves", 1_100)
+/// The moved range split by its writer, and the split alone lost in its
+/// database, the range open there as before it.
+fn split_alone_lost(a: &Across, record: &Scratch, partition: &str) -> Arc<PostgresStore> {
+    no_stream(a);
+    sweep(a, record);
+    let one = member(a, record);
+    one.split_partition(partition, "admin-1", "two halves", 1_100)
         .expect("split");
     let mut at_target = session(&a.urls[1]);
     for sql in [
@@ -160,6 +154,19 @@ fn a_half_whose_split_alone_was_lost_is_not_begun_beside_its_open_range() {
     ] {
         at_target.execute(sql, &[&partition]).unwrap();
     }
+    one
+}
+
+/// The split alone lost, the range open here as before it: a restore of
+/// this database to between the range's open and its split. No write begins
+/// a half. A restore has every seat taken again: that take holds the range,
+/// which no row of the record names, by the half the record places here
+/// (DL 2026-12-24 23:16, 2). Every ask is refused so, as a read is, nothing
+/// is written on in it, and the next take says the same.
+#[test]
+fn a_half_whose_split_alone_was_lost_is_not_begun_beside_its_open_range() {
+    let (a, record, partition, closed) = moved_across_then("lake-begun-unsplit", |_, _, _| {});
+    let one = split_alone_lost(&a, &record, &partition);
     // With no take, which no restore leaves: from the range's own head.
     let mut stood = closed;
     let mut asked = |by: &str| {
@@ -197,4 +204,45 @@ fn a_half_whose_split_alone_was_lost_is_not_begun_beside_its_open_range() {
         no_row_named(&a, half, &query);
         sweep(&a, &record);
     }
+}
+
+/// Database 1's heads seeded in the record, as its migrate container does:
+/// each head's difference, where the record says one.
+fn seeded(a: &Across, record: &Scratch) -> Vec<String> {
+    let mut client = session(record);
+    let held = a.ones[1].seed_held(2, 1, 2).expect("read");
+    held.heads
+        .iter()
+        .filter_map(|head| {
+            assignment::seed_head(&mut client, "lake", 1, head)
+                .expect("seeded")
+                .difference
+        })
+        .collect()
+}
+
+/// The same, and an upgrade's migrate between the restore and the next
+/// take: the seed finds the range open here and gives it no row beside its
+/// halves', which it names (DL 2026-12-25 00:19, 1). Before, the next take
+/// raised and served it, and wrote on beside them.
+#[test]
+fn a_seed_after_a_lost_split_gives_its_open_range_no_row() {
+    let (a, record, partition, closed) = moved_across_then("lake-begun-seeded", |_, _, _| {});
+    drop(split_alone_lost(&a, &record, &partition));
+    let differs = seeded(&a, &record);
+    let one = member(&a, &record);
+    let half = &halves(&partition)[0];
+    for ask in 0..3 {
+        let refused = write(&one, &partition, &format!("seeded-{ask}"), &a.low)
+            .expect_err("written beside its halves");
+        for named in [half.as_str(), "lake database 1", "holds no row of it"] {
+            assert!(refused.contains(named), "{ask}: {named}: {refused}");
+        }
+    }
+    let stands = [(partition.clone(), closed)];
+    assert_eq!(rows_held(&a.urls[1], &partition), stands);
+    assert!(
+        differs.iter().any(|said| said.contains(half.as_str())),
+        "{differs:?}"
+    );
 }

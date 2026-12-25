@@ -415,3 +415,65 @@ fn a_dataset_assigned_while_it_is_being_split_waits_and_is_refused() {
     }
     assert_eq!(assignment::now(&mut record, &split).unwrap(), None);
 }
+
+/// An open head of `name`, written, at `epoch` (-1: let go).
+fn head_of(name: &str, epoch: i64) -> assignment::Head {
+    assignment::Head {
+        item: name.to_string(),
+        writer_group: 0,
+        epoch,
+        valid_from_ns: None,
+        written: true,
+        named: false,
+    }
+}
+
+/// DL 2026-12-25 00:19, 1: a store that lost a split holds its parent open
+/// again, and its migrate seeds it. The record holds the parent's ranges:
+/// no row is made, the item and a range are named, and the record's
+/// sequence is past the head's epoch. So for a range split again, and for a
+/// head let go. Before, the parent got a row, and was written beside its
+/// ranges.
+#[test]
+fn a_seed_makes_no_row_for_an_item_whose_ranges_the_record_holds() {
+    let (url, _store, _zero) = movable("own_split_lost", "lake");
+    let mut record = client(&url);
+    for held in ["quotes/0000-3fff", "quotes/4000-7fff", "quotes/8000-ffff"] {
+        assignment::seed_head(&mut record, "lake", 0, &head_of(held, 3)).unwrap();
+    }
+    let at = last_change(&mut record);
+    for (lost, epoch) in [("quotes", 41), ("quotes/0000-7fff", 42), ("quotes", -1)] {
+        let seeded = assignment::seed_head(&mut record, "lake", 0, &head_of(lost, epoch)).unwrap();
+        let differs = seeded.difference.expect("named");
+        for named in [format!("lake's item {lost}:"), "quotes/0000-3fff".into()] {
+            assert!(differs.contains(&named), "{named}: {differs}");
+        }
+        assert_eq!(
+            assignment::now(&mut record, &item("lake", lost)).unwrap(),
+            None
+        );
+    }
+    assert_eq!(last_change(&mut record), at, "nothing written");
+    assert!(minted(&mut record) >= 42, "the sequence is past both");
+}
+
+/// Its twin: an open head never split is seeded as before, whatever ranges
+/// of others the record holds -- a name that only begins with its own, or
+/// another range of its dataset.
+#[test]
+fn a_seed_gives_an_item_never_split_its_row() {
+    let (url, _store, _zero) = movable("own_split_never", "lake");
+    let mut record = client(&url);
+    for held in ["quotes/8000-ffff", "bars2/0000-7fff"] {
+        assignment::seed_head(&mut record, "lake", 0, &head_of(held, 3)).unwrap();
+    }
+    for (name, epoch) in [("bars", 4), ("quote", 5), ("quotes/0000-7fff", 6)] {
+        let seeded = assignment::seed_head(&mut record, "lake", 0, &head_of(name, epoch)).unwrap();
+        assert_eq!(seeded.difference, None, "{name}");
+        let row = assignment::now(&mut record, &item("lake", name))
+            .unwrap()
+            .expect("a row");
+        assert_eq!((row.writer_group, row.database), (0, Some(0)), "{name}");
+        assert_eq!(seeded.epoch, epoch as u64, "{name}");
+    }
+}
