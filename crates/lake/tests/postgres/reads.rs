@@ -489,3 +489,55 @@ fn reads_that_miss_the_map_at_once_share_one_look_at_the_record() {
     let asked = back.asked.load(Ordering::SeqCst);
     assert!(asked <= 4, "{asked} looks at a silent record for 8 reads");
 }
+
+/// A dataset split, its ranges all in one database, which went back to
+/// before the split -- restored, its open parent holding none of the rows
+/// written since (DL 2026-12-25 02:12, the reads' 6): the parent read by
+/// its name is refused, as its ranges are and as where they are in several
+/// databases. Before, the one database was taken as whole without a look.
+#[test]
+fn a_split_parent_is_not_read_as_whole_where_its_one_database_lost_the_split() {
+    let a = across("lake-split-lost", true);
+    let halves = ["0000-7fff", "8000-ffff"].map(|half| format!("{}/{half}", a.dataset));
+    let items = halves.each_ref().map(String::as_str);
+    let record = super::split::seeded("lake-split-lost-record", 2, &items);
+    for store in &a.zeros {
+        store.places_through_record(opener(&record), Arc::new(|| None));
+    }
+    let read = || {
+        let changes = a.zero.read_changes(&a.dataset, 0, 1 << 20);
+        [
+            (
+                "lowest kept",
+                a.zero
+                    .lowest_kept(&a.dataset)
+                    .map(|_| ())
+                    .map_err(|f| f.to_string()),
+            ),
+            ("changes", changes.map(|_| ()).map_err(|f| format!("{f:?}"))),
+        ]
+    };
+    for (kind, answered) in read() {
+        assert_eq!(answered, Ok(()), "{kind}, the split held");
+    }
+    let mut lost = postgres::Client::connect(&a.urls[0], postgres::NoTls).unwrap();
+    for half in &halves {
+        for sql in [
+            "DELETE FROM lake_row WHERE partition = $1",
+            "DELETE FROM lake_partition WHERE dataset = $1",
+        ] {
+            lost.execute(sql, &[half]).unwrap();
+        }
+    }
+    lost.execute(
+        "UPDATE lake_partition SET closed_at = NULL WHERE dataset = $1",
+        &[&a.dataset],
+    )
+    .unwrap();
+    for (kind, answered) in read() {
+        let refused = answered.expect_err(kind);
+        for words in [a.dataset.as_str(), "was split", "ask again"] {
+            assert!(refused.contains(words), "{kind} says {words}: {refused}");
+        }
+    }
+}

@@ -69,7 +69,7 @@ fn taken_over(
 
 /// A record of the lake at `count` groups, each of `items` in group 0 and
 /// database 0.
-fn seeded(tag: &str, count: i32, items: &[&str]) -> Scratch {
+pub(super) fn seeded(tag: &str, count: i32, items: &[&str]) -> Scratch {
     clocked();
     let record = Scratch::ownership_record(&test_database(), &unique(tag).replace(['-', ':'], "_"));
     let mut client = postgres::Client::connect(&record, postgres::NoTls).unwrap();

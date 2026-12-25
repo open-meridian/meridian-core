@@ -183,9 +183,10 @@ impl Spread {
     /// by the record, does not name it, never by asking every database (DL
     /// 2026-12-25 00:19, 2): a dataset the record holds nothing of, its
     /// owner's home, which answers it empty, as any read of it; one split,
-    /// a database the record names for its ranges, or where they are in
-    /// several the first that holds all of its rows
-    /// ([`holds_every_part`]), its owner's home asked last; and a range of
+    /// the first database that holds all of its rows
+    /// ([`holds_every_part`]) of those the record names for its ranges, one
+    /// or several, its owner's home asked last: one named alone may have
+    /// lost the split (DL 2026-12-25 02:12, 6); and a range of
     /// an item the record does not hold as split yet, the map `fresh`, that
     /// item's. None where the map is not fresh and does not find it; refused
     /// where it is.
@@ -197,9 +198,12 @@ impl Spread {
     ) -> Result<Option<&Arc<PostgresStore>>> {
         let (of, lo, hi) = crate::range::parse(partition);
         let mut databases = std::collections::BTreeSet::new();
+        let mut split = false;
         for (item, (named, _)) in &routed.items {
             let (_, from, to) = crate::range::parse(item);
-            if (lo <= from && to <= hi) || (fresh && from <= lo && hi <= to) {
+            let part = lo <= from && to <= hi;
+            split |= part;
+            if part || (fresh && from <= lo && hi <= to) {
                 databases.insert(*named);
             }
         }
@@ -211,12 +215,12 @@ impl Spread {
                 "range {partition} is in no item the ownership record holds of {of}: ask again"
             )));
         }
-        if databases.len() < 2 {
+        if !split {
             return Ok(databases.first().map(|d| self.database(*d)));
         }
-        // Split, its ranges in several: a move of one copied `partition`'s
-        // closed row with that range's rows of it alone. Whole where every
-        // part of it was, and where none of these is, at its owner's home.
+        // Split: a move of one of its ranges copied `partition`'s closed row
+        // with that range's rows of it alone. Whole where every part of it
+        // was, and where none of these is, at its owner's home.
         let owner = self.groups.owner_by(partition, of);
         let home = meridian_changes::databases::of_group(owner, self.count());
         let elsewhere = (!databases.contains(&home)).then_some(home);
@@ -233,9 +237,8 @@ impl Spread {
             return Ok(None);
         }
         Err(StoreError::Unavailable(format!(
-            "range {partition} was split and its ranges are in several databases: none the \
-             ownership record names for them, nor its writer group's own, holds all of its rows: \
-             ask again"
+            "range {partition} was split, and no database the ownership record names for its \
+             ranges, nor its writer group's own, holds all of its rows: ask again"
         )))
     }
 
