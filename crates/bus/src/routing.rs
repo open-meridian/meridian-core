@@ -24,8 +24,10 @@ use meridian_pb::v1::{OwnershipFacts, RoutedToken};
 use crate::bus_tables::REQUESTS;
 
 pub mod asked;
+mod items;
 pub mod range;
 mod reading;
+pub use items::items_of;
 pub use reading::{LookedUp, OwnerMapReader, ReadPosition, Unread, READ_OWNER_MAP};
 
 /// The owner value every member of a component serves: a request about no

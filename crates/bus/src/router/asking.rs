@@ -13,9 +13,8 @@ use crate::backend::{BusError, Handler};
 use crate::routing::{self, Address, Heard, Next, OwnerMap, OwnerMapReader, Retry};
 
 /// The items a request names, in its row's order: an account, a range, the
-/// sender's kept-state range. Given by the asker's caller, which reads its
-/// requests (the sidecar's typed operations); until one is given every
-/// request is addressed `any`.
+/// sender's kept-state range. Every asker's is [`routing::items_of`]; until
+/// one is given every request is addressed `any`.
 pub type ItemsOf = Arc<dyn Fn(&str, &Envelope) -> Vec<String> + Send + Sync>;
 
 /// The map a bus routes its requests by.
