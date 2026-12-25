@@ -1297,6 +1297,19 @@ fn heads_of(client: &mut impl GenericClient) -> Result<Mark> {
         .collect())
 }
 
+/// [`heads_of`], of `partitions` alone.
+fn heads_among(client: &mut impl GenericClient, partitions: &[String]) -> Result<Mark> {
+    Ok(client
+        .query(
+            "SELECT partition, sequence FROM book_partition_head WHERE partition = ANY($1)",
+            &[&partitions],
+        )
+        .map_err(unavailable)?
+        .into_iter()
+        .map(|row| (row.get::<_, String>(0), row.get::<_, i64>(1).max(0) as u64))
+        .collect())
+}
+
 /// A 32-bit hash of a partition's name, stable across releases (FNV-1a).
 /// The advisory lock a partition's batches and its move's switch take:
 /// what a test holds to stand for a batch that never finishes.
@@ -3922,6 +3935,14 @@ impl Store for PostgresStore {
             return self.reading(|tx| heads_of(tx));
         }
         heads_of(&mut *self.conn()?)
+    }
+
+    fn heads_of(&self, partitions: &[String]) -> Result<Mark> {
+        // Held to a share, in one snapshot with the look at how they stand.
+        if stamping() || sharing() {
+            return self.reading(|tx| heads_among(tx, partitions));
+        }
+        heads_among(&mut *self.conn()?, partitions)
     }
 
     fn accounts(&self) -> Result<Vec<String>> {

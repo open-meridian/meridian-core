@@ -535,6 +535,10 @@ impl Store for Writer {
         self.inner.heads()
     }
 
+    fn heads_of(&self, partitions: &[String]) -> Result<Mark> {
+        self.inner.heads_of(partitions)
+    }
+
     fn control_head(&self) -> Result<Option<u64>> {
         self.inner.control_head()
     }

@@ -207,3 +207,37 @@ async fn an_account_whose_partition_has_no_open_head_at_home_is_refused_by_name(
     );
     blocking(move || drop(h));
 }
+
+/// The head a read's `read_after` waits on, of a partition moved since this
+/// member's map was read: the one written where the record names it now, the
+/// map read again -- never where it closed in the database the map still
+/// names, which a read after a later write would wait on in vain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn the_head_a_read_after_waits_on_is_read_where_a_partition_went_past_a_stale_map() {
+    let h = Arc::new(blocking(two_databases_handing_opens));
+    let partition = partition_of(0, 3);
+    let account = accounts_in("ACC-ONE-AFTER", &partition, 1, &h.zero.0, h.zero.1.as_ref())
+        .await
+        .remove(0);
+    write_once(&h.zero.0, &account, 1).await.unwrap();
+    let view = blocking(|| {
+        let groups = meridian_changes::groups::Groups::new(0, 2).unwrap();
+        let stores = super::super::reading(&h, groups);
+        PostgresStore::read_owners_from(&stores).unwrap();
+        meridian_bor::spread::Spread::new(stores, groups)
+    });
+    blocking(|| {
+        h.mover.begin(&partition);
+        let moved = h.mover.run(&partition, 1, &Asked::default());
+        assert!(matches!(moved, Ok(Ended::Moved(_))), "{moved:?}");
+    });
+    write_once(&h.one.0, &account, 2).await.unwrap();
+    assert_eq!(view.of(&partition), 0, "its map names where it was");
+    let at = |d: u32| blocking(|| view.database(d).heads()).unwrap()[&partition];
+    let (closed, head) = (at(0), at(1));
+    assert!(head > closed, "written where it went: {head}, {closed}");
+    let heads = blocking(|| view.heads_of(std::slice::from_ref(&partition))).unwrap();
+    assert_eq!(heads, [(partition.clone(), head)].into());
+    assert_eq!(view.of(&partition), 1, "the map read again");
+    blocking(move || drop((view, h)));
+}

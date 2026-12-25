@@ -1028,6 +1028,11 @@ impl Store for Spread {
         }
         Ok(out)
     }
+
+    fn heads_of(&self, partitions: &[String]) -> Result<Mark> {
+        self.heads_where_placed(partitions)
+    }
+
     fn control_head(&self) -> Result<Option<u64>> {
         self.database(0).control_head()
     }

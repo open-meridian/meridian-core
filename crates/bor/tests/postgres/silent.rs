@@ -589,15 +589,11 @@ async fn gated_beside_a_lost_database(lost: fn(&Silence)) -> Result<(), String> 
 
 /// PR 257, the `read_after` wait (DL 2026-12-23 22:20, point 2): a read
 /// carrying the `read_after` of an item written at home in database 0 is
-/// held to that item's head, which is database 0's to answer. With
-/// database 1 silent it should be held within the bound, through the
-/// member of the other group, which did not commit the write and so looks
-/// the head up. Today the look reads every database's heads
-/// (`Spread::heads`), the silent one's too, and the read waits: a member
-/// holds no placement of another group's item in memory to narrow it by.
-/// Red, kept ignored until PR 1b's item 2.
+/// held to that item's head, which is database 0's to answer: with
+/// database 1 silent it is held within the bound, through the member of the
+/// other group, which did not commit the write and so looks the head up
+/// where the record places the item.
 #[test]
-#[ignore = "not built yet: a read's read_after held by the head of the database the record places its partition in, not every database's (PR 1b item 2)"]
 fn a_read_after_an_item_in_the_first_database_is_held_while_another_is_silent() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(8)
