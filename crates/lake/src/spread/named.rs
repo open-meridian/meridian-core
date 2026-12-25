@@ -176,9 +176,11 @@ impl Spread {
             let routed = self.every_item(&*open, fresh)?;
             let answered = Answered::default();
             let out = sum(&answered)?;
+            // A lost row first: its move's source, let go or not, answers
+            // for it in the other databases, which says less.
             match answered
-                .where_named(&routed.items)
-                .and_then(|()| answered.none_lost(&routed))
+                .none_lost(&routed)
+                .and_then(|()| answered.where_named(&routed.items))
             {
                 Ok(()) => return Ok(out),
                 Err(_) if !fresh => fresh = true,
