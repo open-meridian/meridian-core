@@ -4,6 +4,7 @@ PR CI 51739735267 met (the decisions log, 2026-12-25), and each state that
 must stay a fault. Run by `rollout.py --self-test`."""
 
 import json
+import os
 
 import moved
 from rollout import (BROKER_REFUSED, DISCONNECTED, NO_SURGE, SCHEMA_AHEAD, SURGE, deployment, lease_kept,
@@ -251,6 +252,50 @@ def a_moved_leased_stores_lease_is_nobodys_while_rolled_back(holds, judge=None):
     holds(bool(kept), True, f"and on one grammar the same state is the fault it was ({kept})")
 
 
+def a_held_stores_takeovers_are_read_again_just_before_the_second_upgrade(holds):
+    """The review's finding 3, its last part (the decisions log, 2026-12-25,
+    "Part 3a's harness after its second red round", 3): no watch runs from
+    the rollback's end to the second upgrade's first look, so a take there
+    that was given up again is seen by neither. Each one raised the store's
+    epoch: its takeover records are read again just before the second
+    upgrade begins, and a raise since the rollback's read is a fault,
+    naming its epoch, member and cause."""
+    from rolls_self_test import Checks
+    timeline, released = f"conductor-new-a|{moved.ON_A_NEW_TIMELINE}", "the writer released its lease"
+    leases, read = {"conductor": ("conductor-new-a", 107), "launcher": ("launcher-new-a", 3)}, {"conductor": {119: timeline}}
+
+    def judged(want, what, now, read=read, free=("conductor",)):
+        s, asked = Checks(), []
+
+        def records(component, above, upto):
+            asked.append((component, above, upto))
+            return now
+        back = moved.none_raised_since(s, list(free), leases, read, records)
+        holds(back == list(free) and len(s.checked) == 1 and asked == [(c, leases[c][1], 2 ** 62) for c in free],
+              True, f"each store held to nobody is asked once, above the epoch before the rollback, and one check made ({asked})")
+        holds(not s.failed(), want, f"a held store's takeovers read again before the second upgrade, {what} "
+              f"({s.failed() or s.checked})")
+        return " ".join(s.failed())
+    judged(True, "the same records as the rollback read", {119: timeline})
+    judged(True, "no store held to nobody: nothing asked", {}, free=())
+    why = judged(False, "a take between the two, given up again",
+                 {119: timeline, 120: f"conductor-new-b|{released}"})
+    holds("epoch 120" in why and "conductor-new-b" in why and released in why, True,
+          f"and the fault names its epoch, its member and its cause ({why})")
+    judged(False, "the first writer raising again on a new timeline", {119: timeline, 121: timeline})
+    judged(False, "a raise naming no member", {119: timeline, 120: ""})
+    judged(False, "a record the rollback read, gone", {})
+    judged(False, "a record the rollback read, changed", {119: f"conductor-new-b|{moved.ON_A_NEW_TIMELINE}"})
+    judged(False, "a store whose takeovers the rollback never read", {119: timeline}, read={})
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "failover", "run.py")) as source:
+        run = source.read()
+    begins = [line for line in run.splitlines() if 'ROLLS.begin(s, "the second upgrade"' in line]
+    holds(len(begins) == 1 and "ruled_moved.none_raised_since(s, free, leases, recorded, took_over_records)" in begins[0]
+          and "recorded.setdefault(workload, took_over_records(workload, at, 2 ** 62))" in run, True,
+          "the run keeps what the rollback read of each store, and reads again in the line that begins the second "
+          "upgrade's watch, before its first look and the apply")
+
+
 def self_test(holds):
     holds(moved.BUS_REFUSED[0] == BROKER_REFUSED, True, "the bus's line of a refused subscription is rollout.py's")
     holds(STANDBY.split("WARN ")[1].split(" connection=")[0] in moved.REFUSED_NOW, True,
@@ -259,3 +304,4 @@ def self_test(holds):
     a_kept_copys_words_are_read_from_its_last_connection(holds)
     the_dashboards_kept_copy_is_held_to_its_refusal_ready_or_not(holds)
     a_moved_leased_stores_lease_is_nobodys_while_rolled_back(holds)
+    a_held_stores_takeovers_are_read_again_just_before_the_second_upgrade(holds)

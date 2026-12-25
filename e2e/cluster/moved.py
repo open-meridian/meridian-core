@@ -145,3 +145,42 @@ def lease_free(component, was, holder, raised, roll, ours, full):
                         f"only {was}'s own, {ON_A_NEW_TIMELINE}, or a kept copy's the watch saw take the Lease "
                         f"before the broker's last server was rolled back, wanted")
     return left
+
+
+def raised_since(component, read, now):
+    """Why what a store held to nobody recorded of its takeovers is not what
+    the rollback read of them (`read`, `{epoch: "member|why"}`; none where it
+    read nothing) at a later read (`now`); nothing where it is. A record
+    since is a raise in between, and a fault, named by its epoch, member and
+    cause; so is one the rollback read that is gone or says something else."""
+    if read is None:
+        return [f"the {component}'s takeovers were not read at the rollback: nothing to hold these to"]
+
+    def named(each, record):
+        member, _, why = (record or "").partition("|")
+        return f"epoch {each} raised by {member or 'no member recorded'}, {why or 'no cause recorded'}"
+    return ([f"the {component}: {named(each, now[each])}, since the rollback read its takeovers; nobody takes until "
+             f"the release is applied again" for each in sorted(set(now) - set(read))]
+            + [f"the {component}: {named(each, read[each])}, as the rollback read it, is "
+               + (f"now {named(each, now[each])}" if each in now else "no longer recorded")
+               for each in sorted(read) if now.get(each) != read[each]])
+
+
+def none_raised_since(s, free, leases, read, records):
+    """Just before the second upgrade begins: the takeover records of each
+    store held to nobody (`free`) read again -- `records(component, above,
+    upto)`, above the epoch it was at before the rollback (`leases`) -- and
+    held to what the rollback read of them (`read`, by component), in one
+    check of the run's (`s`). No watch runs from the rollback's end to the
+    second upgrade's first look, and that look sees a holder only while it
+    holds: a kept copy that took the Lease there and gave it up again
+    raised the store's epoch, and its record stays (the review of the
+    harness, 2026-12-25, finding 3; the decisions log, "Part 3a's harness
+    after its second red round", 3). A read that fails ends the run, as the
+    rollback's own does. `free`, for the watch that begins next."""
+    left = [why for component in free
+            for why in raised_since(component, read.get(component), records(component, leases[component][1], 2 ** 62))]
+    s.check(not left, "before the second upgrade: no store held to nobody recorded a takeover since the rollback read "
+            f"its records, read again now ({', '.join(free) or 'none held to nobody'}"
+            + (f"; {'; '.join(left)}" if left else "") + ")")
+    return free

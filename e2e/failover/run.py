@@ -9869,7 +9869,7 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, b
     # Across the grammar change each store's kept writer is refused and steps
     # down, and a published standby takes its Lease -- nobody a moved store's
     # (`free`; moved.py): waited for inside the rollout's one bound (rolls.py).
-    waited, free = time.time(), rollout.ruled_moved.held_to_nobody(leases, ROLLS.stepping, across)
+    waited, free, recorded = time.time(), rollout.ruled_moved.held_to_nobody(leases, ROLLS.stepping, across), {}
     if across:
         passed = happens(lambda: not ROLLS.seats(held) and not any(map(holder, free)), 600, every=5)
         s.check(passed, "rolled back, across the bus's grammar change: within the rollout's bound each leased "
@@ -9883,7 +9883,7 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, b
         # on each new timeline, no takeover (rollout.lease_kept; PR CI 49038371918,
         # 49038635563). Across the grammar change no copy answers a probe's
         # request: the epoch is the newest the store recorded a takeover at.
-        raised = took_over_records(workload, at, 2 ** 62) if across else None
+        raised = recorded.setdefault(workload, took_over_records(workload, at, 2 ** 62)) if across else None
         now = (holder(workload), max([at, *raised]) if across else epoch_now(workload))
         raised = took_over_records(workload, at, now[1]) if raised is None else raised
         lost = (rollout.ruled_moved.lease_free(workload, was, now[0], raised, ROLLS.watch.roll, IMAGE, FULL)
@@ -9991,7 +9991,7 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, b
     began = time.time()
     repository, _, tag = IMAGE.rpartition(":")
     images_on_every_node(s, "before the second upgrade")
-    ROLLS.begin(s, "the second upgrade", nobody=free, ahead=[rollout.RULED_AHEAD[store] for store in moved])
+    ROLLS.begin(s, "the second upgrade", nobody=rollout.ruled_moved.none_raised_since(s, free, leases, recorded, took_over_records), ahead=[rollout.RULED_AHEAD[store] for store in moved])
     with HookLog("preflight") as preflight:
         upgraded = upgrade(f"image.repository={repository}", f"image.tag={tag}",
                            f"database.brought.patroniImage={POSTGRES_IMAGE}")
