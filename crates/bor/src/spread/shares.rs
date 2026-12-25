@@ -367,6 +367,7 @@ impl Spread {
         if !account_id.is_empty() {
             return self.read_held(account_id, |store| read(store, cursor, limit));
         }
+        // INTERIM(v32): a listing of every account over several databases is whole a page at a time: a partition, or an account, that moves between two pages to a database already paged is left out of the rest of the listing, and one that moves the other way is listed twice, and nothing says so; a listing asked for again whole is right, until PR 1c has the cursor carry the placement it was cut under and the next page refused where that changed (M2 section 5 rule 4; the review of PR 1b's reads, finding 2)
         let (from, within) = split_cursor(cursor)?;
         // Each database answering its share of the accounts (the review's
         // C5; m9): never one read twice, nor one between its close and its

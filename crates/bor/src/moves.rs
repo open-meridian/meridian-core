@@ -556,6 +556,7 @@ pub fn move_account_with(
     // after the account moved on and back would move the record's row
     // again.
     if !journal.iter().any(|entry| entry.idempotency_key == key) {
+        // INTERIM(v32): the switch goes by the record's row and the source group's seat, and names no closing sequence: asked for by a journal read short of a later return, it could move the account's row away again (by reading; no way there was found), until PR 1c has it name the close it is of
         store.switch_account(account, &closed.from_partition, &closed.to_partition)?;
     }
     // A member stopped between the switch and the open leaves the record

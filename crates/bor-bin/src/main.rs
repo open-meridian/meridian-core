@@ -417,6 +417,7 @@ fn run() -> Result<(), String> {
                     .await;
                 }
             });
+            // INTERIM(v32): a reader starts by the heads of every book database, so while one is silent no reader started again comes up, and the reads of the others' accounts have the readers left and the writers alone; one running goes on, until PR 1c starts it on the databases that answer
             let start = tokio::task::block_in_place(|| meridian_bor::Store::heads(record.as_ref()))
                 .map_err(|failed| format!("the book's heads could not be read: {failed}"))?;
             let followed = meridian_member::member::Followed::from_heads(start);
