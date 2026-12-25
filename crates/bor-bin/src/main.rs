@@ -290,7 +290,7 @@ fn run() -> Result<(), String> {
     // a reader made it inside the runtime from stage C2, connecting in
     // block_in_place after PR CI 43014977978's "Cannot start a runtime from
     // within a runtime").
-    let replica: Option<Arc<dyn meridian_bor::Store>> = if member.is_reader() {
+    let replica = if member.is_reader() {
         book_replica(&databases, groups, partitions)?
     } else {
         None
@@ -379,8 +379,31 @@ fn run() -> Result<(), String> {
             // never read them took each partition for its rendezvous owner's
             // and read P0's accounts as empty in database 1 once the count of
             // databases was raised).
-            tokio::task::block_in_place(|| PostgresStore::read_owners_from(&every_database))
-                .map_err(|failed| format!("the writer groups could not be read: {failed}"))?;
+            // Read from the ownership record, by its replicas too, which
+            // take no seat; a record that does not answer is waited for.
+            let through = meridian_member::record::reading_from_env()?;
+            let (replica, replicas) = replica.clone().unzip();
+            let mut reads = every_database.clone();
+            reads.extend(replicas.into_iter().flatten());
+            if let Some(open) = &through {
+                for store in &reads {
+                    store.places_through_record(Arc::clone(open), Arc::new(|| None));
+                }
+            }
+            while let Err(failed) =
+                tokio::task::block_in_place(|| PostgresStore::read_owners_from(&every_database))
+            {
+                if through.is_none() {
+                    return Err(format!("the writer groups could not be read: {failed}"));
+                }
+                tracing::warn!(%failed, "waiting for the ownership record");
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            // What is in a database it does not run is refused by name,
+            // as a writer's is.
+            meridian_member::look_every_few_seconds(move || {
+                reads.iter().try_for_each(|store| store.look_out_of_reach())
+            });
             let reading = every_database.clone();
             meridian_member::background(async move {
                 loop {
@@ -394,9 +417,6 @@ fn run() -> Result<(), String> {
                     .await;
                 }
             });
-            // Made before the runtime and held outside it (stage D): its
-            // connections close after the runtime has stopped.
-            let replica = replica.clone();
             let start = tokio::task::block_in_place(|| meridian_bor::Store::heads(record.as_ref()))
                 .map_err(|failed| format!("the book's heads could not be read: {failed}"))?;
             let followed = meridian_member::member::Followed::from_heads(start);
@@ -1033,6 +1053,9 @@ fn run() -> Result<(), String> {
     })
 }
 
+/// The book over a reader's replicas, and each one's store.
+type Replicas = (Arc<dyn meridian_bor::Store>, Vec<Arc<PostgresStore>>);
+
 /// A reader's record-read replicas (contract v30, stage B; step 3d): one
 /// database's where the book has one, else every database's, each read from
 /// its own replica where the chart names one -- database 0's from
@@ -1043,7 +1066,7 @@ fn book_replica(
     databases: &meridian_changes::databases::Databases,
     groups: meridian_changes::groups::Groups,
     partitions: u32,
-) -> Result<Option<Arc<dyn meridian_bor::Store>>, String> {
+) -> Result<Option<Replicas>, String> {
     let verify = |store: &PostgresStore| {
         store
             .verify()
@@ -1061,7 +1084,13 @@ fn book_replica(
         verify,
     )?;
     if !databases.several() {
-        return Ok(first.map(|store| Arc::new(store) as Arc<dyn meridian_bor::Store>));
+        return Ok(first.map(|store| {
+            let store = Arc::new(store);
+            (
+                Arc::clone(&store) as Arc<dyn meridian_bor::Store>,
+                vec![store],
+            )
+        }));
     }
     let Some(first) = first else {
         return Ok(None);
@@ -1077,9 +1106,8 @@ fn book_replica(
             verify,
         )?));
     }
-    Ok(Some(Arc::new(
-        meridian_bor::spread::Spread::new(stores, groups).over_replicas(),
-    )))
+    let book = meridian_bor::spread::Spread::new(stores.clone(), groups).over_replicas();
+    Ok(Some((Arc::new(book), stores)))
 }
 
 /// Entries the sender backfill fills in one transaction (M8 3.8 step 3).

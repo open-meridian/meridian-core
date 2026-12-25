@@ -925,6 +925,11 @@ impl Unstamped {
     /// The store's writer of `group`, started as the chart starts it: no
     /// lease, a sole member of its group.
     fn started(&self, group: u32) -> Running {
+        self.started_with(group, &[])
+    }
+
+    /// [`Self::started`], with `more` in its environment.
+    fn started_with(&self, group: u32, more: &[(&str, String)]) -> Running {
         Running::start(
             &self.binary,
             &[
@@ -944,7 +949,11 @@ impl Unstamped {
                 (meridian_changes::groups::COUNT_VAR, "2".into()),
                 (meridian_member::record::URL_VAR, self.record_url.clone()),
                 ("MERIDIAN_INSTANCE_ID", format!("{}-{group}", self.store)),
-            ],
+            ]
+            .iter()
+            .chain(more)
+            .cloned()
+            .collect::<Vec<_>>(),
         )
     }
 
@@ -1062,6 +1071,40 @@ fn a_book_writer_told_to_stop_while_it_waits_for_its_stamp_stops_and_raises_noth
     book.stamp(0);
     book.stamp(1);
     assert_eq!(book.takeovers(), 0, "a member told to stop took over");
+}
+
+/// A book reader reads where its partitions are from the record, over the
+/// database's own replicas too, taking no seat. On a control timeline no
+/// raise has answered it waits, as every session on the record does (M2
+/// 6.4), and serves once one has (decisions 2026-12-25 00:32).
+#[test]
+fn a_book_reader_reads_the_record_once_its_timeline_is_answered_and_takes_no_seat() {
+    let book = Unstamped::two_databases("bor");
+    book.stamp(0);
+    book.stamp(1);
+    let replica = meridian_changes::databases::read_url_var("bor", 0);
+    let mut reader = book.started_with(
+        0,
+        &[
+            ("MERIDIAN_MEMBER_MODE", "reader".into()),
+            (replica.as_str(), book.urls[0].clone()),
+        ],
+    );
+    let serves = "the book is serving reads, as a reader";
+    reader.until_said("raises for it", Duration::from_secs(60));
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(reader.running(), "it exited:\n{}", reader.said());
+    assert!(!reader.said().contains(serves), "{}", reader.said());
+    let mut record = postgres::Client::connect(&book.record_url, postgres::NoTls).unwrap();
+    meridian_changes::scratch::answered_here(&mut record);
+    reader.until_said(serves, Duration::from_secs(30));
+    assert_eq!(
+        seat_held(&mut record, "bor").0,
+        None,
+        "a reader took a seat"
+    );
+    assert_eq!(book.takeovers(), 0, "a reader took over");
+    reader.stopped();
 }
 
 /// And a store that listened for no signal before the wait -- the street
