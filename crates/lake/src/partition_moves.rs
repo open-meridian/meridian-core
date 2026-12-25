@@ -160,6 +160,8 @@ pub struct Mover {
     /// and abort are the record's compare-and-sets, won only by the holder
     /// of the lake's group-0 seat at its token.
     record: Option<(Arc<OpenRecord>, Arc<Seated>)>,
+    /// A sweep's lists of the record not answered yet.
+    asks: meridian_changes::as_read::Asks,
     /// What was said of each range a changed count leaves where it is
     /// ([`Self::left_where_it_is`]).
     held_said: Mutex<BTreeSet<String>>,
@@ -214,6 +216,7 @@ impl Mover {
             compared: Mutex::default(),
             switched: Mutex::default(),
             record: None,
+            asks: Default::default(),
             held_said: Mutex::default(),
             let_gone: Mutex::default(),
             refuses: false,
@@ -488,10 +491,9 @@ impl Mover {
             return (Vec::new(), left, silent);
         };
         let alone = self.one.lock().expect("moves poisoned");
-        let listed = open()
-            .map_err(|failed| meridian_changes::seat::silent(&failed))
-            .and_then(|mut client| assignment::list(&mut client, "lake", None))
-            .map_err(meridian_changes::seat::silent_where_cancelled)
+        // Under the lock every move takes: given up on in time.
+        let listed = (self.asks)
+            .list_in_time(open, |client| assignment::list(client, "lake", None))
             .map_err(StoreError::Unavailable);
         let listed = match silent.ask_record(|| listed) {
             Ok(listed) => listed,

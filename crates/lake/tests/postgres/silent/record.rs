@@ -195,6 +195,24 @@ fn a_sweep_whose_record_never_answers_of_a_range_ends_in_time() {
     assert_eq!(record.opened(), 2, "the list, and one range");
 }
 
+/// The list a sweep begins with is read under the same lock: the record
+/// silent from the first, the sweep ends in time too, and the next move is
+/// made.
+#[test]
+fn a_sweep_whose_record_never_answers_its_list_holds_no_move() {
+    let (a, record, _mover, seated) = moved_away("lake-record-hangs-list");
+    let record = Record::behind(&record);
+    let mover = Arc::new(a.mover().through_record(record.open.clone(), seated));
+    record.hangs_after(0);
+    let sweeps = mover.clone();
+    let ended = in_time(move || sweeps.sweep());
+    assert!(ended.is_empty(), "{ended:?}");
+    assert_eq!(record.opened(), 1, "the list");
+    record.answers();
+    let home = in_time(move || mover.run(&a.dataset, 0, &Asked::default()));
+    assert!(matches!(home, Ok(Ended::Moved(_))), "{home:?}");
+}
+
 /// Each listing of `record`'s items `seconds` longer than it was: one is
 /// longer than a record that says nothing is waited for.
 fn lists_slowly(record: &Scratch, seconds: u32) {
