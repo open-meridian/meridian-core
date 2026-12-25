@@ -1240,7 +1240,7 @@ class Rolls:
         self.published, self.kept_at, self.wrote = published, kept_at, False
         self.watch, self.kept, self.nobody, self.ahead = None, {}, [], []
 
-    def begin(self, s, what, nobody=(), ahead=()):
+    def begin(self, s, what, nobody=(), ahead=(), again=None):
         """Before a roll is applied: the watch started, and each leased
         store's writer steered to be the pod its Deployment keeps. A first
         look the cluster does not answer is tried again, once a second for
@@ -1262,6 +1262,9 @@ class Rolls:
         while not self.watch.look() and self.clock() - began < FIRST_LOOK_WITHIN:
             self.wait(1)
         answered = self.watch.roll["first"] is not None
+        if again:
+            # A held store's takeover records, read once more after this look (moved.none_raised_since).
+            again()
         if self.threaded:
             self.watch.thread.start()
         first = self.watch.roll["first"] or {"holders": {}, "pods": {}}

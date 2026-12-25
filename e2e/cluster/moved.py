@@ -233,7 +233,7 @@ def raised_since(component, read, now):
                for each in sorted(read) if now.get(each) != read[each]])
 
 
-def none_raised_since(s, free, leases, read, records):
+def none_raised_since(s, free, leases, read, records, when="before the second upgrade"):
     """Just before the second upgrade begins: the takeover records of each
     store held to nobody (`free`) read again -- `records(component, above,
     upto)`, above the epoch it was at before the rollback (`leases`) -- and
@@ -244,10 +244,14 @@ def none_raised_since(s, free, leases, read, records):
     raised the store's epoch, and its record stays (the review of the
     harness, 2026-12-25, finding 3; the decisions log, "Part 3a's harness
     after its second red round", 3). A read that fails ends the run, as the
-    rollback's own does. `free`, for the watch that begins next."""
+    rollback's own does. `free`, for the watch that begins next. Read once
+    more after that watch's first look (`when` says which read; rolls.py,
+    `Rolls.begin`'s `again`): a take between this read and the look, given
+    up before it, is in neither (the decisions log, 2026-12-25, "Part 3a's
+    harness after its second look", 5)."""
     left = [why for component in free
             for why in raised_since(component, read.get(component), records(component, leases[component][1], 2 ** 62))]
-    s.check(not left, "before the second upgrade: no store held to nobody recorded a takeover since the rollback read "
+    s.check(not left, f"{when}: no store held to nobody recorded a takeover since the rollback read "
             f"its records, read again now ({', '.join(free) or 'none held to nobody'}"
             + (f"; {'; '.join(left)}" if left else "") + ")")
     return free

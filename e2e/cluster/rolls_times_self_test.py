@@ -234,7 +234,52 @@ def a_held_stores_takes_are_judged_by_their_records_times(holds):
               f"looks past the roll show it, else by its step-down, which no look or record of since shows, {said} ({why})")
 
 
+def a_held_stores_records_are_read_once_more_after_the_first_look(holds):
+    """Point 5: a take between the read before the second upgrade and its
+    first look, given up before that look, is in neither: the records are
+    read once more after the look, before the release is applied."""
+    import moved
+    from rolls_self_test import Checks
+    timeline = f"conductor-new-a|{moved.ON_A_NEW_TIMELINE}|101000000000"
+    late = f"conductor-new-b|{moved.TAKEN_FREE[0]}|190000000000"
+    leases, read = {"conductor": ("conductor-new-a", 107)}, {"conductor": {119: timeline}}
+
+    def begun(*reads):
+        """The second upgrade begun, each read of the records answering the next of `reads`."""
+        s, order, left = Checks(), [], list(reads)
+        look = (0, [pod("conductor-new-a", ready=False), *servers((THEIRS, -9))], {"conductor": ("", 4)})
+
+        def records(component, above, upto):
+            order.append("read")
+            return left.pop(0)
+
+        def kubectl(args, **_):
+            order.append("look" if "leases" in args else "annotate" if "annotate" in args else "")
+            return SimpleNamespace(returncode=0, stdout=json.dumps({"items": look[1] if "pods" in args else [
+                {"metadata": {"name": f"{FULL}-conductor"}, "spec": {"holderIdentity": "", "leaseTransitions": 4}}]}))
+        watch = rolls.Rolls("ns", "fo", FULL, OURS, ["conductor"], ["conductor"], run=kubectl, say=lambda _: None,
+                            threaded=False, clock=lambda: 100.0, wait=lambda _: None)
+        watch.begin(s, "the second upgrade", nobody=moved.none_raised_since(s, ["conductor"], leases, read, records),
+                    again=lambda: moved.none_raised_since(s, ["conductor"], leases, read, records,
+                                                          "after the second upgrade's first look"))
+        return s, [one for one in order if one]
+    s, order = begun({119: timeline}, {119: timeline})
+    holds(not s.failed() and order[:3] == ["read", "look", "read"], True,
+          f"the records are read before the first look and once more after it, the same both times ({order}, {s.failed()})")
+    s, order = begun({119: timeline}, {119: timeline, 120: late})
+    holds(len(s.failed()) == 1 and "after the second upgrade's first look" in s.failed()[0]
+          and "epoch 120 raised by conductor-new-b" in s.failed()[0], True,
+          f"planted: a take recorded between the read before and the first look, given up before the look, fails at "
+          f"the read after it ({s.failed()})")
+    run = (__import__("pathlib").Path(__file__).resolve().parents[1] / "failover/run.py").read_text()
+    begins = [line for line in run.splitlines() if 'ROLLS.begin(s, "the second upgrade"' in line]
+    holds(len(begins) == 1 and "again=lambda: rollout.ruled_moved.none_raised_since(s, free, leases, recorded, "
+          "took_over_records, \"after the second upgrade's first look\")" in begins[0], True,
+          "the ha upgrade run's second upgrade begins with the read after its first look")
+
+
 def self_test(holds):
     a_pod_is_ready_from_its_ready_conditions_time(holds)
     the_broker_rolled_at_its_servers_latest_ready_transition(holds)
     a_held_stores_takes_are_judged_by_their_records_times(holds)
+    a_held_stores_records_are_read_once_more_after_the_first_look(holds)
