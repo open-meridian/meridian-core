@@ -198,7 +198,8 @@ services:
   # Every store's schema, once, before anything serves: a component verifies
   # the schema at start and refuses one it does not recognise. The
   # conductor's first: it makes the ownership record, in which each
-  # store's then seeds that store's seat.
+  # store's then seeds that store's seat. The book's and the lake's one
+  # database is its last, so its migrate checks that store's seed.
   migrate:
     <<: *runtime
     command:
@@ -209,7 +210,8 @@ services:
           MERIDIAN_CONFIG_DATABASE_URL=$$db MERIDIAN_LOCAL_ACCOUNTS_DATABASE_URL=$$db \
           MERIDIAN_LAKE_DATABASE_URL=$$db MERIDIAN_CONTROL_DATABASE_URL=$$db
         meridian-conductor migrate && meridian-instrument migrate && meridian-street migrate \
-          && meridian-bor migrate && meridian-lake migrate && meridian-dashboard migrate
+          && MERIDIAN_SEED_CHECK=true meridian-bor migrate \
+          && MERIDIAN_SEED_CHECK=true meridian-lake migrate && meridian-dashboard migrate
     depends_on:
       postgres:
         condition: service_healthy

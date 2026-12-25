@@ -43,7 +43,7 @@ suite() {
     meridian-config) run-tests -p meridian-config --test postgres ;;
     meridian-dashboard-bin) run-tests -p meridian-dashboard-bin --test postgres ;;
     meridian-member) run-tests -p meridian-member --test postgres \
-      -- grants:: waiting:: probe:: serving:: scratch:: database_rights:: floor:: ;;
+      -- grants:: waiting:: probe:: serving:: scratch:: database_rights:: floor:: no_floor:: ;;
     meridian-conductor-bin) run-tests -p meridian-conductor-bin --test postgres -- preflight:: ;;
   esac
 }

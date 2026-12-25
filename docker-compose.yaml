@@ -214,6 +214,9 @@ services:
         condition: service_started
     environment:
       <<: *ownership-record
+      # Read by its migrate alone: the store's one database is its last, so its
+      # seed is checked there and has passed (the chart's migrate Job).
+      MERIDIAN_SEED_CHECK: "true"
       MERIDIAN_BOR_DATABASE_URL: ${MERIDIAN_BOR_DATABASE_URL:-postgres://meridian:meridian@core-postgres:5432/meridian}
       MERIDIAN_BROKER_URL: nats://runtime:runtime-dev-only@nats:4222
       MERIDIAN_INSTANCE_ID: bor-1
@@ -237,6 +240,7 @@ services:
         condition: service_started
     environment:
       <<: *ownership-record
+      MERIDIAN_SEED_CHECK: "true"
       MERIDIAN_LAKE_DATABASE_URL: ${MERIDIAN_LAKE_DATABASE_URL:-postgres://meridian:meridian@core-postgres:5432/meridian}
       MERIDIAN_BROKER_URL: nats://runtime:runtime-dev-only@nats:4222
       MERIDIAN_INSTANCE_ID: lake-1
