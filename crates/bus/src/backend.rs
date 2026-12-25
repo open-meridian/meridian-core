@@ -98,19 +98,27 @@ pub fn refusal_with_facts(
     facts: &meridian_pb::v1::RefusalFacts,
     words: impl std::fmt::Display,
 ) -> String {
+    format!(
+        "{REFUSAL_REASON_PREFIX}{reason} {REFUSAL_FACTS}{}] {words}",
+        facts_hex(facts)
+    )
+}
+
+fn facts_hex(facts: &meridian_pb::v1::RefusalFacts) -> String {
     use prost::Message as _;
-    let hex: String = facts
+    facts
         .encode_to_vec()
         .iter()
         .map(|byte| format!("{byte:02x}"))
-        .collect();
-    format!("{REFUSAL_REASON_PREFIX}{reason} {REFUSAL_FACTS}{hex}] {words}")
+        .collect()
 }
 
 /// The facts a refusal carries, where it carries any that read.
 pub fn refusal_facts(detail: &str) -> Option<meridian_pb::v1::RefusalFacts> {
     use prost::Message as _;
-    let rest = detail.strip_prefix(REFUSAL_REASON_PREFIX)?;
+    let rest = detail
+        .strip_prefix(REFUSAL_REASON_PREFIX)
+        .or_else(|| detail.strip_prefix(REFUSAL_STATUS_PREFIX))?;
     let (head, _) = rest.split_once("] ")?;
     let hex = head
         .split(' ')
@@ -152,6 +160,23 @@ pub fn refusal_status_retrying(
         "{REFUSAL_STATUS_PREFIX}{} {REFUSAL_RETRY}{}] {words}",
         status.word(),
         retry_after_seconds.max(1)
+    )
+}
+
+/// [`refusal_status_retrying`] carrying `facts` beside its words: a fenced
+/// writer's, until its reason is pinned (M5 5.3, the same facts on
+/// "fenced").
+pub fn refusal_status_with_facts(
+    status: RefusalStatus,
+    retry_after_seconds: u32,
+    facts: &meridian_pb::v1::RefusalFacts,
+    words: impl std::fmt::Display,
+) -> String {
+    format!(
+        "{REFUSAL_STATUS_PREFIX}{} {REFUSAL_RETRY}{} {REFUSAL_FACTS}{}] {words}",
+        status.word(),
+        retry_after_seconds.max(1),
+        facts_hex(facts)
     )
 }
 
@@ -638,7 +663,9 @@ pub fn read_refusal_status(detail: &str) -> Option<(RefusalStatus, Vec<String>, 
                     .filter(|field| !field.is_empty())
                     .map(str::to_string),
             );
-        } else if part.strip_prefix(REFUSAL_RETRY).is_none() {
+        } else if part.strip_prefix(REFUSAL_RETRY).is_none()
+            && part.strip_prefix(REFUSAL_FACTS).is_none()
+        {
             return None;
         }
     }

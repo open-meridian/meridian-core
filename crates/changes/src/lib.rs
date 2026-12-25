@@ -57,6 +57,7 @@ pub mod integrity;
 pub mod members;
 pub mod moves;
 pub mod owner_map;
+pub mod owning;
 pub mod reach;
 pub mod records;
 #[cfg(feature = "scratch")]
@@ -1320,7 +1321,7 @@ pub const STARTED: &str = "the writer started, holding no lease";
 static FENCED_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The ownership record answered that another member took this process's
-/// seat since: seen as a commit refused by its epoch is ([`fenced_seen`]).
+/// seat since ([`owning::still_seated`] too): seen as a commit refused by its epoch is ([`fenced_seen`]).
 /// A writer whose database is on another timeline too commits nothing there
 /// and reads no newer epoch, so nothing else says it is deposed (M2 4.6).
 pub fn seat_taken_seen() {
@@ -1398,6 +1399,15 @@ impl Fenced {
     /// (review-c5n5 F1): in plain words the sidecar said it ABORTED, with
     /// no retry-after.
     pub fn on_the_bus(&self) -> String {
+        // The facts "not the owner" carries, the same here (M5 5.3).
+        if let Some(facts) = meridian_bus::routing::asked::noted() {
+            return meridian_bus::refusal_status_with_facts(
+                meridian_bus::RefusalStatus::Unavailable,
+                FENCED_RETRY_SECONDS,
+                &facts,
+                self,
+            );
+        }
         meridian_bus::refusal_status_retrying(
             meridian_bus::RefusalStatus::Unavailable,
             FENCED_RETRY_SECONDS,

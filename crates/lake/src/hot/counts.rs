@@ -206,10 +206,9 @@ impl<T: Clone> Count<T> {
         }
     }
 
-    /// Refused for load, to be asked again: the retry-after a write held
-    /// past its hold is answered with ([`StoreError::on_the_bus`]).
+    /// Refused for load, to be asked again ([`StoreError::on_the_bus`]).
     fn again(&self, why: &str) -> StoreError {
-        StoreError::Held(format!(
+        StoreError::Overloaded(format!(
             "overloaded: the datasets' listing's {} counts {why}",
             self.what
         ))

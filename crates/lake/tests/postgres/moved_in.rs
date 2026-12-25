@@ -47,7 +47,7 @@ pub(super) fn written_by(writer: &PostgresStore, group: u32, tag: &str) -> Strin
 /// over under the take's answer and placing through the record under it,
 /// as a writer starting with several groups does: the seat as the record
 /// answers it at each ask.
-fn seated(
+pub(super) fn seated(
     store: &PostgresStore,
     record: &Scratch,
     group: u32,
@@ -63,6 +63,19 @@ fn seated_through(
     group: u32,
     holder: &str,
     open: Arc<meridian_lake::partition_moves::OpenRecord>,
+) -> Arc<assignment::Seated> {
+    let seated = taken_over(store, record, group, holder);
+    store.places_through_record(open, Arc::clone(&seated));
+    seated
+}
+
+/// Group `group`'s seat taken in the record by `holder`, and `store` taken
+/// over under the take's answer: the seat as held from then.
+fn taken_over(
+    store: &dyn Store,
+    record: &Scratch,
+    group: u32,
+    holder: &str,
 ) -> Arc<assignment::Seated> {
     let seat = Seat {
         store: "lake".into(),
@@ -85,14 +98,12 @@ fn seated_through(
     )
     .unwrap();
     let (holder, seat) = (holder.to_string(), taken.token);
-    let seated: Arc<assignment::Seated> = Arc::new(move || {
+    Arc::new(move || {
         Some(assignment::Mover {
             holder: holder.clone(),
             seat,
         })
-    });
-    store.places_through_record(open, Arc::clone(&seated));
-    seated
+    })
 }
 
 /// Group 0's mover over `zero`'s database, through `record` under `seat`.
@@ -190,7 +201,7 @@ fn a_range_moved_into_a_group_written_while_the_record_does_not_answer_is_refuse
     silent.store(true, std::sync::atomic::Ordering::SeqCst);
     let refused = one.record(&dataset, vec![trade(&dataset, "w1", "BTC-USD", 20)], 2_000);
     match &refused {
-        Err(meridian_lake::store::StoreError::Unavailable(words)) => assert!(
+        Err(meridian_lake::store::StoreError::RecordUnread(words)) => assert!(
             words.contains("control database") && words.contains(dataset.as_str()),
             "refused naming the control database and the range: {words}"
         ),

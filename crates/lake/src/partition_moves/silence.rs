@@ -51,7 +51,7 @@ impl Silent {
             )));
         }
         let answered = ask();
-        if let Err(StoreError::Unavailable(words)) = &answered {
+        if let Err(StoreError::Unavailable(words) | StoreError::RecordUnread(words)) = &answered {
             self.record = words.contains(CONTROL_SILENT);
         }
         answered

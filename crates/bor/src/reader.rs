@@ -205,6 +205,11 @@ impl Store for ReaderStore {
         Err(acted())
     }
 
+    /// A reader acts for nobody, whatever a request was addressed.
+    fn answers_as_routed(&self, _: &str) -> Result<()> {
+        Err(acted())
+    }
+
     fn journal(&self, account_id: &str) -> Result<Vec<Entry>> {
         self.past(None, |store| store.journal(account_id))
     }

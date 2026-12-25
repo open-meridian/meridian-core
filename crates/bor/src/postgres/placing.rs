@@ -761,7 +761,7 @@ impl PostgresStore {
             return Ok(None);
         };
         let unread = |words: String| {
-            StoreError::Unavailable(format!(
+            StoreError::RecordUnread(format!(
                 "account {account_id}'s partition cannot be read: {words}: ask again"
             ))
         };
@@ -831,7 +831,7 @@ impl PostgresStore {
             return Ok(None);
         };
         let unread = |words: String| {
-            StoreError::Unavailable(format!(
+            StoreError::RecordUnread(format!(
                 "partition {partition}'s {what} cannot be read: {words}: ask again"
             ))
         };
@@ -1001,7 +1001,8 @@ impl PostgresStore {
                 continue;
             }
             let (mine, count) = (self.groups.mine(), self.groups.count());
-            let Some(row) = self.row_in_record(&partition)? else {
+            let row = self.row_in_record(&partition);
+            let Some(row) = row.map_err(StoreError::at_a_raise)? else {
                 continue;
             };
             if row.placed_away(mine, count, self.database_number()) {
@@ -1082,6 +1083,8 @@ impl PostgresStore {
 
     /// Whether `row` names this writer's group, and this member still holds
     /// that group's seat at the token it took it under, read after the row.
+    /// One that reads the seat is another member's steps down, as one
+    /// refused at the head does (M2 3.4).
     fn seat_still_held(&self, partition: &str, row: &Assigned) -> Result<bool> {
         if row.writer_group != self.groups.mine() {
             return Ok(false);
@@ -1104,7 +1107,7 @@ impl PostgresStore {
         })
         .map_err(|failed| unlearnt(partition, failed))?;
         if now.holder.as_deref() != Some(held.holder.as_str()) {
-            return Ok(false);
+            return Ok(meridian_changes::owning::still_seated(&held, &now));
         }
         if (now.generation, now.epoch) != (held.seat.generation, held.seat.epoch) {
             self.fence.seat_found_at(meridian_changes::token::Token {
@@ -1112,9 +1115,9 @@ impl PostgresStore {
                 epoch: now.epoch,
             });
             self.watch.unsettled();
-            return Err(StoreError::Unavailable(meridian_changes::seat::held_since(
-                partition, &seat, &now,
-            )));
+            return Err(StoreError::RecordUnread(
+                meridian_changes::seat::held_since(partition, &seat, &now),
+            ));
         }
         Ok(true)
     }
@@ -1388,7 +1391,7 @@ pub(super) fn not_its_last_entrys(
 /// read (`words`): refused to be asked again, naming the control database
 /// and the partition (M2 6.1; section 5 rule 8).
 fn unlearnt(partition: &str, words: String) -> StoreError {
-    StoreError::Unavailable(format!(
+    StoreError::RecordUnread(format!(
         "partition {partition}'s token is not learnt: the control database's row of it cannot \
          be read ({words}): ask again"
     ))

@@ -14292,3 +14292,6 @@ mod silent;
 
 #[path = "postgres/kept.rs"]
 mod kept;
+
+#[path = "postgres/routed.rs"]
+mod routed;

@@ -28,6 +28,8 @@ mod counted;
 mod heads;
 mod look;
 mod moves;
+mod owning;
+pub(crate) use owning::Routed;
 mod pinned;
 mod placing;
 pub(crate) use placing::whereabouts_unread;
@@ -2381,7 +2383,17 @@ fn again(failed: &StoreError) -> StoreError {
             partition: partition.clone(),
             group: *group,
         },
+        StoreError::NotThisWriters { partition, group } => StoreError::NotThisWriters {
+            partition: partition.clone(),
+            group: *group,
+        },
+        StoreError::OwnerUnread { partition, unread } => StoreError::OwnerUnread {
+            partition: partition.clone(),
+            unread: unread.clone(),
+        },
         StoreError::Held(words) => StoreError::Held(words.clone()),
+        StoreError::RecordUnread(words) => StoreError::RecordUnread(words.clone()),
+        StoreError::Overloaded(words) => StoreError::Overloaded(words.clone()),
         StoreError::KeyFixed {
             data_type,
             row_key,
@@ -2646,7 +2658,7 @@ impl PostgresStore {
                 // Refused again, or not kept: for load, with a retry-after
                 // ([`StoreError::on_the_bus`]). What it was owed is made
                 // before the batch that asks again.
-                done = Err(StoreError::Held(format!(
+                done = Err(StoreError::Overloaded(format!(
                     "dataset {dataset}'s batch needs more month tables than one transaction \
                      makes: they are made before it; ask again in a moment"
                 )));
@@ -3919,6 +3931,17 @@ impl Store for PostgresStore {
         self.read_owners().map(|_| ())
     }
 
+    fn answers_as_routed(&self, range: &str, tried: Option<u32>) -> Result<()> {
+        match self.routed_here(range, tried)? {
+            Routed::Served => Ok(()),
+            Routed::In(there) => Err(self.moving_between(range, there)),
+        }
+    }
+
+    fn says_owner(&self, ranges: &[String]) {
+        PostgresStore::says_owner(self, ranges)
+    }
+
     fn record(&self, dataset: &str, rows: Vec<Observation>, now_ns: i64) -> Result<Recorded> {
         self.record_alone(dataset, rows, None, now_ns)
     }
@@ -3944,7 +3967,11 @@ impl Store for PostgresStore {
             // An unexpected database error: each part tried again alone
             // (section 6.5), so it is refused only for the part it was. A
             // part that did commit is decided unchanged the second time.
-            Err(StoreError::Unavailable(failed) | StoreError::Unserved(failed)) => {
+            Err(
+                StoreError::Unavailable(failed)
+                | StoreError::Unserved(failed)
+                | StoreError::RecordUnread(failed),
+            ) => {
                 tracing::warn!(
                     dataset,
                     parts = each.len(),

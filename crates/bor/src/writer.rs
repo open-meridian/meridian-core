@@ -443,6 +443,10 @@ impl Store for Writer {
         self.inner.writer_group_of(account_id)
     }
 
+    fn answers_as_routed(&self, partition: &str) -> Result<()> {
+        self.inner.answers_as_routed(partition)
+    }
+
     fn settle_move(&self, account_id: &str) -> Result<()> {
         self.inner.settle_move(account_id)
     }

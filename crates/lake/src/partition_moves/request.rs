@@ -2,6 +2,7 @@
 //! refused by name or answered at once, and run in the background.
 
 use super::*;
+use crate::store::Store as _;
 
 impl Mover {
     /// The move's request checked (fixtures/lake/move-lake-partition.yaml):
@@ -114,6 +115,11 @@ pub fn serve(bus: &Arc<meridian_bus::Bus>, mover: &Arc<Mover>) {
         }
         let request = MoveLakePartitionRequest::decode(envelope.payload.as_slice())
             .map_err(|failed| format!("a MoveLakePartitionRequest did not read: {failed}"))?;
+        // The control partition's writer's to make, where it was addressed
+        // to an owner value (M5 5.3).
+        mover.stores[0]
+            .answers_as_routed(meridian_changes::CONTROL, None)
+            .map_err(StoreError::on_the_bus)?;
         let meta = envelope.meta.clone().unwrap_or_default();
         if meta.acting_for_subject.is_empty() {
             return Err(meridian_bus::refusal_with_status(

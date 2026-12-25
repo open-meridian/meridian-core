@@ -22,7 +22,7 @@ const NOT_ROW_24: &[(&str, &str, &str)] = &[
     (
         "store.rs",
         "on_the_bus",
-        "a write held by a move's switch past the hold (section 6.8), not a hand-off",
+        "a write held by a move's switch past the hold (section 6.8), and a refusal for load, not a hand-off",
     ),
     (
         "write_ahead.rs",

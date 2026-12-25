@@ -78,9 +78,14 @@ fn answered() -> Result<Envelope, BusError> {
 }
 
 fn not_the_owner(segment: &str, epoch: u64) -> Result<Envelope, BusError> {
+    not_the_owner_of("control", segment, epoch)
+}
+
+/// "Not the owner", its facts naming `item`, its owner and its token.
+fn not_the_owner_of(item: &str, segment: &str, epoch: u64) -> Result<Envelope, BusError> {
     let facts = RefusalFacts {
         kind: Some(Kind::Ownership(OwnershipFacts {
-            item: "control".into(),
+            item: item.into(),
             owner_segment: segment.into(),
             owner_generation: 1,
             owner_epoch: epoch,
@@ -112,6 +117,19 @@ fn entry(store: &str, item: &str, segment: &str, epoch: u64) -> OwnerMapEntry {
         map_position: 3,
         ..Default::default()
     }
+}
+
+/// `account` held by `map` in `partition`, which `segment` owns at `epoch`.
+fn seed_placed(
+    map: &OwnerMap,
+    store: &str,
+    account: &str,
+    partition: &str,
+    segment: &str,
+    epoch: u64,
+) {
+    map.seed(&[entry(store, partition, segment, epoch)], 3);
+    map.seed_account(store, account, partition);
 }
 
 fn items(names: &'static [&'static str]) -> ItemsOf {
@@ -287,7 +305,7 @@ fn owners_heard(heard: &Heard) -> Vec<String> {
 }
 
 /// Review b2-part2a F4 (M5 5.4 row 3; 5.1): the retry rule reads an
-/// account-keyed row's entry among the accounts. A refusal naming an owner
+/// account-keyed row's entry by its partition. A refusal naming an owner
 /// whose token is lower than the map's changes nothing, and the request is
 /// sent once more to the owner the map names.
 #[tokio::test]
@@ -300,31 +318,23 @@ async fn a_lower_owner_named_for_an_account_is_not_followed() {
         answer: Box::new(move |_, owner, _| {
             let first = counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
             Some(if owner == "g2" && first {
-                not_the_owner("g0", 5)
+                not_the_owner_of("P0", "g0", 5)
             } else {
                 answered()
             })
         }),
     });
     let map = Arc::new(OwnerMap::new());
-    map.seed_account(
-        "bor",
-        "ACC-1",
-        crate::routing::Owner {
-            segment: "g2".into(),
-            token: Token::new(1, 9),
-            map_position: 3,
-        },
-    );
+    seed_placed(&map, "bor", "ACC-1", "P0", "g2", 9);
     bus.route_by(Arc::clone(&map), items(&["ACC-1"])).unwrap();
     bus.call(ORDER, "t", Vec::new(), None, None).await.unwrap();
     assert_eq!(owners_heard(&heard), vec!["g2", "g2"]);
-    assert_eq!(map.account("bor", "ACC-1").unwrap().token, Token::new(1, 9));
+    assert_eq!(map.item("bor", "P0").unwrap().token, Token::new(1, 9));
 }
 
 /// Review b2-part2a F4 (5.1: account rows cached and corrected by a
-/// refusal): a refusal's correction of an account is filed among the
-/// accounts, where the next request about it looks.
+/// refusal): the partition a refusal names holds the account from then on,
+/// where the next request about it looks.
 #[tokio::test]
 async fn an_accounts_correction_is_where_its_next_request_looks() {
     let heard = Heard::default();
@@ -334,7 +344,7 @@ async fn an_accounts_correction_is_where_its_next_request_looks() {
             Some(if owner == "g1" {
                 answered()
             } else {
-                not_the_owner("g1", 5)
+                not_the_owner_of("P3", "g1", 5)
             })
         }),
     });
@@ -454,6 +464,91 @@ async fn a_reroute_is_given_what_is_left_of_the_deadline() {
     assert!(took <= Duration::from_secs(1), "the call took {took:?}");
 }
 
+/// Review b2-part2b F2 (M5 5.1, 5.3; M2 4.5): an account moved from P0,
+/// g0's at 12, to P5, g1's at 8. Tokens compare within one partition alone:
+/// g0's refusal names P5, and the request is served by g1 in its one
+/// re-route, stamped P5's token; the next goes to g1 at once.
+#[tokio::test]
+async fn an_account_moved_to_another_groups_partition_is_followed_in_one_re_route() {
+    let heard = Heard::default();
+    let bus = bus_over(Owners {
+        heard: Arc::clone(&heard),
+        answer: Box::new(|_, owner, _| {
+            Some(if owner == "g1" {
+                answered()
+            } else {
+                not_the_owner_of("P5", "g1", 8)
+            })
+        }),
+    });
+    let map = Arc::new(OwnerMap::new());
+    seed_placed(&map, "bor", "ACC-1", "P0", "g0", 12);
+    bus.route_by(Arc::clone(&map), items(&["ACC-1"])).unwrap();
+    bus.call(ORDER, "t", Vec::new(), None, None).await.unwrap();
+    bus.call(ORDER, "t", Vec::new(), None, None).await.unwrap();
+    let at = |owner: &str, partition: &str, epoch| {
+        let routed = vec![(partition.to_string(), epoch)];
+        (ORDER.to_string(), owner.to_string(), routed)
+    };
+    assert_eq!(
+        *heard.lock().unwrap(),
+        vec![at("g0", "P0", 12), at("g1", "P5", 8), at("g1", "P5", 8)]
+    );
+    // P0's own entry is as it was: nothing was said of it.
+    assert_eq!(map.item("bor", "P0").unwrap().token, Token::new(1, 12));
+}
+
+/// F2's ruling: the partition a refusal names is corrected upward only. A
+/// lower token named for the account's new partition is not taken over the
+/// map's own entry of it, whose owner is asked.
+#[tokio::test]
+async fn an_accounts_new_partition_is_asked_of_the_owner_the_map_holds_higher() {
+    let heard = Heard::default();
+    let bus = bus_over(Owners {
+        heard: Arc::clone(&heard),
+        answer: Box::new(|_, owner, _| {
+            Some(if owner == "g2" {
+                answered()
+            } else {
+                not_the_owner_of("P5", "g1", 8)
+            })
+        }),
+    });
+    let map = Arc::new(OwnerMap::new());
+    seed_placed(&map, "bor", "ACC-1", "P0", "g0", 12);
+    map.seed(&[entry("bor", "P5", "g2", 9)], 3);
+    bus.route_by(Arc::clone(&map), items(&["ACC-1"])).unwrap();
+    bus.call(ORDER, "t", Vec::new(), None, None).await.unwrap();
+    assert_eq!(owners_heard(&heard), vec!["g0", "g2"]);
+    assert_eq!(map.item("bor", "P5").unwrap().token, Token::new(1, 9));
+}
+
+/// F2's ruling: a second ownership refusal drops the account's entry, so
+/// its next request looks it up -- `any`, until the map is served -- and is
+/// never sent where two owners have refused it.
+#[tokio::test]
+async fn a_second_ownership_refusal_drops_the_accounts_entry() {
+    let heard = Heard::default();
+    let bus = bus_over(Owners {
+        heard: Arc::clone(&heard),
+        answer: Box::new(|_, owner, _| {
+            Some(match owner {
+                "g0" => not_the_owner_of("P5", "g1", 8),
+                "g1" => not_the_owner_of("P5", "g1", 8),
+                _ => answered(),
+            })
+        }),
+    });
+    let map = Arc::new(OwnerMap::new());
+    seed_placed(&map, "bor", "ACC-1", "P0", "g0", 12);
+    bus.route_by(Arc::clone(&map), items(&["ACC-1"])).unwrap();
+    bus.call(ORDER, "t", Vec::new(), None, None)
+        .await
+        .expect_err("refused twice");
+    bus.call(ORDER, "t", Vec::new(), None, None).await.unwrap();
+    assert_eq!(owners_heard(&heard), vec!["g0", "g1", ANY]);
+}
+
 /// T18 (M5 section 10): with one writer group, nothing is ever answered
 /// "not the owner". The one group's writer serves `g0`, `r0` and `any` and
 /// refuses any other address; every request row is asked through the map,
@@ -488,15 +583,7 @@ async fn with_one_writer_group_nothing_is_ever_answered_not_the_owner() {
             ],
             3,
         );
-        map.seed_account(
-            store,
-            "ACC-1",
-            crate::routing::Owner {
-                segment: "g0".into(),
-                token: Token::new(1, 1),
-                map_position: 3,
-            },
-        );
+        seed_placed(&map, store, "ACC-1", "P0", "g0", 1);
     }
     bus.route_by(
         Arc::clone(&map),
@@ -549,4 +636,30 @@ fn a_routed_token_replaces_the_one_its_item_held_and_keeps_the_others() {
         .map(|token| (token.item, token.generation, token.epoch))
         .collect();
     assert_eq!(tokens, vec![("b".into(), 1, 1), ("a".into(), 2, 7)]);
+}
+
+/// M5 5.3, "Never: a member passing the request to another": a write
+/// addressed to this member's own owner value is answered by its handler,
+/// though the request names another group's item; the same write addressed
+/// `any` is still handed on until the hand-on is deleted.
+#[test]
+fn a_write_addressed_to_an_owner_value_is_never_handed_on() {
+    let bus = bus_over(Owners {
+        heard: Heard::default(),
+        answer: Box::new(|_, _, _| None),
+    });
+    let write = "platform.lake.command.record-prices";
+    bus.hand_writes_on("platform.lake.internal.record", 0, move |topic| {
+        topic == write
+    });
+    bus.route_writes_by(|_, _| Some(1));
+    bus.serve(write, |_| {
+        assert_eq!(routing::asked::now().unwrap().owner, "g0");
+        crate::owners::hand_to(1);
+        Err(routing::asked::not_the_owner("its range is another's"))
+    });
+    let handler = Arc::clone(&bus.handlers.read().unwrap()[write]);
+    let answered = routing::asked::addressed("g0", handler)(Envelope::default());
+    assert!(routing::is_ownership_refusal(&answered.unwrap_err()));
+    assert_eq!(crate::owners::take_hand_to(), None);
 }
