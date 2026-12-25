@@ -11,6 +11,8 @@
 //! concurrent pair cannot both pass the check. Permissions change rarely, and
 //! a queue of two is a small price for never having no administrator.
 
+use meridian_changes::owner_map::{read_as, Asked, Deadline, NotRead, Page, Position};
+use meridian_changes::seat::silent;
 use meridian_changes::transaction;
 use r2d2_postgres::PostgresConnectionManager;
 
@@ -28,6 +30,7 @@ use crate::groups::{
     user_group_change, GroupChangeKind, GroupChangeRecord, GroupKind,
 };
 use crate::migrations;
+use crate::owner_map::unread;
 
 mod install_jobs;
 use crate::store::{
@@ -1405,6 +1408,26 @@ impl Store for PostgresStore {
                 })
             })
             .collect()
+    }
+
+    /// On a connection of the pool's as it is: a read of the record, which a
+    /// standby answers too, never the way a commit's connection is taken,
+    /// which may raise this store's epoch on a new database timeline.
+    fn owner_map(
+        &self,
+        whose: crate::owner_map::Whose<'_>,
+        after: Option<Position>,
+        within: std::time::Duration,
+        asks: &dyn Fn(&Snapshot) -> std::result::Result<Asked, String>,
+    ) -> std::result::Result<Page, String> {
+        let by = Deadline::within(within);
+        let mut conn = self
+            .pool
+            .get_timeout(within)
+            .map_err(|failed| unread(NotRead::Silent(silent(&failed.to_string()))))?;
+        read_as(&mut conn, by, whose.listed_after(after), unread, |tx| {
+            asks(&whose.configuration(tx, by).map_err(unread)?)
+        })
     }
 
     fn access_changes(&self, access_group_id: &str) -> Result<Vec<AccessChangeRecord>> {

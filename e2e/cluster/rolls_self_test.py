@@ -88,8 +88,11 @@ def watched(looks, before=(), last=()):
         if "pods" in args:
             return SimpleNamespace(returncode=0, stdout=json.dumps({"items": pods}))
         if "leases" in args:
+            # Its Lease's own count of its takes, as the product writes it: one for each new holder a look saw.
+            upto = [each[1] for each in looks[:min(now["at"], len(looks) - 1) + 1]]
             return SimpleNamespace(returncode=0, stdout=json.dumps({"items": [
-                {"metadata": {"name": f"{FULL}-{component}"}, "spec": {"holderIdentity": held and f"{held}_17"}}
+                {"metadata": {"name": f"{FULL}-{component}"}, "spec": {"holderIdentity": held and f"{held}_17", "leaseDurationSeconds": 6, "leaseTransitions": sum(
+                    1 for was, now_ in zip(upto, upto[1:]) if now_.get(component) and now_.get(component) != was.get(component))}}
                 for component, held in holders.items()]}))
         said = dict(before if "--previous" in args else last).get(args[4], [])
         return SimpleNamespace(returncode=0 if said else 1, stdout="\n".join(said))
@@ -322,7 +325,7 @@ class Checks:
 
 
 def driven(looks, said=None, before=(), leased=("bor",), stepping=("bor",), unanswered=0, published="", kept=None,
-           podless=(), jobs_read=True, **how):
+           podless=(), jobs_read=True, nobody=(), ahead=(), **how):
     """`Rolls` driven over `looks` as e2e/failover/run.py drives it, a look
     a second: `(checks, asked, printed, seats)`. `said` is each pod's log,
     `(at, line)` in order, read as far as the look's time; `before` what a
@@ -366,7 +369,7 @@ def driven(looks, said=None, before=(), leased=("bor",), stepping=("bor",), unan
                       published=lambda: published, kept_at=kept,
                       clock=lambda: 100.0 + now["at"] + now["waited"],
                       wait=lambda seconds: now.update(waited=now["waited"] + seconds))
-    run.begin(s, "the roll")
+    run.begin(s, "the roll", **({"nobody": nobody} if nobody else {}), **({"ahead": ahead} if ahead else {}))
     now["waited"], seats = 0, []
     for at in range(1, len(looks)):
         now["at"] = at
@@ -1140,6 +1143,315 @@ def the_published_lakes_end_on_its_streams_broker_is_allowed_by_name(holds):
               f"published, planted: the lake's stream's broker, {what}, fails ({s.failed()})")
 
 
+def the_second_upgrades_first_look_allows_nobody_for_the_stores_named(holds):
+    """After a rollback across the grammar change nobody holds a moved
+    leased store's Lease (moved.py; the decisions log, 2026-12-25): the
+    second upgrade's first look allows that for the stores named, and no
+    other; and each has a holder again by the roll's end, a pod of the
+    upgraded release, ready. PR CI 51739735267: "held by nobody:
+    conductor", then cd5dd took it 56 s in."""
+    def again(taken="conductor-new-a", ready=True, nobody=("conductor",), bor="bor-old-1", first="", image=OURS):
+        stood = [pod("conductor-new-a", image, ready=False), pod("conductor-new-b", ready=False),
+                 pod("conductor-old-x", THEIRS, ready=False)]
+        back = [pod("conductor-new-a", image, ready=ready), pod("conductor-new-b")]
+        return driven([([pod("bor-old-1", THEIRS), *stood, *upgraded(0)], {"bor": bor, "conductor": first}),
+                       ([pod("bor-old-1", THEIRS), *stood, *upgraded(3)], {"bor": bor, "conductor": first}),
+                       ([pod("bor-old-1", THEIRS), *back, *upgraded(3)], {"bor": bor, "conductor": taken})],
+                      leased=("bor", "conductor"), stepping=("bor", "conductor"), upgrade=True, nobody=nobody)[0]
+
+    def only(s, *words):
+        # The standbys' own wait beside no upgraded holder is another check's.
+        mine = [what for what in s.failed() if "allowed no holder at its start" in what]
+        return len(mine) == 1 and all(word in mine[0] for word in words)
+    s = again()
+    holds(s.failed() == [] and any("allowed nobody: conductor" in what for _, what in s.checked)
+          and any("conductor: conductor-new-a took its Lease +2s" in what for _, what in s.checked), True,
+          f"nobody holding a store named, and a ready upgraded holder of it by the roll's end, passes ({s.checked})")
+    s = again(nobody=())
+    holds(any("held by nobody: conductor" in what for what in s.failed()), True,
+          f"planted: the same first look with no store named fails as it did ({s.failed()})")
+    s = again(bor="")
+    holds(any("held by nobody: bor" in what for what in s.failed()), True,
+          f"planted: nobody holding a store that was not named fails, by name ({s.failed()})")
+    s = again(nobody=("conductor", "street"))
+    holds(s.failed() == [], True, f"a name that is no leased store of this run allows nothing more ({s.failed()})")
+    s = again(taken="")
+    holds(only(s, "conductor: nobody holds its Lease"), True,
+          f"planted: a store named that nobody holds at the roll's end fails ({s.failed()})")
+    s = again(ready=False)
+    holds(only(s, "conductor: conductor-new-a holds its Lease and is not ready"), True,
+          f"planted: its holder not ready at the roll's end fails ({s.failed()})")
+    s = again(image=THEIRS)
+    holds(only(s, "conductor: conductor-new-a, of the published release, holds its Lease"), True,
+          f"planted: a published holder of it fails ({s.failed()})")
+    s = again(taken="conductor-new-z")
+    holds(only(s, "conductor: its Lease names conductor-new-z, no pod of it now there"), True,
+          f"planted: a holder that is no pod there fails ({s.failed()})")
+    # Any holder at the first look is a fault for a store held to nobody:
+    # the rollback's watch had ended, and nobody takes once the broker is
+    # rolled back (the decisions log, 2026-12-25 04:17, 3).
+    s = again(first="conductor-new-a")
+    holds(len(s.failed()) == 1 and "ruled to serve nothing while rolled back and held all the same: conductor by "
+          "conductor-new-a" in s.failed()[0], True,
+          f"planted: a store named that is held at the first look fails, by name ({s.failed()})")
+    # The take rule at a rollback's end is asked of the stores held to
+    # another ruling too (`but`): the conductor's kept copy taking its Lease
+    # once every server of the broker is rolled back.
+    kept = [pod("conductor-new-a", ready=False), pod("conductor-old-x", THEIRS, ready=False)]
+
+    def back(take):
+        return driven([([pod("bor-old-1", THEIRS), *kept, *brokers(n)],
+                        {"bor": "bor-old-1", "conductor": "conductor-new-a" if at in (0, take) else ""})
+                       for at, n in enumerate((0, 2, 3, 3, 3))], leased=("bor", "conductor"),
+                      stepping=("bor", "conductor"), across=True, but=("conductor",))[0]
+    took = [what for what in back(3).failed() if "took a store's Lease" in what]
+    holds(len(took) == 1 and "conductor-new-a, on the upgraded release, took the conductor's Lease +3s, after every "
+          "server of the broker was rolled back (+2s)" in took[0], True,
+          f"planted: a held store's kept copy taking its Lease once the broker is rolled back fails ({back(3).failed()})")
+    holds(not [what for what in back(2).failed() if "took a store's Lease" in what], True,
+          "its take seen at the look that saw the last server rolled back is not that fault")
+
+
+def the_second_upgrade_allows_a_moved_stores_published_copy_its_crash_loop_and_no_other(holds):
+    """While rolled back across a moved store's migration its published copy
+    ends on the schema again and again until the second upgrade deletes it
+    (PR CI 51739735267: 7gjkm, seven times, gone 56 s into the second
+    upgrade). One more of those exits inside the second upgrade's watch is
+    allowed by all of: a store named, a pod there at the first look that had
+    restarted before it, one exit with 1, saying SCHEMA_AHEAD (the decisions
+    log, 2026-12-25)."""
+    ahead = ["2026-12-25T07:10:40Z ERROR meridian_conductor: the configuration store's database is at schema version "
+             f"46, which is {rolls.SCHEMA_AHEAD} (44)."]
+
+    def again(said=ahead, name="conductor-old-x", before=3, after=4, ended=1, named=("conductor",), at_first=True,
+              image=THEIRS, twice=False, component=None, kept=()):
+        new = [pod("conductor-new-a", ready=False), pod("conductor-new-b", ready=False)]
+        was = [pod(name, image, ready=False, restarts=before, ended=1 if before else None, component=component)]
+        now = [pod(name, image, ready=False, restarts=after, ended=ended, component=component)]
+        more = [pod(name, image, ready=False, restarts=after + 1, ended=ended, component=component)]
+        hold = {"bor": "bor-old-1", "conductor": ""}
+        return driven([([pod("bor-old-1", THEIRS), *new, *(was if at_first else []), *upgraded(0)], hold),
+                       ([pod("bor-old-1", THEIRS), *new, *now, *upgraded(3)], hold),
+                       ([pod("bor-old-1", THEIRS), *new, *(more if twice else now), *upgraded(3)], hold),
+                       ([pod("bor-old-1", THEIRS), pod("conductor-new-a"), pod("conductor-new-b"), *upgraded(3)],
+                        {**hold, "conductor": "conductor-new-a"})],
+                      before=[(name, said)], said={name: [(0, line) for line in kept]}, leased=("bor", "conductor"), stepping=("bor", "conductor"), upgrade=True,
+                      nobody=("conductor",), ahead=named)[0]
+
+    def restarted(s):
+        return [what for what in s.failed() if "no container of the runtime restarted" in what]
+    s = again()
+    holds(restarted(s) == [] and any("conductor-old-x/conductor restarted, exit 1" in note and "1 so far" in note
+                                     for note in s.noted), True,
+          f"the published copy of a store named ending on the schema once more is allowed, and said ({s.failed()} {s.noted})")
+    s = again(twice=True)
+    holds(restarted(s) == [] and any("2 so far" in note for note in s.noted), True,
+          f"and twice in the roll, each counted and said ({s.failed()} {s.noted})")
+    s = again(name="conductor-reader-old-x", component="conductor-reader")
+    holds(restarted(s) == [], True, f"and the store's published reader's ({s.failed()})")
+    # What must stay a fault, each by itself.
+    for what, how in (("exit 1 without saying the schema is ahead", {"said": ["ERROR meridian_conductor: the key could not be read"]}),
+                      ("its last words not read", {"said": []}),
+                      ("a store not held as moved", {"named": ("bor",)}),
+                      ("no store named: any other roll", {"named": ()}),
+                      ("a pod made in the second upgrade", {"at_first": False}),
+                      ("a pod whose first failure falls inside it", {"before": 0, "after": 1}),
+                      ("two exits between two looks", {"after": 5}),
+                      ("another exit code", {"ended": 75}),
+                      ("a restart of the upgraded release's replacement", {"image": OURS})):
+        s = again(**how)
+        holds(len(restarted(s)) == 1, True, f"planted: {what} fails ({s.failed()})")
+    # The kubelet no longer has the ended container's words (5 of 7gjkm's 7
+    # restarts): shown then by what the watch read of that pod at the count
+    # before, and by nothing else.
+    s = again(said=[rolls.UNRETRIEVABLE + " for containerd://be16"], kept=ahead)
+    holds(restarted(s) == [] and any("0 by its last words, 1 by words the watch read" in note for note in s.noted), True,
+          f"its last words not retrievable, the watch's own of that container saying the schema: allowed ({s.failed()} {s.noted})")
+    who = "conductor-old-x"
+
+    def shown(said, words, uid="u1", count=4):
+        roll = {"first": {"pods": {who: {"uid": "u1", "runs": {"conductor": (3, 1)}}}}, "words": {who: words}}
+        return rolls.ended_ahead(roll, {"who": who, "container": "conductor", "by": 1, "exit": 1, "count": count,
+                                        "said": said}, {"component": "conductor", "uid": uid}, ["conductor"])
+    gone, other = [rolls.UNRETRIEVABLE + " for containerd://be16"], ["ERROR the key could not be read"]
+    holds(shown(ahead, []) == "last" and shown(gone, [("u1", 3, [*other, *ahead, ""])]) == "kept", True,
+          "the two ways a published copy's end on the schema is shown")
+    for what, said, words in (("unretrievable and nothing kept", gone, []),
+                              ("kept words of an earlier count", gone, [("u1", 2, ahead)]),
+                              ("kept words of the count judged, not the one before", gone, [("u1", 4, ahead)]),
+                              ("kept words of another pod under its name", gone, [("u0", 3, ahead)]),
+                              ("kept words whose last say something else", gone, [("u1", 3, [*ahead, *other])]),
+                              ("last words read and saying something else, whatever is kept", other, [("u1", 3, ahead)]),
+                              ("no last words at all, whatever is kept", [], [("u1", 3, ahead)]),
+                              ("the sentence among other words", [*other, *gone], [("u1", 3, ahead)])):
+        holds(shown(said, words), False, f"planted: {what} is not shown")
+
+
+def a_standing_copys_wait_starts_at_its_last_stretch_not_ready_before_the_first_look(holds):
+    """A copy standing not ready at an upgrade's first look is timed from
+    the first word of its last stretch not ready before that look, and from
+    its last word where that is "ready" (the decisions log, 2026-12-25,
+    "Part 3a's harness after its second red round", 1). PR CI's second run
+    of PR 259: lt5h7 was ready for 61.7 s of the rollback, refused from 37 s
+    before the first look, and the check counted the 61.7 s as "ready said
+    and its pod not"."""
+    READY, REFUSED = "ready, it could take the lease", "not ready, the broker refused its ask on this connection"
+    AWAY, FIRST = "not ready, it has no connection to the broker now", "not ready, nothing asked yet on this connection"
+
+    def again(*said, takes=2):
+        stood = [pod("conductor-new-a", ready=False), pod("conductor-new-b", ready=False)]
+        back = [pod("conductor-new-a"), pod("conductor-new-b")]
+        looks = [([*stood, *upgraded(0)], {"conductor": ""}), ([*stood, *upgraded(3)], {"conductor": ""})]
+        looks += [([*stood, *upgraded(3)], {"conductor": ""})] * (takes - 2) + [([*back, *upgraded(3)],
+                                                                                 {"conductor": "conductor-new-a"})]
+        lines = [(at, word(at, why, connection)) for at, why, connection in said]
+        s = driven(looks, said={"conductor-new-a": lines, "conductor-new-b": lines}, leased=("conductor",),
+                   stepping=("conductor",), upgrade=True, nobody=("conductor",))[0]
+        return s, [what for what in s.failed() if "longer than each reason" in what], next(
+            what for _, what in s.checked if "longer than each reason" in what)
+    rollback = [(-100, FIRST, 1), (-99.9, READY, 1), (-38.3, AWAY, 1), (-37.2, FIRST, 2), (-37.1, REFUSED, 2)]
+    s, slow, line = again(*rollback, (1.4, FIRST, 3), (1.5, READY, 3))
+    holds(s.failed() == [] and "conductor-new-a was not ready from -38s, the first word of its last stretch not "
+          "ready before the first look" in line and f'"{READY}" 0.5s' in line, True,
+          f"a copy ready for 60 s of the rollback, then refused, then the first look, then a take, passes ({line})")
+    s, slow, line = again((-30, FIRST, 1), (-29.9, READY, 1))
+    holds(len(slow) == 1 and "its log said ready 31.9s before, and its pod was not, past 22s" in slow[0]
+          and "from -30s, its last word \"ready\" and its pod not" in slow[0], True,
+          f"planted: its last word \"ready\", 30 s before the first look, and its pod not ready, fails ({line})")
+    s, slow, line = again(*rollback, takes=12)
+    holds(len(slow) == 1 and "refused 11.0s after every server of the broker was rolled, past 7s" in slow[0], True,
+          f"planted: refused 11 s past the broker's roll fails, as it did ({line})")
+    s, slow, line = again((-50, REFUSED, 2), (1.5, READY, 3))
+    holds(s.failed() == [] and "from -50s, the oldest word its log's tail kept: the stretch may have begun "
+          "before it" in line, True, f"a tail that does not reach the stretch's start is said, and starts at its "
+          f"oldest word ({line})")
+    s, slow, line = again((-50, FIRST, 1), (-20, FIRST, 2), (1.5, READY, 3))
+    holds(len(slow) == 1 and "lasted 30.0s, past 22s" in slow[0], True,
+          f"planted: a connection settling 30 s before the first look, inside its last stretch, fails ({line})")
+
+
+def a_look_at_a_held_stores_lease_that_was_not_answered_is_no_answer(holds):
+    """The review's finding 6: the run asked `kubectl get lease` for a store
+    held to nobody and read a call that failed as "held by nobody". It asks
+    the watch's last answered look instead (`Rolls.holder`, `Rolls.held`):
+    a look not answered changes nothing, and with none answered nothing is
+    known, which is never nobody."""
+    now = {"held": "conductor-new-a", "answered": True, "at": 100.0}
+    time_of = {"clock": lambda: now["at"], "wait": lambda seconds: now.update(at=now["at"] + seconds)}
+
+    def kubectl(args, **_):
+        if not now["answered"]:
+            return SimpleNamespace(returncode=1, stdout="")
+        items = [pod("conductor-new-a", ready=False)] if "pods" in args else [
+            {"metadata": {"name": f"{FULL}-conductor"}, "spec": {"holderIdentity": now["held"] and f"{now['held']}_17"}}]
+        return SimpleNamespace(returncode=0, stdout=json.dumps({"items": items}))
+    run = rolls.Rolls("ns", "fo", FULL, OURS, ("conductor",), ("conductor",), run=kubectl, say=lambda line: None,
+                      threaded=False, kept_at=None, **time_of)
+    holds(run.holder("conductor") is None and len(run.held(["conductor"])) == 1, True,
+          "before any watch, who holds a store's Lease is not known: no answer, and not nobody")
+    run.begin(Checks(), "the rollback")
+    holds((run.holder("conductor"), run.held(["conductor"]))
+          == ("conductor-new-a", ["conductor: conductor-new-a still holds its Lease"]), True,
+          "a holder the last look saw is named")
+    now.update(answered=False)
+    holds(run.watch.look() is False and run.holder("conductor") == "conductor-new-a" and bool(run.held(["conductor"])),
+          True, "planted: the cluster not answering leaves the holder the last answered look saw, never nobody")
+    now.update(answered=True, held="")
+    run.watch.look()
+    holds((run.holder("conductor"), run.held(["conductor"])) == ("", []), True,
+          "the Lease seen free by an answered look is nobody's")
+    now.update(answered=False)
+    silent = rolls.Rolls("ns", "fo", FULL, OURS, ("conductor",), ("conductor",), run=kubectl, say=lambda line: None,
+                         threaded=False, kept_at=None, **time_of)
+    silent.begin(Checks(), "the rollback")
+    holds(silent.holder("conductor") is None and "no look of the watch's was answered" in silent.held(["conductor"])[0],
+          True, f"planted: a watch with no look answered knows no holder, and says so ({silent.held(['conductor'])})")
+    failover = (pathlib.Path(__file__).resolve().parents[1] / "failover/run.py").read_text()
+    holds("map(holder, free)" not in failover and "if holder(w)" not in failover
+          and failover.count("ROLLS.held(free)") == 2 and "ROLLS.holder(workload) if workload in free" in failover, True,
+          "the run asks the watch, not `kubectl get lease`, at both places it asks who holds a held store's Lease")
+
+
+def a_held_stores_copy_that_turns_not_ready_beside_nobody_is_held_to_its_words(holds):
+    """The review's finding 4: in the second upgrade a copy of a store
+    allowed no holder at its start that was ready and turned not ready
+    while nobody held its Lease was judged by neither rule: one asks for a
+    published holder, the other for any. Ruled built (the decisions log,
+    2026-12-25, "Part 3a's harness after its second red round", 4): such a
+    turn is held to its words, as one beside a published holder is."""
+    READY, AWAY = "ready, it could take the lease", "not ready, it has no connection to the broker now"
+    FIRST, REFUSED = "not ready, nothing asked yet on this connection", "not ready, the broker refused its ask on this connection"
+
+    def again(*said, back=6, taker="conductor-new-a", nobody=("conductor",), take=7):
+        """`conductor-new-a` ready at 2, not ready from 4 to `back`, beside
+        nobody until `taker` takes the Lease at `take`."""
+        def at(n):
+            return ([pod("conductor-new-a", ready=n in (2, 3) or n >= back), pod("conductor-new-b", ready=n >= 2),
+                     *upgraded(3 if n else 0)], {"conductor": taker if n >= take else ""})
+        lines = [(-50, word(-50, REFUSED, 1)), (0.5, word(0.5, FIRST, 2)), (0.6, word(0.6, READY, 2)),
+                 *[(when, word(when, why, connection)) for when, why, connection in said]]
+        s = driven([at(n) for n in range(take + 1)], said={"conductor-new-a": lines, "conductor-new-b": lines[:3]},
+                   leased=("conductor",), stepping=("conductor",), upgrade=True, nobody=nobody)[0]
+        return s, [what for what in s.failed() if "turned not ready while" in what or "longer than each reason" in what]
+    s, mine = again((3.2, AWAY, 2), (5.0, FIRST, 3), (5.1, READY, 3))
+    holds(s.failed() == [] and any("conductor-new-a turned not ready +4s while nobody held the conductor's Lease" in what
+                                   and "ready again" in what for _, what in s.checked), True,
+          f"a copy that turned not ready beside nobody, saying why, and was ready again passes, and is named ({s.checked})")
+    s, mine = again((5.1, READY, 2))
+    holds(len(mine) == 1 and "while nobody held the conductor's Lease" in mine[0]
+          and "its log does not say why it could not take the Lease" in mine[0], True,
+          f"planted: a copy that turned not ready beside nobody with no word why fails ({s.failed()})")
+    s, mine = again((3.2, AWAY, 2), back=99, taker="conductor-new-b")
+    holds(any("while nobody held the conductor's Lease" in what and "still not ready at the roll's end" in what
+              for what in mine), True, f"planted: one that said why and is still not ready at the roll's end fails ({mine})")
+    s, mine = again((3.2, AWAY, 2), (3.3, FIRST, 3), (30.0, READY, 3), back=31, take=32)
+    holds(len(mine) == 1 and "conductor-new-a turned not ready +3s" in mine[0] and "past 22s" in mine[0], True,
+          f"planted: one that said why and settled for longer than its reason allows fails ({mine})")
+    s, mine = again((5.1, READY, 2), nobody=())
+    holds(mine == [] and any("held by nobody: conductor" in what for what in s.failed()), True,
+          f"a store not named is not asked this: nobody holding it is the first look's fault, as it was ({s.failed()})")
+
+
+def a_held_stores_time_from_first_ready_to_its_take_and_the_longest_refused_spell_are_printed(holds):
+    """Printed, not bounded yet (the decisions log, 2026-12-25, "Part 3a's
+    harness after its second red round", 4, and "the third session's
+    points", 1): how long a store nobody held stayed free once a copy of it
+    said it was ready (the review's finding 5), and the longest a copy said
+    it was refused on one connection before it made another, which
+    MOVES_WITHIN is not held to: 8.41 s, the book's, in PR CI's first run of PR 259."""
+    READY, REFUSED = "ready, it could take the lease", "not ready, the broker refused its ask on this connection"
+    FIRST = "not ready, nothing asked yet on this connection"
+    stood = [pod("conductor-new-a", ready=False), pod("conductor-new-b", ready=False)]
+    looks = [([*stood, *upgraded(3 if n else 0)], {"conductor": ""}) for n in range(4)]
+    looks += [([pod("conductor-new-a"), pod("conductor-new-b")] + upgraded(3), {"conductor": "conductor-new-b"})]
+
+    def again(*said):
+        lines = [(at, word(at, why, connection)) for at, why, connection in said]
+        s = driven(looks, said={"conductor-new-a": lines, "conductor-new-b": lines[:5]}, leased=("conductor",),
+                   stepping=("conductor",), upgrade=True, nobody=("conductor",))[0]
+        return (next(what for _, what in s.checked if "allowed no holder at its start" in what),
+                next((what for what in s.noted if "refused on one connection" in what), ""))
+    took, spell = again((-37.1, REFUSED, 2), (-29.7, FIRST, 3), (-29.6, REFUSED, 3), (-22.19, FIRST, 4),
+                        (-22.1, REFUSED, 4), (1.4, FIRST, 5), (1.5, READY, 5))
+    holds("conductor: conductor-new-b took its Lease +4s, seen 2.5s after a copy of it first said it was ready "
+          "(conductor-new-a, +1.5s)" in took, True, f"the time from a held store's first ready copy to its take is said ({took})")
+    holds("23.50s (conductor-new-a, from -22.1s), of 5 such spell(s)" in spell and "7s only from when every server" in spell,
+          True, f"the longest refused spell on one connection is said, with how many ended ({spell})")
+    took, spell = again((-37.1, REFUSED, 2))
+    holds("took its Lease +4s, and no copy of it was read saying it was ready since the first look" in took
+          and "no such spell ended in the lines read" in spell, True,
+          f"and where no copy said it was ready, or no refused spell ended, that is said ({took}; {spell})")
+    longest = rolls.longest_refused({"standby": {"bor-old-1": [word(1, REFUSED, 1), word(9, FIRST, 2)], "conductor-new-a": [
+        word(1, REFUSED, 1), word(3, READY, 1), word(20, FIRST, 2)]}, "pods": {
+            "bor-old-1": {"component": "bor", "images": [THEIRS]}, "conductor-new-a": {"component": "conductor", "images": [OURS]}}},
+        ("bor", "conductor"), OURS)
+    holds(longest == (None, 0), True, f"a published copy's spell, and one that ended ready on its connection, are not counted ({longest})")
+    code = (pathlib.Path(__file__).resolve().parent / "rolls.py").read_text()
+    holds("RefusedSince" in code.split("MOVES_WITHIN = 6 + 1")[0][-1400:] and "RefusedSince" in (
+        pathlib.Path(__file__).resolve().parents[2] / "crates/member/src/member/refused.rs").read_text(), True,
+        "MOVES_WITHIN's comment says where a refused spell's own time comes from in the product, and what the bound is counted from")
+
+
 def self_test(holds):
     the_words_a_standby_says_are_the_list(holds)
     the_ha_upgrade_runs_rolls_are_each_steered_watched_and_judged(holds)
@@ -1152,3 +1464,9 @@ def self_test(holds):
     a_roll_keeps_its_restarted_containers_logs_and_says_the_database_pods_replaced(holds)
     the_published_releases_restarts_are_allowed_by_name_and_no_others(holds)
     the_published_lakes_end_on_its_streams_broker_is_allowed_by_name(holds)
+    the_second_upgrades_first_look_allows_nobody_for_the_stores_named(holds)
+    the_second_upgrade_allows_a_moved_stores_published_copy_its_crash_loop_and_no_other(holds)
+    a_standing_copys_wait_starts_at_its_last_stretch_not_ready_before_the_first_look(holds)
+    a_look_at_a_held_stores_lease_that_was_not_answered_is_no_answer(holds)
+    a_held_stores_copy_that_turns_not_ready_beside_nobody_is_held_to_its_words(holds)
+    a_held_stores_time_from_first_ready_to_its_take_and_the_longest_refused_spell_are_printed(holds)

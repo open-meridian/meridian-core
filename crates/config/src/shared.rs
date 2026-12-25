@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::store::*;
+use meridian_changes::owner_map::{Asked, Page, Position};
 use meridian_domain::v1::DatasetEntitlement;
 use meridian_domain::v1::VenueCatalogue;
 use meridian_domain::v1::{
@@ -196,6 +197,18 @@ impl Store for Shared {
         group_id: &str,
     ) -> Result<Vec<crate::groups::GroupChangeRecord>> {
         self.inner.group_changes(group, group_id)
+    }
+
+    /// Straight through, never of the shared snapshot: what an asker may see
+    /// is read with the map.
+    fn owner_map(
+        &self,
+        whose: crate::owner_map::Whose<'_>,
+        after: Option<Position>,
+        within: Duration,
+        asks: &dyn Fn(&Snapshot) -> std::result::Result<Asked, String>,
+    ) -> std::result::Result<Page, String> {
+        self.inner.owner_map(whose, after, within, asks)
     }
 
     fn access_changes(&self, access_group_id: &str) -> Result<Vec<AccessChangeRecord>> {

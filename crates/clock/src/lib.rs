@@ -23,6 +23,12 @@ pub async fn wait(for_: std::time::Duration) {
     tokio::time::sleep(for_).await;
 }
 
+/// Wait `for_` on a thread of the caller's own, one no runtime runs tasks
+/// on: the thread is held for all of it. A task takes [`wait`].
+pub fn wait_on_own_thread(for_: std::time::Duration) {
+    std::thread::sleep(for_);
+}
+
 /// Now on the runtime's timer: a moment to measure what passes from, never
 /// a time of day. A test's paused time moves it.
 pub fn moment() -> tokio::time::Instant {

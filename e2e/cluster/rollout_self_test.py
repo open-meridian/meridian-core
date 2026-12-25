@@ -10,7 +10,9 @@ import re
 import sqlite3
 import sys
 
+import moved_self_test
 import rolls_self_test
+import rolls_times_self_test
 
 from rollout import *  # noqa: F401,F403  (the helpers under test, by the names rollout.py gives them)
 
@@ -1341,6 +1343,8 @@ def self_test():
     across_the_grammar_each_unready_pod_is_held_to_a_named_reason(holds)
     a_restarted_containers_last_words_are_read_at_the_check(holds)
     rolls_self_test.self_test(holds)
+    rolls_times_self_test.self_test(holds)
+    moved_self_test.self_test(holds)
     for line in failed:
         print(f"rollout self-test: {line}", file=sys.stderr)
     if not failed:

@@ -38,7 +38,8 @@ SQL_CALL = re.compile(r"\b(?:batch_execute|execute|query|query_one|query_opt|que
 DOLLAR = re.compile(r"\$\w*\$")
 # What may not run while a transaction holds its connection: a timer, the
 # bus, an HTTP client, by the path the code names.
-HELD = ("std::thread::sleep", "tokio::time::", "meridian_bus::", "async_nats::", "reqwest::", "hyper::")
+HELD = ("std::thread::sleep", "meridian_clock::wait_on_own_thread", "tokio::time::", "meridian_bus::", "async_nats::",
+        "reqwest::", "hyper::")
 # A bus reached through a value (`bus.call(..)`, `self.bus.publish(..)`).
 BUS_VALUE = re.compile(r"\bbus\s*\.\s*\w+\s*\(")
 # The helper's calls, and a captured store's own `write_named` over it,

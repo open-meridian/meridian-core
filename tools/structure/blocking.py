@@ -11,7 +11,7 @@ from pathlib import Path
 
 from .rust import shipped_files, sites
 
-SITES = ("std::thread::sleep", "tokio::task::block_in_place")
+SITES = ("std::thread::sleep", "meridian_clock::wait_on_own_thread", "tokio::task::block_in_place")
 HEADER = ("# S13: each store crate file's blocking calls, thread::sleep and block_in_place "
           "(tools/code_structure.py blocking).\n# Lowered as each moves; never raised, and a file "
           "not listed has none (CLAUDE.md, \"Code structure\").\n")

@@ -585,9 +585,9 @@ def took_over_record(component, epoch):
 
 def took_over_records(component, above, upto):
     """The store's takeovers recorded above one epoch, up to another:
-    `{epoch: "member|why"}`, only the epochs it recorded one at."""
+    `{epoch: "member|why|at_ns"}`, only the epochs it recorded one at."""
     table = {"bor": "book", "conductor": "config"}.get(component, component)
-    said = psql(f"select coalesce(string_agg(epoch || '=' || member || '|' || why, E'\\n' order by epoch), '') "
+    said = psql(f"select coalesce(string_agg(epoch || '=' || member || '|' || why || '|' || at_ns, E'\\n' order by epoch), '') "
                 f"from {table}_writer_took_over where epoch > {int(above)} and epoch <= {int(upto)}")
     return {int(epoch): record for epoch, _, record in (row.partition("=") for row in filter(None, said.split("\n")))}
 
@@ -9234,7 +9234,7 @@ def rolled_back_as_ruled(s, what, moved, seconds=600, excused=(), across=False):
     the rolled-back release's and refused by the upgraded broker, by what
     it said; nothing is restarted."""
     state, left, said = rollout.rollback_settled(NAMESPACE, RELEASE, sorted(moved), IMAGE, seconds,
-                                                 excused=list(excused), across=across)
+                                                 excused=list(excused), across=across, leased=ROLLS.stepping * across)
     but = f", but {', '.join(excused)}, not waited for" if excused else ""
     for pod, lines in sorted(said.items()):
         print("\n".join(f"    | {pod}: {line[:300]}" for line in lines.splitlines()[-12:]), flush=True)
@@ -9803,11 +9803,11 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, b
     Held then: the rollback applies; the database's set and the broker's
     roll out; every Deployment is rolled out or each of its pods that is
     not ready is held to its reason by what it said (rolled_back_as_ruled);
-    nothing is restarted; and nothing is lost -- each lease where it was,
-    the floor, the stream holding to the mark what its age limit owes,
-    never made again, a backup taken. Not asked: a write acknowledged, the
-    stream appended to, the session read, the conductor's user. Everything
-    after the second upgrade is asserted whole."""
+    nothing is restarted; and nothing is lost -- each lease where it was (a
+    moved store's nobody's: moved.lease_free), the floor, the stream holding
+    to the mark what its age limit owes, never made again, a backup taken.
+    Not asked: a write acknowledged, the stream appended to, the session
+    read, the conductor's user. After the second upgrade, all asserted whole."""
     print("U: rolled back to the published chart, written to, and upgraded again", flush=True)
     moved = moved_by_the_upgrade(s, schemas)
     if moved is None:
@@ -9866,33 +9866,33 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, b
         not_settled(s, "the rollback")
         ROLLS.end(s, "the rollback", across=across, but=held, broker=not one_way)
         raise SystemExit("the deployment did not settle after the rollback")
-    # Across the grammar change each store's kept writer is refused by the
-    # rolled-back broker and steps down, and a published standby takes its
-    # Lease: waited for inside the bound the rollout has, never past it
-    # (rolls.py; the decisions log, 2026-12-23).
-    waited = time.time()
+    # Across the grammar change each store's kept writer is refused and steps
+    # down, and a published standby takes its Lease -- nobody a moved store's
+    # (`free`; moved.py): waited for inside the rollout's one bound (rolls.py).
+    waited, free, recorded = time.time(), rollout.ruled_moved.held_to_nobody(leases, ROLLS.stepping, across), {}
     if across:
-        passed = happens(lambda: not ROLLS.seats(held), 600, every=5)
+        passed = happens(lambda: not ROLLS.seats(held) and not ROLLS.held(free), 600, every=5)
         s.check(passed, "rolled back, across the bus's grammar change: within the rollout's bound each leased "
-                "store's kept writer left its seat, a pod of the published release holding its Lease, ready"
-                + ("" if passed else f" ({'; '.join(ROLLS.seats(held))})"))
+                "store's kept writer left its seat, a pod of the published release holding its Lease, ready, and "
+                f"nobody a moved store's ({', '.join(free) or 'none moved'})" + ("" if passed else " ("
+                + "; ".join(ROLLS.seats(held) + ROLLS.held(free)) + ")"))
     rolled_back_as_ruled(s, "the rollback", moved, seconds=max(5, 600 - round(time.time() - waited)),
                          excused=[broker_set()] if one_way else (), across=across)
     for workload, (was, at) in sorted(leases.items()):
-        # The rollback rolls the database's set too: the holder raises its
-        # epoch on each new timeline, and that is no takeover
-        # (rollout.lease_kept; PR CI 49038371918, 49038635563).
-        # Across the grammar change no copy answers a probe's request (the
-        # upgraded copies are not heard at the rolled-back broker): the
-        # epoch is the newest the store recorded a takeover at, and every
-        # takeover it recorded since is held to the same rule.
-        raised = took_over_records(workload, at, 2 ** 62) if across else None
-        now = (holder(workload), max([at, *raised]) if across else epoch_now(workload))
+        # The rollback rolls the database's set too: the holder raises its epoch
+        # on each new timeline, no takeover (rollout.lease_kept; PR CI 49038371918,
+        # 49038635563). Across the grammar change no copy answers a probe's
+        # request: the epoch is the newest the store recorded a takeover at.
+        raised = recorded.setdefault(workload, took_over_records(workload, at, 2 ** 62)) if across else None
+        now = (ROLLS.holder(workload) if workload in free else holder(workload), max([at, *raised]) if across else epoch_now(workload))
         raised = took_over_records(workload, at, now[1]) if raised is None else raised
-        lost = rollout.lease_kept((was, at), now, raised)
-        s.check(not lost, f"rolled back: the {workload}'s lease held by the same upgraded copy, its epoch raised "
-                f"only by it on a new database timeline, the copy made on the rolled-back release refused "
-                f"({was or 'no holder'} at {at} before; {now[0] or 'no holder'} at {now[1]} now"
+        lost = (rollout.ruled_moved.lease_free(workload, was, now[0], raised, ROLLS.watch.roll, IMAGE, FULL)
+                if workload in free else rollout.lease_kept((was, at), now, raised))
+        s.check(not lost, f"rolled back: the {workload}'s lease " + (
+            "held by nobody, no take seen but a kept copy's before the broker's last server was rolled back, each raise "
+            "such a take's or its first writer's on a new database timeline" if workload in free else "held by the same upgraded copy, its epoch raised "
+            "only by it on a new database timeline, the copy made on the rolled-back release refused")
+                + f" ({was or 'no holder'} at {at} before; {'no answered look' if now[0] is None else now[0] or 'no holder'} at {now[1]} now"
                 f"{', as its store recorded it' if across else ''}"
                 + (f", {len(raised)} raise(s) on a new timeline" if raised and not lost else "")
                 + (f"; {'; '.join(lost[:3])}" if lost else "") + ")")
@@ -9991,7 +9991,7 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, b
     began = time.time()
     repository, _, tag = IMAGE.rpartition(":")
     images_on_every_node(s, "before the second upgrade")
-    ROLLS.begin(s, "the second upgrade")
+    ROLLS.begin(s, "the second upgrade", nobody=rollout.ruled_moved.none_raised_since(s, free, leases, recorded, took_over_records), again=lambda: rollout.ruled_moved.none_raised_since(s, free, leases, recorded, took_over_records, "after the second upgrade's first look"), ahead=[rollout.RULED_AHEAD[store] for store in moved])
     with HookLog("preflight") as preflight:
         upgraded = upgrade(f"image.repository={repository}", f"image.tag={tag}",
                            f"database.brought.patroniImage={POSTGRES_IMAGE}")

@@ -945,6 +945,13 @@ pub struct Refusals {
 /// correlation, request-reply -- is backend-independent, so a second backend
 /// implements transport and inherits the rest.
 pub trait Backend: Send + Sync {
+    /// The bytes one message may be at most: an answer that grows with a
+    /// deployment's data is paged to it. The broker's own default, 1 MiB,
+    /// where the backend knows of no other.
+    fn payload_most(&self) -> usize {
+        1024 * 1024
+    }
+
     /// Deliver to every matching subscriber. Returns the topic sequence.
     ///
     /// Never blocks on a slow subscriber: a full queue drops the message for

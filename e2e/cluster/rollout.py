@@ -38,7 +38,8 @@ import subprocess
 import sys
 import time
 
-from rolls import REFUSED_BY_THE_BROKER, STEPPED_DOWN
+import moved as ruled_moved
+from rolls import REFUSED_BY_THE_BROKER, SCHEMA_AHEAD, STEPPED_DOWN
 
 
 def unfinished(deployments, statefulsets):
@@ -111,8 +112,6 @@ READER = "-reader"
 # access records from the conductor (PR CI 49017863672, the single-copy
 # upgrade: "no handler is serving platform.config.query.read-access-records").
 WAITS_ON = {"conductor": ("dashboard",)}
-# What a component says as it refuses a schema ahead of it.
-SCHEMA_AHEAD = "newer than this binary understands"
 # What a member told no generation floor says while the ownership record
 # names no raise for the control database's identity
 # (crates/member/src/floor.rs, WAITS_FOR_THE_RAISE): it takes no seat, and
@@ -185,6 +184,9 @@ def refused_on_its_connection(lines):
     return any(BROKER_REFUSED in line for line in lines[last + 1:])
 
 
+# How many lines of a kept copy's present connection are kept (rollback_read):
+# a refused copy says its refusal within a second of each connection.
+KEPT_LINES = 200
 # The second reason, as the arms say it.
 REFUSED_BY_THE_UPGRADED_BROKER = "refused by the upgraded broker before its server was rolled back"
 
@@ -448,7 +450,7 @@ def not_taken_over(wrote, now, upgraded):
 
 
 def refused_as_ruled(moved, deployments, statefulsets, pods, ours, said, ruled=None, across=False,
-                     unraised=()):
+                     unraised=(), leased=()):
     """Why a release rolled back across the migrations of `moved` (stores,
     each in the ruled map, RULED_AHEAD unless `ruled`) is not in the state
     ruled for it; nothing when it is. From its Deployments, StatefulSets and
@@ -494,11 +496,23 @@ def refused_as_ruled(moved, deployments, statefulsets, pods, ours, said, ruled=N
     log, 2026-12-23, "third round") -- Running, restarted exactly once,
     ended with STEPPED_DOWN and saying REFUSED_BY_THE_BROKER before it
     did. It is a standby its server refuses until its Deployment removes
-    it."""
+    it.
+
+    `across`, a moved store whose component is in `leased` (those that
+    hold a Lease) serves nothing (moved.py; the decisions log, 2026-12-25):
+    its kept copies, its readers' and the kept copy of a workload that
+    waits on it are held to the broker's refusal, each by its own words
+    (`moved.kept_as_ruled`, `moved.refused_not_waiting`). Not `across`, and
+    for a store that did not move, nothing here changes."""
     ruled = RULED_AHEAD if ruled is None else ruled
     if not_ruled(moved, ruled):
         raise ValueError(f"a rollback across a migration of {', '.join(not_ruled(moved, ruled))} is not ruled")
     excused = {ruled[store] for store in moved}
+    silent = excused & set(leased) if across else set()
+
+    def now_said(who):
+        lines = said.get(who, "").rpartition(ruled_moved.AGAIN)[2].splitlines()
+        return lines[max((at for at, line in enumerate(lines) if DISCONNECTED in line), default=-1) + 1:]
 
     def component(item):
         return item["metadata"].get("labels", {}).get("meridian.dev/component")
@@ -516,11 +530,15 @@ def refused_as_ruled(moved, deployments, statefulsets, pods, ours, said, ruled=N
                  if "terminated" in (c.get(state) or {})], sum(c.get("restartCount", 0) for c in containers))
 
     def held_to_a_reason(own, waits):
+        # A kept copy that waits on a store serving nothing is held to its
+        # own words, ready or not (moved.py).
+        kept = [p for p in live(component(own)) if on_ours(p) and set(waits) & silent]
+        faults, stepped = [why for p in kept for why in ruled_moved.refused_not_waiting(
+            p["metadata"]["name"], p.get("status", {}).get("phase"), *ended(p)[::-1], now_said(p["metadata"]["name"]))], []
         still = unfinished([own], [])
-        unready = [p for p in live(component(own)) if not pod_ready(p)]
+        unready = [p for p in live(component(own)) if not pod_ready(p) and p not in kept]
         if not still or not unready:
-            return still
-        faults, stepped = [], []
+            return faults if kept else still
         for pod in unready:
             who, (exits, restarts) = pod["metadata"]["name"], ended(pod)
             if (on_ours(pod) and not waits and not stepped and pod.get("status", {}).get("phase") == "Running"
@@ -566,6 +584,11 @@ def refused_as_ruled(moved, deployments, statefulsets, pods, ours, said, ruled=N
                      for p in kept if ended(p)[1]]
             if status.get("readyReplicas", 0):
                 left.append(f"{name}: {status['readyReplicas']} ready; none wanted while it waits for the raise")
+        elif workload.removesuffix(READER) in silent:
+            left += ruled_moved.kept_as_ruled(name, [
+                (p["metadata"]["name"], pod_ready(p), p.get("status", {}).get("phase"), ended(p)[1], ended(p)[0],
+                 said.get(p["metadata"]["name"], "").rpartition(ruled_moved.AGAIN)[0], now_said(p["metadata"]["name"]))
+                for p in kept], leased=workload in silent)
         elif status.get("readyReplicas", 0) != kept_wanted or not all(pod_ready(p) for p in kept):
             left.append(f"{name}: {status.get('readyReplicas', 0)} ready; {kept_wanted} wanted, each copy still on "
                         f"the upgraded release and no other")
@@ -613,8 +636,8 @@ def refused_as_ruled(moved, deployments, statefulsets, pods, ours, said, ruled=N
 
 
 # What a writer's takeover record says where it raised its epoch on a new
-# database timeline (crates/changes/src/timeline.rs, DATABASE_TIMELINE).
-ON_A_NEW_TIMELINE = "the writer's database is on a new timeline"
+# database timeline (moved.py; crates/changes/src/timeline.rs).
+ON_A_NEW_TIMELINE = ruled_moved.ON_A_NEW_TIMELINE
 
 
 def lease_kept(before, now, raised):
@@ -650,7 +673,7 @@ def lease_kept(before, now, raised):
     if epoch > at and epoch not in raised:
         left.append(f"answers at epoch {epoch}, which no takeover recorded; by {was}, {ON_A_NEW_TIMELINE}, wanted")
     for each in sorted(raised):
-        member, _, why = (raised[each] or "").partition("|")
+        member, why = ((raised[each] or "").split("|") + [""])[:2]
         if member != was or why != ON_A_NEW_TIMELINE:
             left.append(f"epoch {each} raised by {member or 'no member recorded'}, {why or 'no cause recorded'}; "
                         f"by {was}, {ON_A_NEW_TIMELINE}, wanted")
@@ -671,7 +694,8 @@ def excusing(statefulsets, excused):
     return [item for item in statefulsets if item["metadata"]["name"] not in excused]
 
 
-def rollback_read(namespace, release, moved, ours, excused=(), unraised=(), run=subprocess.run, across=False):
+def rollback_read(namespace, release, moved, ours, excused=(), unraised=(), run=subprocess.run, across=False,
+                  leased=()):
     """A rolled-back release as its cluster holds it now: what of it has not
     rolled out (`unfinished`), why it is not refused as ruled across the
     migrations of `moved` (`refused_as_ruled`), and what each pod of a moved
@@ -699,11 +723,25 @@ def rollback_read(namespace, release, moved, ours, excused=(), unraised=(), run=
              for kind in ("deployments", "statefulsets", "pods")}
     workloads = {RULED_AHEAD[store] for store in moved if store in RULED_AHEAD}
     waiting = set(held_back(moved)) - workloads
+    silent = {w + suffix for w in workloads & set(leased) for suffix in ("", READER)} if across else set()
+    refused = {waits for w in silent for waits in WAITS_ON.get(w, ())}
     workloads |= {workload + READER for workload in workloads}
     said = {}
+
+    def logs(name, *which):
+        return run(["kubectl", "--namespace", namespace, "logs", name, "--all-containers", *which],
+                   capture_output=True, text=True, errors="replace").stdout
     for pod in items["pods"]:
         workload = pod["metadata"].get("labels", {}).get("meridian.dev/component")
-        if (workload in workloads and ours not in [c.get("image") for c in pod.get("spec", {}).get("containers", [])]
+        if (workload in silent | refused and not pod["metadata"].get("deletionTimestamp")
+                and ours in [c.get("image") for c in pod.get("spec", {}).get("containers", [])]):
+            # A kept copy the rolled-back broker refuses: what it said before
+            # it last ended, and this run of it from its last connection on.
+            name, lines = pod["metadata"]["name"], logs(pod["metadata"]["name"]).splitlines()
+            since = max((at for at, line in enumerate(lines) if DISCONNECTED in line), default=-1)
+            said[name] = "\n".join([logs(name, "--previous", "--tail=40"), ruled_moved.AGAIN,
+                                    *lines[max(since, 0):][:KEPT_LINES]])
+        elif (workload in workloads and ours not in [c.get("image") for c in pod.get("spec", {}).get("containers", [])]
                 or workload in waiting):
             name = pod["metadata"]["name"]
             said[name] = "".join(run(
@@ -727,7 +765,7 @@ def rollback_read(namespace, release, moved, ours, excused=(), unraised=(), run=
     statefulsets = excusing(items["statefulsets"], excused)
     return (unfinished(items["deployments"], statefulsets),
             refused_as_ruled(moved, items["deployments"], statefulsets, items["pods"], ours, said, across=across,
-                             unraised=unraised),
+                             unraised=unraised, leased=leased),
             said)
 
 
@@ -1094,7 +1132,7 @@ def floor_asked(namespace, full, write=False, run=subprocess.run):
 
 
 def rollback_settled(namespace, release, moved, ours, seconds, every=5, read=rollback_read, sleep=time.sleep,
-                     excused=(), across=False, unraised=()):
+                     excused=(), across=False, unraised=(), leased=()):
     """A rollback waited for, within `seconds`, until every workload of the
     release has rolled out or, across the migrations of `moved`, it is
     refused as ruled; read once where `seconds` is 0. The StatefulSets
@@ -1109,7 +1147,8 @@ def rollback_settled(namespace, release, moved, ours, seconds, every=5, read=rol
             sleep(every)
         try:
             whole, ruled, said = read(namespace, release, moved, ours, excused, unraised,
-                                      **({"across": True} if across else {}))
+                                      **({"across": True} if across else {}),
+                                      **({"leased": list(leased)} if leased else {}))
         except (RuntimeError, ValueError, KeyError) as failed:
             left = [str(failed)[:200]]
             continue

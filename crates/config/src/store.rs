@@ -13,6 +13,7 @@
 
 use std::collections::BTreeMap;
 
+use meridian_changes::owner_map::{Asked, NotRead, Page, Position};
 use meridian_domain::v1::DatasetEntitlement;
 use meridian_domain::v1::VenueCatalogue;
 use meridian_domain::v1::{
@@ -857,6 +858,29 @@ pub trait Store: crate::install_jobs::InstallJobs + Send + Sync {
         author: &Author,
         at_ns: i64,
     ) -> Result<bool>;
+
+    /// The owner map from the record (M5 5.1), what changed after the
+    /// position `after` or all of it, answered or refused `within` its
+    /// bound: what `asks` makes of the configuration that says what
+    /// `whose` asker may see, read with the map on one connection and in one
+    /// snapshot, and not read where a listing's `after` is where the record
+    /// stands; an entry looked up alone is read whatever it says. A store
+    /// that keeps no record is silent: never an empty map.
+    fn owner_map(
+        &self,
+        _whose: crate::owner_map::Whose<'_>,
+        _after: Option<Position>,
+        _within: std::time::Duration,
+        asks: &dyn Fn(&Snapshot) -> std::result::Result<Asked, String>,
+    ) -> std::result::Result<Page, String> {
+        let snapshot = self
+            .snapshot_shared()
+            .map_err(|failed| crate::owner_map::unread(NotRead::Silent(failed.to_string())))?;
+        asks(&snapshot)?;
+        Err(crate::owner_map::unread(NotRead::Silent(
+            "this store keeps no ownership record".into(),
+        )))
+    }
 
     /// Every change recorded for one access group and the permissions to it,
     /// gap and rewrite records included, in the order recorded.
