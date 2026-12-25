@@ -14,7 +14,7 @@
 //!   less [`crate::constants::ANSWER_BACK`], not counted; no answer is "not
 //!   known" (5.4).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::RwLock;
 use std::time::Duration;
 
@@ -166,6 +166,10 @@ impl Token {
 pub struct Owner {
     /// Its owner segment, copied from the record: `g<n>`.
     pub segment: String,
+    /// The segment a read without the writer's own acts is addressed to, as
+    /// its entry names it: `r<n>`. Empty where none does, a refusal's facts
+    /// among them.
+    pub read_segment: String,
     pub token: Token,
     /// The map position this entry was read at.
     pub map_position: u64,
@@ -218,14 +222,13 @@ impl OwnerMap {
     /// serves the map): each corrected upward by token.
     pub fn seed(&self, entries: &[OwnerMapEntry], position: u64) {
         for entry in entries {
-            self.correct(
-                &entry.store,
-                &entry.item,
-                false,
-                &entry.owner_segment,
-                Token::new(entry.generation, entry.epoch),
-                entry.map_position.max(position),
-            );
+            let owner = Owner {
+                segment: entry.owner_segment.clone(),
+                read_segment: entry.read_segment.clone(),
+                token: Token::new(entry.generation, entry.epoch),
+                map_position: entry.map_position.max(position),
+            };
+            self.raise(&entry.store, &entry.item, false, owner);
         }
     }
 
@@ -267,15 +270,21 @@ impl OwnerMap {
         }
     }
 
-    /// The owner segments of `store`'s items: every group a read over all
-    /// owners is sent to once (5.2, "every owner").
-    pub fn owners(&self, store: &str) -> BTreeSet<String> {
+    /// The owner segments of `store`'s items, each with the read segment an
+    /// entry of it names, if any does: every group a read over all owners is
+    /// sent to once (5.2, "every owner").
+    pub fn owners(&self, store: &str) -> BTreeMap<String, String> {
         let held = self.held.read().expect("owner map poisoned");
-        held.items
-            .iter()
-            .filter(|((held_store, _), _)| held_store == store)
-            .map(|(_, owner)| owner.segment.clone())
-            .collect()
+        let mut owners: BTreeMap<String, String> = BTreeMap::new();
+        for ((held_store, _), owner) in &held.items {
+            if held_store == store {
+                let read = owners.entry(owner.segment.clone()).or_default();
+                if read.is_empty() {
+                    read.clone_from(&owner.read_segment);
+                }
+            }
+        }
+        owners
     }
 
     /// Correct `item`'s entry from a refusal's facts or the feed: taken only
@@ -292,9 +301,21 @@ impl OwnerMap {
         token: Token,
         map_position: u64,
     ) -> Corrected {
-        if !is_owner(segment) {
+        let owner = Owner {
+            segment: segment.to_string(),
+            read_segment: String::new(),
+            token,
+            map_position,
+        };
+        self.raise(store, item, account, owner)
+    }
+
+    /// `item`'s entry made `owner`, where its token is above the one held.
+    fn raise(&self, store: &str, item: &str, account: bool, owner: Owner) -> Corrected {
+        if !is_owner(&owner.segment) {
             return Corrected::Unchanged;
         }
+        let token = owner.token;
         let mut held = self.held.write().expect("owner map poisoned");
         let key = (store.to_string(), item.to_string());
         let target = if account {
@@ -305,14 +326,7 @@ impl OwnerMap {
         if !raised(target.get(&key), token) {
             return Corrected::Unchanged;
         }
-        target.insert(
-            key,
-            Owner {
-                segment: segment.to_string(),
-                token,
-                map_position,
-            },
-        );
+        target.insert(key, owner);
         let ahead = held
             .read
             .is_some_and(|read| token.generation > read.generation);
@@ -436,16 +450,13 @@ pub fn row(topic: &str) -> Option<Row> {
 }
 
 /// The segment a row answered by `answerer` addresses, for an item whose
-/// map entry names `owner`: the entry's own for a writer, its group's
-/// readers for a read.
-// INTERIM(v32): the asker reads `r<n>` off the entry's `g<n>`, where M5 4.2 says an asker never parses a segment; until the map carries a read segment beside the writer's (part 2a's question 2)
+/// map entry names `owner`, copied and never derived (4.2): for a read, the
+/// entry's read segment where it names one that can stand; its owner segment
+/// otherwise, since the writer serves reads too (5.1).
 pub fn addressed(answerer: Answerer, owner: &Owner) -> String {
     match answerer {
-        Answerer::Writer => owner.segment.clone(),
-        Answerer::Readers => match owner.segment.strip_prefix('g') {
-            Some(group) if group.bytes().all(|b| b.is_ascii_digit()) => format!("r{group}"),
-            _ => owner.segment.clone(),
-        },
+        Answerer::Readers if is_owner(&owner.read_segment) => owner.read_segment.clone(),
+        Answerer::Readers | Answerer::Writer => owner.segment.clone(),
         Answerer::Any => ANY.to_string(),
     }
 }
@@ -491,12 +502,13 @@ pub fn every_owner(map: &OwnerMap, row: &Row) -> Vec<Address> {
         return vec![Address::any()];
     }
     owners
-        .iter()
-        .map(|segment| Address {
+        .into_iter()
+        .map(|(segment, read_segment)| Address {
             owner: addressed(
                 row.answerer,
                 &Owner {
-                    segment: segment.clone(),
+                    segment,
+                    read_segment,
                     token: Token::default(),
                     map_position: 0,
                 },
@@ -616,14 +628,9 @@ impl Retry {
                         // naming another segment is a reader naming its
                         // writer, followed the same.
                         map.correct(row.store, item, account, &segment, token, position);
-                        let owner = Owner {
-                            segment,
-                            token,
-                            map_position: position,
-                        };
                         return Next::Send(Address {
-                            owner: owner.segment.clone(),
-                            routed: Some(owner.token.routed(item)),
+                            owner: segment,
+                            routed: Some(token.routed(item)),
                         });
                     }
                 }

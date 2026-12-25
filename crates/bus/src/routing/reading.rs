@@ -152,19 +152,24 @@ impl OwnerMap {
                 .or_default()
                 .push(&entry.item);
             let key = (entry.store.clone(), entry.item.clone());
-            let later = held
-                .items
-                .get(&key)
-                .is_none_or(|held| (token, entry.map_position) > (held.token, held.map_position));
-            if later {
-                held.items.insert(
-                    key,
-                    Owner {
-                        segment: entry.owner_segment.clone(),
-                        token,
-                        map_position: entry.map_position,
-                    },
-                );
+            let owner = Owner {
+                segment: entry.owner_segment.clone(),
+                read_segment: entry.read_segment.clone(),
+                token,
+                map_position: entry.map_position,
+            };
+            match held.items.get_mut(&key) {
+                None => {
+                    held.items.insert(key, owner);
+                }
+                Some(held) if (token, owner.map_position) > (held.token, held.map_position) => {
+                    *held = owner;
+                }
+                // Heard first of a refusal, which names no read segment.
+                Some(held) if (token, &owner.segment) == (held.token, &held.segment) => {
+                    held.read_segment = owner.read_segment;
+                }
+                Some(_) => {}
             }
         }
         held.items.retain(|(store, item), _| {

@@ -259,6 +259,24 @@ async fn a_listing_takes_a_higher_token_or_an_equal_one_at_a_later_position() {
     assert_eq!(map.item("lake", "a").unwrap().map_position, 6);
 }
 
+/// An entry's read segment is kept as listed, and given to one a refusal
+/// corrected first, at the refusal's own later position.
+#[tokio::test]
+async fn a_listing_keeps_each_entrys_read_segment() {
+    let (reader, map, conductor) = having_read().await;
+    map.correct("lake", "a", false, "g2", Token::new(1, 9), 40);
+    let mut listed = page(9, 1, &[("a", "g2", 9, 8), ("b", "g2", 9, 8)], &SHAPES);
+    for entry in &mut listed.entries {
+        entry.read_segment = "readers-2".into();
+    }
+    conductor.says(listed);
+    reader.read().await.unwrap();
+    for item in ["a", "b"] {
+        assert_eq!(map.item("lake", item).unwrap().read_segment, "readers-2");
+    }
+    assert_eq!(map.item("lake", "a").unwrap().map_position, 40);
+}
+
 #[tokio::test]
 async fn another_generation_replaces_the_map_whole_its_accounts_too() {
     let (reader, map, conductor) = having_read().await;

@@ -6,6 +6,7 @@ fn entry(store: &str, item: &str, segment: &str, generation: u32, epoch: u64) ->
         store: store.into(),
         item: item.into(),
         owner_segment: segment.into(),
+        read_segment: segment.replacen('g', "r", 1),
         generation,
         epoch,
         map_position: 7,
@@ -186,6 +187,7 @@ fn a_one_item_request_is_addressed_to_its_owner_with_its_token_and_a_miss_to_any
         "ACC-1",
         Owner {
             segment: "g2".into(),
+            read_segment: String::new(),
             token: Token::new(1, 8),
             map_position: 7,
         },
@@ -207,6 +209,52 @@ fn a_one_item_request_is_addressed_to_its_owner_with_its_token_and_a_miss_to_any
     // A row answered by any member: `any` whatever the map holds.
     let none = row_of("platform.book.command.accept-execution");
     assert_eq!(address(&map, &none, "ACC-1", true), Address::any());
+}
+
+/// The read segment is the entry's own words, never made of the owner
+/// segment; and where it names none that can stand, the owner segment is
+/// addressed (M5 5.1).
+#[test]
+fn a_read_is_addressed_by_its_entrys_read_segment_and_without_one_by_its_owner() {
+    let map = OwnerMap::new();
+    let named = |item: &str, segment: &str, epoch, read: &str| OwnerMapEntry {
+        read_segment: read.into(),
+        ..entry("lake", item, segment, 1, epoch)
+    };
+    let every = row_of("platform.lake.query.list-prices");
+    let read = Row {
+        key: Key::Control,
+        ..every
+    };
+    let write = Row {
+        answerer: Answerer::Writer,
+        ..read
+    };
+    let to = |row: &Row| address(&map, row, "control", false).owner;
+    for (epoch, said, addressed) in [
+        (3, "readers-7", "readers-7"),
+        (4, "", "g1"),
+        (5, "R.1", "g1"),
+    ] {
+        map.seed(&[named("control", "g1", epoch, said)], 7);
+        assert_eq!(to(&read), addressed, "{said:?}");
+        assert_eq!(to(&write), "g1");
+    }
+    // A refusal's facts name no read segment: the writer serves reads too.
+    map.seed(&[named("control", "g1", 6, "readers-7")], 7);
+    map.correct("lake", "control", false, "g2", Token::new(1, 7), 9);
+    assert_eq!(to(&read), "g2");
+    // Over every owner, a group's is the one any entry of it names.
+    let mut group: Vec<OwnerMapEntry> = (0..20)
+        .map(|at| named(&format!("a-{at}"), "g1", 1, ""))
+        .collect();
+    group[7].read_segment = "readers-7".into();
+    map.seed(&group, 7);
+    let sent: Vec<String> = every_owner(&map, &every)
+        .into_iter()
+        .map(|address| address.owner)
+        .collect();
+    assert_eq!(sent, ["readers-7", "g2"]);
 }
 
 #[test]

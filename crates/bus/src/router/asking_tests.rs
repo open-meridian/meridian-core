@@ -107,6 +107,7 @@ fn entry(store: &str, item: &str, segment: &str, epoch: u64) -> OwnerMapEntry {
         store: store.into(),
         item: item.into(),
         owner_segment: segment.into(),
+        read_segment: segment.replacen('g', "r", 1),
         generation: 1,
         epoch,
         map_position: 3,
@@ -312,6 +313,7 @@ async fn a_lower_owner_named_for_an_account_is_not_followed() {
         "ACC-1",
         crate::routing::Owner {
             segment: "g2".into(),
+            read_segment: String::new(),
             token: Token::new(1, 9),
             map_position: 3,
         },
@@ -493,6 +495,7 @@ async fn with_one_writer_group_nothing_is_ever_answered_not_the_owner() {
             "ACC-1",
             crate::routing::Owner {
                 segment: "g0".into(),
+                read_segment: String::new(),
                 token: Token::new(1, 1),
                 map_position: 3,
             },
