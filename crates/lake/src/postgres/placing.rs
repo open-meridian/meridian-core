@@ -170,7 +170,7 @@ impl PostgresStore {
         for dataset in datasets {
             self.writes_reach(dataset)?;
         }
-        self.finish_owed_splits(datasets);
+        self.finish_owed_splits(conn, datasets);
         for dataset in datasets {
             if self
                 .placed

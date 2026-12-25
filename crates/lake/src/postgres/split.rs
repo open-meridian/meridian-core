@@ -9,10 +9,12 @@
 //! - **Before the store's split** the range's row is read
 //!   ([`PostgresStore::split_read`]): a range the record does not place
 //!   here is not split.
-//! - **Between the two** -- its writer stopped, the record silent, the row
-//!   under a move -- the split is *owed*: the next write to the range's
-//!   dataset, its next split or the next take of the seat makes it, the row
-//!   read afresh each time. None of those fails for it. Until then a child
+//! - **Between the two** -- its writer stopped, the store's commit not
+//!   answered, the record silent, the row under a move -- the split is
+//!   *owed*: the next write to the range's dataset, its next split or the
+//!   next take of the seat makes it, the store asked whether it has the
+//!   split and the row read afresh each time. None of those fails for it.
+//!   Until then a child
 //!   is written on as its parent was
 //!   ([`PostgresStore::learn_from_record`]), and neither moves nor splits.
 
@@ -124,7 +126,7 @@ impl PostgresStore {
             return Ok(None);
         };
         let dataset = crate::range::dataset_of(partition);
-        self.finish_owed_splits(&[dataset]);
+        self.finish_owed_splits(&mut self.conn()?, &[dataset]);
         let unread = |words: String| {
             StoreError::Unavailable(format!(
                 "{partition} is not split: the control database's row of it cannot be read \
@@ -210,27 +212,56 @@ impl PostgresStore {
         }
     }
 
+    /// `parent`'s split whose commit here was not answered, owed as one that
+    /// landed is: whether it did is read before the record is written
+    /// ([`Self::split_here`]).
+    pub(super) fn split_unanswered(&self, parent: &str, why: &StoreError) {
+        self.owed_splits.owe(parent, false, &why.to_string());
+    }
+
+    /// Which of `ranges` this database holds split; refused while another
+    /// session holds one of their rows, as a split does whose commit is
+    /// under way, its connection lost.
+    fn split_here(
+        &self,
+        conn: &mut Connection,
+        ranges: &[String],
+    ) -> std::result::Result<BTreeSet<String>, postgres::Error> {
+        let held = conn.query(
+            "SELECT dataset, closed_at IS NOT NULL FROM lake_partition
+              WHERE dataset = ANY($1) FOR KEY SHARE NOWAIT",
+            &[&ranges],
+        )?;
+        Ok(held
+            .iter()
+            .filter(|row| row.get(1))
+            .map(|row| row.get(0))
+            .collect())
+    }
+
     /// Each split owed of a range of `datasets`, due again, made in the
-    /// record under this writer's seat; one not made stays owed, and its
-    /// caller goes on.
-    pub(super) fn finish_owed_splits(&self, datasets: &[&str]) {
+    /// record under this writer's seat, where this database, asked on
+    /// `conn`, holds it; one it does not is owed no more. One not made stays
+    /// owed, and its caller goes on.
+    pub(super) fn finish_owed_splits(&self, conn: &mut Connection, datasets: &[&str]) {
         // Within the write's own deadline ([`within_the_write`]).
         if self.owed_splits.held().is_empty() || meridian_changes::moves::hold_now().is_zero() {
             return;
         }
+        let now = meridian_changes::now_ns();
+        let next = now + TRIED_AGAIN_AFTER_NS;
         let due: Vec<String> = {
             let mut owed = self.owed_splits.held();
-            let now = meridian_changes::now_ns();
             // Each taken by one write alone: those beside it go on. One due
             // later than it could have been put off to was so before the
             // clock went back, and is due.
             owed.iter_mut()
                 .filter(|(parent, at)| {
-                    (**at <= now || **at > now + TRIED_AGAIN_AFTER_NS)
+                    (**at <= now || **at > next)
                         && datasets.contains(&crate::range::dataset_of(parent))
                 })
                 .map(|(parent, at)| {
-                    *at = now + TRIED_AGAIN_AFTER_NS;
+                    *at = next;
                     parent.clone()
                 })
                 .collect()
@@ -241,8 +272,23 @@ impl PostgresStore {
         let Some(placing) = self.placing.get() else {
             return;
         };
+        let split = match self.split_here(conn, &due) {
+            Ok(split) => split,
+            Err(failed) => {
+                tracing::debug!(?due, %failed, "splits owed still: not read here");
+                return;
+            }
+        };
+        let (made, never): (Vec<_>, Vec<_>) = due.into_iter().partition(|at| split.contains(at));
+        for parent in never {
+            tracing::info!(range = parent, "a range's split was not made: none is owed");
+            // But one owed again since it was read.
+            self.owed_splits
+                .held()
+                .retain(|owed, at| *owed != parent || *at != next);
+        }
         if let Some(by) = (placing.seated)() {
-            self.finish(placing, due, &by);
+            self.finish(placing, made, &by);
         }
     }
 

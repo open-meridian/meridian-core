@@ -933,14 +933,7 @@ fn a_range_whose_split_was_lost_is_held_with_both_its_halves_in_another_group() 
     for half in &lake.halves() {
         lake.moved(half);
     }
-    let mut restored = postgres::Client::connect(&lake.url, postgres::NoTls).unwrap();
-    for sql in [
-        "DELETE FROM lake_partition WHERE parent = $1",
-        "UPDATE lake_partition SET closed_at = NULL WHERE dataset = $1",
-        "DELETE FROM lake_control_change WHERE $1 <> ''",
-    ] {
-        restored.execute(sql, &[&lake.dataset]).unwrap();
-    }
+    split_undone(&mut client_of(&lake.url), &lake.dataset);
     let stood = range_row(&lake.url, &lake.dataset);
     let next = lake.one_more_of_group_0();
     wired(&next, opener(&lake.record), &Held::default());
@@ -961,4 +954,105 @@ fn a_range_whose_split_was_lost_is_held_with_both_its_halves_in_another_group() 
         assert_eq!(range_row(&lake.url, &lake.dataset), stood, "{refused}");
     }
     assert_eq!(names(&lake.record, &lake.dataset), lake.halves());
+}
+
+/// The dataset split and its commit's answer lost: refused, to be asked
+/// again, with the split in the store and not in the record.
+fn split_unanswered(lake: &Lake) {
+    let lost = Arc::new(|_: &str| Err("the commit's answer was lost".into()));
+    points::arm("lake.split.answered", &lake.dataset, lost);
+    let split = lake.split(&lake.dataset);
+    points::disarm("lake.split.answered", &lake.dataset);
+    assert!(
+        matches!(split, Err(StoreError::Unavailable(_))),
+        "{split:?}"
+    );
+    assert_eq!(
+        names(&lake.record, &lake.dataset),
+        std::slice::from_ref(&lake.dataset)
+    );
+}
+
+/// The split of `dataset` undone in the lake's database, as a failover to a
+/// server its commit never reached leaves it.
+fn split_undone(client: &mut impl postgres::GenericClient, dataset: &str) {
+    for sql in [
+        "DELETE FROM lake_partition WHERE parent = $1",
+        "UPDATE lake_partition SET closed_at = NULL WHERE dataset = $1",
+    ] {
+        client.execute(sql, &[&dataset]).unwrap();
+    }
+}
+
+/// A split whose commit landed and whose answer was lost is owed: the next
+/// write makes it in the record, and a half moves. Before, nothing owed it
+/// until the seat was next taken, and each half's move was to be asked again.
+#[test]
+fn a_split_whose_commits_answer_was_lost_is_made_by_the_next_write() {
+    let lake = lake("unanswered");
+    split_unanswered(&lake);
+    lake.write("next");
+    assert_eq!(names(&lake.record, &lake.dataset), lake.halves());
+    lake.moved(&lake.halves()[1]);
+}
+
+/// One whose commit never landed is owed nothing: the record keeps the
+/// range's row, which is written on, and split when asked again.
+#[test]
+fn a_split_whose_commit_never_landed_is_not_made_in_the_record() {
+    let lake = lake("unlanded");
+    split_unanswered(&lake);
+    split_undone(&mut client_of(&lake.url), &lake.dataset);
+    for key in ["first", "second"] {
+        lake.write(key);
+        assert_eq!(
+            names(&lake.record, &lake.dataset),
+            std::slice::from_ref(&lake.dataset),
+            "{key}: split in the record alone"
+        );
+    }
+    lake.split(&lake.dataset).expect("split when asked again");
+    assert_eq!(names(&lake.record, &lake.dataset), lake.halves());
+}
+
+/// One whose commit is under way still, its connection lost, is owed until
+/// it ends: found not split while it holds the range's row, it is not taken
+/// as never made.
+#[test]
+fn a_split_whose_commit_is_under_way_stays_owed_until_it_lands() {
+    let lake = lake("underway");
+    split_unanswered(&lake);
+    let mut client = client_of(&lake.url);
+    client
+        .batch_execute(
+            "CREATE TABLE halves_kept AS SELECT * FROM lake_partition WHERE parent IS NOT NULL",
+        )
+        .unwrap();
+    split_undone(&mut client, &lake.dataset);
+    let mut landing = client.transaction().unwrap();
+    let locked = "SELECT 1 FROM lake_partition WHERE dataset = $1 FOR UPDATE";
+    landing.execute(locked, &[&lake.dataset]).unwrap();
+    landing
+        .execute(
+            "UPDATE lake_partition SET closed_at = head WHERE dataset = $1",
+            &[&lake.dataset],
+        )
+        .unwrap();
+    landing
+        .batch_execute("INSERT INTO lake_partition SELECT * FROM halves_kept")
+        .unwrap();
+    let row = trade(&lake.dataset, "beside", "BTC-USD", 20);
+    let beside = lake.zero.record(&lake.dataset, vec![row], 2_000);
+    assert!(beside.is_err(), "beside a split under way: {beside:?}");
+    assert_eq!(
+        names(&lake.record, &lake.dataset),
+        std::slice::from_ref(&lake.dataset),
+        "not made before it lands"
+    );
+    landing.commit().unwrap();
+    lake.written_until_recorded();
+}
+
+fn client_of(url: &str) -> postgres::Client {
+    postgres::Client::connect(url, postgres::NoTls).unwrap()
 }

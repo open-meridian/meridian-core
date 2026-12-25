@@ -4318,7 +4318,18 @@ impl Store for PostgresStore {
             &mut tx,
             &[(crate::store::CONTROL_SPLIT, split.encode_to_vec(), now_ns)],
         )?;
-        tx.commit().map_err(unavailable)?;
+        let committed = tx.commit().map_err(unavailable).and_then(|()| {
+            // What a test arms to lose this commit's answer.
+            meridian_changes::moves::points::reached("lake.split.answered", partition)
+                .map_err(StoreError::Unavailable)
+        });
+        if let Err(unanswered) = committed {
+            // Whether it was made is not known: read before the next write.
+            if recorded.is_some() {
+                self.split_unanswered(partition, &unanswered);
+            }
+            return Err(unanswered);
+        }
         // The children stay with the parent's group (section 6.1).
         self.held_as_their_parent(partition, &children, named.map(|group| group as u32));
         if let Some(read) = recorded {
