@@ -657,16 +657,23 @@ impl Store for Spread {
         let there = self
             .database(at)
             .journal_written_in(account_id, std::slice::from_ref(&held.partition))?;
-        let opened = there.iter().rev().find_map(crate::journal::moved_of);
-        if opened.is_none_or(|moved| moved.to_partition != held.partition) {
+        let opened = there.iter().rev().find_map(|entry| {
+            crate::journal::moved_of(entry).map(|moved| (moved, &entry.idempotency_key))
+        });
+        let Some((_, open)) = opened.filter(|(moved, _)| moved.to_partition == held.partition)
+        else {
             return Ok(());
-        }
+        };
         for (d, store) in self.stores.iter().enumerate() {
             if d == at as usize {
                 continue;
             }
             if let Some(partition) = store.account_row_asked(account_id)? {
-                let gone = store.forget_moved_out(account_id, &partition)?;
+                let gone = if partition == held.partition {
+                    store.forget_settled(account_id, &partition, open)?
+                } else {
+                    store.forget_moved_out(account_id, &partition)?
+                };
                 tracing::info!(
                     account_id,
                     database = d,

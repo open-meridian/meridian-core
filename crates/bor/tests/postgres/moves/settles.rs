@@ -9,7 +9,7 @@ use meridian_changes::moves::points;
 /// group 0's member: the member, the request, and the row each database
 /// holds of the account.
 struct Moving {
-    h: TwoDatabases,
+    h: Arc<TwoDatabases>,
     bus: Arc<meridian_bus::Bus>,
     spread: Arc<meridian_bor::spread::Spread>,
     asked: MoveAccountRequest,
@@ -17,7 +17,7 @@ struct Moving {
 
 impl Moving {
     async fn begun(account: &str) -> Moving {
-        let h = blocking(two_databases);
+        let h = Arc::new(blocking(two_databases));
         let (bus, spread) = member_of(&h, 0);
         let account = accounts_in(account, &partition_of(0, 1), 1, &bus, spread.as_ref())
             .await
@@ -41,6 +41,19 @@ impl Moving {
         send(&self.bus, kind, &self.asked, Some(PERSON)).await
     }
 
+    /// Asked, its source silent as it is to let go: made all the same.
+    async fn ask_not_let_go(&self) {
+        let (point, account) = ("book.account.left", &self.asked.account_id);
+        points::arm(
+            point,
+            account,
+            Arc::new(|_| Err("its source fell silent".into())),
+        );
+        let moved = self.ask().await;
+        points::disarm(point, account);
+        moved.expect("open, whatever is left where it was");
+    }
+
     fn rows(&self) -> [Option<String>; 2] {
         let row = |d| self.spread.database(d).account_row(&self.asked.account_id);
         blocking(|| [0, 1].map(|d| row(d).unwrap()))
@@ -58,10 +71,9 @@ impl Moving {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_settle_by_an_old_view_keeps_the_row_the_record_names() {
     let m = Moving::begun("ACC-SETTLE-VIEW").await;
-    m.ask().await.expect("moved there and opened");
-    let (source, target) = (m.spread.database(0).clone(), m.spread.database(1).clone());
+    m.ask_not_let_go().await;
+    let source = m.spread.database(0).clone();
     let account = m.asked.account_id.clone();
-    blocking(|| source.copy_account_from(&target, &account)).expect("the copy not let go");
     assert_eq!(m.rows(), [m.there(), m.there()]);
     source.groups().place(&m.asked.target_partition, 1, Some(0));
     m.ask().await.expect("answered as it opened");
@@ -78,15 +90,37 @@ async fn a_settle_by_an_old_view_keeps_the_row_the_record_names() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_move_opened_and_not_settled_is_answered_as_made_and_settled_when_asked_again() {
     let m = Moving::begun("ACC-SETTLE-LATER").await;
-    let (point, account) = ("book.account.left", m.asked.account_id.clone());
-    let stop = Arc::new(|_: &str| -> Result<(), String> { Err("its source fell silent".into()) });
-    points::arm(point, &account, stop);
-    let moved = m.ask().await;
-    points::disarm(point, &account);
-    moved.expect("open, whatever is left where it was");
+    m.ask_not_let_go().await;
     assert_eq!(m.rows(), [m.there(), m.there()], "not let go");
     m.ask().await.expect("answered as it opened");
     assert_eq!(m.rows(), [None, m.there()]);
+    blocking(move || drop(m));
+}
+
+/// The partition the account went to moves into the database it left, after
+/// the settle read where it is and before it lets go there: the account's
+/// row there is the partition's copy by then, and is kept and written.
+/// Before, it was deleted where it was open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_settle_keeps_the_row_its_partition_brought_back_meanwhile() {
+    let m = Moving::begun("ACC-SETTLE-BACK").await;
+    let account = m.asked.account_id.clone();
+    let (h, to) = (Arc::clone(&m.h), m.asked.target_partition.clone());
+    let point = "book.account.left";
+    let back = move |account: &str| -> Result<(), String> {
+        points::disarm(point, account);
+        let moved = || super::super::moved_in::moved_counting_opens(&h, &to, 0);
+        let (ended, _) = std::thread::scope(|scope| scope.spawn(moved).join().unwrap());
+        assert!(matches!(ended, Ended::Moved(..)), "{ended:?}");
+        Ok(())
+    };
+    points::arm(point, &account, Arc::new(back));
+    m.ask().await.expect("moved there and opened");
+    points::disarm(point, &account);
+    assert_eq!(m.rows()[0], m.there(), "in database 0 with its partition");
+    let (bus, _member) = member_of(&m.h, 0);
+    let wrote = write_once(&bus, &account, 1).await;
+    wrote.expect("written where it is open");
     blocking(move || drop(m));
 }
 

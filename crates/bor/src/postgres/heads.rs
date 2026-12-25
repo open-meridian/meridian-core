@@ -625,6 +625,24 @@ impl PostgresStore {
     /// account here finds it; an act sent here finds its close and goes on
     /// there. Says how many rows went.
     pub fn forget_moved_out(&self, account_id: &str, partition: &str) -> Result<u64> {
+        self.forget_left(account_id, partition, None)
+    }
+
+    /// [`Self::forget_moved_out`] for an account open in `partition` itself,
+    /// in another database by the record as read before, its open there
+    /// kept under `open`. Kept where this one holds that open: `partition`
+    /// came here with it since, so the row is that copy's, and goes with
+    /// the partition's own let-go ([`Self::forget_partition`]).
+    pub(crate) fn forget_settled(
+        &self,
+        account_id: &str,
+        partition: &str,
+        open: &str,
+    ) -> Result<u64> {
+        self.forget_left(account_id, partition, Some(open))
+    }
+
+    fn forget_left(&self, account_id: &str, partition: &str, open: Option<&str>) -> Result<u64> {
         meridian_changes::moves::points::reached("book.account.left", account_id)
             .map_err(StoreError::Unavailable)?;
         let mut conn = self.conn()?;
@@ -632,6 +650,13 @@ impl PostgresStore {
             bounded(tx)?;
             if !named_by(tx, account_id, partition)? {
                 return Ok(None);
+            }
+            // Its row locked: a partition's copy brings the entries no later
+            // than the accounts, and waits for this row.
+            if let Some(open) = open {
+                if placing::entry_held(&mut **tx, account_id, open)? {
+                    return Ok(None);
+                }
             }
             Self::forget_account(tx, account_id).map(Some)
         })?;
