@@ -14,10 +14,10 @@
 
 use std::sync::Arc;
 
-use meridian_changes::as_read::{in_time, Asks};
+use meridian_changes::as_read::{in_time, opened, Asks};
 use meridian_changes::assignment::{self, Assigned, Change, Item, NotSet, Seated};
 use meridian_changes::reach::{out_of_reach, Reach};
-use meridian_changes::seat::{silent, silent_where_cancelled, Now, Seat};
+use meridian_changes::seat::{silent_where_cancelled, Now, Seat};
 use meridian_changes::token::Token;
 
 use super::*;
@@ -572,7 +572,7 @@ impl PostgresStore {
             return Ok(None);
         };
         let open = Arc::clone(&placing.open);
-        let rows = in_time(move || rows_of_all(&mut open().map_err(|failed| silent(&failed))?));
+        let rows = in_time(move || rows_of_all(&mut opened(&*open)?));
         let rows = rows.map_err(|words| {
             let unread = format!("{item}'s split cannot be read ({words}): ask again");
             self.fence.ask_again(item, unread.clone());
@@ -639,7 +639,7 @@ impl PostgresStore {
         };
         let (open, named) = (Arc::clone(&placing.open), lakes(item));
         in_time(move || {
-            let mut record = open().map_err(|failed| silent(&failed))?;
+            let mut record = opened(&*open)?;
             assignment::now(&mut record, &named).map_err(silent_where_cancelled)
         })
         .map_err(unread)
@@ -661,7 +661,7 @@ impl PostgresStore {
     fn placed_now(&self, placing: &Placing, item: &Item) -> std::result::Result<Read, String> {
         let (open, seat, item) = (Arc::clone(&placing.open), self.its_seat(), item.clone());
         in_time(move || {
-            let mut client = open().map_err(|failed| silent(&failed))?;
+            let mut client = opened(&*open)?;
             let mut row = None;
             for named in crate::range::lineage(&item.item) {
                 row =
@@ -828,7 +828,7 @@ impl PostgresStore {
     fn read_ranges_from_record(&self, placing: &Placing, dataset: &str) -> Result<()> {
         let open = Arc::clone(&placing.open);
         let rows = in_time(move || {
-            let mut client = open().map_err(|failed| silent(&failed))?;
+            let mut client = opened(&*open)?;
             rows_of_all(&mut client)
         });
         let rows = match rows {

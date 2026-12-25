@@ -55,6 +55,8 @@ pub(crate) fn changed<T: Send + 'static>(
             }
             *sending = Sending::On(on);
         }
+        #[cfg(feature = "scratch")]
+        crate::scratch::read_only::writes(client);
         Ok(call(client))
     });
     let words = match called {

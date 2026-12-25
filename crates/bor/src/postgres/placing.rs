@@ -12,7 +12,7 @@
 
 use std::sync::Arc;
 
-use meridian_changes::as_read::{in_time, AsRead, Asks, Kept};
+use meridian_changes::as_read::{in_time, opened, AsRead, Asks, Kept};
 use meridian_changes::assignment::{Assigned, Seated};
 use meridian_changes::reach::Reach;
 use meridian_changes::seat::{silent, silent_where_cancelled};
@@ -96,7 +96,7 @@ impl Placing {
         let open = Arc::clone(&self.open);
         self.asks
             .in_time(move || {
-                let client = open().map_err(|failed| silent(&failed))?;
+                let client = opened(&*open)?;
                 ask(client).map_err(silent_where_cancelled)
             })
             .unwrap_or_else(|why| Err(silent(&why)))
@@ -948,7 +948,7 @@ impl PostgresStore {
             item: partition.into(),
         };
         in_time(move || {
-            let mut client = open().map_err(|failed| silent(&failed))?;
+            let mut client = opened(&*open)?;
             meridian_changes::assignment::now(&mut client, &item)
         })
         .map_err(|failed| unlearnt(partition, failed))
@@ -1084,7 +1084,7 @@ impl PostgresStore {
         };
         let (open, asked) = (Arc::clone(&placing.open), seat.clone());
         let now = in_time(move || {
-            let mut client = open().map_err(|failed| silent(&failed))?;
+            let mut client = opened(&*open)?;
             meridian_changes::seat::now(&mut client, &asked).map_err(silent_where_cancelled)
         })
         .map_err(|failed| unlearnt(partition, failed))?;

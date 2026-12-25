@@ -51,7 +51,7 @@ impl Mover {
         };
         let open = Arc::clone(open);
         meridian_changes::as_read::in_time(move || {
-            let mut client = open().map_err(|failed| meridian_changes::seat::silent(&failed))?;
+            let mut client = meridian_changes::as_read::opened(&*open)?;
             assignment::now(&mut client, &item)
         })
         .map_err(StoreError::Unavailable)

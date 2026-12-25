@@ -22,6 +22,20 @@ use crate::token::Token;
 /// How a session on the record is opened.
 pub type OpenRecord = dyn Fn() -> Result<postgres::Client, String> + Send + Sync;
 
+/// A session `open` makes for an ask given a time, or that the record is
+/// silent.
+pub fn opened(
+    open: impl FnOnce() -> Result<postgres::Client, String>,
+) -> Result<postgres::Client, String> {
+    let opened = open().map_err(|failed| silent(&failed));
+    #[cfg(feature = "scratch")]
+    let opened = opened.map(|mut client| {
+        crate::scratch::read_only::opened(&mut client);
+        client
+    });
+    opened
+}
+
 /// How long a read of the record made under a store's lock is waited for:
 /// below the second a store's own transaction may stand idle, so the act is
 /// refused by name and its locks let go by itself.
@@ -107,8 +121,7 @@ impl Asks {
             .name("record-list".into())
             .spawn(move || {
                 answering::given_up_at(answered_by);
-                let answered = open().map_err(|failed| silent(&failed));
-                let read = answered.and_then(|mut client| {
+                let read = opened(&*open).and_then(|mut client| {
                     client
                         .simple_query("SELECT 1")
                         .map_err(|failed| silent(&failed.to_string()))?;
@@ -387,7 +400,7 @@ impl AsRead {
                     return Ok(answer);
                 }
             }
-            let mut client = (ask.open)().map_err(|failed| silent(&failed))?;
+            let mut client = opened(&*ask.open)?;
             let answer = read(&mut client).map_err(silent_where_cancelled)?;
             keeps(client);
             Ok(answer)

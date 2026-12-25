@@ -1066,7 +1066,7 @@ impl Mover {
         };
         let open = Arc::clone(open);
         meridian_changes::as_read::in_time(move || {
-            let mut client = open().map_err(|failed| meridian_changes::seat::silent(&failed))?;
+            let mut client = meridian_changes::as_read::opened(&*open)?;
             read(&mut client, &item)
         })
         .map_err(meridian_changes::seat::silent_where_cancelled)

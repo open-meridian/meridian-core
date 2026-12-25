@@ -4103,6 +4103,8 @@ mod conformance;
 mod lost_account_move;
 #[path = "postgres/lost_change.rs"]
 mod lost_change;
+#[path = "postgres/read_only.rs"]
+mod read_only;
 #[path = "postgres/timed_change.rs"]
 mod timed_change;
 

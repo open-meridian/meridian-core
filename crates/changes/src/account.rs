@@ -111,6 +111,8 @@ pub fn place(
     account: &str,
     partition: &str,
 ) -> Result<String, String> {
+    #[cfg(feature = "scratch")]
+    crate::scratch::read_only::writes(client);
     client
         .query_one(
             "SELECT ownership_place_account($1, $2)",

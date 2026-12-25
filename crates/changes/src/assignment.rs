@@ -34,6 +34,8 @@
 //! migration 0047; DL 2026-12-22): the parent's row deleted and its two
 //! children's made at its epoch, won only by the holder of its group's seat.
 
+#[cfg(feature = "scratch")]
+use crate::scratch::read_only;
 use std::sync::Arc;
 
 use crate::as_read::{Asks, OpenRecord};
@@ -231,6 +233,8 @@ pub fn close_held_by(
 /// holds no row for it.
 pub fn now(client: &mut postgres::Client, item: &Item) -> Result<Option<Assigned>, String> {
     const READ: &str = "the read of the item (SELECT ownership_item_now)";
+    #[cfg(feature = "scratch")]
+    read_only::left_out(client, read_only::LeftOut::ItemNow);
     let row = client
         .query_one(
             // Every column it answers: `item_epoch` is absent before 0046.
@@ -240,6 +244,8 @@ pub fn now(client: &mut postgres::Client, item: &Item) -> Result<Option<Assigned
         .map_err(|failed| {
             crate::seat::silent_where_cancelled(format!("{READ}: {}", said(&failed)))
         })?;
+    #[cfg(feature = "scratch")]
+    read_only::opened(client);
     let read = || -> Result<Option<Assigned>, postgres::Error> {
         let Some(group) = row.try_get::<_, Option<i32>>(0)? else {
             return Ok(None);

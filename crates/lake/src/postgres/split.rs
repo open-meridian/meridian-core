@@ -21,10 +21,9 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
-use meridian_changes::as_read::in_time;
+use meridian_changes::as_read::{in_time, opened};
 use meridian_changes::assignment::{self, Assigned, Change, Item, Mover, NotSet};
 use meridian_changes::moves::points;
-use meridian_changes::seat::silent;
 use meridian_clock::Deadline;
 
 use super::placing::{Placing, LAKE};
@@ -143,7 +142,7 @@ impl PostgresStore {
         };
         let (open, of) = (Arc::clone(&placing.open), partition.to_string());
         let (above, read) = in_time(move || {
-            let mut client = open().map_err(|failed| silent(&failed))?;
+            let mut client = opened(&*open)?;
             let above = owed_above(&mut client, &of)?;
             Ok((above, assignment::now(&mut client, &item(&of))?))
         })
@@ -438,7 +437,7 @@ impl PostgresStore {
         let end = the_writes_end();
         let (asked, of) = (Arc::clone(&placing.open), item(parent));
         let read = in_time(move || {
-            let mut client = ending_by(&*asked, end).map_err(|failed| silent(&failed))?;
+            let mut client = opened(|| ending_by(&*asked, end))?;
             assignment::now(&mut client, &of)
         })
         .map_err(NotSet::Failed)?;

@@ -20,6 +20,8 @@
 //! the record's refusal of the seat apart from everything else, so what a
 //! member does next never reads the words (review-b1-pr2-r2-b L1).
 
+#[cfg(feature = "scratch")]
+use crate::scratch::read_only;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::generation::{end, said, session, Session};
@@ -177,12 +179,16 @@ impl std::fmt::Display for NotTaken {
 pub fn now(client: &mut postgres::Client, seat: &Seat) -> Result<Now, String> {
     const READ: &str = "the read of the seat (SELECT ownership_seat_now)";
     let group = i32::try_from(seat.writer_group).unwrap_or(i32::MAX);
+    #[cfg(feature = "scratch")]
+    read_only::left_out(client, read_only::LeftOut::SeatNow);
     let row = client
         .query_one(
             "SELECT holder, epoch, generation, writer_groups FROM ownership_seat_now($1, $2)",
             &[&seat.store, &group],
         )
         .map_err(|failed| format!("{READ}: {}", said(&failed)))?;
+    #[cfg(feature = "scratch")]
+    read_only::opened(client);
     let read = || -> Result<Now, postgres::Error> {
         let epoch: i64 = row.try_get(1)?;
         let generation: i32 = row.try_get(2)?;

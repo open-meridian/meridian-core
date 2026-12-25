@@ -444,8 +444,12 @@ impl r2d2::ManageConnection for Opens {
             Some(_) => Duration::ZERO,
             None => CHECKED_WITHIN,
         };
+        #[cfg(not(feature = "scratch"))]
+        let asks = "";
+        #[cfg(feature = "scratch")]
+        let asks = crate::scratch::read_only::checked_out();
         CHECKS.set(true);
-        let checked = check(within, || client.simple_query(""));
+        let checked = check(within, || client.simple_query(asks));
         CHECKS.set(false);
         checked.map(|_| ())
     }
