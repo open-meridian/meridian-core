@@ -114,7 +114,6 @@ const SCHEMA_LOCK: i64 = 0x626f_6f6b_0000_0001_u64 as i64;
 const PARTITION_LOCKS: i64 = 0x626f_6f6b_0000_0000_u64 as i64;
 
 pub struct PostgresStore {
-    /// Its sessions, and whether its database answers.
     pool: Sessions,
     /// How many entries an account's journal grows by between snapshots
     /// (contract v25, W9.10; the chart's `bor.snapshotInterval`).
@@ -456,8 +455,7 @@ impl PostgresStore {
     }
 
     fn conn(&self) -> Result<Connection> {
-        // One gone silent refuses by its name (M2 6.2), and holds its caller
-        // no longer than the bound another database's read has.
+        // One gone silent refuses by its name, within its bound (M2 6.2).
         let mut conn = self.pool.get().map_err(unavailable)?;
         // A new database timeline met, or a commit refused on one: looked at
         // before this connection is used (M2 4.6). What holds a commit to
@@ -5508,7 +5506,6 @@ impl PostgresStore {
         &self.asks
     }
 
-    /// Whether this database answers.
     pub(crate) fn answers(&self) -> &Answers {
         self.pool.answers()
     }
