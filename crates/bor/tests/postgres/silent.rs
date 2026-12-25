@@ -3,8 +3,10 @@
 //! run 51484592394). What the record names in the others is served.
 
 use super::*;
+use meridian_bor::booking_service::BOOK_ORDER;
 use meridian_bor::order_service::{
-    CREATE_PLACEMENT, PROPOSE_ORDER, RELEASE_ORDER, REPORT_EXECUTION,
+    ACCEPT_EXECUTION, CREATE_PLACEMENT, DONT_KNOW_EXECUTION, PROPOSE_ORDER, RELEASE_ORDER,
+    REPORT_EXECUTION,
 };
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -409,8 +411,7 @@ async fn call_placed(bus: &Bus, order: &Order, within: Duration) -> Result<Place
 /// naming its placement and no instrument is never booked at a multiplier
 /// of one because the book read before the lock was not answered: it is
 /// refused to be sent again, UNAVAILABLE. (Booked at 100 would hold the
-/// property too; the read before the lock asks the owner's home first --
-/// `Spread::follow_owner`, an interim -- so today it is refused.)
+/// property too.)
 #[test]
 fn a_fill_in_the_first_database_is_never_priced_unread_while_its_owners_home_is_silent() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -652,16 +653,16 @@ async fn read_after_beside_a_silent_database() -> Result<(), String> {
 }
 
 /// PR 257, the reads (DL 2026-12-23 22:20, point 1; 22:23, point 2): the
-/// arrangement of the first test, and a read naming the account whose
-/// partition the record places in database 0, by its owner's member and by
-/// the other group's, each answered within the bound while database 1 is
-/// silent. Today a read naming an account asks its partition's head in its
-/// owner's home and in every other database first (`Spread::follow_owner`,
-/// an interim), and waits for the silent one; the acts that read an
-/// account's book before their lock wait with it. Refused late, never
-/// answered empty. Red, kept ignored until PR 1b's item 2.
+/// arrangement of the first test, and what reads the account's book, its
+/// partition placed by the record in database 0, while database 1 is
+/// silent: a read naming the account, and each act that reads the book
+/// before its lock -- a fill of a placement, which names its account as the
+/// `ems` stamps it, and by what they act on alone an accept and a DK, by
+/// their execution, and a booking, by its order. Each is answered within the bound, by its owner's member and
+/// through the other group's. (An account's `journal`, the move's own read,
+/// still asks every database, until PR 1c; the other reads one by one:
+/// `reads`.)
 #[test]
-#[ignore = "not built yet: reads, and the acts that read the book, naming an account in a healthy database answered while another is silent (PR 1b item 2)"]
 fn a_read_naming_an_account_in_the_first_database_is_answered_while_its_owners_home_is_silent() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(8)
@@ -690,30 +691,148 @@ async fn read_beside_a_silent_database() -> Result<(), String> {
     }));
     let _swept = Swept::after(&h);
     assert_eq!((h.one.1.of(&away), h.one.1.of(&home)), (0, 1));
+    resolving_the_call(&h.one.0);
+    resolving_the_call(&h.zero.0);
+    meridian_domain::money::learn("USD", "INS-CASH-USD");
     let served = accounts_in("ACC-SILENT-Q", &away, 1, &h.one.0, h.one.1.as_ref())
         .await
         .remove(0);
     write_within(&h.one.0, &served, "before", SERVED_WITHIN).await?;
+    let members = [("its owner's", &h.one), ("the other group's", &h.zero)];
+    let mut before = Vec::new();
+    for _ in &members {
+        let order = call_released(&h.one.0, &served, SERVED_WITHIN).await?;
+        let placement = call_placed(&h.one.0, &order, SERVED_WITHIN).await?;
+        let accepted = call_filled(&h.one.0, unmatched_in(&served)).await?;
+        let unknown = call_filled(&h.one.0, unmatched_in(&served)).await?;
+        before.push((order.order_id, placement.placement_id, accepted, unknown));
+    }
     silence.falls();
     let mut late = Vec::new();
-    for (who, member) in [("its owner's", &h.one), ("the other group's", &h.zero)] {
+    for ((who, member), (order, placement, accepted, unknown)) in members.into_iter().zip(before) {
+        let bus = &member.0;
+        let mut timed = |act: &str, began: Instant, answered: Result<(), String>| {
+            let took = began.elapsed();
+            if answered.is_err() || took >= SERVED_WITHIN {
+                late.push(format!(
+                    "{act} through {who} member took {took:?}: {answered:?}"
+                ));
+            }
+        };
         let began = Instant::now();
         let (spread, account) = (Arc::clone(&member.1), served.clone());
         let read = tokio::time::timeout(
             SERVED_WITHIN * 2,
-            tokio::task::spawn_blocking(move || spread.journal(&account).map(|j| j.len())),
+            tokio::task::spawn_blocking(move || spread.book(&account).map(|b| b.entries.len())),
         )
         .await;
-        let took = began.elapsed();
-        if !matches!(&read, Ok(Ok(Ok(entries))) if *entries > 0) || took >= SERVED_WITHIN {
-            late.push(format!("a read by {who} member took {took:?}: {read:?}"));
-        }
+        let read = match read {
+            Ok(Ok(Ok(entries))) if entries > 0 => Ok(()),
+            other => Err(format!("{other:?}")),
+        };
+        timed("a read", began, read);
+        let began = Instant::now();
+        let filled = call_filled(
+            bus,
+            ReportExecutionRequest {
+                placement_id: placement,
+                account_id: served.clone(),
+                ..venue_fill()
+            },
+        )
+        .await;
+        let fill = filled.clone().unwrap_or_default();
+        timed("a fill", began, filled.map(|_| ()));
+        let began = Instant::now();
+        let answered: Result<AcceptExecutionReply, String> = order_within(
+            bus,
+            ACCEPT_EXECUTION,
+            &AcceptExecutionRequest {
+                execution_ids: vec![accepted],
+                matched_order: Some(accept_execution_request::MatchedOrder::NewOrder(
+                    NewOrderFromExecutions::default(),
+                )),
+                ..Default::default()
+            },
+            Some(PERSON),
+            SERVED_WITHIN * 2,
+        )
+        .await;
+        timed("an accept", began, answered.map(|_| ()));
+        let began = Instant::now();
+        let answered: Result<DontKnowExecutionReply, String> = order_within(
+            bus,
+            DONT_KNOW_EXECUTION,
+            &DontKnowExecutionRequest {
+                execution_ids: vec![unknown],
+                reason: DkReason::NoMatchingOrder as i32,
+                ..Default::default()
+            },
+            Some(PERSON),
+            SERVED_WITHIN * 2,
+        )
+        .await;
+        timed("a DK", began, answered.map(|_| ()));
+        let began = Instant::now();
+        let answered: Result<BookingReply, String> = order_within(
+            bus,
+            BOOK_ORDER,
+            &BookOrderRequest {
+                order_id: order,
+                execution_ids: vec![fill],
+                allocations: vec![Allocation {
+                    account_id: served.clone(),
+                    quantity: d("1"),
+                    average_price: usd("2.50"),
+                    gross_amount: usd("250"),
+                    net_amount: usd("250"),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            Some(PERSON),
+            SERVED_WITHIN * 2,
+        )
+        .await;
+        timed("a booking", began, answered.map(|_| ()));
     }
     if late.is_empty() {
         Ok(())
     } else {
         Err(late.join("; "))
     }
+}
+
+/// A venue's fill of one call.
+fn venue_fill() -> ReportExecutionRequest {
+    ReportExecutionRequest {
+        venue_execution_id: unique("fill"),
+        kind: ExecutionKind::VenueReported as i32,
+        quantity: d("1"),
+        price: usd("2.50"),
+        trade_date: "2026-10-13".into(),
+        settlement_date: "2026-10-14".into(),
+        ..Default::default()
+    }
+}
+
+/// One in `account` no order of the book's was sent for.
+fn unmatched_in(account: &str) -> ReportExecutionRequest {
+    ReportExecutionRequest {
+        account_id: account.into(),
+        instrument_id: CALL.into(),
+        side: Side::Buy as i32,
+        venue_account_code: "SNAP-1".into(),
+        venue_order_id: unique("venue-order"),
+        ..venue_fill()
+    }
+}
+
+/// `fill` reported through `bus`: its execution's ID.
+async fn call_filled(bus: &Bus, fill: ReportExecutionRequest) -> Result<String, String> {
+    let reply: FactReply =
+        order_within(bus, REPORT_EXECUTION, &fill, None, SERVED_WITHIN * 2).await?;
+    Ok(reply.execution.unwrap().execution_id)
 }
 
 /// PR 257, an act that lands on a member of the silent database's group
