@@ -233,6 +233,7 @@ impl Spread {
         // Where the record is wired, the database it names, for any group's
         // partition: no head read, so no database waited on (M2 2.2, 6.2).
         if self.own().looks_up_in_record() {
+            // INTERIM(v33): with one writer group over several databases a member keeps no map, so a partition the record places outside its owner's home, and the member's take did not name, is taken to be at that home: a read naming an account is made again where the record says, but one of every account leaves that partition's accounts out and says nothing, and a `read_after` naming it is refused as behind (by reading, no test); every binary refuses to start so (`databases::refuse_unserved`); ended by one group keeping the map too, before any start so is allowed
             return self.own().database_of_partition(partition, None);
         }
         // Not wired: the one this member took its own group's item in.

@@ -463,7 +463,7 @@ impl PostgresStore {
     }
 
     fn conn(&self) -> Result<Connection> {
-        // INTERIM(v32): an act on an item of a database gone silent, not held at its take, waits here as long as the pool does and is refused naming no database, so its caller's deadline answers first, until rows PR 1b refuses it by name within the bound another database's read has (M2 6.2; the review of PR 257's hand-on, finding 5)
+        // INTERIM(v32): an act on an item of a database gone silent, not held at its take, waits here as long as the pool does, and far longer on a session already open to a server that keeps its end and answers nothing, which nothing gives up on (over three minutes seen); it is refused, if at all, naming no database, so its caller's deadline answers first. A fill naming a placement and no account is such an act where `~unplaced` is in the silent database. Until rows PR 1c refuses it by name within the bound another database's read has (M2 6.2; the review of PR 257's hand-on, finding 5)
         let mut conn = self.pool.get().map_err(unavailable)?;
         // A new database timeline met, or a commit refused on one: looked at
         // before this connection is used (M2 4.6). What holds a commit to
