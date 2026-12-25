@@ -104,6 +104,25 @@ impl PostgresStore {
         ))
     }
 
+    /// Whether a connection taken now is looked at before it is used: where
+    /// the watch says its database's timeline moved, or a look is still to
+    /// settle. Never under a caller's time (M2 4.6): refused by the
+    /// database's name, to be asked again, nothing changed and no look under
+    /// way waited for; the next ask with no end looks, or the timer. A
+    /// writer of no token has no look to make.
+    pub(super) fn looks_first(&self) -> Result<bool> {
+        let moved = self.watch.moved();
+        if !moved || !meridian_changes::answering::ends() {
+            return Ok(moved);
+        }
+        if self.fence.epoch() == 0 {
+            return Ok(false);
+        }
+        Err(StoreError::Unavailable(
+            meridian_changes::timeline::looked_at_first(&self.named_here()),
+        ))
+    }
+
     /// Follow the database's timeline on `conn` for this writer (M2 4.6):
     /// the pair it holds compared with its group's row, one look at a time.
     /// Nothing where it writes under no token.

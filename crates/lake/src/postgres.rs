@@ -654,7 +654,7 @@ impl PostgresStore {
         let mut conn = self.pool.get().map_err(unavailable)?;
         // A connection opened on a new database timeline: the epoch raised
         // before this one commits anything there (contract v30, stage C).
-        if self.watch.moved() {
+        if self.looks_first()? {
             match self.follow_on(&mut conn) {
                 Err(failed) => {
                     self.watch.unsettled();

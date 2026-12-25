@@ -66,6 +66,11 @@ pub fn until<T>(end: Deadline, ask: impl FnOnce() -> T) -> T {
     ended_at(sooner.unwrap_or(end), ask)
 }
 
+/// Whether this thread's asks are given an end ([`until`]).
+pub fn ends() -> bool {
+    UNTIL.get().is_some()
+}
+
 /// A check, ended `within` whatever is left of its caller's time: ended
 /// sooner, it would leave a database that answers marked.
 fn check<T>(within: Duration, ask: impl FnOnce() -> T) -> T {

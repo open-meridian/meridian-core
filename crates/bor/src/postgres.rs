@@ -460,7 +460,7 @@ impl PostgresStore {
         // A new database timeline met, or a commit refused on one: looked at
         // before this connection is used (M2 4.6). What holds a commit to
         // the timeline is its own compare (`try_batch`).
-        if self.watch.moved() {
+        if self.looks_first()? {
             match self.follow_on(&mut conn) {
                 Err(failed) => {
                     self.watch.unsettled();
