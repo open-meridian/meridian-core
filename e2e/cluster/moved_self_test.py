@@ -6,8 +6,8 @@ must stay a fault. Run by `rollout.py --self-test`."""
 import json
 
 import moved
-from rollout import (BROKER_REFUSED, DISCONNECTED, NO_SURGE, SCHEMA_AHEAD, SURGE, deployment, refused_as_ruled,
-                     rollback_read)
+from rollout import (BROKER_REFUSED, DISCONNECTED, NO_SURGE, SCHEMA_AHEAD, SURGE, deployment, lease_kept,
+                     refused_as_ruled, rollback_read)
 
 OURS, THEIRS = "meridian-runtime:local", "ghcr.io/open-meridian/meridian-runtime:6bd95d0"
 AHEAD = f"ERROR the configuration store's database is at schema version 46, which is {SCHEMA_AHEAD} (44)"
@@ -136,9 +136,87 @@ def a_kept_copys_words_are_read_from_its_last_connection(holds):
     holds(bool(why), True, "and read with no leased store named, it is not")
 
 
+def the_dashboards_kept_copy_is_held_to_its_refusal_ready_or_not(holds, judge=refused_as_ruled):
+    """The kept upgraded copy of a workload that waits on a moved leased
+    store: Running, never restarted, saying the refusal on the connection
+    it has now, whether it is ready or not (the coordinator and the CTO,
+    2026-12-25). Its readiness is not judged: PR CI 51739735267's stayed
+    ready for about ten minutes while refused."""
+    ready = [workload("conductor", 2, 1, 0, total=3, strategy=SURGE), workload("dashboard", 2, 1, 1, strategy=NO_SURGE),
+             workload("launcher", 2, 2, 2, strategy=SURGE)]
+
+    def judged(want, what, copy_now, words=f"{moved.AGAIN}\n{LOST}\n{BUS}"):
+        state = met()
+        state.update(deployments=ready, said={**state["said"], "dashboard-new-a": words},
+                     pods=[copy_now if p["metadata"]["name"] == "dashboard-new-a" else p for p in state["pods"]])
+        why = judge(["config"], **state, across=True, leased=("conductor",))
+        holds(not why, want, f"the dashboard's kept copy, {what} ({why or 'as ruled'})")
+    judged(True, "ready and saying the refusal on the connection it has now", copy("dashboard-new-a", OURS, True))
+    judged(False, "ready and silent about the refusal", copy("dashboard-new-a", OURS, True),
+           words=f"{moved.AGAIN}\n{BUS}\n{LOST}\nINFO connected")
+    judged(False, "ready, its refusal its connection's before", copy("dashboard-new-a", OURS, True),
+           words=f"{BUS}\n{moved.AGAIN}\nINFO listening")
+    judged(False, "ready and restarted", copy("dashboard-new-a", OURS, True, 1, 1))
+    judged(False, "ready and not Running", copy("dashboard-new-a", OURS, True, phase="Pending"))
+
+
+FULL = "fo-meridian-runtime"
+
+
+def a_moved_leased_stores_lease_is_nobodys_while_rolled_back(holds, judge=None):
+    """Check 2 (the decisions log, 2026-12-25, option A, point 3): across
+    the grammar a moved leased store's Lease is held by nobody, no take-over
+    is seen or recorded while rolled back, and the kept writer's own raises
+    before it gave the Lease up are on a new timeline alone. As PR CI
+    51739735267 met it: cd5dd held it at 107, raised to 119 on timeline 5,
+    gave it up 47 s into the rollback; nobody since."""
+    judge = judge or moved.lease_free
+    was, old, other = "conductor-new-a", "conductor-old-x", "conductor-new-b"
+    timeline = f"{was}|{moved.ON_A_NEW_TIMELINE}"
+
+    def roll(*held, pods=None):
+        seen = {was: {"images": [OURS]}, other: {"images": [OURS]}, old: {"images": [THEIRS]}}
+        return {"first": {"at": 100, "holders": {f"{FULL}-conductor": was, f"{FULL}-bor": "bor-old-x"}},
+                "pods": seen if pods is None else pods,
+                "events": [{"at": 105, "what": "holder", "who": f"{FULL}-bor", "held": "bor-old-y"}]
+                + [{"at": 147 + 10 * n, "what": "holder", "who": f"{FULL}-conductor", "held": who}
+                   for n, who in enumerate(held)]}
+
+    def judged(want, what, holder="", raised=None, watched=None, before=was):
+        why = judge("conductor", before, holder, {119: timeline} if raised is None else raised,
+                    roll("") if watched is None else watched, OURS, FULL)
+        holds(not why, want, f"a moved leased store's Lease while rolled back, {what} ({why or 'nobody holds it, as ruled'})")
+    judged(True, "as PR CI 51739735267 met it: given up, the writer's one raise on a new timeline before")
+    judged(True, "no raise at all", raised={})
+    judged(True, "another store's Lease changing hands beside it")
+    # What must stay a fault, each by itself.
+    judged(False, "an upgraded copy keeping the Lease past the bound", holder=was, watched=roll())
+    judged(False, "the other upgraded copy holding it", holder=other, watched=roll("", other))
+    judged(False, "a published copy holding it", holder=old, watched=roll("", old))
+    judged(False, "a holder the watch never saw", holder="conductor-new-z")
+    judged(False, "a take-over seen and given up again", watched=roll("", other, ""))
+    judged(False, "the writer taking it back, then free", watched=roll("", was, ""))
+    judged(False, "a take-over recorded by another member", raised={119: timeline, 120: f"{other}|{moved.ON_A_NEW_TIMELINE}"})
+    judged(False, "a take-over recorded by the published copy", raised={120: f"{old}|the lease lapsed"})
+    judged(False, "the writer's raise with another cause", raised={119: f"{was}|the lease lapsed"})
+    judged(False, "a raise naming no member", raised={119: ""})
+    judged(False, "no holder before the rollback", before="")
+    # Whom it is asked of: a moved store that steps down, across the grammar.
+    leases = {"conductor": (was, 107), "launcher": ("launcher-new-a", 3)}
+    holds(moved.held_to_nobody(leases, ["conductor", "bor", "lake"], True) == ["conductor"], True,
+          "asked of a moved store whose writer the broker's refusal steps down, by name; never the launcher")
+    holds(moved.held_to_nobody(leases, ["conductor", "bor", "lake"], False), False,
+          "not asked in a rollback on one grammar: the Lease is kept there (rollout.lease_kept)")
+    holds(moved.held_to_nobody({}, ["conductor", "bor", "lake"], True), False, "nor of a store that did not move")
+    kept = lease_kept((was, 107), ("", 119), {119: timeline})
+    holds(bool(kept), True, f"and on one grammar the same state is the fault it was ({kept})")
+
+
 def self_test(holds):
     holds(moved.BUS_REFUSED[0] == BROKER_REFUSED, True, "the bus's line of a refused subscription is rollout.py's")
     holds(STANDBY.split("WARN ")[1].split(" connection=")[0] in moved.REFUSED_NOW, True,
           "a standby's own word of a refused ask is one a kept copy is held to")
     a_moved_leased_store_rolled_back_across_the_grammar_serves_nothing(holds)
     a_kept_copys_words_are_read_from_its_last_connection(holds)
+    the_dashboards_kept_copy_is_held_to_its_refusal_ready_or_not(holds)
+    a_moved_leased_stores_lease_is_nobodys_while_rolled_back(holds)

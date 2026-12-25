@@ -10,9 +10,9 @@ broker refuses, not ready, taking nothing. Nobody holds the store's Lease
 until the release is applied again.
 
 Held here, for `rollout.refused_as_ruled`: the kept copies of such a store,
-its readers', and the kept copy of a workload that waits on it. Every other
-rollback keeps the checks it had: one on one grammar, and a store that did
-not move. `rollout.py --self-test` holds these to cases (moved_self_test.py).
+its readers', and the kept copy of a workload that waits on it; and, for the
+run, its Lease held by nobody (`lease_free`). Every other rollback keeps the
+checks it had: one on one grammar, and a store that did not move. `rollout.py --self-test` holds these to cases (moved_self_test.py).
 """
 
 from rolls import BUS_REFUSED, REFUSED, REFUSED_BY_THE_BROKER, STANDBY, STEPPED_DOWN, WORDS
@@ -65,9 +65,58 @@ def refused_not_waiting(pod, phase, restarts, exits, now):
     leased store is not held to its own words; nothing where it is. It waits
     on nothing: the rolled-back broker refuses it. Running, never restarted,
     saying the bus's line of a refused subscription on the connection it has
-    now."""
+    now, ready or not: its readiness is not judged (a component with no seat
+    does not look at its rights at the broker; the decisions log,
+    2026-12-25, "what check 1 left open", point 2)."""
     if phase == "Running" and not restarts and not exits and any(BUS_REFUSED[0] in line for line in now):
         return []
-    return [f"{pod}: not ready on the upgraded release, {phase}, restarted {restarts} times, ended with "
+    return [f"{pod}: on the upgraded release, {phase}, restarted {restarts} times, ended with "
             f"{exits or 'no exit'}; Running, never restarted and saying \"{BUS_REFUSED[0]}\" on the connection it "
-            f"has now wanted"]
+            f"has now wanted, ready or not"]
+
+
+# What a writer's takeover record says where it raised its epoch on a new
+# database timeline (crates/changes/src/timeline.rs, DATABASE_TIMELINE).
+ON_A_NEW_TIMELINE = "the writer's database is on a new timeline"
+
+
+def held_to_nobody(leases, stepping, across):
+    """The moved stores whose Lease nobody holds while rolled back, by name:
+    of `leases` (each moved store's workload that keeps a copy and holds a
+    Lease), those whose writer the broker's refusal steps down (`stepping`),
+    and only `across` the grammar change. On one grammar the kept writer
+    keeps its Lease (`rollout.lease_kept`)."""
+    return [workload for workload in sorted(leases) if across and workload in stepping]
+
+
+def lease_free(component, was, holder, raised, roll, ours, full):
+    """Why the Lease of a moved store's `component`, rolled back across the
+    grammar change, is not nobody's as ruled; nothing where it is. `was`
+    held it before the rollback and `holder` holds it now, once the bound
+    the rollout has is spent or it was seen free; `raised` is every takeover
+    the store recorded since, `{epoch: "member|why"}`; `roll` is the
+    rollback as watched (rolls.py).
+
+    Nobody holds it: an upgraded copy still holding it is a fault, and so is
+    a published one, which cannot read the schema. No take-over while rolled
+    back: the watch saw nobody take it, and the store recorded none -- but
+    the kept writer's own raises before it gave the Lease up, each on a new
+    database timeline (ON_A_NEW_TIMELINE) and nothing else."""
+    if not was:
+        return ["no holder before the rollback"]
+    lease, left, began = f"{full}-{component}", [], (roll.get("first") or {}).get("at", 0)
+    if holder:
+        pod = (roll.get("pods") or {}).get(holder)
+        left.append(f"{holder}, " + ("a pod the watch never saw, is named by its Lease" if pod is None
+                                     else "on the upgraded release, still holds its Lease past the rollout's bound"
+                                     if ours in pod["images"] else "of the published release, holds its Lease")
+                    + "; nobody wanted until the release is applied again")
+    left += [f"the watch saw {event['held']} take its Lease +{round(event['at'] - began)}s into the rollback; no "
+             f"take-over wanted while rolled back" for event in roll.get("events") or []
+             if event["what"] == "holder" and event["who"] == lease and event["held"]]
+    for each in sorted(raised):
+        member, _, why = (raised[each] or "").partition("|")
+        if member != was or why != ON_A_NEW_TIMELINE:
+            left.append(f"epoch {each} raised by {member or 'no member recorded'}, {why or 'no cause recorded'}; "
+                        f"only {was}'s own, {ON_A_NEW_TIMELINE}, before it gave the Lease up, wanted")
+    return left

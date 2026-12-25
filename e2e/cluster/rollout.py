@@ -532,19 +532,20 @@ def refused_as_ruled(moved, deployments, statefulsets, pods, ours, said, ruled=N
                  if "terminated" in (c.get(state) or {})], sum(c.get("restartCount", 0) for c in containers))
 
     def held_to_a_reason(own, waits):
+        # A kept copy that waits on a store serving nothing is held to its
+        # own words, ready or not (moved.py).
+        kept = [p for p in live(component(own)) if on_ours(p) and set(waits) & silent]
+        faults, stepped = [why for p in kept for why in ruled_moved.refused_not_waiting(
+            p["metadata"]["name"], p.get("status", {}).get("phase"), *ended(p)[::-1], now_said(p["metadata"]["name"]))], []
         still = unfinished([own], [])
-        unready = [p for p in live(component(own)) if not pod_ready(p)]
+        unready = [p for p in live(component(own)) if not pod_ready(p) and p not in kept]
         if not still or not unready:
-            return still
-        faults, stepped = [], []
+            return faults if kept else still
         for pod in unready:
             who, (exits, restarts) = pod["metadata"]["name"], ended(pod)
             if (on_ours(pod) and not waits and not stepped and pod.get("status", {}).get("phase") == "Running"
                     and restarts == 1 and set(exits) == {STEPPED_DOWN} and REFUSED_BY_THE_BROKER in said.get(who, "")):
                 stepped.append(who)
-            elif on_ours(pod) and set(waits) & silent:
-                faults += ruled_moved.refused_not_waiting(who, pod.get("status", {}).get("phase"), restarts, exits,
-                                                          now_said(who))
             elif on_ours(pod) or pod.get("status", {}).get("phase") != "Running":
                 faults.append(f"{who}: not ready, {pod.get('status', {}).get('phase')}, on the "
                               f"{'upgraded' if on_ours(pod) else 'rolled-back'} release, restarted {restarts} "
@@ -637,8 +638,8 @@ def refused_as_ruled(moved, deployments, statefulsets, pods, ours, said, ruled=N
 
 
 # What a writer's takeover record says where it raised its epoch on a new
-# database timeline (crates/changes/src/timeline.rs, DATABASE_TIMELINE).
-ON_A_NEW_TIMELINE = "the writer's database is on a new timeline"
+# database timeline (moved.py; crates/changes/src/timeline.rs).
+ON_A_NEW_TIMELINE = ruled_moved.ON_A_NEW_TIMELINE
 
 
 def lease_kept(before, now, raised):

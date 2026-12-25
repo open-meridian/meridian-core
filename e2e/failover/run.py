@@ -9803,11 +9803,11 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, b
     Held then: the rollback applies; the database's set and the broker's
     roll out; every Deployment is rolled out or each of its pods that is
     not ready is held to its reason by what it said (rolled_back_as_ruled);
-    nothing is restarted; and nothing is lost -- each lease where it was,
-    the floor, the stream holding to the mark what its age limit owes,
-    never made again, a backup taken. Not asked: a write acknowledged, the
-    stream appended to, the session read, the conductor's user. Everything
-    after the second upgrade is asserted whole."""
+    nothing is restarted; and nothing is lost -- each lease where it was (a
+    moved store's nobody's: moved.lease_free), the floor, the stream holding
+    to the mark what its age limit owes, never made again, a backup taken.
+    Not asked: a write acknowledged, the stream appended to, the session
+    read, the conductor's user. After the second upgrade, all asserted whole."""
     print("U: rolled back to the published chart, written to, and upgraded again", flush=True)
     moved = moved_by_the_upgrade(s, schemas)
     if moved is None:
@@ -9866,33 +9866,33 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, b
         not_settled(s, "the rollback")
         ROLLS.end(s, "the rollback", across=across, but=held, broker=not one_way)
         raise SystemExit("the deployment did not settle after the rollback")
-    # Across the grammar change each store's kept writer is refused by the
-    # rolled-back broker and steps down, and a published standby takes its
-    # Lease: waited for inside the bound the rollout has, never past it
-    # (rolls.py; the decisions log, 2026-12-23).
-    waited = time.time()
+    # Across the grammar change each store's kept writer is refused and steps
+    # down, and a published standby takes its Lease -- nobody a moved store's
+    # (`free`; moved.py): waited for inside the rollout's one bound (rolls.py).
+    waited, free = time.time(), rollout.ruled_moved.held_to_nobody(leases, ROLLS.stepping, across)
     if across:
-        passed = happens(lambda: not ROLLS.seats(held), 600, every=5)
+        passed = happens(lambda: not ROLLS.seats(held) and not any(map(holder, free)), 600, every=5)
         s.check(passed, "rolled back, across the bus's grammar change: within the rollout's bound each leased "
-                "store's kept writer left its seat, a pod of the published release holding its Lease, ready"
-                + ("" if passed else f" ({'; '.join(ROLLS.seats(held))})"))
+                "store's kept writer left its seat, a pod of the published release holding its Lease, ready, and "
+                f"nobody a moved store's ({', '.join(free) or 'none moved'})" + ("" if passed else " ("
+                + "; ".join(ROLLS.seats(held) + [f"{w}: {holder(w)} still holds its Lease" for w in free if holder(w)]) + ")"))
     rolled_back_as_ruled(s, "the rollback", moved, seconds=max(5, 600 - round(time.time() - waited)),
                          excused=[broker_set()] if one_way else (), across=across)
     for workload, (was, at) in sorted(leases.items()):
-        # The rollback rolls the database's set too: the holder raises its
-        # epoch on each new timeline, and that is no takeover
-        # (rollout.lease_kept; PR CI 49038371918, 49038635563).
-        # Across the grammar change no copy answers a probe's request (the
-        # upgraded copies are not heard at the rolled-back broker): the
-        # epoch is the newest the store recorded a takeover at, and every
-        # takeover it recorded since is held to the same rule.
+        # The rollback rolls the database's set too: the holder raises its epoch
+        # on each new timeline, no takeover (rollout.lease_kept; PR CI 49038371918,
+        # 49038635563). Across the grammar change no copy answers a probe's
+        # request: the epoch is the newest the store recorded a takeover at.
         raised = took_over_records(workload, at, 2 ** 62) if across else None
         now = (holder(workload), max([at, *raised]) if across else epoch_now(workload))
         raised = took_over_records(workload, at, now[1]) if raised is None else raised
-        lost = rollout.lease_kept((was, at), now, raised)
-        s.check(not lost, f"rolled back: the {workload}'s lease held by the same upgraded copy, its epoch raised "
-                f"only by it on a new database timeline, the copy made on the rolled-back release refused "
-                f"({was or 'no holder'} at {at} before; {now[0] or 'no holder'} at {now[1]} now"
+        lost = (rollout.ruled_moved.lease_free(workload, was, now[0], raised, ROLLS.watch.roll, IMAGE, FULL)
+                if workload in free else rollout.lease_kept((was, at), now, raised))
+        s.check(not lost, f"rolled back: the {workload}'s lease " + (
+            "held by nobody, no take-over seen or recorded, its kept writer's raises before it gave it up on a new "
+            "database timeline alone" if workload in free else "held by the same upgraded copy, its epoch raised "
+            "only by it on a new database timeline, the copy made on the rolled-back release refused")
+                + f" ({was or 'no holder'} at {at} before; {now[0] or 'no holder'} at {now[1]} now"
                 f"{', as its store recorded it' if across else ''}"
                 + (f", {len(raised)} raise(s) on a new timeline" if raised and not lost else "")
                 + (f"; {'; '.join(lost[:3])}" if lost else "") + ")")
