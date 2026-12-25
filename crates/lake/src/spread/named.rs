@@ -149,7 +149,7 @@ impl Spread {
             if let Some(open) = self.own().record_open() {
                 let dataset = [crate::range::dataset_of(partition).to_string()];
                 for fresh in [false, true] {
-                    let routed = self.routed_by_record(&*open, &dataset, fresh)?;
+                    let routed = self.routed_by_record(&open, &dataset, fresh)?;
                     let Some((named, _)) = routed.items.get(partition) else {
                         match self.unnamed(partition, &routed, fresh)? {
                             Some(store) => return Ok(store),
@@ -275,7 +275,7 @@ impl Spread {
         };
         let mut fresh = false;
         loop {
-            let routed = self.every_item(&*open, fresh)?;
+            let routed = self.every_item(&open, fresh)?;
             let answered = Answered::default();
             let out = sum(&answered)?;
             match answered.stands(&routed) {
@@ -321,7 +321,7 @@ impl Spread {
             // The second pass's alone: what a stale map's database said is
             // not where the item is (DL 2026-12-25 03:56, 3).
             let mut read: BTreeMap<String, u64> = BTreeMap::new();
-            let routed = self.routed_by_record(&*open, &named, fresh)?;
+            let routed = self.routed_by_record(&open, &named, fresh)?;
             let mut databases: BTreeMap<u32, Vec<String>> = BTreeMap::new();
             for (dataset, among) in &routed.followed {
                 for d in among {
@@ -374,7 +374,7 @@ impl Spread {
                     Err(silent.clone().unwrap_or_default())
                 }
                 Some(open) => self
-                    .routed_by_record(&**open, one, false)
+                    .routed_by_record(open, one, false)
                     .map(|routed| routed.followed.into_values().flatten().collect())
                     .map_err(|failed| failed.to_string()),
             };
@@ -404,7 +404,11 @@ impl Spread {
     /// map held, followed first where `fresh` or never read. One in a
     /// database this member does not reach, or in none, refuses the sum by
     /// name, as it does a read of it ([`Self::route`]).
-    fn every_item(&self, open: &crate::partition_moves::OpenRecord, fresh: bool) -> Result<Routed> {
+    fn every_item(
+        &self,
+        open: &Arc<crate::partition_moves::OpenRecord>,
+        fresh: bool,
+    ) -> Result<Routed> {
         let items = match self.owners.held().filter(|_| !fresh) {
             Some(held) => held,
             None => self.owners.follow(open)?,

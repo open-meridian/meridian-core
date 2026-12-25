@@ -1,0 +1,170 @@
+//! What a read waits for of the ownership record: nothing where the map it
+//! holds has the datasets, one look in time where it lacks some, however
+//! many those are and whatever the record's server does.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+
+use super::super::moves::{mover_of, opener};
+use super::super::reads::{moved_away, reader};
+use super::super::split::{seeded, taken_over, wired, Held};
+use super::*;
+use meridian_changes::seat::CONTROL_SILENT;
+use meridian_lake::partition_moves::{Mover, OpenRecord, Settings};
+
+/// The record behind a server that can stop answering: it takes sessions
+/// then and says nothing to them.
+struct Record {
+    open: Arc<OpenRecord>,
+    /// The session from which on it says nothing.
+    silent_from: Arc<AtomicUsize>,
+    opened: Arc<AtomicUsize>,
+    _server: std::net::TcpListener,
+}
+
+impl Record {
+    fn behind(record: &Scratch) -> Record {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let silent_from = Arc::new(AtomicUsize::new(usize::MAX));
+        let opened = Arc::<AtomicUsize>::default();
+        let (from, counted, answers) = (silent_from.clone(), opened.clone(), opener(record));
+        let open = move || {
+            if counted.fetch_add(1, Ordering::SeqCst) < from.load(Ordering::SeqCst) {
+                return answers();
+            }
+            let url = format!("postgres://meridian@127.0.0.1:{port}/record?sslmode=disable");
+            postgres::Client::connect(&url, postgres::NoTls).map_err(|failed| failed.to_string())
+        };
+        Record {
+            open: Arc::new(open),
+            silent_from,
+            opened,
+            _server: server,
+        }
+    }
+
+    fn opened(&self) -> usize {
+        self.opened.load(Ordering::SeqCst)
+    }
+
+    /// Silent once `more` sessions more were answered.
+    fn hangs_after(&self, more: usize) {
+        self.silent_from
+            .store(self.opened() + more, Ordering::SeqCst);
+    }
+
+    fn answers(&self) {
+        self.silent_from.store(usize::MAX, Ordering::SeqCst);
+    }
+}
+
+/// What `act` answers, made on a thread of its own: it has to within 5 s.
+fn in_time<T: Send + 'static>(act: impl FnOnce() -> T + Send + 'static) -> T {
+    let (said, answered) = mpsc::channel();
+    std::thread::spawn(move || said.send(act()));
+    answered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("answered in time, the record never answering")
+}
+
+/// A read of a dataset the map lacks asks the record, and one that takes the
+/// session and never answers held it, and every read after it, for as long
+/// as the server did. Each is refused in time, those asking during a look
+/// with it; a read the map holds waits for none; and the record answering
+/// again, the next read is served.
+#[test]
+fn a_record_that_never_answers_refuses_a_read_in_time_and_holds_no_other() {
+    let (a, record, _mover, seated) = moved_away("lake-record-hangs");
+    let record = Record::behind(&record);
+    let reader = Arc::new(reader(&a, record.open.clone(), &seated));
+    assert_eq!(latest_keys(&*reader, &a.dataset, &a.low).unwrap(), ["l0"]);
+    let before = record.opened();
+    record.hangs_after(0);
+    let (said, answered) = mpsc::channel();
+    let ask = || {
+        let (reader, low, said) = (reader.clone(), a.low.clone(), said.clone());
+        std::thread::spawn(move || {
+            let read = latest_keys(&*reader, "lake-record-never-written", &low);
+            let _ = said.send(read.map_err(|failed| failed.to_string()));
+        });
+    };
+    ask();
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while record.opened() == before && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    (0..3).for_each(|_| ask());
+    let held = latest_keys(&*reader, &a.dataset, &a.low);
+    assert_eq!(held.unwrap(), ["l0"], "the map holds it");
+    for _ in 0..4 {
+        let refused = answered
+            .recv_timeout(Duration::from_secs(5))
+            .expect("answered in time, the record never answering")
+            .expect_err("no map says where it is");
+        assert!(refused.contains(CONTROL_SILENT), "{refused}");
+        assert!(refused.contains("ask again"), "{refused}");
+    }
+    assert_eq!(record.opened() - before, 1, "one look, shared");
+    record.answers();
+    let none = latest_keys(&*reader, "lake-record-never-written", &a.low);
+    assert_eq!(none.expect("the record answers"), [""; 0]);
+}
+
+/// A split asks the record for its range's row, and a write for a split its
+/// writer still owes there: a record that never answers refuses the first
+/// in time, nothing split, and holds the second no longer, the split owed.
+#[test]
+fn a_split_and_a_write_that_owes_one_wait_in_time_for_a_record_that_never_answers() {
+    use meridian_changes::moves::points;
+    let (url, zero, _one) = super::super::moved_in::two_groups("lake-record-split");
+    let dataset = super::super::moved_in::written_by(&zero, 0, "hangs");
+    zero.pin_owners().unwrap();
+    let kept = seeded("lake_record_split", 2, &[&dataset]);
+    let (record, held) = (Record::behind(&kept), Held::default());
+    wired(&zero, record.open.clone(), &held);
+    taken_over(&zero, &kept, (0, 2), "lake-0_a1", Some(&held));
+    let split = || {
+        let (zero, dataset) = (zero.clone(), dataset.clone());
+        move || zero.split_partition(&dataset, "tests", "a test", 1_500)
+    };
+    record.hangs_after(0);
+    let refused = in_time(split()).expect_err("its row is not read");
+    assert!(refused.to_string().contains(CONTROL_SILENT), "{refused}");
+    let state = super::super::moves::range_row(&url, &dataset).3;
+    assert_eq!(state, "open", "nothing split");
+    record.answers();
+    let stopped = Arc::new(|_: &str| Err("a test's writer stopped here".into()));
+    points::arm("lake.split.committed", &dataset, stopped);
+    let owed = split()();
+    points::disarm("lake.split.committed", &dataset);
+    owed.expect("split in the store");
+    let before = record.opened();
+    record.hangs_after(0);
+    let row = trade(&dataset, "owes", "BTC-USD", 20);
+    let write = move || zero.record(&dataset, vec![row], 2_000).map(|_| ());
+    in_time(write).expect("no write is refused for it");
+    assert!(record.opened() > before, "the record was asked");
+}
+
+/// A sweep asks the record of each range the count would move, under the
+/// lock every move takes. Its list answered and nothing after it, the
+/// sweep ends in time, nothing moved.
+#[test]
+fn a_sweep_whose_record_never_answers_of_a_range_ends_in_time() {
+    let lake = Lake::new();
+    let datasets: Vec<String> = (0..3)
+        .map(|n| lake.standing_in(1, &format!("hangs{n}")).0)
+        .collect();
+    let named: Vec<&str> = datasets.iter().map(String::as_str).collect();
+    let kept = seeded("lake_record_hangs_sweep", 2, &named);
+    let record = Record::behind(&kept);
+    let (stores, _member) = lake.fresh();
+    let groups = Groups::new(0, 2).unwrap();
+    let mover = Mover::new(stores, groups, Settings::default(), Arc::new(SystemClock))
+        .through_record(record.open.clone(), mover_of(&kept));
+    record.hangs_after(1);
+    let ended = in_time(move || mover.sweep());
+    assert!(ended.is_empty(), "{ended:?}");
+    assert_eq!(record.opened(), 2, "the list, and one range");
+}

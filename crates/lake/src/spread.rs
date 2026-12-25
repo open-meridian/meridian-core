@@ -836,7 +836,7 @@ impl Spread {
     ) -> Result<T> {
         if self.stores.len() > 1 && datasets.iter().all(|d| d != meridian_changes::CONTROL) {
             if let Some(open) = self.own().record_open() {
-                return self.by_record(&*open, datasets, again, read);
+                return self.by_record(&open, datasets, again, read);
             }
         }
         // INTERIM(v32): a read where no ownership record is wired -- a writer with no Lease takes no seat -- is routed by every database's rows and refused, never read again, until every member is wired the record (DL 2026-12-20, CTO batch 2026-12-20b, P1) and the record alone routes it
@@ -874,7 +874,7 @@ impl Spread {
     /// held.
     fn by_record<T>(
         &self,
-        open: &crate::partition_moves::OpenRecord,
+        open: &Arc<crate::partition_moves::OpenRecord>,
         datasets: &[String],
         again: bool,
         mut read: impl FnMut(&BTreeMap<String, std::collections::BTreeSet<u32>>, &Answered) -> Result<T>,
@@ -912,7 +912,7 @@ impl Spread {
     /// database is unserved, refused by name (M2 T22).
     fn routed_by_record(
         &self,
-        open: &crate::partition_moves::OpenRecord,
+        open: &Arc<crate::partition_moves::OpenRecord>,
         datasets: &[String],
         fresh: bool,
     ) -> Result<Routed> {
@@ -976,7 +976,7 @@ impl Spread {
     #[allow(clippy::type_complexity)]
     fn owner_map(
         &self,
-        open: &crate::partition_moves::OpenRecord,
+        open: &Arc<crate::partition_moves::OpenRecord>,
         datasets: &[String],
         fresh: bool,
     ) -> Result<
@@ -1321,7 +1321,7 @@ impl Store for Spread {
         // feed (M2 2.3): the map followed to the record's last change, each
         // item's group as the record names it, and no lake database asked.
         if let Some(open) = self.own().record_open() {
-            for (item, assigned) in self.owners.follow(&*open)?.iter() {
+            for (item, assigned) in self.owners.follow(&open)?.iter() {
                 self.groups.assign(item, Some(assigned.writer_group));
             }
             return Ok(());

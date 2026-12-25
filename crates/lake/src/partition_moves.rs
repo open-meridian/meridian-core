@@ -1041,7 +1041,7 @@ impl Mover {
     }
 
     /// `partition`'s row in the record now, none where it has none or none
-    /// is wired.
+    /// is wired: waited for in time, whatever the record's server does.
     fn assigned_now(&self, partition: &str) -> Result<Option<Assigned>> {
         let Some((open, _)) = &self.record else {
             return Ok(None);
@@ -1050,11 +1050,13 @@ impl Mover {
             store: "lake".into(),
             item: partition.to_string(),
         };
-        open()
-            .map_err(|failed| meridian_changes::seat::silent(&failed))
-            .and_then(|mut client| assignment::now(&mut client, &item))
-            .map_err(meridian_changes::seat::silent_where_cancelled)
-            .map_err(StoreError::Unavailable)
+        let open = Arc::clone(open);
+        meridian_changes::as_read::in_time(move || {
+            let mut client = open().map_err(|failed| meridian_changes::seat::silent(&failed))?;
+            assignment::now(&mut client, &item)
+        })
+        .map_err(meridian_changes::seat::silent_where_cancelled)
+        .map_err(StoreError::Unavailable)
     }
 
     fn owner_now(

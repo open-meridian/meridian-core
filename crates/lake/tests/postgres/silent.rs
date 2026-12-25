@@ -18,6 +18,8 @@ use meridian_lake::store::StoreError;
 mod heads;
 #[path = "silent/passed_over.rs"]
 mod passed_over;
+#[path = "silent/record.rs"]
+mod record;
 #[path = "silent/sweeps.rs"]
 mod sweeps;
 

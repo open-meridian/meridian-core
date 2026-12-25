@@ -19,7 +19,10 @@
 //!   ([`PostgresStore::learn_from_record`]), and neither moves nor splits.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
+use std::time::Instant;
 
+use meridian_changes::as_read::in_time;
 use meridian_changes::assignment::{self, Assigned, Change, Item, Mover, NotSet};
 use meridian_changes::moves::points;
 use meridian_changes::seat::silent;
@@ -57,12 +60,17 @@ impl OwedSplits {
     }
 }
 
+/// When a write's asks of the record end: what is left of its deadline
+/// ([`meridian_changes::moves::hold_now`]), read on the write's own thread.
+fn the_writes_end() -> Instant {
+    Instant::now() + meridian_changes::moves::hold_now()
+}
+
 /// A session `open` makes on the record, its statements bounded by what is
-/// left of the write's deadline ([`meridian_changes::moves::hold_now`]),
-/// never past the bound the session has; none once nothing is left. Its
-/// connect is bounded by its own timeout.
-fn within_the_write(open: &OpenRecord) -> std::result::Result<postgres::Client, String> {
-    let left = || match meridian_changes::moves::hold_now().as_millis() as i64 {
+/// left until `end`, never past the bound the session has; none once
+/// nothing is left. Its connect is bounded by its own timeout.
+fn ending_by(open: &OpenRecord, end: Instant) -> std::result::Result<postgres::Client, String> {
+    let left = || match end.saturating_duration_since(Instant::now()).as_millis() as i64 {
         0 => Err("the write's deadline is too near to ask it".to_string()),
         left => Ok(left),
     };
@@ -133,14 +141,19 @@ impl PostgresStore {
                  ({words}): ask again"
             ))
         };
-        let mut client = (placing.open)().map_err(|failed| unread(silent(&failed)))?;
-        if let Some((above, _)) = owed_above(&mut client, partition).map_err(unread)? {
+        let (open, of) = (Arc::clone(&placing.open), partition.to_string());
+        let (above, read) = in_time(move || {
+            let mut client = open().map_err(|failed| silent(&failed))?;
+            let above = owed_above(&mut client, &of)?;
+            Ok((above, assignment::now(&mut client, &item(&of))?))
+        })
+        .map_err(unread)?;
+        if let Some((above, _)) = above {
             return Err(StoreError::Unavailable(format!(
                 "{partition} is not split: the ownership record does not hold the split of \
                  {above} that made it yet: ask again in a moment"
             )));
         }
-        let read = assignment::now(&mut client, &item(partition)).map_err(unread)?;
         let refused = |words: String| StoreError::FailedPrecondition {
             field: "partition",
             words: format!("{partition} is not split: the ownership record {words}"),
@@ -245,7 +258,7 @@ impl PostgresStore {
     /// `conn`, holds it; one it does not is owed no more. One not made stays
     /// owed, and its caller goes on.
     pub(super) fn finish_owed_splits(&self, conn: &mut Connection, datasets: &[&str]) {
-        // Within the write's own deadline ([`within_the_write`]).
+        // Within the write's own deadline ([`ending_by`]).
         if self.owed_splits.held().is_empty() || meridian_changes::moves::hold_now().is_zero() {
             return;
         }
@@ -424,10 +437,14 @@ impl PostgresStore {
         parent: &str,
         by: &Mover,
     ) -> std::result::Result<(), NotSet> {
-        let open = || within_the_write(&*placing.open);
-        let mut client = open().map_err(|failed| NotSet::Failed(silent(&failed)))?;
-        let read = assignment::now(&mut client, &item(parent)).map_err(NotSet::Failed)?;
-        drop(client);
+        let end = the_writes_end();
+        let (asked, of) = (Arc::clone(&placing.open), item(parent));
+        let read = in_time(move || {
+            let mut client = ending_by(&*asked, end).map_err(|failed| silent(&failed))?;
+            assignment::now(&mut client, &of)
+        })
+        .map_err(NotSet::Failed)?;
+        let open = || ending_by(&*placing.open, end);
         let (Some(read), Some(children)) = (read, children_of(parent)) else {
             return Ok(());
         };

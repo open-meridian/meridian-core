@@ -9,8 +9,10 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
+use meridian_changes::as_read::Asks;
 use meridian_changes::assignment::Assigned;
 use meridian_changes::feed::Follower;
+use meridian_changes::seat::{silent, silent_where_cancelled};
 
 use super::LAKE;
 use crate::partition_moves::OpenRecord;
@@ -44,8 +46,12 @@ pub(super) struct Owners {
     /// read once.
     items: RwLock<Option<Arc<Items>>>,
     followed: Mutex<Followed>,
-    /// How many looks at the record were begun.
+    /// How many looks at the record were begun, and how many ended.
     begun: AtomicU64,
+    ended: AtomicU64,
+    /// The looks not answered yet, counted for this map alone: a record that
+    /// never answers a read's look refuses no write's.
+    asks: Asks,
 }
 
 /// The follower, and what the last look answered.
@@ -71,26 +77,32 @@ impl Owners {
     }
 
     /// The items as of the record's last change when this was asked, or
-    /// later. One look at a time, and those who ask while one is under way
-    /// share the next, its failure too: a record that does not answer holds
-    /// none of them longer than two looks. A look begun before the ask may
-    /// have read before a change the asker knows of, and is not shared. A
-    /// record that does not answer refuses, naming the control database
-    /// (T12); the map held is kept as it was.
-    pub(super) fn follow(&self, open: &OpenRecord) -> Result<Arc<Items>> {
-        let asked = self.begun.load(Ordering::SeqCst);
+    /// later. One look at a time, each waited for no longer than
+    /// [`Asks::in_time`] waits, whatever the record's server does. Those who
+    /// ask while one is under way share the next, its failure too, and that
+    /// one's failure where it fails: a record that does not answer holds
+    /// none of them longer than one look. A look begun before the ask may
+    /// have read before a change the asker knows of, and its items are not
+    /// shared. A record that does not answer refuses, naming the control
+    /// database (T12); the map held is kept as it was.
+    pub(super) fn follow(&self, open: &Arc<OpenRecord>) -> Result<Arc<Items>> {
+        let (begun, ended) = (&self.begun, &self.ended);
+        let asked = (begun.load(Ordering::SeqCst), ended.load(Ordering::SeqCst));
         let mut followed = self.followed.lock().unwrap_or_else(PoisonError::into_inner);
+        let begun_since = begun.load(Ordering::SeqCst) != asked.0;
+        let ended_since = ended.load(Ordering::SeqCst) != asked.1;
         // None after a look that panicked: made again.
-        let begun_since = self.begun.load(Ordering::SeqCst) != asked;
-        let looked = match followed.last.take().filter(|_| begun_since) {
+        let last = followed.last.take();
+        let looked = match last.filter(|last| begun_since || (ended_since && last.is_err())) {
             Some(shared) => shared,
             None => {
-                self.begun.fetch_add(1, Ordering::SeqCst);
-                let looked = followed.look(open);
+                begun.fetch_add(1, Ordering::SeqCst);
+                let looked = followed.look(&self.asks, open);
                 if let Ok(items) = &looked {
                     *self.items.write().unwrap_or_else(PoisonError::into_inner) =
                         Some(Arc::clone(items));
                 }
+                ended.fetch_add(1, Ordering::SeqCst);
                 looked
             }
         };
@@ -101,29 +113,35 @@ impl Owners {
 
 impl Followed {
     /// The follower followed to the record's last change, listed where it
-    /// was never read, and its items by name.
-    fn look(&mut self, open: &OpenRecord) -> std::result::Result<Arc<Items>, String> {
-        let unread = |failed: String| {
-            format!(
-                "where the lake's ranges are could not be read: {}: ask again",
-                meridian_changes::seat::silent_where_cancelled(failed)
-            )
-        };
-        let mut client =
-            open().map_err(|failed| unread(meridian_changes::seat::silent(&failed)))?;
-        let follower = match &mut self.follower {
-            Some(follower) => {
-                follower.follow(&mut client).map_err(unread)?;
-                follower
-            }
-            none => none.insert(Follower::list(&mut client, LAKE, None).map_err(unread)?),
-        };
-        Ok(Arc::new(Items(
+    /// was never read, and its items by name. The look has a copy: one given
+    /// up on ends when its connection does, and holds nothing here.
+    fn look(
+        &mut self,
+        asks: &Asks,
+        open: &Arc<OpenRecord>,
+    ) -> std::result::Result<Arc<Items>, String> {
+        let (open, held) = (Arc::clone(open), self.follower.clone());
+        let looked = asks.in_time(move || {
+            let mut client = open().map_err(|failed| silent(&failed))?;
+            let Some(mut follower) = held else {
+                return Follower::list(&mut client, LAKE, None).map_err(silent_where_cancelled);
+            };
             follower
-                .items()
-                .iter()
-                .map(|each| (each.item.clone(), each.assigned.clone()))
-                .collect(),
-        )))
+                .follow(&mut client)
+                .map_err(silent_where_cancelled)?;
+            Ok(follower)
+        });
+        let follower = looked
+            .unwrap_or_else(|unanswered| Err(silent(&unanswered)))
+            .map_err(|failed| {
+                format!("where the lake's ranges are could not be read: {failed}: ask again")
+            })?;
+        let items = follower
+            .items()
+            .iter()
+            .map(|each| (each.item.clone(), each.assigned.clone()))
+            .collect();
+        self.follower = Some(follower);
+        Ok(Arc::new(Items(items)))
     }
 }
