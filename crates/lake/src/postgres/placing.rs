@@ -304,7 +304,7 @@ impl PostgresStore {
         let mut record = (placing.open)().map_err(|failed| silent(&failed));
         // One group's take names no dataset begun since the seed, which may
         // be every one: their rows are read together.
-        let all = match &mut record {
+        let mut all = match &mut record {
             Ok(client) if !self.groups.several() => Some(rows_of_all(client)),
             _ => None,
         };
@@ -322,6 +322,15 @@ impl PostgresStore {
                 }
                 (None, Err(words)) => Err(words.clone()),
             };
+            // No row of it: every row is read, once, for a range split from
+            // it, whichever writer that is with.
+            if let (Ok(None), None, Ok(client)) = (&row, &all, &mut record) {
+                all = Some(rows_of_all(client));
+            }
+            let row = match &all {
+                Some(Err(words)) => Err(words.clone()),
+                _ => row,
+            };
             match row {
                 Ok(Some(row)) if row.placed_away(mine, count, self.database) => {
                     let words = elsewhere(&item.item, &row);
@@ -338,10 +347,10 @@ impl PostgresStore {
                     away.extend(short.map(|words| (item.item, Ok(words))));
                 }
                 // Split, and the split lost here: its ranges are the
-                // record's, in the take's own answer.
+                // record's.
                 Ok(None) => {
-                    let taken = by.items.iter().map(|held| (&held.item, &held.assigned));
-                    let lost = self.split_lost(&item.item, taken, |range| {
+                    let rows = all.iter().flatten().flatten();
+                    let lost = self.split_lost(&item.item, rows, |range| {
                         let sql = "SELECT 1 FROM lake_partition WHERE dataset = $1";
                         let held = client.query_opt(sql, &[&range]);
                         Ok(held.map_err(unavailable)?.is_some())
@@ -590,41 +599,39 @@ impl PostgresStore {
 
     /// The words `item`, open here and in no row of the record, is held
     /// with where one of `rows`, the record's, is a range it was split into,
-    /// placed with this writer in this database, which holds no row of it by
-    /// `held`: a restore to before the split, whose record names the split's
-    /// ranges and not the one they came of. What it held is reconciled, never
-    /// written on beside them nor split again (M2 2.3; 4.7 step 5; DL
-    /// 2026-12-24 23:16, 2).
-    // INTERIM(v32): a range split after the point its database is restored to is held unserved, with every row it holds, by the first take that raises it, and its split is never made again from the record, until a restore's reconcile (M2 4.7)
+    /// whichever writer group and database that is with, and this database
+    /// holds no row of it by `held`: a restore to before the split, whose
+    /// record names the split's ranges and not the one they came of. What it
+    /// held is reconciled, never written on beside them nor split again (M2
+    /// 2.3; 4.7 step 5; DL 2026-12-24 23:16, 2; 2026-12-25 02:12, 1).
+    // INTERIM(v32): a range split after the point its database is restored to is held unserved, with every row it holds, by the first take of its writer group, wherever the record places the split's ranges, and its split is never made again from the record, until a restore's reconcile (M2 4.7)
     fn split_lost<'a>(
         &self,
         item: &str,
         rows: impl Iterator<Item = (&'a String, &'a Assigned)>,
         mut held: impl FnMut(&str) -> Result<bool>,
     ) -> Result<Option<String>> {
-        let mine = (self.groups.mine(), Some(self.database));
         let of_it = rows
-            .filter(|(range, row)| (row.writer_group, row.database) == mine && *range != item)
+            .filter(|(range, _)| *range != item)
             .filter(|(range, _)| crate::range::lineage(range).iter().any(|of| of == item));
-        for (range, _) in of_it {
+        for (range, row) in of_it {
             if !held(range)? {
+                let database = row
+                    .database
+                    .map_or_else(|| "no database".into(), |d| format!("lake database {d}"));
                 return Ok(Some(meridian_changes::not_served(
                     item,
-                    &self.lost_here(&format!("{range}, split from it,")),
+                    &format!(
+                        "the ownership record places {range}, split from it, in writer group {} \
+                         in {database}, and {} holds no row of it: the split was lost there, and \
+                         it is served again once that database is reconciled with the record",
+                        row.writer_group,
+                        self.named_here()
+                    ),
                 )));
             }
         }
         Ok(None)
-    }
-
-    /// Why a range is not served whose split this database lost: the record
-    /// places `what` here.
-    fn lost_here(&self, what: &str) -> String {
-        format!(
-            "the ownership record places {what} in {}, which holds no row of it: its split was \
-             lost there, and it is served again once that database is reconciled with the record",
-            self.named_here()
-        )
     }
 
     /// [`Self::split_lost`] of `item`, held so, by the record's rows now.
@@ -913,9 +920,14 @@ impl PostgresStore {
         }
         for range in here {
             if self.range_tip(&range)?.is_none() {
+                let words = format!(
+                    "the ownership record places it in {}, which holds no row of it: its split \
+                     was lost there, and it is served again once that database is reconciled \
+                     with the record",
+                    self.named_here()
+                );
                 return Err(StoreError::Unserved(meridian_changes::not_served(
-                    &range,
-                    &self.lost_here("it"),
+                    &range, &words,
                 )));
             }
         }

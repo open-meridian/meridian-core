@@ -246,3 +246,25 @@ fn a_seed_after_a_lost_split_gives_its_open_range_no_row() {
         "{differs:?}"
     );
 }
+
+/// The same with both halves moved on to the other database since, where
+/// they are written: the range is held here all the same. Before, a half in
+/// another database was passed over, and two databases wrote its rows.
+#[test]
+fn a_range_whose_split_was_lost_is_held_with_its_halves_in_another_database() {
+    let (a, record, partition, closed) = moved_across_then("lake-begun-gone", |_, _, _| {});
+    drop(split_alone_lost(&a, &record, &partition));
+    let moved = "UPDATE ownership_assignment SET database = 0, writer_group = 0 WHERE parent = $1";
+    assert_eq!(session(&record).execute(moved, &[&partition]).unwrap(), 2);
+    let one = member(&a, &record);
+    let half = &halves(&partition)[0];
+    for ask in 0..3 {
+        let refused = write(&one, &partition, &format!("gone-{ask}"), &a.low)
+            .expect_err("written beside its halves");
+        for named in [half.as_str(), "lake database 0", "lake database 1"] {
+            assert!(refused.contains(named), "{ask}: {named}: {refused}");
+        }
+    }
+    let stands = [(partition.clone(), closed)];
+    assert_eq!(rows_held(&a.urls[1], &partition), stands);
+}

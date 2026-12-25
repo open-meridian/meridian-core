@@ -920,3 +920,45 @@ fn a_one_group_lakes_seeded_dataset_is_split_in_the_record_and_moves_at_two_grou
         other => panic!("begun again beside its ranges: {other:?}"),
     }
 }
+
+/// The split alone lost in the lake's database, by a restore to before it,
+/// once both halves are another group's: the next take holds the range by a
+/// half the record places in that group, and nothing is written on in it
+/// beside them. Before, a half was looked for among the taker's own, and the
+/// range was raised and written.
+#[test]
+fn a_range_whose_split_was_lost_is_held_with_both_its_halves_in_another_group() {
+    let lake = lake("lost");
+    lake.split(&lake.dataset).unwrap();
+    for half in &lake.halves() {
+        lake.moved(half);
+    }
+    let mut restored = postgres::Client::connect(&lake.url, postgres::NoTls).unwrap();
+    for sql in [
+        "DELETE FROM lake_partition WHERE parent = $1",
+        "UPDATE lake_partition SET closed_at = NULL WHERE dataset = $1",
+        "DELETE FROM lake_control_change WHERE $1 <> ''",
+    ] {
+        restored.execute(sql, &[&lake.dataset]).unwrap();
+    }
+    let stood = range_row(&lake.url, &lake.dataset);
+    let next = lake.one_more_of_group_0();
+    wired(&next, opener(&lake.record), &Held::default());
+    taken_over(&next, &lake.record, (0, 2), "lake-0_b2", None);
+    for ask in 0..3 {
+        let rows = vec![trade(&lake.dataset, &format!("{ask}"), "BTC-USD", 20)];
+        let refused = next
+            .record(&lake.dataset, rows, 2_000)
+            .expect_err("written beside its halves")
+            .to_string();
+        for named in [
+            &format!("{}/", lake.dataset),
+            "writer group 1",
+            "holds no row of it",
+        ] {
+            assert!(refused.contains(named), "{ask}: {named}: {refused}");
+        }
+        assert_eq!(range_row(&lake.url, &lake.dataset), stood, "{refused}");
+    }
+    assert_eq!(names(&lake.record, &lake.dataset), lake.halves());
+}
