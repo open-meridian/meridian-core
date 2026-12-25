@@ -1418,7 +1418,7 @@ def a_held_stores_time_from_first_ready_to_its_take_and_the_longest_refused_spel
     points", 1): how long a store nobody held stayed free once a copy of it
     said it was ready (the review's finding 5), and the longest a copy said
     it was refused on one connection before it made another, which
-    MOVES_WITHIN is not held to: 7.41 s in PR CI's second run of PR 259."""
+    MOVES_WITHIN is not held to: 8.41 s, the book's, in PR CI's first run of PR 259."""
     READY, REFUSED = "ready, it could take the lease", "not ready, the broker refused its ask on this connection"
     FIRST = "not ready, nothing asked yet on this connection"
     stood = [pod("conductor-new-a", ready=False), pod("conductor-new-b", ready=False)]
