@@ -15,21 +15,18 @@ use crate::store::{Expiring, Result, Store, StoreError};
 pub(super) type Found = BTreeMap<String, u32>;
 
 /// The orders due to expire in the partitions of `share` that stand open in
-/// `store` as they were routed, and the partitions that do not.
-fn due_in(
-    store: &PostgresStore,
-    mut share: Share,
-    now_ns: i64,
-) -> Result<(Vec<(String, String)>, Vec<String>)> {
+/// `store` as they were routed, and in words the partitions that do not.
+fn due_in(store: &PostgresStore, mut share: Share, now_ns: i64) -> Result<Expiring> {
     let mut left = Vec::new();
     loop {
         match answering_for(&share, || store.expiring(now_ns))? {
-            Answered::Whole(due) => return Ok((due.orders, left)),
+            Answered::Whole(due) => return Ok(Expiring { left, ..due }),
             // Fewer each time: what it crossed is not asked for again.
             Answered::Crossed(crossed) => {
                 share.partitions.retain(|held| !crossed.contains(held));
                 share.routed.retain(|held, _| !crossed.contains(held));
-                left.extend(crossed);
+                let words = "moved or taken over since this member's map";
+                left.extend(crossed.iter().map(|p| format!("partition {p}, {words}")));
             }
         }
     }
@@ -174,14 +171,10 @@ impl Spread {
             .collect();
         for (d, answer) in meridian_changes::as_read::each_in_time(looks).flatten() {
             match answer {
-                Ok((orders, crossed)) => {
+                Ok(due) => {
                     silent.remove(&d);
-                    out.orders.extend(orders);
-                    out.left.extend(crossed.into_iter().map(|partition| {
-                        format!(
-                            "partition {partition}, moved or taken over since this member's map"
-                        )
-                    }));
+                    out.orders.extend(due.orders);
+                    out.left.extend(due.left);
                 }
                 Err(failed) => {
                     silent.insert(d, failed.to_string());
