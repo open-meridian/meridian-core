@@ -14,6 +14,8 @@ use super::*;
 mod parts;
 mod review2;
 
+use parts::{first_take, item};
+
 const NONE: Budget = Budget {
     takes: 0,
     crashes: 0,
@@ -567,14 +569,26 @@ fn record_lost_move_one_db() {
 
 #[test]
 #[ignore = "a search too big for the lib tier at its PR budget, each run alone: make test-sim-ownership"]
-fn record_lost_move() {
-    holds(lost_move());
+fn record_lost_move_item_0() {
+    holds(item(0, lost_move()));
 }
 
 #[test]
 #[ignore = "a search too big for the lib tier at its PR budget, each run alone: make test-sim-ownership"]
-fn record_restore() {
-    holds(restore());
+fn record_lost_move_item_1() {
+    holds(item(1, lost_move()));
+}
+
+#[test]
+#[ignore = "a search too big for the lib tier at its PR budget, each run alone: make test-sim-ownership"]
+fn record_restore_item_0() {
+    holds(item(0, restore()));
+}
+
+#[test]
+#[ignore = "a search too big for the lib tier at its PR budget, each run alone: make test-sim-ownership"]
+fn record_restore_item_1() {
+    holds(item(1, restore()));
 }
 
 #[test]
@@ -621,8 +635,14 @@ fn record_control_one_group() {
 
 #[test]
 #[ignore = "a search too big for the lib tier at its PR budget, each run alone: make test-sim-ownership"]
-fn record_restore_twice_one_group() {
-    holds(one_group(restore_twice()));
+fn record_restore_twice_one_group_member_0() {
+    holds(first_take(0, one_group(restore_twice())));
+}
+
+#[test]
+#[ignore = "a search too big for the lib tier at its PR budget, each run alone: make test-sim-ownership"]
+fn record_restore_twice_one_group_member_1() {
+    holds(first_take(1, one_group(restore_twice())));
 }
 
 #[test]
@@ -1329,24 +1349,29 @@ fn the_target_first_switch_is_red() {
 
 #[test]
 #[ignore = "a search too big for the lib tier at its PR budget, each run alone: make test-sim-ownership"]
-fn a_lost_moving_commit_served_without_reconcile_is_red() {
+fn a_lost_moving_commit_served_without_reconcile_is_red_item_0() {
+    a_lost_moving_commit_is_red(item(0, lost_move()));
+}
+
+#[test]
+#[ignore = "a search too big for the lib tier at its PR budget, each run alone: make test-sim-ownership"]
+fn a_lost_moving_commit_served_without_reconcile_is_red_item_1() {
+    a_lost_moving_commit_is_red(item(1, lost_move()));
+}
+
+fn a_lost_moving_commit_is_red(scope: Scope) {
     // I10 as written is red at any serve before reconcile (definitional);
     // I8 is red only through the lost `moving` commit served: the switch or
     // the abort that ended `moving`, answered not known and lost with the
     // control database's tail. Since the seat compare (batch 1219b, item
     // 1), the shortest is the lost abort's: the fence names the item and
-    // the target is opened regardless.
-    planted(Design::NoReconcile, lost_move(), "I10 reconcile");
+    // the target is opened regardless. Both parts find both.
+    planted(Design::NoReconcile, scope, "I10 reconcile");
     let property = "I8 every move ends";
-    let checker = run(
-        Design::NoReconcile,
-        lost_move(),
-        Amend::all(),
-        Some(property),
-    );
+    let checker = run(Design::NoReconcile, scope, Amend::all(), Some(property));
     let path = checker
         .discovery(property)
-        .unwrap_or_else(|| panic!("NoReconcile not red on I8 in {}", lost_move().name));
+        .unwrap_or_else(|| panic!("NoReconcile not red on I8 in {}", scope.name));
     let actions = path.into_actions();
     eprintln!("NoReconcile red on I8: {}", trace(&actions));
     let at = |f: &dyn Fn(&Action) -> bool| actions.iter().position(f);

@@ -789,22 +789,29 @@ test: tests-image
 # sum: 567 s and 566 s of 1133 (and 407 and 423 of 2026-12-19's 830). A
 # search added joins the shorter leg.
 SIM_LEG_1 := \
-	ownership::tests::a_lost_moving_commit_served_without_reconcile_is_red \
+	ownership::tests::a_lost_moving_commit_served_without_reconcile_is_red_item_0 \
+	ownership::tests::a_lost_moving_commit_served_without_reconcile_is_red_item_1 \
 	ownership::tests::record_control \
 	ownership::tests::record_control_one_group \
 	ownership::tests::record_control_twice \
 	ownership::tests::record_control_twice_one_group \
 	ownership::tests::record_lost_move_one_db \
-	ownership::tests::record_restore \
+	ownership::tests::record_restore_item_0 \
+	ownership::tests::record_restore_item_1 \
 	ownership::tests::record_restore_twice \
-	ownership::tests::record_restore_twice_one_group
+	ownership::tests::record_restore_twice_one_group_member_0 \
+	ownership::tests::record_restore_twice_one_group_member_1
 SIM_LEG_2 := \
-	ownership::tests::record_lost_move \
+	ownership::tests::record_lost_move_item_0 \
+	ownership::tests::record_lost_move_item_1 \
 	ownership::tests::review2::record_control_twice_shared \
 	ownership::tests::review2::record_lost_move_one_db_shared \
-	ownership::tests::review2::record_lost_move_shared \
-	ownership::tests::review2::record_restore_shared \
-	ownership::tests::review2::the_fence_finds_the_other_head_let_go_and_open \
+	ownership::tests::review2::record_lost_move_shared_item_0 \
+	ownership::tests::review2::record_lost_move_shared_item_1 \
+	ownership::tests::review2::record_restore_shared_item_0 \
+	ownership::tests::review2::record_restore_shared_item_1 \
+	ownership::tests::review2::the_fence_finds_the_other_head_let_go_and_open_item_0 \
+	ownership::tests::review2::the_fence_finds_the_other_head_let_go_and_open_item_1 \
 	ownership::tests::review2::the_undo_side_fence_alone_is_red
 SIM_LEG ?=
 SIM_LEG_SEARCHES = $(SIM_LEG_$(SIM_LEG))
