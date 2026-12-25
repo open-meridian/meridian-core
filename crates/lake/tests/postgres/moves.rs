@@ -609,7 +609,9 @@ pub(super) fn record_of(
 /// written once in database 2, and a record holding the three groups'
 /// seats with the dataset seeded there. The databases, group 0's stores,
 /// the dataset and the record.
-fn three_databases(tag: &str) -> (Vec<Scratch>, Vec<Arc<PostgresStore>>, String, Scratch) {
+pub(super) fn three_databases(
+    tag: &str,
+) -> (Vec<Scratch>, Vec<Arc<PostgresStore>>, String, Scratch) {
     three_databases_owned(tag, 2)
 }
 

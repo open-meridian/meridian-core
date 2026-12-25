@@ -33,6 +33,7 @@ use meridian_changes::groups::Groups;
 use meridian_changes::{ReadChangesReply, ReadError};
 use meridian_domain::v1::{EntitlementsChangedEvent, SourcePriority};
 
+mod copied;
 mod named;
 
 use crate::partition_moves::held;
@@ -289,9 +290,6 @@ impl Answered {
         Ok(())
     }
 }
-
-/// A page of database 0's annotations read at once by a reconcile.
-const RECONCILE_PAGE: usize = 2_000;
 
 impl Spread {
     /// The stores of every database, database 0 first, for a member of
@@ -1123,39 +1121,6 @@ impl Spread {
         runs
     }
 
-    /// Database 0's aliases, closed-day re-checks and assessments copied
-    /// into every other database that should hold them, where missing:
-    /// answers what each database was missing. Run whenever a member starts
-    /// and at each sweep, and after each annotation database 0 keeps, so a
-    /// crash between databases is repaired.
-    pub fn reconcile(&self) -> Result<Vec<Repaired>> {
-        let mut repaired = vec![Repaired::default(); self.stores.len()];
-        if self.stores.len() < 2 {
-            return Ok(repaired);
-        }
-        let aliases = self.home().alias_rows()?;
-        for (d, store) in self.stores.iter().enumerate().skip(1) {
-            repaired[d].aliases = store.copy_aliases(&aliases)?;
-        }
-        let amendments = self.home().closed_day_amendments()?;
-        for chunk in amendments.chunks(RECONCILE_PAGE) {
-            for (d, part) in self.by_database(chunk, |a| &a.dataset)? {
-                if d != 0 {
-                    repaired[d as usize].amendments += self.database(d).copy_amendments(&part)?;
-                }
-            }
-        }
-        let assessments = self.home().assessments()?;
-        for chunk in assessments.chunks(RECONCILE_PAGE) {
-            for (d, part) in self.by_database(chunk, |a| &a.dataset)? {
-                if d != 0 {
-                    repaired[d as usize].assessments += self.database(d).copy_assessments(&part)?;
-                }
-            }
-        }
-        Ok(repaired)
-    }
-
     /// [`Self::reconcile`], saying what any database was missing.
     pub fn reconcile_and_say(&self) {
         match self.reconcile() {
@@ -1188,50 +1153,6 @@ impl Spread {
             relayed += home.relay_control(&store.control_entries()?)?;
         }
         Ok(relayed)
-    }
-
-    // INTERIM(v32): closed-day re-checks and quality assessments go to the database of their dataset, not of the row's range, and a move copies neither, so a range moved to another database reads its rows with the old flag, one never split until the next reconcile and a split child until v32 item 2's stage 2 copies each to every database holding a range of its dataset, through `reconcile`
-    fn by_database<T: Clone>(
-        &self,
-        items: &[T],
-        dataset: impl Fn(&T) -> &String,
-    ) -> Result<BTreeMap<u32, Vec<T>>> {
-        let mut out: BTreeMap<u32, Vec<T>> = BTreeMap::new();
-        for item in items {
-            out.entry(self.of(dataset(item))?)
-                .or_default()
-                .push(item.clone());
-        }
-        Ok(out)
-    }
-
-    /// `items`, recorded in database 0, copied by `copy` into each one's
-    /// dataset's own database. One not copied is said, as `what`, and the
-    /// next reconcile copies it: one whose database cannot be told keeps no
-    /// other from its own.
-    fn copied_out<T: Clone>(
-        &self,
-        items: &[T],
-        dataset: impl Fn(&T) -> &String,
-        what: &str,
-        copy: impl Fn(&PostgresStore, &[T]) -> Result<u64>,
-    ) {
-        let mut told: BTreeMap<u32, Vec<T>> = BTreeMap::new();
-        for item in items {
-            match self.of(dataset(item)) {
-                Ok(d) => told.entry(d).or_default().push(item.clone()),
-                Err(failed) => {
-                    tracing::warn!(dataset = dataset(item), %failed, "{what} were not copied into their dataset's lake database; the next reconcile copies them")
-                }
-            }
-        }
-        for (d, part) in told {
-            if d != 0 {
-                if let Err(failed) = copy(self.database(d), &part) {
-                    tracing::warn!(database = d, %failed, "{what} were not copied into a lake database; the next reconcile copies them");
-                }
-            }
-        }
     }
 
     /// A read's rows from each run's database in turn, merged in the order

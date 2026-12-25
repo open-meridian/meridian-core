@@ -112,8 +112,9 @@ impl Spread {
     /// The store `partition` is read in, alone of the lake's: the one the
     /// ownership record names, where one is wired, its map followed once
     /// more where the range is let go there, or not there though the record
-    /// says it was ([`rows_were_there`]); else [`Self::of`]'s, by this
-    /// member's own counts.
+    /// says it was ([`rows_were_there`]). Where the record names no such
+    /// item: [`Self::unnamed`]. [`Self::of`]'s, by this member's own counts,
+    /// only where no record is wired.
     pub(super) fn holding(&self, partition: &str) -> Result<&Arc<PostgresStore>> {
         if self.stores.len() > 1 && partition != meridian_changes::CONTROL {
             if let Some(open) = self.own().record_open() {
@@ -121,8 +122,10 @@ impl Spread {
                 for fresh in [false, true] {
                     let routed = self.routed_by_record(&*open, &dataset, fresh)?;
                     let Some((named, _)) = routed.items.get(partition) else {
-                        // Never begun, or no item of its own: its dataset's.
-                        break;
+                        match self.unnamed(partition, &routed, fresh)? {
+                            Some(store) => return Ok(store),
+                            None => continue,
+                        }
                     };
                     let store = self.database(*named);
                     let tip = store.range_tip(partition).map_err(|failed| {
@@ -145,6 +148,49 @@ impl Spread {
             }
         }
         Ok(self.database(self.of(partition)?))
+    }
+
+    /// The store `partition` is read in where `routed`, its dataset's items
+    /// by the record, does not name it, never by asking every database (DL
+    /// 2026-12-25 00:19, 2): a dataset the record holds nothing of, its
+    /// owner's home, which answers it empty, as any read of it; one split,
+    /// a database the record names for its ranges, the first that holds its
+    /// closed row where they are in several; and a range of an item the
+    /// record does not hold as split yet, the map `fresh`, that item's.
+    /// None where the map is not fresh and does not cover it; refused where
+    /// it is.
+    fn unnamed(
+        &self,
+        partition: &str,
+        routed: &Routed,
+        fresh: bool,
+    ) -> Result<Option<&Arc<PostgresStore>>> {
+        let (of, lo, hi) = crate::range::parse(partition);
+        let mut databases = std::collections::BTreeSet::new();
+        for (item, (named, _)) in &routed.items {
+            let (_, from, to) = crate::range::parse(item);
+            if (lo <= from && to <= hi) || (fresh && from <= lo && hi <= to) {
+                databases.insert(*named);
+            }
+        }
+        if routed.items.is_empty() {
+            databases.extend(routed.followed.get(of).into_iter().flatten());
+        }
+        if fresh && databases.is_empty() {
+            return Err(StoreError::Unavailable(format!(
+                "range {partition} is in no item the ownership record holds of {of}: ask again"
+            )));
+        }
+        for d in databases.iter().filter(|_| databases.len() > 1) {
+            let tip = self
+                .database(*d)
+                .range_tip(partition)
+                .map_err(|failed| crate::postgres::whereabouts_unread(partition, *d, &failed))?;
+            if tip.is_some() {
+                return Ok(Some(self.database(*d)));
+            }
+        }
+        Ok(databases.first().map(|d| self.database(*d)))
     }
 
     /// Each database's counts, a dataset's summed across them (step 3d):

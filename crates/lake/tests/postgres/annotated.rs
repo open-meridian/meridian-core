@@ -1,0 +1,178 @@
+//! Rows PR 1b, row 3: another group's dataset is found by the ownership
+//! record's map, never by asking every lake database (M2 2.3; 5 rules 2 to
+//! 4; 6.2; DL 2026-12-25 00:19, 2). A silent database that holds nothing of
+//! it holds up nothing of it.
+
+use super::begun::silenced;
+use super::moves::closes::take_items_among;
+use super::moves::{opener, three_databases};
+use super::*;
+use meridian_changes::assignment;
+use meridian_changes::groups::Groups;
+use meridian_domain::v1::QualityState;
+use meridian_lake::partition_moves::OpenRecord;
+use meridian_lake::spread::Spread;
+use meridian_lake::store::Assessment;
+
+/// Group 0's member of [`three_databases`], its stores wired to the record
+/// `open` reaches, each session's statements bounded, so a database whose heads are locked
+/// answers nothing.
+fn zero_of(urls: &[Scratch], open: Arc<OpenRecord>) -> Spread {
+    let groups = Groups::new(0, 3).unwrap();
+    let stores: Vec<Arc<PostgresStore>> = urls
+        .iter()
+        .enumerate()
+        .map(|(d, url)| {
+            let joined = if url.contains('?') { '&' } else { '?' };
+            let bounded = format!("{}{joined}options=-c%20statement_timeout%3D500", &**url);
+            let store = PostgresStore::connect(&bounded, 4)
+                .unwrap()
+                .with_groups(groups)
+                .with_databases(3)
+                .in_database(d as u32);
+            store.places_through_record(Arc::clone(&open), Arc::new(|| None));
+            Arc::new(store)
+        })
+        .collect();
+    Spread::new(stores, groups)
+}
+
+/// Group 2's store of the database at `url`, the lake's `database`.
+fn two_in(url: &Scratch, database: u32) -> PostgresStore {
+    PostgresStore::connect(url, 2)
+        .unwrap()
+        .with_groups(Groups::new(2, 3).unwrap())
+        .with_databases(3)
+        .in_database(database)
+}
+
+/// [`three_databases`], the dataset, group 2's, held in database 1 and in no
+/// other: away from its group's home, as a moved range is. The databases,
+/// the dataset and the record, which names it there.
+fn held_in_one(tag: &str) -> (Vec<Scratch>, String, Scratch) {
+    let (urls, _stores, dataset, record) = three_databases(tag);
+    let one = two_in(&urls[1], 1);
+    one.adopt().unwrap();
+    one.record(&dataset, vec![trade(&dataset, "k", "BTC-USD", 10)], 1_000)
+        .expect("written in database 1");
+    let change = |url: &Scratch, sql: &str| {
+        let mut client = postgres::Client::connect(url, postgres::NoTls).unwrap();
+        assert_eq!(client.execute(sql, &[&dataset]).unwrap(), 1, "{sql}");
+    };
+    change(&urls[2], "DELETE FROM lake_partition WHERE dataset = $1");
+    change(
+        &record,
+        "UPDATE ownership_assignment SET database = 1 WHERE item = $1",
+    );
+    // Its group's take: its head there at the token the record holds.
+    one.take_over(&take_items_among(&record, 2, "lake-2", 3))
+        .expect("raised");
+    (urls, dataset, record)
+}
+
+fn assessed(dataset: &str, at_ns: i64) -> Assessment {
+    Assessment {
+        dataset: dataset.to_string(),
+        sequence: 1,
+        row_key: "k".into(),
+        version: 1,
+        state: QualityState::Suspicious as i32,
+        reasons: Vec::new(),
+        by_instance: "a-test".into(),
+        at_ns,
+    }
+}
+
+/// When each assessment of `dataset` the database at `url` holds was made.
+fn kept(url: &Scratch, dataset: &str) -> Vec<i64> {
+    postgres::Client::connect(url, postgres::NoTls)
+        .unwrap()
+        .query(
+            "SELECT at_ns FROM lake_quality_assessment WHERE dataset = $1 ORDER BY at_ns",
+            &[&dataset],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect()
+}
+
+/// Group 2's dataset in database 1, and its group's home, which holds nothing
+/// of it, silent: an assessment is copied beside its rows, and the next
+/// reconcile copies one a crash left in database 0 alone. Before, both
+/// waited for that one.
+#[test]
+fn another_groups_dataset_is_annotated_beside_a_silent_database_that_holds_none_of_it() {
+    let (urls, dataset, record) = held_in_one("annotated");
+    let zero = zero_of(&urls, opener(&record));
+    let silent = silenced(&urls[2]);
+    zero.assess(&[assessed(&dataset, 7)]).expect("kept");
+    assert_eq!(kept(&urls[1], &dataset), [7]);
+    zero.database(0)
+        .assess(&[assessed(&dataset, 8)])
+        .expect("kept in database 0");
+    let reconciled = zero.reconcile();
+    assert_eq!(kept(&urls[1], &dataset), [7, 8], "{reconciled:?}");
+    drop(silent);
+    zero.reconcile().expect("every database answers");
+}
+
+/// `dataset`, group 2's in database 1 at `url`, split there and in the
+/// record.
+fn split_in(url: &Scratch, record: &Scratch, dataset: &str) {
+    let two = two_in(url, 1);
+    two.split_partition(dataset, "admin-1", "two halves", 1_100)
+        .expect("split");
+    let mut client = postgres::Client::connect(record, postgres::NoTls).unwrap();
+    client
+        .execute(
+            "DELETE FROM ownership_assignment WHERE item = $1",
+            &[&dataset],
+        )
+        .unwrap();
+    let ((lo, mid), (next, hi)) = meridian_lake::range::halves(0, u16::MAX).unwrap();
+    for (lo, hi) in [(lo, mid), (next, hi)] {
+        let half = assignment::Item {
+            store: "lake".into(),
+            item: meridian_lake::range::id(dataset, lo, hi),
+        };
+        assignment::seed(&mut client, &half, 2, 1, 1).unwrap();
+    }
+}
+
+/// The dataset split where it is: asked by its ranges, as the record names
+/// them, not by its own name, which it holds no longer.
+#[test]
+fn a_split_datasets_annotations_go_where_the_record_names_its_ranges() {
+    let (urls, dataset, record) = held_in_one("annotated-split");
+    split_in(&urls[1], &record, &dataset);
+    let zero = zero_of(&urls, opener(&record));
+    let silent = silenced(&urls[2]);
+    zero.assess(&[assessed(&dataset, 7)]).expect("kept");
+    assert_eq!(kept(&urls[1], &dataset), [7]);
+    assert_eq!(zero.lowest_kept(&dataset).expect("read there"), Some(1));
+    drop(silent);
+}
+
+/// The database that holds the dataset silent, or the record: what is kept
+/// in database 0 stays, and the reconcile after copies it. Nothing goes to
+/// a database the record does not name.
+#[test]
+fn an_annotation_waits_for_its_datasets_own_database_or_the_record() {
+    let (urls, dataset, record) = held_in_one("annotated-own");
+    let zero = zero_of(&urls, opener(&record));
+    let silent = silenced(&urls[1]);
+    zero.assess(&[assessed(&dataset, 7)]).expect("kept");
+    let refused = zero.reconcile().expect_err("database 1 is silent");
+    assert!(refused.to_string().contains("database 1"), "{refused}");
+    drop(silent);
+    // No map held, and no record to read it from: no database is guessed.
+    let unread = zero_of(&urls, Arc::new(|| Err("down".into())));
+    let refused = unread.reconcile().expect_err("the record is down");
+    assert!(refused.to_string().contains("ask again"), "{refused}");
+    for elsewhere in [&urls[2], &urls[1]] {
+        assert_eq!(kept(elsewhere, &dataset), Vec::<i64>::new());
+    }
+    zero.reconcile().expect("it answers again");
+    assert_eq!(kept(&urls[1], &dataset), [7]);
+}

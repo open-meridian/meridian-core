@@ -228,7 +228,7 @@ pub(in super::super) fn take_items_of(
 }
 
 /// [`take_items_of`], the lake's writer groups `writer_groups` in all.
-fn take_items_among(
+pub(in super::super) fn take_items_among(
     record: &str,
     group: u32,
     holder: &str,

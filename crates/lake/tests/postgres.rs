@@ -16821,6 +16821,8 @@ fn months_made_before_a_write_ahead_batch_wait_as_long_as_it_does() {
     );
 }
 
+#[path = "postgres/annotated.rs"]
+mod annotated;
 #[path = "postgres/begun.rs"]
 mod begun;
 

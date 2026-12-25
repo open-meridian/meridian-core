@@ -89,7 +89,7 @@ fn begun_at_one_group(urls: &[Scratch], dataset: &str) {
 
 /// A session holding every head of database `url`, whose bounded readers
 /// are answered nothing while it lives.
-fn silenced(url: &Scratch) -> postgres::Client {
+pub(super) fn silenced(url: &Scratch) -> postgres::Client {
     let mut client = postgres::Client::connect(url, postgres::NoTls).unwrap();
     client
         .batch_execute("BEGIN; LOCK TABLE lake_partition IN ACCESS EXCLUSIVE MODE")
