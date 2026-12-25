@@ -155,8 +155,10 @@ impl Mover {
 
     /// Each range of `listed`, the record's rows, let go in every database
     /// but the one its open row names: what a mover that stopped before it
-    /// did left there. Its caller holds the one-at-a-time lock.
-    pub(super) fn let_go_listed(&self, listed: &[assignment::ItemToken]) {
+    /// did left there. Its caller holds the one-at-a-time lock, so no
+    /// database in `silent` is asked, and one that does not answer goes
+    /// there: the next sweep looks in it again.
+    pub(super) fn let_go_listed(&self, listed: &[assignment::ItemToken], silent: &mut Silent) {
         if self.stores.len() < 2 {
             return;
         }
@@ -177,9 +179,13 @@ impl Mover {
             let (None, Some(named)) = (row.moving_to, row.database) else {
                 continue;
             };
+            // Nothing is let go but beside its open row there.
+            if silent.contains(&(named as usize)) {
+                continue;
+            }
             for d in (0..self.stores.len()).filter(|d| *d != named as usize) {
                 let key = (d, partition.clone());
-                if self.is_let_gone(&key, row.token) {
+                if silent.contains(&d) || self.is_let_gone(&key, row.token) {
                     continue;
                 }
                 let gone = match self.stores[d].holds_latest(partition) {
@@ -189,9 +195,15 @@ impl Mover {
                     Ok(true) => match self.is_open(named as usize, partition) {
                         Ok(true) => self.let_go_in(d, partition, row.token),
                         Ok(false) => Ok(None),
-                        Err(failed) => Err(failed),
+                        Err(failed) => {
+                            silent.insert(named as usize);
+                            Err(failed)
+                        }
                     },
-                    Err(failed) => Err(failed),
+                    Err(failed) => {
+                        silent.insert(d);
+                        Err(failed)
+                    }
                 };
                 if let Ok(Some(_)) = &gone {
                     self.found_let_gone(key, row.token);

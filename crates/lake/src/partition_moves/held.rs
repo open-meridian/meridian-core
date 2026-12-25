@@ -76,7 +76,7 @@ impl Mover {
         if !of_a_split(partition) {
             return Ok(None);
         }
-        let Some((_, d)) = self.misplaced(partition)? else {
+        let Some((_, d)) = self.misplaced(partition, &mut super::Silent::new())? else {
             return Ok(None);
         };
         Ok(self.stores[d]

@@ -8,9 +8,13 @@ use super::*;
 
 impl Mover {
     /// Each database's points, in the order of the stores: none of one that
-    /// does not answer, whose points are ended by a later sweep.
-    pub(super) fn points_kept(&self) -> Vec<Vec<(String, String)>> {
-        let kept = self.stores.iter().map(|store| {
+    /// does not answer, or did not already, in `silent`, whose points are
+    /// ended by a later sweep.
+    pub(super) fn points_kept(&self, silent: &Silent) -> Vec<Vec<(String, String)>> {
+        let kept = self.stores.iter().enumerate().map(|(d, store)| {
+            if silent.contains(&d) {
+                return Vec::new();
+            }
             store.points_kept().unwrap_or_else(|failed| {
                 tracing::debug!(%failed, "a lake database's take-back points were not read");
                 Vec::new()

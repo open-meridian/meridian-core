@@ -16,6 +16,8 @@ use meridian_lake::store::StoreError;
 
 #[path = "silent/passed_over.rs"]
 mod passed_over;
+#[path = "silent/sweeps.rs"]
+mod sweeps;
 
 /// Two lake databases, the second's sessions of the fresh member's giving up
 /// after a second: writer group 0's home is the first.

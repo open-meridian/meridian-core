@@ -13,14 +13,18 @@ impl Mover {
         // Each move the record holds `moving` that no mover is under way of
         // -- its mover stopped, or its abort not made -- finished or undone
         // from the record first (M2 4.2, Crashes).
-        let (mut ended, held) = self.finished_or_held();
+        let (mut ended, held, mut silent) = self.finished_or_held();
         // A range left as it is just now, held or not read, is not moved by
         // the count in the same sweep.
         let mut seen = held;
-        for store in &self.stores {
+        for (d, store) in self.stores.iter().enumerate() {
+            if silent.contains(&d) {
+                continue;
+            }
             let ranges = match store.ranges() {
                 Ok(ranges) => ranges,
                 Err(failed) => {
+                    silent.insert(d);
                     tracing::warn!(%failed, "the lake's ranges were not read");
                     continue;
                 }
@@ -33,7 +37,7 @@ impl Mover {
                 // hand read then, so a move by hand that ended a moment ago
                 // is never undone (the review's C8).
                 let alone = self.one.lock().expect("moves poisoned");
-                let done = self.rebalance_one(&partition);
+                let done = self.rebalance_one(&partition, &mut silent);
                 if let Some(Ok(done)) = &done {
                     self.log(done);
                 }
@@ -59,19 +63,24 @@ impl Mover {
     }
 
     /// `partition` moved where the count now places it, or opened in its
-    /// owner's home: its move's ending, or none where it stays.
-    fn rebalance_one(&self, partition: &str) -> Option<Result<Ended>> {
+    /// owner's home: its move's ending, or none where it stays, as it does
+    /// while a database that may hold it is in `silent`.
+    fn rebalance_one(&self, partition: &str, silent: &mut Silent) -> Option<Result<Ended>> {
+        if silent.contains(&0) {
+            return None;
+        }
         // Where a deployment admin moved a range by hand, it stays (section
         // 6.8), and so do the ranges split from it since (C8): only a count
         // lowered past its group moves it again.
         let by_hand = match self.stores[0].moved_by_hand() {
             Ok(by_hand) => by_hand,
             Err(failed) => {
+                silent.insert(0);
                 tracing::warn!(%failed, "the moves by hand were not read: no range moved by the count");
                 return None;
             }
         };
-        let away = match self.misplaced(partition) {
+        let away = match self.misplaced(partition, silent) {
             Ok(away) => away,
             Err(failed) => {
                 tracing::warn!(partition, %failed, "a range's databases were not read");

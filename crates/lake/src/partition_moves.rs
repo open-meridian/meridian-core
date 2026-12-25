@@ -170,6 +170,10 @@ pub struct Mover {
     past: std::sync::atomic::AtomicUsize,
 }
 
+/// The databases, by number, that did not answer in one sweep: asked
+/// nothing more in it, so that no range of another waits for one again.
+type Silent = BTreeSet<usize>;
+
 /// A move intended in the record (M2 4.2 step 1): its item, and its row as
 /// the intent left it, which the switch or the abort compares.
 struct Intended {
@@ -479,11 +483,11 @@ impl Mover {
     }
 
     /// [`Self::finish_or_undo`], and the ranges it left as they are: held,
-    /// or not finished this time.
-    fn finished_or_held(&self) -> (Vec<Ended>, BTreeSet<String>) {
-        let mut left = BTreeSet::new();
+    /// or not finished this time; and the databases that did not answer it.
+    fn finished_or_held(&self) -> (Vec<Ended>, BTreeSet<String>, Silent) {
+        let (mut left, mut silent) = (BTreeSet::new(), Silent::new());
         let Some((open, _)) = &self.record else {
-            return (Vec::new(), left);
+            return (Vec::new(), left, silent);
         };
         let alone = self.one.lock().expect("moves poisoned");
         let listed = open()
@@ -493,7 +497,7 @@ impl Mover {
             Ok(listed) => listed,
             Err(failed) => {
                 tracing::warn!(%failed, "the record's moves were not read: none finished or undone");
-                return (Vec::new(), left);
+                return (Vec::new(), left, silent);
             }
         };
         // The rows each database holds, read once: a row the record holds
@@ -504,15 +508,17 @@ impl Mover {
         let heads: Vec<Option<BTreeMap<String, Head>>> = self
             .stores
             .iter()
-            .map(|store| match store.heads_held() {
+            .enumerate()
+            .map(|(d, store)| match store.heads_held() {
                 Ok(heads) => Some(heads),
                 Err(failed) => {
+                    silent.insert(d);
                     tracing::warn!(%failed, "a lake database's rows were not read");
                     None
                 }
             })
             .collect();
-        let points = self.points_kept();
+        let points = self.points_kept(&silent);
         let mut finished = Vec::new();
         let mut past = 0;
         for held in &listed.items {
@@ -581,9 +587,9 @@ impl Mover {
             }
         }
         // Last: a source let go just now keeps its latest versions no longer.
-        self.let_go_listed(&listed.items);
+        self.let_go_listed(&listed.items, &mut silent);
         self.say_past(past);
-        (finished, left)
+        (finished, left, silent)
     }
 
     /// `partition`, its last move owed nothing more, looked for in the other
@@ -973,11 +979,28 @@ impl Mover {
     /// named its owner's (a database count raised; step 3d, section 6.8):
     /// its owner and that database. Through the record, only ever the
     /// database it names: another's row is what an earlier move left.
-    fn misplaced(&self, partition: &str) -> Result<Option<(u32, usize)>> {
+    ///
+    /// A database in `silent` is not asked, and one that does not answer
+    /// goes there: refused either way.
+    fn misplaced(&self, partition: &str, silent: &mut Silent) -> Result<Option<(u32, usize)>> {
+        let mut tip_in = |store: &Arc<PostgresStore>| {
+            let d = self.number_of(store);
+            if silent.contains(&d) {
+                return Err(StoreError::Unavailable(format!(
+                    "{} did not answer this sweep: the next asks it",
+                    store.named_here()
+                )));
+            }
+            let tip = store.range_tip(partition);
+            if tip.is_err() {
+                silent.insert(d);
+            }
+            tip
+        };
         let dataset = crate::range::dataset_of(partition);
         let mut named = None;
         for (d, store) in self.stores.iter().enumerate() {
-            let Some(tip) = store.range_tip(partition)? else {
+            let Some(tip) = tip_in(store)? else {
                 continue;
             };
             let owner = tip
@@ -989,7 +1012,7 @@ impl Mover {
             // a home that is a move's pointer to it: its open owed (the
             // review's C3).
             let home = self.database_of(owner);
-            let at_home = home.range_tip(partition)?;
+            let at_home = tip_in(home)?;
             let pointed = at_home.as_ref().is_some_and(|at| at.let_go);
             if !Arc::ptr_eq(store, home)
                 && !tip.closed
@@ -1067,7 +1090,7 @@ impl Mover {
         // To another database than the one it is written in: once every
         // member reads both.
         if self.rollout.is_some() && self.stores.len() > 1 {
-            let written = match self.misplaced(partition)? {
+            let written = match self.misplaced(partition, &mut Silent::new())? {
                 Some((_, d)) => Some(&self.stores[d]),
                 None => self
                     .owner_now(partition)?
