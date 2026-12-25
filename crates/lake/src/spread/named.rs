@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use meridian_changes::assignment::Assigned;
 
-use super::{Answered, Routed, Spread, LAKE};
+use super::{Answered, Routed, Spread};
 use crate::postgres::{PostgresStore, Standing};
 use crate::row::{DataType, Observation};
 use crate::store::{Result, Store, StoreError};
