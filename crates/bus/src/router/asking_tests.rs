@@ -142,6 +142,8 @@ fn items(names: &'static [&'static str]) -> ItemsOf {
 
 const WANTS: &str = "platform.lake.command.register-wants";
 const ORDER: &str = "platform.book.command.record-order";
+/// A row that names no item ("none").
+const TAKE: &str = "platform.book.command.accept-execution";
 const SPLIT: &str = "platform.lake.command.split-partition";
 const PRICES: &str = "platform.lake.query.list-prices";
 
@@ -231,6 +233,69 @@ async fn not_the_owner_naming_a_newer_owner_is_followed_once_and_a_second_refusa
     // The map took g1 (upward), not g2 (the second refusal corrects
     // nothing it re-sends to).
     assert_eq!(map.item("lake", "control").unwrap().token, Token::new(1, 5));
+}
+
+/// A row that names no item is asked of `any` and re-routed by its refusal
+/// alone (M5 5.2 point 5): what one account's owner said is never what
+/// another's is judged by, though its token is lower.
+#[tokio::test]
+async fn a_refusal_of_a_row_that_names_no_item_is_followed_and_files_nothing() {
+    let heard = Heard::default();
+    let bus = bus_over(Owners {
+        heard: Arc::clone(&heard),
+        answer: Box::new(|_, owner, asked| {
+            Some(match (owner, asked.payload.as_slice()) {
+                (ANY, b"ACC-1") => not_the_owner_of("P1", "g1", 9),
+                (ANY, b"ACC-2") => not_the_owner_of("P2", "g2", 3),
+                (ANY, _) => not_the_owner_of("", "g2", 2),
+                _ => answered(),
+            })
+        }),
+    });
+    let map = Arc::new(OwnerMap::new());
+    bus.route_by(Arc::clone(&map), items(&[])).unwrap();
+    for (account, named) in [
+        ("ACC-1", ("g1", vec![("P1".to_string(), 9)])),
+        ("ACC-2", ("g2", vec![("P2".to_string(), 3)])),
+        // One that names an owner and no item: followed, under no token.
+        ("ACC-3", ("g2", vec![])),
+    ] {
+        let asked = bus.call(TAKE, "t", account.into(), None, None).await;
+        asked.unwrap_or_else(|refused| panic!("{account}: {refused:?}"));
+        let sent: Vec<_> = std::mem::take(&mut *heard.lock().unwrap())
+            .into_iter()
+            .map(|(_, owner, routed)| (owner, routed))
+            .collect();
+        let expected = [
+            (ANY.to_string(), vec![]),
+            (named.0.to_string(), named.1.clone()),
+        ];
+        assert_eq!(sent, expected, "{account}");
+        assert_eq!(map.item("bor", ""), None, "{account}");
+    }
+}
+
+/// An account the record has not placed, refused by a member that names its
+/// owner and not its partition: no token is lower than none, so the owner is
+/// asked, and the map is not read first.
+#[tokio::test]
+async fn an_owner_named_for_an_account_the_map_does_not_place_is_followed() {
+    let heard = Heard::default();
+    let bus = bus_over(Owners {
+        heard: Arc::clone(&heard),
+        answer: Box::new(|_, owner, _| {
+            Some(match owner {
+                ANY => not_the_owner_of("", "g1", 2),
+                _ => answered(),
+            })
+        }),
+    });
+    let map = Arc::new(OwnerMap::new());
+    bus.route_by(Arc::clone(&map), items(&["ACC-9"])).unwrap();
+    bus.call(ORDER, "t", Vec::new(), None, None).await.unwrap();
+    let owners: Vec<String> = heard.lock().unwrap().iter().map(|h| h.1.clone()).collect();
+    assert_eq!(owners, [ANY, "g1"]);
+    assert_eq!(map.account("bor", "ACC-9"), None);
 }
 
 #[tokio::test(start_paused = true)]

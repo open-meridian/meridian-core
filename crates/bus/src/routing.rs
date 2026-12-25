@@ -649,20 +649,28 @@ impl Retry {
                             facts.map_position,
                         )
                     });
-                let routed = map.routed_item(row.store, item, account);
+                // A row that names no item has none to file or compare by.
+                let routed = map
+                    .routed_item(row.store, item, account)
+                    .filter(|routed| !routed.is_empty());
                 let mapped = map.owner(row.store, item, account);
                 let mut behind = false;
-                if let Some(((segment, token, position), routed)) = named.zip(routed) {
+                if let Some((segment, token, position)) = named {
                     let lower = mapped.as_ref().is_some_and(|(_, held)| token < held.token);
                     if !lower {
                         // Not lower: the map corrected where it is above,
                         // and the named owner asked once. An equal token
                         // naming another segment is a reader naming its
-                        // writer, followed the same.
-                        map.correct(row.store, &routed, &segment, token, position);
+                        // writer, followed the same; and no token is lower
+                        // than none, where the map holds no entry.
+                        if let Some(routed) = &routed {
+                            map.correct(row.store, routed, &segment, token, position);
+                        }
+                        let refused = facts.as_ref().map(|facts| facts.item.clone());
+                        let of = routed.or(refused.filter(|item| !item.is_empty()));
                         return Next::Send(Address {
                             owner: segment,
-                            routed: Some(token.routed(&routed)),
+                            routed: of.map(|item| token.routed(&item)),
                         });
                     }
                     behind = map.is_past(position, token.generation);
