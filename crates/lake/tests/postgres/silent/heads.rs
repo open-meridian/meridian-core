@@ -175,3 +175,41 @@ fn a_lost_datasets_head_is_refused_never_left_out() {
         "{refused}"
     );
 }
+
+/// A trade recorded between a catch-up's rows and its answer is past the
+/// mark it is answered at, so the next catch-up is given it. The mark was
+/// read after the rows: it named the trade the rows did not hold, and no
+/// catch-up from there ever gave it.
+#[test]
+fn a_row_recorded_as_a_catch_up_is_answered_is_given_by_the_next() {
+    use meridian_changes::moves::points;
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _on = runtime.enter();
+    let s = served("between");
+    let (near, on_near) = &s.near;
+    let whole = runtime.block_on(sent(&s.bus, near, "t1", on_near));
+    let head = places(&whole.expect("recorded"))[0].1;
+    let once = Arc::new(std::sync::Once::new());
+    let (bus, on) = (s.bus.clone(), runtime.handle().clone());
+    let (dataset, subject) = s.near.clone();
+    points::arm(
+        "lake.read.chosen",
+        near,
+        Arc::new(move |_| {
+            let (bus, on) = (bus.clone(), on.clone());
+            let (dataset, subject) = (dataset.clone(), subject.clone());
+            once.call_once(|| {
+                let sending = move || on.block_on(sent(&bus, &dataset, "t2", &subject));
+                std::thread::spawn(sending).join().unwrap().unwrap();
+            });
+            Ok(())
+        }),
+    );
+    let first = runtime.block_on(listed(&s.bus, on_near, (near, head - 1)));
+    points::disarm("lake.read.chosen", near);
+    let (rows, marked) = first.unwrap();
+    assert_eq!(rows, 1, "the first trade alone");
+    let after = marked[0].1;
+    let next = runtime.block_on(listed(&s.bus, on_near, (near, after)));
+    assert_eq!(next.unwrap().0, 1, "after {marked:?}: the second is lost");
+}

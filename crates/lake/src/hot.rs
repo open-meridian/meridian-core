@@ -1214,6 +1214,13 @@ impl Store for HotStore {
         self.inner.heads_of(datasets)
     }
 
+    fn heads_apart(
+        &self,
+        datasets: &[String],
+    ) -> (BTreeMap<String, u64>, BTreeMap<String, String>) {
+        self.inner.heads_apart(datasets)
+    }
+
     fn counts(&self) -> Result<BTreeMap<String, (u64, u64)>> {
         self.inner.counts()
     }

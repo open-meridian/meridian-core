@@ -1193,6 +1193,22 @@ pub trait Store: Send + Sync {
         Ok(heads)
     }
 
+    /// [`Store::heads_of`], and each dataset whose heads were not read, with
+    /// why: a store of several databases answers for those that do.
+    fn heads_apart(
+        &self,
+        datasets: &[String],
+    ) -> (BTreeMap<String, u64>, BTreeMap<String, String>) {
+        match self.heads_of(datasets) {
+            Ok(heads) => (heads, BTreeMap::new()),
+            Err(failed) => {
+                let failed = failed.to_string();
+                let unread = datasets.iter().map(|of| (of.clone(), failed.clone()));
+                (BTreeMap::new(), unread.collect())
+            }
+        }
+    }
+
     /// Rows kept per dataset, and of them those carrying a value as reported:
     /// every row kept is read to count it, in every month of every dataset,
     /// so never on a timer (v31a.17) -- [`Store::rows_in_force`] is.

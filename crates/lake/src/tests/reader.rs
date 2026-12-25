@@ -268,11 +268,12 @@ fn answered_at(answer: &service::ReadAnswer) -> u64 {
         .unwrap()
 }
 
-/// A reader's reply carries the position it was answered at: what it has
-/// applied for an answer from its hot layer, never the primary's heads
-/// beyond it; the primary's for an answer from the primary, a key its hot
-/// layer did not hold or past its wait; and no further than a read replica
-/// that answered it had reached.
+/// A reader's reply carries a position its answer is at or past, taken
+/// before its rows: what the reader has applied, for an answer from its hot
+/// layer or, a key that did not hold, from the primary it loads from, whose
+/// heads read after the rows would name a row the answer lacks; the
+/// primary's past its wait; and no further than a read replica that answered
+/// it had reached.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_readers_reply_says_the_position_it_was_answered_at() {
     let clock = Arc::new(ManualClock::at(NOW));
@@ -318,11 +319,11 @@ async fn a_readers_reply_says_the_position_it_was_answered_at() {
         crate::reader::begin();
         read(&h, "reporting-1", &[BTC], "", SourceChoice::default(), 0)
     };
-    // A key its hot layer does not yet hold: read from the primary, so the
-    // primary's, though it did not wait.
+    // A key its hot layer does not yet hold: read from the primary, which is
+    // past what the reader has applied.
     let answer = latest();
     assert!(!answer.rows.is_empty());
-    assert_eq!(answered_at(&answer), ahead, "the primary's, which answered");
+    assert_eq!(answered_at(&answer), behind, "applied before the rows");
     // Held: its own position, though the primary is ahead.
     hot.load_wanted();
     let answer = latest();

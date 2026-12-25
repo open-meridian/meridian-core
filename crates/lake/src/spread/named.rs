@@ -342,6 +342,54 @@ impl Spread {
         Ok(heads)
     }
 
+    /// [`Self::heads_where_named`] of the datasets the record names in the
+    /// same databases, together: one database silent, or a dataset the map
+    /// lacks while the record is, leaves out what it is asked of alone. Each
+    /// is waited for once.
+    pub(super) fn heads_by_database(
+        &self,
+        datasets: &[String],
+    ) -> (BTreeMap<String, u64>, BTreeMap<String, String>) {
+        let (mut heads, mut unread) = (BTreeMap::new(), BTreeMap::new());
+        let mut together: BTreeMap<Vec<u32>, Vec<String>> = BTreeMap::new();
+        let mut silent: Option<String> = None;
+        let open = self.own().record_open().filter(|_| self.stores.len() > 1);
+        for dataset in datasets {
+            let one = std::slice::from_ref(dataset);
+            let among = match &open {
+                None => Ok(Vec::new()),
+                Some(_) if dataset == meridian_changes::CONTROL => Ok(Vec::new()),
+                // The map lacks it, and the record did not answer for another.
+                Some(_) if silent.is_some() && !self.owners.holds(dataset) => {
+                    Err(silent.clone().unwrap_or_default())
+                }
+                Some(open) => self
+                    .routed_by_record(&**open, one, false)
+                    .map(|routed| routed.followed.into_values().flatten().collect())
+                    .map_err(|failed| failed.to_string()),
+            };
+            match among {
+                Ok(among) => together.entry(among).or_default().push(dataset.clone()),
+                Err(failed) => {
+                    if failed.contains(meridian_changes::seat::CONTROL_SILENT) {
+                        silent = Some(failed.clone());
+                    }
+                    unread.insert(dataset.clone(), failed);
+                }
+            }
+        }
+        for of in together.into_values() {
+            match self.heads_where_named(&of) {
+                Ok(held) => heads.extend(held),
+                Err(failed) => {
+                    let failed = failed.to_string();
+                    unread.extend(of.into_iter().map(|dataset| (dataset, failed.clone())));
+                }
+            }
+        }
+        (heads, unread)
+    }
+
     /// Every item the record holds, at its database and its token: by the
     /// map held, followed first where `fresh` or never read. One in a
     /// database this member does not reach, or in none, refuses the sum by

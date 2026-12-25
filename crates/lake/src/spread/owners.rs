@@ -64,6 +64,12 @@ impl Owners {
             .clone()
     }
 
+    /// Whether the items as last followed have one of `dataset`'s.
+    pub(super) fn holds(&self, dataset: &str) -> bool {
+        self.held()
+            .is_some_and(|items| !items.of(dataset).is_empty())
+    }
+
     /// The items as of the record's last change when this was asked, or
     /// later. One look at a time, and those who ask while one is under way
     /// share the next, its failure too: a record that does not answer holds

@@ -46,6 +46,11 @@ use crate::store::{
 pub type Applied = Arc<dyn Fn() -> BTreeMap<String, u64> + Send + Sync>;
 
 thread_local! {
+    /// The datasets the read this thread answers is marked at, its rows not
+    /// begun at the primary.
+    static MARKING: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// The primary's heads of them, before it answered any row of it.
+    static PRIMARY_BEFORE: RefCell<Option<BTreeMap<String, u64>>> = const { RefCell::new(None) };
     /// The read replica's heads where it answered part of the read this
     /// thread answers, as it was first looked at for it: the read's
     /// watermark is held to them.
@@ -62,6 +67,8 @@ thread_local! {
 pub fn begin() {
     REPLICA_ANSWERED.with(|held| held.borrow_mut().take());
     let _ = crate::postgres::snapshot_heads();
+    MARKING.with(|held| held.take());
+    PRIMARY_BEFORE.with(|held| held.take());
     OWN_CUT_OFF.with(|held| held.set(None));
     crate::hot::noted::begin();
     meridian_bus::read_after::begin_read();
@@ -178,9 +185,20 @@ impl ReaderStore {
                 }
             }
         }
-        // Its reply's watermark is the primary's.
+        // Its reply's watermark is the primary's, as it was before this.
+        self.primary_begins();
         primary_answered_part();
         read(self.primary.as_ref())
+    }
+
+    /// The primary's heads of the datasets this read is marked at, kept
+    /// before it answers the first of the read's rows ([`answered`]).
+    fn primary_begins(&self) {
+        let marking = MARKING.with(|held| held.take());
+        if !marking.is_empty() {
+            let (heads, _) = self.primary.heads_apart(&marking);
+            PRIMARY_BEFORE.with(|held| held.replace(Some(heads)));
+        }
     }
 
     /// The position the read this thread answers was answered at
@@ -202,15 +220,33 @@ impl ReaderStore {
             applied.retain(|partition, _| asked(partition));
             applied
         };
-        REPLICA_ANSWERED.with(|held| {
-            if let Some(replica) = held.borrow().as_ref() {
-                for (partition, sequence) in at.iter_mut() {
-                    *sequence = (*sequence).min(replica.get(partition).copied().unwrap_or(0));
-                }
-            }
-        });
+        lowered(&mut at);
         Ok(at)
     }
+}
+
+/// `heads`, read before the rows of the read this thread answers: raised to
+/// the primary's as they were before it answered the record's past, so a
+/// session's next read is not answered behind what it was told, and lowered
+/// to a read replica's where one answered part of it.
+pub fn answered(heads: &mut BTreeMap<String, u64>) {
+    if let Some(primary) = PRIMARY_BEFORE.with(|held| held.take()) {
+        // Unless its hot layer chose some of the rows, at its own place.
+        if !crate::hot::noted::peek().0 {
+            heads.extend(primary);
+        }
+    }
+    lowered(heads);
+}
+
+fn lowered(heads: &mut BTreeMap<String, u64>) {
+    REPLICA_ANSWERED.with(|held| {
+        if let Some(replica) = held.borrow().as_ref() {
+            for (partition, sequence) in heads.iter_mut() {
+                *sequence = (*sequence).min(replica.get(partition).copied().unwrap_or(0));
+            }
+        }
+    });
 }
 
 /// Whether the replica, at `heads`, has reached the read's `read_after`:
@@ -336,12 +372,12 @@ impl Store for ReaderStore {
         }
     }
 
-    /// The position a read was answered at, which its reply's watermark
-    /// says: the primary's past the read's wait; the primary's too where it
-    /// answered any part of the read without one (the record's past with no
-    /// replica reached, or a key the hot layer did not hold, read from the
-    /// primary it loads from); otherwise what this member has applied. Either
-    /// lowered to a read replica's where one answered part of the read.
+    /// The position a read is answered at or past, asked before its rows,
+    /// which its reply's watermark says ([`answered`] after them): the
+    /// primary's past the read's wait; otherwise what this member has
+    /// applied, which its hot layer and the primary are both at or past.
+    /// Asked after some of the rows, the primary's where it answered any of
+    /// them, and lowered to a read replica's where one did.
     fn heads(&self) -> Result<BTreeMap<String, u64>> {
         self.answered_at(|store| store.heads(), |_| true)
     }
@@ -351,6 +387,19 @@ impl Store for ReaderStore {
             |store| store.heads_of(datasets),
             |partition| crate::range::is_of_any(partition, datasets),
         )
+    }
+
+    fn heads_apart(
+        &self,
+        datasets: &[String],
+    ) -> (BTreeMap<String, u64>, BTreeMap<String, String>) {
+        if answering_from_primary() {
+            return self.primary.heads_apart(datasets);
+        }
+        MARKING.with(|held| held.replace(datasets.to_vec()));
+        let mut heads = (self.applied)();
+        heads.retain(|partition, _| crate::range::is_of_any(partition, datasets));
+        (heads, BTreeMap::new())
     }
 
     fn counts(&self) -> Result<BTreeMap<String, (u64, u64)>> {

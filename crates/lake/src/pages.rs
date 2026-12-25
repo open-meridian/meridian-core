@@ -24,7 +24,7 @@
 //! past the most waits for one being built to finish; its rows are read
 //! when it starts building, so it answers as of its own cut-off as before.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -87,6 +87,57 @@ pub struct Whole {
 pub struct Placed {
     pub rows: Vec<Place>,
     pub not_served: Vec<NotServed>,
+    /// Where each dataset it may be of stood before its rows were chosen.
+    pub marks: Marks,
+}
+
+/// The heads an answer is marked at, read before its rows are chosen: a row
+/// written meanwhile is past the mark, and a catch-up from it is given that
+/// row, never misses it (M2 section 5 rule 3; DL 2026-12-25 03:56, 2).
+#[derive(Debug, Clone, Default)]
+pub struct Marks {
+    pub heads: BTreeMap<String, u64>,
+    /// The datasets asked.
+    of: BTreeSet<String>,
+    /// Those of them whose heads were not read, and why: an answer of one is
+    /// refused by it, and no other.
+    unread: BTreeMap<String, String>,
+}
+
+impl Marks {
+    pub fn before(store: &dyn crate::store::Store, of: Vec<String>) -> Marks {
+        let (heads, unread) = store.heads_apart(&of);
+        let of = of.into_iter().collect();
+        Marks { heads, of, unread }
+    }
+
+    /// The heads, once each of `datasets` was read.
+    pub fn of<'a>(
+        &self,
+        datasets: impl IntoIterator<Item = &'a String>,
+    ) -> Result<&BTreeMap<String, u64>, String> {
+        for dataset in datasets {
+            if let Some(failed) = self.unread.get(dataset) {
+                return Err(failed.clone());
+            }
+            if !self.of.contains(dataset) {
+                return Err(format!(
+                    "{dataset}'s place was not read before its rows were: ask again"
+                ));
+            }
+        }
+        Ok(&self.heads)
+    }
+
+    /// What they hold in memory, about.
+    fn held_bytes(&self) -> usize {
+        let named = self
+            .heads
+            .keys()
+            .chain(&self.of)
+            .chain(self.unread.values());
+        named.map(|name| name.len() + 48).sum()
+    }
 }
 
 impl Placed {
@@ -94,7 +145,8 @@ impl Placed {
     /// [`Whole::held_bytes`] counts a row, and each dataset's name once.
     pub fn held_bytes(&self) -> usize {
         let mut names: Vec<u32> = Vec::new();
-        let mut bytes = self.rows.capacity() * std::mem::size_of::<Place>()
+        let mut bytes = self.marks.held_bytes()
+            + self.rows.capacity() * std::mem::size_of::<Place>()
             + self.not_served.capacity() * std::mem::size_of::<NotServed>();
         for place in &self.rows {
             match place {
@@ -497,6 +549,7 @@ mod tests {
     fn placed(rows: usize) -> Arc<Placed> {
         let dataset: Arc<str> = Arc::from("tradier:options");
         Arc::new(Placed {
+            marks: Marks::default(),
             rows: (0..rows)
                 .map(|i| Place::Kept(crate::read::dataset_id(&dataset), 0, i as u64 + 1))
                 .collect(),
@@ -507,6 +560,7 @@ mod tests {
     /// The same rows held as they are.
     fn held(whole: &Whole) -> Placed {
         Placed {
+            marks: Marks::default(),
             rows: whole
                 .rows
                 .iter()

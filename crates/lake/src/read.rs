@@ -1182,6 +1182,40 @@ pub fn rows_of(
     Ok(Some(rows))
 }
 
+/// The datasets a read's answer may name, which its mark is of: those it
+/// chooses from, those it names that the lake knows, and those it catches up
+/// on.
+pub fn marked(
+    config: &DataConfig,
+    reader: &Reader,
+    data_type: DataType,
+    sources: &SourceChoice,
+    when: &When,
+) -> Vec<String> {
+    let mut of = if sources.named_datasets.is_empty() {
+        config.readable(reader, data_type)
+    } else {
+        let known = |dataset: &&String| config.datasets.contains_key(*dataset);
+        sources
+            .named_datasets
+            .iter()
+            .filter(known)
+            .cloned()
+            .collect()
+    };
+    if let When::After(watermark) = when {
+        let named = crate::range::datasets_of(watermark.keys());
+        of.extend(
+            named
+                .into_iter()
+                .filter(|dataset| config.datasets.contains_key(dataset)),
+        );
+    }
+    of.sort_unstable();
+    of.dedup();
+    of
+}
+
 /// Choose a read's answer from the store, as the reader may read it: each
 /// row as its [`Candidate`], gathered as the store reads it, so what is held
 /// while choosing is a few dozen bytes a row past [`HELD_INLINE_MOST`].
