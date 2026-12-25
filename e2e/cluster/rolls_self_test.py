@@ -1201,7 +1201,7 @@ def the_second_upgrade_allows_a_moved_stores_published_copy_its_crash_loop_and_n
              f"46, which is {rolls.SCHEMA_AHEAD} (44)."]
 
     def again(said=ahead, name="conductor-old-x", before=3, after=4, ended=1, named=("conductor",), at_first=True,
-              image=THEIRS, twice=False, component=None):
+              image=THEIRS, twice=False, component=None, kept=()):
         new = [pod("conductor-new-a", ready=False), pod("conductor-new-b", ready=False)]
         was = [pod(name, image, ready=False, restarts=before, ended=1 if before else None, component=component)]
         now = [pod(name, image, ready=False, restarts=after, ended=ended, component=component)]
@@ -1212,7 +1212,7 @@ def the_second_upgrade_allows_a_moved_stores_published_copy_its_crash_loop_and_n
                        ([pod("bor-old-1", THEIRS), *new, *(more if twice else now), *upgraded(3)], hold),
                        ([pod("bor-old-1", THEIRS), pod("conductor-new-a"), pod("conductor-new-b"), *upgraded(3)],
                         {**hold, "conductor": "conductor-new-a"})],
-                      before=[(name, said)], leased=("bor", "conductor"), stepping=("bor", "conductor"), upgrade=True,
+                      before=[(name, said)], said={name: [(0, line) for line in kept]}, leased=("bor", "conductor"), stepping=("bor", "conductor"), upgrade=True,
                       nobody=("conductor",), ahead=named)[0]
 
     def restarted(s):
@@ -1238,6 +1238,30 @@ def the_second_upgrade_allows_a_moved_stores_published_copy_its_crash_loop_and_n
                       ("a restart of the upgraded release's replacement", {"image": OURS})):
         s = again(**how)
         holds(len(restarted(s)) == 1, True, f"planted: {what} fails ({s.failed()})")
+    # The kubelet no longer has the ended container's words (5 of 7gjkm's 7
+    # restarts): shown then by what the watch read of that pod at the count
+    # before, and by nothing else.
+    s = again(said=[rolls.UNRETRIEVABLE + " for containerd://be16"], kept=ahead)
+    holds(restarted(s) == [] and any("0 by its last words, 1 by words the watch read" in note for note in s.noted), True,
+          f"its last words not retrievable, the watch's own of that container saying the schema: allowed ({s.failed()} {s.noted})")
+    who = "conductor-old-x"
+
+    def shown(said, words, uid="u1", count=4):
+        roll = {"first": {"pods": {who: {"uid": "u1", "runs": {"conductor": (3, 1)}}}}, "words": {who: words}}
+        return rolls.ended_ahead(roll, {"who": who, "container": "conductor", "by": 1, "exit": 1, "count": count,
+                                        "said": said}, {"component": "conductor", "uid": uid}, ["conductor"])
+    gone, other = [rolls.UNRETRIEVABLE + " for containerd://be16"], ["ERROR the key could not be read"]
+    holds(shown(ahead, []) == "last" and shown(gone, [("u1", 3, [*other, *ahead, ""])]) == "kept", True,
+          "the two ways a published copy's end on the schema is shown")
+    for what, said, words in (("unretrievable and nothing kept", gone, []),
+                              ("kept words of an earlier count", gone, [("u1", 2, ahead)]),
+                              ("kept words of the count judged, not the one before", gone, [("u1", 4, ahead)]),
+                              ("kept words of another pod under its name", gone, [("u0", 3, ahead)]),
+                              ("kept words whose last say something else", gone, [("u1", 3, [*ahead, *other])]),
+                              ("last words read and saying something else, whatever is kept", other, [("u1", 3, ahead)]),
+                              ("no last words at all, whatever is kept", [], [("u1", 3, ahead)]),
+                              ("the sentence among other words", [*other, *gone], [("u1", 3, ahead)])):
+        holds(shown(said, words), False, f"planted: {what} is not shown")
 
 
 def self_test(holds):
