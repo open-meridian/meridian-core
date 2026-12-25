@@ -4,10 +4,14 @@ grammar change: the state ruled for it, pod by pod (the decisions log,
 
 The release before refuses the schema, so its copy ends with exit 1 naming
 it and the rollout stalls, keeping the upgraded copies. The rolled-back
-broker refuses those: the writer among them steps down once, giving its
-Lease up (M2 4.1.2), and stands by; every kept copy is then a standby the
-broker refuses, not ready, taking nothing. Nobody holds the store's Lease
-until the release is applied again.
+broker refuses those: the writer among them steps down, giving its Lease up
+(M2 4.1.2), and stands by. Until the broker's last server is rolled back a
+kept copy a server still takes may take the free Lease, and is refused and
+steps down in turn: each step-down is judged by itself, never counted to
+one (the decisions log, 2026-12-25, "Part 3a's harness after its second
+red round", 2; 2026-12-23 22:42, 2). Once every server is rolled back
+nobody takes; every kept copy is then a standby the broker refuses, not
+ready. Nobody holds the store's Lease until the release is applied again.
 
 Held here, for `rollout.refused_as_ruled`: the kept copies of such a store,
 its readers', and the kept copy of a workload that waits on it; and, for the
@@ -15,12 +19,12 @@ run, its Lease held by nobody (`lease_free`). Every other rollback keeps the
 checks it had: one on one grammar, and a store that did not move. `rollout.py --self-test` holds these to cases (moved_self_test.py).
 """
 
-from rolls import BUS_REFUSED, REFUSED, REFUSED_BY_THE_BROKER, STANDBY, STEPPED_DOWN, WORDS
+from rolls import BUS_REFUSED, REFUSED, REFUSED_BY_THE_BROKER, STANDBY, STEPPED_DOWN, WORDS, brokers_rolled_at
 
-# INTERIM(v33): across the bus's grammar change a rollback over a leased store's migration is held to that store serving nothing: its published copy ended on the schema, exactly one kept writer stepped down once, every kept copy not ready and refused on its present connection, the dashboard's kept copy refused too, shown by a run for the configuration store alone; until the published chart is on the six-token grammar, when the rollback crosses nothing and a kept copy serves again
+# INTERIM(v33): across the bus's grammar change a rollback over a leased store's migration is held to that store serving nothing: its published copy ended on the schema, a kept copy stepped down and each step-down judged by itself, no take of its Lease once the broker's last server was rolled back, every kept copy not ready and refused on its present connection, the dashboard's kept copy refused too, shown by a run for the configuration store alone; until the published chart is on the six-token grammar, when the rollback crosses nothing and a kept copy serves again
 # INTERIM(v33): while rolled back across the bus's grammar change over the configuration store's migration its published copy restarts with exit 1 naming the schema again and again, nobody holds its Lease and the dashboard cannot be used, said to the operator in deploy/chart/README.md and INSTALL.md; whether the crash loop or the refused copies file repeated notices is not checked; until the published chart is on the six-token grammar
 # INTERIM(v33): the dashboard's kept upgraded copy may stay ready while the rolled-back broker refuses it, since the readiness of a component with no seat does not look at its rights at the broker (PR CI 51739735267: ready for about ten minutes); the harness holds it to its words and does not judge its readiness; until the published chart is on the six-token grammar or a component's readiness looks at its rights
-# INTERIM(v33): "exactly one kept copy stepped down" assumes a strategy that keeps every upgraded copy of the store, as a surging store's with a standby does; a moved leased store whose strategy keeps fewer is covered by no case or run; until the published chart is on the six-token grammar
+# INTERIM(v33): "at least one kept copy stepped down" assumes a strategy that keeps every upgraded copy of the store, as a surging store's with a standby does; a moved leased store whose strategy keeps fewer is covered by no case or run; until the published chart is on the six-token grammar
 # INTERIM(v33): every stage run rolls back across the bus's grammar change, so none exercises a rollback on one grammar over a migration, where the kept writer keeps its Lease (rollout.lease_kept), which main's runs still do; until the pinned published chart is on the six-token grammar
 # Between what a pod's container said before it last ended and what this run
 # of it says, in what `rollout.rollback_read` keeps of a kept copy.
@@ -39,10 +43,13 @@ def kept_as_ruled(name, copies, leased=True):
 
     Each is Running, not ready -- one ready while the broker refuses it is a
     fault -- and says the refusal on the connection it has now: a copy
-    silent about it is not held to it. Of a `leased` store's, exactly one
-    stepped down: restarted exactly once, ended with STEPPED_DOWN, saying
-    REFUSED_BY_THE_BROKER before it did; no other restarted. A reader's
-    (`leased` false) never restarts, and says the bus's own line."""
+    silent about it is not held to it. Of a `leased` store's, a copy that
+    restarted stepped down: it last ended with STEPPED_DOWN, saying
+    REFUSED_BY_THE_BROKER before it did, and no copy restarted any other
+    way; at least one did, its writer. How many, each after a take the
+    watch saw, and no more than the broker has servers, is the watch's to
+    hold and print (rolls.restarts_as_ruled). A reader's (`leased` false)
+    never restarts, and says the bus's own line."""
     left, stepped = [], []
     words = REFUSED_NOW if leased else BUS_REFUSED[:1]
     for pod, ready, phase, restarts, exits, before, now in copies:
@@ -52,15 +59,14 @@ def kept_as_ruled(name, copies, leased=True):
             left.append(f"{pod}: {phase}; Running wanted")
         if not any(word in line for line in now for word in words):
             left.append(f"{pod}: it has not said the broker refused it on the connection it has now")
-        if leased and restarts == 1 and set(exits) == {STEPPED_DOWN} and REFUSED_BY_THE_BROKER in before:
+        if leased and restarts >= 1 and set(exits) == {STEPPED_DOWN} and REFUSED_BY_THE_BROKER in before:
             stepped.append(pod)
         elif restarts or exits:
             left.append(f"{pod}: restarted {restarts} times, ended with {exits}; "
-                        + (f"one step-down a store wanted, once, with {STEPPED_DOWN}, saying "
+                        + (f"only a step-down wanted, ended with {STEPPED_DOWN}, saying "
                            f"\"{REFUSED_BY_THE_BROKER}\"" if leased else "a reader never restarted wanted"))
-    if leased and copies and len(stepped) != 1:
-        left.append(f"{name}: {len(stepped)} of its kept copies stepped down ({', '.join(stepped) or 'none'}); "
-                    f"exactly one wanted, its writer")
+    if leased and copies and not stepped:
+        left.append(f"{name}: none of its kept copies stepped down; at least one wanted, its writer")
     return left
 
 
@@ -102,10 +108,13 @@ def lease_free(component, was, holder, raised, roll, ours, full):
     rollback as watched (rolls.py).
 
     Nobody holds it: an upgraded copy still holding it is a fault, and so is
-    a published one, which cannot read the schema. No take-over while rolled
-    back: the watch saw nobody take it, and the store recorded none -- but
-    the kept writer's own raises before it gave the Lease up, each on a new
-    database timeline (ON_A_NEW_TIMELINE) and nothing else."""
+    a published one, which cannot read the schema. A kept upgraded copy may
+    have taken it only before the broker's last server was rolled back: a
+    take the watch saw at a look after the one that saw every server rolled
+    (`rolls.brokers_rolled_at`) is a fault, and so is any where it never
+    saw that. A published member never takes. Each recorded raise is the
+    first writer's on a new database timeline (ON_A_NEW_TIMELINE), or a
+    member's the watch saw make such an allowed take."""
     if not was:
         return ["no holder before the rollback"]
     lease, left, began = f"{full}-{component}", [], (roll.get("first") or {}).get("at", 0)
@@ -115,12 +124,24 @@ def lease_free(component, was, holder, raised, roll, ours, full):
                                      else "on the upgraded release, still holds its Lease past the rollout's bound"
                                      if ours in pod["images"] else "of the published release, holds its Lease")
                     + "; nobody wanted until the release is applied again")
-    left += [f"the watch saw {event['held']} take its Lease +{round(event['at'] - began)}s into the rollback; no "
-             f"take-over wanted while rolled back" for event in roll.get("events") or []
-             if event["what"] == "holder" and event["who"] == lease and event["held"]]
+    rolled, took = brokers_rolled_at(roll, ours) if roll.get("first", {}).get("pods") else None, set()
+    for event in roll.get("events") or []:
+        if event["what"] != "holder" or event["who"] != lease or not event["held"]:
+            continue
+        saw = f"the watch saw {event['held']} take its Lease +{round(event['at'] - began)}s into the rollback"
+        if ours not in (roll.get("pods") or {}).get(event["held"], {}).get("images", []):
+            left.append(f"{saw}, no pod of the upgraded release it saw; a published member never takes")
+        elif rolled is None:
+            left.append(f"{saw}, and never saw every server of the broker rolled back: no take is shown to be before")
+        elif event["at"] > rolled:
+            left.append(f"{saw}, after every server of the broker was rolled back (+{round(rolled - began)}s); "
+                        f"nobody takes then")
+        else:
+            took.add(event["held"])
     for each in sorted(raised):
         member, _, why = (raised[each] or "").partition("|")
-        if member != was or why != ON_A_NEW_TIMELINE:
+        if not (member == was and why == ON_A_NEW_TIMELINE or member in took):
             left.append(f"epoch {each} raised by {member or 'no member recorded'}, {why or 'no cause recorded'}; "
-                        f"only {was}'s own, {ON_A_NEW_TIMELINE}, before it gave the Lease up, wanted")
+                        f"only {was}'s own, {ON_A_NEW_TIMELINE}, or a kept copy's the watch saw take the Lease "
+                        f"before the broker's last server was rolled back, wanted")
     return left

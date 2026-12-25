@@ -9889,8 +9889,8 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, b
         lost = (rollout.ruled_moved.lease_free(workload, was, now[0], raised, ROLLS.watch.roll, IMAGE, FULL)
                 if workload in free else rollout.lease_kept((was, at), now, raised))
         s.check(not lost, f"rolled back: the {workload}'s lease " + (
-            "held by nobody, no take-over seen or recorded, its kept writer's raises before it gave it up on a new "
-            "database timeline alone" if workload in free else "held by the same upgraded copy, its epoch raised "
+            "held by nobody, no take seen but a kept copy's before the broker's last server was rolled back, each raise "
+            "such a take's or its first writer's on a new database timeline" if workload in free else "held by the same upgraded copy, its epoch raised "
             "only by it on a new database timeline, the copy made on the rolled-back release refused")
                 + f" ({was or 'no holder'} at {at} before; {now[0] or 'no holder'} at {now[1]} now"
                 f"{', as its store recorded it' if across else ''}"

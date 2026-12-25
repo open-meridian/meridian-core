@@ -74,8 +74,17 @@ def a_moved_leased_store_rolled_back_across_the_grammar_serves_nothing(holds, ju
            said=said(conductor_new_b=f"{moved.AGAIN}\n{STANDBY}\n{LOST}\nINFO connected"))
     judged(False, "a kept copy whose refusal was its container's before", said=said(conductor_new_b=f"{BUS}\n{moved.AGAIN}"))
     judged(False, "a standby ready while refused", pods=pods(**{"conductor-new-b": copy("conductor-new-b", OURS, True)}))
-    judged(False, "a second step-down of the writer", pods=pods(**{"conductor-new-a": copy("conductor-new-a", OURS, False, 2, 75)}))
-    judged(False, "a second copy stepped down", pods=pods(**{"conductor-new-b": copy("conductor-new-b", OURS, False, 1, 75)}),
+    # Each step-down is judged by itself, not counted to one (the decisions
+    # log, 2026-12-25, "Part 3a's harness after its second red round", 2):
+    # the writer may take its seat again on a server not rolled back yet,
+    # and so may the other copy. How many, and after which take, is the
+    # watch's to hold (rolls.restarts_as_ruled).
+    judged(True, "a second step-down of the writer", pods=pods(**{"conductor-new-a": copy("conductor-new-a", OURS, False, 2, 75)}))
+    judged(True, "a second copy stepped down", pods=pods(**{"conductor-new-b": copy("conductor-new-b", OURS, False, 1, 75)}),
+           said=said(conductor_new_b=f"{CAUSE}\n{moved.AGAIN}\n{STANDBY}"))
+    judged(False, "a second copy restarted with 75, not saying its cause",
+           pods=pods(**{"conductor-new-b": copy("conductor-new-b", OURS, False, 1, 75)}))
+    judged(False, "a second copy ended with 1", pods=pods(**{"conductor-new-b": copy("conductor-new-b", OURS, False, 1, 1)}),
            said=said(conductor_new_b=f"{CAUSE}\n{moved.AGAIN}\n{STANDBY}"))
     judged(False, "no kept copy stepped down", pods=pods(**{"conductor-new-a": copy("conductor-new-a", OURS, False)}))
     judged(False, "a kept copy ended with 1", pods=pods(**{"conductor-new-a": copy("conductor-new-a", OURS, False, 1, 1)}))
@@ -194,9 +203,39 @@ def a_moved_leased_stores_lease_is_nobodys_while_rolled_back(holds, judge=None):
     judged(False, "the other upgraded copy holding it", holder=other, watched=roll("", other))
     judged(False, "a published copy holding it", holder=old, watched=roll("", old))
     judged(False, "a holder the watch never saw", holder="conductor-new-z")
-    judged(False, "a take-over seen and given up again", watched=roll("", other, ""))
-    judged(False, "the writer taking it back, then free", watched=roll("", was, ""))
-    judged(False, "a take-over recorded by another member", raised={119: timeline, 120: f"{other}|{moved.ON_A_NEW_TIMELINE}"})
+    judged(False, "a take seen and given up again, no server of the broker seen rolled back", watched=roll("", other, ""))
+    judged(False, "the writer taking it back, then free, the same", watched=roll("", was, ""))
+    judged(False, "a take-over recorded by another member, no take of its seen",
+           raised={119: timeline, 120: f"{other}|{moved.ON_A_NEW_TIMELINE}"})
+    # The review's finding 2, by hand: the writer, refused, steps down; the
+    # other copy, still taken by a server not rolled back, takes the free
+    # Lease, is refused in turn and steps down. A correct run.
+    took = f"{other}|the lease was free"
+
+    def sequence(take, give=None, taker=other, rolled=4, end=8):
+        """Looks a second apart: the broker's last server rolled back at
+        `rolled`, the writer's Lease free at 2, `taker` holding it from
+        `take` to `give`."""
+        from rolls_self_test import brokers, pod, watched
+        copies = [pod(was), pod(other), pod(old, THEIRS, ready=False)]
+        return watched([([*copies, *brokers(min(at, 3) if at < rolled else 3, ready=at >= rolled)],
+                         {"conductor": was if at < 2 else taker if take <= at < (give or end) else ""})
+                        for at in range(end)])
+    judged(True, "finding 2's sequence: the other copy takes before the last server rolled, and steps down",
+           watched=sequence(3, 6), raised={119: timeline, 120: took})
+    judged(True, "the same, the take seen at the look that saw the last server rolled",
+           watched=sequence(4, 6), raised={119: timeline, 120: took})
+    judged(True, "the same, the writer itself taking it again", watched=sequence(3, 6, taker=was),
+           raised={119: timeline, 120: f"{was}|the lease was free"})
+    judged(False, "a take after the last server of the broker was rolled back", watched=sequence(5, 7),
+           raised={119: timeline, 120: took})
+    judged(False, "a take with the last server never seen rolled", watched=sequence(3, 6, rolled=99),
+           raised={119: timeline, 120: took})
+    judged(False, "a published member's take before the last server rolled", watched=sequence(3, 6, taker=old),
+           raised={119: timeline})
+    judged(False, "an allowed take never given up", holder=other, watched=sequence(3), raised={119: timeline, 120: took})
+    judged(False, "an allowed take, and a raise recorded by a member that took nothing", watched=sequence(3, 6),
+           raised={119: timeline, 120: f"{old}|the lease was free"})
     judged(False, "a take-over recorded by the published copy", raised={120: f"{old}|the lease lapsed"})
     judged(False, "the writer's raise with another cause", raised={119: f"{was}|the lease lapsed"})
     judged(False, "a raise naming no member", raised={119: ""})
