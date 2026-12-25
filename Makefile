@@ -16,7 +16,7 @@ COMPOSE_TEST := $(COMPOSE) -f docker-compose.yaml -f e2e/postgres-for-tests.yaml
 DOCKER := DOCKER_BUILDKIT=1 docker
 
 .PHONY: check-structure check-structure-selftest check-layers report-build check-interims check-pins check-licences check-size check-failing-first check-quarantine check-blocking check-transactions check-conformance check-write-paths check-baselines bench-book ci-tier-check migrate test-broker test-jetstream test-reference-fuzz serve-home-page test-by-hand nats-permissions check-nats-permissions help ci-local ci-local-deep pre-push pre-push-run fast-rust install-hooks ci-mirror-check licence-check-test gate-start check-leftovers check-leftovers-end \
-        gate-mark-tests gate-mark-stores-1 gate-mark-stores-2 ci-stage images runtime-images test-images ci-images runtime-image analytics-image harness-image interop-image version-check-image tests-image settings-binary-image backup-cli-image stage-checks stage-images stage-compile stage-stores-1 stage-stores-2 stage-tests stage-settings-page stage-sdk stage-dashboards stage-harness stage-first-run stage-image stage-lint \
+        gate-mark-broker gate-mark-tests gate-mark-stores-1 gate-mark-stores-2 ci-stage images runtime-images test-images ci-images runtime-image analytics-image harness-image interop-image version-check-image tests-image settings-binary-image backup-cli-image stage-checks stage-images stage-compile stage-stores-1 stage-stores-2 stage-broker stage-tests stage-settings-page stage-sdk stage-dashboards stage-harness stage-first-run stage-image stage-lint \
         e2e-first-run-brought e2e-first-run-oidc e2e-cluster e2e-cluster-external e2e-cluster-backup e2e-cluster-reconfigure \
         test-directory e2e-dashboard-oidc e2e-dashboard-ldap e2e-dashboard-accounts e2e-plugin-page e2e-settings-page harness-check e2e-tickets e2e-activity e2e-access-per-role e2e-archive e2e-plugin-area e2e-prepared e2e-service-account e2e-lake e2e-recorded e2e-orders e2e-one-id e2e-harness \
         build test test-store test-database store-suites check-store-leftovers check-image-version chart-check check-crate-boundaries check-one-clock check-test-targets check-local-storage \
@@ -120,8 +120,8 @@ help:
 GATE := $(PY) tools/gate.py
 #                    stage=GB: the most each stage may hold above where the gate started
 #                    (after the compile: above where the compile left the disk)
-GATE_BUDGETS_LOCAL ?= checks=4 images=9  compile=9  stores-1=13 stores-2=13 sim-1=4 sim-2=4 tests=13 settings-page=7  sdk=7  dashboards=7  harness=7  first-run=7  image=7  lint=7
-GATE_BUDGETS_CI    ?= checks=7 images=12 compile=12.5 stores-1=15 stores-2=15 sim-1=7 sim-2=7 tests=15 settings-page=15 sdk=13 dashboards=13 harness=13 first-run=13 image=14 lint=13
+GATE_BUDGETS_LOCAL ?= checks=4 images=9  compile=9  stores-1=13 stores-2=13 sim-1=4 sim-2=4 broker=13 tests=13 settings-page=7  sdk=7  dashboards=7  harness=7  first-run=7  image=7  lint=7
+GATE_BUDGETS_CI    ?= checks=7 images=12 compile=12.5 stores-1=15 stores-2=15 sim-1=7 sim-2=7 broker=15 tests=15 settings-page=15 sdk=13 dashboards=13 harness=13 first-run=13 image=14 lint=13
 # CI's compile budget is 12.5 (the product owner, 2026-11-10): contract 30
 # adds about 0.1 GB to a compile measured at 12.1 on ubuntu-24.04, past the
 # 12.0 it had.
@@ -152,7 +152,7 @@ endif
 # are pushed, each pulling what it runs (.github/workflows/ci.yaml); the
 # harness stage's suites are the e2e-harness jobs. ci-mirror-check holds
 # that to this list: every stage in exactly one CI job.
-ci-local: gate-start stage-checks stage-images stage-compile stage-stores-1 stage-stores-2 stage-sim-1 stage-sim-2 stage-tests stage-settings-page stage-sdk stage-dashboards stage-harness stage-first-run stage-image stage-lint
+ci-local: gate-start stage-checks stage-images stage-compile stage-stores-1 stage-stores-2 stage-sim-1 stage-sim-2 stage-broker stage-tests stage-settings-page stage-sdk stage-dashboards stage-harness stage-first-run stage-image stage-lint
 	@$(GATE) finish
 	@echo
 	@echo "ci-local: GREEN"
@@ -166,7 +166,7 @@ ci-stage: gate-start $(addprefix stage-,$(STAGE))
 # and build none again, a submake included (IMAGES, above). Only within
 # ci-local: a stage run alone, or by CI, says where its images come from.
 ifneq ($(filter ci-local ci-local-deep,$(MAKECMDGOALS)),)
-stage-stores-1 stage-stores-2 stage-sim-1 stage-sim-2 stage-tests stage-settings-page stage-sdk stage-dashboards stage-harness stage-first-run stage-image stage-lint: export IMAGES = built
+stage-stores-1 stage-stores-2 stage-sim-1 stage-sim-2 stage-broker stage-tests stage-settings-page stage-sdk stage-dashboards stage-harness stage-first-run stage-image stage-lint: export IMAGES = built
 endif
 
 stage-checks:     gate-begin-checks check-leftovers contract-diff check-structure ci-mirror-check ci-tier-check licence-check-test check-crate-boundaries check-one-clock check-test-targets session-script check-local-storage check-contract check-breaking advisories chart-check claims-check e2e-harness-check
@@ -204,7 +204,13 @@ stage-stores-2:   gate-begin-stores-2 gate-mark-stores-2
 	@$(MAKE) --no-print-directory test-store STORE_LEG=2
 	@$(GATE) release stores-2
 	@$(GATE) end stores-2
-stage-tests:      gate-begin-tests gate-mark-tests test test-broker test-jetstream test-directory
+# The broker's suite, a stage of its own so CI runs it beside the tests stage
+# and not after it (tools/ci_tier.py STAGE_LEGS), and before it here, for the
+# tests image, as the stores' are. Its budget is the tests stage's too.
+stage-broker:     gate-begin-broker gate-mark-broker test-broker
+	@$(GATE) release broker
+	@$(GATE) end broker
+stage-tests:      gate-begin-tests gate-mark-tests test test-jetstream test-directory
 	@$(GATE) release tests
 	@$(GATE) end tests --drop $(GATE_DROP_tests)
 stage-settings-page: gate-begin-settings-page e2e-settings-page
@@ -443,15 +449,17 @@ gate-begin-%:
 # test binaries in a fresh run, 2.5 before the runtime's integration tests
 # were one binary and it kept only the programs a test starts, ruling 354)
 # beside the services they need, and frees, as it ends, the binaries and the
-# Postgres, NATS and OpenLDAP containers it started, with their data; the
+# Postgres, JetStream and OpenLDAP containers it started, with their data; the
 # images stay, for the stages that start them again. e2e-settings-page,
 # which builds the settings page's server and pulls its browser, is a stage
 # of its own after it (ruling 354): on v26's CI run it was the tests stage's
 # peak, 13.7 GB of 15, after the binaries had been freed. It takes the one
 # binary it serves from Dockerfile.rust's settings-binary, compiled over the
 # cargo caches the gate keeps, not from the whole set.
+gate-mark-broker:
+	@$(GATE) mark broker postgres nats
 gate-mark-tests:
-	@$(GATE) mark tests postgres nats jetstream-a jetstream-b jetstream-c ldap ldap-tls
+	@$(GATE) mark tests postgres jetstream-a jetstream-b jetstream-c ldap ldap-tls
 gate-mark-stores-1 gate-mark-stores-2: gate-mark-%:
 	@$(GATE) mark $* postgres
 gate-mark-store:
@@ -890,8 +898,8 @@ sim-tests-image:
 # took up to 23.7 minutes of the CI job's 30 (run 51584223733), and more than
 # 30 once a hundred tests each had joined the book's and the lake's (run
 # 51691676917). A suite added joins the shorter leg.
-STORE_LEG_1 := meridian-instrument meridian-street meridian-bor
-STORE_LEG_2 := meridian-lake meridian-config meridian-dashboard-bin meridian-member meridian-conductor-bin
+STORE_LEG_1 := meridian-instrument meridian-street meridian-bor meridian-config meridian-dashboard-bin meridian-member meridian-conductor-bin
+STORE_LEG_2 := meridian-lake
 STORE_LEG ?=
 STORE_LEG_SUITES = $(STORE_LEG_$(STORE_LEG))
 STORE_LOG = .test-store$(STORE_LEG:%=-%).log
