@@ -17,16 +17,23 @@ use prost::Message as _;
 use crate::lake::ENTITLEMENTS_CHANGED;
 use crate::service::Sidecar;
 
-/// The map of `sidecar`'s plugin, read from now on. Inside a runtime, whose
-/// end ends the reading.
-pub fn follow(sidecar: &Arc<Sidecar>) -> Arc<OwnerMap> {
-    let map = Arc::new(OwnerMap::new());
+/// The reader of the map of `sidecar`'s plugin, reading from now on. Inside a
+/// runtime, whose end ends the reading. It holds the sidecar's bus, so one
+/// that routes by it is never freed: the runtime's end closes its connection,
+/// and a serving's bus and map stay in memory until the process ends.
+pub fn follow(sidecar: &Arc<Sidecar>) -> Arc<OwnerMapReader> {
     let needs: Vec<String> = meridian_grants::role_stores(&sidecar.identity.roles)
         .into_iter()
         .map(String::from)
         .collect();
     let bus = Arc::clone(&sidecar.bus);
-    let reader = OwnerMapReader::new(bus, Arc::clone(&map), Box::new(move || needs.clone()));
+    let map = Arc::new(OwnerMap::new());
+    let kept = Arc::new(OwnerMapReader::new(
+        bus,
+        map,
+        Box::new(move || needs.clone()),
+    ));
+    let reader = Arc::clone(&kept);
     let mut entitled = sidecar.bus.subscribe_every(ENTITLEMENTS_CHANGED);
     let mut configured = sidecar.configuration.changes();
     let instance = sidecar.identity.instance_id.clone();
@@ -55,7 +62,7 @@ pub fn follow(sidecar: &Arc<Sidecar>) -> Arc<OwnerMap> {
         };
         tokio::join!(reader.follow(), hearing);
     });
-    map
+    kept
 }
 
 /// The datasets `instance` sees owners of: those it is entitled to, and

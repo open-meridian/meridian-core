@@ -56,12 +56,12 @@ fn since(asked: &Mutex<Vec<u64>>) -> Vec<u64> {
 #[tokio::test(start_paused = true)]
 async fn a_plugins_map_is_read_whole_again_when_what_it_may_see_changes() {
     let (bus, sidecar, asked) = asked_by(&["oms"]);
-    let map = follow(&sidecar);
+    let reader = follow(&sidecar);
     let settle = || tokio::time::sleep(Duration::from_millis(100));
-    assert!(map.read_position().is_none());
+    assert!(reader.map().read_position().is_none());
     tokio::time::sleep(Duration::from_millis(1_100)).await;
     assert_eq!(since(&asked).first(), Some(&0));
-    assert!(map.read_position().is_some());
+    assert!(reader.map().read_position().is_some());
 
     let says = |entitled: &[&str], serves: &[(&str, &str)]| {
         let event = EntitlementsChangedEvent {

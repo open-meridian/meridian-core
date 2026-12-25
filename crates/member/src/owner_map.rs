@@ -23,39 +23,39 @@ use meridian_domain::v1::{ReadOwnerMapReply, ReadOwnerMapRequest};
 
 use crate::record::{opening, Opening, URL_VAR};
 
-/// The map of `component`, which asks the conductor over `bus`; the
-/// conductor's own ask is answered in its process. What a component may see
+/// The reader of the map of `component`, which asks the conductor over `bus`;
+/// the conductor's own ask is answered in its process. It holds `bus`: a bus
+/// that routes by it is never freed, and is the process's own. What a component may see
 /// never changes while it runs: every item of the stores its requests are
 /// routed to.
-pub fn follow(component: &str, bus: &Arc<Bus>) -> Arc<OwnerMap> {
-    let map = Arc::new(OwnerMap::new());
+pub fn follow(component: &str, bus: &Arc<Bus>) -> Arc<OwnerMapReader> {
     let needs: Vec<String> = component_stores(component)
         .into_iter()
         .map(String::from)
         .collect();
     let needs = Box::new(move || needs.clone());
-    keep_reading(OwnerMapReader::new(
-        Arc::clone(bus),
-        Arc::clone(&map),
-        needs,
-    ));
-    map
+    let map = Arc::new(OwnerMap::new());
+    keep_reading(OwnerMapReader::new(Arc::clone(bus), map, needs))
 }
 
-/// The map of `component`, a store whose members have a login to the control
+/// The reader of the map of `component`, a store whose members have a login to the control
 /// database at [`URL_VAR`]. None where that is unset, and there is no
 /// record.
-pub fn follow_on_the_record(component: &str) -> Result<Option<Arc<OwnerMap>>, String> {
+pub fn follow_on_the_record(component: &str) -> Result<Option<Arc<OwnerMapReader>>, String> {
     let Some(url) = crate::var(URL_VAR) else {
         return Ok(None);
     };
     let map = Arc::new(OwnerMap::new());
-    keep_reading(on_the_record(component, opening(&url)?, Arc::clone(&map)));
-    Ok(Some(map))
+    let reader = on_the_record(component, opening(&url)?, map);
+    Ok(Some(keep_reading(reader)))
 }
 
-fn keep_reading(reader: OwnerMapReader) {
-    crate::background(async move { reader.follow().await });
+/// `reader`, reading for as long as the process runs.
+fn keep_reading(reader: OwnerMapReader) -> Arc<OwnerMapReader> {
+    let reader = Arc::new(reader);
+    let following = Arc::clone(&reader);
+    crate::background(async move { following.follow().await });
+    reader
 }
 
 /// The reader of `map` for `component`, through sessions `open` makes,

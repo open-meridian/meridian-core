@@ -112,9 +112,9 @@ async fn a_components_map_is_followed_over_the_bus() {
             reply.encode_to_vec(),
         ))
     });
-    let map = follow("analytics", &bus);
+    let reader = follow("analytics", &bus);
     meridian_clock::wait(Duration::from_millis(1_100)).await;
-    assert!(map.read_position().is_some(), "read at its start");
+    assert!(reader.map().read_position().is_some(), "read at its start");
     let first = asked.load(std::sync::atomic::Ordering::SeqCst);
     meridian_clock::wait(Duration::from_secs(11)).await;
     assert!(

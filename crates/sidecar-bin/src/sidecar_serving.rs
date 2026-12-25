@@ -295,7 +295,7 @@ pub async fn serve<L: Leases + 'static>(
     // took it would wait for the same answer. The wait ends as serving does,
     // told to stop or its shard lost.
     let ready = tokio::sync::OnceCell::new();
-    let held = || ready.get_or_init(|| owner_map_held(&owners));
+    let held = || ready.get_or_init(|| owner_map_held(owners.map()));
 
     // What it knows of its plugin, for the conductor and the dashboard
     // (W4.8): now, on each registration, and every 30s.
