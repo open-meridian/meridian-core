@@ -8,8 +8,9 @@ and no image. Nothing here reaches a broker, a brokerage or a vendor.
 
 DRIVER_ROLE says which of its instances it is:
 
-- `data`: one dataset declared at registration (`<instance>:drive`), and a
-  price recorded into it every half second (RecordPrices, data -> lake),
+- `data`: two datasets declared at registration (`<instance>:drive`, and
+  `<instance>:unsplit`, written in turn with it while /tmp/unsplit is there),
+  and a price recorded every half second (RecordPrices, data -> lake),
   each named by its row key; and, holding reporting too, its latest read
   back every second as a live page reads it (a default read of the latest,
   ListPrices), each read kept in /tmp/page.log as `PAGE <unix ms> ok
@@ -88,6 +89,11 @@ INSTRUMENT = os.environ.get("DRIVER_INSTRUMENT", "")
 # and this run has no platform.
 USD = os.environ.get("DRIVER_CASH", "")
 DATASET_KEY = "drive"
+# The data instance's second dataset, written in turn with its first while
+# /tmp/unsplit is there: the rebalance class moves it between databases,
+# where a split dataset's range is not moved.
+UNSPLIT_KEY = "unsplit"
+UNSPLIT = "/tmp/unsplit"
 # The flood instance's dataset asked of it, served and not kept (the run
 # licenses it so): what a lake reader hands to its writer (contract v30).
 UNKEPT_KEY = "unkept"
@@ -367,7 +373,7 @@ async def serve_want(plugin, heard):
 
 async def drive_data(plugin, gen):
     stub = plugin._operations()
-    dataset = f"{plugin.identity.instance_id}:{DATASET_KEY}"
+    datasets = [f"{plugin.identity.instance_id}:{key}" for key in (DATASET_KEY, UNSPLIT_KEY)]
     # A row key fixes its valid time (the lake's rule 5, enforced from step
     # 3d): a pod rescheduled starts its generations again from 1 with an
     # empty /tmp, so each start's keys carry when it started, never another
@@ -377,6 +383,7 @@ async def drive_data(plugin, gen):
     while not stopped():
         n += 1
         key = f"drive-{gen}-{started}-{n}"
+        dataset = datasets[n % 2 if os.path.exists(UNSPLIT) else 0]
         now = time.time_ns()
         price = ops.Price(
             meta=ops.ObservationMeta(
@@ -663,7 +670,17 @@ class Desking(ems.Role):
 VENUE = "VEN-01JE2EDR1VEDESK000000000"
 
 
+def read_failure(failed):
+    """A read's failure as a page's is kept: TIMEOUT, or its status."""
+    return failed.code().name if isinstance(failed, grpc.aio.AioRpcError) else "TIMEOUT"
+
+
 class Desk:
+    """Records an order and places it, one after another. A read of its
+    orders that fails is kept in /tmp/reads (`READ <unix ms> failed <TIMEOUT
+    or its status>`): the second database's class prints how many timed
+    out while a database was silent."""
+
     def __init__(self, plugin):
         self.stub = plugin._operations()
         self.person = Person(plugin.identity.instance_id, roles=("oms", "ems"))
@@ -674,8 +691,12 @@ class Desk:
         is placed."""
         numbered, cursor = {}, ""
         while True:
-            listed = await bounded(self.stub.ListOrders(ops.ListOrdersParams(
-                account_id=self.account, page_size=500, cursor=cursor)))
+            try:
+                listed = await bounded(self.stub.ListOrders(ops.ListOrdersParams(
+                    account_id=self.account, page_size=500, cursor=cursor)))
+            except (asyncio.TimeoutError, grpc.aio.AioRpcError) as failed:
+                kept("/tmp/reads", f"READ {int(time.time() * 1000)} failed {read_failure(failed)}")
+                raise
             placed = {p.order_id for p in listed.placements}
             for order in listed.orders:
                 if order.venue_order_id.isdigit():
@@ -755,7 +776,9 @@ async def drive_desk(plugin):
 #   three runs); no bound is changed;
 # - `noisy`: FLOOD_NOISY readers at once, each asking for one page as fast
 #   as it is answered -- past this plugin's share at its sidecar, refused
-#   REFUSAL_REASON_RATE_LIMITED.
+#   REFUSAL_REASON_RATE_LIMITED;
+# - `pulse`: one price recorded into its dataset every half second, each
+#   acknowledged kept in /tmp/acked as `pulse` (second_database.py).
 #
 # Every five seconds it says what it heard, as `FLOOD <mode> answered=N
 # overloaded=N rate_limited=N other=N retry_after_min=S other_<why>=N...`,
@@ -861,7 +884,7 @@ async def drive_flood(plugin):
         heard["other"] += 1
         others[why] = others.get(why, 0) + 1
 
-    def refused(failed):
+    def flood_refused(failed):
         reason, retry = refusal_of(failed)
         if failed.code() == grpc.StatusCode.RESOURCE_EXHAUSTED and reason == OVERLOADED:
             heard["overloaded"] += 1
@@ -897,7 +920,7 @@ async def drive_flood(plugin):
             except asyncio.TimeoutError:
                 other("timeout")
             except grpc.aio.AioRpcError as failed:
-                refused(failed)
+                flood_refused(failed)
                 await asyncio.sleep(0.05)
 
     async def one_page(mode):
@@ -908,7 +931,7 @@ async def drive_flood(plugin):
             except asyncio.TimeoutError:
                 other("timeout")
             except grpc.aio.AioRpcError as failed:
-                refused(failed)
+                flood_refused(failed)
 
     async def said(mode):
         while flood_mode() == mode:
@@ -979,11 +1002,45 @@ async def drive_flood(plugin):
                  f"ms={ms} why={why or '-'}")
             await asyncio.sleep(0.5)
 
+    async def pulse():
+        """A price recorded into its own dataset every half second, each
+        acknowledged one kept as `pulse`, each other as refused with its
+        retry-after: what the second database's class reads the lake's
+        other database going on from."""
+        started = time.time_ns() // 1_000_000
+        n = 0
+        while flood_mode() == "pulse" and not stopped():
+            n += 1
+            key, at = f"pulse-{started}-{n}", time.time_ns()
+            price = ops.Price(
+                meta=ops.ObservationMeta(
+                    row_key=key, subjects=[ops.SubjectRef(entity_id=INSTRUMENT)],
+                    source=ops.Source(dataset=dataset), valid_from_ns=at,
+                    source_times=[ops.SourceTime(kind=ops.SourceTimeKind.Value("SOURCE_TIME_KIND_PUBLISHED"),
+                                                 at_ns=at)],
+                    raw=plugin.raw_record(f"flood/{key}")),
+                kind=ops.PriceKind.PRICE_KIND_LAST,
+                price=ops.Money(amount=decimal(f"{100 + n % 50}.25"), instrument_id=USD),
+                basis=ops.PriceBasis.PRICE_BASIS_PER_UNIT)
+            began = time.time()
+            try:
+                done = await bounded(stub.RecordPrices(ops.RecordPricesParams(prices=[price])))
+                if done.recorded + done.restated + done.unchanged == 1:
+                    acked("pulse", key)
+                else:
+                    refused("pulse", key, began, "UNCOUNTED: answered counting none of its one row")
+            except (asyncio.TimeoutError, grpc.aio.AioRpcError) as failed:
+                say(f"driver: flood: price {key} not acknowledged ({words(failed)})")
+                refused("pulse", key, began, f"retry_after={refusal_of(failed)[1]} {refusal_words(failed)}")
+            await asyncio.sleep(0.5)
+
     streak = [0]
     while not stopped():
         mode = flood_mode()
         if mode == "unkept":
             await unkept()
+        elif mode == "pulse":
+            await pulse()
         elif mode == "calm":
             streak[0] = 0
             await calm()
@@ -1349,6 +1406,11 @@ def declaration():
                 key=UNKEPT_KEY, vendor="e2e failover driver", data_types=["meridian.v1.Price"],
                 modes=["pull"],
                 terms_and_pricing="A test-only driver's prices, served when asked and not kept.",
+                day_time_zone="Etc/UTC"))
+        else:
+            catalogue.append(DatasetDeclaration(
+                key=UNSPLIT_KEY, vendor="e2e failover driver", data_types=["meridian.v1.Price"], modes=["push"],
+                terms_and_pricing="A test-only driver's own prices, written for the run and kept by it.",
                 day_time_zone="Etc/UTC"))
         return Declaration(catalogue=catalogue)
     return Declaration()

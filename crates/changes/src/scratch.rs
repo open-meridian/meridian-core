@@ -130,9 +130,41 @@ pub const OWNERSHIP_RECORD: &[(i64, &str)] = &[
     ),
     (
         45,
-        include_str!("../../config/migrations/0045_ownership_map.sql"),
+        include_str!("../../config/migrations/0045_ownership_closed_sequence.sql"),
+    ),
+    (
+        46,
+        include_str!("../../config/migrations/0046_ownership_item_epoch.sql"),
+    ),
+    (
+        47,
+        include_str!("../../config/migrations/0047_ownership_split.sql"),
+    ),
+    (
+        48,
+        include_str!("../../config/migrations/0048_ownership_map.sql"),
     ),
 ];
+
+/// The record's two reads of an item as they stand before configuration
+/// migration 0046, with no `item_epoch`: what a store that starts before it
+/// meets.
+pub const BEFORE_ITEM_EPOCH: &str =
+    "ALTER FUNCTION ownership_item_now(text, text) RENAME TO item_now_46;
+    ALTER FUNCTION ownership_list_items(text, integer) RENAME TO list_items_46;
+    CREATE FUNCTION ownership_item_now(store text, item text, OUT writer_group integer,
+    OUT database integer, OUT state text, OUT target_group integer,
+    OUT target_database integer, OUT generation integer, OUT epoch bigint,
+    OUT closed_sequence bigint) LANGUAGE sql AS $$
+    SELECT writer_group, database, state, target_group, target_database, generation,
+    epoch, closed_sequence FROM item_now_46($1, $2) $$;
+    CREATE FUNCTION ownership_list_items(s text, g integer)
+    RETURNS TABLE (watermark bigint, seat_epoch bigint, item text, writer_group integer,
+    database integer, state text, target_group integer, target_database integer,
+    generation integer, epoch bigint, closed_sequence bigint) LANGUAGE sql AS $$
+    SELECT watermark, seat_epoch, item, writer_group, database, state, target_group,
+    target_database, generation, epoch, closed_sequence
+    FROM list_items_46($1, $2) $$;";
 
 fn made(url: &str, statement: &str) {
     postgres::Client::connect(url, postgres::NoTls)
@@ -156,8 +188,24 @@ impl std::fmt::Display for Scratch {
     }
 }
 
+impl Scratch {
+    /// What was made dropped now, whoever still holds a clone of this: for
+    /// a test whose stores are never dropped, so the last clone never is
+    /// (one holding sessions that never answer; PO 65). The last clone's
+    /// drop then finds nothing to drop.
+    pub fn drop_now(&self) {
+        self.0.dropped();
+    }
+}
+
 impl Drop for Made {
     fn drop(&mut self) {
+        self.dropped();
+    }
+}
+
+impl Made {
+    fn dropped(&self) {
         let (from, statement) = (self.from.clone(), self.drop.clone());
         // On a thread of its own, so a sync client is never dropped inside
         // a runtime. A store still in a transaction there holds a lock the

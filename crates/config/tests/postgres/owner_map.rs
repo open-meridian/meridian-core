@@ -196,6 +196,7 @@ fn changes_after_a_position_are_the_items_a_take_a_move_and_a_raise_touched() {
     let switch = Change::Switch {
         read: assignment::now(&mut record, &p1).unwrap().unwrap(),
         kind: Moved::Partition,
+        closed_sequence: 0,
     };
     assignment::set(&open, &p1, &switch, &mover).unwrap();
     let moved = read(&mut record, Some(moving.position), &all()).unwrap();

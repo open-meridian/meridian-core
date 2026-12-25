@@ -945,7 +945,7 @@ async fn an_attempt_that_fails_at_any_step_is_said_in_the_report_until_it_serves
 /// seat a lost take read under the last grant is forgotten. Its record is
 /// never reached here: each attempt reaches nothing, the Lease is given
 /// back after one lease duration and taken again, and from that grant the
-/// read is kept no more. Red with the `granted_anew` call taken out: kept
+/// read is kept no more. Red with the `granted` call taken out: kept
 /// at every attempt.
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn a_leased_writers_new_grant_forgets_the_seat_its_lost_take_read() {

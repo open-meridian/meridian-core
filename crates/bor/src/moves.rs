@@ -68,12 +68,18 @@ pub fn open_key(account_id: &str, from: &str, closing_sequence: u64) -> String {
 }
 
 /// The partition the close `key`, a move's open, is the open of was made
-/// in: where the account is brought from. An account's ID may hold a
-/// colon; a partition's name and a sequence hold none.
+/// in: where the account is brought from.
 pub fn opens_from(key: &str) -> Option<&str> {
+    opens_close(key).map(|(from, _)| from)
+}
+
+/// [`opens_from`], and the close's sequence there. An account's ID may hold
+/// a colon; a partition's name and a sequence hold none.
+pub(crate) fn opens_close(key: &str) -> Option<(&str, u64)> {
     let mut parts = key.strip_prefix("account-open:")?.rsplitn(3, ':');
-    parts.next()?;
-    parts.next().filter(|_| parts.next().is_some())
+    let closing = parts.next()?.parse().ok()?;
+    let from = parts.next()?;
+    parts.next().map(|_| (from, closing))
 }
 
 /// Whether `key` is a move's open: the one act an account between its
@@ -413,7 +419,7 @@ pub fn move_account_with(
             {
                 // Settled again: a member that stopped after the open may
                 // not have let go where the account was (step 3d).
-                store.settle_move(account)?;
+                settle(store, account);
                 return Ok(opened);
             }
             return Err(invalid(
@@ -550,6 +556,7 @@ pub fn move_account_with(
     // after the account moved on and back would move the record's row
     // again.
     if !journal.iter().any(|entry| entry.idempotency_key == key) {
+        // INTERIM(v32): the switch goes by the record's row and the source group's seat, and names no closing sequence: asked for by a request that read the journal before another opened the account and moved it back, it moves the account's row in the record away again, and a member that has not seen the account is sent to the partition it left and refused (by reading; no test), until PR 1c has it name the close it is of
         store.switch_account(account, &closed.from_partition, &closed.to_partition)?;
     }
     // A member stopped between the switch and the open leaves the record
@@ -598,11 +605,20 @@ pub fn move_account_with(
     .ok_or_else(|| StoreError::Unavailable("the move's open is not read back".into()))?;
     // Where it crossed databases, the one it left lets go of what it
     // projected of it (step 3d; section 6.4).
-    store.settle_move(account)?;
+    settle(store, account);
     // Its record in `control`, now where this writer holds it; the control
     // partition's writer journals it otherwise, from the open.
     record(bus, store, &opened);
     Ok(opened)
+}
+
+/// [`crate::store::Store::settle_move`], after an open that stands: what
+/// stops it never makes the move one that failed. What was not let go is
+/// left to the same request sent again, or to the account's next move.
+fn settle(store: &dyn crate::store::Store, account: &str) {
+    if let Err(failed) = store.settle_move(account) {
+        tracing::warn!(account, %failed, "an account's move is not settled yet: it is open where it went");
+    }
 }
 
 /// The move's own record in the book's `control` partition, the book's own
@@ -656,6 +672,7 @@ pub fn finish_opens(
                 &moved.from_partition,
                 moved.closing_sequence,
             );
+            // INTERIM(v32): every database is asked for the open, so while any is silent no close owed one is opened, not even one between two groups of a healthy database, and its account's acts are refused for the outage, until rows PR 1c asks only the databases of the close's two partitions (the second review of PR 257's hand-on, finding 2)
             let elsewhere = databases
                 .iter()
                 .any(|other| other.holds_entry(&moved.account_id, &key).unwrap_or(true));

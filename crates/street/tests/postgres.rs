@@ -30,7 +30,8 @@ fn unique(tag: &str) -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    format!("{tag}-{now}-{seq}")
+    // The process too: two read one nanosecond, each at its counter's start.
+    format!("{tag}-{now}-{}-{seq}", std::process::id())
 }
 
 /// A quantity as a person writes one.
@@ -2874,22 +2875,19 @@ fn both_stores_record_a_new_rows_flags_as_false() {
 #[path = "postgres/conformance.rs"]
 mod conformance;
 
+#[path = "postgres/identity.rs"]
+mod identity;
+
 /// 4b-ii: a writer whose seat was not taken again through the record on a
 /// new database timeline (M2 4.6) commits nothing there: the store refuses
 /// until a look re-takes it.
 #[test]
 fn a_seat_not_retaken_on_a_new_timeline_commits_nothing() {
     use meridian_changes::timeline::Timeline;
-    let (url, store) = isolated();
+    let (_url, store) = isolated();
     store.adopt().unwrap();
-    assert_eq!(store.follow_timeline().unwrap(), Timeline::First);
-    postgres::Client::connect(&url, postgres::NoTls)
-        .unwrap()
-        .execute(
-            "UPDATE partition_head SET database_identity = 'another/00000009' WHERE partition = 'control'",
-            &[],
-        )
-        .unwrap();
+    assert_eq!(store.follow_timeline().unwrap(), Timeline::Same);
+    store.known_by("another/00000009");
     meridian_changes::seat::retake_through(
         "street",
         std::sync::Arc::new(|_: &meridian_changes::TookOver, _: u64| {

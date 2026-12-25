@@ -35,9 +35,14 @@ use meridian_changes::groups::Groups;
 use meridian_changes::{ReadChangesReply, ReadError};
 use meridian_domain::v1::{EntitlementsChangedEvent, SourcePriority};
 
+mod copied;
+mod named;
+mod owners;
+
+use crate::partition_moves::held;
 use crate::postgres::{PostgresStore, Standing};
 use crate::row::{DataType, Observation};
-use crate::store::{shard_at, ShardStamp};
+use crate::store::{force_order, shard_at, ShardStamp};
 use crate::store::{
     Assessment, ClosedDayAmendment, Dropped, Query, Recorded, Removal, Result, Served, Stale,
     Store, StoreError, WantChange, WriteAheadBatch, WriteAheadPosition,
@@ -55,9 +60,37 @@ pub struct Spread {
     /// ([`Spread::held_to`]): each commit confirms the database that
     /// admitted it.
     held: std::sync::OnceLock<Arc<meridian_changes::held::Seat>>,
+    /// Each dataset a read found begun in no database, by owner: its
+    /// owner's home answers its reads, empty, until it begins it
+    /// ([`Self::follow_owners`]). A read's alone: a write begins a dataset
+    /// only from a look of its own ([`Self::of`]).
+    nowhere: std::sync::Mutex<std::collections::BTreeSet<(String, u32)>>,
     /// The take's databases that did not answer its raise (M2 E3): their
     /// datasets unserved, each raised again when a write is refused for one.
     unraised: meridian_changes::databases::Unraised,
+    /// The ownership record's map of the lake's items, where the record is
+    /// wired: listed at the first read, followed on a miss and on a read a
+    /// move went by (M2 2.3, the feed; section 5 rules 2 to 4).
+    owners: owners::Owners,
+}
+
+/// The record's store name for the lake's items.
+const LAKE: &str = "lake";
+
+/// Where one read goes by the ownership record's map ([`Spread::by_record`]):
+/// each dataset's databases, and each item routed, at the database the
+/// record names for it and the token it holds it under.
+#[derive(Default)]
+struct Routed {
+    followed: BTreeMap<String, std::collections::BTreeSet<u32>>,
+    items: BTreeMap<String, (u32, meridian_changes::token::Token)>,
+    /// Those of them the record's row says had rows there
+    /// ([`named::rows_were_there`]): no row of one there is its place lost
+    /// or not copied yet, never one not written.
+    begun: std::collections::BTreeSet<String>,
+    /// Each split dataset's range among them whose writer group is past the
+    /// count: why its moves are refused, and the way back.
+    past_the_count: BTreeMap<String, String>,
 }
 
 /// What the databases one read asked answered of its datasets' ranges,
@@ -68,6 +101,18 @@ struct Answered(std::cell::RefCell<Vec<Standing>>);
 /// How many times a write's rows are routed again to the database their
 /// range's head is in: once moved home, it is there.
 const ROUTED_AGAIN: usize = 3;
+
+/// `failed`, one database's refusal of its part of a write, made the write's
+/// answer: over what the others recorded, and over a refusal the stream's
+/// place moves past where this one holds it
+/// ([`crate::postgres::write_ahead_refusal`]), so rows recorded nowhere are
+/// never hidden behind another database's answer.
+fn refused(answer: &mut Option<Result<Recorded>>, failed: StoreError) {
+    let holds = |failed: &StoreError| crate::postgres::write_ahead_refusal([failed]).is_some();
+    if !matches!(answer, Some(Err(held)) if holds(held) || !holds(&failed)) {
+        *answer = Some(Err(failed));
+    }
+}
 
 /// `more`, another database's part of the same write, added to `into`.
 fn merged(dataset: &str, into: &mut Recorded, more: Recorded) {
@@ -99,11 +144,29 @@ pub struct Repaired {
 
 impl Repaired {
     pub fn any(&self) -> bool {
-        self.aliases + self.amendments + self.assessments > 0
+        self.copied() > 0
+    }
+
+    fn copied(&self) -> u64 {
+        self.aliases + self.amendments + self.assessments
     }
 }
 
 impl Answered {
+    /// Whether the ranges of `dataset` the databases answered are the whole
+    /// of it, each open and written in one of them, once ([`Self::whole`]):
+    /// a move's pointer at its target is not, its rows' last place unread.
+    fn all_of(&self, dataset: &str) -> bool {
+        let rows = self.0.borrow();
+        let open = rows
+            .iter()
+            .filter(|row| row.written && row.served && !row.closed)
+            .map(|row| crate::range::parse(&row.partition))
+            .filter(|(of, ..)| *of == dataset)
+            .map(|(_, lo, hi)| (lo, hi));
+        named::covered(open, (0, crate::range::TOP)) && self.whole().is_ok()
+    }
+
     /// Whether the databases read answered each range once: every range
     /// open in one of them was answered by exactly one, from a row at or
     /// past every move's pointer of it the others hold.
@@ -156,8 +219,58 @@ impl Answered {
     }
 }
 
-/// A page of database 0's annotations read at once by a reconcile.
-const RECONCILE_PAGE: usize = 2_000;
+impl Answered {
+    /// Whether what the databases answered stands, for a read or a sum
+    /// routed by the ownership record's map: each item answered by the
+    /// database the record names, open there under the token it was routed
+    /// by, and each range once ([`Self::none_lost`], [`Self::where_named`],
+    /// [`Self::whole`], [`Self::under`]). A lost row first: its move's
+    /// source, let go or not, answers for it in the other databases, which
+    /// says less.
+    fn stands(&self, routed: &Routed) -> Result<()> {
+        self.none_lost(routed)?;
+        self.where_named(&routed.items)?;
+        self.whole()?;
+        self.under(routed)
+    }
+
+    /// Whether each item a read went to by the ownership record's map was
+    /// open, in its read's own snapshot, in the database the record names
+    /// for it, under the token the map routed it by (M2 section 5 rules 3
+    /// and 4): a row let go there is a move under way or gone by since the
+    /// read was routed, and its rows were not answered there; a head under
+    /// another token is an owner change the map had not seen, and the
+    /// answer is not given under a token it was not routed by. An item
+    /// with no row there was never written, unless its row was lost
+    /// ([`Self::none_lost`]).
+    fn under(&self, routed: &Routed) -> Result<()> {
+        let rows = self.0.borrow();
+        for (item, (database, held)) in &routed.items {
+            let Some(row) = rows
+                .iter()
+                .find(|row| row.database == *database && row.partition == *item)
+            else {
+                continue;
+            };
+            if !row.written && !row.closed {
+                return Err(StoreError::Unavailable(format!(
+                    "range {item} is let go in database {database}, where the ownership record \
+                     named it when the read was routed: a move of it under way or gone by under \
+                     the read: ask again"
+                )));
+            }
+            if !row.closed && row.token != *held {
+                return Err(StoreError::Unavailable(format!(
+                    "range {item}'s head in database {database} is at token ({}, {}), not the \
+                     ({}, {}) the ownership record routed the read by: its owner changed under \
+                     the read: ask again",
+                    row.token.generation, row.token.epoch, held.generation, held.epoch
+                )));
+            }
+        }
+        Ok(())
+    }
+}
 
 impl Spread {
     /// The stores of every database, database 0 first, for a member of
@@ -172,7 +285,9 @@ impl Spread {
             groups,
             settled: Default::default(),
             held: std::sync::OnceLock::new(),
+            nowhere: Default::default(),
             unraised: Default::default(),
+            owners: Default::default(),
         }
     }
 
@@ -237,8 +352,10 @@ impl Spread {
     /// The database each of `rows` of `dataset` is written in: its range's
     /// head's, for a range this member's group writes; this member's own
     /// for another group's, which its store hands on. One for every row
-    /// where the dataset's ranges are in one database.
-    fn write_dbs(&self, dataset: &str, rows: &[Observation]) -> Vec<u32> {
+    /// where the dataset's ranges are in one database. Refused where one of
+    /// them cannot be told ([`Self::of`]), or its rows' ranges are not read
+    /// ([`crate::service::ranges_of_rows`]).
+    fn write_dbs(&self, dataset: &str, rows: &[Observation]) -> Result<Vec<u32>> {
         let mine = self.groups.mine();
         let own = meridian_changes::databases::of_group(mine, self.count());
         let leaves = crate::range::leaves(&self.groups.ranges_of(dataset));
@@ -254,21 +371,23 @@ impl Spread {
             .into_iter()
             .map(|range| {
                 let d = if self.groups.owner_by(&range, dataset) == mine {
-                    self.of(&range)
+                    self.of(&range)?
                 } else {
                     own
                 };
-                (range, d)
+                Ok((range, d))
             })
-            .collect();
+            .collect::<Result<_>>()?;
         let distinct: std::collections::BTreeSet<u32> = dbs.values().copied().collect();
         if distinct.len() <= 1 {
-            return vec![distinct.first().copied().unwrap_or(own); rows.len()];
+            return Ok(vec![distinct.first().copied().unwrap_or(own); rows.len()]);
         }
-        crate::service::ranges_of_rows(self.groups, self, dataset, rows)
-            .into_iter()
-            .map(|range| dbs.get(&range).copied().unwrap_or(own))
-            .collect()
+        Ok(
+            crate::service::ranges_of_rows(self.groups, self, dataset, rows)?
+                .into_iter()
+                .map(|range| dbs.get(&range).copied().unwrap_or(own))
+                .collect(),
+        )
     }
 
     /// `parts` of `dataset` written where each row's range's head is, by
@@ -303,7 +422,13 @@ impl Spread {
             }
             let mut by_db: BTreeMap<u32, Vec<(usize, Vec<Observation>)>> = BTreeMap::new();
             for (at, rows) in pending.drain(..) {
-                let dbs = self.write_dbs(dataset, &rows);
+                let dbs = match self.write_dbs(dataset, &rows) {
+                    Ok(dbs) => dbs,
+                    Err(failed) => {
+                        refused(&mut answers[at], failed);
+                        continue;
+                    }
+                };
                 let mut split: BTreeMap<u32, Vec<Observation>> = BTreeMap::new();
                 for (row, d) in rows.into_iter().zip(dbs) {
                     split.entry(d).or_default().push(row);
@@ -357,31 +482,62 @@ impl Spread {
                             match answered {
                                 Ok(true) => pending.push((at, rows)),
                                 Ok(false) => {
-                                    answers[at] = Some(Err(StoreError::Unavailable(words)))
+                                    refused(&mut answers[at], StoreError::Unavailable(words))
                                 }
-                                Err(failed) => answers[at] = Some(Err(failed)),
+                                Err(failed) => refused(&mut answers[at], failed),
                             }
                         }
                         Ok(recorded) => match &mut answers[at] {
                             Some(Ok(into)) => merged(dataset, into, recorded),
+                            // INTERIM(v32): a write's rows of one dataset recorded in one database beside a refusal of the rest in another are answered by the refusal alone and are not published live, so live readers hear them only by catching up, and sent again those kept are found unchanged and not published either, and those served and not kept are served and numbered again; until what a database recorded is published whatever another refused
                             Some(Err(_)) => {}
                             none => *none = Some(Ok(recorded)),
                         },
-                        Err(failed) => {
-                            if !matches!(answers[at], Some(Err(_))) {
-                                answers[at] = Some(Err(failed));
-                            }
-                        }
+                        Err(failed) => refused(&mut answers[at], failed),
                     }
                 }
             }
         }
         answers
             .into_iter()
-            .map(|answer| answer.unwrap_or_else(|| Ok(Recorded::default())))
+            .map(
+                |answer| match answer.unwrap_or_else(|| Ok(Recorded::default())) {
+                    Err(StoreError::Unavailable(failed)) => Err(self.refused(dataset, failed)),
+                    answer => answer,
+                },
+            )
             .collect()
     }
 
+    /// A write of `dataset` not taken, `failed` its store's words: with why
+    /// and the way back where a range of it stands away from this member's
+    /// database under a writer group past the count.
+    fn refused(&self, dataset: &str, failed: String) -> StoreError {
+        let mine = self.groups.mine();
+        let own = meridian_changes::databases::of_group(mine, self.count());
+        for (range, _) in crate::range::leaves(&self.groups.ranges_of(dataset)) {
+            if self.groups.owner_by(&range.partition, dataset) != mine {
+                continue;
+            }
+            let Some(d) = self.of(&range.partition).ok().filter(|d| *d != own) else {
+                continue;
+            };
+            let tip = self.database(d).range_tip(&range.partition);
+            let named = tip.ok().flatten().and_then(|tip| tip.writer_group);
+            if let Some(words) = self.past_the_count(&range.partition, (named, d)) {
+                return StoreError::Unavailable(format!("{words} ({failed})"));
+            }
+        }
+        StoreError::Unavailable(failed)
+    }
+
+    /// Why `partition`, a split dataset's range that `group` holds in
+    /// database `d`, is refused: `group` is past the count.
+    fn past_the_count(&self, partition: &str, (group, d): (Option<u32>, u32)) -> Option<String> {
+        let group = group.filter(|group| *group >= self.groups.count())?;
+        held::of_a_split(partition)
+            .then(|| held::past_the_count(partition, (group, d), self.groups.count(), self.count()))
+    }
     /// Database 0's store: the store's home.
     fn home(&self) -> &Arc<PostgresStore> {
         &self.stores[0]
@@ -390,12 +546,31 @@ impl Spread {
     /// The database holding `partition`'s head (a dataset or one of its
     /// ranges; `control` is database 0's; step 3d, ruled 2026-11-14): among
     /// the databases whose open row of it names its owner, the one furthest
-    /// on, its owner's home where two stand level -- a move home switched
-    /// -- or none has begun it. Once there, it is there until its owner
-    /// changes.
-    pub fn of(&self, partition: &str) -> u32 {
+    /// on, its owner's home where two stand level -- a move home switched.
+    /// Once home, it is there until its owner changes.
+    ///
+    /// - **The record's database first** (M2 2.2, A11), for an item of this
+    ///   member's group whose row it has read: where its head is open there,
+    ///   or it has none yet, no other database is asked, as the book's
+    ///   routing asks none. A head let go there is a move this member has
+    ///   not read, and is followed by the heads.
+    /// - **Begun nowhere only where every database said so**, in this look:
+    ///   then its owner's home, and nothing is settled by it. One that did
+    ///   not answer may hold the head, and is never one that holds none
+    ///   (section 5 rule 8; DL 2026-12-22, "rows PR 1b session 3's traces",
+    ///   ruling 1): refused, to be asked again, naming the item and that
+    ///   database.
+    /// - **One with a row at its owner's home waits for no other** (DL
+    ///   2026-12-23, PR 257): open there, or closed there by a split, it is
+    ///   not begun again there, and that database's store asks the rest
+    ///   itself before it commits ([`PostgresStore`]'s same-group fence).
+    ///   Nothing is settled by it.
+    /// - **A row that is not written** -- let go, closed by a split,
+    ///   or another group's -- is a head too: its database refuses the write
+    ///   by what the row says, and the item is not begun beside it.
+    pub fn of(&self, partition: &str) -> Result<u32> {
         if partition == meridian_changes::CONTROL {
-            return 0;
+            return Ok(0);
         }
         let dataset = crate::range::dataset_of(partition);
         let owner = self.groups.owner_by(partition, dataset);
@@ -408,42 +583,74 @@ impl Spread {
                 .expect("settled poisoned")
                 .contains(&key)
         {
-            return home;
+            return Ok(home);
         }
         let count = self.groups.count();
-        let mut best = (0u64, home);
-        for (d, store) in self.stores.iter().enumerate() {
-            let Ok(Some(tip)) = store.range_tip(partition) else {
-                continue;
-            };
-            // A row a move let go is where it let go, never where it is
-            // written (the review's C3).
-            if tip.let_go {
-                continue;
-            }
+        let looked = |d: u32| {
+            self.database(d)
+                .range_tip(partition)
+                .map_err(|failed| match failed {
+                    StoreError::Unavailable(_) => {
+                        crate::postgres::whereabouts_unread(partition, d, &failed)
+                    }
+                    other => other,
+                })
+        };
+        let written = |tip: &crate::postgres::RangeTip| {
             let named = tip
                 .writer_group
                 .filter(|group| *group < count)
                 .unwrap_or_else(|| meridian_changes::groups::owner(dataset, count));
-            if named == owner && !tip.closed && tip.head > best.0 {
-                best = (tip.head, d as u32);
+            named == owner && !tip.closed && !tip.let_go
+        };
+        let settled = |d: u32| {
+            if d == home {
+                self.settled
+                    .lock()
+                    .expect("settled poisoned")
+                    .insert(key.clone());
+            }
+            Ok(d)
+        };
+        if let Some(named) = self
+            .own()
+            .placed_in(partition)
+            .filter(|named| *named < self.count() && owner == self.groups.mine())
+        {
+            match looked(named)? {
+                Some(tip) if written(&tip) => return settled(named),
+                Some(_) => {}
+                None => return Ok(named),
             }
         }
-        if best.1 != home
-            && self
-                .database(home)
-                .range_tip(partition)
-                .ok()
-                .flatten()
-                .map(|tip| tip.head)
-                == Some(best.0)
-        {
-            best.1 = home;
+        // INTERIM(v32): every lake database is asked for a dataset's head before it is begun, and an item that the ownership record does not name and that has no row at its owner's home is refused while one is silent, until a missing row in the record proves the dataset begun nowhere (DL 2026-12-22, rows PR 1b session 3's traces, ruling 1)
+        let mut tips = Vec::new();
+        let mut unread = None;
+        for d in 0..self.count() {
+            match looked(d) {
+                Ok(tip) => tips.extend(tip.map(|tip| (d, tip))),
+                Err(failed) => unread = unread.or(Some(failed)),
+            }
         }
-        if best.1 == home {
-            self.settled.lock().expect("settled poisoned").insert(key);
+        if let Some(failed) = unread {
+            let stands = |(d, tip): &(u32, crate::postgres::RangeTip)| {
+                *d == home && !tip.let_go && (tip.closed || written(tip))
+            };
+            return tips.iter().any(stands).then_some(home).ok_or(failed);
         }
-        best.1
+        // The furthest on, home where two stand level.
+        let furthest = |among: &mut dyn Iterator<Item = &(u32, crate::postgres::RangeTip)>| {
+            among
+                .max_by_key(|(d, tip)| (tip.head, *d == home))
+                .map(|(d, _)| *d)
+        };
+        if let Some(d) = furthest(&mut tips.iter().filter(|(_, tip)| written(tip))) {
+            return settled(d);
+        }
+        if tips.iter().any(|(d, _)| *d == home) {
+            return Ok(home);
+        }
+        Ok(furthest(&mut tips.iter()).unwrap_or(home))
     }
 
     /// The databases a read of `dataset` asks first: its owner's home and
@@ -484,9 +691,8 @@ impl Spread {
     ///   of 2026-11-23 of this routing, finding 1).
     /// - **A dataset no database has begun** is its home's to answer,
     ///   empty: asked of every other once, none holding a row of it, the
-    ///   member keeps that as a write's routing does ([`Self::of`]), and
-    ///   asks its home alone until its home begins it or its owner
-    ///   changes. Main answered so once it had looked (the same review,
+    ///   member keeps that for its reads, and asks its home alone until
+    ///   its home begins it or its owner changes. Main answered so once it had looked (the same review,
     ///   finding 6).
     /// - **Every other's for 1 s at most** only where a home holds a
     ///   move's pointer of a range none of them holds: each holding a
@@ -503,10 +709,11 @@ impl Spread {
     ///   review, finding 3). A reader's replicas share it with its own
     ///   stores, and one behind a move would write the owner before it.
     ///
-    /// INTERIM(v32): a stop-gap for a view of the owners read on a timer;
-    /// gone when v32's ownership record says where a range is read, and a
-    /// read with `read_after` is never answered without a range a move
-    /// took elsewhere.
+    /// Where no ownership record is wired only: with one, the record's map
+    /// routes the read ([`Self::by_record`]) and no database is asked
+    /// where a range is.
+    ///
+    /// INTERIM(v32): a stop-gap for a view of the owners read on a timer, where no ownership record is wired; gone when every member is wired the record (DL 2026-12-20, CTO batch 2026-12-20b, P1)
     fn follow_owners(&self, dataset: &str) -> Result<std::collections::BTreeSet<u32>> {
         let mut databases = self.homes(dataset);
         if self.stores.len() == 1 || dataset == meridian_changes::CONTROL {
@@ -538,13 +745,13 @@ impl Spread {
                     .is_none_or(|at| *at < row.head)
         });
         // Begun nowhere when every database was last asked: its home's
-        // answer is the read's, as a write's routing has it (`of`).
+        // answer is the read's.
         let key = (dataset.to_string(), self.groups.owner_by(dataset, dataset));
         let nowhere = rows.is_empty()
             && self
-                .settled
+                .nowhere
                 .lock()
-                .expect("settled poisoned")
+                .expect("nowhere poisoned")
                 .contains(&key);
         if (!begun && !nowhere) || astray {
             let others: Vec<u32> = (0..self.count())
@@ -564,34 +771,46 @@ impl Spread {
             }
         }
         if rows.is_empty() {
-            self.settled.lock().expect("settled poisoned").insert(key);
+            self.nowhere.lock().expect("nowhere poisoned").insert(key);
         }
         Ok(databases)
     }
 
-    /// `read` of `datasets`, each in the databases it is followed to
-    /// ([`Self::follow_owners`]), refused UNAVAILABLE where what those
-    /// databases answered is not each range once (the review of
-    /// 2026-11-23, finding 1; of this routing, findings 3, 5 and 6). Each
-    /// database answers from its own snapshot the ranges its rows say are
-    /// read there, so a range let go between this read's routing and a
+    /// `read` of `datasets`, each in the databases its items are in, held
+    /// to what those databases answered: each range once, from the
+    /// snapshot its rows came from ([`Self::asked`], [`Answered::whole`]).
+    /// Each database answers from its own snapshot the ranges its rows say
+    /// are read there, so a range let go between this read's routing and a
     /// database's snapshot was answered by neither -- its rows from long
     /// before lost -- and one taken between two databases' snapshots, or
-    /// standing between a switch's two commits, by both. Each database
-    /// says, from that same snapshot, each range's row and whether it
-    /// answered it ([`Self::asked`]), and the read is held to them
-    /// together ([`Answered::whole`]): no second look, which another
-    /// snapshot again could not hold the rows to. Nothing is held back to
-    /// say so: a caller handed rows before the refusal drops them with it,
-    /// as on any failed read.
+    /// standing between a switch's two commits, by both.
     ///
-    /// INTERIM(v32): gone with [`Self::follow_owners`], when v32's
-    /// ownership record refuses a read a move went by or reads it again.
+    /// - **Where the ownership record is wired** ([`Self::by_record`]):
+    ///   routed by the record's map, and the items' heads read in each
+    ///   read's own snapshot (M2 section 5 rules 3 and 4). A read a move
+    ///   went by is discarded and, where `again`, made again once with a
+    ///   fresh map, then refused retryably. Never again where `again` is
+    ///   not said: a read handing its rows on as it goes has handed them.
+    /// - **Where it is not**: followed to its databases by every database's
+    ///   rows ([`Self::follow_owners`]) and refused UNAVAILABLE where what
+    ///   they answered is not each range once (the review of 2026-11-23,
+    ///   finding 1; of this routing, findings 3, 5 and 6): no second look,
+    ///   which another snapshot again could not hold the rows to.
+    ///
+    /// Nothing is held back to say so: a caller handed rows before a
+    /// refusal drops them with it, as on any failed read.
     fn standing<T>(
         &self,
         datasets: &[String],
-        read: impl FnOnce(&BTreeMap<String, std::collections::BTreeSet<u32>>, &Answered) -> Result<T>,
+        again: bool,
+        mut read: impl FnMut(&BTreeMap<String, std::collections::BTreeSet<u32>>, &Answered) -> Result<T>,
     ) -> Result<T> {
+        if self.stores.len() > 1 && datasets.iter().all(|d| d != meridian_changes::CONTROL) {
+            if let Some(open) = self.own().record_open() {
+                return self.by_record(&open, datasets, again, read);
+            }
+        }
+        // INTERIM(v32): a read where no ownership record is wired -- a writer with no Lease takes no seat -- is routed by every database's rows and refused, never read again, until every member is wired the record (DL 2026-12-20, CTO batch 2026-12-20b, P1) and the record alone routes it
         let mut followed = BTreeMap::new();
         for dataset in datasets {
             if !followed.contains_key(dataset) {
@@ -612,13 +831,128 @@ impl Spread {
         Ok(answer)
     }
 
+    /// [`Self::standing`] where the ownership record is wired (M2 2.3, the
+    /// feed; section 5 rules 2 to 4): routed by the record's map, read on a
+    /// miss and kept, never by asking a database where a range is; each
+    /// item's head read in the read's own snapshot, in the database the
+    /// record named, and the answer given only where each is open there
+    /// and each range was answered once. Else discarded, and made again
+    /// once with the map followed to the record's last change where
+    /// `again`; refused retryably after that, or at once where not
+    /// `again`, the map followed for the next ask. A record that does not
+    /// answer refuses where the map must be read, naming the control
+    /// database (section 5 rule 8; 6.1; T12): reads go on under the map
+    /// held.
+    fn by_record<T>(
+        &self,
+        open: &Arc<crate::partition_moves::OpenRecord>,
+        datasets: &[String],
+        again: bool,
+        mut read: impl FnMut(&BTreeMap<String, std::collections::BTreeSet<u32>>, &Answered) -> Result<T>,
+    ) -> Result<T> {
+        let mut fresh = false;
+        loop {
+            let routed = self.routed_by_record(open, datasets, fresh)?;
+            for dataset in routed.followed.keys() {
+                // What a test arms to move a range between the two (T7).
+                meridian_changes::moves::points::reached("lake.read.routed", dataset)
+                    .map_err(StoreError::Unavailable)?;
+            }
+            let answered = Answered::default();
+            let answer = read(&routed.followed, &answered)?;
+            match answered.stands(&routed) {
+                Ok(()) => return Ok(answer),
+                Err(_) if again && !fresh => fresh = true,
+                Err(crossed) => {
+                    if !fresh {
+                        // For the next ask: refused, it is not read again.
+                        let _ = self.map_of(open, datasets, true);
+                    }
+                    // Lowered past its group, asking again does not help.
+                    return Err(answered.raised_past(&routed).unwrap_or(crossed));
+                }
+            }
+        }
+    }
+
+    /// Where a read of `datasets` goes by the record's map, followed first
+    /// where `fresh`: each dataset to the databases the record names for
+    /// its items, and each item at its database and token. A dataset the
+    /// record holds no item of, the map followed, was never begun: its
+    /// owner's home answers it, empty. An item the record places in no
+    /// database is unserved, refused by name (M2 T22).
+    fn routed_by_record(
+        &self,
+        open: &Arc<crate::partition_moves::OpenRecord>,
+        datasets: &[String],
+        fresh: bool,
+    ) -> Result<Routed> {
+        let items = self.map_of(open, datasets, fresh)?;
+        self.routed_in(&items, datasets)
+    }
+
+    /// [`Self::routed_by_record`], by the map `items`.
+    fn routed_in(&self, items: &owners::Items, datasets: &[String]) -> Result<Routed> {
+        let mut routed = Routed::default();
+        for dataset in datasets {
+            let mut databases = std::collections::BTreeSet::new();
+            for (item, assigned) in items.of(dataset) {
+                databases.insert(self.route(&mut routed, item, &assigned)?);
+            }
+            if databases.is_empty() {
+                let home = meridian_changes::databases::of_group(
+                    self.groups.owner_by(dataset, dataset),
+                    self.count(),
+                );
+                databases.insert(home);
+            }
+            routed.followed.insert(dataset.clone(), databases);
+        }
+        Ok(routed)
+    }
+
+    /// `item` routed where `assigned`, the record's row for it, places it:
+    /// that database. One in a database this member does not run, or in
+    /// none, is refused by name, by a read of it (M2 T22) and by a sum,
+    /// which would lack its rows without saying so (DL 2026-12-25 02:12, 5).
+    fn route(
+        &self,
+        routed: &mut Routed,
+        item: String,
+        assigned: &meridian_changes::assignment::Assigned,
+    ) -> Result<u32> {
+        let database = match assigned.database {
+            Some(database) if database < self.count() => database,
+            Some(past) => {
+                return Err(StoreError::Unavailable(
+                    meridian_changes::reach::out_of_reach(LAKE, &item, past),
+                ))
+            }
+            None => {
+                return Err(StoreError::Unavailable(format!(
+                    "range {item} is in no database the ownership record names: ask again"
+                )))
+            }
+        };
+        let group = Some(assigned.writer_group);
+        if let Some(words) = self.past_the_count(&item, (group, database)) {
+            routed.past_the_count.insert(item.clone(), words);
+        }
+        if named::rows_were_there(&item, assigned) {
+            routed.begun.insert(item.clone());
+        }
+        routed.items.insert(item, (database, assigned.token));
+        Ok(database)
+    }
+
     /// [`Self::standing`] for a read of one dataset, by its databases.
     fn standing_one<T>(
         &self,
         dataset: &str,
-        read: impl FnOnce(&std::collections::BTreeSet<u32>, &Answered) -> Result<T>,
+        again: bool,
+        mut read: impl FnMut(&std::collections::BTreeSet<u32>, &Answered) -> Result<T>,
     ) -> Result<T> {
-        self.standing(&[dataset.to_string()], |followed, answered| {
+        self.standing(&[dataset.to_string()], again, |followed, answered| {
             read(&followed[dataset], answered)
         })
     }
@@ -640,11 +974,16 @@ impl Spread {
             .0
             .borrow_mut()
             .extend(noted.into_iter().filter(|row| row.database == d));
-        answer
-    }
-
-    fn holding(&self, partition: &str) -> &Arc<PostgresStore> {
-        self.database(self.of(partition))
+        // Its session's own words name no database.
+        answer.map_err(|failed| match failed {
+            StoreError::Unavailable(words) if !words.contains("ask again") => {
+                StoreError::Unavailable(format!(
+                    "lake database {d}, which this read needs, could not be read ({words}): ask \
+                     again"
+                ))
+            }
+            other => other,
+        })
     }
 
     /// Database 0's own writes: refused on a member whose group writes
@@ -678,59 +1017,15 @@ impl Spread {
         runs
     }
 
-    /// Each database's counts, a dataset's summed across them (step 3d):
-    /// each database counts what is read there, so nothing twice.
-    fn summed<V: Default>(
-        &self,
-        each: impl Fn(&PostgresStore) -> Result<BTreeMap<String, V>>,
-        add: impl Fn(&mut V, V),
-    ) -> Result<BTreeMap<String, V>> {
-        let mut out: BTreeMap<String, V> = BTreeMap::new();
-        for store in &self.stores {
-            for (dataset, counted) in each(store)? {
-                add(out.entry(dataset).or_default(), counted);
-            }
-        }
-        Ok(out)
-    }
-
-    /// Database 0's aliases, closed-day re-checks and assessments copied
-    /// into every other database that should hold them, where missing:
-    /// answers what each database was missing. Run whenever a member starts
-    /// and at each sweep, and after each annotation database 0 keeps, so a
-    /// crash between databases is repaired.
-    pub fn reconcile(&self) -> Result<Vec<Repaired>> {
-        let mut repaired = vec![Repaired::default(); self.stores.len()];
-        if self.stores.len() < 2 {
-            return Ok(repaired);
-        }
-        let aliases = self.home().alias_rows()?;
-        for (d, store) in self.stores.iter().enumerate().skip(1) {
-            repaired[d].aliases = store.copy_aliases(&aliases)?;
-        }
-        let amendments = self.home().closed_day_amendments()?;
-        for chunk in amendments.chunks(RECONCILE_PAGE) {
-            for (d, part) in self.by_database(chunk, |a| &a.dataset) {
-                if d != 0 {
-                    repaired[d as usize].amendments += self.database(d).copy_amendments(&part)?;
-                }
-            }
-        }
-        let assessments = self.home().assessments()?;
-        for chunk in assessments.chunks(RECONCILE_PAGE) {
-            for (d, part) in self.by_database(chunk, |a| &a.dataset) {
-                if d != 0 {
-                    repaired[d as usize].assessments += self.database(d).copy_assessments(&part)?;
-                }
-            }
-        }
-        Ok(repaired)
-    }
-
-    /// [`Self::reconcile`], saying what any database was missing.
+    /// [`Self::reconcile`], saying what any database was missing; where it
+    /// went on past a failure, how much it copied and the first failure.
     pub fn reconcile_and_say(&self) {
-        match self.reconcile() {
-            Ok(repaired) => {
+        match self.reconciled() {
+            Ok((repaired, Some(failed))) => {
+                let copied: u64 = repaired.iter().map(Repaired::copied).sum();
+                tracing::warn!(copied, %failed, "the lake's databases were reconciled in part; the rest at the next sweep")
+            }
+            Ok((repaired, None)) => {
                 for (d, found) in repaired.iter().enumerate() {
                     if found.any() {
                         tracing::warn!(
@@ -761,21 +1056,6 @@ impl Spread {
         Ok(relayed)
     }
 
-    // INTERIM(v32): closed-day re-checks and quality assessments go to the database of their dataset, not of the row's range, and a move copies neither, so a split child range moved to another database reads its rows with the old flag, until v32 item 2's stage 2 copies each to every database holding a range of its dataset, through `reconcile`
-    fn by_database<T: Clone>(
-        &self,
-        items: &[T],
-        dataset: impl Fn(&T) -> &String,
-    ) -> BTreeMap<u32, Vec<T>> {
-        let mut out: BTreeMap<u32, Vec<T>> = BTreeMap::new();
-        for item in items {
-            out.entry(self.of(dataset(item)))
-                .or_default()
-                .push(item.clone());
-        }
-        out
-    }
-
     /// A read's rows from each run's database in turn, merged in the order
     /// one database answers them: by dataset, then as each answered.
     fn read_runs(
@@ -783,7 +1063,7 @@ impl Spread {
         query: &Query,
         each: &mut dyn FnMut(Observation) -> Result<()>,
     ) -> Result<()> {
-        self.standing(&query.datasets, |followed, answered| {
+        self.standing(&query.datasets, false, |followed, answered| {
             self.read_routed(query, Self::runs(followed), answered, each)
         })
     }
@@ -803,7 +1083,7 @@ impl Spread {
         // A dataset read from several databases (step 3d): a key last
         // written before its range moved may be answered by the source's
         // database from the range's parent and by the target's once
-        // restated there -- the higher version is the latest.
+        // restated there -- the one in force is the latest.
         let spans = {
             let mut seen = std::collections::BTreeSet::new();
             runs.iter()
@@ -822,7 +1102,7 @@ impl Spread {
                         row.meta().row_key.clone(),
                     );
                     match latest.get(&key) {
-                        Some(held) if held.meta().version >= row.meta().version => {}
+                        Some(held) if force_order(held) >= force_order(&row) => {}
                         _ => {
                             latest.insert(key, row);
                         }
@@ -983,7 +1263,16 @@ impl Store for Spread {
             self.own().read_owners()?;
             return Ok(());
         }
-        // INTERIM(v33): with several databases and several writer groups, one that is not its member's home and does not answer stops every member's naming of owners, here and at the pin before it, so nobody takes over and the other databases' items are not served until it answers; the store's Lease passes about every 7 s where the reach fails at once, and each member's log alone says which database; left out, a range furthest on there would be named by an older head; ended by the build that names a silent database's owners from the ownership record, its proposal owed with M2 4.1.1(d)'s (the CTO, 2026-12-24, on the take-over's second review, finding 4)
+        // Where the ownership record is wired, the view is a cache of its
+        // feed (M2 2.3): the map followed to the record's last change, each
+        // item's group as the record names it, and no lake database asked.
+        if let Some(open) = self.own().record_open() {
+            for (item, assigned) in self.owners.follow(&open)?.iter() {
+                self.groups.assign(item, Some(assigned.writer_group));
+            }
+            return Ok(());
+        }
+        // INTERIM(v33): with several databases and several writer groups, one that is not its member's home and does not answer stops every member's naming of owners, here where no ownership record is wired and at the control group's pin before it either way, so nobody takes over and the other databases' items are not served until it answers; the store's Lease passes about every 7 s where the reach fails at once, and each member's log alone says which database; left out, a range furthest on there would be named by an older head; ended by the build that names a silent database's owners from the ownership record, its proposal owed with M2 4.1.1(d)'s (the CTO, 2026-12-24, on the take-over's second review, finding 4)
         // Each range's group as its furthest row names it, a written row
         // before a move's pointer at the same head -- never the last
         // database read (the review's C4).
@@ -1016,6 +1305,21 @@ impl Store for Spread {
             return Ok(Some(at));
         }
         self.furthest_position(key, group)
+    }
+
+    fn least_point(&self, stream: &str) -> Result<crate::store::LeastPoint> {
+        let mut least = crate::store::LeastPoint::default();
+        for store in &self.stores {
+            let point = store.least_point(stream)?;
+            least.at = least.at.into_iter().chain(point.at).min();
+            least.ranges.extend(point.ranges);
+            // A test makes an open here, between the databases' reads.
+            if cfg!(debug_assertions) {
+                meridian_changes::moves::points::reached("lake.lowest.database", stream)
+                    .map_err(crate::store::StoreError::Unavailable)?;
+            }
+        }
+        Ok(least)
     }
 
     fn range_between(&self, dataset: &str) -> Result<bool> {
@@ -1073,51 +1377,17 @@ impl Store for Spread {
         // stream's position, in one transaction; the rest first, each in
         // its own database -- a batch refused after them is taken again,
         // and each row is recorded once.
-        let own = meridian_changes::databases::of_group(self.groups.mine(), self.count());
+        let mine = self.groups.mine();
+        let own = meridian_changes::databases::of_group(mine, self.count());
         let mut answers: Vec<Option<Result<Recorded>>> =
             (0..batch.parts.len()).map(|_| None).collect();
-        let mut places = Vec::new();
-        let mut here = Vec::new();
-        let datasets: Vec<String> = batch
-            .parts
-            .iter()
-            .map(|(dataset, _)| dataset.clone())
-            .collect();
-        let sizes: Vec<usize> = batch.parts.iter().map(|(_, rows)| rows.len()).collect();
+        let mut parts = std::mem::take(&mut batch.parts);
         let shards = std::mem::take(&mut batch.shards);
-        let mut here_shards = Vec::new();
-        for (at, (dataset, rows)) in std::mem::take(&mut batch.parts).into_iter().enumerate() {
-            let shard = shard_at(&shards, at).cloned();
-            if self.write_dbs(&dataset, &rows).iter().all(|d| *d == own) {
-                places.push(at);
-                here.push((dataset, rows));
-                here_shards.push(shard);
-            } else {
-                answers[at] = self
-                    .routed(
-                        &dataset,
-                        vec![rows],
-                        &[shard],
-                        false,
-                        |store, parts, shards| store.record_parts(&dataset, parts, shards, now_ns),
-                    )
-                    .pop();
-            }
-        }
-        // A part held by a move's switch elsewhere, or another group's: the
-        // batch refused whole before its position commits, and taken again
-        // (step 3d; as PostgresStore's own).
-        if let Some(refused) = crate::postgres::write_ahead_refusal(
-            answers
-                .iter()
-                .filter_map(|answer| answer.as_ref()?.as_ref().err()),
-            self.groups.mine(),
-        ) {
-            return Err(refused);
-        }
+        let sizes: Vec<usize> = parts.iter().map(|(_, rows)| rows.len()).collect();
         // Each counted write's parts by their places here; what its parts
         // committed elsewhere did, counted with them (spec 6.7), each range
         // by where its source stood when it last moved to this group.
+        // INTERIM(v32): a database that does not say where a range's source stood when it moved here is taken as holding no such move, so rows of a write found unchanged that the source counted before the move are counted again; ended by rows PR 1c
         let taken_from = |range: &str| {
             self.stores
                 .iter()
@@ -1125,50 +1395,87 @@ impl Store for Spread {
                 .filter_map(|taken| taken.get(range).copied())
                 .max()
         };
-        for counted in &mut batch.counted {
-            let mut kept = Vec::new();
-            for place in std::mem::take(&mut counted.parts) {
-                match places.iter().position(|at| *at == place) {
-                    Some(here) => kept.push(here),
-                    None => match (answers.get_mut(place), datasets.get(place)) {
-                        (Some(Some(Ok(done))), Some(dataset)) => {
+        let mut round = 0;
+        loop {
+            let mut places = Vec::new();
+            let mut here = Vec::new();
+            for (at, (dataset, rows)) in parts.iter_mut().enumerate() {
+                if answers[at].is_some() {
+                    continue;
+                }
+                // INTERIM(v32): a key the lake holds no version of, in two writes of one batch, the stream's or two callers' in one lane, under a record and the one that replaced it, where one writer group writes the two subjects' ranges in two databases: each write is routed by its own subject, so the key is begun in both databases and both are answered a success, in the stream only where the first write's range is in the group's own database, which commits last; ended in v32.2 (A2) by `routed` taking a batch's anchors once over all its rows of the dataset, proved on both paths
+                if self.write_dbs(dataset, rows)?.iter().all(|d| *d == own) {
+                    places.push(at);
+                    here.push((dataset.clone(), rows.clone()));
+                    continue;
+                }
+                let shard = shard_at(&shards, at).cloned();
+                let done = self
+                    .routed(
+                        dataset,
+                        vec![std::mem::take(rows)],
+                        &[shard],
+                        false,
+                        |store, parts, shards| store.record_parts(dataset, parts, shards, now_ns),
+                    )
+                    .pop()
+                    .unwrap_or_else(|| Ok(Recorded::default()));
+                // Refused there: the batch refused whole before its position
+                // commits, and taken again, as this member's own database
+                // refuses it (step 3d; M2 section 5 rule 8).
+                // INTERIM(v32): a row recorded in one database, its batch then refused for another, is found unchanged when the batch is taken again and is not published live a second time, so where the first take stopped before publishing it, live readers hear it only by catching up; until a row found recorded and never published is published as its write is taken again
+                if let Some(refused) = crate::postgres::write_ahead_refusal(done.as_ref().err()) {
+                    return Err(refused);
+                }
+                answers[at] = Some(done);
+            }
+            for counted in &mut batch.counted {
+                let mut left = Vec::new();
+                for place in std::mem::take(&mut counted.parts) {
+                    match (&mut answers[place], &parts[place]) {
+                        (None, _) => left.push(place),
+                        (Some(Ok(done)), (dataset, _)) => {
                             let did = counted.did_and_answers(dataset, done, &taken_from);
                             counted.already.add(did);
                         }
                         // Refused there by the lake's rule 5: kept with
                         // the part, for the group answering the write.
-                        (Some(Some(Err(failed))), _) => {
-                            let rows = sizes.get(place).copied().unwrap_or(0);
-                            counted.refuse(failed, rows);
-                        }
-                        _ => {}
-                    },
+                        (Some(Err(failed)), _) => counted.refuse(failed, sizes[place]),
+                    }
+                }
+                counted.parts = left;
+            }
+            let mut mine_here = batch.clone();
+            mine_here.parts = here;
+            mine_here.shards = places
+                .iter()
+                .map(|at| shard_at(&shards, *at).cloned())
+                .collect();
+            for counted in &mut mine_here.counted {
+                for place in &mut counted.parts {
+                    *place = places.binary_search(place).unwrap_or(usize::MAX);
                 }
             }
-            counted.parts = kept;
-        }
-        let again: Vec<_> = here.clone().into_iter().zip(here_shards.clone()).collect();
-        batch.parts = here;
-        batch.shards = here_shards;
-        let done = self.own().record_write_ahead(batch, now_ns)?;
-        meridian_changes::held::note(own as usize);
-        for ((at, result), ((dataset, rows), shard)) in places.into_iter().zip(done).zip(again) {
-            answers[at] = Some(match result {
-                // Moved home since it was routed: routed again.
-                Err(StoreError::NotOwned { partition, group }) if group == self.groups.mine() => {
+            match self.own().record_write_ahead(mine_here, now_ns) {
+                // A part moved from home, or begun elsewhere, since it was
+                // routed: nothing committed, and routed again.
+                Err(StoreError::NotOwned { partition, group })
+                    if group == mine && round < ROUTED_AGAIN =>
+                {
                     self.route_again(&partition);
-                    self.routed(
-                        &dataset,
-                        vec![rows],
-                        &[shard],
-                        false,
-                        |store, parts, shards| store.record_parts(&dataset, parts, shards, now_ns),
-                    )
-                    .pop()
-                    .unwrap_or_else(|| Ok(Recorded::default()))
+                    round += 1;
                 }
-                other => other,
-            });
+                done => {
+                    let done = done?;
+                    // Where the rows held from it were committed
+                    // (verify-b2-part1-fixes V1).
+                    meridian_changes::held::note(own as usize);
+                    for (at, result) in places.into_iter().zip(done) {
+                        answers[at] = Some(result);
+                    }
+                    break;
+                }
+            }
         }
         Ok(answers
             .into_iter()
@@ -1258,12 +1565,16 @@ impl Store for Spread {
     }
 
     fn read(&self, query: &Query) -> Result<Vec<Observation>> {
-        let mut out = Vec::new();
-        self.read_runs(query, &mut |row| {
-            out.push(row);
-            Ok(())
-        })?;
-        Ok(out)
+        // Collected before it is answered, so a read a move went by is made
+        // again whole ([`Self::standing`]).
+        self.standing(&query.datasets, true, |followed, answered| {
+            let mut out = Vec::new();
+            self.read_routed(query, Self::runs(followed), answered, &mut |row| {
+                out.push(row);
+                Ok(())
+            })?;
+            Ok(out)
+        })
     }
 
     fn read_each(
@@ -1280,34 +1591,7 @@ impl Store for Spread {
         places: &[(String, u64, u32)],
         as_of_ns: i64,
     ) -> Result<Vec<Observation>> {
-        let mut by: BTreeMap<u32, Vec<(String, u64, u32)>> = BTreeMap::new();
-        for place in places {
-            by.entry(self.of(&place.0)).or_default().push(place.clone());
-        }
-        if by.len() <= 1 {
-            let d = by.keys().next().copied().unwrap_or(0);
-            return self.database(d).rows_at(data_type, places, as_of_ns);
-        }
-        // Each place's row in the order the places were named.
-        let order: BTreeMap<(String, u64, u32), usize> = places
-            .iter()
-            .enumerate()
-            .map(|(at, place)| (place.clone(), at))
-            .collect();
-        let mut out: Vec<(usize, Observation)> = Vec::new();
-        for (d, part) in by {
-            for row in self.database(d).rows_at(data_type, &part, as_of_ns)? {
-                let key = (
-                    row.dataset().to_string(),
-                    row.meta().sequence,
-                    crate::range::key_hash(&row.meta().row_key),
-                );
-                let at = order.get(&key).copied().unwrap_or(usize::MAX);
-                out.push((at, row));
-            }
-        }
-        out.sort_by_key(|(at, _)| *at);
-        Ok(out.into_iter().map(|(_, row)| row).collect())
+        self.rows_over(data_type, places, as_of_ns)
     }
 
     fn heads(&self) -> Result<BTreeMap<String, u64>> {
@@ -1321,6 +1605,17 @@ impl Store for Spread {
             }
         }
         Ok(out)
+    }
+
+    fn heads_of(&self, datasets: &[String]) -> Result<BTreeMap<String, u64>> {
+        self.heads_where_named(datasets)
+    }
+
+    fn heads_apart(
+        &self,
+        datasets: &[String],
+    ) -> (BTreeMap<String, u64>, BTreeMap<String, String>) {
+        self.heads_by_database(datasets)
     }
 
     fn counts(&self) -> Result<BTreeMap<String, (u64, u64)>> {
@@ -1344,7 +1639,7 @@ impl Store for Spread {
     }
 
     fn lowest_kept(&self, dataset: &str) -> Result<Option<u64>> {
-        self.holding(dataset).lowest_kept(dataset)
+        self.holding(dataset)?.lowest_kept(dataset)
     }
 
     fn set_priority(
@@ -1413,6 +1708,7 @@ impl Store for Spread {
         // Kept and logged in database 0, then in every other database,
         // where rule 5 reads it in the record's own transaction; one that
         // does not take it now is repaired by the next reconcile.
+        // INTERIM(v32): an alias not copied into one of the databases makes routing and placement differ there until the next reconcile copies it: a row under either record of the replacement is routed by the aliases database 0 keeps and judged or placed by those of the database it is written in, so a kept row restated under the other record is refused as another record's, and a row served and not kept is placed by its own subject's hash and not its key's anchor: refused as another writer group's, or served in another range of that database; no end is ruled
         self.home_writes()?.keep_alias(replaced, stays, at_ns)?;
         let alias = [(replaced.to_string(), stays.to_string(), at_ns)];
         for (d, store) in self.stores.iter().enumerate().skip(1) {
@@ -1428,21 +1724,61 @@ impl Store for Spread {
         dataset: &str,
         keys: &[(i16, String)],
     ) -> Result<BTreeMap<(i16, String), u16>> {
-        // A key's latest is in the database of its range: each asked for
-        // the keys not found yet.
+        // A key's latest is in the database of its range, so the databases
+        // of the dataset's open ranges are asked -- where this member's
+        // group writes its own, another's at its home -- and refuse where
+        // one does not answer. Another is asked only where the ranges those
+        // answered are not the whole dataset -- one not moved home yet, or a
+        // move gone by -- and refuses only while what the rest answered is
+        // not either: a database holding none of its ranges holds up nothing
+        // (M2 6.2).
+        let open = crate::range::leaves(&self.groups.ranges_of(dataset));
+        let first: std::collections::BTreeSet<u32> = open
+            .iter()
+            .map(|(range, owner)| {
+                // A guess at where to ask first: not told, its group's home.
+                let home = meridian_changes::databases::of_group(*owner, self.count());
+                match *owner == self.groups.mine() {
+                    true => self.of(&range.partition).unwrap_or(home),
+                    false => home,
+                }
+            })
+            .collect();
+        let others = (0..self.count()).filter(|d| !first.contains(d));
         let mut found = BTreeMap::new();
-        for store in &self.stores {
+        let mut unread = None;
+        let answered = Answered::default();
+        for d in first.iter().copied().chain(others) {
+            if !first.contains(&d) && answered.all_of(dataset) {
+                return Ok(found);
+            }
             let left: Vec<(i16, String)> = keys
                 .iter()
                 .filter(|key| !found.contains_key(*key))
                 .cloned()
                 .collect();
             if left.is_empty() {
-                break;
+                return Ok(found);
             }
-            found.extend(store.anchors(dataset, &left)?);
+            // Its ranges after its keys: one it still holds then, it held
+            // when they were read.
+            let store = self.database(d);
+            let read = store
+                .anchors(dataset, &left)
+                .and_then(|anchors| Ok((anchors, store.standing_of(dataset, false)?)));
+            match read {
+                Ok((anchors, rows)) => {
+                    found.extend(anchors);
+                    answered.0.borrow_mut().extend(rows);
+                }
+                Err(failed) if first.contains(&d) => return Err(failed),
+                Err(failed) => unread = Some(failed),
+            }
         }
-        Ok(found)
+        match unread {
+            Some(failed) if found.len() < keys.len() && !answered.all_of(dataset) => Err(failed),
+            _ => Ok(found),
+        }
     }
 
     fn aliases(&self) -> Result<BTreeMap<String, String>> {
@@ -1454,7 +1790,7 @@ impl Store for Spread {
     }
 
     fn dated_range(&self, dataset: &str) -> Result<Option<(String, String)>> {
-        self.holding(dataset).dated_range(dataset)
+        self.dated_over(dataset)
     }
 
     fn dated_on(
@@ -1464,7 +1800,7 @@ impl Store for Spread {
         after: u64,
         most: usize,
     ) -> Result<Vec<Observation>> {
-        self.standing_one(dataset, |databases, answered| {
+        self.standing_one(dataset, true, |databases, answered| {
             let mut out = Vec::new();
             for d in databases {
                 out.extend(self.asked(*d, answered, |store| {
@@ -1483,13 +1819,12 @@ impl Store for Spread {
         // Recorded and logged in database 0, its outbox; copied into each
         // row's own database.
         self.home_writes()?.amend_closed_day(amendments)?;
-        for (d, part) in self.by_database(amendments, |a| &a.dataset) {
-            if d != 0 {
-                if let Err(failed) = self.database(d).copy_amendments(&part) {
-                    tracing::warn!(database = d, %failed, "closed-day re-checks were not copied into a lake database; the next reconcile copies them");
-                }
-            }
-        }
+        self.copied_out(
+            amendments,
+            |a| &a.dataset,
+            "closed-day re-checks",
+            |store, part| store.copy_amendments(part),
+        );
         Ok(())
     }
 
@@ -1531,7 +1866,7 @@ impl Store for Spread {
         as_of_ns: i64,
         published_as_of_ns: i64,
     ) -> Result<Vec<Observation>> {
-        self.standing_one(dataset, |databases, answered| {
+        self.standing_one(dataset, true, |databases, answered| {
             let mut out = Vec::new();
             for d in databases {
                 out.extend(self.asked(*d, answered, |store| {
@@ -1549,7 +1884,7 @@ impl Store for Spread {
         as_of_ns: i64,
         each: &mut dyn FnMut(Observation) -> Result<()>,
     ) -> Result<()> {
-        self.standing_one(dataset, |databases, answered| {
+        self.standing_one(dataset, false, |databases, answered| {
             for d in databases {
                 self.asked(*d, answered, |store| {
                     store.read_dataset_each(dataset, data_type, as_of_ns, each)
@@ -1564,7 +1899,7 @@ impl Store for Spread {
         dataset: &str,
         data_type: DataType,
     ) -> Result<Vec<Observation>> {
-        self.standing_one(dataset, |databases, answered| {
+        self.standing_one(dataset, true, |databases, answered| {
             let mut out = Vec::new();
             for d in databases {
                 out.extend(self.asked(*d, answered, |store| {
@@ -1578,7 +1913,7 @@ impl Store for Spread {
     fn row_version(&self, dataset: &str, row_key: &str, version: u64) -> Result<Vec<Observation>> {
         // The key's range is in one of them; each is asked, so the answer
         // is held to what they all say of the dataset's ranges.
-        self.standing_one(dataset, |databases, answered| {
+        self.standing_one(dataset, true, |databases, answered| {
             let mut out = Vec::new();
             for d in databases {
                 let found = self.asked(*d, answered, |store| {
@@ -1594,13 +1929,12 @@ impl Store for Spread {
 
     fn assess(&self, assessments: &[Assessment]) -> Result<()> {
         self.home_writes()?.assess(assessments)?;
-        for (d, part) in self.by_database(assessments, |a| &a.dataset) {
-            if d != 0 {
-                if let Err(failed) = self.database(d).copy_assessments(&part) {
-                    tracing::warn!(database = d, %failed, "assessments were not copied into a lake database; the next reconcile copies them");
-                }
-            }
-        }
+        self.copied_out(
+            assessments,
+            |a| &a.dataset,
+            "assessments",
+            |store, part| store.copy_assessments(part),
+        );
         Ok(())
     }
 
@@ -1662,6 +1996,7 @@ impl Store for Spread {
         most_bytes: usize,
     ) -> std::result::Result<ReadChangesReply, ReadError> {
         self.holding(partition)
+            .map_err(|unread| ReadError::Unavailable(unread.to_string()))?
             .read_changes(partition, after, most_bytes)
     }
 }

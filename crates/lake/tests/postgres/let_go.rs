@@ -123,7 +123,7 @@ fn an_open_of_a_let_go_range_under_a_token_before_its_groups_take_is_refused_as_
             .unwrap(),
         50
     );
-    let opened = writer.open_under(&writer, dataset, head, 0, None, Some(at(44)));
+    let opened = writer.open_under(&writer, dataset, head, 0, None, Some(at(44)), None);
     assert!(
         matches!(opened, Err(StoreError::Fenced(_))),
         "the open under a token before the take's was not refused as fenced: {opened:?}"
@@ -151,7 +151,7 @@ fn a_reopen_of_a_let_go_range_under_a_token_before_its_groups_take_is_refused_as
             .unwrap(),
         50
     );
-    let reopened = writer.reopen_let_go(dataset, 0, at(44));
+    let reopened = writer.reopen_let_go(dataset, 0, at(44), None);
     assert!(
         matches!(reopened, Err(StoreError::Fenced(_))),
         "the reopen under a token before the take's was not refused as fenced: {reopened:?}"
@@ -173,7 +173,7 @@ fn a_range_opened_before_its_groups_take_is_raised_with_the_open_ranges() {
     let (dataset, head) = (&datasets[0], heads[0]);
     let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
     let_go(&mut admin, &[dataset]);
-    let opened = writer.open_under(&writer, dataset, head, 0, None, Some(at(44)));
+    let opened = writer.open_under(&writer, dataset, head, 0, None, Some(at(44)), None);
     assert!(matches!(opened, Ok(44)), "{opened:?}");
     assert_eq!(held(&mut admin, dataset), (44, "open".to_string()));
     assert_eq!(
@@ -187,7 +187,7 @@ fn a_range_opened_before_its_groups_take_is_raised_with_the_open_ranges() {
         (50, "open".to_string()),
         "raised with the open ranges"
     );
-    let again = writer.open_under(&writer, dataset, head, 0, None, Some(at(44)));
+    let again = writer.open_under(&writer, dataset, head, 0, None, Some(at(44)), None);
     assert!(matches!(again, Err(StoreError::Fenced(_))), "{again:?}");
 }
 

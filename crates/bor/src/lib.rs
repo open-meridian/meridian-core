@@ -45,6 +45,7 @@
 
 pub mod became;
 pub mod book;
+mod booked_children;
 pub mod booking;
 pub mod booking_service;
 pub mod cash;
@@ -70,6 +71,7 @@ pub mod order_service;
 pub mod orders;
 pub mod partition_moves;
 pub mod postgres;
+mod prior_reads;
 pub mod reader;
 pub mod reads;
 pub mod service;

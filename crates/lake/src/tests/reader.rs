@@ -268,11 +268,12 @@ fn answered_at(answer: &service::ReadAnswer) -> u64 {
         .unwrap()
 }
 
-/// A reader's reply carries the position it was answered at: what it has
-/// applied for an answer from its hot layer, never the primary's heads
-/// beyond it; the primary's for an answer from the primary, a key its hot
-/// layer did not hold or past its wait; and no further than a read replica
-/// that answered it had reached.
+/// A reader's reply carries a position its answer is at or past, taken
+/// before its rows: what the reader has applied, for an answer from its hot
+/// layer or, a key that did not hold, from the primary it loads from, whose
+/// heads read after the rows would name a row the answer lacks; the
+/// primary's past its wait; and no further than a read replica that answered
+/// it had reached.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_readers_reply_says_the_position_it_was_answered_at() {
     let clock = Arc::new(ManualClock::at(NOW));
@@ -318,11 +319,11 @@ async fn a_readers_reply_says_the_position_it_was_answered_at() {
         crate::reader::begin();
         read(&h, "reporting-1", &[BTC], "", SourceChoice::default(), 0)
     };
-    // A key its hot layer does not yet hold: read from the primary, so the
-    // primary's, though it did not wait.
+    // A key its hot layer does not yet hold: read from the primary, which is
+    // past what the reader has applied.
     let answer = latest();
     assert!(!answer.rows.is_empty());
-    assert_eq!(answered_at(&answer), ahead, "the primary's, which answered");
+    assert_eq!(answered_at(&answer), behind, "applied before the rows");
     // Held: its own position, though the primary is ahead.
     hot.load_wanted();
     let answer = latest();
@@ -494,4 +495,226 @@ async fn a_reader_answering_from_the_primary_unwaited_says_the_primarys_position
     );
     assert_eq!(past.rows.len(), 1);
     assert_eq!(answered_at(&past), ahead, "the primary's, which answered");
+}
+
+/// `then` run once, on this thread, as an answer of `dataset` made on it has
+/// its rows and is not given yet; and `read` meanwhile.
+fn as_its_rows_are_chosen<T>(
+    dataset: &str,
+    then: impl Fn() + Send + Sync + 'static,
+    read: impl FnOnce() -> T,
+) -> T {
+    use meridian_changes::moves::points;
+    let (mine, once) = (std::thread::current().id(), std::sync::Once::new());
+    let arrived = move |_: &str| {
+        if std::thread::current().id() == mine {
+            once.call_once(&then);
+        }
+        Ok(())
+    };
+    points::arm("lake.read.chosen", dataset, Arc::new(arrived));
+    let answer = read();
+    points::disarm("lake.read.chosen", dataset);
+    answer
+}
+
+/// An outcome recorded between a list's heads and its answer is past the
+/// mark the list is answered at: the next catch-up is given it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_outcome_recorded_as_outcomes_are_listed_is_given_by_the_next_catch_up() {
+    use meridian_domain::v1::{OutcomeDetermination as D, OutcomeStage as S};
+    let h = Arc::new(harness());
+    h.lake.configured(&outcomes_configuration());
+    record_outcomes(&h, vec![outcome(NOW, S::Determined, D::Pays, "1.00")]).unwrap();
+    h.clock.advance(1_000);
+    let writer = h.clone();
+    let recorded = move || {
+        record_outcomes(&writer, vec![outcome(NOW, S::Final, D::Pays, "1.00")]).unwrap();
+    };
+    let first = as_its_rows_are_chosen("kalshi-1:outcomes", recorded, || {
+        read_outcomes(&h, "reporting-1", 0, None).unwrap()
+    });
+    assert_eq!(stages(&first), [(S::Determined as i32, 1)]);
+    h.clock.advance(1_000);
+    let next = read_outcomes(&h, "reporting-1", 0, first.watermark).unwrap();
+    assert_eq!(stages(&next), [(S::Final as i32, 2)], "never given");
+}
+
+/// The same of a data plugin's own last trades.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trade_recorded_as_a_plugin_reads_its_last_is_given_by_the_next_catch_up() {
+    let h = Arc::new(harness());
+    h.lake.configured(&live_configuration());
+    let sold = |key: &str, at| Observation::Trade(Box::new(trade(key, NOW + at, "62000")));
+    record_rows(&h, "trades", vec![sold("t1", 1_000)]).unwrap();
+    h.clock.advance(3_000);
+    let (writer, later) = (h.clone(), sold("t2", 2_000));
+    let recorded = move || {
+        record_rows(&writer, "trades", vec![later.clone()]).unwrap();
+    };
+    let asked = meridian_domain::v1::ListTradesRequest {
+        subjects: vec![SubjectRef {
+            entity_id: BTC.into(),
+            ..Default::default()
+        }],
+        latest_recorded: true,
+        ..Default::default()
+    };
+    let own = as_its_rows_are_chosen("coinbase-1:live", recorded, || {
+        let plugin = envelope("coinbase-1", true, "");
+        tokio::task::block_in_place(|| h.lake.latest_recorded(&asked, &plugin)).unwrap()
+    });
+    let key = |trade: &meridian_domain::v1::Trade| trade.meta.as_ref().unwrap().row_key.clone();
+    assert_eq!(own.trades.iter().map(key).collect::<Vec<_>>(), ["t1"]);
+    h.clock.advance(1_000);
+    let next = live_read(&h, DataType::Trade, (0, 0), 0, own.watermark).unwrap();
+    let given: Vec<String> = next
+        .rows
+        .iter()
+        .map(|row| row.meta().row_key.clone())
+        .collect();
+    assert_eq!(given, ["t2"], "never given");
+}
+
+/// A row key so long that an answer of two holds its rows by their places
+/// and reads each again at its page ([`crate::read::HELD_INLINE_MOST`]).
+fn long(key: &str) -> String {
+    format!("{key}{}", "x".repeat(crate::read::HELD_INLINE_MOST))
+}
+
+/// `keys`' trades recorded in `store` at `now_ns`.
+fn sold(store: &dyn Store, keys: &[&str], now_ns: i64) {
+    let rows = keys
+        .iter()
+        .map(|key| Observation::Trade(Box::new(trade(key, NOW, "62000"))));
+    store.record(LIVE, rows.collect(), now_ns).unwrap();
+}
+
+/// A lake reading trades through a reader of `primary` and `replica` that
+/// has applied the writer's change log to `applied`.
+fn reading(primary: &Arc<MemoryStore>, replica: Option<Arc<dyn Store>>, applied: u64) -> Harness {
+    let clock = Arc::new(ManualClock::at(NOW));
+    let bus = Arc::new(Bus::single(
+        "lake-1",
+        Arc::new(MemoryBackend::new()),
+        clock.clone(),
+    ));
+    stand_ins(&bus);
+    bus.serve_only(meridian_bus::read_after::is_read);
+    let store: Arc<dyn Store> = primary.clone();
+    let reading = ReaderStore::new(
+        HotStore::new(Arc::clone(&store), Bounds::DEFAULT),
+        store,
+        replica,
+        Arc::new(move || BTreeMap::from([(LIVE.to_string(), applied)])),
+    );
+    let lake = service::serve(bus.clone(), reading, clock.clone());
+    lake.configured(&live_configuration());
+    Harness {
+        bus,
+        store: Arc::clone(primary),
+        clock,
+        lake,
+    }
+}
+
+/// The trades recorded after `after`, a page of `page_size` at `cursor`:
+/// their keys' first two letters, the place they are answered at, and the next page's cursor.
+fn caught_up(
+    h: &Harness,
+    after: u64,
+    (as_of_ns, page_size, cursor): (i64, u32, &str),
+) -> (Vec<String>, u64, String) {
+    crate::reader::begin();
+    let request = ReadRequest {
+        data_type: DataType::Trade,
+        subjects: vec![SubjectRef {
+            entity_id: BTC.into(),
+            ..Default::default()
+        }],
+        kinds: vec![],
+        interval_ns: 0,
+        sources: None,
+        at_ns: 0,
+        business_date: String::new(),
+        valid_from_ns: 0,
+        valid_until_ns: 0,
+        as_of_ns,
+        page_size,
+        cursor: cursor.into(),
+        after: Some(mark(after)),
+        tenors: Vec::new(),
+        published_as_of_ns: 0,
+        series_keys: Vec::new(),
+        all_series: false,
+        dates: None,
+        window: Default::default(),
+        fields: Vec::new(),
+    };
+    let signal = envelope("signal-1", true, "");
+    let answer = tokio::task::block_in_place(|| h.lake.read(request, &signal)).unwrap();
+    let keys = answer.rows.iter();
+    let keys = keys.map(|row| row.meta().row_key[..2].to_string());
+    let at = answer.watermark.partitions.iter();
+    let at = at.filter(|at| at.partition == LIVE).map(|at| at.sequence);
+    (keys.collect(), at.sum(), answer.next_cursor)
+}
+
+/// A trade recorded as a reader asks its primary's heads is given by that
+/// catch-up or by the next. The heads were asked after the read's cut-off:
+/// they counted the trade, the cut-off left it out, and no catch-up from
+/// there ever gave it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trade_recorded_as_a_readers_primary_says_its_place_is_never_missed() {
+    let primary = Arc::new(MemoryStore::new());
+    sold(primary.as_ref(), &["t1"], NOW);
+    let h = reading(&primary, None, 1);
+    let (once, clock) = (std::sync::Once::new(), h.clock.clone());
+    let writer = Arc::downgrade(&primary);
+    primary.on_heads_read(move || {
+        once.call_once(|| {
+            clock.advance(1_000);
+            sold(writer.upgrade().unwrap().as_ref(), &["t2"], NOW + 1_000);
+        })
+    });
+    let (first, at, _) = caught_up(&h, 0, (0, 0, ""));
+    h.clock.advance(1_000);
+    let (next, _, _) = caught_up(&h, at, (0, 0, ""));
+    let given = [first, next].concat();
+    assert_eq!(given, ["t1", "t2"], "after {at}: never given");
+}
+
+/// A later page of a held answer says where its first page stood, a read as
+/// of a time its caller named too: read from the primary at that page, it
+/// said the primary's place by then, past rows its answer never held.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_page_as_of_a_named_time_keeps_its_first_pages_place() {
+    let primary = Arc::new(MemoryStore::new());
+    sold(primary.as_ref(), &[&long("t1"), &long("t2")], NOW);
+    let h = reading(&primary, None, 1);
+    let (first, at, cursor) = caught_up(&h, 0, (NOW + 1, 1, ""));
+    assert_eq!((first, at), (vec!["t1".to_string()], 2), "the primary's");
+    sold(primary.as_ref(), &["t3"], NOW + 2);
+    let (second, at, _) = caught_up(&h, 0, (NOW + 1, 1, &cursor));
+    assert_eq!((second, at), (vec!["t2".to_string()], 2), "its first's");
+}
+
+/// A later page of an answer a read replica chose says no more than the
+/// replica had reached then, though the page's own rows are the primary's:
+/// held with the answer was what the reader had applied, and a catch-up
+/// from the later page's place missed what the replica had not replayed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_page_of_a_replicas_answer_says_no_more_than_the_replica_had() {
+    let (primary, replica) = (Arc::new(MemoryStore::new()), Arc::new(MemoryStore::new()));
+    for store in [&primary, &replica] {
+        sold(store.as_ref(), &[&long("t1"), &long("t2")], NOW);
+    }
+    sold(primary.as_ref(), &["t3"], NOW);
+    let h = reading(&primary, Some(replica.clone()), 3);
+    let (first, at, cursor) = caught_up(&h, 0, (0, 1, ""));
+    assert_eq!((first, at), (vec!["t1".to_string()], 2), "the replica's");
+    let (second, at, _) = caught_up(&h, 0, (0, 1, &cursor));
+    assert_eq!((second, at), (vec!["t2".to_string()], 2), "its first's");
+    sold(replica.as_ref(), &["t3"], NOW);
+    assert_eq!(caught_up(&h, at, (0, 0, "")).0, ["t3"], "never given");
 }

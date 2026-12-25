@@ -325,6 +325,7 @@ pub(crate) fn context_of(envelope: &Envelope, clock: &dyn Clock) -> Context {
         factor_taken: None,
         factor_row: Default::default(),
         factors_unavailable: false,
+        accepted_factors: Default::default(),
         clearing: None,
     }
 }
@@ -429,9 +430,9 @@ fn debt_says(record: &meridian_domain::v1::InstrumentRecord) -> Option<crate::de
 }
 
 /// Each instrument's record from the instrument store. A record the store
-/// does not hold is absent, and lacks everything; a store that does not
-/// answer in time is `unavailable`, and the command is refused to be tried
-/// again.
+/// does not hold says nothing, and lacks everything; a store that does not
+/// answer in time is `unavailable`, the instruments it was not asked for
+/// absent, and the command is refused to be tried again.
 pub(crate) fn references(bus: &Bus, instruments: &[String], now_ns: i64) -> References {
     let mut found = References::default();
     if instruments.is_empty() {
@@ -466,14 +467,18 @@ pub(crate) fn references(bus: &Bus, instruments: &[String], now_ns: i64) -> Refe
         }
         match ResolveInstrumentReply::decode(&payload[..]) {
             Ok(reply) => {
-                if let Some(record) = reply.instrument.filter(|_| reply.found) {
-                    if record.version > 0 {
-                        found.versions.insert(instrument.clone(), record.version);
+                // Asked and answered: a record the store does not hold says
+                // nothing, which is not "never read" ([`Context::multiplier`]).
+                let says = match reply.instrument.filter(|_| reply.found) {
+                    Some(record) => {
+                        if record.version > 0 {
+                            found.versions.insert(instrument.clone(), record.version);
+                        }
+                        record_says(&record)
                     }
-                    found
-                        .records
-                        .insert(instrument.clone(), record_says(&record));
-                }
+                    None => RecordSays::default(),
+                };
+                found.records.insert(instrument.clone(), says);
             }
             Err(_) => {
                 found.unavailable = true;
@@ -687,11 +692,8 @@ pub(crate) fn command_store(
     // refused it. Every other act records the head in force.
     ctx.control_sequence = match &ctx.control {
         crate::kill_gate::ControlRead::Read { sequence, .. } => *sequence,
-        _ => store
-            .heads()?
-            .get(crate::store::CONTROL_PARTITION)
-            .copied()
-            .unwrap_or(0),
+        // INTERIM(v32): database 0 silent, an act no pause covers, on an account of another database, is refused unavailable for the control sequence its entry records, until v32's B2 decides it on the sequence held in memory within its bound (M2 section 5 rule 5)
+        _ => store.control_head()?.unwrap_or(0),
     };
     // Its plugin shard and epoch, as its sidecar stamped it (step 3d,
     // checkpoint 5, item 32): checked in its batch's transaction.
@@ -827,11 +829,11 @@ fn serve_lifecycle(bus: &Arc<Bus>, store: &Arc<dyn Store>, clock: &Arc<dyn Clock
                 clock.now_ns(),
             );
             let mut ctx = context_of(&envelope, clock.as_ref());
-            let named: Vec<String> = request
-                .events
-                .iter()
-                .map(|event| event.instrument_id.clone())
-                .collect();
+            let mut named: Vec<String> = Vec::new();
+            for event in &request.events {
+                named.push(event.instrument_id.clone());
+                named.extend(event.deliveries.iter().map(|d| d.instrument_id.clone()));
+            }
             let found = references(&bus2, &named, ctx.received_at_ns);
             // Contract v29: cash a debt record's event derives -- a
             // maturity's, a paydown's -- is in its record's currency.
@@ -972,6 +974,10 @@ fn serve_lifecycle(bus: &Arc<Bus>, store: &Arc<dyn Store>, clock: &Arc<dyn Clock
                     request.account_id
                 ));
             }
+            // Before the accounts are listed: one placed since is past them.
+            let mut marked =
+                crate::reads::MarkedBefore::reading(reading.as_ref(), &request.account_id)
+                    .map_err(|failed| failed.on_the_bus())?;
             // Contract v29 (ruling 740; W9.19): no account names every
             // account in the reader's scope, as ListPositions does, each
             // event naming its account; in account order, each account's
@@ -986,7 +992,7 @@ fn serve_lifecycle(bus: &Arc<Bus>, store: &Arc<dyn Store>, clock: &Arc<dyn Clock
             } else {
                 vec![request.account_id.clone()]
             };
-            let since_mark = crate::store::mark_of(request.since.as_ref());
+            let since = crate::store::mark_of(request.since.as_ref()).unwrap_or_default();
             let limit = crate::store::page_limit(
                 request.page_size as i32,
                 bounds::LIST_LIFECYCLE_EVENTS_REQUEST_PAGE_SIZE_RANGE,
@@ -997,43 +1003,26 @@ fn serve_lifecycle(bus: &Arc<Bus>, store: &Arc<dyn Store>, clock: &Arc<dyn Clock
             // 2026-11-09, item 7): never every account's events held.
             let mut page: Vec<LifecycleEvent> = Vec::new();
             let mut counted = 0usize;
-            let mut partitions = Vec::new();
             for account in &accounts {
-                let book = reading
-                    .book(account)
-                    .map_err(|failed| failed.on_the_bus())?;
-                let since = since_mark
-                    .as_ref()
-                    .and_then(|mark| mark.get(&book.partition).copied())
-                    .unwrap_or(0);
+                let book = marked.book(account).map_err(|failed| failed.on_the_bus())?;
                 for event in crate::lifecycle::listed(
                     &book,
                     &request.instrument_id,
                     &request.kinds,
                     &request.from_date,
                     &request.to_date,
-                    since,
+                    &since,
                 ) {
                     if counted >= offset && page.len() < limit {
                         page.push(event);
                     }
                     counted += 1;
                 }
-                if !partitions.contains(&book.partition) {
-                    partitions.push(book.partition.clone());
-                }
             }
             let next = offset + page.len();
-            let heads = reading.heads().map_err(|failed| failed.on_the_bus())?;
-            let mut as_of = crate::store::Mark::new();
-            for partition in &partitions {
-                if let Some(head) = heads.get(partition) {
-                    as_of.insert(partition.clone(), *head);
-                }
-            }
             let mut reply = ListLifecycleEventsReply {
                 events: page,
-                watermark: Some(crate::store::watermark_of(&as_of)),
+                watermark: Some(crate::store::watermark_of(&marked.mark)),
                 next_cursor: if next < counted {
                     next.to_string()
                 } else {
@@ -1087,14 +1076,11 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
         crate::writer::DOMAIN,
         Arc::new(crate::writer::Log(Arc::clone(&store))),
     );
-    // Its reads held to their `read_after` by every partition's head in one
-    // look (contract v30, stage B), not one look a partition.
-    let heads = Arc::clone(&store);
+    // Its reads held to their `read_after` by the heads of the partitions it
+    // names, each where the store keeps it (contract v30, stage B; M2 6.2).
     bus.reads_after().keep(
         crate::writer::DOMAIN,
-        Arc::new(meridian_bus::read_after::AllHeads(move || {
-            heads.heads().map_err(|failed| failed.to_string())
-        })),
+        crate::writer::position(Arc::clone(&store)),
     );
     {
         let (bus2, store, clock) = (bus.clone(), store.clone(), clock.clone());

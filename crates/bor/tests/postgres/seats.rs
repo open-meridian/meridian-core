@@ -92,7 +92,7 @@ fn a_new_timeline_re_takes_the_books_seat_before_the_raise() {
         .unwrap()
         .retaking_as("bor-seat-test-retake");
     assert_eq!(store.take_over(&token(41)).unwrap(), 41);
-    assert_eq!(store.follow_timeline().unwrap(), Timeline::First);
+    assert_eq!(store.follow_timeline().unwrap(), Timeline::Same);
     let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
     admin
         .execute(
@@ -101,6 +101,7 @@ fn a_new_timeline_re_takes_the_books_seat_before_the_raise() {
             &[],
         )
         .unwrap();
+    store.known_by("another/00000001");
     meridian_changes::seat::retake_through(
         "bor-seat-test-retake",
         Arc::new(|_: &meridian_changes::TookOver, _: u64| {
@@ -130,7 +131,8 @@ fn a_new_timeline_re_takes_the_books_seat_before_the_raise() {
             Ok(Token {
                 generation: 1,
                 epoch: 50,
-            })
+            }
+            .into())
         }),
     );
     assert_eq!(store.follow_timeline().unwrap(), Timeline::Moved(50));
@@ -172,7 +174,7 @@ fn a_connection_taken_while_another_re_takes_the_seat_waits_for_the_re_take() {
         .unwrap()
         .retaking_as("bor-seat-test-window");
     assert_eq!(store.take_over(&token(41)).unwrap(), 41);
-    assert_eq!(store.follow_timeline().unwrap(), Timeline::First);
+    assert_eq!(store.follow_timeline().unwrap(), Timeline::Same);
     let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
     admin
         .execute(
@@ -181,6 +183,7 @@ fn a_connection_taken_while_another_re_takes_the_seat_waits_for_the_re_take() {
             &[],
         )
         .unwrap();
+    store.known_by("another/00000001");
     let (entered, in_retake) = std::sync::mpsc::channel::<()>();
     let (release, released) = std::sync::mpsc::channel::<()>();
     let released = std::sync::Mutex::new(released);
@@ -193,7 +196,8 @@ fn a_connection_taken_while_another_re_takes_the_seat_waits_for_the_re_take() {
             Ok(Token {
                 generation: 1,
                 epoch: 50,
-            })
+            }
+            .into())
         }),
     );
     store.timeline_watch().opened("another/00000002");
@@ -251,7 +255,10 @@ fn a_seated_book_writer_mints_nothing_and_an_equal_token_of_another_is_fenced() 
         41,
         "its own again"
     );
-    let refused = store
+    // Another writer's process, with a store of its own.
+    let refused = PostgresStore::connect(&url, 2)
+        .unwrap()
+        .retaking_as("bor-seat-test-mint")
         .take_over(&by("writer-b"))
         .expect_err("another writer's token at the epoch held");
     assert!(
@@ -279,6 +286,7 @@ async fn a_sole_writers_raise_on_a_new_timeline_is_adopted_whole() {
                   WHERE partition = 'control';",
             )
             .unwrap();
+        writer.known_by("another/00000001");
     });
     assert_eq!(
         blocking(|| writer.follow_timeline()).unwrap(),
@@ -403,6 +411,8 @@ fn with_items(epoch: u64, items: &[(&str, u64)]) -> meridian_changes::TookOver {
                         generation: 1,
                         epoch: *epoch,
                     },
+                    closed_sequence: None,
+                    item_epoch: None,
                 },
             })
             .collect(),
@@ -544,15 +554,15 @@ fn two_book_databases(
     count: u32,
     bound: Option<u32>,
 ) -> (Vec<Scratch>, meridian_bor::spread::Spread, Scratch) {
-    two_book_databases_as(count, bound.map(|ms| (1, ms)), None)
+    two_book_databases_as("bor", count, bound.map(|ms| (1, ms)))
 }
 
-/// [`two_book_databases`], the bound on the sessions of the database
-/// `bounded` names, and each store re-taking as `retakes_as` where given.
+/// [`two_book_databases`], its seat re-taken as `component`, the bound on
+/// the sessions of the database `bounded` names.
 pub(super) fn two_book_databases_as(
+    component: &'static str,
     count: u32,
     bounded: Option<(usize, u32)>,
-    retakes_as: Option<&'static str>,
 ) -> (Vec<Scratch>, meridian_bor::spread::Spread, Scratch) {
     let urls: Vec<Scratch> = (0..2)
         .map(|_| {
@@ -572,13 +582,12 @@ pub(super) fn two_book_databases_as(
                 }
                 _ => url.to_string(),
             };
-            let store = PostgresStore::connect(&url, 2)
-                .unwrap()
-                .with_partitions(count);
-            Arc::new(match retakes_as {
-                Some(component) => store.retaking_as(component),
-                None => store,
-            })
+            Arc::new(
+                PostgresStore::connect(&url, 2)
+                    .unwrap()
+                    .with_partitions(count)
+                    .retaking_as(component),
+            )
         })
         .collect();
     // Placing and looking its accounts up in the book's record at its
@@ -588,6 +597,23 @@ pub(super) fn two_book_databases_as(
     super::placing::through_record(&stores, &record, &seated);
     let spread = meridian_bor::spread::Spread::new(stores, meridian_changes::groups::Groups::one());
     (urls, spread, record)
+}
+
+/// The book over `urls` with no record wired: a partition is found by its
+/// heads alone.
+fn with_no_record(urls: &[Scratch], bound: Option<u64>) -> meridian_bor::spread::Spread {
+    let stores = urls
+        .iter()
+        .map(|url| {
+            let joined = if url.contains('?') { '&' } else { '?' };
+            let bound = bound.map_or(String::new(), |ms| {
+                format!("{joined}options=-c%20statement_timeout%3D{ms}")
+            });
+            let store = PostgresStore::connect(&format!("{}{bound}", &**url), 2);
+            Arc::new(store.unwrap().with_partitions(2))
+        })
+        .collect();
+    meridian_bor::spread::Spread::new(stores, meridian_changes::groups::Groups::one())
 }
 
 /// `with_items`, each item in the database the record names for it.
@@ -742,6 +768,50 @@ fn a_database_silent_at_the_raise_refuses_its_items_by_name_and_the_rest_are_ser
     );
 }
 
+/// M2 4.1 step 2 beside 4.6: a database silent at the take's raise, the
+/// seat taken again for another database meanwhile, and that take raised in
+/// the silent one by a look once it answers. Its items are served from the
+/// next act that needs one, under that take: the one before it, which the
+/// silent database never held, is not raised there any more.
+#[test]
+fn a_database_silent_at_the_raise_is_served_under_the_seat_taken_again_since() {
+    use meridian_bor::store::placement_of;
+    let component = "bor-seat-test-silent-again";
+    let (urls, spread, _record) = two_book_databases_as(component, 2, Some((1, 1000)));
+    assert!(Store::adopt(&spread).unwrap() > 0);
+    let acted_in_one = || loop {
+        let account = unique("ACC-silent");
+        if placement_of(&account, 2) == "P1" {
+            break Store::place_first(&spread, &account, &account)
+                .and_then(|_| act_once(&spread, &account));
+        }
+    };
+    let mut admin = postgres::Client::connect(&urls[1], postgres::NoTls).unwrap();
+    admin
+        .batch_execute("BEGIN; LOCK TABLE book_partition_head IN ACCESS EXCLUSIVE MODE")
+        .unwrap();
+    let by = with_items_in(45, &[("P0", 0, 45), ("P1", 1, 45)]);
+    Store::take_over(&spread, &by).expect("the answering database's items are served");
+    acted_in_one().expect_err("P1's database is silent");
+    meridian_changes::seat::retake_through(
+        component,
+        Arc::new(|_: &meridian_changes::TookOver, _: u64| {
+            let by = with_items_in(60, &[("P0", 0, 60), ("P1", 1, 60)]);
+            Ok(meridian_changes::seat::Taken {
+                token: by.token.expect("a token"),
+                items: by.items,
+            })
+        }),
+    );
+    spread.database(0).known_by("another/00000001");
+    let looked = spread.database(0).follow_timeline();
+    assert_eq!(looked.unwrap(), Timeline::Moved(60));
+    admin.batch_execute("ROLLBACK").unwrap();
+    spread.database(1).follow_timeline().expect("it answers");
+    assert_eq!(epoch_in(&urls[1], "P1"), 60, "raised by its look");
+    acted_in_one().expect("served once its database answers");
+}
+
 /// Rows part 4a (A11; 3c's finding 1): an item the record names is written
 /// in the database the record names for it, found without reading any
 /// other database's head. With one database silent, a commit on an item not
@@ -805,7 +875,8 @@ fn a_record_named_item_is_routed_to_its_database_and_a_silent_one_holds_up_no_ot
 /// the commit's own look at the other heads.
 #[test]
 fn a_silent_head_read_settles_nothing() {
-    let (urls, spread, _record) = two_book_databases(2, None);
+    let (urls, _, _record) = two_book_databases(2, None);
+    let spread = with_no_record(&urls, None);
     let mut one = postgres::Client::connect(&urls[1], postgres::NoTls).unwrap();
     one.execute(
         "UPDATE book_partition_head SET sequence = 5, writer_group = 0 WHERE partition = 'P1'",
@@ -813,7 +884,8 @@ fn a_silent_head_read_settles_nothing() {
     )
     .unwrap();
     assert_eq!(spread.of("P1"), 1, "found where its head is furthest on");
-    let (urls, spread, _record) = two_book_databases(2, Some(1000));
+    let (urls, _, _record) = two_book_databases(2, Some(1000));
+    let spread = with_no_record(&urls, Some(1000));
     let mut one = postgres::Client::connect(&urls[1], postgres::NoTls).unwrap();
     one.execute(
         "UPDATE book_partition_head SET sequence = 5, writer_group = 0 WHERE partition = 'P1'",
@@ -965,7 +1037,7 @@ fn a_re_take_on_a_new_timeline_raises_an_item_above_the_seat_to_its_token() {
         .collect();
     let items: Vec<(&str, u64)> = partitions.iter().map(|p| (p.as_str(), 50)).collect();
     assert_eq!(store.take_over(&with_items(45, &items)).unwrap(), 45);
-    assert_eq!(store.follow_timeline().unwrap(), Timeline::First);
+    assert_eq!(store.follow_timeline().unwrap(), Timeline::Same);
     admin
         .execute(
             "UPDATE book_partition_head SET database_identity = 'another/00000001'
@@ -973,13 +1045,15 @@ fn a_re_take_on_a_new_timeline_raises_an_item_above_the_seat_to_its_token() {
             &[],
         )
         .unwrap();
+    store.known_by("another/00000001");
     meridian_changes::seat::retake_through(
         "bor-seat-test-retake-item",
         Arc::new(|_: &meridian_changes::TookOver, _: u64| {
             Ok(Token {
                 generation: 1,
                 epoch: 60,
-            })
+            }
+            .into())
         }),
     );
     assert_eq!(store.follow_timeline().unwrap(), Timeline::Moved(60));
@@ -1142,6 +1216,7 @@ fn a_reopen_of_a_let_go_head_under_a_token_before_its_groups_take_is_refused_as_
             generation: 1,
             epoch: 44,
         },
+        None,
     );
     assert!(
         matches!(reopened, Err(meridian_bor::store::StoreError::Fenced(_))),

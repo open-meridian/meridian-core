@@ -17,11 +17,12 @@
 //!   ([`meridian_bus::read_after::answering_from_primary`]).
 //! - **Its reply's watermark** is the position it was answered at (section 5,
 //!   approved 2026-11-10): the member's own applied position for an answer
-//!   from its hot layer, never the primary's heads; the primary's for an
-//!   answer from the primary, past its wait or not -- the record's past with
-//!   no read replica reached, or a key its hot layer did not hold -- so a
-//!   session's next read is never answered behind it; and never past what a
-//!   read replica that answered part of it had reached.
+//!   from its hot layer, or for a key that did not hold, never the primary's
+//!   heads; the primary's for an answer from the primary, past its wait or
+//!   the record's past with no read replica reached, asked before the read's
+//!   cut-off and never raised after it, so a session's next read is never
+//!   answered behind it and a catch-up from it misses no row; and never past
+//!   what a read replica that answered part of it had reached.
 //! - **Nothing written**: every write is refused, the writer's alone.
 
 use std::cell::{Cell, RefCell};
@@ -46,6 +47,9 @@ use crate::store::{
 pub type Applied = Arc<dyn Fn() -> BTreeMap<String, u64> + Send + Sync>;
 
 thread_local! {
+    /// Whether the read this thread is about to mark is of the record's past
+    /// ([`marking`]).
+    static OF_THE_PAST: Cell<bool> = const { Cell::new(false) };
     /// The read replica's heads where it answered part of the read this
     /// thread answers, as it was first looked at for it: the read's
     /// watermark is held to them.
@@ -62,9 +66,16 @@ thread_local! {
 pub fn begin() {
     REPLICA_ANSWERED.with(|held| held.borrow_mut().take());
     let _ = crate::postgres::snapshot_heads();
+    marking(false);
     OWN_CUT_OFF.with(|held| held.set(None));
     crate::hot::noted::begin();
     meridian_bus::read_after::begin_read();
+}
+
+/// The heads asked next on this thread ([`Store::heads_apart`]) mark a read
+/// `of_the_past`: one no hot layer answers any row of, its cut-off not fixed.
+pub fn marking(of_the_past: bool) {
+    OF_THE_PAST.with(|held| held.set(of_the_past));
 }
 
 /// The lake cut the read this thread answers off at `as_of_ns`, its own now,
@@ -117,39 +128,116 @@ impl ReaderStore {
         }
     }
 
-    /// Where a read of the record's past is answered: the read replica, where
-    /// set and at or past the read's `read_after`, its heads kept for the
-    /// read's watermark; the primary otherwise, which the read's watermark
-    /// then says.
-    fn past(&self) -> &dyn Store {
-        let Some(replica) = self.replica.as_ref().filter(|_| !answering_from_primary()) else {
-            return self.primary_answers();
-        };
-        match replica.heads() {
-            Ok(heads) if reached(&heads) => {
-                REPLICA_ANSWERED.with(|held| {
-                    held.borrow_mut().get_or_insert(heads);
-                });
-                // Stamped from the snapshot it answers from (contract v30,
-                // stage C): the heads read in the same repeatable-read
-                // transaction as its rows ([`ReaderStore::stamped`]).
-                crate::postgres::stamp_from_snapshot();
-                replica.as_ref()
+    /// A read of the record's past (`read` asked of a store): from the read
+    /// replica, where set and at or past the read's `read_after`, its heads
+    /// kept for the read's watermark; from the primary otherwise, which the
+    /// read's watermark then says. One the replica refuses is the primary's
+    /// too: behind a move or a takeover the ownership record names already,
+    /// it answers nothing of the range until it has replayed it.
+    fn past<T>(&self, read: impl FnMut(&dyn Store) -> Result<T>) -> Result<T> {
+        self.past_unless(|| false, read)
+    }
+
+    /// [`Self::past`] handing each row on as it is read: refused as the
+    /// replica refused it once a row is handed, none ever handed twice.
+    fn past_each(
+        &self,
+        each: &mut dyn FnMut(Observation) -> Result<()>,
+        mut read: impl FnMut(&dyn Store, &mut dyn FnMut(Observation) -> Result<()>) -> Result<()>,
+    ) -> Result<()> {
+        let handed = Cell::new(false);
+        self.past_unless(
+            || handed.get(),
+            |store| {
+                read(store, &mut |row| {
+                    handed.set(true);
+                    each(row)
+                })
+            },
+        )
+    }
+
+    /// [`Self::past`], a read the replica refuses never made again once
+    /// `spent`.
+    fn past_unless<T>(
+        &self,
+        spent: impl Fn() -> bool,
+        mut read: impl FnMut(&dyn Store) -> Result<T>,
+    ) -> Result<T> {
+        if let Some((replica, heads)) = self.replica_reached() {
+            // Stamped from the snapshot it answers from (contract v30, stage
+            // C): the heads read in the same repeatable-read transaction as
+            // its rows ([`stamp`]).
+            crate::postgres::stamp_from_snapshot();
+            let answered = read(replica);
+            let snapshot = crate::postgres::snapshot_heads();
+            match answered {
+                Err(failed) if !spent() => {
+                    tracing::warn!(%failed, "the read replica refused a read; the primary answers")
+                }
+                answered => {
+                    stamp(heads, snapshot);
+                    return answered;
+                }
             }
-            Ok(_) => self.primary_answers(),
+        }
+        // Its reply's watermark isn't raised to the primary's here: the
+        // read's cut-off is fixed, and a row recorded since is past it.
+        primary_answered_part();
+        read(self.primary.as_ref())
+    }
+
+    /// The read replica and its heads, where the record's past is read from
+    /// it now: one is set, answers, and has reached the read's `read_after`.
+    fn replica_reached(&self) -> Option<(&dyn Store, BTreeMap<String, u64>)> {
+        let replica = self.replica.as_ref()?;
+        if answering_from_primary() {
+            return None;
+        }
+        match replica.heads() {
+            Ok(heads) => reached(&heads).then_some((replica.as_ref(), heads)),
             Err(failed) => {
                 tracing::warn!(%failed, "the read replica could not be read; the primary answers");
-                self.primary_answers()
+                None
             }
         }
     }
 
-    /// The primary, answering part of the read: its reply's watermark is the
-    /// primary's.
-    fn primary_answers(&self) -> &dyn Store {
-        primary_answered_part();
-        self.primary.as_ref()
+    /// The position the read this thread answers was answered at
+    /// ([`Store::heads`] of a reader): the primary's by `primary`, or what
+    /// this member has applied of each partition `asked`.
+    fn answered_at(
+        &self,
+        primary: impl Fn(&dyn Store) -> Result<BTreeMap<String, u64>>,
+        asked: impl Fn(&str) -> bool,
+    ) -> Result<BTreeMap<String, u64>> {
+        if answering_from_primary() {
+            return primary(self.primary.as_ref());
+        }
+        let from_record = crate::hot::noted::peek().1 == "record";
+        let mut at = if answered_by_primary() || from_record {
+            primary(self.primary.as_ref())?
+        } else {
+            let mut applied = (self.applied)();
+            applied.retain(|partition, _| asked(partition));
+            applied
+        };
+        answered(&mut at);
+        Ok(at)
     }
+}
+
+/// `heads`, read before the cut-off and the rows of the read this thread
+/// answers: lowered to a read replica's where one answered part of it, and
+/// never raised.
+pub fn answered(heads: &mut BTreeMap<String, u64>) {
+    REPLICA_ANSWERED.with(|held| {
+        if let Some(replica) = held.borrow().as_ref() {
+            for (partition, sequence) in heads.iter_mut() {
+                *sequence = (*sequence).min(replica.get(partition).copied().unwrap_or(0));
+            }
+        }
+    });
 }
 
 /// Whether the replica, at `heads`, has reached the read's `read_after`:
@@ -174,18 +262,14 @@ fn of_now(query: &Query) -> bool {
 /// spec's section 5): the head rows read in the same repeatable-read
 /// transaction as its rows, each partition it read held to them -- exact,
 /// with no write position mapped, since the head row replicates with the
-/// rows. Nothing depends on Postgres 19's WAIT FOR LSN.
-fn stamped<R>(answered: Result<R>) -> Result<R> {
-    if let Some(snapshot) = crate::postgres::snapshot_heads() {
-        REPLICA_ANSWERED.with(|held| {
-            let mut held = held.borrow_mut();
-            let held = held.get_or_insert_with(BTreeMap::new);
-            for (partition, head) in snapshot {
-                held.insert(partition, head);
-            }
-        });
-    }
-    answered
+/// rows; every other, to the replica's `heads` as first looked at for the
+/// read. Nothing depends on Postgres 19's WAIT FOR LSN.
+fn stamp(heads: BTreeMap<String, u64>, snapshot: Option<BTreeMap<String, u64>>) {
+    REPLICA_ANSWERED.with(|held| {
+        held.borrow_mut()
+            .get_or_insert(heads)
+            .extend(snapshot.into_iter().flatten())
+    });
 }
 
 fn written() -> StoreError {
@@ -201,6 +285,11 @@ impl Store for ReaderStore {
     /// A reader takes no write, so it holds no view of who writes a range.
     fn read_owners_again(&self) -> Result<()> {
         Ok(())
+    }
+
+    /// A reader brings no stream to its bounds, and knows of no point.
+    fn least_point(&self, _: &str) -> Result<crate::store::LeastPoint> {
+        Err(written())
     }
 
     fn record(&self, _: &str, _: Vec<Observation>, _: i64) -> Result<Recorded> {
@@ -232,7 +321,7 @@ impl Store for ReaderStore {
         if of_now(query) {
             self.now().read(query)
         } else {
-            stamped(self.past().read(query))
+            self.past(|store| store.read(query))
         }
     }
 
@@ -244,7 +333,7 @@ impl Store for ReaderStore {
         if of_now(query) {
             self.now().read_each(query, each)
         } else {
-            stamped(self.past().read_each(query, each))
+            self.past_each(each, |store, each| store.read_each(query, each))
         }
     }
 
@@ -257,7 +346,7 @@ impl Store for ReaderStore {
         if latest_cut(as_of_ns) {
             self.now().rows_at(data_type, places, as_of_ns)
         } else {
-            stamped(self.past().rows_at(data_type, places, as_of_ns))
+            self.past(|store| store.rows_at(data_type, places, as_of_ns))
         }
     }
 
@@ -270,34 +359,46 @@ impl Store for ReaderStore {
         if as_of_ns == 0 {
             self.now().listing(datasets, subjects, as_of_ns)
         } else {
-            stamped(self.past().listing(datasets, subjects, as_of_ns))
+            self.past(|store| store.listing(datasets, subjects, as_of_ns))
         }
     }
 
-    /// The position a read was answered at, which its reply's watermark
-    /// says: the primary's past the read's wait; the primary's too where it
-    /// answered any part of the read without one (the record's past with no
-    /// replica reached, or a key the hot layer did not hold, read from the
-    /// primary it loads from); otherwise what this member has applied. Either
-    /// lowered to a read replica's where one answered part of the read.
+    /// The position a read is answered at or past, asked before its rows,
+    /// which its reply's watermark says ([`answered`] after them): the
+    /// primary's past the read's wait; otherwise what this member has
+    /// applied, which its hot layer and the primary are both at or past.
+    /// Asked after some of the rows, the primary's where it answered any of
+    /// them, and lowered to a read replica's where one did.
     fn heads(&self) -> Result<BTreeMap<String, u64>> {
+        self.answered_at(|store| store.heads(), |_| true)
+    }
+
+    fn heads_of(&self, datasets: &[String]) -> Result<BTreeMap<String, u64>> {
+        self.answered_at(
+            |store| store.heads_of(datasets),
+            |partition| crate::range::is_of_any(partition, datasets),
+        )
+    }
+
+    /// What this member has applied; and for a read of the record's past no
+    /// replica will answer, the primary's, so a session's next read is not
+    /// answered behind it. Asked before the read's cut-off: what is recorded
+    /// after them is past the mark, and what they count is not cut off.
+    fn heads_apart(
+        &self,
+        datasets: &[String],
+    ) -> (BTreeMap<String, u64>, BTreeMap<String, String>) {
+        let of_the_past = OF_THE_PAST.with(Cell::take);
         if answering_from_primary() {
-            return self.primary.heads();
+            return self.primary.heads_apart(datasets);
         }
-        let from_record = crate::hot::noted::peek().1 == "record";
-        let mut at = if answered_by_primary() || from_record {
-            self.primary.heads()?
-        } else {
-            (self.applied)()
-        };
-        REPLICA_ANSWERED.with(|held| {
-            if let Some(replica) = held.borrow().as_ref() {
-                for (partition, sequence) in at.iter_mut() {
-                    *sequence = (*sequence).min(replica.get(partition).copied().unwrap_or(0));
-                }
-            }
-        });
-        Ok(at)
+        let mut heads = (self.applied)();
+        heads.retain(|partition, _| crate::range::is_of_any(partition, datasets));
+        if of_the_past && self.replica_reached().is_none() {
+            // One it could not read stays at what this member has applied.
+            heads.extend(self.primary.heads_apart(datasets).0);
+        }
+        (heads, BTreeMap::new())
     }
 
     fn counts(&self) -> Result<BTreeMap<String, (u64, u64)>> {
@@ -329,7 +430,7 @@ impl Store for ReaderStore {
     }
 
     fn priority_changes(&self) -> Result<Vec<SourcePriority>> {
-        self.past().priority_changes()
+        self.past(|store| store.priority_changes())
     }
 
     fn record_want(&self, _: &WantChange) -> Result<()> {
@@ -337,20 +438,20 @@ impl Store for ReaderStore {
     }
 
     fn want_changes(&self) -> Result<Vec<WantChange>> {
-        self.past().want_changes()
+        self.past(|store| store.want_changes())
     }
 
     /// A dataset's gaps, as the record keeps them (W10.14).
     fn dataset_gaps(&self) -> Result<Vec<meridian_domain::v1::DatasetGap>> {
-        self.past().dataset_gaps()
+        self.past(|store| store.dataset_gaps())
     }
 
     fn source_switches(&self) -> Result<Vec<meridian_domain::v1::SourceSwitched>> {
-        self.past().source_switches()
+        self.past(|store| store.source_switches())
     }
 
     fn served(&self) -> Result<Vec<Served>> {
-        self.past().served()
+        self.past(|store| store.served())
     }
 
     fn remove_before(&self, _: &str, _: i64, _: &str, _: i64) -> Result<u64> {
@@ -358,7 +459,7 @@ impl Store for ReaderStore {
     }
 
     fn removals(&self) -> Result<Vec<Removal>> {
-        self.past().removals()
+        self.past(|store| store.removals())
     }
 
     fn count_miss(&self, _: &str, _: i64) -> Result<()> {
@@ -382,7 +483,7 @@ impl Store for ReaderStore {
     }
 
     fn dated_range(&self, dataset: &str) -> Result<Option<(String, String)>> {
-        self.past().dated_range(dataset)
+        self.past(|store| store.dated_range(dataset))
     }
 
     fn dated_on(
@@ -392,7 +493,7 @@ impl Store for ReaderStore {
         after: u64,
         most: usize,
     ) -> Result<Vec<Observation>> {
-        self.past().dated_on(dataset, dates, after, most)
+        self.past(|store| store.dated_on(dataset, dates, after, most))
     }
 
     fn amend_closed_day(&self, _: &[ClosedDayAmendment]) -> Result<()> {
@@ -400,7 +501,7 @@ impl Store for ReaderStore {
     }
 
     fn closed_day_amendments(&self) -> Result<Vec<ClosedDayAmendment>> {
-        self.past().closed_day_amendments()
+        self.past(|store| store.closed_day_amendments())
     }
 
     fn closed_day_counts(&self) -> Result<BTreeMap<String, (u64, u64)>> {
@@ -426,8 +527,7 @@ impl Store for ReaderStore {
             self.now()
                 .read_dataset(dataset, data_type, as_of_ns, published_as_of_ns)
         } else {
-            self.past()
-                .read_dataset(dataset, data_type, as_of_ns, published_as_of_ns)
+            self.past(|store| store.read_dataset(dataset, data_type, as_of_ns, published_as_of_ns))
         }
     }
 
@@ -442,8 +542,9 @@ impl Store for ReaderStore {
             self.now()
                 .read_dataset_each(dataset, data_type, as_of_ns, each)
         } else {
-            self.past()
-                .read_dataset_each(dataset, data_type, as_of_ns, each)
+            self.past_each(each, |store, each| {
+                store.read_dataset_each(dataset, data_type, as_of_ns, each)
+            })
         }
     }
 
@@ -452,11 +553,11 @@ impl Store for ReaderStore {
         dataset: &str,
         data_type: DataType,
     ) -> Result<Vec<Observation>> {
-        self.past().read_dataset_versions(dataset, data_type)
+        self.past(|store| store.read_dataset_versions(dataset, data_type))
     }
 
     fn row_version(&self, dataset: &str, row_key: &str, version: u64) -> Result<Vec<Observation>> {
-        self.past().row_version(dataset, row_key, version)
+        self.past(|store| store.row_version(dataset, row_key, version))
     }
 
     fn assess(&self, _: &[Assessment]) -> Result<()> {
@@ -464,7 +565,7 @@ impl Store for ReaderStore {
     }
 
     fn assessments(&self) -> Result<Vec<Assessment>> {
-        self.past().assessments()
+        self.past(|store| store.assessments())
     }
 
     fn adopt(&self) -> Result<u64> {

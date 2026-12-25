@@ -76,20 +76,25 @@ impl Unraised {
     }
 
     /// `database` answered `by`'s raise at last: the items the record names
-    /// there, served from now. None where it was not kept for `by`.
-    pub fn answered(&self, by: &crate::TookOver, database: u32) -> Vec<String> {
+    /// there, each with the words [`Unraised::keep`] had it held with, which
+    /// hold it no more ([`crate::Fence::serve_held_for`]). None where it was
+    /// not kept for `by`.
+    pub fn answered(&self, by: &crate::TookOver, database: u32) -> BTreeMap<String, String> {
         let mut kept = self.kept();
         let Some((held, silent)) = kept.as_mut() else {
-            return Vec::new();
+            return BTreeMap::new();
         };
-        if held != by || silent.remove(&database).is_none() {
-            return Vec::new();
+        if held != by {
+            return BTreeMap::new();
         }
+        let Some(why) = silent.remove(&database) else {
+            return BTreeMap::new();
+        };
         let items = held
             .items
             .iter()
             .filter(|item| item.assigned.database == Some(database))
-            .map(|item| item.item.clone())
+            .map(|item| (item.item.clone(), crate::not_served(&item.item, &why)))
             .collect();
         if silent.is_empty() {
             *kept = None;
@@ -127,7 +132,37 @@ where
     })
 }
 
-/// The most databases a store takes: never more than its writer groups.
+/// Refuses a start whose configured counts cannot be served, naming both:
+/// `store`'s `databases` more than its writer `groups` (each database is
+/// led by the group of its number, so one past the last has no writer; DL
+/// 2026-12-24 00:14, D), or several with no ownership record, which
+/// `record_var` would name: the record alone says which database holds an
+/// item, and no database is asked in its place (Batch n, point 2).
+pub fn refuse_unserved(
+    store: &str,
+    databases: u32,
+    groups: u32,
+    record_var: &str,
+    recorded: bool,
+) -> Result<(), String> {
+    let (name, counted) = (count_var(store), crate::groups::COUNT_VAR);
+    if databases > groups {
+        return Err(format!(
+            "{name} is {databases} and {counted} is {groups}: a store has no more databases \
+             than writer groups"
+        ));
+    }
+    if databases > 1 && !recorded {
+        return Err(format!(
+            "{name} is {databases} and {record_var} names no ownership record: a store of \
+             several databases is read and written by it"
+        ));
+    }
+    Ok(())
+}
+
+/// The most databases a store takes: never more than its writer groups
+/// ([`refuse_unserved`]).
 pub const MOST: u32 = crate::groups::MOST;
 
 /// A store's count of databases and its member's URL for each, database 0
@@ -141,6 +176,24 @@ pub struct Databases {
 /// `MERIDIAN_BOR_DATABASES` (approved 2026-11-14, by the ruled pattern).
 pub fn count_var(store: &str) -> String {
     format!("MERIDIAN_{}_DATABASES", store.to_ascii_uppercase())
+}
+
+/// `store`'s count of databases as the chart sets it ([`count_var`]), 1
+/// where unset; refused where it is no count from 1 to [`MOST`].
+pub fn count_from_env(store: &str) -> Result<u32, String> {
+    let name = count_var(store);
+    let count = match std::env::var(&name) {
+        Err(_) => 1,
+        Ok(said) if said.trim().is_empty() => 1,
+        Ok(said) => said
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| format!("{name} is {said:?}; a whole number of databases"))?,
+    };
+    if count == 0 || count > MOST {
+        return Err(format!("{name} is {count}; from 1 to {MOST}"));
+    }
+    Ok(count)
 }
 
 /// Database `d`'s URL variable for `store`: today's for database 0,
@@ -189,18 +242,7 @@ impl Databases {
     /// (already read) and each past it its own variable, refused where one
     /// is missing.
     pub fn from_env(store: &str, database_0: &str) -> Result<Self, String> {
-        let name = count_var(store);
-        let count = match std::env::var(&name) {
-            Err(_) => 1,
-            Ok(said) if said.trim().is_empty() => 1,
-            Ok(said) => said
-                .trim()
-                .parse::<u32>()
-                .map_err(|_| format!("{name} is {said:?}; a whole number of databases"))?,
-        };
-        if count == 0 || count > MOST {
-            return Err(format!("{name} is {count}; from 1 to {MOST}"));
-        }
+        let (name, count) = (count_var(store), count_from_env(store)?);
         let mut urls = vec![database_0.to_string()];
         for d in 1..count {
             let var = url_var(store, d);
@@ -271,6 +313,26 @@ mod tests {
         assert_eq!(of_group(2, 2), 0);
         assert!(leads(0, 1) && !leads(1, 1));
         assert!(leads(1, 2) && !leads(3, 2));
+    }
+
+    #[test]
+    fn a_start_is_refused_with_more_databases_than_groups_or_several_and_no_record() {
+        let refused = |databases, groups, recorded| {
+            refuse_unserved("lake", databases, groups, "THE_RECORD", recorded).err()
+        };
+        assert_eq!(refused(1, 1, false), None);
+        assert_eq!(refused(1, 3, false), None);
+        assert_eq!(refused(2, 2, true), None);
+        let more = refused(3, 2, true).unwrap();
+        assert!(
+            more.contains("MERIDIAN_LAKE_DATABASES is 3")
+                && more.contains("MERIDIAN_WRITER_GROUPS is 2")
+        );
+        let unrecorded = refused(2, 2, false).unwrap();
+        assert!(
+            unrecorded.contains("MERIDIAN_LAKE_DATABASES is 2")
+                && unrecorded.contains("THE_RECORD")
+        );
     }
 
     #[test]

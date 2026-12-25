@@ -1077,7 +1077,11 @@ async fn a_read_in_pages_is_answered_once_and_held_until_its_last_page() {
     assert_eq!(h.lake.held_pages(), 0, "one page: nothing held");
     let first = page("", 100);
     assert_eq!(h.lake.held_pages(), 1, "held for the pages after it");
+    // Recorded past the pages' cut-off: no page holds it, and none says so.
+    let late = quote("AAPL  261120P00100000", "1.00", "1.10", NOW - HOUR);
+    record(&h, "quotes", vec![Observation::Quote(Box::new(late))]).unwrap();
     let second = page(&first.next_cursor, 100);
+    assert_eq!(second.watermark, first.watermark, "a later page's mark");
     assert_eq!(h.lake.held_pages(), 1);
     let third = page(&second.next_cursor, 100);
     assert!(third.next_cursor.is_empty());

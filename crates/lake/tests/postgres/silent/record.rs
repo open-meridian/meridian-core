@@ -1,0 +1,309 @@
+//! What a read waits for of the ownership record: nothing where the map it
+//! holds has the datasets, one look in time where it lacks some, however
+//! many those are and whatever the record's server does.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+
+use super::super::moves::{mover_of, opener};
+use super::super::reads::{moved_away, reader};
+use super::super::split::{seeded, taken_over, wired, Held};
+use super::*;
+use meridian_changes::seat::CONTROL_SILENT;
+use meridian_lake::partition_moves::{Asked, Ended, Mover, OpenRecord, Settings};
+
+/// The record behind a server that can stop answering: it takes sessions
+/// then and says nothing to them.
+struct Record {
+    open: Arc<OpenRecord>,
+    /// The session from which on it says nothing.
+    silent_from: Arc<AtomicUsize>,
+    opened: Arc<AtomicUsize>,
+    _server: std::net::TcpListener,
+}
+
+impl Record {
+    fn behind(record: &Scratch) -> Record {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let silent_from = Arc::new(AtomicUsize::new(usize::MAX));
+        let opened = Arc::<AtomicUsize>::default();
+        let (from, counted, answers) = (silent_from.clone(), opened.clone(), opener(record));
+        let open = move || {
+            if counted.fetch_add(1, Ordering::SeqCst) < from.load(Ordering::SeqCst) {
+                return answers();
+            }
+            let url = format!("postgres://meridian@127.0.0.1:{port}/record?sslmode=disable");
+            postgres::Client::connect(&url, postgres::NoTls).map_err(|failed| failed.to_string())
+        };
+        Record {
+            open: Arc::new(open),
+            silent_from,
+            opened,
+            _server: server,
+        }
+    }
+
+    fn opened(&self) -> usize {
+        self.opened.load(Ordering::SeqCst)
+    }
+
+    /// Silent once `more` sessions more were answered.
+    fn hangs_after(&self, more: usize) {
+        self.silent_from
+            .store(self.opened() + more, Ordering::SeqCst);
+    }
+
+    fn answers(&self) {
+        self.silent_from.store(usize::MAX, Ordering::SeqCst);
+    }
+}
+
+/// What `act` answers, made on a thread of its own: it has to within 5 s.
+fn in_time<T: Send + 'static>(act: impl FnOnce() -> T + Send + 'static) -> T {
+    let (said, answered) = mpsc::channel();
+    std::thread::spawn(move || said.send(act()));
+    answered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("answered in time, the record never answering")
+}
+
+/// A read of a dataset the map lacks asks the record, and one that takes the
+/// session and never answers held it, and every read after it, for as long
+/// as the server did. Each is refused in time, those asking during a look
+/// with it; a read the map holds waits for none; and the record answering
+/// again, the next read is served.
+#[test]
+fn a_record_that_never_answers_refuses_a_read_in_time_and_holds_no_other() {
+    let (a, record, _mover, seated) = moved_away("lake-record-hangs");
+    let record = Record::behind(&record);
+    let reader = Arc::new(reader(&a, record.open.clone(), &seated));
+    assert_eq!(latest_keys(&reader, &a.dataset, &a.low).unwrap(), ["l0"]);
+    let before = record.opened();
+    record.hangs_after(0);
+    let (said, answered) = mpsc::channel();
+    let ask = || {
+        let (reader, low, said) = (reader.clone(), a.low.clone(), said.clone());
+        std::thread::spawn(move || {
+            let read = latest_keys(&reader, "lake-record-never-written", &low);
+            let _ = said.send(read.map_err(|failed| failed.to_string()));
+        });
+    };
+    ask();
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while record.opened() == before && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    (0..3).for_each(|_| ask());
+    let held = latest_keys(&reader, &a.dataset, &a.low);
+    assert_eq!(held.unwrap(), ["l0"], "the map holds it");
+    for _ in 0..4 {
+        let refused = answered
+            .recv_timeout(Duration::from_secs(5))
+            .expect("answered in time, the record never answering")
+            .expect_err("no map says where it is");
+        assert!(refused.contains(CONTROL_SILENT), "{refused}");
+        assert!(refused.contains("ask again"), "{refused}");
+    }
+    assert_eq!(record.opened() - before, 1, "one look, shared");
+    record.answers();
+    let none = latest_keys(&reader, "lake-record-never-written", &a.low);
+    assert_eq!(none.expect("the record answers"), [""; 0]);
+}
+
+/// What a read is marked at is the heads of every dataset it may choose
+/// from. Those the map lacks were each looked for in the record, a session
+/// each, and once more with their heads: they are looked for together,
+/// once. The record silent, that one look refuses them and no other.
+#[test]
+fn the_heads_of_datasets_never_written_cost_one_look_at_the_record() {
+    let (a, record, _mover, seated) = moved_away("lake-record-once");
+    let record = Record::behind(&record);
+    let reader = reader(&a, record.open.clone(), &seated);
+    let written = std::slice::from_ref(&a.dataset);
+    let head = reader.heads_apart(written).0;
+    assert!(head.contains_key(&a.dataset), "{head:?}");
+    let never: Vec<String> = (0..5).map(|n| format!("lake-never-{n}")).collect();
+    let of = [written, &never[..]].concat();
+    let before = record.opened();
+    assert_eq!(reader.heads_apart(&of), (head.clone(), BTreeMap::new()));
+    assert_eq!(record.opened() - before, 1, "sessions of the record");
+    record.hangs_after(0);
+    let (heads, unread) = reader.heads_apart(&of);
+    assert_eq!(heads, head, "the map holds it");
+    assert_eq!(unread.keys().cloned().collect::<Vec<_>>(), never);
+    let silent = |why: &String| why.contains(CONTROL_SILENT);
+    assert!(unread.values().all(silent), "{unread:?}");
+    assert_eq!(record.opened() - before, 2, "sessions of the record");
+}
+
+/// A split asks the record for its range's row, and a write for a split its
+/// writer still owes there: a record that never answers refuses the first
+/// in time, nothing split, and holds the second no longer, the split owed.
+#[test]
+fn a_split_and_a_write_that_owes_one_wait_in_time_for_a_record_that_never_answers() {
+    use meridian_changes::moves::points;
+    let (url, zero, _one) = super::super::moved_in::two_groups("lake-record-split");
+    let dataset = super::super::moved_in::written_by(&zero, 0, "hangs");
+    zero.pin_owners().unwrap();
+    let kept = seeded("lake_record_split", 2, &[&dataset]);
+    let (record, held) = (Record::behind(&kept), Held::default());
+    wired(&zero, record.open.clone(), &held);
+    taken_over(&zero, &kept, (0, 2), "lake-0_a1", Some(&held));
+    let split = || {
+        let (zero, dataset) = (zero.clone(), dataset.clone());
+        move || zero.split_partition(&dataset, "tests", "a test", 1_500)
+    };
+    record.hangs_after(0);
+    let refused = in_time(split()).expect_err("its row is not read");
+    assert!(refused.to_string().contains(CONTROL_SILENT), "{refused}");
+    let state = super::super::moves::range_row(&url, &dataset).3;
+    assert_eq!(state, "open", "nothing split");
+    record.answers();
+    let stopped = Arc::new(|_: &str| Err("a test's writer stopped here".into()));
+    points::arm("lake.split.committed", &dataset, stopped);
+    let owed = split()();
+    points::disarm("lake.split.committed", &dataset);
+    owed.expect("split in the store");
+    let before = record.opened();
+    record.hangs_after(0);
+    let row = trade(&dataset, "owes", "BTC-USD", 20);
+    let write = move || zero.record(&dataset, vec![row], 2_000).map(|_| ());
+    in_time(write).expect("no write is refused for it");
+    assert!(record.opened() > before, "the record was asked");
+}
+
+/// A sweep asks the record of each range the count would move, under the
+/// lock every move takes. Its list answered and nothing after it, the
+/// sweep ends in time, nothing moved.
+#[test]
+fn a_sweep_whose_record_never_answers_of_a_range_ends_in_time() {
+    let lake = Lake::new();
+    let datasets: Vec<String> = (0..3)
+        .map(|n| lake.standing_in(1, &format!("hangs{n}")).0)
+        .collect();
+    let named: Vec<&str> = datasets.iter().map(String::as_str).collect();
+    let kept = seeded("lake_record_hangs_sweep", 2, &named);
+    let record = Record::behind(&kept);
+    let (stores, _member) = lake.fresh();
+    let groups = Groups::new(0, 2).unwrap();
+    let mover = Mover::new(stores, groups, Settings::default(), Arc::new(SystemClock))
+        .through_record(record.open.clone(), mover_of(&kept));
+    record.hangs_after(1);
+    let ended = in_time(move || mover.sweep());
+    assert!(ended.is_empty(), "{ended:?}");
+    assert_eq!(record.opened(), 2, "the list, and one range");
+}
+
+/// The list a sweep begins with is read under the same lock: the record
+/// silent from the first, the sweep ends in time too, and the next move is
+/// made.
+#[test]
+fn a_sweep_whose_record_never_answers_its_list_holds_no_move() {
+    let (a, record, _mover, seated) = moved_away("lake-record-hangs-list");
+    let record = Record::behind(&record);
+    let mover = Arc::new(a.mover().through_record(record.open.clone(), seated));
+    record.hangs_after(0);
+    let sweeps = mover.clone();
+    let ended = in_time(move || sweeps.sweep());
+    assert!(ended.is_empty(), "{ended:?}");
+    assert_eq!(record.opened(), 1, "the list");
+    record.answers();
+    let home = in_time(move || mover.run(&a.dataset, 0, &Asked::default()));
+    assert!(matches!(home, Ok(Ended::Moved(_))), "{home:?}");
+}
+
+/// Each listing of `record`'s items `seconds` longer than it was: one is
+/// longer than a record that says nothing is waited for.
+fn lists_slowly(record: &Scratch, seconds: u32) {
+    postgres::Client::connect(record, postgres::NoTls)
+        .unwrap()
+        .batch_execute(&format!(
+            "ALTER FUNCTION ownership_list_items(text, integer) RENAME TO listed_at_once;
+             DO $do$ BEGIN EXECUTE format(
+                 'CREATE FUNCTION ownership_list_items(text, integer) RETURNS %s LANGUAGE plpgsql
+                  AS $$BEGIN PERFORM pg_sleep({seconds});
+                       RETURN QUERY SELECT * FROM listed_at_once($1, $2); END$$',
+                 pg_get_function_result('listed_at_once'::regproc)); END $do$",
+        ))
+        .unwrap();
+}
+
+/// A record that answers and takes longer to list the lake's items than a
+/// silent one is waited for is given the time: given up on, each look would
+/// begin the listing again and refuse every read that needs the map.
+#[test]
+fn a_record_slow_to_list_is_waited_for_at_the_first_look() {
+    let (a, record, _mover, seated) = moved_away("lake-record-slow");
+    lists_slowly(&record, 1);
+    let reader = reader(&a, opener(&record), &seated);
+    let read = latest_keys(&reader, &a.dataset, &a.low);
+    assert_eq!(read.expect("the first listing"), ["l0"]);
+}
+
+/// The same of a map held: any change of the lake's lists its items again.
+/// Given up on, the map stays as it was, and so does what the next look
+/// has to list.
+#[test]
+fn a_record_slow_to_list_is_waited_for_at_a_change_of_the_lakes() {
+    let (a, record, mover, seated) = moved_away("lake-record-slow-change");
+    let reader = reader(&a, opener(&record), &seated);
+    let read = |dataset: &str| latest_keys(&reader, dataset, &a.low);
+    assert_eq!(read(&a.dataset).unwrap(), ["l0"]);
+    lists_slowly(&record, 1);
+    let home = mover.run(&a.dataset, 0, &Asked::default());
+    assert!(matches!(home, Ok(Ended::Moved(_))), "{home:?}");
+    let first = read(&a.dataset).map_err(|failed| failed.to_string());
+    let second = read(&a.dataset).map_err(|failed| failed.to_string());
+    assert_eq!(second, Ok(vec!["l0".to_string()]), "after {first:?}");
+    assert_eq!(read("lake-record-never-written").unwrap(), [""; 0]);
+}
+
+/// The feed is every store's, and a look at it reads a thousand changes at
+/// a time: a range moved behind a thousand of others' is found by the one
+/// look its read makes.
+#[test]
+fn a_range_moved_behind_a_thousand_changes_of_others_is_read_at_once() {
+    let (a, record, mover, seated) = moved_away("lake-record-behind");
+    let reader = reader(&a, opener(&record), &seated);
+    assert_eq!(latest_keys(&reader, &a.dataset, &a.low).unwrap(), ["l0"]);
+    let mut others = postgres::Client::connect(&record, postgres::NoTls).unwrap();
+    others
+        .batch_execute("SELECT ownership_seed_seat('bor', 1, 0, 1)")
+        .unwrap();
+    for n in 0..1_001 {
+        let item = meridian_changes::assignment::Item {
+            store: "bor".into(),
+            item: format!("0000-{n:04x}"),
+        };
+        meridian_changes::assignment::seed(&mut others, &item, 0, 0, 1).unwrap();
+    }
+    let home = mover.run(&a.dataset, 0, &Asked::default());
+    assert!(matches!(home, Ok(Ended::Moved(_))), "{home:?}");
+    let read = latest_keys(&reader, &a.dataset, &a.low);
+    assert_eq!(read.expect("one read"), ["l0"]);
+}
+
+/// One that answers and does not end its listing is given up on 5 s after
+/// it was asked, in all, and named silent.
+#[test]
+fn a_record_that_never_ends_its_listing_refuses_a_read_in_five_seconds() {
+    let (a, record, _mover, seated) = moved_away("lake-record-endless");
+    let reader = reader(&a, opener(&record), &seated);
+    assert_eq!(latest_keys(&reader, &a.dataset, &a.low).unwrap(), ["l0"]);
+    lists_slowly(&record, 9);
+    // A change of the lake's: a seat taken.
+    mover_of(&record);
+    let began = std::time::Instant::now();
+    let refused = latest_keys(&reader, "lake-record-never-written", &a.low);
+    let waited = began.elapsed();
+    let refused = refused.expect_err("not listed").to_string();
+    assert!(refused.contains(CONTROL_SILENT), "{refused}");
+    let five = Duration::from_secs(5);
+    assert!(
+        five <= waited && waited < five + Duration::from_secs(2),
+        "{waited:?}"
+    );
+    // The listing given up on holds the record past this test's end.
+    record.drop_now();
+}

@@ -32,8 +32,8 @@ use std::time::Duration;
 use meridian_bus::Bus;
 use meridian_domain::exact::Exact;
 use meridian_domain::v1::{
-    basis_adjustment, BasisAdjustment, Factor, HoldingSide, LifecycleEvent, LifecycleEventKind,
-    LifecycleEventState, LotReliefMethod, MovementLine, SettlementBucket, Side,
+    basis_adjustment, BasisAdjustment, Execution, Factor, HoldingSide, LifecycleEvent,
+    LifecycleEventKind, LifecycleEventState, LotReliefMethod, MovementLine, SettlementBucket, Side,
 };
 
 use crate::book::Book;
@@ -59,6 +59,51 @@ pub struct Due {
     pub execution_id: String,
     pub factor: Exact,
     pub row: FactorRow,
+}
+
+/// Why a pool's or a tranche's fill is not priced where no factor is held,
+/// stated or taken for it: to be sent again where the lake did not answer,
+/// else naming `factor_used` (986). Never priced as though none applied.
+pub(crate) fn none_taken(ctx: &Context) -> StoreError {
+    if ctx.factors_unavailable {
+        return StoreError::Unavailable(
+            "the lake did not answer for the pool's latest factor in time; nothing was \
+             recorded, and the same fill may be sent again"
+                .into(),
+        );
+    }
+    StoreError::Malformed {
+        fields: vec!["factor_used".into()],
+        words: "a pool's or a tranche's fill states the factor it was done at, or takes the \
+                latest one the agency published for its settlement month, and the lake holds \
+                none (986)"
+            .into(),
+    }
+}
+
+/// The factor an accept takes for a fill whose report took none, kept with
+/// the fill as one its report took is: a booking, a rebuild and a revision
+/// read it there.
+pub(crate) fn taken_at_accept(ctx: &Context, execution: &Execution) -> Option<Act> {
+    let (factor, row) = ctx.accepted_factors.get(&execution.execution_id)?;
+    Some(Act::FactorRevised {
+        execution_id: execution.execution_id.clone(),
+        factor_taken: Exact::from_wire(factor).ok()?.to_string(),
+        factor_row: row.clone(),
+        lot_ids: Vec::new(),
+    })
+}
+
+/// The row of the factor an entry takes for an execution, where it takes one.
+pub(crate) fn taken_in<'a>(body: &'a Body, id: &str) -> Option<&'a FactorRow> {
+    body.acts.iter().find_map(|act| match act {
+        Act::FactorRevised {
+            execution_id,
+            factor_row,
+            ..
+        } if execution_id == id => Some(factor_row),
+        _ => None,
+    })
 }
 
 /// Whether a fill's taken factor is still watched: provisional, or final
@@ -442,13 +487,25 @@ pub fn claim_settled(
     )
 }
 
-/// Every account's due revisions, each account its own entry, the book's own
-/// act at the moment it ran. Says how many entries it made.
+/// The due revisions of every account this member reaches, each account its
+/// own entry, the book's own act at the moment it ran. Says how many entries
+/// it made.
 pub fn sweep(bus: &Bus, store: &dyn Store) -> std::result::Result<usize, String> {
+    let reach = store
+        .accounts_in_reach()
+        .map_err(|failed| failed.to_string())?;
+    sweep_over(bus, store, reach.accounts)
+}
+
+fn sweep_over(
+    bus: &Bus,
+    store: &dyn Store,
+    accounts: Vec<String>,
+) -> std::result::Result<usize, String> {
     let today = crate::dates::date_of(bus.clock().now_ns());
     let mut rows: BTreeMap<String, Option<Vec<Factor>>> = BTreeMap::new();
     let mut made_entries = 0;
-    for account in store.accounts().map_err(|failed| failed.to_string())? {
+    for account in accounts {
         let book = store.book(&account).map_err(|failed| failed.to_string())?;
         let instruments = watched_instruments(&book, &today);
         drop(book);
@@ -496,11 +553,22 @@ pub fn sweep(bus: &Bus, store: &dyn Store) -> std::result::Result<usize, String>
     Ok(made_entries)
 }
 
-/// Sweep now, and then every `every`, for as long as the process runs.
+/// Sweep now, and then every `every`, for as long as the process runs. What
+/// it leaves for being out of reach is said when that changes, not at each.
 pub async fn sweep_forever(bus: Arc<Bus>, store: Arc<dyn Store>, every: Duration) {
+    let left = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     loop {
-        let (sweeping, holding) = (bus.clone(), store.clone());
-        match tokio::task::spawn_blocking(move || sweep(&sweeping, holding.as_ref())).await {
+        let (sweeping, holding, left) = (bus.clone(), store.clone(), left.clone());
+        let swept = move || {
+            let reach = holding
+                .accounts_in_reach()
+                .map_err(|failed| failed.to_string())?;
+            if left.swap(reach.left, std::sync::atomic::Ordering::Relaxed) != reach.left {
+                reach.say("the sweep for factor revisions");
+            }
+            sweep_over(&sweeping, holding.as_ref(), reach.accounts)
+        };
+        match tokio::task::spawn_blocking(swept).await {
             Ok(Ok(made)) if made > 0 => tracing::info!(made, "factor revisions were written"),
             Ok(Ok(_)) => {}
             Ok(Err(why)) => tracing::warn!(why, "could not sweep for the factors awaited"),

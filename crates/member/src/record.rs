@@ -31,6 +31,43 @@ pub type Open = dyn Fn() -> Result<postgres::Client, String> + Send + Sync;
 /// record's rows on ([`Seats::session_by_type`]).
 pub type Opening = dyn Fn() -> Result<postgres::Client, Unread> + Send + Sync;
 
+/// How a member holding no seat, a reader, reads the record at [`URL_VAR`]:
+/// as its component's own login, which may ([`Seats::from_env`]'s). Each
+/// session passes only where the record names its control timeline as
+/// answered (M2 6.4): a token read before the raise is of a generation
+/// about to end. The look raises nothing and holds no API client. None
+/// where the URL is unset. Nothing is connected here.
+pub fn reading_from_env() -> Result<Option<Arc<Open>>, String> {
+    let Some(url) = crate::var(URL_VAR) else {
+        return Ok(None);
+    };
+    let (config, tls) = reached(&url)?;
+    let look = crate::floor::Look::waiting();
+    Ok(Some(Arc::new(move || {
+        let mut client = crate::floor::opened(&config, tls.clone())?;
+        look.on(&mut client)?;
+        Ok(client)
+    })))
+}
+
+/// `read`, a reader's first look at the record, blocking, made again each
+/// second until it succeeds: a record that does not answer is waited for.
+pub async fn waited_for(read: impl Fn() -> Result<(), String>) {
+    let pause = std::time::Duration::from_secs(1);
+    let look = || std::future::ready(read());
+    crate::until_it_succeeds("the ownership record's first read", pause, pause, look).await;
+}
+
+/// The record at `url`, as a store's own database is reached: its connect
+/// timeout, its login and its TLS.
+fn reached(url: &str) -> Result<(postgres::Config, meridian_changes::tls::DatabaseTls), String> {
+    let config = meridian_changes::database_config(url)
+        .map_err(|failed| format!("the record's database URL: {failed}"))?;
+    let tls = meridian_changes::tls::database_tls()
+        .map_err(|failed| format!("the record's database TLS: {failed}"))?;
+    Ok((config, tls))
+}
+
 /// A member's seat, and the record it takes it through. Every session its
 /// take path opens is looked at first ([`crate::floor::Look`], M2 6.4):
 /// no `Seats` is made without the look -- [`Self::from_env`] makes the
@@ -44,9 +81,10 @@ pub struct Seats {
     /// or a clone of it: what a re-take answers for (verify-b1-pr2-r3 N1).
     taken: Arc<std::sync::Mutex<Option<Token>>>,
     /// The seat as a take of this process's read it, where that take was
-    /// refused or lost and the seat could not be read after: until its next
-    /// Lease grant ([`Self::granted_anew`]), or with no lease its next
-    /// start, no other holder is taken from (review rows PR 1 R4 F6 b;
+    /// refused or lost and the seat could not be read after, or refused for
+    /// what time settles: until its next Lease grant ([`Self::granted`]), or
+    /// with no lease its next start, no other holder is taken from (review
+    /// rows PR 1 R4 F6 b, R5 F6;
     /// [`meridian_changes::seat::take_items_since_on`]).
     first: Arc<std::sync::Mutex<Option<meridian_changes::seat::Now>>>,
 }
@@ -94,10 +132,7 @@ impl Seats {
             crate::floor::Look::waiting()
         };
         let groups = meridian_changes::groups::Groups::from_env()?;
-        let config = meridian_changes::database_config(&url)
-            .map_err(|failed| format!("the record's database URL: {failed}"))?;
-        let tls = meridian_changes::tls::database_tls()
-            .map_err(|failed| format!("the record's database TLS: {failed}"))?;
+        let (config, tls) = reached(&url)?;
         Ok(Some(Self {
             seat: Seat {
                 store: component.to_string(),
@@ -195,14 +230,16 @@ impl Seats {
     }
 
     /// A new Lease grant forgets the seat as a take under the last one
-    /// read it ([`Self::first`]): M2 4.1 step 4 bars a member deposed by
-    /// another's compare-and-set from that seat "under the same Lease
-    /// grant" only. Kept across grants, a member that gave its Lease back
+    /// read it ([`Self::first`]): the seat is this member's to take from
+    /// whoever holds it, another writer that took it since this member's
+    /// last take included. M2 4.1 step 4 bars a member deposed by another's
+    /// compare-and-set from that seat "under the same Lease grant" only
+    /// (I5). Kept across grants, a member that gave its Lease back
     /// after a take of unknown outcome -- the database's primary changing
     /// under it -- was answered "another took it" at its next rightful
     /// take, perhaps hours later, and ended its process (DL 2026-12-24,
     /// "PR 254, a take-over while the database changes its primary", R4).
-    pub fn granted_anew(&self) {
+    pub fn granted(&self) {
         *self.first.lock().unwrap_or_else(|held| held.into_inner()) = None;
     }
 
@@ -221,7 +258,6 @@ impl Seats {
     pub(crate) fn kept_a_read(&self, read: meridian_changes::seat::Now) {
         *self.first.lock().unwrap_or_else(|held| held.into_inner()) = Some(read);
     }
-
     /// `token`, kept as the one this member last took the seat at.
     fn took(&self, token: Token) -> Token {
         *self.taken.lock().unwrap_or_else(|held| held.into_inner()) = Some(token);
@@ -275,11 +311,25 @@ impl Seats {
     /// of its databases, and one lags the record once another's re-take
     /// raised it, or once a re-take landed whose store transaction did
     /// not. `held` answers only where this `Seats` took nothing yet.
-    pub fn take_again(&self, holder: &str, why: &str, held: u64) -> Result<Token, NotTaken> {
+    pub fn take_again(
+        &self,
+        holder: &str,
+        why: &str,
+        held: u64,
+    ) -> Result<meridian_changes::seat::Taken, NotTaken> {
         let last = *self.taken.lock().unwrap_or_else(|held| held.into_inner());
         let held = last.map_or(held, |token| token.epoch);
         meridian_changes::seat::take_again_on(&|| self.looked(), &self.seat, holder, why, held)
-            .map(|token| self.took(token))
+            .inspect(|taken| {
+                self.took(taken.token);
+            })
+            .inspect_err(|not| {
+                // Deposed, or as good as: this member steps down (M2 4.1
+                // step 4; 4.6).
+                if not.steps_down() {
+                    meridian_changes::seat_taken_seen();
+                }
+            })
             .map_err(|failed| self.named(failed))
     }
 }
@@ -316,7 +366,7 @@ pub fn raises(component: &str, floor: bool) -> Result<bool, String> {
 /// each writer group's greatest head epoch its migrate found, at
 /// `writer_groups` (M2 2.5; `ownership_seed_seat`): what a store's `migrate`
 /// does last, after its own schema and grants, as the component's own
-/// login. A seat that names a holder is left at the epoch its holder took
+/// login. A seat a take has set is left at the epoch its last holder took
 /// it at, whatever is found ([`meridian_changes::seat::seed`]): its line
 /// here then says a `seat_epoch` below its `from`. Nothing where the URL is
 /// unset, said once. A seed refused -- a
@@ -543,6 +593,20 @@ fn seed_store_once(
     )?
     .generation;
     Ok(generation)
+}
+
+/// Refuses a start of `component` whose own configured counts cannot be
+/// served ([`meridian_changes::databases::refuse_unserved`]): asked by each
+/// of a store's processes that serves its databases or seeds them, before
+/// any database is.
+pub fn refuse_unserved_counts(component: &str) -> Result<(), String> {
+    meridian_changes::databases::refuse_unserved(
+        component,
+        meridian_changes::databases::count_from_env(component)?,
+        meridian_changes::groups::Groups::from_env()?.count(),
+        URL_VAR,
+        crate::var(URL_VAR).is_some(),
+    )
 }
 
 /// How many databases the chart gives `component`'s store

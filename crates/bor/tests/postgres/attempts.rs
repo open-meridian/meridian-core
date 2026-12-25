@@ -21,7 +21,7 @@ fn seat() -> meridian_changes::seat::Seat {
 fn left_by_a_raise_that_failed_at_home(
     component: &'static str,
 ) -> (Vec<Scratch>, meridian_bor::spread::Spread, Scratch) {
-    let (urls, spread, record) = two_book_databases_as(2, Some((0, 1000)), Some(component));
+    let (urls, spread, record) = two_book_databases_as(component, 2, Some((0, 1000)));
     let mut home = postgres::Client::connect(&urls[0], postgres::NoTls).unwrap();
     home.batch_execute("BEGIN; LOCK TABLE book_partition_head IN ACCESS EXCLUSIVE MODE")
         .unwrap();
@@ -82,7 +82,6 @@ fn a_raise_that_failed_at_home_leaves_no_store_re_taking_the_seat_from_a_reach()
             counted.fetch_add(1, Ordering::SeqCst);
             // What a re-take with no Lease read does to the record.
             meridian_changes::seat::take_items(&*again, &seat(), "bor-0", "a re-take")
-                .map(|taken| taken.token)
                 .map_err(|refused| format!("{refused:?}"))
         }),
     );

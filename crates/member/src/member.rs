@@ -1190,7 +1190,7 @@ impl Holding {
             told,
             || {
                 if let Some(seats) = &self.seats {
-                    seats.granted_anew();
+                    seats.granted();
                 }
             },
             || {

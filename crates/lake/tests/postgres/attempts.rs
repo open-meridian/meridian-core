@@ -20,7 +20,7 @@ type Left = (
 /// then on a new timeline, its control head still at 45; home answers again. Each store re-takes as
 /// `component`. With them, the dataset the record names in each database.
 fn left_by_a_raise_that_failed_at_home(component: &'static str) -> Left {
-    let (urls, stores, spread) = two_lake_databases_as(Some((0, 1000)), Some(component));
+    let (urls, stores, spread) = two_lake_databases_as(component, Some((0, 1000)));
     let (here, there) = (unique("coinbase-1:daily"), unique("coinbase-2:daily"));
     let mut home = postgres::Client::connect(&urls[0], postgres::NoTls).unwrap();
     home.batch_execute("BEGIN; LOCK TABLE lake_change_head IN ACCESS EXCLUSIVE MODE")
@@ -82,7 +82,8 @@ fn a_raise_that_failed_at_home_leaves_no_lake_store_re_taking_the_seat_from_a_re
             Ok(meridian_changes::token::Token {
                 generation: 1,
                 epoch: 47,
-            })
+            }
+            .into())
         }),
     );
     reach_and_name(&stores, &spread).expect("every database answers");

@@ -178,6 +178,29 @@ pub fn recorded(client: &mut postgres::Client, account: &str) -> Result<Option<R
         })
 }
 
+/// The partition the record holds each of `accounts` in, in one read; one
+/// never placed is not among them.
+pub fn among(
+    client: &mut impl postgres::GenericClient,
+    accounts: &[String],
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    client
+        .query(
+            "SELECT named.account_id, held.partition
+               FROM unnest($1::text[]) AS named (account_id),
+                    LATERAL ownership_account_now(named.account_id) AS held
+              WHERE held.partition IS NOT NULL",
+            &[&accounts],
+        )
+        .map(|rows| rows.iter().map(|row| (row.get(0), row.get(1))).collect())
+        .map_err(|failed| {
+            format!(
+                "the read of the accounts' partitions (SELECT ownership_account_now): {}",
+                said(&failed)
+            )
+        })
+}
+
 /// `account`'s row moved from partition `from` to `to` (M2 4.2's last
 /// paragraph, 4.5; DL 2026-12-20, 4e option B): one compare-and-set, made
 /// after the account's close in `from` and before its open in `to`, won

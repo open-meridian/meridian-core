@@ -39,13 +39,13 @@ const NOTHING_OWED: &str = "nothing to backfill";
 /// The acts an account owes, given its instruments' records: each
 /// fixed-income execution minted before `cutoff_ns` with no capacity, on an
 /// order of a single one; each live fixed-income booking minted before it.
-pub fn owed(book: &Book, ctx: &Context, cutoff_ns: i64) -> Vec<Act> {
+pub fn owed(book: &Book, ctx: &Context, cutoff_ns: i64) -> crate::store::Result<Vec<Act>> {
     let mut acts = Vec::new();
     for (id, held) in &book.ledger.executions {
         let execution = &held.execution;
         if !crate::ids::minted_before(id, cutoff_ns)
-            || !ctx.is_debt(&execution.instrument_id)
             || execution.capacity != Capacity::Unspecified as i32
+            || !ctx.is_debt(&execution.instrument_id)?
         {
             continue;
         }
@@ -65,12 +65,12 @@ pub fn owed(book: &Book, ctx: &Context, cutoff_ns: i64) -> Vec<Act> {
         if !crate::ids::minted_before(id, cutoff_ns) || held.state == BookingState::Cancelled {
             continue;
         }
-        let debt = held.booking.execution_ids.iter().any(|execution_id| {
-            book.ledger
-                .executions
-                .get(execution_id)
-                .is_some_and(|e| ctx.is_debt(&e.execution.instrument_id))
-        });
+        let mut debt = false;
+        for execution_id in &held.booking.execution_ids {
+            if let Some(e) = book.ledger.executions.get(execution_id) {
+                debt |= ctx.is_debt(&e.execution.instrument_id)?;
+            }
+        }
         if !debt {
             continue;
         }
@@ -84,18 +84,29 @@ pub fn owed(book: &Book, ctx: &Context, cutoff_ns: i64) -> Vec<Act> {
                 .collect(),
         });
     }
-    acts
+    Ok(acts)
 }
 
-/// The instruments an account's acts held before `cutoff_ns` name: those a
-/// backfill asks the instrument store about.
+/// Whether an account has its entry of the backfill.
+fn backfilled(book: &Book) -> bool {
+    book.entries.iter().any(|entry| entry.kind == BACKFILLED)
+}
+
+/// The instruments [`owed`] asks about, which a backfill reads the records
+/// of: those of the executions minted before `cutoff_ns`, and of each
+/// execution a booking minted before it books, whenever that was minted.
 fn named_before(book: &Book, cutoff_ns: i64) -> Vec<String> {
-    let mut named = BTreeSet::new();
-    for (id, held) in &book.ledger.executions {
-        if crate::ids::minted_before(id, cutoff_ns) {
-            named.insert(held.execution.instrument_id.clone());
-        }
-    }
+    let before = |id: &String| crate::ids::minted_before(id, cutoff_ns);
+    let ledger = &book.ledger;
+    let booked = ledger.bookings.iter().filter(|(id, _)| before(id));
+    let named: BTreeSet<String> = ledger
+        .executions
+        .keys()
+        .filter(|id| before(id))
+        .chain(booked.flat_map(|(_, held)| &held.booking.execution_ids))
+        .filter_map(|id| ledger.executions.get(id))
+        .map(|held| held.execution.instrument_id.clone())
+        .collect();
     named.into_iter().collect()
 }
 
@@ -151,6 +162,9 @@ fn record_control(bus: &Bus, store: &dyn Store, cutoff_ns: i64, done: bool) -> R
 
 /// The backfill, run at start until done. Says how many accounts it wrote
 /// to; an instrument store that does not answer leaves it to the next start.
+/// So does an account out of this member's reach, and one another writer
+/// group writes that its own writer has not backfilled yet: the record of it
+/// done is the whole book's, so it is never made over some accounts alone.
 pub fn backfill(bus: &Bus, store: &dyn Store) -> Result<usize, String> {
     let control = store
         .book(CONTROL_ACCOUNT)
@@ -170,13 +184,13 @@ pub fn backfill(bus: &Bus, store: &dyn Store) -> Result<usize, String> {
         }
     };
     drop(control);
-    let mut written = 0;
+    let (mut written, mut left) = (0, 0);
     for account in store.accounts().map_err(|failed| failed.to_string())? {
         if account == CONTROL_ACCOUNT {
             continue;
         }
         let book = store.book(&account).map_err(|failed| failed.to_string())?;
-        if book.entries.iter().any(|entry| entry.kind == BACKFILLED) {
+        if backfilled(&book) {
             continue;
         }
         let named = named_before(&book, cutoff_ns);
@@ -195,7 +209,7 @@ pub fn backfill(bus: &Bus, store: &dyn Store) -> Result<usize, String> {
         }
         ctx.records = found.records;
         let acted = store.act(&account, "", "", &[], &mut |book, head| {
-            let acts = owed(book, &ctx, cutoff_ns);
+            let acts = owed(book, &ctx, cutoff_ns)?;
             if acts.is_empty() {
                 return Err(StoreError::Invalid(NOTHING_OWED.into()));
             }
@@ -230,10 +244,25 @@ pub fn backfill(bus: &Bus, store: &dyn Store) -> Result<usize, String> {
             }
             Ok(Acted::Duplicate(_)) => {}
             Err(StoreError::Invalid(said)) if said == NOTHING_OWED => {}
-            // Another writer group's account (step 3d): its own writer does it.
-            Err(StoreError::NotOwned { .. }) => {}
+            // Another writer group's account (step 3d): its own writer does
+            // it, at its start, unless the whole book is said done before.
+            Err(StoreError::NotOwned { .. }) => {
+                let book = store.book(&account).map_err(|failed| failed.to_string())?;
+                let owes = owed(&book, &ctx, cutoff_ns).map_err(|failed| failed.to_string())?;
+                if !backfilled(&book) && !owes.is_empty() {
+                    left += 1;
+                }
+            }
             Err(failed) => return Err(failed.to_string()),
         }
+    }
+    if left > 0 {
+        tracing::info!(
+            accounts = left,
+            "the fixed-income backfill is not done: their own writer groups' writers backfill \
+             them, and a later start says it done"
+        );
+        return Ok(written);
     }
     record_control(bus, store, cutoff_ns, true)?;
     Ok(written)
