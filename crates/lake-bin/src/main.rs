@@ -514,7 +514,11 @@ fn run() -> Result<(), String> {
         // record's rows, which no seat take changes. The record silent,
         // nothing is pinned and the start waits as for its seat: in place
         // where it holds no lease, heard if told to stop; ended, keeping
-        // its lease, where it holds one.
+        // its lease, where it holds one. Neither look asks for anything the
+        // record could give to another: each fails only by a database that
+        // did not answer or a read this login may not make, the same for
+        // the standby, so a lease given back would move the wait and end
+        // nothing (M2 4.1.1(a); `given_back_where_refused`).
         if groups.several() {
             let named = tokio::task::block_in_place(|| -> Result<Option<()>, String> {
                 if groups.holds_control() {
