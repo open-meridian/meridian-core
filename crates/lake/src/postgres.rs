@@ -4842,13 +4842,11 @@ impl Store for PostgresStore {
     }
 
     fn heads(&self) -> Result<BTreeMap<String, u64>> {
-        Ok(self
-            .conn()?
-            .query(
-                "SELECT dataset, head FROM lake_partition ORDER BY dataset",
-                &[],
-            )
-            .map_err(unavailable)?
+        let heads = self.listed(|conn| {
+            conn.query("SELECT dataset, head FROM lake_partition", &[])
+                .map_err(unavailable)
+        })?;
+        Ok(heads
             .iter()
             .map(|r| (r.get::<_, String>(0), r.get::<_, i64>(1) as u64))
             .collect())

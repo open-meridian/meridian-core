@@ -270,3 +270,42 @@ fn a_movers_reads_end_in_time_where_their_database_falls_silent_under_them() {
         silence.ends();
     }
 }
+
+/// A reader's replica that falls silent under the heads a read of the past
+/// begins with: they are given up on as a listing is, its name logged, and
+/// the primary answers.
+#[test]
+fn a_read_of_the_past_whose_replica_falls_silent_under_its_heads_is_the_primarys_in_time() {
+    use meridian_lake::hot::{Bounds, HotStore};
+    use meridian_lake::reader::{self, ReaderStore};
+    let (lake, mut copy) = (Lake::new(), Lake::new());
+    let (dataset, subject) = lake.standing_in(0, "replica-frozen");
+    let silence = Silence::before(&copy.urls[1]);
+    copy.reached[1] = silence.through(&copy.urls[1]);
+    let (stores, _member) = lake.fresh();
+    let (replicas, member) = copy.fresh();
+    std::mem::forget((replicas.clone(), member));
+    let primary: Arc<dyn Store> = stores[0].clone();
+    let hot = HotStore::new(primary.clone(), Bounds::DEFAULT);
+    let replica: Arc<dyn Store> = replicas[1].clone();
+    let served = ReaderStore::new(hot, primary, Some(replica), Arc::new(Default::default));
+    let mut past = first_day(&dataset, &subject);
+    past.as_of_ns = 5_000;
+    let mut admin = locked(&copy);
+    let heard = Heard(Arc::default());
+    let listens = tracing::Dispatch::new(Heard(heard.0.clone()));
+    let (said, answer) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        reader::begin();
+        let read = tracing::dispatcher::with_default(&listens, || served.read(&past));
+        said.send(read.map(|rows| rows.len()))
+    });
+    waiting(&mut admin, 1);
+    silence.falls();
+    let read = answer.recv_timeout(LISTS_WITHIN + REFUSED_WITHIN);
+    let read = read.expect("the read held by its silent replica");
+    assert_eq!(read.expect("the primary answers"), 1);
+    let heard = heard.0.lock().unwrap();
+    let named = |line: &&String| line.contains("replica") && line.contains("the lake's database 1");
+    assert!(heard.iter().any(|line| named(&line)), "{heard:?}");
+}

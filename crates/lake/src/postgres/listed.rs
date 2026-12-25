@@ -1,5 +1,7 @@
-//! What a mover reads of a database under the lock every move takes, waited
-//! for no longer than a listing of the ownership record is (M2 6.2; T12).
+//! What is read of a database and waited for no longer than a listing of the
+//! ownership record is (M2 6.2; T12): a mover's reads under the lock every
+//! move takes, and the heads, which a reader asks of its replica before a
+//! read of the past.
 
 use meridian_changes::answering::until;
 use meridian_changes::as_read::LISTS_WITHIN;
