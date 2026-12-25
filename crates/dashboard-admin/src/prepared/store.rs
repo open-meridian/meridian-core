@@ -148,6 +148,9 @@ pub struct OwnChange {
 /// The pending states: prepared, shared.
 pub const PENDING: [i32; 2] = [1, 2];
 
+/// The notices to whoever was told of a change before, given who they are.
+pub type Told = dyn Fn(&[String]) -> Vec<PreparedNotice> + Send;
+
 pub trait PreparedStore: Send + Sync {
     /// A prepared change kept, its first step and its notices, in one step.
     fn insert(&self, kept: &Kept, step: &Step, notices: &[PreparedNotice]) -> Result<(), String>;
@@ -162,7 +165,10 @@ pub trait PreparedStore: Send + Sync {
     /// Moved from one of `from` to `to` (settled when `to` is not pending),
     /// its step and notices with it, only if it stands in `from`: false, and
     /// nothing written, when it had moved already -- the first who settles it
-    /// settles it for all.
+    /// settles it for all. With `told`, whoever was told of the change, each
+    /// once, is read once it has moved, in the same step, and the notices
+    /// `told` gives them are written too: none told meanwhile is missed (the
+    /// fourth review of C1 part 3, G3).
     fn transition(
         &self,
         id: &str,
@@ -170,6 +176,7 @@ pub trait PreparedStore: Send + Sync {
         to: i32,
         step: &Step,
         notices: &[PreparedNotice],
+        told: Option<&Told>,
     ) -> Result<bool, String>;
     /// A step that moves nothing (shown with what differs).
     fn note_step(&self, step: &Step) -> Result<(), String>;
@@ -284,6 +291,7 @@ impl PreparedStore for InMemory {
         to: i32,
         step: &Step,
         notices: &[PreparedNotice],
+        told: Option<&Told>,
     ) -> Result<bool, String> {
         let mut held = self.lock();
         let Some(kept) = held.calls.get_mut(id) else {
@@ -298,6 +306,17 @@ impl PreparedStore for InMemory {
         }
         held.steps.push(step.clone());
         held.notices.extend_from_slice(notices);
+        if let Some(told) = told {
+            let mut subjects: Vec<String> = held
+                .notices
+                .iter()
+                .filter(|notice| notice.prepared_call_id == id)
+                .map(|notice| notice.subject.clone())
+                .collect();
+            subjects.sort();
+            subjects.dedup();
+            held.notices.extend(told(&subjects));
+        }
         Ok(true)
     }
 
@@ -501,11 +520,20 @@ fn insert_step(client: &mut impl postgres::GenericClient, step: &Step) -> Result
     Ok(())
 }
 
+/// Each takes its person's next number as it is inserted (migration 21's
+/// trigger), holding that person's head row until the transaction ends: in
+/// the people's order, so two transactions telling the same people take
+/// their heads in one order and never deadlock on them.
 fn insert_notices(
     client: &mut impl postgres::GenericClient,
     notices: &[PreparedNotice],
 ) -> Result<(), String> {
-    for notice in notices {
+    if !notices.is_empty() {
+        crate::tickets::store::every_kind(client)?;
+    }
+    let mut in_order: Vec<&PreparedNotice> = notices.iter().collect();
+    in_order.sort_by(|a, b| a.subject.cmp(&b.subject));
+    for notice in in_order {
         client
             .execute(
                 "INSERT INTO dashboard_notice (notice_id, subject, ticket_id, prepared_call_id, kind,
@@ -683,6 +711,7 @@ impl PreparedStore for InPostgres {
         to: i32,
         step: &Step,
         notices: &[PreparedNotice],
+        told: Option<&Told>,
     ) -> Result<bool, String> {
         let mut conn = self.database.conn()?;
         let mut tx = conn.transaction().map_err(said)?;
@@ -702,6 +731,21 @@ impl PreparedStore for InPostgres {
         }
         insert_step(&mut tx, step)?;
         insert_notices(&mut tx, notices)?;
+        if let Some(told) = told {
+            // Read after the row is held, so a settling of it committed
+            // first -- a sharing -- is read (migration 21's index).
+            let subjects: Vec<String> = tx
+                .query(
+                    "SELECT DISTINCT subject FROM dashboard_notice
+                      WHERE prepared_call_id = $1 ORDER BY subject",
+                    &[&id],
+                )
+                .map_err(said)?
+                .iter()
+                .map(|row| row.get(0))
+                .collect();
+            insert_notices(&mut tx, &told(&subjects))?;
+        }
         tx.commit().map_err(said)?;
         Ok(true)
     }

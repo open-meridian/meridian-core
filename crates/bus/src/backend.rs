@@ -24,6 +24,13 @@ pub enum BusError {
     #[error("the bus is shutting down")]
     ShuttingDown,
 
+    /// Whether the broker holds a subscription cannot be told now -- it is
+    /// still being made, or the connection was made again while it was
+    /// asked -- and asked again soon, it may be: not a refusal
+    /// ([`Backend::subscribed`]).
+    #[error("whether the broker holds its subscriptions is not known yet: {detail}")]
+    Unsettled { detail: String },
+
     /// Held back by the sender's own gate ([`crate::Bus::gate_sends`]): a
     /// plugin shard's sidecar whose Lease has gone its renew deadline
     /// unrenewed sends nothing but its lake record writes (review c5a M1).
@@ -914,6 +921,24 @@ pub struct Withdrawn {
 pub type Settled<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), BusError>> + Send + 'a>>;
 
+/// What a server of the broker has refused a member of one topic, on the
+/// connection the member has now ([`Backend::refused`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Refusals {
+    /// The connection counted on, by the client's count of those it has
+    /// made: a refusal said on another is not in these counts.
+    pub connection: u64,
+    /// The refusals of the member's subscription to the topic.
+    pub subscriptions: u64,
+    /// The refusals of a publish to the topic, one for each time a server
+    /// said it: a request refused again is counted again.
+    pub publishes: u64,
+    /// Whether the member has no connection now: the one counted on was
+    /// lost and the next is not made yet. Nothing is refused on none, and
+    /// nothing is taken either.
+    pub lost: bool,
+}
+
 /// A transport the bus can route onto.
 ///
 /// Deliberately narrow. Everything above this trait -- routing rules,
@@ -1065,6 +1090,41 @@ pub trait Backend: Send + Sync {
     /// Defaulted to at once: a backend with no wire holds a subscription
     /// from the moment it is asked for.
     fn subscribed(&self) -> Settled<'_> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// As [`Backend::subscribed`], with what the broker refused judged
+    /// against `topic`'s subscription alone: whether a subscription the
+    /// caller watches is held, whatever became of the others. Defaulted to
+    /// [`Backend::subscribed`]: a backend that cannot tell its
+    /// subscriptions apart judges every one.
+    fn subscribed_to<'a>(&'a self, topic: &'a str) -> Settled<'a> {
+        let _ = topic;
+        self.subscribed()
+    }
+
+    /// What a server of the broker has refused this member of `topic` on
+    /// the connection it has now ([`Refusals`]): read from a count the
+    /// backend already keeps, with no round trip. A broker that is down or
+    /// restarting refuses nothing: the count is of the connection, and
+    /// begins again with the next.
+    ///
+    /// Defaulted to nothing refused, on connection 0: a backend with no
+    /// wire has no server to refuse it.
+    fn refused(&self, topic: &str) -> Refusals {
+        let _ = topic;
+        Refusals::default()
+    }
+
+    /// Give up the connection to the broker and make it again: at a
+    /// broker of several servers, maybe at another, which may take what
+    /// this one refuses (M2 4.1.2). Every subscription is sent again on
+    /// the connection made, and what [`Backend::refused`] counts begins
+    /// again with it. Returns once the connection is given up, not once
+    /// the next is made: [`Refusals::connection`] says when it is.
+    ///
+    /// Defaulted to nothing: a backend with no wire has no connection.
+    fn reconnect(&self) -> Settled<'_> {
         Box::pin(async { Ok(()) })
     }
 

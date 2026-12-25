@@ -533,25 +533,30 @@ pub fn seat(
     table: &'static str,
     numbered: &BTreeMap<(String, u32), Held>,
 ) -> Result<usize, postgres::Error> {
-    durably(tx)?;
-    let mut made = 0;
-    for ((instance, shard), held) in numbered {
-        let changed = tx.execute(
-            &format!(
-                "INSERT INTO {table} (instance, shard, epoch, admit_through, admit_stream)
-                 VALUES ($1, $2, $3, $4, $5) ON CONFLICT (instance, shard) DO NOTHING"
-            ),
-            &[
-                instance,
-                &i64::from(*shard),
-                &(held.epoch as i64),
-                &(held.admit.through as i64),
-                &held.admit.stream,
-            ],
-        )?;
-        made += changed as usize;
+    if numbered.is_empty() {
+        return Ok(0);
     }
-    Ok(made)
+    durably(tx)?;
+    let (mut instances, mut shards) = (Vec::new(), Vec::new());
+    let (mut epochs, mut throughs, mut streams) = (Vec::new(), Vec::new(), Vec::new());
+    for ((instance, shard), held) in numbered {
+        instances.push(instance.as_str());
+        shards.push(i64::from(*shard));
+        epochs.push(held.epoch as i64);
+        throughs.push(held.admit.through as i64);
+        streams.push(held.admit.stream);
+    }
+    // One statement however many shards: its caller's time for it is one
+    // statement's, and never grows past it with their count.
+    let made = tx.execute(
+        &format!(
+            "INSERT INTO {table} (instance, shard, epoch, admit_through, admit_stream)
+             SELECT * FROM unnest($1::text[], $2::bigint[], $3::bigint[], $4::bigint[], $5::bigint[])
+             ON CONFLICT (instance, shard) DO NOTHING"
+        ),
+        &[&instances, &shards, &epochs, &throughs, &streams],
+    )?;
+    Ok(made as usize)
 }
 
 /// Each shard's highest epoch among takes' records (`ShardTookOver`

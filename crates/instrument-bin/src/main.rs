@@ -251,7 +251,7 @@ fn run() -> Result<(), String> {
         // serving nothing, until it takes the lease. With no lease -- the
         // tolerant default, one member -- it writes at once, as it always has.
         // Told to stop, heard from here on: while it stands by, while it
-        // waits for its migrate's stamp, and while it serves. Before, a
+        // takes its seat at its start, and while it serves. Before, a
         // signal in either wait killed it where it stood (review-245-r6
         // F1). A standby, and a sole writer that has adopted nothing, hold
         // nothing and stop at once (ruled 2026-11-15).

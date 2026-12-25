@@ -26,6 +26,19 @@ pub(super) struct Asking {
 }
 
 impl Bus {
+    /// What a server of the broker has refused this bus of `topic` on the
+    /// connection it has now ([`crate::backend::Backend::refused`]): its
+    /// subscription to it, and its publishes to it.
+    pub fn refused(&self, topic: &str) -> crate::backend::Refusals {
+        self.backend_for(topic).refused(topic)
+    }
+
+    /// Give up the connection `topic` is routed on and make it again
+    /// ([`crate::backend::Backend::reconnect`]).
+    pub async fn reconnect(&self, topic: &str) -> crate::Result<()> {
+        self.backend_for(topic).reconnect().await
+    }
+
     /// Send as `sender` from now on (M5 4.1): the component's name where
     /// its credential is the runtime's shared one (Q2, condition 1), else
     /// the credential's user, which the bus takes from its URL by itself.

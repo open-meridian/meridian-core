@@ -1,6 +1,6 @@
 //! M2 section 5 rule 5's bound over several store databases: each held
-//! latest row gated on the bound of the database it came from, and the
-//! takeover's order (verify-b2-part1-fixes V1).
+//! latest row gated on the bound of the database it came from, whatever
+//! order a takeover raises them in (verify-b2-part1-fixes V1).
 
 use super::*;
 use meridian_changes::groups::Groups;
@@ -154,23 +154,32 @@ fn a_latest_row_read_from_another_database_is_held_to_that_databases_bound() {
     );
 }
 
-/// verify-b2-part1-fixes V1: a takeover raises its own database first, and
-/// no other where that raise is refused -- the order the bound's comment
-/// in `Spread::take_over` calls load-bearing. Another holds its own
-/// database at a higher token: the takeover is refused there, and the
-/// dataset held in the other database keeps its epoch. A takeover above
-/// both raises both.
+/// M2 4.1 step 2: a takeover raises its databases in parallel, so one
+/// refused at its own database may have raised another. It is refused all
+/// the same, its own database's head as it was, and no store of the member is
+/// left holding a token, the one it held before included (4.1.1 (e)): nothing
+/// is served under it.
+/// What a deposed writer holds from the database raised is held to that
+/// database's bound (the test above), whatever the order
+/// (verify-b2-part1-fixes V1). A takeover above both raises both.
 #[test]
-fn a_takeover_refused_at_its_own_database_raises_no_other() {
+fn a_takeover_refused_at_its_own_database_is_refused_whatever_it_raised_elsewhere() {
     let away = away();
     let before = away.epoch_in(0);
-    let generation = away.token_in(1).generation;
+    let held = away.token_in(1);
     let epoch = |above: i64| u64::try_from(before + above).unwrap();
     away.raise_alone(1, epoch(100)).unwrap();
-    let refused = Store::take_over(away.one.as_ref(), &took(generation, epoch(50)));
+    let refused = Store::take_over(away.one.as_ref(), &took(held.generation, epoch(50)));
     assert!(refused.is_err(), "{refused:?}");
-    assert_eq!(away.epoch_in(0), before, "no other database raised");
-    Store::take_over(away.one.as_ref(), &took(generation, epoch(150))).unwrap();
+    for database in 0..2 {
+        assert_eq!(
+            away.token_in(database),
+            Default::default(),
+            "no store holds a token where the seat's own database refused it: {database}"
+        );
+    }
+    assert_eq!(away.epoch_in(0), before + 50, "the other raised beside it");
+    Store::take_over(away.one.as_ref(), &took(held.generation, epoch(150))).unwrap();
     assert_eq!(away.epoch_in(0), before + 150, "both raised");
 }
 

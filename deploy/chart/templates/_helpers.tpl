@@ -702,7 +702,10 @@ its writer and its standby. Takes a dict: component, values.
 A member set's rollout. With a standby, a new member may start beside the
 writer: it waits as a standby, the writer hands its lease over as it stops,
 and the epoch fences anything it began. With none, the one writer stops
-before the new one starts, as ever. Takes a dict: component, values.
+before the new one starts, wherever the component takes a seat: beside it one
+would take the seat, and each then step down and start again in turn
+(tools/chart_no_surge.py). The launcher alone takes this only where leased.
+Takes a dict: component, values.
 */}}
 {{- define "meridian-runtime.memberStrategy" -}}
 strategy:
@@ -738,8 +741,9 @@ refused, naming both.
 {{/*
 What a member is told of itself (step 3b): its pod's name, its zone where
 the cluster labels it, and with a standby its lease, the lease's timing
-(leases.renewSeconds, leases.durationSeconds) and the lag a standby is ready
-under (`<component>.readyLagMs`). Takes a dict: top, component, values.
+(leases.renewSeconds, leases.durationSeconds) and the lag under which a
+reader is ready (`<component>.readyLagMs`); a standby reports its lag and is
+not judged by it. Takes a dict: top, component, values.
 */}}
 {{- define "meridian-runtime.memberEnv" -}}
 {{- include "meridian-runtime.leaseTiming" .top -}}
@@ -787,15 +791,26 @@ under (`<component>.readyLagMs`). Takes a dict: top, component, values.
   value: {{ .top.Values.leases.durationSeconds | quote }}
 - name: MERIDIAN_READY_LAG_MS
   value: {{ index .values "readyLagMs" | default 5000 | quote }}
-{{- /* A seat holder with a lease looks at the control database's timeline
+{{- /* A store with a lease looks at the control database's timeline
        before it takes its seat, and raises the generation through the
        floor (the restore orchestrator 5.2; M2 6.4): the floor's ConfigMap,
-       by name. Its deployment's ID is MERIDIAN_DEPLOYMENT_ID, said already.
-       tools/check_kubernetes_rights.py holds every such container to both. */}}
-{{- if has .component (list "lake" "bor" "instrument" "street" "conductor") }}
+       by name, its account bound to the floor. Its deployment's ID is
+       MERIDIAN_DEPLOYMENT_ID, said already. A store with no lease runs
+       under no account of its own and is told no floor: it waits for the
+       conductor's raise (DL 2026-12-21, condition 4).
+       tools/check_kubernetes_rights.py holds every container to the rule
+       both ways: told the floor, bound; bound, told. */}}
+{{- if has .component (list "lake" "bor" "instrument" "street") }}
 - name: MERIDIAN_GENERATION_FLOOR_CONFIG_MAP
   value: {{ printf "%s-generation-floor" (include "meridian-runtime.fullname" .top) | quote }}
 {{- end }}
+{{- end }}
+{{- /* The conductor raises for every new control timeline, in every
+       profile, leased or not (DL 2026-12-21, condition 5): told the floor,
+       its own account always bound to it. */}}
+{{- if eq .component "conductor" }}
+- name: MERIDIAN_GENERATION_FLOOR_CONFIG_MAP
+  value: {{ printf "%s-generation-floor" (include "meridian-runtime.fullname" .top) | quote }}
 {{- end }}
 {{- end -}}
 

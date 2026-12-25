@@ -584,6 +584,13 @@ impl Bus {
         Ok(())
     }
 
+    /// Whether `topic`'s subscription on this bus is in force where its
+    /// messages are routed, whatever became of the others
+    /// ([`Backend::subscribed_to`]): what a caller watching one says of it.
+    pub async fn subscribed_to(&self, topic: &str) -> Result<(), BusError> {
+        self.backend_for(topic).subscribed_to(topic).await
+    }
+
     fn backend_for(&self, topic: &str) -> &Arc<dyn Backend> {
         for rule in &self.rules {
             if topic::matches(&rule.pattern, topic) {

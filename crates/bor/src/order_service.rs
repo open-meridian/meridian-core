@@ -485,14 +485,16 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
                 ctx.members = crate::booking_service::member_views(
                     store.as_ref(),
                     &request.block_member_order_ids,
-                );
+                )
+                .map_err(|failed| failed.on_the_bus())?;
             }
             // Contract v27 (W11.1): a net's members, read the same way.
             if !request.net_member_order_ids.is_empty() {
                 ctx.members = crate::booking_service::member_views(
                     store.as_ref(),
                     &request.net_member_order_ids,
-                );
+                )
+                .map_err(|failed| failed.on_the_bus())?;
             }
             if request.account_id.is_empty() {
                 return Err(StoreError::Malformed {

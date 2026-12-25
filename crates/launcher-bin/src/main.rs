@@ -518,6 +518,7 @@ fn run() -> Result<(), String> {
             // after `development` is turned off. The catalogue keeps each
             // launch until an administrator stops it, which then succeeds with
             // nothing to remove.
+            // INTERIM(v33): the launcher asks the Kubernetes API for its live plugins once, holding its Lease, and one call not answered ends its process with the Lease left to lapse; main has it; ended by the same wait in place as the lake's steps after its take (reports/2026-12-24-pr254-upgrade-ha-red-4.md, row 3)
             if !launcher.development {
                 let live = launcher
                     .api

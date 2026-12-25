@@ -103,24 +103,61 @@ fn run() -> Result<(), String> {
                     meridian_member::grant_serving(&url, &serving)
                 })?;
             }
-            // Its writer groups' seats in the ownership record, seeded last
-            // from this database's heads (M2 2.5): the conductor's migrate,
-            // which made the record's functions, ran before.
+            // Its writer groups' seats, its items and (the book's) its
+            // accounts in the ownership record, seeded last from this
+            // database's heads and journals (M2 2.5): the conductor's
+            // migrate, which made the record's functions, ran before.
             // Then its heads still at generation 0 stamped with the
             // record's (M2 2.5, 3.1): no head sits at 0 with a live epoch.
-            let generation = meridian_member::record::seed_groups("bor", |count| {
-                PostgresStore::connect(&url, 1)
-                    .and_then(|store| store.seed_epochs(count))
-                    .map_err(|failed| failed.to_string())
-            })?;
-            if let Some(generation) = generation {
-                PostgresStore::connect(&url, 1)
-                    .and_then(|store| store.stamp_generation(generation))
-                    .map_err(|failed| {
+            let generation = meridian_member::record::seed_groups(
+                "bor",
+                &url,
+                // Read before the seed: every session made of it is the
+                // migration's own, and each attempt makes one.
+                |url| {
+                    let config = meridian_changes::database_config(url)
+                        .map_err(|failed| format!("the store's database URL: {failed}"))?;
+                    let tls = meridian_changes::tls::database_tls()
+                        .map_err(|failed| format!("the store's database TLS: {failed}"))?;
+                    Ok((config, tls))
+                },
+                |(config, tls), count, database, databases| {
+                    // One read of this database, made again with the seed
+                    // on a session of its own: one snapshot
+                    // (review-b1-rows-1-2 F2).
+                    let mut session = config.connect(tls.clone()).map_err(|failed| {
                         format!(
-                            "the heads could not be stamped with generation {generation}: {failed}"
+                            "the connect to the store's database: {}",
+                            meridian_changes::serving::described(&failed)
                         )
                     })?;
+                    let held =
+                        PostgresStore::seed_held_on(&mut session, count, database, databases)
+                            .map_err(|failed| failed.to_string())?;
+                    Ok(meridian_member::record::Found {
+                        epochs: held.epochs,
+                        heads: held.heads,
+                        accounts: held.accounts,
+                        shards: held.shards,
+                        ..Default::default()
+                    })
+                },
+            )?;
+            if let Some(generation) = generation {
+                // Waited for and made again as the seed is: the stamp
+                // writes only heads still at generation 0.
+                meridian_member::seed_once_it_answers(
+                    "the book's database",
+                    &[("the book's database", url.as_str())],
+                    || {
+                        PostgresStore::connect(&url, 1)
+                            .and_then(|store| store.stamp_generation(generation))
+                            .map_err(|failed| failed.to_string())
+                    },
+                )
+                .map_err(|failed| {
+                    format!("the heads could not be stamped with generation {generation}: {failed}")
+                })?;
             }
             return Ok(());
         }
@@ -330,8 +367,9 @@ fn run() -> Result<(), String> {
         // the coordinator's ruling of 2026-12-13): a member at the record's
         // count takes it, never one whose take at another count is refused
         // and who would hold the lease taking nothing. It never falls
-        // through to a take while the record answers another count; only a
-        // look that fails falls through, after one lease duration.
+        // through to a take while the record answers another count, nor
+        // after it has until it answers this member's own; else a look
+        // that fails falls through, after one lease duration.
         let member = match member.seats().cloned() {
             Some(seats) => member.deferring_to_newer(move || seats.newer()),
             None => member,
@@ -419,8 +457,10 @@ fn run() -> Result<(), String> {
         // count moves nothing until a move moves it; every member reads
         // them at start and every few seconds, and again on each write
         // handed back to it.
-        // Read before the epoch is adopted, which goes by them.
-        tokio::task::block_in_place(|| -> Result<(), String> {
+        // Read before the epoch is adopted, which goes by them. Both are
+        // the book's own databases': neither sends the ownership record
+        // anything.
+        let name_owners = || -> Result<(), String> {
             for store in &every_database {
                 if groups.holds_control() {
                     let pinned = store.pin_owners().map_err(|failed| failed.to_string())?;
@@ -433,24 +473,44 @@ fn run() -> Result<(), String> {
             PostgresStore::read_owners_from(&every_database)
                 .map_err(|failed| failed.to_string())?;
             Ok(())
-        })?;
-        // A sole writer waits here for its migrate's stamp, and told to
-        // stop meanwhile adopts nothing and stops (review-245-r6 F1).
+        };
+        // A writer with no lease names them here, once, as it always has.
+        // One that took a lease names them in every attempt at its seat,
+        // its Lease renewed and read first (`epoch_naming`): here, between
+        // its Lease and its seat, a database that did not answer ended the
+        // process holding the Lease (the take-over review's finding 1).
+        if !holding.took_over() {
+            tokio::task::block_in_place(name_owners)?;
+        }
+        // Each first placement made in the ownership record, and each
+        // account a member has not seen looked up there, where this writer
+        // took its seat there (M2 4.5): the record is the index.
+        if let Some((open, seated)) = holding.mover() {
+            for store in &every_database {
+                store.places_through_record(Arc::clone(&open), Arc::clone(&seated));
+            }
+        }
+        // A writer with no lease a record is named to takes its seat here
+        // at its start, waiting in place while it is not taken; one no
+        // record is named to adopts, unless its heads carry a record's
+        // generation (DL 2026-12-21). Told to stop meanwhile, it takes and
+        // adopts nothing and stops (review-245-r6 F1).
         let adopted = tokio::task::block_in_place(|| {
-            holding.epoch(
+            holding.epoch_naming(
                 &told,
-                // Every database it adopts in: its own, and each its
-                // partitions' heads are ahead in (step 3d).
+                // Whether any database it adopts in -- its own, and each
+                // its partitions' heads are ahead in (step 3d) -- carries a
+                // record's generation.
                 || {
                     for database in &every_database {
-                        if !database
+                        if database
                             .stamped()
                             .map_err(|failed| format!("the book's database: {failed}"))?
                         {
-                            return Ok(false);
+                            return Ok(true);
                         }
                     }
-                    Ok(true)
+                    Ok(false)
                 },
                 || {
                     meridian_bor::Store::adopt(record.as_ref())
@@ -461,6 +521,7 @@ fn run() -> Result<(), String> {
                         .map(|_| ())
                         .map_err(|failed| format!("the book's database: {failed}"))
                 },
+                || name_owners().map_err(|failed| format!("the book's writer groups: {failed}")),
                 |by| {
                     meridian_bor::Store::take_over(record.as_ref(), by)
                         .map_err(|failed| format!("the book could not take over: {failed}"))
@@ -664,47 +725,61 @@ fn run() -> Result<(), String> {
         // checkpoint 5, item 32), which the lake's control writer asks of
         // every group before it answers a take.
         meridian_bor::service::serve_shard_raises(&bus, Arc::clone(&store), groups.mine());
+        // A partition moved into this writer group through the ownership
+        // record is opened by this group's writer from the record, handed
+        // on by the mover (M2 4.2 step 5; DL 2026-12-20, ruling A): served
+        // by each group that does not run the moves, where this writer
+        // took its seat in the record.
+        if !groups.holds_control() && holding.mover().is_some() {
+            meridian_bor::partition_moves::serve_opens(&bus, every_database.clone());
+        }
         // A partition's move (step 3d; section 6.8): the control partition's
         // group runs each, one at a time, over every database.
         if groups.holds_control() {
-            let mover = Arc::new(
-                meridian_bor::partition_moves::Mover::new(
-                    every_database.clone(),
-                    groups,
-                    meridian_bor::partition_moves::Settings::from_env(),
-                    clock(),
-                )
-                .waiting_for_rollout(
-                    revision.clone(),
-                    meridian_member::member::seen_every_and_within().1,
-                )
-                .journalling(bus.clone(), Arc::clone(&store)),
-            );
+            let mover = meridian_bor::partition_moves::Mover::new(
+                every_database.clone(),
+                groups,
+                meridian_bor::partition_moves::Settings::from_env(),
+                clock(),
+            )
+            .waiting_for_rollout(
+                revision.clone(),
+                meridian_member::member::seen_every_and_within().1,
+            )
+            .journalling(bus.clone(), Arc::clone(&store));
+            // Through the ownership record where this writer took its seat
+            // there (M2 4.2): each move intended, switched or aborted by
+            // the holder of the book's group-0 seat, at its token as held
+            // at each ask.
+            // Each partition a move switched to another group handed to
+            // that group's member, which opens it from the record (4.2
+            // step 5).
+            let mover = Arc::new(match holding.mover() {
+                Some((open, seated)) => mover
+                    .through_record(open, seated)
+                    .handing_opens(meridian_bor::partition_moves::opens_handed_on(bus.clone())),
+                None => mover,
+            });
             meridian_bor::partition_moves::serve(&bus, &store, &mover);
             // A changed count of writer groups (section 6.8, Triggers): each
             // partition its head names for another group than its owner at
             // the count now moved to it, one at a time, at start and each
             // minute after.
-            // One group: each account's move closed and never opened,
-            // opened, at start and each minute after (step 3d); with
-            // several, the rebalance below does it too.
+            // One group: each move the record holds `moving` finished or
+            // undone from the record, then each account's move closed and
+            // never opened, opened, at start and each minute after (M2 4.2,
+            // Crashes; step 3d); with several, the rebalance below does both.
             if !groups.several() {
-                let (bus, store, databases) =
-                    (bus.clone(), Arc::clone(&store), every_database.clone());
+                let (bus, store, mover) = (bus.clone(), Arc::clone(&store), Arc::clone(&mover));
                 meridian_member::background(async move {
                     loop {
-                        let (bus, store, databases) =
-                            (bus.clone(), Arc::clone(&store), databases.clone());
+                        let (bus, store, mover) =
+                            (bus.clone(), Arc::clone(&store), Arc::clone(&mover));
                         let _ = tokio::task::spawn_blocking(move || {
-                            let settings = meridian_bor::partition_moves::Settings::from_env();
-                            let before = meridian_clock::Clock::now_ns(clock().as_ref())
-                                - 2 * settings.switch.as_nanos() as i64;
-                            meridian_bor::moves::finish_opens(
+                            meridian_bor::partition_moves::sweep_one_group(
                                 &bus,
                                 store.as_ref(),
-                                &databases,
-                                &settings,
-                                before,
+                                &mover,
                             )
                         })
                         .await;

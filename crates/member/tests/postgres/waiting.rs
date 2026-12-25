@@ -98,6 +98,119 @@ fn forward(port: u16, upstream: String) {
     });
 }
 
+/// [`forward`], but a session whose start `refuse` says yes to is answered
+/// as a Postgres stopping answers one -- FATAL 57P03, "the database system
+/// is shutting down" -- and closed, carried nowhere.
+fn forward_unless(port: u16, upstream: String, refuse: impl Fn() -> bool + Send + 'static) {
+    let listener = TcpListener::bind(("127.0.0.1", port)).expect("the forwarder's port");
+    std::thread::spawn(move || {
+        for mut client in listener.incoming().flatten() {
+            // The startup message: its length, itself included, then the
+            // rest. A request for TLS before it is answered no.
+            let mut startup = Vec::new();
+            loop {
+                let mut length = [0u8; 4];
+                if client.read_exact(&mut length).is_err() {
+                    break;
+                }
+                let mut rest = vec![0u8; (u32::from_be_bytes(length) as usize).saturating_sub(4)];
+                if client.read_exact(&mut rest).is_err() {
+                    break;
+                }
+                if rest.len() == 4 && rest[..2] == [0x04, 0xd2] {
+                    if client.write_all(b"N").is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                startup.extend_from_slice(&length);
+                startup.extend_from_slice(&rest);
+                break;
+            }
+            if startup.is_empty() {
+                continue;
+            }
+            if refuse() {
+                let fields = b"SFATAL\0VFATAL\0C57P03\0Mthe database system is shutting down\0\0";
+                let mut said = vec![b'E'];
+                said.extend_from_slice(&(fields.len() as u32 + 4).to_be_bytes());
+                said.extend_from_slice(fields);
+                std::thread::spawn(move || {
+                    // Heard to its end, so the close does not reset what
+                    // was just said.
+                    if client.write_all(&said).is_ok() {
+                        let mut heard = [0u8; 512];
+                        while matches!(client.read(&mut heard), Ok(1..)) {}
+                    }
+                });
+                continue;
+            }
+            let Ok(mut server) = TcpStream::connect(&upstream) else {
+                continue;
+            };
+            if server.write_all(&startup).is_err() {
+                continue;
+            }
+            for (mut from, mut to) in [
+                (client.try_clone().unwrap(), server.try_clone().unwrap()),
+                (server, client),
+            ] {
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut from, &mut to);
+                    let _ = to.shutdown(Shutdown::Write);
+                });
+            }
+        }
+    });
+}
+
+/// A forwarder to `upstream` on `port` that ends the first session to send
+/// `needle`, before the server hears it, having run `first`: a session cut
+/// at a call it names, as a primary handed on under it is.
+fn forward_cut_at(
+    port: u16,
+    upstream: String,
+    needle: &'static str,
+    first: impl FnOnce() + Send + 'static,
+) {
+    let listener = TcpListener::bind(("127.0.0.1", port)).expect("the forwarder's port");
+    let first = Arc::new(Mutex::new(Some(first)));
+    std::thread::spawn(move || {
+        for client in listener.incoming().flatten() {
+            let Ok(server) = TcpStream::connect(&upstream) else {
+                continue;
+            };
+            let (mut back, mut to_client) =
+                (server.try_clone().unwrap(), client.try_clone().unwrap());
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut back, &mut to_client);
+                let _ = to_client.shutdown(Shutdown::Write);
+            });
+            let first = Arc::clone(&first);
+            let (mut from, mut to) = (client, server);
+            std::thread::spawn(move || {
+                let mut chunk = [0u8; 8192];
+                while let Ok(read @ 1..) = from.read(&mut chunk) {
+                    let sent = &chunk[..read];
+                    let named = sent
+                        .windows(needle.len())
+                        .any(|window| window == needle.as_bytes());
+                    if let Some(first) = named.then(|| first.lock().unwrap().take()).flatten() {
+                        first();
+                        let _ = from.shutdown(Shutdown::Both);
+                        let _ = to.shutdown(Shutdown::Both);
+                        return;
+                    }
+                    if to.write_all(sent).is_err() {
+                        break;
+                    }
+                }
+                let _ = to.shutdown(Shutdown::Write);
+            });
+        }
+    });
+}
+
 /// A component, started with only the environment it is given, and what it
 /// has said so far.
 struct Running {
@@ -466,194 +579,202 @@ fn a_migration_that_fails_once_connected_fails_at_once() {
     assert!(!said.contains("panicked"), "it panicked:\n{said}");
 }
 
-/// A sole writer of `component`, told the record, started as its binary
-/// starts it ([`meridian_member::member::Holding::epoch`]) on a database its
-/// migrate has not stamped yet; `stamp`, the migrate's last step, arriving
-/// a moment later. Whether it had adopted before the stamp, and the epoch
-/// it writes under.
-fn started_before_the_stamp(
-    component: &'static str,
-    stamped: impl FnMut() -> Result<bool, String> + Send,
-    adopt: impl FnOnce() -> Result<u64, String> + Send,
-    stamp: impl FnOnce(),
-) -> (bool, u64) {
-    std::thread::scope(|scope| {
-        let starting = scope.spawn(move || {
-            // Never told to stop.
-            let (_never, told) = tokio::sync::watch::channel(false);
-            meridian_member::member::Holding::sole(component, true).epoch(
-                &told,
-                stamped,
-                adopt,
-                || Ok(()),
-                |_| Err("a sole member takes nothing over".to_string()),
-            )
-        });
-        std::thread::sleep(Duration::from_millis(700));
-        let adopted_before = starting.is_finished();
-        stamp();
-        let epoch = starting
-            .join()
-            .unwrap()
-            .expect("it adopts once its heads are stamped")
-            .expect("it was not told to stop");
-        (adopted_before, epoch)
-    })
+/// PR CI 51298530781's ha upgrade: the second upgrade's roll stopped the
+/// database's primary as the conductor's migrate container, its schema
+/// applied and its grant made, opened the session its seed of the ownership
+/// record reads its heads on. That connect had one attempt -- "the connect
+/// to the record: db error" -- and the Job, which runs with no retries,
+/// failed. The real binary's `migrate`, its store's database refusing the
+/// first session after its schema is applied and the third as one shutting
+/// down does (57P03): the seed is waited for and made again, as the
+/// migration and its grant are, the refusal said with the server's words
+/// and its SQLSTATE, and the seat is seeded and the heads stamped.
+#[test]
+fn a_migrations_seed_whose_database_is_shutting_down_waits_for_it_and_seeds() {
+    let schema = scratch_schema("seed_cut");
+    let direct = url_for(schema.name(), None);
+    let database = free_port();
+    let through = url_for(schema.name(), Some(&format!("127.0.0.1:{database}")));
+
+    // Whether the schema is applied, asked beside the migration, never
+    // through the forwarder.
+    let applied = meridian_config::PostgresStore::connect(&direct, 1).expect("connects");
+    let after = AtomicU64::new(0);
+    forward_unless(database, database_address(), move || {
+        if applied.verify().is_err() {
+            return false;
+        }
+        matches!(after.fetch_add(1, Ordering::SeqCst), 0 | 2)
+    });
+
+    let mut migration = Running::start_with(
+        &crate::binary("meridian-conductor"),
+        &["migrate"],
+        &[
+            ("MERIDIAN_CONFIG_DATABASE_URL", through),
+            (meridian_member::record::URL_VAR, direct.clone()),
+        ],
+    );
+    let exited = migration.exited(Duration::from_secs(90));
+    let said = migration.said();
+    assert!(
+        exited.success(),
+        "a seed whose database was shutting down failed the migration ({exited}):\n{said}"
+    );
+    assert!(!said.contains("panicked"), "it panicked:\n{said}");
+    assert!(
+        said.contains("the database system is shutting down") && said.contains("[sqlstate 57P03]"),
+        "it did not say why it waited, in the server's words and its SQLSTATE:\n{said}"
+    );
+    assert!(
+        said.contains("the ownership record's seed was cut off by its database restarting"),
+        "a session refused after the wait's answer was not made again:\n{said}"
+    );
+    let mut record = postgres::Client::connect(&direct, postgres::NoTls).unwrap();
+    let passed: bool = record
+        .query_one(
+            "SELECT count(*) = 1 FROM ownership_change WHERE what = 'seed:conductor'",
+            &[],
+        )
+        .map(|row| row.get(0))
+        .unwrap_or(false);
+    let (holder, _, generation) = seat_held(&mut record, "conductor");
+    assert!(
+        passed && holder.is_none(),
+        "the conductor's seed has not passed once, its seat seeded and untaken:\n{said}"
+    );
+    let head = meridian_config::postgres::CHANGES
+        .head_token(&mut record)
+        .unwrap();
+    assert!(
+        head.generation == generation
+            && said.contains("the heads at no generation are stamped with the record's"),
+        "its heads are not stamped with the record's generation {generation}:\n{said}"
+    );
 }
 
-/// debug-245-r7 (PR CI 49184770063, the oidc arm): the conductor, a sole
-/// member told the record, started between its migrate's seed and its
-/// stamp. It adopted its head's token at generation 0, the stamp moved the
-/// head to the record's generation under it, and its next write -- the
-/// administrator the wizard named -- was refused as fenced by its own head.
-/// It waits for the stamp as it waits for its schema, and commits.
+/// A seed of the book cut after its read of the heads reads them again.
+/// The real binary's `migrate`, its heads at epoch 5: the record's session
+/// is ended at the seed's first call, and the heads are raised to 6
+/// meanwhile, as a writer of the release before raises itself when the
+/// primary is handed on -- the handover that cuts the seed. Made again
+/// from what it had read, the seed left the seat and the record's sequence
+/// at 5, an epoch below a live head's, and its pass stood on that.
 #[test]
-fn a_writer_started_before_its_migrations_stamp_adopts_after_it_and_commits() {
-    use meridian_config::Store as _;
-    meridian_changes::set_clock(Arc::new(meridian_clock::SystemClock));
-    let schema = scratch_schema("stamp_config");
+fn a_book_seed_cut_after_its_read_reads_the_heads_again() {
+    let record = scratch_schema("seed_again_record");
+    let record_direct = url_for(record.name(), None);
+    meridian_config::PostgresStore::connect(&record_direct, 1)
+        .and_then(|store| store.migrate(&meridian_clock::SystemClock))
+        .expect("could not migrate the record");
+    let schema = scratch_schema("seed_again_bor");
     let url = url_for(schema.name(), None);
-    let store = meridian_config::PostgresStore::connect(&url, 2).expect("connects");
-    store
-        .migrate(&meridian_clock::SystemClock)
-        .expect("could not migrate");
-    // The migrate's seed, which the stamp follows.
-    let mut record = postgres::Client::connect(&url, postgres::NoTls).unwrap();
-    let seat = meridian_changes::seat::Seat {
-        store: "conductor".into(),
-        writer_group: 0,
-        writer_groups: 1,
-    };
-    let from = meridian_config::postgres::CHANGES
-        .seed_epoch(&mut record)
-        .unwrap();
-    meridian_changes::seat::seed(&mut record, &seat, from).unwrap();
-    let generation = meridian_changes::seat::now(&mut record, &seat)
+    let binary = crate::binary("meridian-bor");
+    let store_var = meridian_changes::databases::url_var("bor", 0);
+    let mut applied = Running::start_with(&binary, &["migrate"], &[(&store_var, url.clone())]);
+    let exited = applied.exited(Duration::from_secs(120));
+    assert!(
+        exited.success(),
+        "the book's schema was not applied ({exited}):\n{}",
+        applied.said()
+    );
+    postgres::Client::connect(&url, postgres::NoTls)
         .unwrap()
-        .generation;
-    assert!(generation > 0, "the record's generation");
+        .batch_execute("UPDATE book_partition_head SET epoch = 5")
+        .unwrap();
 
-    let (adopted_before, _) = started_before_the_stamp(
-        "conductor",
-        || store.stamped().map_err(|failed| failed.to_string()),
-        || store.adopt().map_err(|failed| failed.to_string()),
-        || {
-            meridian_config::postgres::CHANGES
-                .stamp_generation(&mut record, generation)
+    let through = free_port();
+    let raised = url.clone();
+    forward_cut_at(
+        through,
+        database_address(),
+        "ownership_seed_seat",
+        move || {
+            postgres::Client::connect(&raised, postgres::NoTls)
+                .unwrap()
+                .batch_execute("UPDATE book_partition_head SET epoch = 6")
                 .unwrap();
         },
     );
-    store
-        .put_account(&meridian_domain::v1::AccountRecord {
-            account_id: "ACC-STAMP".into(),
-            name: "ACC-STAMP".into(),
-            state: meridian_domain::v1::AccountState::Open as i32,
-            created_at_ns: 7,
-            ..Default::default()
-        })
-        .expect("its commit after the stamp is refused by its own head");
+    let mut migration = Running::start_with(
+        &binary,
+        &["migrate"],
+        &[
+            (&store_var, url.clone()),
+            (
+                meridian_member::record::URL_VAR,
+                url_for(record.name(), Some(&format!("127.0.0.1:{through}"))),
+            ),
+        ],
+    );
+    let exited = migration.exited(Duration::from_secs(120));
+    let said = migration.said();
     assert!(
-        !adopted_before,
-        "it adopted its epoch before its heads were stamped"
+        exited.success(),
+        "a seed cut after its read failed the migration ({exited}):\n{said}"
+    );
+    assert!(
+        said.contains("the ownership record's seed was cut off by its database restarting"),
+        "the seed was not cut and made again:\n{said}"
+    );
+    let mut record = postgres::Client::connect(&record_direct, postgres::NoTls).unwrap();
+    let (_, seat, _) = seat_held(&mut record, "bor");
+    let sequence: i64 = record
+        .query_one("SELECT last_value FROM ownership_epoch", &[])
+        .unwrap()
+        .get(0);
+    assert!(
+        seat == 6 && sequence >= 6,
+        "the seat is at {seat} and the sequence at {sequence}, below the heads' 6: the seed \
+         made again was made from the read before the cut:\n{said}"
     );
 }
 
-/// debug-245-r7 (the tolerant failover arm): the lake's writer of a group
-/// past the first, a sole member told the record, started on a database
-/// its migrate had not stamped. With several groups it raises by itself at
-/// the greatest generation its rows hold, 0 before the stamp; the stamp
-/// then moved its group's row to the record's generation, and its next
-/// batch on a new range was refused as fenced. It raises only once the
-/// control head is stamped, and its batch commits.
+/// A seed's wait covers its store's database and the record's, and a login
+/// one of them refuses names which, with its SQLSTATE: where one role
+/// serves both, "the server refused the login" told nobody which URL to
+/// correct. The store's database here answers; the record's refuses.
 #[test]
-fn a_lake_writer_of_a_second_group_raises_by_itself_only_after_the_stamp_and_commits() {
-    use meridian_lake::store::Store as _;
-    meridian_changes::set_clock(Arc::new(meridian_clock::SystemClock));
-    let schema = scratch_schema("stamp_lake");
-    let url = url_for(schema.name(), None);
-    let writer = meridian_lake::PostgresStore::connect(&url, 2)
-        .expect("connects")
-        .with_groups(meridian_changes::groups::Groups::new(1, 2).unwrap());
-    writer
-        .migrate(&meridian_clock::SystemClock)
-        .expect("could not migrate");
-
-    let (adopted_before, epoch) = started_before_the_stamp(
-        "lake",
-        || writer.stamped().map_err(|failed| failed.to_string()),
-        || writer.adopt().map_err(|failed| failed.to_string()),
-        || {
-            writer.stamp_generation(3).unwrap();
-        },
+fn a_seeds_wait_names_the_database_that_refused_its_login() {
+    let schema = scratch_schema("seed_refused");
+    let answers = url_for(schema.name(), None);
+    let port = meridian_member::reach::fakes::refusing(
+        "28P01",
+        "password authentication failed for user \"meridian_app\"",
     );
-    let dataset = (0..)
-        .map(|n| format!("coinbase-1:stamp-{}-{n}", schema.name()))
-        .find(|dataset| meridian_changes::groups::owner(dataset, 2) == 1)
-        .unwrap();
-    writer
-        .record(
-            &dataset,
-            vec![meridian_lake::row::Observation::Price(Box::new(
-                meridian_domain::v1::Price {
-                    meta: Some(meridian_domain::v1::ObservationMeta {
-                        row_key: "a".into(),
-                        subjects: vec![meridian_domain::v1::SubjectRef {
-                            entity_id: "LCL-BTC".into(),
-                            ..Default::default()
-                        }],
-                        source: Some(meridian_domain::v1::Source {
-                            instance_id: "coinbase-1".into(),
-                            dataset: dataset.clone(),
-                            ..Default::default()
-                        }),
-                        valid_from_ns: 100,
-                        valid_until_ns: 200,
-                        business_date: "2026-10-01".into(),
-                        ..Default::default()
-                    }),
-                    kind: 1,
-                    price: Some(meridian_domain::v1::Money {
-                        amount: Some(meridian_pb::v1::Decimal {
-                            high: 0,
-                            low: 1,
-                            scale: 0,
-                        }),
-                        currency_code: "USD".into(),
-                        instrument_id: "LCL-USD".into(),
-                    }),
-                    basis: 1,
-                    ..Default::default()
-                },
-            ))],
-            10,
-        )
-        .expect("its batch after the stamp is refused by its own group's row");
+    let refuses = format!("postgres://meridian_app:wrong@127.0.0.1:{port}/m?sslmode=disable");
+    let began = Instant::now();
+    let done: Result<(), String> = meridian_member::seed_once_it_answers(
+        "the databases of bor's seed",
+        &[
+            ("bor's database", answers.as_str()),
+            ("the ownership record's database", refuses.as_str()),
+        ],
+        || panic!("a seed was made on a login the server refuses"),
+    );
+    let failed = done.expect_err("a login refused was seeded");
     assert!(
-        !adopted_before,
-        "it raised by itself before its rows were stamped"
+        failed.starts_with("the ownership record's database refused the login: ")
+            && failed.contains("password authentication failed")
+            && failed.ends_with("[sqlstate 28P01]"),
+        "it does not name the record's database and the SQLSTATE: {failed}"
     );
-    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
-    let row = admin
-        .query_one(
-            "SELECT generation, epoch FROM lake_writer_group WHERE writer_group = 1",
-            &[],
-        )
-        .unwrap();
-    assert_eq!(
-        (row.get::<_, i32>(0), row.get::<_, i64>(1)),
-        (3, epoch as i64),
-        "its group's row is at the token it raised to, the stamp's generation"
+    assert!(
+        began.elapsed() < Duration::from_secs(30),
+        "a login refused was waited on for {:?}",
+        began.elapsed()
     );
 }
 
-/// The upgrade's shape (debug-245-r7, inferred there; the CTO's condition
-/// 4): a database a release before the generation left, its schema now at
-/// head, its login there all along, its heads at a live epoch and
-/// generation 0, and the migrate's stamp late. The real binary, told the
-/// record, waits and says what for; it adopts nothing and is not ready
-/// until the stamp, and serves after it.
+/// DL 2026-12-21, condition 4 (the CTO's reds 1, 2 and 8): a store with no
+/// lease told the record and no floor -- the tolerant profile's -- on a
+/// control database the record names no raise for. The real binary waits
+/// in place, not ready, saying who raises; it takes nothing and adopts
+/// nothing. The conductor's raise lands (the record names the identity),
+/// and it takes its seat in place, no restart, and serves. Before, it
+/// adopted once its heads were stamped, taking no seat.
 #[test]
-fn a_store_told_the_record_waits_for_its_migrations_stamp_and_serves_after() {
+fn a_store_with_no_lease_waits_in_place_for_the_raise_takes_its_seat_and_serves() {
     let record_schema = scratch_schema("stamp_record");
     let record_url = url_for(record_schema.name(), None);
     meridian_config::PostgresStore::connect(&record_url, 1)
@@ -678,6 +799,7 @@ fn a_store_told_the_record_waits_for_its_migrations_stamp_and_serves_after() {
     };
     meridian_changes::seat::seed(&mut record, &seat, changes.seed_epoch(&mut heads).unwrap())
         .unwrap();
+    meridian_changes::seat::pass_seed(&mut record, "street").unwrap();
     let generation = meridian_changes::seat::now(&mut record, &seat)
         .unwrap()
         .generation;
@@ -696,14 +818,21 @@ fn a_store_told_the_record_waits_for_its_migrations_stamp_and_serves_after() {
         ],
     );
     street.until_said(
-        "waiting for the ownership record's generation on street's heads",
+        "waiting for street's seat in the ownership record",
         Duration::from_secs(30),
     );
     std::thread::sleep(Duration::from_secs(5));
     assert!(street.running(), "it exited:\n{}", street.said());
     assert!(
+        street
+            .said()
+            .contains("the member told the floor (the conductor) raises for it"),
+        "its wait names who raises:\n{}",
+        street.said()
+    );
+    assert!(
         !street.said().contains("writes under its epoch"),
-        "it adopted its epoch before its heads were stamped:\n{}",
+        "it wrote before the record named a raise for its control database:\n{}",
         street.said()
     );
     assert!(
@@ -713,7 +842,8 @@ fn a_store_told_the_record_waits_for_its_migrations_stamp_and_serves_after() {
     );
 
     // The migrate's stamp, arriving.
-    assert_eq!(changes.stamp_generation(&mut heads, generation).unwrap(), 2);
+    // The conductor's raise, landed: the record names the identity.
+    meridian_changes::scratch::answered_here(&mut record);
     street.until_said(
         "the street store writes under its epoch",
         Duration::from_secs(30),
@@ -722,9 +852,21 @@ fn a_store_told_the_record_waits_for_its_migrations_stamp_and_serves_after() {
     assert!(
         street
             .said()
-            .contains("the ownership record's generation on street's heads is there"),
+            .contains("street's seat in the ownership record is there"),
         "it never said its wait was over:\n{}",
         street.said()
+    );
+    let (holder, epoch, generation_held) = seat_held(&mut record, "street");
+    assert!(
+        holder.is_some_and(|holder| holder.contains('_')),
+        "taken by this process at its start"
+    );
+    assert_eq!(generation_held, generation, "at the record's generation");
+    let head = changes.head_token(&mut heads).unwrap();
+    assert_eq!(
+        (head.generation, head.epoch),
+        (generation, u64::try_from(epoch).unwrap()),
+        "its heads raised to the seat's token"
     );
     street.stopped();
 }
@@ -876,7 +1018,7 @@ impl Unstamped {
 /// stamp: it exits cleanly within 5 s, having adopted nothing.
 fn stops_while_it_waits_for_its_stamp(mut waiting: Running, component: &str) {
     waiting.until_said(
-        &format!("waiting for the ownership record's generation on {component}'s heads"),
+        &format!("waiting for {component}'s seat in the ownership record"),
         Duration::from_secs(60),
     );
     let pid = waiting.child.id() as libc::pid_t;
@@ -887,7 +1029,7 @@ fn stops_while_it_waits_for_its_stamp(mut waiting: Running, component: &str) {
     assert!(!said.contains("panicked"), "it panicked:\n{said}");
     assert!(
         exited.success(),
-        "told to stop while it waited for its stamp, it exited {exited}:\n{said}"
+        "told to stop while it waited for its seat, it exited {exited}:\n{said}"
     );
     assert!(
         !said.contains("writes under its epoch"),
@@ -895,13 +1037,14 @@ fn stops_while_it_waits_for_its_stamp(mut waiting: Running, component: &str) {
     );
 }
 
-/// review-245-r6 F1: a sole writer waiting for its migrate's stamp holds
+/// review-245-r6 F1: a writer with no lease waiting for its seat holds
 /// nothing, and told to stop stops at once (ruled 2026-11-15 for a
 /// standby). The lake's and the book's listened for the signal and never
-/// looked while they waited: Kubernetes killed them 30 s later, and a
-/// stamp landing meanwhile let a member already told to stop raise by
-/// itself and fence its replacement. The lake's writer of group 1, which
-/// raises by itself once stamped: stopped, then stamped, no takeover.
+/// looked while they waited: Kubernetes killed them 30 s later, and a seed
+/// landing meanwhile let a member already told to stop take over and
+/// fence its replacement. The lake's writer of group 1, its seat not yet
+/// seeded (DL 2026-12-21, condition 4: it waits in place): stopped, then
+/// seeded and stamped, no takeover.
 #[test]
 fn a_lake_writer_told_to_stop_while_it_waits_for_its_stamp_stops_and_raises_nothing() {
     let lake = Unstamped::two_databases("lake");
@@ -960,49 +1103,17 @@ fn a_street_store_told_to_stop_while_it_waits_for_its_stamp_stops_and_adopts_not
     assert_eq!(epochs, vec![7, 7], "a store told to stop raised its heads");
 }
 
-/// review-245-r6 F2: the binary's own wiring of the look, which the
-/// store-level reds never reached -- the record's name read from its
-/// environment, and every database asked, not its own alone. `store`'s
-/// writer of group 0 of 2 over two databases: with database 0 stamped,
-/// its own, and database 1 not, it still waits and adopts nothing; with
-/// both, it writes under its epoch.
-fn waits_for_every_databases_stamp(store: &'static str, writes: &str) {
-    let spread = Unstamped::two_databases(store);
-    let mut writer = spread.started(0);
-    let waiting = format!("waiting for the ownership record's generation on {store}'s heads");
-    writer.until_said(&waiting, Duration::from_secs(60));
-    spread.stamp(0);
-    // Past its next looks, every 2 s.
-    std::thread::sleep(Duration::from_secs(6));
-    assert!(writer.running(), "it exited:\n{}", writer.said());
-    assert!(
-        !writer.said().contains(writes),
-        "it adopted its epoch with database 1 not stamped:\n{}",
-        writer.said()
-    );
-    assert_eq!(
-        spread.takeovers(),
-        0,
-        "it raised by itself with database 1 not stamped"
-    );
-    spread.stamp(1);
-    writer.until_said(writes, Duration::from_secs(30));
-    assert!(
-        writer.said().contains(&format!(
-            "the ownership record's generation on {store}'s heads is there"
-        )),
-        "it never said its wait was over:\n{}",
-        writer.said()
-    );
-    writer.stopped();
-}
-
-#[test]
-fn a_lake_writer_over_two_databases_waits_for_the_stamp_of_each() {
-    waits_for_every_databases_stamp("lake", "the lake writes under its epoch");
-}
-
-#[test]
-fn a_book_writer_over_two_databases_waits_for_the_stamp_of_each() {
-    waits_for_every_databases_stamp("bor", "the book writes under its epoch");
+/// `store`'s seat 0 in the record reached by `client`: its holder, its
+/// epoch, and the record's generation.
+fn seat_held(client: &mut postgres::Client, store: &str) -> (Option<String>, i64, u32) {
+    let row = client
+        .query_one(
+            "SELECT s.holder, s.epoch, g.generation
+               FROM ownership_seat s, ownership_generation g
+              WHERE s.store = $1 AND s.writer_group = 0",
+            &[&store],
+        )
+        .unwrap();
+    let generation: i32 = row.get(2);
+    (row.get(0), row.get(1), u32::try_from(generation).unwrap())
 }

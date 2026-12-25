@@ -326,6 +326,7 @@ mod tests {
             why: why.into(),
             at_ns: 7,
             token: None,
+            items: Vec::new(),
         }
     }
 

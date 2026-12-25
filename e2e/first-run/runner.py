@@ -337,8 +337,10 @@ def main():
     restarted = ["first-run-conductor", "first-run-dashboard"]
     s.check(all(state["deployments"].get(name, {}).get("restarted") for name in restarted),
             f"the named deployments were restarted: {restarted}")
-    s.check("first-run" in state["deleted"],
-            "and the Job deleted its own binding, so nothing keeps its rights")
+    # In that order: with its own gone, a cluster refuses it the other.
+    s.check(state["deleted"] == ["first-run-former", "first-run"],
+            f"and the Job deleted the binding by its former name, which an older chart may have left, then its own, "
+            f"so nothing keeps its rights: {state['deleted']}")
     s.check(state["refused"] == [],
             f"it asked for nothing else: {state['refused']}")
 

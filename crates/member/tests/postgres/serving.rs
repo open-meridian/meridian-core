@@ -360,3 +360,176 @@ fn each_components_login_is_tried_with_the_serving_password_and_its_membership()
         None
     );
 }
+
+/// Review rows PR 1 R4 F4 (M2 2.5: "v32 members come up and stand by"): a
+/// take refused for what time settles -- the record holding no shape for
+/// the store yet, or its seed not passed -- is typed not yet, apart from a
+/// final refusal such as a count not the record's. A writer that took its
+/// lease gives it back and stands by again on it, and never ends its
+/// process. Before, both were refusals like any other, and the leased
+/// writer gave its lease back and ended: CrashLoopBackOff through the
+/// migrate.
+#[test]
+fn a_take_refused_for_what_time_settles_is_not_yet_and_a_final_one_is_not() {
+    let url = super::floor::record_at("not_yet");
+    let take = |groups: u32| {
+        super::floor::as_a_member(|| {
+            meridian_member::record::Seats::through(
+                meridian_changes::seat::Seat {
+                    store: "street".into(),
+                    writer_group: 0,
+                    writer_groups: groups,
+                },
+                {
+                    let at = url.to_string();
+                    move || {
+                        postgres::Client::connect(&at, postgres::NoTls).map_err(|e| e.to_string())
+                    }
+                },
+                meridian_member::floor::Look::waiting(),
+            )
+            .take("street-0_1", "a start")
+        })
+        .expect_err("refused")
+    };
+    let no_shape = format!("{:?}", take(1));
+    assert!(no_shape.starts_with("NotYet("), "no shape yet: {no_shape}");
+    let mut record = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let seat = meridian_changes::seat::Seat {
+        store: "street".into(),
+        writer_group: 0,
+        writer_groups: 1,
+    };
+    meridian_changes::seat::seed(&mut record, &seat, 0).unwrap();
+    let not_passed = format!("{:?}", take(1));
+    assert!(
+        not_passed.starts_with("NotYet("),
+        "seed not passed: {not_passed}"
+    );
+    meridian_changes::seat::pass_seed(&mut record, "street").unwrap();
+    let another_count = format!("{:?}", take(2));
+    assert!(
+        another_count.starts_with("Refused(") && another_count.contains("not the owner"),
+        "a count not the record's is final: {another_count}"
+    );
+}
+
+/// Review rows PR 1 R4 F6 (a) (M2 I5 as ruled 2026-12-20): the seed
+/// raising the seat's epoch, its holder kept, between a starting writer's
+/// read and its compare-and-set is no other's take: decided from the seat's
+/// change row, a seed's. The writer waits and takes its seat. Before, the
+/// higher epoch under a holder not its own was "another took it", and the
+/// writer stopped.
+#[test]
+fn a_seed_raised_between_a_writers_read_and_its_take_is_waited_out_never_another_took_it() {
+    super::floor::deposed_at_its_start_stops_and_never_takes_the_seat_again(
+        "seeded_compare",
+        super::floor::TookMeanwhile::SeededBeforeTheCompare,
+    );
+}
+
+/// Review rows PR 1 R4 F6 (b): a writer whose take was refused and whose
+/// read of the seat after it failed does not take from a holder other than
+/// the one it first read, until its next start: another took it meanwhile.
+/// Before, the refusal was waited on as one not settled, and the next try
+/// took the seat from the other.
+#[test]
+fn a_writer_whose_read_after_a_refused_take_failed_never_takes_from_another_holder() {
+    super::floor::deposed_at_its_start_stops_and_never_takes_the_seat_again(
+        "deposed_unread",
+        super::floor::TookMeanwhile::BeforeTheCompareUnread,
+    );
+}
+
+/// The CTO's ruling of 2026-12-24 on PR 254, R4, test 5 (M2 4.1 step 4: a
+/// member deposed by another's compare-and-set does not take that seat
+/// again "under the same Lease grant"): a new Lease grant forgets the seat
+/// as a take under the last one read it. A member's take is refused,
+/// another having taken the seat between its read and its compare-and-set,
+/// and its read of the seat after fails: under that grant it takes from no
+/// other holder, as before (R4 F6 b). Its Lease given back and granted
+/// anew, it takes the seat. Before, what the lost take read was kept until
+/// the process ended, and its next rightful take, perhaps hours later, was
+/// answered "another took it" and ended the process.
+#[test]
+fn a_new_lease_grant_forgets_the_seat_a_lost_take_read() {
+    use meridian_changes::seat::{NotTaken, Seat};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let url = super::floor::record_at("grant_anew");
+    super::floor::seeded(&url, "street", 1);
+    let seat = Seat {
+        store: "street".into(),
+        writer_group: 0,
+        writer_groups: 1,
+    };
+    let mut setup = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let schema: String = setup
+        .query_one("SELECT current_schema()", &[])
+        .unwrap()
+        .get(0);
+    let lost = format!("{schema}_lost");
+    let _dropped = super::floor::DroppedAfter((*url).to_string(), lost.clone());
+    // On the member's first session: its first read of the seat is
+    // followed by another member's take, and its second is lost.
+    let once = "coalesce(current_setting('meridian.planted', true), '') = ''";
+    setup
+        .batch_execute(&format!(
+            "CREATE SCHEMA {lost};
+             CREATE FUNCTION {lost}.ownership_seat_now(s text, g integer,
+                 OUT holder text, OUT epoch bigint, OUT generation integer,
+                 OUT writer_groups integer)
+             LANGUAGE plpgsql AS $$
+             BEGIN
+                 IF NOT {once} THEN
+                     RAISE EXCEPTION 'the read after the refusal is lost';
+                 END IF;
+                 SELECT n.holder, n.epoch, n.generation, n.writer_groups
+                   INTO holder, epoch, generation, writer_groups
+                   FROM {schema}.ownership_seat_now(s, g) n;
+                 PERFORM set_config('meridian.planted', '1', false);
+                 PERFORM {schema}.ownership_take_seat(s, g, writer_groups, holder, epoch,
+                                                       'street-0_2', 'another start');
+             END $$;"
+        ))
+        .unwrap();
+    let (sessions, at) = (AtomicU64::new(0), url.to_string());
+    let seats = meridian_member::record::Seats::through(
+        seat,
+        move || {
+            let mut client =
+                postgres::Client::connect(&at, postgres::NoTls).map_err(|e| e.to_string())?;
+            if sessions.fetch_add(1, Ordering::SeqCst) == 0 {
+                client
+                    .batch_execute(&format!("SET search_path = {lost}, {schema}"))
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(client)
+        },
+        meridian_member::floor::Look::waiting(),
+    );
+    let why = "the writer's lease lapsed";
+    let lost_take = seats.take("street-0_1", why);
+    assert!(
+        matches!(&lost_take, Err(NotTaken::Refused(said)) if said.contains("not read after")),
+        "refused, and the seat not read after: {lost_take:?}"
+    );
+    let same_grant = seats.take("street-0_1", why);
+    assert!(
+        matches!(same_grant, Err(NotTaken::AnotherTook(_))),
+        "under the same grant it takes from no other holder: {same_grant:?}"
+    );
+    seats.granted_anew();
+    let anew = seats.take("street-0_1", why);
+    assert!(
+        anew.is_ok(),
+        "a new Lease grant: the seat is this member's to take: {anew:?}"
+    );
+    let holder: Option<String> = setup
+        .query_one(
+            "SELECT holder FROM ownership_seat WHERE store = 'street' AND writer_group = 0",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(holder.as_deref(), Some("street-0_1"));
+}

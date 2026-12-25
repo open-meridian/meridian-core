@@ -177,13 +177,23 @@ async fn mode(
 
 /// Alive, and whether the records are fresh enough to serve. A load balancer
 /// takes a stale dashboard out rather than sending people to a refusal.
+/// Where the store's announcements of access changes are not heard, it
+/// still serves -- the 30-second read holds the records fresh -- and says
+/// why, where whoever watches deployments looks.
 async fn healthz(State(app): State<Arc<App>>) -> Response {
+    let unheard = app
+        .records
+        .unheard()
+        .map(|why| format!("{why}\n"))
+        .unwrap_or_default();
     match app.records.current(app.clock.now_ns()) {
         // Said in health too, where whoever watches deployments looks.
-        Ok(_) if crate::html::is_development() => {
-            (StatusCode::OK, "serving, for development\n").into_response()
-        }
-        Ok(_) => (StatusCode::OK, "serving\n").into_response(),
+        Ok(_) if crate::html::is_development() => (
+            StatusCode::OK,
+            format!("serving, for development\n{unheard}"),
+        )
+            .into_response(),
+        Ok(_) => (StatusCode::OK, format!("serving\n{unheard}")).into_response(),
         Err(stale) => (StatusCode::SERVICE_UNAVAILABLE, format!("{stale}\n")).into_response(),
     }
 }

@@ -47,7 +47,15 @@ pub struct Spec {
     /// another source fills again, or working state the record never was.
     /// Named so a test can hold every table to one list or the other.
     pub not_captured: &'static [(&'static str, &'static str)],
+    /// What the store's tail publishes besides the log's page, once for each
+    /// committed transaction, whether or not the log is followed: a small
+    /// event a component that needs no rows hears (the configuration store's
+    /// access announcement, contract 32 row 28). None for a store with none.
+    pub announce: Option<Announce>,
 }
+
+/// Publishes one committed transaction's announcement on the bus.
+pub type Announce = fn(&meridian_bus::Bus, &Change);
 
 impl Spec {
     /// Every partition the log keeps: the store's own, and `control`.
@@ -596,6 +604,7 @@ impl Spec {
             why: crate::timeline::DATABASE_TIMELINE.to_string(),
             at_ns: crate::now_ns(),
             token: None,
+            items: Vec::new(),
         };
         // Where this process's writer holds its seat through the record, a
         // new timeline re-takes it there, under a fresh epoch, before the
@@ -741,6 +750,42 @@ impl Spec {
     }
 }
 
+/// The greatest generation any of `heads` -- a database's head tables,
+/// each with its `generation` -- holds, as a subquery: what a statement
+/// that makes a head row compares the maker's generation with, in itself
+/// (M2 3.3, a head first made; DL 2026-12-18 N1). A head is made only at or
+/// above it; a database with no head row has nothing to compare (M2 10.14).
+pub fn greatest_generation_of(heads: &[&str]) -> String {
+    let each: Vec<String> = heads
+        .iter()
+        .map(|table| format!("SELECT generation FROM {table}"))
+        .collect();
+    format!(
+        "(SELECT coalesce(max(generation), 0) FROM ({}) AS heads)",
+        each.join(" UNION ALL ")
+    )
+}
+
+/// A head not made under `mine` because `heads` hold a later generation
+/// ([`greatest_generation_of`]): refused as fenced, that generation carried
+/// and the epoch absent, as a stamped head refuses (M2 3.3).
+pub fn made_below(
+    tx: &mut postgres::Transaction<'_>,
+    heads: &[&str],
+    mine: crate::token::Token,
+) -> std::result::Result<crate::Fenced, postgres::Error> {
+    let greatest: i32 = tx
+        .query_one(&format!("SELECT {}", greatest_generation_of(heads)), &[])?
+        .get(0);
+    Ok(crate::Fenced {
+        mine,
+        head: crate::token::Token {
+            generation: u32::try_from(greatest).unwrap_or_default(),
+            epoch: 0,
+        },
+    })
+}
+
 /// A token as a head row stores it, either part read below 0 as absent.
 pub fn stored(generation: i32, epoch: i64) -> crate::token::Token {
     crate::token::Token {
@@ -874,12 +919,14 @@ impl Spec {
     /// partition's sequences, and a log small enough that Postgres would
     /// scan it whole once analysed (a few pages) otherwise reads every page
     /// to answer one -- so a page damaged anywhere in it failed every read,
-    /// the `control` partition's too, which holds no rows here and is what a
-    /// member's probe and followers ask (the tolerant bit-rot class: failover-
-    /// repeat 42977259116, the configuration store's log, its first page
-    /// flipped, refused the probe's read of `control` with "invalid page in
-    /// block 0" until the class gave up). A damaged page still fails the
-    /// reads that reach its rows, and the scrub records it.
+    /// of either partition (the tolerant bit-rot class: failover-repeat
+    /// 42977259116, the configuration store's log, its first page flipped,
+    /// refused the probe's read of `control` with "invalid page in block 0"
+    /// until the class gave up). `control` holds rows too, a takeover's
+    /// among them ([`Spec::log_control`]), so a read past the head, which a
+    /// member's probe asks, is answered from the head row and reads none of
+    /// the log. A damaged page still fails the reads that reach its rows,
+    /// and the scrub records it.
     pub fn read(
         &self,
         client: &mut postgres::Client,
@@ -919,6 +966,17 @@ impl Spec {
         let epoch = head_row.get::<_, i64>(1) as u64;
         let own_origin: String = head_row.get(2);
         let kept_from = head_row.get::<_, i64>(3) as u64;
+        // Past the head no change can follow: the head row answers alone,
+        // whatever state the log's own pages are in.
+        if after > head {
+            return Ok(ReadChangesReply {
+                changes: Vec::new(),
+                head,
+                lowest_kept: if head >= kept_from { kept_from } else { 0 },
+                epoch,
+                after_sequence: 0,
+            });
+        }
 
         let lowest: Option<i64> = client
             .query_one(
@@ -1062,8 +1120,9 @@ fn json_string(text: &str) -> String {
 
 /// The tail of a captured log: each change published on its partition's
 /// tail after it commits, at most once, from a connection that listens for
-/// the store's commits (`{prefix}_changes`) and reads what is new. It starts
-/// at the head: a member that wants what came before reads it.
+/// the store's commits (`{prefix}_changes`) and reads what is new, and its
+/// store's announcement of each ([`Spec::announce`]). It starts at the head:
+/// a member that wants what came before reads it.
 pub struct Tail;
 
 impl Tail {
@@ -1091,7 +1150,7 @@ impl Tail {
 
     fn run(url: &str, spec: &Spec, bus: &meridian_bus::Bus, domain: &str) -> Result<(), String> {
         use postgres::fallible_iterator::FallibleIterator;
-        let config: postgres::Config = url.parse().map_err(|e: postgres::Error| e.to_string())?;
+        let config = tail_config(url).map_err(|e| e.to_string())?;
         let (config, tls) = crate::tls::secured(config, crate::tls::names_ssl_mode(url))
             .map_err(|e| e.to_string())?;
         let mut client = config.connect(tls).map_err(|e| e.to_string())?;
@@ -1124,6 +1183,9 @@ impl Tail {
                 // rows share its sequence), so each is its own page.
                 for change in &page.changes {
                     crate::publish(bus, domain, after, std::slice::from_ref(change));
+                    if let Some(announce) = spec.announce {
+                        announce(bus, change);
+                    }
                     after = change.sequence;
                 }
                 if page.changes.is_empty() || after >= page.head {
@@ -1132,6 +1194,17 @@ impl Tail {
             }
         }
     }
+}
+
+/// The tail's connection: the URL's, with the bounds every store's
+/// connection takes ([`crate::DATABASE_GIVE_UP`]), so a primary lost with no
+/// reset is given up within them and the tail starts again on the promoted
+/// one, rather than waiting on the old for the kernel's retransmissions. The
+/// timeouts alone: it keeps the URL's own login, as it always has.
+fn tail_config(url: &str) -> Result<postgres::Config, postgres::Error> {
+    let mut config: postgres::Config = url.parse()?;
+    crate::gives_up(&mut config);
+    Ok(config)
 }
 
 /// A partition's state as its rows: each table's rows by primary key, as
@@ -1320,6 +1393,9 @@ const BY_KEY: &str = "SET LOCAL enable_seqscan = off";
 
 mod follows;
 
+mod items;
+pub use items::{raise_items_above, stamp_let_go};
+
 /// A stable fingerprint of the install's SQL (FNV-1a, 64 bits): the same
 /// text, the same print, on every build.
 fn fingerprint(text: &str) -> String {
@@ -1396,4 +1472,23 @@ pub fn log_control_bytes(
         &[&at_ns, &kind, &body],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tail_bounds {
+    /// The review of C1 part 3, R3: the tail's connection gives a silent
+    /// database up within the bounds every store's connection takes, not the
+    /// kernel's retransmissions, minutes later.
+    #[test]
+    fn the_tail_gives_a_silent_database_up_as_every_connection_does() {
+        let config = super::tail_config("postgres://meridian@db:5432/meridian").unwrap();
+        assert_eq!(
+            config.get_tcp_user_timeout(),
+            Some(&crate::DATABASE_GIVE_UP)
+        );
+        assert_eq!(config.get_connect_timeout(), Some(&crate::DATABASE_GIVE_UP));
+        assert!(config.get_keepalives());
+        assert_eq!(config.get_keepalives_idle(), crate::DATABASE_GIVE_UP);
+        assert_eq!(config.get_user(), Some("meridian"), "the URL's own login");
+    }
 }

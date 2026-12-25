@@ -16,7 +16,116 @@
 //!
 //! With one database, the default, nothing here changes anything.
 
+use std::collections::BTreeMap;
+
 use crate::groups::Groups;
+
+/// The words a takeover is refused with where one of its databases was not
+/// raised (M2 4.1 step 2, E3, 6.2; T11): `store`'s database `database`,
+/// named, and why, never said to be silent -- it may have answered with a
+/// refusal. Its items are not served by this member.
+pub fn not_raised(store: &str, database: u32, why: &str) -> String {
+    format!(
+        "{store} database {database} was not raised by the takeover, and nothing of it is \
+         served until it is: {why}"
+    )
+}
+
+/// A take's databases that did not answer its raise (M2 4.1 step 2, E3;
+/// T11), kept by a member that serves the others' items: each with why,
+/// and the take to raise it with again. An act refused for one of its
+/// items raises it again ([`Unraised::take`]); once that commits, its items
+/// are served (E4's completion, under the same seat).
+#[derive(Debug, Default)]
+pub struct Unraised {
+    kept: std::sync::Mutex<Option<(crate::TookOver, BTreeMap<u32, String>)>>,
+}
+
+impl Unraised {
+    fn kept(&self) -> std::sync::MutexGuard<'_, Option<(crate::TookOver, BTreeMap<u32, String>)>> {
+        self.kept.lock().unwrap_or_else(|held| held.into_inner())
+    }
+
+    /// Keep `by`'s `silent` databases, each with why ([`not_raised`]'s
+    /// words), replacing what was kept before. Answers each item the record
+    /// names in one of them, with the words an act needing it is refused
+    /// with ([`crate::not_served`]): what each writer holds unserved.
+    pub fn keep(
+        &self,
+        by: &crate::TookOver,
+        silent: BTreeMap<u32, String>,
+    ) -> BTreeMap<String, String> {
+        let unserved = by
+            .items
+            .iter()
+            .filter_map(|held| {
+                let why = silent.get(&held.assigned.database?)?;
+                Some((held.item.clone(), crate::not_served(&held.item, why)))
+            })
+            .collect();
+        *self.kept() = (!silent.is_empty()).then(|| (by.clone(), silent));
+        unserved
+    }
+
+    /// The take and the databases still to raise; none where every one
+    /// answered.
+    pub fn take(&self) -> Option<(crate::TookOver, Vec<u32>)> {
+        self.kept()
+            .as_ref()
+            .map(|(by, silent)| (by.clone(), silent.keys().copied().collect()))
+    }
+
+    /// `database` answered `by`'s raise at last: the items the record names
+    /// there, served from now. None where it was not kept for `by`.
+    pub fn answered(&self, by: &crate::TookOver, database: u32) -> Vec<String> {
+        let mut kept = self.kept();
+        let Some((held, silent)) = kept.as_mut() else {
+            return Vec::new();
+        };
+        if held != by || silent.remove(&database).is_none() {
+            return Vec::new();
+        }
+        let items = held
+            .items
+            .iter()
+            .filter(|item| item.assigned.database == Some(database))
+            .map(|item| item.item.clone())
+            .collect();
+        if silent.is_empty() {
+            *kept = None;
+        }
+        items
+    }
+}
+
+/// `raise` run in each of `databases` at once, one thread each, and each
+/// one's answer in the order given (M2 4.1 step 2: "one transaction per
+/// database, in parallel"): a silent database holds up its own answer, not
+/// the others' raises.
+pub fn in_parallel<T, E, F>(databases: &[u32], raise: F) -> Vec<(u32, Result<T, E>)>
+where
+    T: Send,
+    E: Send,
+    F: Fn(u32) -> Result<T, E> + Sync,
+{
+    std::thread::scope(|scope| {
+        let raise = &raise;
+        let running: Vec<_> = databases
+            .iter()
+            .map(|d| (*d, scope.spawn(move || raise(*d))))
+            .collect();
+        running
+            .into_iter()
+            .map(|(d, raising)| {
+                let answered = match raising.join() {
+                    Ok(answered) => answered,
+                    Err(panicked) => std::panic::resume_unwind(panicked),
+                };
+                (d, answered)
+            })
+            .collect()
+    })
+}
 
 /// The most databases a store takes: never more than its writer groups.
 pub const MOST: u32 = crate::groups::MOST;

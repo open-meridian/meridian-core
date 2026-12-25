@@ -25,7 +25,8 @@ create:
   a shell history or a backup on its way in.
 - **The database is the wizard's.** A fresh install serves a set-up wizard, and
   what you tell it there is written into the cluster by a Job that gives its
-  rights up afterwards. It tests both database roles before it writes anything
+  rights up afterwards; a later rollback, or an upgrade that fails part-way, can
+  leave them bound until the next upgrade or rollback. It tests both database roles before it writes anything
   and names the statement that fixes what it finds.
 
 The wizard asks about the database once, for the whole deployment, and takes
@@ -203,6 +204,12 @@ each still overridable by its own value:
 | `broker.jetstream.replicas` | 0 | 3, the analytics units' work queue and the lake's write-ahead stream |
 | `dashboard.replicaCount` | 1 | 2 |
 | `analytics.coordinator.replicaCount`, `analytics.worker.replicaCount` | 1 | 2 |
+
+A store with no standby stops its one writer before the new one starts, at an
+upgrade and at any other rollout: the store does not serve for one pod start,
+and where the new pod can't become ready it does not serve until it can. With
+a standby (`ha`, or `<store>.standby: 1`) the writer hands its lease to a
+standby as it stops.
 
 Reader members are a value of their own, in either profile:
 `<store>.readers` (lake, bor, instrument; 0 by default) runs that many of the

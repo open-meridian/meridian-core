@@ -81,7 +81,11 @@ fn run() -> Result<(), String> {
     if std::env::args().nth(1).as_deref() == Some("signing-key") {
         let secret = required("MERIDIAN_DASHBOARD_SIGNING_SECRET")?;
         let config_map = required("MERIDIAN_DASHBOARD_KEYS_CONFIG_MAP")?;
-        let binding = required("MERIDIAN_DASHBOARD_KEY_BINDING")?;
+        let grant = meridian_first_run::cluster::Grant {
+            binding: required("MERIDIAN_DASHBOARD_KEY_BINDING")?,
+            revision: required("MERIDIAN_DASHBOARD_KEY_REVISION")?,
+            former: required("MERIDIAN_DASHBOARD_KEY_FORMER_BINDING")?,
+        };
         let cluster = meridian_first_run::cluster::ApiServer::in_cluster(clock())
             .map_err(|failed| failed.0)?;
         let done = tokio::runtime::Builder::new_current_thread()
@@ -92,7 +96,7 @@ fn run() -> Result<(), String> {
                 &cluster,
                 &secret,
                 &config_map,
-                &binding,
+                &grant,
                 now_ns(),
             ))?;
         match done {
@@ -524,7 +528,7 @@ fn run() -> Result<(), String> {
         let custody = Arc::new(Custody::default());
         meridian_dashboard_bin::custody::listen(&bus, Arc::clone(&custody));
         // And what each plugin's sidecar says of it (W4.8, W6.10).
-        let health = Arc::new(meridian_dashboard_bin::health::Health::default());
+        let health = Arc::new(meridian_dashboard_bin::health::Health::since(now_ns()));
         meridian_dashboard_bin::health::listen(&bus, Arc::clone(&health));
 
         let sweeping = Arc::clone(&sessions);

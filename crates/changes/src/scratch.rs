@@ -58,7 +58,9 @@ impl Scratch {
 
     /// Schema `name` made in the database at `url`, holding the ownership
     /// record as the configuration store's migrate makes it: its
-    /// [`OWNERSHIP_RECORD`] migrations applied, in order.
+    /// [`OWNERSHIP_RECORD`] migrations applied, in order. Then
+    /// [`answered_here`]: as a deployment's first raise leaves the record,
+    /// which every seat take compares with.
     pub fn ownership_record(url: &str, name: &str) -> Scratch {
         let record = Scratch::schema(url, name);
         let mut client = postgres::Client::connect(&record, postgres::NoTls)
@@ -68,8 +70,23 @@ impl Scratch {
                 .batch_execute(sql)
                 .unwrap_or_else(|failed| panic!("the record's migration {version}: {failed:?}"));
         }
+        answered_here(&mut client);
         record
     }
+}
+
+/// The record reached by `client` naming its server's identity as the one
+/// its newest 6.4 raise answered, the generation kept: what a deployment's
+/// first raise leaves (`control-first-identity`, M2 6.4; DL 2026-12-21),
+/// without raising the generation a test's tokens are read at. A seat
+/// take on a record that names no identity, or another, is refused
+/// (condition 1); a test of that clears or plants it after this.
+pub fn answered_here(client: &mut postgres::Client) {
+    client
+        .batch_execute(
+            "UPDATE ownership_generation SET last_answered_identity = ownership_database_identity()",
+        )
+        .unwrap_or_else(|failed| panic!("the record's answered identity: {failed:?}"));
 }
 
 /// The configuration store's migrations that make the ownership record, by
@@ -94,6 +111,22 @@ pub const OWNERSHIP_RECORD: &[(i64, &str)] = &[
     (
         39,
         include_str!("../../config/migrations/0039_ownership_seats.sql"),
+    ),
+    (
+        41,
+        include_str!("../../config/migrations/0041_ownership_items_and_accounts.sql"),
+    ),
+    (
+        42,
+        include_str!("../../config/migrations/0042_ownership_item_tokens.sql"),
+    ),
+    (
+        43,
+        include_str!("../../config/migrations/0043_ownership_moves.sql"),
+    ),
+    (
+        44,
+        include_str!("../../config/migrations/0044_ownership_answered_identity.sql"),
     ),
 ];
 

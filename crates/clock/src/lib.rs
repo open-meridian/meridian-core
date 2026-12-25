@@ -23,6 +23,52 @@ pub async fn wait(for_: std::time::Duration) {
     tokio::time::sleep(for_).await;
 }
 
+/// Now on the runtime's timer: a moment to measure what passes from, never
+/// a time of day. A test's paused time moves it.
+pub fn moment() -> tokio::time::Instant {
+    tokio::time::Instant::now()
+}
+
+/// Now on the operating system's steady clock, which a lease's holder is
+/// watched on (the member's `Elector`): what [`moment`] reads, but for a
+/// test's paused time, which does not move it.
+pub fn steady_moment() -> std::time::Instant {
+    std::time::Instant::now()
+}
+
+/// `future`, given up once `for_` has passed since this was called.
+pub fn within<F: std::future::Future>(
+    for_: std::time::Duration,
+    future: F,
+) -> tokio::time::Timeout<F> {
+    tokio::time::timeout(for_, future)
+}
+
+/// `future`, given up at `until`, a [`moment`] its caller shares with it.
+pub fn by<F: std::future::Future>(
+    until: tokio::time::Instant,
+    future: F,
+) -> tokio::time::Timeout<F> {
+    tokio::time::timeout_at(until, future)
+}
+
+/// A turn at once and then one each `period`, for a loop that does
+/// something else between them. A turn missed is taken late, and the next
+/// is a whole `period` after it: never every one missed at once.
+pub fn every(period: std::time::Duration) -> tokio::time::Interval {
+    every_from(moment(), period)
+}
+
+/// [`every`], its first turn at `first`.
+pub fn every_from(
+    first: tokio::time::Instant,
+    period: std::time::Duration,
+) -> tokio::time::Interval {
+    let mut turns = tokio::time::interval_at(first, period);
+    turns.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    turns
+}
+
 /// A request's deadline on the runtime's timer (M5 5.4: the whole rule
 /// inside the caller's deadline, the time left travelling with each
 /// attempt): taken once when the request is first asked, and what is left
@@ -295,6 +341,38 @@ mod tests {
             "stopped, still counting"
         );
         assert_eq!(ReplayClock::new([1]).running_ns(), None);
+    }
+
+    /// The waits and turns are the runtime's timer's, so a test's paused
+    /// time steers them; the steady moment is the operating system's, and
+    /// is not steered.
+    #[tokio::test(start_paused = true)]
+    async fn paused_time_steers_every_wait_and_turn_but_not_the_steady_moment() {
+        use std::time::Duration;
+        const SECOND: Duration = Duration::from_secs(1);
+        let (began, steady) = (moment(), steady_moment());
+        let mut turns = every(SECOND);
+        turns.tick().await;
+        assert_eq!(began.elapsed(), Duration::ZERO, "the first turn at once");
+        // Three turns missed: one late, the next a whole period after it.
+        wait(3 * SECOND + SECOND / 2).await;
+        turns.tick().await;
+        assert_eq!(began.elapsed(), 3 * SECOND + SECOND / 2);
+        turns.tick().await;
+        assert_eq!(began.elapsed(), 4 * SECOND + SECOND / 2);
+        let mut later = every_from(began + 6 * SECOND, SECOND);
+        later.tick().await;
+        assert_eq!(began.elapsed(), 6 * SECOND, "the first turn where asked");
+        assert!(within(SECOND, std::future::pending::<()>()).await.is_err());
+        assert_eq!(began.elapsed(), 7 * SECOND);
+        let until = began + 9 * SECOND;
+        assert!(by(until, std::future::pending::<()>()).await.is_err());
+        assert_eq!(began.elapsed(), 9 * SECOND);
+        assert_eq!(within(SECOND, async { 7 }).await, Ok(7));
+        assert!(
+            steady.elapsed() < 9 * SECOND,
+            "the steady moment is not steered"
+        );
     }
 
     #[test]

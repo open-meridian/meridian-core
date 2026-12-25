@@ -19,7 +19,7 @@ fn notice(id: &str, kind: &str, about: &str, at: i64) -> Notice {
 
 #[test]
 fn a_sender_refusals_notice_is_renewed_with_its_count_and_kept_once() {
-    let (_url, database) = migrated("sender_refused");
+    let (url, database) = migrated("sender_refused");
     let store = InPostgres::on(database);
     let id = "01JAD3R5N8M0000000000000S1";
     store
@@ -42,6 +42,21 @@ fn a_sender_refusals_notice_is_renewed_with_its_count_and_kept_once() {
     assert_eq!(kept.len(), 1, "one notice, renewed");
     assert_eq!(kept[0].about, "custody-test-1: 10000 request(s)");
     assert_eq!(kept[0].changed_ns, T0 + 1);
+    // Numbered in its person's inbox as it was inserted (migration 21), once:
+    // the renewal took no number.
+    let numbered = postgres::Client::connect(&url, postgres::NoTls)
+        .unwrap()
+        .query_one(
+            "SELECT n.inbox_seq, h.seq FROM dashboard_notice n
+               JOIN dashboard_inbox_head h ON h.subject = n.subject
+              WHERE n.notice_id = $1",
+            &[&id],
+        )
+        .unwrap();
+    assert_eq!(
+        (numbered.get::<_, Option<i64>>(0), numbered.get::<_, i64>(1)),
+        (Some(1), 1)
+    );
     // Kept once by notify: its words stand as renewed.
     store
         .notify(&[notice(

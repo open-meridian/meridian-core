@@ -80,6 +80,9 @@ struct Record<'a> {
     read_as: Option<u32>,
     /// The cause of each call of the raise function.
     causes: Vec<&'static str>,
+    /// Whether the record names the identity looked at as answered: set by
+    /// a raise that lands, as the server writes its own (DL 2026-12-21).
+    named: bool,
 }
 
 impl<'a> Record<'a> {
@@ -91,12 +94,13 @@ impl<'a> Record<'a> {
             not_known: None,
             read_as: None,
             causes: Vec::new(),
+            named: false,
         }
     }
 }
 
 impl ControlRecord for Record<'_> {
-    async fn generation(&mut self) -> Result<u32, String> {
+    async fn generation(&mut self) -> Result<u32, Unread> {
         Ok(self.read_as.take().unwrap_or(self.generation))
     }
 
@@ -119,11 +123,13 @@ impl ControlRecord for Record<'_> {
             Some(lands) => {
                 if lands {
                     self.generation = generation;
+                    self.named = true;
                 }
                 Raise::NotKnown("connection closed".into())
             }
             None => {
                 self.generation = generation;
+                self.named = true;
                 Raise::Won(generation)
             }
         }
@@ -131,6 +137,10 @@ impl ControlRecord for Record<'_> {
 
     async fn landed(&mut self, generation: u32) -> Result<bool, String> {
         Ok(self.generation >= generation)
+    }
+
+    async fn names(&mut self) -> Result<bool, Unread> {
+        Ok(self.named)
     }
 }
 
@@ -147,7 +157,9 @@ fn identity(system: &str, timeline: u32) -> String {
 
 async fn raised_on(api: &Api, record: &mut Record<'_>, timeline: u32) -> Result<Raised, String> {
     let identity = identity("7350000000000000001", timeline);
-    raise_for_new_timeline(api, record, &identity, "bor-0", "2026-12-12T00:00:00Z").await
+    raise_for_new_timeline(api, record, &identity, "bor-0", "2026-12-12T00:00:00Z")
+        .await
+        .map_err(String::from)
 }
 
 #[tokio::test]
@@ -419,7 +431,7 @@ async fn an_empty_identity_raises_nothing() {
     let said = raise_for_new_timeline(&api, &mut record, "", "bor-0", "2026-12-12T00:00:00Z")
         .await
         .expect_err("nothing answered");
-    assert_eq!(said, IN_RECOVERY);
+    assert_eq!(said.words(), IN_RECOVERY);
     assert_eq!(*api.writes.lock().unwrap(), 0, "no floor entry");
     assert!(record.causes.is_empty(), "no call");
 }
@@ -512,7 +524,7 @@ fn a_look_lets_a_session_be_used_only_once_its_identity_is_answered() {
     let said = look
         .answer("7350000000000000001/00000002")
         .expect_err("refused twice");
-    assert!(said.contains("refused twice"), "{said}");
+    assert!(said.words().contains("refused twice"), "{said}");
     assert_eq!(*calls.lock().unwrap(), 2);
 
     let (look, calls) = look_answering(vec![refused(), Ok(Raised::Answered(3))]);
@@ -532,7 +544,7 @@ fn a_look_lets_a_session_be_used_only_once_its_identity_is_answered() {
     let said = look
         .answer("7350000000000000001/00000002")
         .expect_err("the API server down");
-    assert!(said.starts_with(WAITING), "{said}");
+    assert!(said.words().starts_with(WAITING), "{said}");
     assert_eq!(
         look.answer("7350000000000000001/00000002"),
         Ok(()),
@@ -546,10 +558,68 @@ fn a_look_lets_a_session_be_used_only_once_its_identity_is_answered() {
     assert_eq!(*calls.lock().unwrap(), 3);
 
     let (look, calls) = look_answering(vec![]);
-    assert_eq!(look.answer(""), Err(IN_RECOVERY.to_string()));
+    assert_eq!(look.answer(""), Err(IN_RECOVERY.to_string().into()));
     assert_eq!(
         *calls.lock().unwrap(),
         0,
         "an empty identity raises nothing"
+    );
+}
+
+/// DL 2026-12-21, condition 2: a raise the floor lists for this identity,
+/// held by the record's row, answers it only where the record names it
+/// too. A record whose raise came before it kept the identity names none:
+/// raised once more, under `control-timeline` (the floor lists a 6.4
+/// raise), and answered after.
+#[tokio::test]
+async fn a_floor_listing_an_identity_the_record_does_not_name_is_raised_once() {
+    let api = Api::holding(0);
+    let mut record = Record::at(&api, 1);
+    assert_eq!(raised_on(&api, &mut record, 3).await, Ok(Raised::Won(2)));
+    record.named = false;
+    assert_eq!(
+        raised_on(&api, &mut record, 3).await,
+        Ok(Raised::Won(3)),
+        "listed by the floor, named by no record: raised"
+    );
+    assert_eq!(
+        record.causes,
+        vec![CONTROL_FIRST_IDENTITY, CONTROL_TIMELINE]
+    );
+    assert_eq!(
+        raised_on(&api, &mut record, 3).await,
+        Ok(Raised::Answered(3)),
+        "named now: answered"
+    );
+}
+
+/// PR CI 51298530781's ha upgrade: a migrate's session on the record met
+/// its database's primary stopping, and said "the connect to the record: db
+/// error" -- the client's word for every refusal, a wrong password's too.
+/// A session not made says the server's own words and its SQLSTATE: what
+/// tells a database restarting, which is waited for, from one that refused
+/// the login, which is not.
+#[test]
+fn a_session_refused_by_a_database_shutting_down_says_the_servers_words_and_sqlstate() {
+    let port = crate::reach::fakes::shutting_down();
+    let config: postgres::Config = format!("postgres://m:m@127.0.0.1:{port}/m?sslmode=disable")
+        .parse()
+        .unwrap();
+    let tls = meridian_changes::tls::database_tls().expect("no TLS configured in a unit test");
+    let refused = match opened(&config, tls) {
+        Ok(_) => panic!("a session was made on a server that refuses every one"),
+        Err(refused) => String::from(refused),
+    };
+    assert!(
+        refused.starts_with("the connect to the record: "),
+        "it does not say which connect: {refused}"
+    );
+    assert!(
+        refused.contains("the database system is shutting down"),
+        "it does not say the server's words: {refused}"
+    );
+    assert!(
+        refused.contains("[sqlstate 57P03]"),
+        "it does not say the SQLSTATE: {refused}"
     );
 }

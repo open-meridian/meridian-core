@@ -7530,7 +7530,7 @@ fn the_ranges_a_batch_takes_name_the_group_of_the_row_taken_across_a_switch() {
     use meridian_lake::postgres::Switched;
     const BEFORE: &str =
         "SELECT p.dataset, p.lo, p.hi, p.writer_group, l.taken IS NOT NULL, p.head,
-                p.epoch = $2
+                p.state = 'let-go'
            FROM lake_partition p
            LEFT JOIN LATERAL (SELECT true AS taken FROM lake_partition q
                                WHERE q.dataset = p.dataset
@@ -7550,7 +7550,7 @@ fn the_ranges_a_batch_takes_name_the_group_of_the_row_taken_across_a_switch() {
             .unwrap();
         tx.execute(
             &format!("DECLARE taken NO SCROLL CURSOR FOR {statement}"),
-            &[&dataset, &meridian_changes::moves::POINTER_EPOCH],
+            &[&dataset],
         )
         .unwrap();
         let ended = zero
@@ -8734,6 +8734,7 @@ fn a_group_leading_its_own_database_follows_its_timeline_under_its_own_epoch() {
             why: "the writer's lease lapsed".into(),
             at_ns: 1,
             token: None,
+            items: Vec::new(),
         })
         .unwrap();
     assert!(epoch > 1, "{epoch}");
@@ -12684,14 +12685,16 @@ impl Across {
     }
 
     /// The range's row in each database: (head, epoch, writer group).
-    fn heads(&self, partition: &str) -> Vec<Option<(i64, i64, Option<i32>)>> {
+    /// Each database's (head, let go, writer group) of `partition`.
+    fn heads(&self, partition: &str) -> Vec<Option<(i64, bool, Option<i32>)>> {
         self.urls
             .iter()
             .map(|url| {
                 postgres::Client::connect(url, postgres::NoTls)
                     .unwrap()
                     .query_opt(
-                        "SELECT head, epoch, writer_group FROM lake_partition WHERE dataset = $1",
+                        "SELECT head, state = 'let-go', writer_group FROM lake_partition
+                          WHERE dataset = $1",
                         &[&partition],
                     )
                     .unwrap()
@@ -12724,7 +12727,7 @@ fn review_c3_a_range_switch_stopped_between_its_two_databases_leaves_one_owner()
     let written: std::collections::BTreeSet<Option<i32>> = heads
         .iter()
         .flatten()
-        .filter(|h| h.0 == top && h.1 != meridian_changes::moves::POINTER_EPOCH)
+        .filter(|h| h.0 == top && !h.1)
         .map(|h| h.2)
         .collect();
     assert!(written.len() <= 1, "two owners at {top}: {heads:?}");
@@ -12759,11 +12762,7 @@ fn review_c3_a_range_switch_stopped_between_its_two_databases_leaves_one_owner()
     let heads = a.heads(&lower);
     let target = heads[1].unwrap();
     assert_eq!(target.2, Some(1), "{heads:?}");
-    assert_ne!(
-        target.1,
-        meridian_changes::moves::POINTER_EPOCH,
-        "opened: {heads:?}"
-    );
+    assert!(!target.1, "opened: {heads:?}");
     assert_eq!(target.0, top + 2, "{heads:?}");
     let (ours, theirs) = (a.rows(1, &lower), a.rows(0, &lower));
     assert!(
@@ -13950,6 +13949,7 @@ fn lake_record(writer_groups: u32) -> Scratch {
         writer_groups,
     };
     meridian_changes::seat::seed(&mut client, &seat, 0).unwrap();
+    meridian_changes::seat::pass_seed(&mut client, "lake").unwrap();
     record
 }
 
@@ -15871,7 +15871,7 @@ fn a_range_two_databases_would_both_answer_is_refused_never_doubled() {
     let mut c1 = postgres::Client::connect(&urls[1], postgres::NoTls).unwrap();
     let g0_epoch: i64 = c0
         .query_one(
-            "SELECT max(epoch) FROM lake_partition WHERE epoch >= 0",
+            "SELECT max(epoch) FROM lake_partition WHERE state = 'open'",
             &[],
         )
         .unwrap()
@@ -15882,7 +15882,7 @@ fn a_range_two_databases_would_both_answer_is_refused_never_doubled() {
     )
     .unwrap();
     c1.execute(
-        "UPDATE lake_partition SET epoch = -1 WHERE dataset = $1",
+        "UPDATE lake_partition SET state = 'let-go' WHERE dataset = $1",
         &[&lower],
     )
     .unwrap();
@@ -16774,8 +16774,309 @@ fn months_made_before_a_write_ahead_batch_wait_as_long_as_it_does() {
 #[path = "postgres/conformance.rs"]
 mod conformance;
 
+#[path = "postgres/let_go.rs"]
+mod let_go;
+
+#[path = "postgres/moves.rs"]
+mod moves;
+
+#[path = "postgres/moved_in.rs"]
+mod moved_in;
+
+#[path = "postgres/placing.rs"]
+mod placing;
+
+#[path = "postgres/attempts.rs"]
+mod attempts;
+
 #[path = "postgres/seats.rs"]
 mod seats;
 
 #[path = "postgres/held.rs"]
 mod held;
+#[path = "postgres/seed.rs"]
+mod seed;
+
+/// The test database at an address of this test's own until [`Carried::cut`]:
+/// from then nothing listens there and every connection carried is closed
+/// -- an address that refuses.
+struct Carried {
+    port: u16,
+    cut: Arc<std::sync::atomic::AtomicBool>,
+    carrying: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Carried {
+    fn new() -> Self {
+        use std::net::{Shutdown, TcpListener, TcpStream};
+        let config: postgres::Config = test_database().parse().expect("a postgres url");
+        let upstream = match &config.get_hosts()[0] {
+            postgres::config::Host::Tcp(host) => {
+                format!(
+                    "{host}:{}",
+                    config.get_ports().first().copied().unwrap_or(5432)
+                )
+            }
+            #[cfg(unix)]
+            other => panic!("the test database is not on TCP: {other:?}"),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cut = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let told = Arc::clone(&cut);
+        let carrying = std::thread::spawn(move || {
+            let mut carried: Vec<TcpStream> = Vec::new();
+            while !told.load(Ordering::SeqCst) {
+                let Ok((client, _)) = listener.accept() else {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                };
+                client.set_nonblocking(false).unwrap();
+                let Ok(server) = TcpStream::connect(&upstream) else {
+                    continue;
+                };
+                carried.push(client.try_clone().unwrap());
+                carried.push(server.try_clone().unwrap());
+                for (mut from, mut to) in [
+                    (client.try_clone().unwrap(), server.try_clone().unwrap()),
+                    (server, client),
+                ] {
+                    std::thread::spawn(move || {
+                        let _ = std::io::copy(&mut from, &mut to);
+                        let _ = to.shutdown(Shutdown::Both);
+                    });
+                }
+            }
+            drop(listener);
+            for stream in carried {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+        });
+        Self {
+            port,
+            cut,
+            carrying: Some(carrying),
+        }
+    }
+
+    /// `url`, at this address in place of the test database's own.
+    fn at(&self, url: &str) -> String {
+        let config: postgres::Config = url.parse().expect("a postgres url");
+        let host = match &config.get_hosts()[0] {
+            postgres::config::Host::Tcp(host) => host,
+            #[cfg(unix)]
+            other => panic!("the test database is not on TCP: {other:?}"),
+        };
+        let own = config.get_ports().first().copied().unwrap_or(5432);
+        // The host with the port: CI's is not this machine's.
+        let here = url.replacen(
+            &format!("@{host}:{own}/"),
+            &format!("@127.0.0.1:{}/", self.port),
+            1,
+        );
+        assert_ne!(here, url, "the URL names its user, host and port");
+        here
+    }
+
+    fn cut(&mut self) {
+        self.cut.store(true, Ordering::SeqCst);
+        if let Some(carrying) = self.carrying.take() {
+            carrying.join().unwrap();
+        }
+    }
+}
+
+/// `urls`' databases as one group-0 member writes them, each reached
+/// through `carried`.
+fn spread_through(urls: &[Scratch], carried: &Carried) -> meridian_lake::spread::Spread {
+    let groups = meridian_changes::groups::Groups::new(0, 2).unwrap();
+    let stores = urls
+        .iter()
+        .enumerate()
+        .map(|(d, url)| {
+            Arc::new(
+                PostgresStore::connect(&carried.at(url), 2)
+                    .unwrap()
+                    .with_groups(groups)
+                    .with_databases(urls.len() as u32)
+                    .in_database(d as u32),
+            )
+        })
+        .collect();
+    meridian_lake::spread::Spread::new(stores, groups)
+}
+
+/// Nothing to raise, nothing asked (the review of PR 254's two waits,
+/// finding 1): with one database every shard's row is its own, so the
+/// raise as the lake starts takes no connection, and answers none made at
+/// once where its database's address refuses. Before, it waited the
+/// pool's 30 s for a connection it had nothing to say on, and failed.
+#[test]
+fn a_raise_with_nothing_to_raise_asks_its_database_nothing() {
+    let mut carried = Carried::new();
+    let store = PostgresStore::connect(&carried.at(&test_database()), 2).unwrap();
+    carried.cut();
+    let began = std::time::Instant::now();
+    assert_eq!(store.reseat_shards().unwrap(), 0);
+    assert!(
+        began.elapsed() < std::time::Duration::from_millis(500),
+        "at once: {:?}",
+        began.elapsed()
+    );
+}
+
+/// One try of the raise has a bound of its own, the same for any count of
+/// databases (finding 1): three, at an address that refuses, and the try
+/// fails as unavailable within [`meridian_lake::postgres::RESEAT_TRY_AT_MOST`],
+/// not at the pool's 30 s a connection.
+#[test]
+fn a_raise_whose_databases_refuse_fails_within_one_try_s_figure() {
+    use meridian_lake::store::StoreError;
+    let urls = databases(3);
+    let mut carried = Carried::new();
+    let zero = spread_through(&urls, &carried);
+    carried.cut();
+    let began = std::time::Instant::now();
+    let failed = zero.reseat_shards();
+    assert!(
+        matches!(failed, Err(StoreError::Unavailable(_))),
+        "{failed:?}"
+    );
+    assert!(
+        began.elapsed() <= meridian_lake::postgres::RESEAT_TRY_AT_MOST,
+        "within the figure: {:?}",
+        began.elapsed()
+    );
+}
+
+/// One try's time is one for every database, never each its own, and what
+/// it raised by then is kept: three databases to raise, the first two
+/// slow, and the third is not begun; the next try goes on from there.
+#[test]
+fn a_raise_past_its_time_begins_no_other_database_and_the_next_goes_on() {
+    use meridian_lake::store::StoreError;
+    let urls = databases(4);
+    let zero = spread(&urls, 0);
+    let taken = zero
+        .take_shard(took(&unique("feed"), 1), &lease(0))
+        .unwrap();
+    zero.record_shard_take(&taken).unwrap();
+    let (locked, wait) = std::sync::mpsc::channel();
+    let holding: Vec<_> = [(1, 3_000), (2, 7_000)]
+        .into_iter()
+        .map(|(database, until)| {
+            let (url, locked) = (urls[database].to_string(), locked.clone());
+            std::thread::spawn(move || {
+                let mut other = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+                let mut tx = other.transaction().unwrap();
+                tx.batch_execute("LOCK TABLE lake_shard_fence IN ACCESS EXCLUSIVE MODE")
+                    .unwrap();
+                locked.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(until));
+                tx.commit().unwrap();
+            })
+        })
+        .collect();
+    (0..2).for_each(|_| wait.recv().unwrap());
+    let began = std::time::Instant::now();
+    let failed = zero.reseat_shards();
+    assert!(
+        matches!(&failed, Err(StoreError::Unavailable(why)) if why.contains("what was raised is kept")),
+        "{failed:?}"
+    );
+    assert!(began.elapsed() <= meridian_lake::postgres::RESEAT_TRY_AT_MOST);
+    for held in holding {
+        held.join().unwrap();
+    }
+    assert_eq!(zero.reseat_shards().unwrap(), 1, "the last one alone");
+}
+
+/// A database that refuses the connection itself is named by its own words
+/// and SQLSTATE too, each time it is asked (the second review's finding 2).
+#[test]
+fn a_raise_whose_connection_is_refused_says_the_sqlstate_at_every_try() {
+    use meridian_lake::store::StoreError;
+    let urls = databases(2);
+    let zero = spread(&urls, 0);
+    let mut other = postgres::Client::connect(&urls[1], postgres::NoTls).unwrap();
+    let database: String = other
+        .query_one("SELECT current_database()", &[])
+        .unwrap()
+        .get(0);
+    let mut admin = postgres::Client::connect(&test_database(), postgres::NoTls).unwrap();
+    let allowing = |yes: bool| format!("ALTER DATABASE {database} ALLOW_CONNECTIONS {yes}");
+    admin.batch_execute(&allowing(false)).unwrap();
+    admin
+        .execute(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1",
+            &[&database],
+        )
+        .unwrap();
+    let tries: Vec<_> = (0..3).map(|_| zero.reseat_shards()).collect();
+    admin.batch_execute(&allowing(true)).unwrap();
+    // Allowed again, it is reached: tried within the pool's own pause.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(40);
+    while zero.reseat_shards().is_err() {
+        assert!(std::time::Instant::now() < until, "never reached again");
+    }
+    for failed in tries {
+        let Err(StoreError::Unavailable(why)) = failed else {
+            panic!("{failed:?}");
+        };
+        assert!(why.contains("[sqlstate 55000]"), "{why}");
+    }
+}
+
+/// A failure that lasts is waited out as any other, by its own words (the
+/// review's finding 3; the CTO, 2026-12-24, batch h point 1): the login
+/// refused the insert in a database that is not database 0's, SQLSTATE
+/// 42501, and each try fails as unavailable within its figure, saying the
+/// database's own error and its SQLSTATE, nothing kept.
+#[test]
+fn a_raise_refused_a_right_fails_within_its_figure_saying_the_sqlstate() {
+    use meridian_lake::store::StoreError;
+    let urls = databases(3);
+    let zero = spread(&urls, 0);
+    let instance = unique("feed");
+    let taken = zero.take_shard(took(&instance, 1), &lease(0)).unwrap();
+    zero.record_shard_take(&taken).unwrap();
+    // Database 1's fence refuses this session's insert, as a login whose
+    // grant has not landed is refused.
+    let role = unique("reseat").replace([':', '-'], "_");
+    let mut admin = postgres::Client::connect(&urls[1], postgres::NoTls).unwrap();
+    let database: String = admin
+        .query_one("SELECT current_database()", &[])
+        .unwrap()
+        .get(0);
+    admin
+        .batch_execute(&format!(
+            "CREATE ROLE {role} NOSUPERUSER; GRANT USAGE ON SCHEMA public TO {role}; \
+             GRANT SELECT ON ALL TABLES IN SCHEMA public TO {role}; \
+             ALTER DATABASE {database} SET role = '{role}'"
+        ))
+        .unwrap();
+    let refused = spread(&urls, 0);
+    let began = std::time::Instant::now();
+    let failed = refused.reseat_shards();
+    let within = began.elapsed();
+    admin
+        .batch_execute(&format!(
+            "ALTER DATABASE {database} RESET role; DROP OWNED BY {role}; DROP ROLE {role}"
+        ))
+        .unwrap();
+    let Err(StoreError::Unavailable(why)) = failed else {
+        panic!("{failed:?}");
+    };
+    assert!(why.contains("[sqlstate 42501]"), "{why}");
+    assert!(why.contains("permission denied"), "{why}");
+    assert!(
+        within <= meridian_lake::postgres::RESEAT_TRY_AT_MOST,
+        "{within:?}"
+    );
+    assert_eq!(
+        zero.reseat_shards().unwrap(),
+        2,
+        "the right back, both raised"
+    );
+}

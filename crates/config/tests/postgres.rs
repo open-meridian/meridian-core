@@ -71,6 +71,11 @@ fn store_at(tag: &str) -> (Scratch, PostgresStore) {
         .migrate(&meridian_clock::SystemClock)
         .expect("migrating twice is a no-op");
     store.verify().expect("recognised after migrating");
+    // As a deployment's first raise leaves the record: every seat take
+    // compares with the identity it names (DL 2026-12-21).
+    meridian_changes::scratch::answered_here(
+        &mut postgres::Client::connect(&url, postgres::NoTls).unwrap(),
+    );
     (url, store)
 }
 
@@ -4098,11 +4103,21 @@ fn a_migrations_backfilled_records_are_in_the_change_log() {
     assert_eq!(logged, recorded, "every backfilled record is in the log");
 }
 
+#[path = "postgres/access_changed.rs"]
+mod access_changed;
+#[path = "postgres/account.rs"]
+mod account;
+#[path = "postgres/answered.rs"]
+mod answered;
+#[path = "postgres/assignment.rs"]
+mod assignment;
 #[path = "postgres/conformance.rs"]
 mod conformance;
 
 #[path = "postgres/install_jobs.rs"]
 mod install_jobs;
+#[path = "postgres/item_tokens.rs"]
+mod item_tokens;
 #[path = "postgres/ownership.rs"]
 mod ownership;
 #[path = "postgres/raise.rs"]

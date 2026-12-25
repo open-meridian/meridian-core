@@ -59,6 +59,63 @@ pub fn session(client: &mut postgres::Client) -> Result<Session, String> {
         .map_err(|failed| format!("the read of the call's session: {}", said(&failed)))
 }
 
+/// Why a session on the record was not opened or not passed by its look,
+/// or a read of the record gave nothing: for a right its login lacks
+/// (SQLSTATE 42501, read from the server's error and never from its
+/// words), or for anything else. What a seat take tells a login not made
+/// by ([`crate::seat::NotTaken::NoRight`]) before it has sent anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unread {
+    /// The login lacks a right: nothing another try settles.
+    NoRight(String),
+    /// Anything else: the record not reached, a session lost, a read that
+    /// failed.
+    Failed(String),
+}
+
+impl Unread {
+    /// `words` for `failed`, typed by its SQLSTATE.
+    pub fn of(failed: &postgres::Error, words: String) -> Self {
+        if failed.code() == Some(&postgres::error::SqlState::INSUFFICIENT_PRIVILEGE) {
+            Self::NoRight(words)
+        } else {
+            Self::Failed(words)
+        }
+    }
+
+    /// Whether its login lacks a right ([`Self::NoRight`]).
+    pub fn no_right(&self) -> bool {
+        matches!(self, Self::NoRight(_))
+    }
+
+    /// Its words.
+    pub fn words(&self) -> &str {
+        match self {
+            Self::NoRight(words) | Self::Failed(words) => words,
+        }
+    }
+}
+
+impl std::fmt::Display for Unread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.words())
+    }
+}
+
+impl From<String> for Unread {
+    fn from(words: String) -> Self {
+        Self::Failed(words)
+    }
+}
+
+impl From<Unread> for String {
+    fn from(unread: Unread) -> Self {
+        match unread {
+            Unread::NoRight(words) | Unread::Failed(words) => words,
+        }
+    }
+}
+
 /// How a call of the raise function came back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Raise {
@@ -66,6 +123,9 @@ pub enum Raise {
     Won(u32),
     /// The function refused it, and wrote nothing: its words.
     Refused(String),
+    /// Not made: the login lacks the right to call it (SQLSTATE 42501).
+    /// Nothing written, and nothing the record said of its generation.
+    NoRight(String),
     /// Not known whether it landed: read back before anything else.
     NotKnown(String),
 }
@@ -102,9 +162,9 @@ pub fn call(
             }
             // Refused before the function ran, so nothing was written and
             // the outcome is known (review-b1-pr2-4a F6): said as the right
-            // the login lacks.
+            // the login lacks, and told by its type.
             Some(db) if db.code() == &postgres::error::SqlState::INSUFFICIENT_PRIVILEGE => {
-                Raise::Refused(format!(
+                Raise::NoRight(format!(
                     "{REFUSED} {} ownership_raise_generation: {}",
                     crate::serving::NO_EXECUTE,
                     db.message()
@@ -121,15 +181,30 @@ const CALLED: &str = "the raise (SELECT ownership_raise_generation)";
 /// The record's generation now, read through its function: a caller's
 /// login holds no right on the record's tables (review-b1-pr1 F1, N1). The
 /// record without its row answers NULL, an error that says so.
-pub fn generation(client: &mut postgres::Client) -> Result<u32, String> {
+pub fn generation(client: &mut postgres::Client) -> Result<u32, Unread> {
     const READ: &str = "the read of the record's generation (SELECT ownership_generation_read())";
     let held: Option<i32> = client
         .query_one("SELECT ownership_generation_read()", &[])
         .and_then(|row| row.try_get(0))
-        .map_err(|failed| format!("{READ}: {}", said(&failed)))?;
+        .map_err(|failed| Unread::of(&failed, format!("{READ}: {}", said(&failed))))?;
     let held = held.ok_or_else(|| format!("{READ}: the record holds no generation row"))?;
     // The column's CHECK holds it at 1 or more.
     Ok(u32::try_from(held).unwrap_or_default())
+}
+
+/// Whether the record names the identity of the control database `client`
+/// is on as the one its newest 6.4 raise answered, compared by the server
+/// (`ownership_identity_answered()`; DL 2026-12-21, conditions 1 and 2):
+/// false where it names none or another, and on a server in recovery. A
+/// login that may not call it is told by its type ([`Unread::NoRight`]).
+pub fn identity_answered(client: &mut postgres::Client) -> Result<bool, Unread> {
+    const READ: &str =
+        "the read of the record's answered identity (SELECT ownership_identity_answered())";
+    let answered: Option<bool> = client
+        .query_one("SELECT ownership_identity_answered()", &[])
+        .and_then(|row| row.try_get(0))
+        .map_err(|failed| Unread::of(&failed, format!("{READ}: {}", said(&failed))))?;
+    answered.ok_or_else(|| format!("{READ}: the record holds no generation row").into())
 }
 
 /// Whether a raise to `generation` landed: the row holds it or more, and a
@@ -208,6 +283,12 @@ pub(crate) fn said(failed: &postgres::Error) -> String {
     while let Some(cause) = source {
         said = format!("{said}: {cause}");
         source = cause.source();
+    }
+    // A statement that ran past its session's statement timeout carries
+    // the mark every cancelled query's words carry (SQLSTATE 57014): a
+    // take reads it as the control database not answering (T12).
+    if failed.code() == Some(&postgres::error::SqlState::QUERY_CANCELED) {
+        said = format!("{said} {}", crate::serving::CANCELLED);
     }
     said
 }

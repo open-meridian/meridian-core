@@ -52,6 +52,7 @@ use serde_json::{json, Value};
 
 use crate::admin::Admin;
 
+pub mod inbox;
 pub mod pages;
 pub mod plugin;
 pub mod quarantine;
@@ -2008,25 +2009,76 @@ pub async fn work(
 
 // ── ReadInbox, MarkNoticesRead (W6.24) ───────────────────────────────────────
 
+/// What is new in a person's inbox for one reader, by kind: every kind is
+/// numbered in the person's one sequence and read after one place (the
+/// dashboard event stream spec, ruling 3).
+#[derive(Debug, Default)]
+pub struct Inbox {
+    /// A ticket's notices, cut to the tickets the reader may see, each with
+    /// its ticket as it stands.
+    pub tickets: Vec<(Notice, Ticket)>,
+    /// A service account's, to its owner.
+    pub service_accounts: Vec<crate::service_accounts::store::Notice>,
+    /// A prepared change's.
+    pub prepared: Vec<crate::prepared::store::PreparedNotice>,
+    /// A latency or backlog episode's, a component's or a plugin's health,
+    /// a dataset's gap.
+    pub episodes: Vec<crate::latency::notices::Notice>,
+}
+
+impl Inbox {
+    /// As `dashboard__read_inbox` and the Inbox page's JSON answer it.
+    pub fn json(&self) -> Value {
+        json!({
+            "notices": self.tickets.iter().map(|(n, t)| notice_json(n, Some(t), true)).collect::<Vec<_>>(),
+            "service_account_notices": self.service_accounts.iter().map(crate::service_accounts::notice_json).collect::<Vec<_>>(),
+            "prepared_notices": self.prepared.iter().map(crate::prepared::notice_json).collect::<Vec<_>>(),
+            "latency_notices": self.episodes.iter().map(crate::latency::notices::json).collect::<Vec<_>>(),
+        })
+    }
+}
+
 /// What is new in a person's inbox for one reader -- a delegation, or the
-/// person's pages (`reader` empty) -- cut to the tickets the reader may see,
-/// and the reader's place advanced past it, so each client sees every new
-/// notice once. With each notice, its ticket as it stands.
+/// person's pages (`place` empty) -- of every kind, each cut by its own rule
+/// as access stands now ([`inbox::shown`]), and the reader's place advanced
+/// past what was decided, so each client sees every new notice once. The
+/// place moves only after the notices are decided, and only from where
+/// they were read: a read that fails passes nothing over, and of one
+/// reader's reads at once each notice goes to one. `records` are those the
+/// reader's access was built from, read before the notices: a notice filed
+/// after them that they would cut holds the place ([`inbox::shown`]), so
+/// the stamp it is compared with is that of the access that cut it (the
+/// third review of C1 part 3, F4).
 pub async fn read_inbox(
     app: &Admin,
+    records: &AccessRecords,
     reader: &Reader,
     place: &str,
-) -> Result<Vec<(Notice, Ticket)>, Refused> {
-    let (subject, place_of) = (reader.subject.clone(), place.to_string());
-    let notices = app
-        .tickets
-        .blocking(move |store| store::read_new(store, &subject, &place_of, INBOX_PAGE))
-        .await?;
-    let visible = app.tickets.visible_by_id(reader).await?;
-    Ok(notices
-        .into_iter()
-        .filter_map(|n| visible.get(&n.ticket_id).cloned().map(|t| (n, t)))
-        .collect())
+) -> Result<Inbox, Refused> {
+    for _ in 0..store::READS_AT_ONCE {
+        let (subject, place_of) = (reader.subject.clone(), place.to_string());
+        let page = app
+            .tickets
+            .blocking(move |store| store.read_page(&subject, &place_of, INBOX_PAGE))
+            .await?;
+        // The tickets it may see, read after its notices: each notice read
+        // is of a ticket already filed, so none filed meanwhile is cut.
+        let visible = app.tickets.visible_by_id(reader).await?;
+        let mut read = page.numbered();
+        let whole = page.notices.len();
+        let notices = page.notices.into_iter().map(|(_, notice)| notice).collect();
+        let (inbox, decided) = inbox::shown(app, records, reader, place, notices, &visible).await;
+        read.truncate(decided);
+        let (subject, place_of, from) = (reader.subject.clone(), place.to_string(), page.place);
+        let passed = app
+            .tickets
+            .blocking(move |store| store.pass(&subject, &place_of, from, &read, decided == whole))
+            .await?;
+        if passed {
+            return Ok(inbox);
+        }
+    }
+    Err(Refused::unavailable(store::MOVED_MEANWHILE))
 }
 
 /// A person's latest notices, newest first, for their Inbox page.

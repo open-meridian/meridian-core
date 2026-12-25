@@ -33,9 +33,12 @@ cluster.
 import calendar
 import json
 import os
+import re
 import subprocess
 import sys
 import time
+
+from rolls import REFUSED_BY_THE_BROKER, STEPPED_DOWN
 
 
 def unfinished(deployments, statefulsets):
@@ -110,6 +113,22 @@ READER = "-reader"
 WAITS_ON = {"conductor": ("dashboard",)}
 # What a component says as it refuses a schema ahead of it.
 SCHEMA_AHEAD = "newer than this binary understands"
+# What a member told no generation floor says while the ownership record
+# names no raise for the control database's identity
+# (crates/member/src/floor.rs, WAITS_FOR_THE_RAISE): it takes no seat, and
+# is not ready, until the conductor raises.
+WAITS_FOR_THE_RAISE = "this member is told no generation floor and raises nothing"
+# The stores' workloads that wait so where the upgrade that applies config's
+# 0044 (IDENTITY_NAMED) leaves no conductor to raise, each member with no
+# lease. Each one's old writer stops before the new one starts (the chart's
+# memberStrategy: a seat holder with no lease never surges, held by
+# tools/chart_no_surge.py), so nothing serves them until the conductor
+# raises: a stated cost. The street store's surged once, and its published
+# pod went on writing beside the new one that waited; a surge with no lease
+# also had the two pods take the seat from each other at every roll (CI run
+# 51298530781), so it is held as the book is, by its Deployment's strategy
+# (left_by_a_stalled_rollout).
+WAITING = ("street", "bor", "lake")
 # The stores whose migration table carries no prefix, each with its table:
 # the street store's (crates/street/src/migrations.rs). The one place that
 # names it, for SCHEMAS_SQL and migrations_sql both.
@@ -134,7 +153,8 @@ SCHEMAS_SQL = (
 # rolled-back release's members and the upgraded copies a stalled rollout
 # keeps do not hear each other, and a rolled-back member that subscribed
 # while its broker server was still the upgraded release's was refused, and
-# on that release is never ready again: a race for each pod. Until v33
+# is subscribed again only on its next connection, at a server rolled back
+# (crates/bus/src/nats/refused.rs): a race for each pod. Until v33
 # item 3 the rollback arms assert, across this change and no other, that
 # the rollback applies and nothing is lost, hold each pod that is not ready
 # to one of two reasons by what it said, restart nothing, assert nothing
@@ -142,9 +162,29 @@ SCHEMAS_SQL = (
 # consensus; decisions log 2026-12-18, the CTO's option 6).
 # INTERIM(v33): across the bus's grammar change (four-token request subjects to six) the rollback arms hold each pod that is not ready to a schema ahead of it or to the upgraded broker having refused its subscriptions, by its log, restart nothing and assert nothing served while rolled back, until v33 item 3 has `meridian rollback-deployment` name or restart a member the broker refused
 # What a member says, once for each, as the broker refuses a subscription
-# of its (crates/bus/src/nats.rs): on the release before this checkout it
-# then never says it serves.
+# of its (crates/bus/src/nats/refused.rs): it serves once a connection it
+# makes after is at a server that holds them.
 BROKER_REFUSED = "the broker refused a subscription"
+# What a broker client says as its connection is lost: a refusal said before
+# the pod's last is of an earlier connection, and no reason (the review of
+# PR 254's merge, F4). Not "event: connected": in ha the lake's writer, of
+# either release, opens a second client for its write-ahead stream once it
+# has subscribed (crates/lake-bin/src/main.rs, write_ahead_on), which says
+# its own, and a refusal just before it was read as an earlier connection's
+# (the review of 2026-12-23, F7). Either client's loss ends the refusal:
+# that can turn a run red, never green.
+DISCONNECTED = "event: disconnected"
+
+
+def refused_on_its_connection(lines):
+    """Whether `lines`, a pod's log in order, say BROKER_REFUSED with no
+    DISCONNECTED after: refused on the connection the pod has now. A pod
+    refused once, disconnected, connected again and then not ready for
+    another cause is not held to the refusal."""
+    last = max((at for at, line in enumerate(lines) if DISCONNECTED in line), default=-1)
+    return any(BROKER_REFUSED in line for line in lines[last + 1:])
+
+
 # The second reason, as the arms say it.
 REFUSED_BY_THE_UPGRADED_BROKER = "refused by the upgraded broker before its server was rolled back"
 
@@ -270,7 +310,145 @@ def none_serving(moved, deployments, ruled=None):
                   and not left_by_a_stalled_rollout(d)[0])
 
 
-def refused_as_ruled(moved, deployments, statefulsets, pods, ours, said, ruled=None, across=False):
+def upgraded_pods(workload, pods, ours):
+    """The pods of `workload` on this checkout's image (`ours`), not going."""
+    return [p for p in pods if p["metadata"].get("labels", {}).get("meridian.dev/component") == workload
+            and not p["metadata"].get("deletionTimestamp")
+            and ours in [c.get("image") for c in p.get("spec", {}).get("containers", [])]]
+
+
+def not_waiting(workload, pods, ours, said):
+    """Why the upgraded pods of `workload` are not waiting, unready, for the
+    conductor's raise and saying so (WAITS_FOR_THE_RAISE); nothing where each
+    is. `pods` as the API answers them, `said` what each said, by name."""
+    upgraded = upgraded_pods(workload, pods, ours)
+    left = [] if upgraded else [f"{workload}: no pod of it on the upgraded release"]
+    for pod in upgraded:
+        name = pod["metadata"]["name"]
+        if pod_ready(pod):
+            left.append(f"{name}: ready; not ready wanted")
+        if WAITS_FOR_THE_RAISE not in said.get(name, ""):
+            left.append(f"{name}: not saying \"{WAITS_FOR_THE_RAISE}\"")
+    return left
+
+
+def waits_said(namespace, name, run=subprocess.run):
+    """The last line in which the pod `name` says it waits for the raise."""
+    lines = run(["kubectl", "--namespace", namespace, "logs", name, "--all-containers", "--tail=-1"],
+                capture_output=True, text=True, errors="replace").stdout.splitlines()
+    return next((line for line in reversed(lines) if WAITS_FOR_THE_RAISE in line), "")
+
+
+def waiting_read(namespace, release, ours, run=subprocess.run):
+    """Each of WAITING's workloads on the upgraded release as its cluster
+    holds it now: `({workload: why it is not waiting for the raise}, {pod:
+    its last line saying it is})` (not_waiting). RuntimeError where the
+    cluster does not answer; `run` is how kubectl is run."""
+    def asked(*args):
+        return run(["kubectl", "--namespace", namespace, *args], capture_output=True, text=True, errors="replace")
+    listed = asked("get", "pods", "-l", f"app.kubernetes.io/instance={release}", "-o", "json")
+    if listed.returncode != 0:
+        raise RuntimeError(f"kubectl get pods: {listed.stderr.strip()[-200:]}")
+    pods, said = json.loads(listed.stdout)["items"], {}
+    for pod in (p for workload in WAITING for p in upgraded_pods(workload, pods, ours)):
+        said[pod["metadata"]["name"]] = waits_said(namespace, pod["metadata"]["name"], run)
+    return {workload: not_waiting(workload, pods, ours, said) for workload in WAITING}, said
+
+
+def stamp_s(at):
+    """A time as the API says it (`2026-12-22T03:44:40Z`), in seconds."""
+    return calendar.timegm(time.strptime(at, "%Y-%m-%dT%H:%M:%SZ"))
+
+
+# The street store's head, its newest takeover and its commits, one line:
+# the head's token; the takeover's, its member and how many records of it
+# its log holds; the last sequence committed below the head's epoch; and the
+# first at it, 0 where there is none.
+STREET_TAKE_SQL = (
+    "select h.generation || '|' || h.epoch || '|' || t.generation || '|' || t.epoch || '|' || t.member || '|' || "
+    "(select count(*) from street_change c where c.partition = 'control' and c.kind = 'meridian.v1.WriterTookOver' "
+    "and c.epoch = t.epoch and c.committed_at_ns = t.at_ns) || '|' || "
+    "(select coalesce(max(sequence), 0) from street_change c where c.partition = h.partition and c.epoch < h.epoch) "
+    "|| '|' || "
+    "(select coalesce(min(sequence), 0) from street_change c where c.partition = h.partition and c.epoch >= h.epoch) "
+    "from partition_head h, (select * from street_writer_took_over order by generation desc, epoch desc limit 1) t "
+    "where h.partition = 'street'")
+
+
+def street_below_sql(epoch):
+    """The last sequence the street store holds committed below `epoch`."""
+    return f"select coalesce(max(sequence), 0) from street_change where partition = 'street' and epoch < {epoch}"
+
+
+def street_since_sql(epoch, after):
+    """`read`, always, and then each sequence past `after` the street store
+    holds committed below `epoch`, and whether it is stamped before the take
+    of that epoch began.
+    A take is stamped as it begins and raises the epoch after, so one
+    stamped between the two may be the older pod's own to make; no row says
+    which. Read where nothing writes a statement to the store, so none is
+    made there at all."""
+    return ("select l.line from (select 0 as sequence, 'read' as line union all "
+            "select c.sequence, c.sequence || '|' || case when c.committed_at_ns < (select max(t.at_ns) "
+            f"from street_writer_took_over t where t.epoch = {epoch}) then 'before' else 'after' end from street_change c "
+            f"where c.partition = 'street' and c.epoch < {epoch} and c.sequence > {after}) l order by l.sequence")
+
+
+def stale_commits(said):
+    """`street_since_sql`'s answer, `said`: `(left, own)`, `left` the
+    sequences stamped once the take began -- none but one made before its
+    raise is the older pod's -- and `own` those stamped before it, the older
+    pod's to make. `left` is "not read" where the answer does not begin as
+    every one does: a read that failed says nothing, and never that there is
+    none (the second review of 2026-12-22, 4)."""
+    first, *lines = said.splitlines() or [""]
+    if first != "read":
+        return ["not read"], []
+    return ([int(line.split("|")[0]) for line in lines if line.endswith("|after")],
+            [int(line.split("|")[0]) for line in lines if line.endswith("|before")])
+
+
+# The street store's head: its token, and its last commit's sequence.
+STREET_HEAD_SQL = ("select h.generation || '|' || h.epoch || '|' || (select coalesce(max(sequence), 0) from street_change c "
+                   "where c.partition = h.partition) from partition_head h where h.partition = 'street'")
+
+
+def street_take(line):
+    """STREET_TAKE_SQL's answer; None where it is not one."""
+    parts = (line or "").split("|")
+    if len(parts) != 8:
+        return None
+    return {"head": (int(parts[0]), int(parts[1])), "took": (int(parts[2]), int(parts[3])), "member": parts[4],
+            "recorded": int(parts[5]), "last_below": int(parts[6]), "first_at": int(parts[7])}
+
+
+def not_taken_over(wrote, now, upgraded):
+    """Why the street store is not taken over from the published pod that
+    wrote at the token `wrote`, by one of `upgraded` (its pods on the
+    upgraded release, by name), from what it says `now` (street_take);
+    nothing where its newest takeover is above that token, theirs, recorded
+    in its log (WriterTookOver) and its head's, and no commit under an
+    earlier token follows the first under it."""
+    if not now:
+        return ["its head and takeovers not read"]
+    left = []
+    if not wrote or now["took"] <= wrote:
+        left.append(f"its newest takeover is at {now['took']}, not above {wrote or 'a token not read'}, the published "
+                    f"pod's")
+    if now["head"] != now["took"]:
+        left.append(f"its head is at {now['head']}, its newest takeover at {now['took']}")
+    if now["member"] not in upgraded:
+        left.append(f"its newest takeover is {now['member'] or 'no member'}'s, not {' or '.join(upgraded) or 'any pod'}'s")
+    if not now["recorded"]:
+        left.append("its log holds no WriterTookOver of its newest takeover")
+    if now["first_at"] and now["last_below"] > now["first_at"]:
+        left.append(f"a commit at sequence {now['last_below']} under an earlier token follows {now['first_at']}, the "
+                    f"first under it")
+    return left
+
+
+def refused_as_ruled(moved, deployments, statefulsets, pods, ours, said, ruled=None, across=False,
+                     unraised=()):
     """Why a release rolled back across the migrations of `moved` (stores,
     each in the ruled map, RULED_AHEAD unless `ruled`) is not in the state
     ruled for it; nothing when it is. From its Deployments, StatefulSets and
@@ -288,6 +466,11 @@ def refused_as_ruled(moved, deployments, statefulsets, pods, ours, said, ruled=N
       with exit 1 and saying SCHEMA_AHEAD. With a standby every copy serves;
       with none and two copies one serves; with one copy the store's
       component does not serve;
+    - or, for a workload in `unraised` alone (those whose upgraded pods were
+      shown waiting for the conductor's raise before the rollback,
+      not_waiting), the copies kept are those same waiting ones: with no
+      conductor to raise they are as they were, none ready, none restarted,
+      each saying WAITS_FOR_THE_RAISE. One ready is a fault: nothing raised;
     - a workload that waits on a moved store's component (WAITS_ON) that
       has no copy left serving: up but not ready, every pod Running and
       never restarted, none saying SCHEMA_AHEAD -- its own schema did not
@@ -303,7 +486,15 @@ def refused_as_ruled(moved, deployments, statefulsets, pods, ours, said, ruled=N
     waiting one is: Running, never restarted, not saying SCHEMA_AHEAD. A
     pod not ready for any other reason, or on the upgraded release, is
     named; so is a Deployment still rolling with no pod to say why. The
-    moved stores' workloads and the StatefulSets are held as before."""
+    moved stores' workloads and the StatefulSets are held as before.
+
+    One pod of the upgraded release may be not ready beside them, one a
+    Deployment: the writer its rollout kept, refused by the rolled-back
+    broker on two connections and stepped down (M2 4.1.2; the decisions
+    log, 2026-12-23, "third round") -- Running, restarted exactly once,
+    ended with STEPPED_DOWN and saying REFUSED_BY_THE_BROKER before it
+    did. It is a standby its server refuses until its Deployment removes
+    it."""
     ruled = RULED_AHEAD if ruled is None else ruled
     if not_ruled(moved, ruled):
         raise ValueError(f"a rollback across a migration of {', '.join(not_ruled(moved, ruled))} is not ruled")
@@ -329,19 +520,24 @@ def refused_as_ruled(moved, deployments, statefulsets, pods, ours, said, ruled=N
         unready = [p for p in live(component(own)) if not pod_ready(p)]
         if not still or not unready:
             return still
-        faults = []
+        faults, stepped = [], []
         for pod in unready:
             who, (exits, restarts) = pod["metadata"]["name"], ended(pod)
-            if on_ours(pod) or pod.get("status", {}).get("phase") != "Running":
+            if (on_ours(pod) and not waits and not stepped and pod.get("status", {}).get("phase") == "Running"
+                    and restarts == 1 and set(exits) == {STEPPED_DOWN} and REFUSED_BY_THE_BROKER in said.get(who, "")):
+                stepped.append(who)
+            elif on_ours(pod) or pod.get("status", {}).get("phase") != "Running":
                 faults.append(f"{who}: not ready, {pod.get('status', {}).get('phase')}, on the "
-                              f"{'upgraded' if on_ours(pod) else 'rolled-back'} release; only a Running pod of the "
-                              f"rolled-back release is held to a reason")
+                              f"{'upgraded' if on_ours(pod) else 'rolled-back'} release, restarted {restarts} "
+                              f"times, ended with {exits or 'no exit'}; only a Running pod of the rolled-back "
+                              f"release is held to a reason, and one kept writer that stepped down")
             elif waits and (restarts or exits or SCHEMA_AHEAD in said.get(who, "")):
                 faults.append(f"{who}: restarted {restarts} times, ended with {exits or 'no exit'}; up, not ready "
                               f"and never restarted wanted while no rolled-back copy of the {', '.join(waits)} "
                               f"is ready")
-            elif not waits and BROKER_REFUSED not in said.get(who, ""):
-                faults.append(f"{who}: not ready, and it has not said \"{BROKER_REFUSED}\": neither a schema "
+            elif not waits and not refused_on_its_connection(said.get(who, "").splitlines()):
+                faults.append(f"{who}: not ready, and it has not said \"{BROKER_REFUSED}\" on the connection it "
+                              f"has now: neither a schema "
                               f"ahead of it nor {REFUSED_BY_THE_UPGRADED_BROKER}")
         return faults
     left, waiting = [], set()
@@ -364,7 +560,13 @@ def refused_as_ruled(moved, deployments, statefulsets, pods, ours, said, ruled=N
             left.append(f"{name}: {len(back)} of its pods on the rolled-back release and {len(kept)} on the "
                         f"upgraded one; {back_wanted} and {kept_wanted} wanted, as its strategy leaves them")
             continue
-        if status.get("readyReplicas", 0) != kept_wanted or not all(pod_ready(p) for p in kept):
+        if kept and workload in unraised:
+            left += not_waiting(workload, pods, ours, said)
+            left += [f"{p['metadata']['name']}: restarted {ended(p)[1]} times while it waits; never wanted"
+                     for p in kept if ended(p)[1]]
+            if status.get("readyReplicas", 0):
+                left.append(f"{name}: {status['readyReplicas']} ready; none wanted while it waits for the raise")
+        elif status.get("readyReplicas", 0) != kept_wanted or not all(pod_ready(p) for p in kept):
             left.append(f"{name}: {status.get('readyReplicas', 0)} ready; {kept_wanted} wanted, each copy still on "
                         f"the upgraded release and no other")
         for refused in back:
@@ -469,7 +671,7 @@ def excusing(statefulsets, excused):
     return [item for item in statefulsets if item["metadata"]["name"] not in excused]
 
 
-def rollback_read(namespace, release, moved, ours, excused=(), run=subprocess.run, across=False):
+def rollback_read(namespace, release, moved, ours, excused=(), unraised=(), run=subprocess.run, across=False):
     """A rolled-back release as its cluster holds it now: what of it has not
     rolled out (`unfinished`), why it is not refused as ruled across the
     migrations of `moved` (`refused_as_ruled`), and what each pod of a moved
@@ -477,13 +679,16 @@ def rollback_read(namespace, release, moved, ours, excused=(), run=subprocess.ru
     ended and since. The StatefulSets named in `excused` are not read
     (`excusing`): the names given, never the moved stores' workloads (until
     2026-12-12 these replaced them, and the ha arm's broker set was waited
-    for across NATS's one-way step). RuntimeError where the cluster does not
-    answer; `run` is how kubectl is run.
+    for across NATS's one-way step). `unraised` is refused_as_ruled's, and
+    each upgraded pod of a workload in it is read for its last line saying it
+    waits for the raise.
+    RuntimeError where the cluster does not answer; `run` is how kubectl is
+    run.
 
     `across` the bus's grammar change, every other pod of the rolled-back
     release that is not ready is read too: what this run of its container
-    said, whole, kept as its lines saying BROKER_REFUSED or SCHEMA_AHEAD
-    (the first three) and its last forty."""
+    said, whole, kept as its lines saying SCHEMA_AHEAD, or BROKER_REFUSED
+    after its last DISCONNECTED (the first three), and its last forty."""
     def asked(*args):
         done = run(["kubectl", "--namespace", namespace, *args], capture_output=True, text=True,
                               errors="replace")
@@ -508,11 +713,21 @@ def rollback_read(namespace, release, moved, ours, excused=(), run=subprocess.ru
                 and ours not in [c.get("image") for c in pod.get("spec", {}).get("containers", [])]:
             lines = run(["kubectl", "--namespace", namespace, "logs", pod["metadata"]["name"], "--all-containers"],
                         capture_output=True, text=True, errors="replace").stdout.splitlines()
-            named = [line for line in lines[:-40] if BROKER_REFUSED in line or SCHEMA_AHEAD in line][:3]
+            since = max((at for at, line in enumerate(lines) if DISCONNECTED in line), default=-1)
+            named = [line for at, line in enumerate(lines[:-40])
+                     if SCHEMA_AHEAD in line or BROKER_REFUSED in line and at > since][:3]
             said[pod["metadata"]["name"]] = "\n".join(named + lines[-40:])
+        elif across and workload and not pod_ready(pod) and not pod["metadata"].get("deletionTimestamp"):
+            # An upgraded pod not ready: what it said before it last ended.
+            said[pod["metadata"]["name"]] = run(
+                ["kubectl", "--namespace", namespace, "logs", pod["metadata"]["name"], "--all-containers",
+                 "--previous", "--tail=40"], capture_output=True, text=True, errors="replace").stdout
+    for pod in (p for workload in unraised for p in upgraded_pods(workload, items["pods"], ours)):
+        said[pod["metadata"]["name"]] = waits_said(namespace, pod["metadata"]["name"], run)
     statefulsets = excusing(items["statefulsets"], excused)
     return (unfinished(items["deployments"], statefulsets),
-            refused_as_ruled(moved, items["deployments"], statefulsets, items["pods"], ours, said, across=across),
+            refused_as_ruled(moved, items["deployments"], statefulsets, items["pods"], ours, said, across=across,
+                             unraised=unraised),
             said)
 
 
@@ -546,9 +761,22 @@ def rollback_read(namespace, release, moved, ours, excused=(), run=subprocess.ru
 #   raises nothing;
 # - where a member with a lease writes on this chart, the identity the
 #   database is at now is one the floor lists.
+#
+# One repeat is ruled (the decisions log, 2026-12-21: "P1's floor read is
+# the record's own compare", condition 3, and "PR 253's first red round", 2,
+# which supersedes floor 2 with one entry for that start only): an identity
+# is answered where the floor lists it and the record names it, and config's
+# 0044 gave the record the column that names it. So the upgrade that applies
+# 0044 finds an identity the floor lists and the record does not name, and
+# its first leased start raises for it once more (ruled_repeat). That raise
+# missing is a fault where the database's identity did not move between the
+# reads before the upgrade and after; where it moved, the new identity's
+# raise stands in its place (ruled 2026-12-21, on condition 3's "otherwise
+# it raises").
 FLOOR_TEMPLATE = os.path.join("templates", "generation-floor.yaml")
 FLOOR_HELD = {"floor": "1", "deployment": "DEP-e2e-floor"}
 FIRST_IDENTITY, NEW_TIMELINE = "control-first-identity", "control-timeline"
+IDENTITY_NAMED = 44  # config's migration that has the record name the identity answered (0044)
 FLOOR_KEPT = 64  # the newest raises the floor lists (crates/member/src/floor.rs, RAISES_KEPT)
 # The database's identity, `<system identifier>/<timeline>`, empty on a
 # server in recovery: the statement a member's look reads it with
@@ -599,14 +827,36 @@ def floor_raises(data):
     return raises if isinstance(raises, list) else None
 
 
-def floor_first_raised(data, seen):
+def ruled_repeat(raises, listed):
+    """Which of `raises` is the one ruled repeat for an identity answered,
+    its index, None where none is: the first raise after those `listed`
+    before the upgrade that applied config's 0044, for the last identity
+    they list, a control timeline's, one generation above it."""
+    at = len(listed)
+    if not listed or len(raises) <= at or raises[:at] != listed:
+        return None
+    last, again = listed[-1], raises[at]
+    ruled = (again.get("cause") == NEW_TIMELINE and isinstance(last.get("generation"), int)
+             and again.get("generation") == last["generation"] + 1
+             and again.get("database_identity") == last.get("database_identity"))
+    return at if ruled else None
+
+
+def floor_first_raised(data, seen, listed=(), due=False):
     """Why the floor a leased start wrote is not as ruled (condition 2c):
     floor 2 with one entry, the first identity's raise from 1, where the
     config database stayed at one identity across the reads `seen`, oldest
     first, from before the upgrade to now. Where it was seen to move, each
     entry after the first is a control timeline's, for an identity it was
     at (identities_spanned), none twice, each generation above the one
-    before; the floor is the last entry's generation. Nothing when it is."""
+    before; the floor is the last entry's generation. Nothing when it is.
+
+    `listed`: the raises the floor listed before the upgrade, given only
+    where that upgrade applied config's 0044. One raise may then repeat the
+    last identity they list (ruled_repeat): floor 3 with two entries where
+    the database stayed at one identity. `due`: what tells whether it must
+    was all read, so where the database stayed at one identity the repeat
+    missing is a fault."""
     raises = floor_raises(data)
     if not raises:
         return [f"no raise listed: a member with a lease raises for the first identity before its first take "
@@ -614,14 +864,18 @@ def floor_first_raised(data, seen):
     at = identities_spanned(seen)
     if not at:
         return ["the config database's identity was not read: the floor's raises are held against it"]
-    left = []
+    left, repeat = [], ruled_repeat(raises, list(listed))
     first = raises[0]
     if (first.get("cause"), first.get("generation")) != (FIRST_IDENTITY, 2):
         left.append(f"the first raise listed is {first}, not the first identity's to generation 2")
-    if len(at) == 1 and (str(data.get("floor")), len(raises)) != ("2", 1):
+    if due and listed and repeat is None and len(at) == 1:
+        left.append(f"no raise repeats the last the floor listed before the upgrade ({listed[-1]}): the upgrade applied "
+                    f"config's 0044, so the record named no identity answered, and the config database stayed at {at[0]}")
+    wanted = ("2", 1) if repeat is None else ("3", 2)
+    if len(at) == 1 and (str(data.get("floor")), len(raises)) != wanted:
         left.append(f"floor {data.get('floor')} with {len(raises)} entries, and the config database stayed at "
-                    f"{at[0]}: floor 2 with one entry wanted")
-    listed, last = [], 0
+                    f"{at[0]}: floor {'2 with one entry' if repeat is None else '3 with two entries'} wanted")
+    answered, last = [], 0
     for index, raise_ in enumerate(raises):
         identity, generation = raise_.get("database_identity"), raise_.get("generation")
         if index and raise_.get("cause") != NEW_TIMELINE:
@@ -631,9 +885,9 @@ def floor_first_raised(data, seen):
         if identity not in at:
             left.append(f"a raise listed for {identity!r}, an identity the config database was not seen at "
                         f"({', '.join(at)}): {raise_}")
-        if identity in listed:
+        if identity in answered and index != repeat:
             left.append(f"raised twice for one identity: {raise_}")
-        listed.append(identity)
+        answered.append(identity)
         last = generation if isinstance(generation, int) else last
     if str(data.get("floor")) != str(last):
         left.append(f"the generation floor is {data.get('floor')}, and the last raise it lists is to {last}")
@@ -707,11 +961,15 @@ def floor_stands(said, release, held, seen, current=None):
 
 class FloorHeld:
     """A generation floor held through an arm: its data as the arm first
-    held it, and the config database's identity (IDENTITY_SQL's answer) as
-    read before that and at each look since."""
+    held it, the config database's identity (IDENTITY_SQL's answer) as read
+    before that and at each look since, and, where the arm upgrades, the
+    raises listed and the stores' schemas before it."""
 
     def __init__(self):
         self.held, self.before, self.since = None, [], []
+        self.listed, self.schemas, self.floor_unread, self.unread = [], None, "", []
+        # The floor before the upgrade, and why it could not be held to it.
+        self.before_it, self.unheld = None, ""
 
     def saw(self, identity):
         """An identity read between two looks at the floor: before the
@@ -719,20 +977,83 @@ class FloorHeld:
         if identity:
             (self.before if self.held is None else self.since).append(identity)
 
-    def faults(self, said, release, identity, written=False, leased=False):
+    def found(self, said, schemas):
+        """The floor as the API answers it before an upgrade (`said`), and
+        each store's schema version then (schemas_read). A floor that did
+        not read lists nothing, so no repeat is ruled over it."""
+        self.before_it, _, self.floor_unread = floor_data(said)
+        self.listed, self.schemas = floor_raises(self.before_it or {}) or [], schemas
+
+    def carried_on(self):
+        """Why the floor as held after the upgrade does not carry on from the
+        one before it: every raise listed then listed still, first, and the
+        floor never lower, whether or not it says a member with a lease
+        raised (the review of 2026-12-22, E: `raises` gone read as none
+        ever raised, and passed). Nothing where the arm read none before
+        it; what is held to nothing is said in `unheld`: a floor that did not
+        read or is no number, and raises that did not or were as many as it
+        keeps, whose oldest the next drops."""
+        self.unheld = self.floor_unread
+        if self.before_it is None:
+            return []
+        unheld = []
+        if floor_raises(self.before_it) is None:
+            unheld.append(f"the raises it listed before the upgrade do not read ({self.before_it.get('raises')!r})")
+        if len(self.listed) >= FLOOR_KEPT:
+            unheld.append(f"it listed {len(self.listed)} raises before the upgrade, the most it keeps")
+        was, floor = (str((data or {}).get("floor", "")) for data in (self.before_it, self.held))
+        if not was.isdigit():
+            unheld.append(f"the floor before the upgrade is {was or 'none'}, no number")
+        self.unheld = "; ".join(unheld)
+        raises = floor_raises(self.held or {})
+        if raises is None:
+            return [f"the generation floor's raises do not read ({self.held.get('raises')!r})"]
+        left = []
+        if len(self.listed) < FLOOR_KEPT and raises[:len(self.listed)] != self.listed:
+            left.append(f"a raise the floor listed before the upgrade is gone: {self.listed} before it, "
+                        f"{raises[:len(self.listed)]} now")
+        if was.isdigit() and not (floor.isdigit() and int(floor) >= int(was)):
+            left.append(f"the generation floor is {floor or 'none'} after the upgrade, {was} before it")
+        return left
+
+    def repeat_asked(self, identity, now):
+        """Whether the upgrade's first leased start may repeat the last raise
+        listed before it, and whether it must (`(named, due)`), `now`
+        config's schema version after it; `unread` names what was not read
+        where that leaves the second untold."""
+        was = (self.schemas or {}).get("config")
+        named = was is not None and now is not None and was < IDENTITY_NAMED <= now
+        self.unread = [what for what, missing in (
+            ("config's schema before the upgrade", was is None), ("config's schema after the upgrade", now is None),
+            (f"the floor before the upgrade ({self.floor_unread})", self.floor_unread),
+            ("the config database's identity before the upgrade", not self.before),
+            ("the config database's identity now", not identity)) if missing]
+        if (self.schemas is None or was is not None and was >= IDENTITY_NAMED or now is not None
+                and now < IDENTITY_NAMED or not self.floor_unread and not self.listed):
+            self.unread = []  # no upgrade held here, or none that asks a repeat
+        return named, named and not self.unread
+
+    def faults(self, said, release, identity, written=False, leased=False, schemas=None):
         """Why the floor, as the API answers it now (`said`) with the config
         database at `identity`, does not stand (floor_stands). `written`: it
         is held from now, and, where members with a lease started on this
         chart (`leased`), is the first leased start's (floor_first_raised).
         `leased` at any look: the floor lists `identity`. An identity not
-        read ("") is a fault."""
+        read ("") is a fault. `schemas`: each store's schema version now,
+        read with `written` after an upgrade; where config's went past 0044
+        since `found`, that start's one repeat is ruled, and asked where the
+        identity did not move (ruled_repeat, repeat_asked); a version not
+        read rules none, and what was not read is in `unread`."""
         left = []
         if written:
             self.held, self.since = floor_data(said)[0], []
+            left += self.carried_on()
         if identity:
             self.since.append(identity)
         if written and leased:
-            left += floor_first_raised(self.held or {}, (self.before + self.since) if identity else [])
+            named, due = self.repeat_asked(identity, (schemas or {}).get("config"))
+            left += floor_first_raised(self.held or {}, (self.before + self.since) if identity else [],
+                                       self.listed if named else [], due)
         return left + floor_stands(said, release, self.held, self.since if identity else [],
                                    identity if leased else None)
 
@@ -773,11 +1094,11 @@ def floor_asked(namespace, full, write=False, run=subprocess.run):
 
 
 def rollback_settled(namespace, release, moved, ours, seconds, every=5, read=rollback_read, sleep=time.sleep,
-                     excused=(), across=False):
+                     excused=(), across=False, unraised=()):
     """A rollback waited for, within `seconds`, until every workload of the
     release has rolled out or, across the migrations of `moved`, it is
     refused as ruled; read once where `seconds` is 0. The StatefulSets
-    named in `excused` are not waited for. Answers which ("rolled out",
+    named in `excused` are not waited for; `unraised` is refused_as_ruled's. Answers which ("rolled out",
     "refused as ruled", or "" for neither), what was left at the last look,
     and what the refused pods said. `across` the bus's grammar change it is
     refused as ruled where each pod not ready is held to its reason, a
@@ -787,7 +1108,8 @@ def rollback_settled(namespace, release, moved, ours, seconds, every=5, read=rol
         if look:
             sleep(every)
         try:
-            whole, ruled, said = read(namespace, release, moved, ours, excused, **({"across": True} if across else {}))
+            whole, ruled, said = read(namespace, release, moved, ours, excused, unraised,
+                                      **({"across": True} if across else {}))
         except (RuntimeError, ValueError, KeyError) as failed:
             left = [str(failed)[:200]]
             continue
@@ -1029,6 +1351,29 @@ def rolled_forward(began, servers, members, unanswered, apart_ms=5000):
                      f"{measured[f'{component}_stop_s']}s, the longest of {runs} run(s) and "
                      f"{len(times_ms)} write(s) not answered")
     return lines, measured
+
+
+def restarted(pods):
+    """Each container of `pods`, as the API answers them, that restarted:
+    `(pod, container, restarts)`, an init container too, sorted."""
+    return sorted((pod["metadata"]["name"], status["name"], status["restartCount"]) for pod in pods
+                  for status in pod["status"].get("initContainerStatuses", []) + pod["status"].get("containerStatuses", [])
+                  if status.get("restartCount", 0))
+
+
+def last_words(namespace, restarted, run=subprocess.run, lines=40):
+    """What each of `restarted`'s containers said before it restarted, a
+    line each under its name, read when the restart is found: a later
+    rollout replaces the pod, and its words go with it (PR CI 51298530781,
+    two stores' pods restarted in an upgrade and replaced by the rollback
+    after). `run` is how kubectl is run."""
+    said = []
+    for pod, container, _ in restarted:
+        done = run(["kubectl", "--namespace", namespace, "logs", pod, "-c", container, "--previous", "--timestamps",
+                    f"--tail={lines}"], capture_output=True, text=True, errors="replace")
+        kept = re.sub(r"\x1b\[[0-9;]*m", "", done.stdout).splitlines()
+        said += [f"{pod}/{container}: {line}" for line in kept or [f"nothing read: {done.stderr.strip()[-200:]}"]]
+    return said
 
 
 def deployment(name, replicas, updated, ready, available=None, total=None, generation=1, observed=1, strategy=None):

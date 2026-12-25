@@ -36,6 +36,9 @@ of `make e2e-harness-check`.
   (a contract's stage branch), read from PRE_PUSH_BASE here and from the
   pull request's or the merge group's base in CI, and main where neither
   says (P31a-4, 2026-12-04).
+- tools/ci-upgrade-chart.sh: the upgrade runs start from the chart published
+  last, or from the one a stage branch pins, whose commit the branch must
+  hold; a pin on a change going into main fails.
 - tools/release-candidate.sh tag --proof and read: the proof of a tree goes
   on its candidate as the list's annotations, and none without it; read
   says the list's annotations and its images' version, and fails where
@@ -887,6 +890,92 @@ class SdkRef(unittest.TestCase):
                 text = f.read()
             self.assertIn("tools/ci-sdk.sh", text, workflow)
             self.assertNotIn("git ls-remote --exit-code --heads \"$SDK\"", text, workflow)
+
+
+class UpgradeChart(unittest.TestCase):
+    """ci-upgrade-chart.sh in a repository of its own of two commits, one on
+    a side branch, with helm stood in for: it answers the version asked, or
+    0.1.9, and the commit $BUILT_FROM; nothing where that is empty."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="v32-chart-")
+        self.addCleanup(shutil.rmtree, self.root)
+        self.tools = os.path.join(self.root, "tools")
+        self.bin = os.path.join(self.root, "bin")
+        os.makedirs(self.tools)
+        os.makedirs(self.bin)
+        shutil.copy(os.path.join(TOOLS, "ci-upgrade-chart.sh"), self.tools)
+        stub(self.bin, "timeout", 'shift; exec "$@"\n')
+        stub(self.bin, "helm", '[ -n "$BUILT_FROM" ] || exit 1\n'
+                               'echo "appVersion: $BUILT_FROM"; echo "version: ${5:-0.1.9}"\n')
+        self.git("init", "-q", "-b", "stage")
+        self.held = self.commit("held")
+        self.git("checkout", "-q", "-b", "main")
+        self.lacked = self.commit("lacked")
+        self.git("checkout", "-q", "stage")
+
+    def git(self, *args):
+        return subprocess.run(
+            ["git", "-C", self.root, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", *args],
+            check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(self, message):
+        self.git("commit", "-q", "--allow-empty", "--no-gpg-sign", "-m", message)
+        return self.git("rev-parse", "--short", "HEAD")
+
+    def read(self, into, pin=None, built_from="abc1234"):
+        path = os.path.join(self.tools, "ci-upgrade-chart.txt")
+        if pin is not None:
+            with open(path, "w") as f:
+                f.write("# a comment naming 0.1.1\n\n" + pin + "\n")
+        env = dict(os.environ, PATH=self.bin + os.pathsep + os.environ["PATH"], BUILT_FROM=built_from)
+        done = subprocess.run([os.path.join(self.tools, "ci-upgrade-chart.sh"), into, "oci://charts/meridian-runtime"],
+                              capture_output=True, text=True, env=env)
+        return done.returncode, done.stdout.strip(), done.stderr
+
+    def test_with_no_pin_the_chart_published_last_is_read_whatever_the_target(self):
+        for into in ("main", "stage"):
+            self.assertEqual(self.read(into), (0, "0.1.9", ""))
+
+    def test_with_no_pin_a_chart_not_read_is_empty_and_fails_nothing(self):
+        self.assertEqual(self.read("main", built_from=""), (0, "", ""))
+
+    def test_a_pin_whose_commit_the_branch_holds_is_read_and_said(self):
+        code, version, said = self.read("stage", pin="0.1.3", built_from=self.held)
+        self.assertEqual((code, version), (0, "0.1.3"), said)
+        self.assertIn("::notice", said)
+
+    def test_a_pin_whose_commit_the_branch_lacks_fails(self):
+        for commit in (self.lacked, "abc1234"):
+            code, version, said = self.read("stage", pin="0.1.3", built_from=commit)
+            self.assertEqual((code, version), (1, ""), said)
+            self.assertIn(commit, said)
+
+    def test_a_pin_on_a_change_going_into_main_fails(self):
+        code, version, said = self.read("main", pin="0.1.3", built_from=self.held)
+        self.assertEqual((code, version), (1, ""), said)
+        self.assertIn("delete tools/ci-upgrade-chart.txt", said)
+
+    def test_a_pin_naming_no_version_fails(self):
+        for pin in ("", "latest", "0.1.3;id"):
+            code, version, said = self.read("stage", pin=pin, built_from=self.held)
+            self.assertEqual((code, version), (1, ""), said)
+
+    def test_a_pinned_chart_not_read_is_a_warning_and_still_the_pin(self):
+        code, version, said = self.read("stage", pin="0.1.3", built_from="")
+        self.assertEqual((code, version), (0, "0.1.3"), said)
+        self.assertIn("::warning", said)
+
+    def test_this_checkout_pins_none_on_a_change_going_into_main(self):
+        pinned = os.path.exists(os.path.join(TOOLS, "ci-upgrade-chart.txt"))
+        self.assertFalse(pinned and change_target(os.environ) == "main",
+                         "tools/ci-upgrade-chart.txt is a stage branch's: delete it on a change going into main")
+
+    def test_ci_reads_the_upgrade_runs_chart_with_the_script(self):
+        with open(os.path.join(TOOLS, "..", ".github", "workflows", "ci.yaml")) as f:
+            text = f.read()
+        self.assertIn('chart=$(timeout 45 tools/ci-upgrade-chart.sh "$INTO" "$published")', text)
+        self.assertIn("(github.event_name == 'merge_group' && 'main')", text)
 
 
 class NightRun(unittest.TestCase):

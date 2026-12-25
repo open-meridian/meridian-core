@@ -3,11 +3,19 @@ use std::sync::Mutex;
 
 use ed25519_dalek::pkcs8::DecodePublicKey;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-use meridian_first_run::cluster::{Cluster, ClusterError, Workload};
+use meridian_first_run::cluster::{Cluster, ClusterError, Grant, Workload};
 
 use super::*;
 
 const T0: i64 = 1_790_380_800_000_000_000;
+
+fn grant(binding: &str) -> Grant {
+    Grant {
+        binding: binding.into(),
+        revision: "3".into(),
+        former: "old".into(),
+    }
+}
 
 /// A cluster that keeps what it is told, in order, and can refuse one call.
 #[derive(Default)]
@@ -47,8 +55,11 @@ impl Cluster for Kept {
     async fn restart(&self, _: &str) -> Result<(), ClusterError> {
         unreachable!("the key Job restarts nothing")
     }
-    async fn drop_own_rights(&self, binding: &str) -> Result<(), ClusterError> {
-        self.done.lock().unwrap().push(format!("dropped {binding}"));
+    async fn drop_own_rights(&self, grant: &Grant) -> Result<(), ClusterError> {
+        self.done
+            .lock()
+            .unwrap()
+            .push(format!("dropped {}", grant.binding));
         Ok(())
     }
     async fn secret_has_key(&self, _: &str, key: &str) -> Result<bool, ClusterError> {
@@ -75,7 +86,7 @@ fn claims() -> CallerClaims {
 #[tokio::test]
 async fn a_key_is_made_public_half_first_and_the_rights_given_up() {
     let cluster = Kept::default();
-    let made = provision(&cluster, "d-signing", "d-keys", "d-key-job", T0)
+    let made = provision(&cluster, "d-signing", "d-keys", &grant("d-key-job"), T0)
         .await
         .unwrap();
     let Provisioned::Made(key_id) = made else {
@@ -98,10 +109,14 @@ async fn a_key_is_made_public_half_first_and_the_rights_given_up() {
 #[tokio::test]
 async fn a_key_already_made_is_kept_and_the_rights_still_given_up() {
     let cluster = Kept::default();
-    provision(&cluster, "s", "c", "b", T0).await.unwrap();
+    provision(&cluster, "s", "c", &grant("b"), T0)
+        .await
+        .unwrap();
     let before = cluster.secret.lock().unwrap().clone();
     assert_eq!(
-        provision(&cluster, "s", "c", "b", T0).await.unwrap(),
+        provision(&cluster, "s", "c", &grant("b"), T0)
+            .await
+            .unwrap(),
         Provisioned::Kept
     );
     assert_eq!(*cluster.secret.lock().unwrap(), before, "untouched");
@@ -114,7 +129,9 @@ async fn a_failed_write_still_gives_the_rights_up() {
         refuse_secret: true,
         ..Default::default()
     };
-    assert!(provision(&cluster, "s", "c", "b", T0).await.is_err());
+    assert!(provision(&cluster, "s", "c", &grant("b"), T0)
+        .await
+        .is_err());
     assert_eq!(cluster.done.lock().unwrap().last().unwrap(), "dropped b");
 }
 

@@ -67,6 +67,15 @@ pub fn open_key(account_id: &str, from: &str, closing_sequence: u64) -> String {
     format!("account-open:{account_id}:{from}:{closing_sequence}")
 }
 
+/// The partition the close `key`, a move's open, is the open of was made
+/// in: where the account is brought from. An account's ID may hold a
+/// colon; a partition's name and a sequence hold none.
+pub fn opens_from(key: &str) -> Option<&str> {
+    let mut parts = key.strip_prefix("account-open:")?.rsplitn(3, ':');
+    parts.next()?;
+    parts.next().filter(|_| parts.next().is_some())
+}
+
 /// Whether `key` is a move's open: the one act an account between its
 /// close and its open takes.
 pub fn is_open_key(key: &str) -> bool {
@@ -535,6 +544,19 @@ pub fn move_account_with(
     // The open, in the new partition: handed to its writer where another
     // group writes it.
     let key = open_key(account, &closed.from_partition, closed.closing_sequence);
+    // Its row switched in the ownership record first, by the source's
+    // writer, after the close (DL 2026-12-20, 4e option B; M2 4.2's last
+    // paragraph): never for a close opened already -- a re-sent request
+    // after the account moved on and back would move the record's row
+    // again.
+    if !journal.iter().any(|entry| entry.idempotency_key == key) {
+        store.switch_account(account, &closed.from_partition, &closed.to_partition)?;
+    }
+    // A member stopped between the switch and the open leaves the record
+    // naming the target, not opened there (M2 4.2 step 5): a test stops it
+    // here.
+    meridian_changes::moves::points::reached("book.account.switched", account)
+        .map_err(StoreError::Unavailable)?;
     // The open is its own entry, not the request's: the close carries the
     // request's message ID, and the book holds a message once (its unique
     // book_entry_message). Within one database the open under the same ID
