@@ -783,7 +783,7 @@ def standing_from(readiness, began):
     return stretch[-1][0], "the oldest word its log's tail kept: the stretch may have begun before it"
 
 
-def slow_to_be_ready(roll, leased, ours, full, asking=None):
+def slow_to_be_ready(roll, leased, ours, full, asking=None, nobody=()):
     """`(faults, waited)`, from a watched upgrade: each time a pod of a
     leased store on this checkout's image (`ours`) was not ready, from when
     it first stood by or turned so -- one standing not ready at the first
@@ -797,7 +797,9 @@ def slow_to_be_ready(roll, leased, ours, full, asking=None):
     One ready or never so by the roll's end with no word at all as a
     standby is a fault, and so is one still there and not ready at the end.
     `asking` are the components whose standby asks its writer and says its
-    readiness: another's, the launcher's, is ready where it stands by."""
+    readiness: another's, the launcher's, is ready where it stands by. Of a
+    store in `nobody` (allowed no holder at the roll's start) a turn beside
+    nobody is timed too: no writer gave that Lease up in this roll."""
     faults, waited, rolled = [], [], brokers_rolled_at(roll, ours, back=False)
     counted = counted_at(roll, full)
     began, last = roll["first"]["at"], roll["last"]
@@ -825,9 +827,10 @@ def slow_to_be_ready(roll, leased, ours, full, asking=None):
             held = holder_at(roll, lease, max(start, began))
             if held and ours in roll["pods"].get(held, {}).get("images", [ours]):
                 continue
-            if turned and not (held and said):
-                # A writer that gave its Lease up; and a turn with no word
-                # is the other rule's (`unready_beside_a_published_holder`).
+            if turned and not ((held or pod["component"] in nobody) and said):
+                # A writer that gave its Lease up, but of a store nobody
+                # held when the roll began; and a turn with no word is the
+                # other rule's (`unready_beside_a_published_holder`).
                 continue
             ends = [(e["at"], e["what"]) for e in mine if e["what"] in ("ready", "going", "gone")
                     and (e["at"] > seen_at or not turned)]
@@ -853,7 +856,7 @@ def slow_to_be_ready(roll, leased, ours, full, asking=None):
     return faults, waited
 
 
-def unready_beside_a_published_holder(roll, leased, ours, full):
+def unready_beside_a_published_holder(roll, leased, ours, full, nobody=()):
     """`(faults, refused)`, from a watched upgrade. A standby is ready
     exactly when it could take the seat: its last ask taken by its server
     on the connection it has now, answered or not (the decisions log,
@@ -870,7 +873,14 @@ def unready_beside_a_published_holder(roll, leased, ours, full):
 
     One that said why is named in `refused`, and is a fault where it is
     still there and not ready at the roll's last look, every server
-    rolled."""
+    rolled.
+
+    A store in `nobody` -- allowed no holder at the roll's start, ruled to
+    serve nothing while rolled back (moved.py) -- has no published holder
+    to be beside: a copy of it that turned not ready while nobody held its
+    Lease is held to its words the same way (the review of the harness,
+    2026-12-25, finding 4). It was ready, so its server took its ask, and
+    the Lease was free to take."""
     faults, refused = [], []
     for event in roll["events"]:
         who, pod = event["who"], roll["pods"].get(event["who"], {})
@@ -878,10 +888,12 @@ def unready_beside_a_published_holder(roll, leased, ours, full):
                 or ours not in pod.get("images", []):
             continue
         held = holder_at(roll, f"{full}-{pod['component']}", event["at"])
-        if not held or held == who or ours in roll["pods"].get(held, {}).get("images", [ours]):
+        free = not held and pod["component"] in nobody
+        if not free and (not held or held == who or ours in roll["pods"].get(held, {}).get("images", [ours])):
             continue
-        when = (f"{who} turned not ready +{round(event['at'] - roll['first']['at'])}s while {held}, of the "
-                f"published release, held the {pod['component']}'s Lease")
+        when = (f"{who} turned not ready +{round(event['at'] - roll['first']['at'])}s while "
+                + (f"nobody held the {pod['component']}'s Lease, a store allowed no holder at the roll's start"
+                   if free else f"{held}, of the published release, held the {pod['component']}'s Lease"))
         now, after = roll["last"]["pods"].get(who), event.get("after", event["at"])
         given, spoken = not_ready_for(event.get("said", []), after), of_readiness(words(event.get("said", [])))
         if not given:
@@ -1265,12 +1277,15 @@ class Rolls:
             s.check(not unknown, f"{what}: each word a standby of the upgraded release said of itself is one this "
                     f"harness knows (rolls.py, WORDS)" + (f"; not known: {'; '.join(unknown)}" if unknown else ""))
         if upgrade:
-            unready, refused = unready_beside_a_published_holder(roll, self.leased, self.ours, self.full)
+            unready, refused = unready_beside_a_published_holder(roll, self.leased, self.ours, self.full, self.nobody)
             s.check(not unready, f"{what}: no standby of the upgraded release turned not ready while a pod of the "
-                    f"published one held its Lease but said why it could not take it, within {TURNS_WITHIN}s "
+                    f"published one held its Lease"
+                    + (f", or nobody that of a store allowed no holder at the roll's start ({', '.join(self.nobody)}),"
+                       if self.nobody else "") + f" but said why it could not take it, within {TURNS_WITHIN}s "
                     f"before, and was ready again once "
                     f"its server rolled ({'; '.join(unready + refused) or 'none turned not ready'})")
-            slow, waited = slow_to_be_ready(roll, self.leased, self.ours, self.full, asking=self.stepping)
+            slow, waited = slow_to_be_ready(roll, self.leased, self.ours, self.full, asking=self.stepping,
+                                            nobody=self.nobody)
             s.check(not slow, f"{what}: no standby of the upgraded release was not ready beside a published holder for "
                     f"longer than each reason its log gives allows (a first word {FIRST_WORD_WITHIN}s, a connection "
                     f"settling {SETTLES_WITHIN}s, refused {MOVES_WITHIN}s past the broker's roll, another "

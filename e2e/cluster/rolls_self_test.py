@@ -1369,6 +1369,46 @@ def a_look_at_a_held_stores_lease_that_was_not_answered_is_no_answer(holds):
           "the run asks the watch, not `kubectl get lease`, at both places it asks who holds a held store's Lease")
 
 
+def a_held_stores_copy_that_turns_not_ready_beside_nobody_is_held_to_its_words(holds):
+    """The review's finding 4: in the second upgrade a copy of a store
+    allowed no holder at its start that was ready and turned not ready
+    while nobody held its Lease was judged by neither rule: one asks for a
+    published holder, the other for any. Ruled built (the decisions log,
+    2026-12-25, "Part 3a's harness after its second red round", 4): such a
+    turn is held to its words, as one beside a published holder is."""
+    READY, AWAY = "ready, it could take the lease", "not ready, it has no connection to the broker now"
+    FIRST, REFUSED = "not ready, nothing asked yet on this connection", "not ready, the broker refused its ask on this connection"
+
+    def again(*said, back=6, taker="conductor-new-a", nobody=("conductor",), take=7):
+        """`conductor-new-a` ready at 2, not ready from 4 to `back`, beside
+        nobody until `taker` takes the Lease at `take`."""
+        def at(n):
+            return ([pod("conductor-new-a", ready=n in (2, 3) or n >= back), pod("conductor-new-b", ready=n >= 2),
+                     *upgraded(3 if n else 0)], {"conductor": taker if n >= take else ""})
+        lines = [(-50, word(-50, REFUSED, 1)), (0.5, word(0.5, FIRST, 2)), (0.6, word(0.6, READY, 2)),
+                 *[(when, word(when, why, connection)) for when, why, connection in said]]
+        s = driven([at(n) for n in range(take + 1)], said={"conductor-new-a": lines, "conductor-new-b": lines[:3]},
+                   leased=("conductor",), stepping=("conductor",), upgrade=True, nobody=nobody)[0]
+        return s, [what for what in s.failed() if "turned not ready while" in what or "longer than each reason" in what]
+    s, mine = again((3.2, AWAY, 2), (5.0, FIRST, 3), (5.1, READY, 3))
+    holds(s.failed() == [] and any("conductor-new-a turned not ready +4s while nobody held the conductor's Lease" in what
+                                   and "ready again" in what for _, what in s.checked), True,
+          f"a copy that turned not ready beside nobody, saying why, and was ready again passes, and is named ({s.checked})")
+    s, mine = again((5.1, READY, 2))
+    holds(len(mine) == 1 and "while nobody held the conductor's Lease" in mine[0]
+          and "its log does not say why it could not take the Lease" in mine[0], True,
+          f"planted: a copy that turned not ready beside nobody with no word why fails ({s.failed()})")
+    s, mine = again((3.2, AWAY, 2), back=99, taker="conductor-new-b")
+    holds(any("while nobody held the conductor's Lease" in what and "still not ready at the roll's end" in what
+              for what in mine), True, f"planted: one that said why and is still not ready at the roll's end fails ({mine})")
+    s, mine = again((3.2, AWAY, 2), (3.3, FIRST, 3), (30.0, READY, 3), back=31, take=32)
+    holds(len(mine) == 1 and "conductor-new-a turned not ready +3s" in mine[0] and "past 22s" in mine[0], True,
+          f"planted: one that said why and settled for longer than its reason allows fails ({mine})")
+    s, mine = again((5.1, READY, 2), nobody=())
+    holds(mine == [] and any("held by nobody: conductor" in what for what in s.failed()), True,
+          f"a store not named is not asked this: nobody holding it is the first look's fault, as it was ({s.failed()})")
+
+
 def self_test(holds):
     the_words_a_standby_says_are_the_list(holds)
     the_ha_upgrade_runs_rolls_are_each_steered_watched_and_judged(holds)
@@ -1385,3 +1425,4 @@ def self_test(holds):
     the_second_upgrade_allows_a_moved_stores_published_copy_its_crash_loop_and_no_other(holds)
     a_standing_copys_wait_starts_at_its_last_stretch_not_ready_before_the_first_look(holds)
     a_look_at_a_held_stores_lease_that_was_not_answered_is_no_answer(holds)
+    a_held_stores_copy_that_turns_not_ready_beside_nobody_is_held_to_its_words(holds)
