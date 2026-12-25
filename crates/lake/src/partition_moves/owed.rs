@@ -328,7 +328,7 @@ impl Mover {
     /// A move of `partition` where the record places it in a group past the
     /// count and it is open there: the group the count places it in raises
     /// and writes it, and no move takes it from there.
-    // INTERIM(v32): a range open under a writer group past a lowered count keeps that group's name in the ownership record, is moved by nothing, and is written by the group the count places it in above the record's token for the row, or at it once the record's seed has brought the row to it (I1, I2), until the count is raised again; and one let go for such a group and moved on, its let-go lost by a failover between the mover's last look and the record's switch, is open to a raise past its close; and one whose move onward was aborted after it raised the let-go row is held too, the source of its last move no longer shown; ended by rows part 6, a lowering refused while a going group holds an item
+    // INTERIM(v32): a range open under a writer group past a lowered count keeps that group's name in the ownership record, is moved by nothing, and is written by the group the count places it in above the record's token for the row, or at it once the record's seed has brought the row to it (I1, I2), until the count is raised again; and one left at the own row of a group that never raised it, by a raise writing the rows of every group past its count before the count was raised part-way, or new at the control head's token, is refused at each write and not held by the sweep; and one let go for such a group and moved on, its let-go lost by a failover between the mover's last look and the record's switch, is open to a raise past its close; and one whose move onward was aborted after it raised the let-go row is held too, the source of its last move no longer shown; ended by rows part 6, a lowering refused while a going group holds an item
     ///
     /// Refused, naming the count to go back to.
     pub(super) fn moved_past_the_count(&self, partition: &str) -> Result<()> {
@@ -405,14 +405,19 @@ impl Mover {
         let Ok(here) = self.database_named(partition, row.database) else {
             return AsIs::Held;
         };
-        // What that group raised to there, read before the row's lock is
-        // asked for: a raise since lifts the range above its row's token.
-        let raised = match here.raised_to(self.placed(partition)) {
-            Ok(raised) => raised,
-            Err(failed) => {
-                tracing::warn!(partition, %failed, "a range past the count was not looked at");
-                return AsIs::Held;
-            }
+        // What that group raised to there, asked only of a range at exactly
+        // its row's token, which the two tokens alone do not tell, and read
+        // before the row's lock is asked for: a raise since lifts the range
+        // above its row's token.
+        let raised = match head.token == row.token {
+            true => match here.raised_to(self.placed(partition)) {
+                Ok(raised) => raised,
+                Err(failed) => {
+                    tracing::warn!(partition, %failed, "a range past the count was not looked at");
+                    return AsIs::Held;
+                }
+            },
+            false => None,
         };
         if raised_as_placed(row, head.token, raised) {
             here.settled(partition);

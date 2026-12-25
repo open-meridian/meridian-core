@@ -222,25 +222,18 @@ fn group_token(client: &mut impl GenericClient, group: u32) -> Result<(i32, i64)
 
 impl PostgresStore {
     /// The token writer group `group` last raised to in this database, as
-    /// its own row here keeps it (the control head for group 0): written by
-    /// its raise in one transaction with every range it raised, under their
-    /// locks. So a range held at exactly this token was raised by that
-    /// group. None where the group has no row here.
+    /// its own row here keeps it, where [`look::own_row`] says that row is:
+    /// the control head for group 0 in database 0 and at one group, its
+    /// `lake_writer_group` row otherwise, since the control head of a
+    /// database past the first is raised by the group that leads it. Its
+    /// raise writes that row in one transaction with every range it raises,
+    /// under their locks. None where the group has no row here.
     pub(crate) fn raised_to(&self, group: u32) -> Result<Option<meridian_changes::token::Token>> {
-        let mut conn = self.conn()?;
-        let found = if group == 0 {
-            conn.query_opt(
-                "SELECT generation, epoch FROM lake_change_head WHERE partition = 'control'",
-                &[],
-            )
-        } else {
-            conn.query_opt(
-                "SELECT generation, epoch FROM lake_writer_group WHERE writer_group = $1",
-                &[&(group as i32)],
-            )
-        }
-        .map_err(unavailable)?;
-        Ok(found.map(|row| meridian_changes::captured::stored(row.get(0), row.get(1))))
+        let its = meridian_changes::groups::Groups::new(group, self.groups.count())
+            .map_err(StoreError::Unavailable)?;
+        let (_, own) =
+            look::group_row(&mut *self.conn()?, its, self.database).map_err(unavailable)?;
+        Ok(own.map(|row| row.token))
     }
 }
 
