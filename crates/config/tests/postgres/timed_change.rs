@@ -98,11 +98,12 @@ fn each_change_on_a_record_that_stops_answering_is_not_known_in_time() {
         }
         threads.spawn(|| {
             let (url, _store, [zero, _]) = moving_accounts("own_timed_acc");
+            let read = super::account::newest(&url);
             let frozen = Frozen::at(&url, "ownership_move_account");
             let asks = Asks::default();
             given_up(|| {
                 let open = frozen.open();
-                meridian_changes::account::move_to(&asks, &open, "ACC-1", "P0", "P1", &zero)
+                meridian_changes::account::move_to(&asks, &open, "ACC-1", "P0", "P1", &zero, read)
                     .map(|_| ())
             });
             frozen.answers();
@@ -147,9 +148,10 @@ fn each_change_whose_commit_waits_two_seconds_is_made() {
         }
         threads.spawn(|| {
             let (url, _store, [zero, _]) = moving_accounts("own_waits_acc");
+            let read = super::account::newest(&url);
             made(&url, &|open| {
                 let asks = Asks::default();
-                meridian_changes::account::move_to(&asks, open, "ACC-1", "P0", "P1", &zero)
+                meridian_changes::account::move_to(&asks, open, "ACC-1", "P0", "P1", &zero, read)
                     .unwrap();
             });
         });
@@ -220,9 +222,10 @@ fn a_change_its_caller_gave_up_on_before_it_was_sent_is_never_sent() {
         }
         threads.spawn(|| {
             let (url, _store, [zero, _]) = moving_accounts("own_unsent_acc");
+            let read = super::account::newest(&url);
             sent_nothing(&url, |open| {
                 let asks = Asks::default();
-                meridian_changes::account::move_to(&asks, open, "ACC-1", "P0", "P1", &zero)
+                meridian_changes::account::move_to(&asks, open, "ACC-1", "P0", "P1", &zero, read)
                     .map(|_| ())
             });
         });

@@ -322,7 +322,9 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("../migrations/0047_ownership_split.sql"),
         then: None,
     },
-    // An item's last switch, read by the item (M2 4.2 step 5; rows PR 1c).
+    // An item's last switch, read by the item (M2 4.2 step 5), and an
+    // account's move naming the newest change its request read (4.5; rows
+    // PR 1c).
     Migration {
         version: 48,
         name: "ownership_last_switch",

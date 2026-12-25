@@ -73,17 +73,19 @@ fn called(
     let mut client = connected(url).expect("the record answers");
     let its = client
         .query_one(
-            "SELECT pg_get_function_arguments(oid), pg_get_function_result(oid) FROM pg_proc
-              WHERE proname = $1 AND pronamespace = current_schema()::regnamespace",
+            "SELECT pg_get_function_arguments(oid), pg_get_function_result(oid),
+                    pg_get_function_identity_arguments(oid) FROM pg_proc
+              WHERE proname = $1 AND pronamespace = current_schema()::regnamespace
+              ORDER BY pronargs DESC LIMIT 1",
             &[&function],
         )
-        .expect("one function of the name");
-    let (arguments, result): (String, String) = (its.get(0), its.get(1));
+        .expect("a function of the name");
+    let (arguments, result, of): (String, String, String) = (its.get(0), its.get(1), its.get(2));
     client
         .batch_execute(&format!(
             "DROP SEQUENCE IF EXISTS answers_lost;
              CREATE SEQUENCE answers_lost;
-             ALTER FUNCTION {function} RENAME TO {function}_answered;
+             ALTER FUNCTION {function}({of}) RENAME TO {function}_answered;
              CREATE FUNCTION {function}({arguments}) RETURNS {result} LANGUAGE plpgsql AS $$
              BEGIN
                  PERFORM nextval('answers_lost');
@@ -123,7 +125,7 @@ fn called(
         }
         client
             .batch_execute(&format!(
-                "DROP FUNCTION {function};
+                "DROP FUNCTION {function}({of});
                  ALTER FUNCTION {function}_answered RENAME TO {function}"
             ))
             .expect("the function is its own again");

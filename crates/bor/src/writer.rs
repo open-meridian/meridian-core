@@ -385,8 +385,18 @@ impl Store for Writer {
         self.inner.settle_move(account_id)
     }
 
-    fn switch_account(&self, account_id: &str, from: &str, to: &str) -> Result<()> {
-        self.inner.switch_account(account_id, from, to)
+    fn last_change(&self, account_id: &str) -> Result<Option<i64>> {
+        self.inner.last_change(account_id)
+    }
+
+    fn switch_account(
+        &self,
+        account_id: &str,
+        from: &str,
+        to: &str,
+        read: Option<i64>,
+    ) -> Result<()> {
+        self.inner.switch_account(account_id, from, to, read)
     }
 
     fn group_of_partition(&self, partition: &str) -> u32 {

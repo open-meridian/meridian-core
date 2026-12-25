@@ -387,6 +387,10 @@ pub fn move_account_with(
             ),
         ));
     }
+    // Before the journal, so that a close opened already is seen there, or
+    // the account's newest change is no longer this one and its switch
+    // below is refused (M2 4.5; DL 2026-12-25, "CTO batch 1225v", 1).
+    let read = store.last_change(account)?;
     let journal = store.journal(account)?;
     if journal.is_empty() {
         return Err(invalid(
@@ -554,10 +558,9 @@ pub fn move_account_with(
     // writer, after the close (DL 2026-12-20, 4e option B; M2 4.2's last
     // paragraph): never for a close opened already -- a re-sent request
     // after the account moved on and back would move the record's row
-    // again.
+    // again; opened since this read the journal, the record refuses it.
     if !journal.iter().any(|entry| entry.idempotency_key == key) {
-        // INTERIM(v32): the switch goes by the record's row and the source group's seat, and names no closing sequence: asked for by a request that read the journal before another opened the account and moved it back, it moves the account's row in the record away again, and a member that has not seen the account is sent to the partition it left and refused (the first shown by a test held out, the refusal by reading), until PR 1c has it name the close it is of
-        store.switch_account(account, &closed.from_partition, &closed.to_partition)?;
+        store.switch_account(account, &closed.from_partition, &closed.to_partition, read)?;
     }
     // A member stopped between the switch and the open leaves the record
     // naming the target, not opened there (M2 4.2 step 5): a test stops it

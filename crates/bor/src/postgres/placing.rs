@@ -352,7 +352,17 @@ impl PostgresStore {
     /// opened: it is left for a person. A record that does not answer
     /// refuses, naming the control database, and the move's open is not
     /// made by it.
-    pub(crate) fn switched_in_record(&self, account_id: &str, from: &str, to: &str) -> Result<()> {
+    ///
+    /// `read` is the account's newest change as the move read it before the
+    /// account's journal ([`Self::last_change_in_record`]): refused, to be
+    /// asked again, where the account was changed since.
+    pub(crate) fn switched_in_record(
+        &self,
+        account_id: &str,
+        from: &str,
+        to: &str,
+        read: Option<i64>,
+    ) -> Result<()> {
         let Some(placing) = self.placing.get() else {
             return Ok(());
         };
@@ -402,6 +412,7 @@ impl PostgresStore {
             from,
             to,
             &holder,
+            read,
         );
         match moved {
             Ok(_) => Ok(()),
@@ -771,6 +782,24 @@ impl PostgresStore {
             .asked(move |mut client| meridian_changes::account::recorded(&mut client, &account))
             .map(Some)
             .map_err(unread)
+    }
+
+    /// The sequence of `account_id`'s newest change in the record; none
+    /// where it keeps none, and where no record is wired. One that does not
+    /// answer refuses, to be asked again.
+    pub(crate) fn last_change_in_record(&self, account_id: &str) -> Result<Option<i64>> {
+        let Some(placing) = self.placing.get() else {
+            return Ok(None);
+        };
+        let account = account_id.to_string();
+        placing
+            .asked(move |mut client| meridian_changes::account::last_change(&mut client, &account))
+            .map_err(|words| {
+                StoreError::Unavailable(format!(
+                    "account {account_id}'s newest change in the record cannot be read: {words}: \
+                     ask again"
+                ))
+            })
     }
 
     /// `account_id`'s row in this database's book, in `partition` (`key`

@@ -868,7 +868,7 @@ fn not_made(
 }
 
 /// Whether the seat of `store`'s `writer_group` is `mover`'s at its token.
-pub(crate) fn seated_still(
+fn seated_still(
     client: &mut postgres::Client,
     store: &str,
     writer_group: u32,

@@ -73,17 +73,20 @@ pub(super) fn switched(
     by: &assignment::Mover,
 ) {
     let (generation, epoch) = by.seat.stored().unwrap();
+    let read = account::last_change(record, account).unwrap();
     record
         .query_one(
-            "SELECT ownership_move_account($1, $2, $3, $4, $5, $6)",
-            &[&account, &from, &to, &by.holder, &generation, &epoch],
+            "SELECT ownership_move_account($1, $2, $3, $4, $5, $6, $7)",
+            &[&account, &from, &to, &by.holder, &generation, &epoch, &read],
         )
         .unwrap();
 }
 
 impl Lost {
+    /// As a request that reads the account now asks for it.
     fn switch(&self) -> Result<(), StoreError> {
-        Store::switch_account(&self.store, &self.account, &self.from, &self.to)
+        let read = Store::last_change(&self.store, &self.account)?;
+        Store::switch_account(&self.store, &self.account, &self.from, &self.to, read)
     }
 
     fn held_in(&self) -> String {
@@ -160,7 +163,6 @@ fn an_accounts_switch_on_a_frozen_record_is_not_known_in_time() {
 /// is moved back. The first then goes on to its switch, of a close opened
 /// already: the record's row stays where the account is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-#[ignore = "not built yet: an account's switch in the record names the close it is of"]
 async fn a_switch_asked_for_after_its_account_moved_on_and_back_never_moves_its_row() {
     use meridian_changes::moves::points;
     let h = Arc::new(blocking(two_databases));
@@ -201,5 +203,49 @@ async fn a_switch_asked_for_after_its_account_moved_on_and_back_never_moves_its_
         blocking(|| held_in(&h, &account)).as_deref(),
         Some(from.as_str())
     );
+    blocking(move || drop(h));
+}
+
+/// Two requests make one account's move, the first held after its close
+/// while the second makes it whole: one switch and one open. The first is
+/// answered as made, or told to ask again, and is answered so then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn two_requests_of_one_move_of_an_account_switch_and_open_it_once() {
+    use meridian_changes::moves::points;
+    let h = Arc::new(blocking(two_databases));
+    let (from, to) = (partition_of(1, 0), partition_of(0, 0));
+    let account = accounts_in("ACC-ONE-SWITCH", &from, 1, &h.one.0, h.one.1.as_ref())
+        .await
+        .remove(0);
+    let (moving, there) = (h.clone(), to.clone());
+    let runtime = tokio::runtime::Handle::current();
+    let point = "book.account.closed";
+    points::arm(
+        point,
+        &account,
+        Arc::new(move |account: &str| {
+            points::disarm(point, account);
+            let moves = moved_by_request(&moving, 1, account, &there);
+            std::thread::scope(|scope| scope.spawn(|| runtime.block_on(moves)).join().unwrap())?;
+            Ok(())
+        }),
+    );
+    let first = moved_by_request(&h, 1, &account, &to).await;
+    points::disarm(point, &account);
+    if let Err(words) = first {
+        assert!(words.contains("ask again"), "{words}");
+        moved_by_request(&h, 1, &account, &to).await.unwrap();
+    }
+    assert_eq!(
+        blocking(|| account_causes(&h, &account)),
+        ["first-placement", "AccountMoved"]
+    );
+    let journal = blocking(|| h.zero.1.journal(&account)).unwrap();
+    let opens = journal
+        .iter()
+        .filter_map(meridian_bor::journal::moved_of)
+        .filter(|moved| moved.opening_sequence > 0)
+        .count();
+    assert_eq!(opens, 1);
     blocking(move || drop(h));
 }

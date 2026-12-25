@@ -54,7 +54,8 @@ fn a_session_on_the_record_given_a_time_writes_what_is_named_alone() {
 
     let placed = asks.list_in_time(&open, |client| account::place(client, "ACC-2", "P0"));
     assert_eq!(placed.as_deref(), Ok("P0"));
-    let moved = account::move_to(&asks, &open, "ACC-1", "P0", "P1", &zero);
+    let read = super::account::newest(&url);
+    let moved = account::move_to(&asks, &open, "ACC-1", "P0", "P1", &zero, read);
     assert_eq!(moved.as_deref(), Ok("P1"));
 
     let (url, _store, mover) = movable("own_read_only_item", "bor");

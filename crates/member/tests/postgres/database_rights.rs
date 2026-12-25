@@ -884,7 +884,16 @@ fn only_the_books_login_writes_account_rows() {
             epoch: 3,
         },
     };
-    match move_to(&Default::default(), &as_lake, "ACC-1", "P0", "P1", &anyone) {
+    let read = meridian_changes::account::last_change(&mut book, "ACC-1").unwrap();
+    match move_to(
+        &Default::default(),
+        &as_lake,
+        "ACC-1",
+        "P0",
+        "P1",
+        &anyone,
+        read,
+    ) {
         Err(meridian_changes::assignment::NotSet::Refused(words)) => assert!(
             words.starts_with(MOVE_REFUSED) && words.contains("meridian_lake"),
             "{words}"

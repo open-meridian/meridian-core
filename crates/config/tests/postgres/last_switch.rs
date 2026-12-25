@@ -89,6 +89,8 @@ fn a_seat_holders_login_reads_the_last_switch_and_not_the_feed() {
     .unwrap();
     let mut caller = holder.client();
     assert_eq!(source_of(&mut caller, &of.p1, &of.row()), Ok(Some(0)));
+    let read = meridian_changes::account::last_change(&mut caller, "ACC-1");
+    assert_eq!(read, Ok(None), "an account never placed");
     let refused = |client: &mut postgres::Client, statement: &str| {
         let read = client.query(statement, &[]);
         read.err().and_then(|failed| failed.code().cloned())
@@ -97,6 +99,8 @@ fn a_seat_holders_login_reads_the_last_switch_and_not_the_feed() {
     let feed = "SELECT was FROM ownership_change";
     assert_eq!(refused(&mut caller, feed), denied);
     let asked = "SELECT * FROM ownership_item_last_switch('bor', 'P1')";
+    assert_eq!(refused(&mut serving.client(), asked), denied, "no holder");
+    let asked = "SELECT * FROM ownership_account_last_change('ACC-1')";
     assert_eq!(refused(&mut serving.client(), asked), denied, "no holder");
 }
 

@@ -3561,8 +3561,18 @@ impl Store for PostgresStore {
         found
     }
 
-    fn switch_account(&self, account_id: &str, from: &str, to: &str) -> Result<()> {
-        self.switched_in_record(account_id, from, to)
+    fn last_change(&self, account_id: &str) -> Result<Option<i64>> {
+        self.last_change_in_record(account_id)
+    }
+
+    fn switch_account(
+        &self,
+        account_id: &str,
+        from: &str,
+        to: &str,
+        read: Option<i64>,
+    ) -> Result<()> {
+        self.switched_in_record(account_id, from, to, read)
     }
 
     fn place_first(&self, account_id: &str, key: &str) -> Result<String> {

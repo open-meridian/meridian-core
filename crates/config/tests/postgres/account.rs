@@ -373,6 +373,11 @@ pub(super) fn moving_accounts(tag: &str) -> (Scratch, PostgresStore, [assignment
     (url, kept, holders)
 }
 
+/// ACC-1's newest change, as its mover reads it.
+pub(super) fn newest(url: &str) -> Option<i64> {
+    meridian_changes::account::last_change(&mut client(url), "ACC-1").unwrap()
+}
+
 fn refused_move(answer: Result<String, assignment::NotSet>) -> String {
     match answer {
         Err(assignment::NotSet::Refused(words)) => words,
@@ -393,7 +398,16 @@ fn an_accounts_move_is_one_compare_and_set_won_by_the_source_groups_seat_holder(
     let mut record = client(&url);
     let before = last_change(&mut record);
     assert_eq!(
-        account::move_to(&Default::default(), &open, "ACC-1", "P0", "P1", &zero).unwrap(),
+        account::move_to(
+            &Default::default(),
+            &open,
+            "ACC-1",
+            "P0",
+            "P1",
+            &zero,
+            newest(&url)
+        )
+        .unwrap(),
         "P1"
     );
     assert_eq!(
@@ -411,7 +425,16 @@ fn an_accounts_move_is_one_compare_and_set_won_by_the_source_groups_seat_holder(
     );
     // From P1, group 1's: its seat's holder moves it on.
     assert_eq!(
-        account::move_to(&Default::default(), &open, "ACC-1", "P1", "P2", &one).unwrap(),
+        account::move_to(
+            &Default::default(),
+            &open,
+            "ACC-1",
+            "P1",
+            "P2",
+            &one,
+            newest(&url)
+        )
+        .unwrap(),
         "P2"
     );
 }
@@ -467,6 +490,7 @@ fn an_accounts_move_is_refused_by_name_for_each_row_or_seat_not_as_read() {
             from,
             to,
             holder,
+            account::last_change(&mut record, account).unwrap(),
         ));
         assert!(
             words.starts_with(MOVE_REFUSED) && words.contains(says),

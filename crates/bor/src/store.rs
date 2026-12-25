@@ -914,12 +914,29 @@ pub trait Store: Send + Sync {
         Ok(())
     }
 
+    /// The newest change of an account's row in the ownership record, by its
+    /// sequence (M2 4.5; DL 2026-12-25, "CTO batch 1225v", 1): a move reads
+    /// it before the account's journal, and names it at its switch. None
+    /// where the record holds no change of it, and where none is wired.
+    fn last_change(&self, account_id: &str) -> Result<Option<i64>> {
+        let _ = account_id;
+        Ok(None)
+    }
+
     /// An account's move switched in the ownership record (M2 4.2's last
     /// paragraph, 4.5; DL 2026-12-20, 4e option B): its row moved from
     /// `from` to `to` after its close and before its open, by the holder of
-    /// the seat of `from`'s writer group. Nothing where no record is wired.
-    fn switch_account(&self, account_id: &str, from: &str, to: &str) -> Result<()> {
-        let _ = (account_id, from, to);
+    /// the seat of `from`'s writer group, and only while the account's newest
+    /// change is `read` ([`Self::last_change`]). Nothing where no record is
+    /// wired.
+    fn switch_account(
+        &self,
+        account_id: &str,
+        from: &str,
+        to: &str,
+        read: Option<i64>,
+    ) -> Result<()> {
+        let _ = (account_id, from, to, read);
         Ok(())
     }
 
