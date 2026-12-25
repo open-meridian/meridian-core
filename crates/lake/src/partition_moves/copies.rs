@@ -184,7 +184,13 @@ impl Mover {
                 }
                 let gone = match self.stores[d].holds_latest(partition) {
                     Ok(false) => Ok(Some(0)),
-                    Ok(true) => self.let_go_in(d, partition, row.token),
+                    // Its open owed still: that source is not asked for its
+                    // lock, which one that does not answer holds up.
+                    Ok(true) => match self.is_open(named as usize, partition) {
+                        Ok(true) => self.let_go_in(d, partition, row.token),
+                        Ok(false) => Ok(None),
+                        Err(failed) => Err(failed),
+                    },
                     Err(failed) => Err(failed),
                 };
                 if let Ok(Some(_)) = &gone {

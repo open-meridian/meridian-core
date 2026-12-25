@@ -401,6 +401,13 @@ impl tracing::Subscriber for Said {
     fn exit(&self, _: &tracing::span::Id) {}
 }
 
+/// [`kept`] of each of `urls` alone.
+fn each_kept(urls: &[String]) -> Vec<Vec<String>> {
+    urls.iter()
+        .map(|url| kept(std::slice::from_ref(url)))
+        .collect()
+}
+
 /// `line`'s act stopped before its look, the record changed `to`, and let go
 /// on: every way it is not as the rule has it.
 fn faults(line: &Line, to: Changed, tag: &str) -> Vec<String> {
@@ -421,7 +428,7 @@ fn faults(line: &Line, to: Changed, tag: &str) -> Vec<String> {
                 looked.lock().unwrap().push(name);
                 let mut was = was.lock().unwrap();
                 if name == act && was.is_none() {
-                    *was = Some(kept(&urls));
+                    *was = Some(each_kept(&urls));
                     change(&record, partition, to);
                 }
                 Ok(())
@@ -457,11 +464,22 @@ fn faults(line: &Line, to: Changed, tag: &str) -> Vec<String> {
         fault(format!("{words:?} not said:\n{said}"));
     }
     let urls: Vec<String> = made.urls.iter().map(|url| url.to_string()).collect();
-    let now = kept(&urls);
-    if now != was {
+    let placed = super::now(&made.record, &made.partition);
+    for (d, (was, now)) in was.iter().zip(each_kept(&urls)).enumerate() {
         let new: Vec<_> = now.iter().filter(|row| !was.contains(row)).collect();
-        let gone: Vec<_> = was.iter().filter(|row| !now.contains(row)).collect();
-        fault(format!("written: {new:#?} in place of {gone:#?}"));
+        let mut gone: Vec<_> = was.iter().filter(|row| !now.contains(row)).collect();
+        // A range's latest versions go from a database the record does not
+        // name for it, on its word asked again under that let-go's own lock,
+        // whoever holds the seat (M2 4.2, step 5 and Abort): what an undone
+        // move copied, or a finished one left. No act of this look's.
+        if placed.moving_to.is_none() && placed.database != Some(d as u32) {
+            gone.retain(|gone| !gone.starts_with("lake_latest "));
+        }
+        if !(new.is_empty() && gone.is_empty()) {
+            fault(format!(
+                "written in database {d}: {new:#?} in place of {gone:#?}"
+            ));
+        }
     }
     // What it holds unserved in memory is the move's hold alone, never one
     // decided on what is no longer so.

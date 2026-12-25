@@ -13,9 +13,9 @@ use super::*;
 use meridian_changes::assignment::{self, Change, Item};
 use meridian_changes::groups::Groups;
 use meridian_changes::moves::points;
-use meridian_changes::token::Token;
 use meridian_domain::v1::QualityState;
 use meridian_lake::partition_moves::{Asked, Ended, Mover, Settings};
+use meridian_lake::store::StoreError;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// `dataset`'s every row of `lake_latest` at `url`, each whole.
@@ -124,24 +124,24 @@ fn a_range_whose_reopen_was_owed_holds_the_latest_versions_it_held() {
 }
 
 /// `partition` of `a` let go by a switch whose record refused it, and
-/// opened again under the token it held.
+/// opened again under its row's token, which its group's writer then takes
+/// its seat above.
 fn let_go_and_reopened(a: &Across, partition: &str) {
-    let (_, epoch, generation, _) = range_row(&a.urls[0], partition);
-    let token = Token {
-        generation: generation as u32,
-        epoch: epoch as u64,
-    };
     let record = record_of("lake_refused_record", partition, 2, (0, 0));
+    // Taken first: the take raises the range, and changes the row read.
+    let seat = mover_of(&record);
+    let row = now(&record, partition);
+    let token = row.token;
     let read = meridian_changes::as_read::AsRead::new(
         opener(&record),
         super::moves::item(partition),
-        now(&record, partition),
+        row,
         meridian_changes::seat::Seat {
             store: "lake".into(),
             writer_group: 0,
             writer_groups: 2,
         },
-        mover_of(&record)().unwrap(),
+        seat().unwrap(),
     );
     let refused = |_: u64| Err("the record's switch was refused".to_string());
     let refused = meridian_lake::postgres::Switching {
@@ -151,11 +151,19 @@ fn let_go_and_reopened(a: &Across, partition: &str) {
         owed: None,
     };
     let bound = std::time::Duration::from_secs(5);
-    a.zeros[0]
+    let ended = a.zeros[0]
         .switch_range_timed(&a.zeros[1], partition, 1, bound, false, 0, Some(&refused))
         .expect_err("let go, never switched");
-    assert_eq!(range_row(&a.urls[0], partition).3, "let-go");
+    assert_eq!(range_row(&a.urls[0], partition).3, "let-go", "{ended:?}");
     a.zeros[0].reopen_let_go(partition, 0, token, None).unwrap();
+    taken_over_by_zero(a, &record);
+}
+
+/// Group 0's writer, `a.zero`, over what a mover of `record` raised: its
+/// seat taken again and its heads raised, as a writer does before it writes.
+fn taken_over_by_zero(a: &Across, record: &Scratch) {
+    let by = super::moves::closes::take_items_of(record, 0, "lake-0-writes");
+    a.zero.take_over(&by).expect("its take raised");
 }
 
 /// A key the range held, written after the undo, is the key it was: a
@@ -431,6 +439,7 @@ fn an_undone_moves_copy_hides_no_key_its_database_serves() {
     let _ = std::fs::remove_file(&differ);
     assert!(matches!(ended, Ok(Ended::Aborted(..))), "{ended:?}");
     assert_eq!(own(a, 1, &partition), 0, "the copy's let go");
+    taken_over_by_zero(a, &record);
     let invalid = two.at("ka", &two.high, 200, 30, QualityState::Invalid);
     a.zero.record(&a.dataset, vec![invalid], 5_000).unwrap();
     assert_eq!(two.latest(), keyed(&[("ka", 3), ("kb", 1)]));
@@ -548,7 +557,16 @@ fn overtaken_at(
             let (done, is_done) = std::sync::mpsc::channel();
             let partition = partition.to_string();
             let moving = std::thread::spawn(move || {
-                let ended = next.run(&partition, target, &Asked::default());
+                // Its pointer waits for the let-go's lock no longer than an
+                // act under a head's lock may: refused, it is asked again.
+                let mut ended = next.run(&partition, target, &Asked::default());
+                for _ in 0..20 {
+                    if !matches!(ended, Err(StoreError::Unavailable(_))) {
+                        break;
+                    }
+                    next.finish_or_undo();
+                    ended = next.run(&partition, target, &Asked::default());
+                }
                 let _ = done.send(());
                 assert!(matches!(ended, Ok(Ended::Moved(_))), "{ended:?}");
             });

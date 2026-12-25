@@ -496,6 +496,54 @@ fn a_half_whose_reads_a_lowered_count_refuses_says_the_way_back_which_recovers_i
     lowered("lake-heldread", false);
 }
 
+/// A half's move to the going group switched in the record, its open lost
+/// with a failover, and the count lowered: the open is owed to a group past
+/// the count from a copy whole at its close, which a range never split is
+/// moved on from. The count places this one in another database, where no
+/// half goes: left let go where it is, naming the way back, by the sweep and
+/// a move asked for alike, and opened there once the count is raised.
+#[test]
+fn a_half_whose_open_is_owed_past_a_lowered_count_is_moved_on_to_no_other_database() {
+    clocked();
+    let urls = databases(2);
+    let record = recorded("lake-heldowed", &urls, 3);
+    let first = all(&urls, 3, &record);
+    let dataset = owned("heldowed", &[(3, 2), (2, 1)]);
+    let mut split = Halves::split("lake-heldowed", dataset, &first[2].lake);
+    let half = split.ranges[0].clone();
+    let mover_ = mover(&first, &record);
+    by_hand(&mover_, &half, 0);
+    by_hand(&mover_, &half, 2);
+    drop(mover_);
+    drop(first);
+    let switched = now(&record, &half).item_epoch.expect("switched") as i64;
+    let mut client = postgres::Client::connect(&urls[0], postgres::NoTls).unwrap();
+    let lost = "UPDATE lake_partition SET state = 'let-go', writer_group = 0, epoch = $2
+                 WHERE dataset = $1";
+    assert_eq!(client.execute(lost, &[&half, &(switched - 1)]).unwrap(), 1);
+    migrated(&record, &urls, 2);
+    let members = all(&urls, 2, &record);
+    let mover_ = mover(&members, &record);
+    assert!(mover_.sweep().is_empty());
+    let asked = mover_.run(&half, 1, &Asked::default());
+    says(
+        &format!("{asked:?}"),
+        &[
+            "is writer group 2's in database 0, and the lake has 2 writer group(s)",
+            "set lake.writerGroups to 3 or more again",
+        ],
+    );
+    let row = now(&record, &half);
+    assert_eq!((row.writer_group, row.database), (2, Some(0)));
+    let there = members[0].stores[1].range_tip(&half).unwrap();
+    assert!(there.is_none(), "copied to the other database: {there:?}");
+    drop((mover_, members));
+    migrated(&record, &urls, 3);
+    let members = all(&urls, 3, &record);
+    mover(&members, &record).sweep();
+    split.right(&members, "three again, swept");
+}
+
 /// Groups 3 to 2 as the words say to do it: each half moved by hand to a
 /// staying group of its database, then the count lowered. Right at each
 /// start and sweep, by both members, and split again after.

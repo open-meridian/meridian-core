@@ -219,7 +219,11 @@ fn a_range_back_open_at_an_older_sequence_than_the_records_close_is_not_raised()
 /// alone: the process keeps a re-take for good
 /// ([`meridian_changes::seat::retake_through`]), and one that holds the
 /// [`Scratch`] keeps its schema with it.
-pub(super) fn take_items_of(record: &str, group: u32, holder: &str) -> meridian_changes::TookOver {
+pub(in super::super) fn take_items_of(
+    record: &str,
+    group: u32,
+    holder: &str,
+) -> meridian_changes::TookOver {
     take_items_among(record, group, holder, 2)
 }
 

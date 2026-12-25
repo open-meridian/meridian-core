@@ -295,6 +295,65 @@ fn a_split_whose_writer_stopped_before_the_record_is_made_by_the_next_take() {
     assert!(!meridian_changes::fenced_seen());
 }
 
+/// The take raised by a look and not by the take itself, whose raise was
+/// lost: the split is owed still. Its rows are written and read whole
+/// meanwhile, and the next take makes it in the record.
+#[test]
+fn a_split_owed_past_a_raise_made_by_a_look_is_read_whole_until_a_take_makes_it() {
+    let lake = lake("looked");
+    lake.write("held");
+    lake.split_and_stopped();
+    let next = lake.one_more_of_group_0();
+    let held = Held::default();
+    wired(&next, opener(&lake.record), &held);
+    let seat = Seat {
+        store: "lake".into(),
+        writer_group: 0,
+        writer_groups: 2,
+    };
+    let (open, holder) = (opener(&lake.record), "lake-0_b2");
+    let taken = meridian_changes::seat::take_items(&*open, &seat, holder, "a look's").unwrap();
+    *held.lock().unwrap() = Some(assignment::Mover {
+        holder: holder.into(),
+        seat: taken.token,
+    });
+    let read = |store: &Arc<PostgresStore>| {
+        let groups = Groups::new(0, 2).unwrap();
+        let reader = meridian_lake::spread::Spread::new(vec![Arc::clone(store)], groups);
+        latest_keys(&reader, &lake.dataset, "BTC-USD").expect("read")
+    };
+    let before = read(&lake.zero);
+    assert!(before.contains(&"held".to_string()), "{before:?}");
+    let raised = next.raise_held(&meridian_changes::TookOver {
+        member: "lake-0".into(),
+        token: Some(taken.token),
+        items: taken.items,
+        ..meridian_changes::TookOver::unnamed("a look's")
+    });
+    assert!(raised.expect("raised"));
+    assert_eq!(
+        names(&lake.record, &lake.dataset),
+        std::slice::from_ref(&lake.dataset),
+        "owed still"
+    );
+    assert_eq!(read(&next), before, "read whole while it is owed");
+    // No write of this process makes it: a split is owed by the process that
+    // made it, or by the take it is found at.
+    next.record(
+        &lake.dataset,
+        vec![trade(&lake.dataset, "after", "BTC-USD", 20)],
+        2_000,
+    )
+    .expect("written on by the next writer");
+    assert!(read(&next).contains(&"after".to_string()), "written, read");
+    let last = lake.one_more_of_group_0();
+    wired(&last, opener(&lake.record), &held);
+    let written = read(&last);
+    taken_over(&last, &lake.record, (0, 2), "lake-0_c3", Some(&held));
+    assert_eq!(names(&lake.record, &lake.dataset), lake.halves());
+    assert_eq!(read(&last), written, "read whole once made");
+}
+
 /// The take where the seat this store is wired to answer is not the one it
 /// took: nothing is asked of the record under another's seat, the take is
 /// good, and the split stays owed for a write once the seat is that one.
@@ -323,6 +382,16 @@ fn a_take_under_a_seat_its_store_does_not_answer_leaves_the_split_owed() {
     assert_eq!(names(&lake.record, &lake.dataset), lake.halves());
 }
 
+/// A child's row where its parent's was `row`: the same owner and token,
+/// and no close, which is that of the parent's last move. A child was never
+/// moved, and no other database holds a row of it.
+fn child_of(row: &Assigned) -> Assigned {
+    Assigned {
+        closed_sequence: None,
+        ..row.clone()
+    }
+}
+
 /// Test 6: a range moved into group 1 and split by its writer: its
 /// children's rows are group 1's, at the switch's token, no epoch minted.
 #[test]
@@ -343,7 +412,7 @@ fn a_range_moved_in_and_split_leaves_its_children_at_the_switchs_token() {
         rows(&lake.record, &lake.dataset),
         children
             .into_iter()
-            .map(|child| (child, moved.clone()))
+            .map(|child| (child, child_of(&moved)))
             .collect::<Vec<_>>()
     );
     lake.one
@@ -417,7 +486,26 @@ fn a_seed_in_the_window_and_one_after_it_leave_the_childrens_rows_alone() {
     let after = rows(&lake.record, &lake.dataset);
     assert_eq!(names(&lake.record, &lake.dataset), lake.halves());
     seed();
-    assert_eq!(rows(&lake.record, &lake.dataset), after);
+    // But for each item's own epoch: a seed keeps the greater of it and its
+    // head's, which the take raised to the token. The token is the same.
+    let own_aside = |rows: Vec<(String, Assigned)>| -> Vec<_> {
+        let own = |row: &Assigned| row.item_epoch.expect("a row of its own");
+        assert!(rows.iter().all(|(_, row)| own(row) <= row.token.epoch));
+        let aside = |(range, row)| {
+            (
+                range,
+                Assigned {
+                    item_epoch: None,
+                    ..row
+                },
+            )
+        };
+        rows.into_iter().map(aside).collect()
+    };
+    assert_eq!(
+        own_aside(rows(&lake.record, &lake.dataset)),
+        own_aside(after)
+    );
 }
 
 /// Test 9, the intent before the split's read: the split is refused at its
