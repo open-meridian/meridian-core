@@ -441,6 +441,26 @@ pub(super) fn row_gone(url: &str, partition: &str) {
         .unwrap();
 }
 
+/// Every latest version the database at `url` holds of `partition`'s.
+fn latest_held(url: &str, partition: &str) -> Vec<(String, i64)> {
+    let sql = "SELECT row_key, version FROM lake_latest WHERE dataset = $1 ORDER BY row_key";
+    let rows = session(url).query(sql, &[&partition]).unwrap();
+    rows.iter().map(|row| (row.get(0), row.get(1))).collect()
+}
+
+/// A latest read answers each key of `partition`'s rows in the source.
+fn latest_answered(a: &Across, partition: &str) {
+    let sql = "SELECT subject, row_key FROM lake_row WHERE partition = $1";
+    let written = session(&a.urls[0]).query(sql, &[&partition]).unwrap();
+    assert!(!written.is_empty(), "the source keeps its rows");
+    for row in written {
+        let (subject, key): (String, String) = (row.get(0), row.get(1));
+        let read = a.zero.read(&latest_query(&a.dataset, &subject, true));
+        let read = keys_of(&read.unwrap());
+        assert!(read.contains(&key), "{key} not answered: {read:?}");
+    }
+}
+
 /// Group 1's writer with its seat taken in `record`, and its take raised in
 /// database 1.
 fn group_1_seated(a: &Across, record: &Scratch) {
@@ -456,11 +476,21 @@ fn group_1_seated(a: &Across, record: &Scratch) {
 
 /// Copied again by one sweep and opened under the record's token, with the
 /// source's digest at its close; its group's writer, which took its seat
-/// before the sweep, writes to it with no take since.
+/// before the sweep, writes to it with no take since. A latest read answers
+/// every key of it: where the target never opened, the source has its latest
+/// versions still and the copy brings each. Where it had opened, the source's
+/// are let go and the copy brings none, so here the target kept its own, its
+/// row alone lost; one that lost those too is held by name and never opened
+/// (`let_go_latest`).
 fn served_again(a: &Across, record: &Scratch, partition: &str, closed: i64) {
     let one = &a.ones[1];
     group_1_seated(a, record);
+    let latest = latest_held(&a.urls[0], partition);
     sweep(a, record);
+    if !latest.is_empty() {
+        assert_eq!(latest_held(&a.urls[1], partition), latest, "copied whole");
+    }
+    latest_answered(a, partition);
     let source = a.zeros[0].range_tip(partition).unwrap().expect("a row");
     let target = a.zeros[1].range_tip(partition).unwrap().expect("a row");
     assert_eq!(
@@ -493,11 +523,14 @@ fn a_copy_that_lost_its_end_is_made_again_by_the_sweep_and_served() {
     served_again(&a, &record, &partition, closed);
 }
 
-/// Case A, the target with no row of it at all.
+/// Case A, the target with no row of it at all, nor a latest version.
 #[test]
 fn a_copy_whose_row_was_lost_is_made_again_by_the_sweep_and_served() {
-    let (a, record, partition, closed) =
-        moved_across_then("lake-again-none", |url, of, _| row_gone(url, of));
+    let (a, record, partition, closed) = moved_across_then("lake-again-none", |url, of, _| {
+        row_gone(url, of);
+        let latest = "DELETE FROM lake_latest WHERE dataset = $1";
+        assert!(session(url).execute(latest, &[&of]).unwrap() > 0);
+    });
     served_again(&a, &record, &partition, closed);
 }
 
