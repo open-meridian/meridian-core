@@ -25,9 +25,16 @@ impl Spread {
     /// one dataset that cannot be placed, leaves uncopied keeps nothing else
     /// from being copied, and the first such failure is answered after it.
     pub fn reconcile(&self) -> Result<Vec<Repaired>> {
+        let (repaired, failed) = self.reconciled()?;
+        failed.map_or(Ok(repaired), Err)
+    }
+
+    /// [`Self::reconcile`]: what each database was missing and was copied,
+    /// beside the first failure gone on past.
+    pub(super) fn reconciled(&self) -> Result<(Vec<Repaired>, Option<StoreError>)> {
         let mut repaired = vec![Repaired::default(); self.stores.len()];
         if self.stores.len() < 2 {
-            return Ok(repaired);
+            return Ok((repaired, None));
         }
         let mut first = None;
         let mut copied = |into: &mut u64, done: Result<u64>| match done {
@@ -60,7 +67,7 @@ impl Spread {
                 copied(&mut 0, Err(failed));
             }
         }
-        first.map_or(Ok(repaired), Err)
+        Ok((repaired, first))
     }
 
     /// The databases that hold `dataset`: where the ownership record is

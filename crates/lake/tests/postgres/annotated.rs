@@ -6,6 +6,7 @@
 use super::begun::silenced;
 use super::moves::closes::take_items_among;
 use super::moves::{opener, three_databases};
+use super::silent::Heard;
 use super::*;
 use meridian_changes::assignment;
 use meridian_changes::groups::Groups;
@@ -120,6 +121,33 @@ fn another_groups_dataset_is_annotated_beside_a_silent_database_that_holds_none_
     assert_eq!(kept(&urls[1], &dataset), [7, 8], "{reconciled:?}");
     drop(silent);
     zero.reconcile().expect("every database answers");
+}
+
+/// A reconcile that a silent database keeps one dataset's assessments from,
+/// and that copied another's: the log says both in one line, what it copied
+/// and the first failure. Before, it said the failure alone, as if nothing
+/// had been reconciled.
+#[test]
+fn a_reconcile_that_goes_on_past_a_failure_says_what_it_copied() {
+    let (urls, dataset, record) = held_in_one("annotated-said");
+    let zero = zero_of(&urls, opener(&record));
+    // The record holds nothing of it: its owner's home, database 2, is asked.
+    let at_home = (0..)
+        .map(|n| unique(&format!("coinbase-1:annotated-silent{n}")))
+        .find(|dataset| meridian_changes::groups::owner(dataset, 3) == 2)
+        .unwrap();
+    zero.database(0)
+        .assess(&[assessed(&dataset, 7), assessed(&at_home, 7)])
+        .expect("kept in database 0");
+    let silent = silenced(&urls[2]);
+    let heard = Heard::default();
+    tracing::subscriber::with_default(heard.clone(), || zero.reconcile_and_say());
+    drop(silent);
+    assert_eq!(kept(&urls[1], &dataset), [7]);
+    let said = heard.0.lock().unwrap().clone();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("copied=1 "), "{said:?}");
+    assert!(said[0].contains(&at_home), "the first failure: {said:?}");
 }
 
 /// `dataset`, group 2's in database 1 at `url`, split there and in the

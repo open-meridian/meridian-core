@@ -167,7 +167,11 @@ pub struct Repaired {
 
 impl Repaired {
     pub fn any(&self) -> bool {
-        self.aliases + self.amendments + self.assessments > 0
+        self.copied() > 0
+    }
+
+    fn copied(&self) -> u64 {
+        self.aliases + self.amendments + self.assessments
     }
 }
 
@@ -1108,10 +1112,15 @@ impl Spread {
         runs
     }
 
-    /// [`Self::reconcile`], saying what any database was missing.
+    /// [`Self::reconcile`], saying what any database was missing; where it
+    /// went on past a failure, how much it copied and the first failure.
     pub fn reconcile_and_say(&self) {
-        match self.reconcile() {
-            Ok(repaired) => {
+        match self.reconciled() {
+            Ok((repaired, Some(failed))) => {
+                let copied: u64 = repaired.iter().map(Repaired::copied).sum();
+                tracing::warn!(copied, %failed, "the lake's databases were reconciled in part; the rest at the next sweep")
+            }
+            Ok((repaired, None)) => {
                 for (d, found) in repaired.iter().enumerate() {
                     if found.any() {
                         tracing::warn!(

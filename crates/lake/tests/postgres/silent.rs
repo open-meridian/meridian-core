@@ -917,7 +917,7 @@ fn a_write_in_the_stream_is_never_passed_over_while_its_databases_raise_is_unans
 
 /// The warnings logged on this thread, each its fields as written.
 #[derive(Clone, Default)]
-struct Heard(Arc<std::sync::Mutex<Vec<String>>>);
+pub(super) struct Heard(pub(super) Arc<std::sync::Mutex<Vec<String>>>);
 
 impl tracing::Subscriber for Heard {
     fn enabled(&self, of: &tracing::Metadata<'_>) -> bool {
