@@ -15436,13 +15436,27 @@ fn a_writer_restarted_after_a_lowering_adopts_its_epoch_past_a_stale_row() {
 }
 
 /// Review c5s L8: a takeover chosen as a deadlock's victim (SQLSTATE 40P01)
-/// is tried again, not given up on. Group 0's takeover at a count lowered
-/// from three to two holds the control partition and waits for group 2's
-/// row, which a batch of group 2's writer, not stopped yet, holds shared
-/// while it waits for the control partition: Postgres ends the takeover,
-/// the one that waited first.
+/// is tried again, not given up on. Postgres ends the one whose wait turned
+/// a second old first: the takeover, which waited first, unless this test
+/// stalled that long before its batch waited too. Then the batch is ended
+/// and the takeover never was, so the scene is made again.
 #[test]
 fn a_takeover_ended_by_a_deadlock_is_tried_again() {
+    let took = (0..5)
+        .find_map(|_| took_over_through_a_deadlock())
+        .expect("the takeover was never the one ended: its batch was, five times over");
+    assert!(
+        took.is_ok(),
+        "the takeover ended by a deadlock was given up on: {took:?}"
+    );
+}
+
+/// Group 0's takeover at a count lowered from three to two holds the control
+/// partition and waits for group 2's row, which a batch of group 2's writer,
+/// not stopped yet, holds shared while it waits for the control partition:
+/// what the takeover answered, or None where Postgres ended the batch
+/// instead of it. In a schema and on sessions of its own.
+fn took_over_through_a_deadlock() -> Option<meridian_lake::store::Result<u64>> {
     use meridian_changes::groups::Groups;
     use meridian_changes::{TookOver, LEASE_FREE};
     let (url, _migrated) = isolated("lake-takeover-deadlock");
@@ -15459,11 +15473,13 @@ fn a_takeover_ended_by_a_deadlock_is_tried_again() {
     let mut batch = postgres::Client::connect(&url, postgres::NoTls).unwrap();
     let mut watch = postgres::Client::connect(&url, postgres::NoTls).unwrap();
     let mut held = batch.transaction().unwrap();
-    held.query_one(
-        "SELECT epoch FROM lake_writer_group WHERE writer_group = 2 FOR SHARE",
-        &[],
-    )
-    .unwrap();
+    let batch_pid: i32 = held
+        .query_one(
+            "SELECT pg_backend_pid() FROM lake_writer_group WHERE writer_group = 2 FOR SHARE",
+            &[],
+        )
+        .unwrap()
+        .get(0);
     let lowered = store(0, 2);
     let taking = std::thread::spawn(move || lowered.take_over(&TookOver::unnamed(LEASE_FREE)));
     // The takeover waits for group 2's row, the control partition held.
@@ -15471,8 +15487,8 @@ fn a_takeover_ended_by_a_deadlock_is_tried_again() {
         let waits: i64 = watch
             .query_one(
                 "SELECT count(*) FROM pg_stat_activity
-                  WHERE datname = current_database() AND wait_event_type = 'Lock'",
-                &[],
+                  WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid))",
+                &[&batch_pid],
             )
             .unwrap()
             .get(0);
@@ -15482,17 +15498,28 @@ fn a_takeover_ended_by_a_deadlock_is_tried_again() {
         }
     });
     assert!(waiting, "the takeover never waited for group 2's row");
-    held.query_one(
+    let control = held.query_one(
         "SELECT epoch FROM lake_change_head WHERE partition = 'control' FOR SHARE",
         &[],
-    )
-    .unwrap();
-    held.commit().unwrap();
-    let took = taking.join().unwrap();
-    assert!(
-        took.is_ok(),
-        "the takeover ended by a deadlock was given up on: {took:?}"
     );
+    let ended = match control {
+        Ok(_) => {
+            held.commit().unwrap();
+            false
+        }
+        Err(failed) => {
+            let deadlock = postgres::error::SqlState::T_R_DEADLOCK_DETECTED;
+            assert_eq!(failed.code(), Some(&deadlock), "{failed:?}");
+            drop(held);
+            true
+        }
+    };
+    let took = taking.join().unwrap();
+    if ended {
+        took.expect("the batch ended, nothing holds the takeover up");
+        return None;
+    }
+    Some(took)
 }
 
 /// A range moved to another database between a read's routing and its
