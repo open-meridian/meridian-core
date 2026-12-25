@@ -26,7 +26,8 @@ def turned(name, image=OURS, ready=True, since=None, **how):
 
 def watched(looks, said=None, before=None):
     """The roll a Watch keeps of `looks`, each `(at, pods, {component:
-    holder})` at its own time, the holder whole or `(holder, transitions)`;
+    holder})` at its own time, the holder whole, `(holder, transitions)`
+    or `(holder, transitions, renewed)`, its Lease of 6 s last renewed then;
     `said` is each pod's lines, `(at, line)`, read once said, and `before`
     what each pod's container said before it last ended."""
     now = {}
@@ -36,11 +37,14 @@ def watched(looks, said=None, before=None):
         if "pods" in args:
             return SimpleNamespace(returncode=0, stdout=json.dumps({"items": pods}))
         if "leases" in args:
-            held = {c: h if isinstance(h, tuple) else (h, None) for c, h in holders.items()}
+            held = {c: (*h, None)[:3] if isinstance(h, tuple) else (h, None, None) for c, h in holders.items()}
             return SimpleNamespace(returncode=0, stdout=json.dumps({"items": [
                 {"metadata": {"name": f"{FULL}-{component}"},
-                 "spec": {"holderIdentity": who, **({} if rises is None else {"leaseTransitions": rises})}}
-                for component, (who, rises) in held.items()]}))
+                 "spec": {"holderIdentity": who, **({} if rises is None else {"leaseTransitions": rises}),
+                          **({} if renewed is None else {"renewTime": time.strftime(
+                              "%Y-%m-%dT%H:%M:%S", time.gmtime(100 + renewed)) + f".{int(renewed % 1 * 1e6):06}Z",
+                              "leaseDurationSeconds": 6})}}
+                for component, (who, rises, renewed) in held.items()]}))
         if "--previous" in args:
             return SimpleNamespace(returncode=0, stdout="\n".join((before or {}).get(args[4], [])))
         lines = [line for when, line in (said or {}).get(args[4], []) if when <= at]
@@ -234,6 +238,110 @@ def a_held_stores_takes_are_judged_by_their_records_times(holds):
               f"looks past the roll show it, else by its step-down, which no look or record of since shows, {said} ({why})")
 
 
+def a_step_down_whose_release_failed_leaves_its_lease_to_lapse(holds):
+    """Point 6, the review's finding 3: a writer whose release failed as it
+    stepped down leaves its Lease naming a process that ended. A raise
+    saying the Lease lapsed is allowed only after that step-down, said in
+    its own words; and the Lease, unrenewed for its own duration, is
+    nobody's. Red still: the named process running; a fresh renew; a lapse
+    with no such line."""
+    import moved
+    from rolls_self_test import STEPPED
+    a, b, old, lease = "conductor-new-a", "conductor-new-b", "conductor-old-x", f"{FULL}-conductor"
+    apart, each = [0, 27, 37, 47, 56, 66, 76], range(78)
+    timeline = f"{a}|{moved.ON_A_NEW_TIMELINE}|101000000000"
+    failed = [[*STEPPED, f" WARN meridian_member::member: {line}; it lapses on its own"] for line in moved.NOT_GIVEN_UP]
+
+    def process(name, since):
+        return f"{name}_{round((100 + since) * 1e9):x}"
+
+    def record(member, at, why=moved.LAPSED):
+        return f"{member}|{why}|{round((100 + at) * 1e9)}"
+
+    def judged(times, holder, renewed, downs, raised, before):
+        """`holder(at)` is the process the Lease names and `renewed(at)`
+        when it was last renewed; `downs` when each copy's container ended
+        with 75, its next beginning that second; the broker's last server
+        is Ready +58 s by its condition."""
+        def copy(name, when, at):
+            made = pod(name, ready=not [d for d in when if d <= at], restarts=len([d for d in when if d <= at]),
+                       ended=75 if [d for d in when if d <= at] else None)
+            made["status"]["containerStatuses"][0]["state"] = {"running": {"startedAt": time.strftime(
+                "%Y-%m-%dT%H:%M:%SZ", time.gmtime(100 + max([-60, *(d for d in when if d <= at)])))}}
+            return made
+        looks = [(at, [*(copy(name, when, at) for name, when in downs.items()), pod(old, THEIRS, ready=False),
+                       *servers(*((THEIRS, since) if at >= since else (OURS, -50) for since in (30, 45, 58)))],
+                  {"conductor": (holder(at), len({holder(t / 2) for t in range(int(at * 2) + 1)} - {""}) - 1,
+                                 renewed(at))}) for at in times]
+        roll = watched(looks, before=before)
+        return (moved.lease_free("conductor", a, moved.holds(roll["last"], lease), raised, roll, OURS, FULL)
+                + rolls.restarts_as_ruled(roll, ["conductor"], OURS, FULL, across=True)[0]), roll
+
+    # a. An old server still lives. The writer steps down +39 s, its Lease
+    # last renewed +38.5 s and not given up; the other copy takes it as
+    # lapsed +45.6 s, is refused in turn and steps down +53 s.
+    first, second = process(a, -59.7), process(b, -58.2)
+
+    def lapsing(at):
+        return first if at < 45.6 else second if at < 53 else ""
+
+    def unrenewed(at):
+        return min(at, 38.5) if at < 45.6 else at
+    both, took = {a: [39], b: [53]}, {119: timeline, 120: record(b, 45.6)}
+    for times, said in ((apart, "looks 10 s apart"), (each, "looks a second apart")):
+        for words in failed:
+            why, roll = judged(times, lapsing, unrenewed, both, took, {a: words, b: STEPPED})
+            holds(why, False, f"a take recorded as a lapse, the writer having stepped down saying "
+                  f"\"{words[-1].split(': ', 1)[1]}\", {said} ({why})")
+            holds(any("epoch 120" in line and "lapsed" in line and a in line for line in roll["notes"]), True,
+                  f"and the run says the lapse it allowed, and whose, {said} ({roll.get('notes')})")
+        why, _ = judged(times, lapsing, unrenewed, both, took, {a: STEPPED, b: STEPPED})
+        holds(any("epoch 120" in line and "did not say" in line for line in why), True,
+              f"planted: a lapse with no such line, the writer having stepped down in the usual words, fails, {said} ({why})")
+        why, _ = judged(times, lapsing, unrenewed, both, took,
+                        {a: [*STEPPED, f" INFO {rolls.GIVEN_UP}"], b: STEPPED})
+        holds(any("epoch 120" in line and "did not say" in line for line in why), True,
+              f"planted: a lapse after a step-down that said the Lease was given up fails, {said} ({why})")
+        why, _ = judged(times, lapsing, unrenewed, {a: [], b: [53]}, took, {b: STEPPED})
+        holds(any("epoch 120" in line and "did not step down" in line for line in why), True,
+              f"planted: a lapse recorded while the process its Lease named still ran fails, {said} ({why})")
+        why, _ = judged(times, lambda at: first if at < 49 else second if at < 57 else "",
+                        lambda at: min(at, 45.9) if at < 49 else at, {a: [46], b: [57]},
+                        {119: timeline, 120: record(b, 49)}, {a: failed[0], b: STEPPED})
+        holds(any("epoch 120" in line and "renewed 3.1s before" in line for line in why), True,
+              f"planted: a lapse recorded 3.1 s after the Lease's renewal a look saw, inside its 6 s, fails: a fresh "
+              f"renew, {said} ({why})")
+        why, _ = judged(times, lambda at: first if at < 60.2 else second if at < 68 else "",
+                        lambda at: min(at, 38.5) if at < 60.2 else at, {a: [39], b: [68]},
+                        {119: timeline, 120: record(b, 60.2)}, {a: failed[0], b: STEPPED})
+        holds(any("epoch 120" in line and "after every server" in line for line in why), True,
+              f"planted: a lapse recorded after the broker's last server rolled fails as any take does, {said} ({why})")
+        why, _ = judged(times, lapsing, unrenewed, both, {**took, 121: record(b, 47)}, {a: failed[0], b: STEPPED})
+        holds(any("epoch 121" in line and "lapsed" in line for line in why), True,
+              f"planted: a second lapse on one failed release fails, {said} ({why})")
+
+    # b. Every server has rolled: nobody may take, and the Lease names the
+    # ended process for good. The writer steps down +50 s, last renewed +49.5 s.
+    def named(at):
+        return first
+
+    for times, said in ((apart, "looks 10 s apart"), (each, "looks a second apart")):
+        why, roll = judged(times, named, lambda at: min(at, 49.5), {a: [50], b: []}, {119: timeline}, {a: failed[1]})
+        holds(why, False, f"a Lease naming a process that ended, unrenewed for its own duration, is nobody's, {said} ({why})")
+        holds(any("counted as nobody's" in line and first in line for line in roll["notes"]), True,
+              f"and the run says so, {said} ({roll.get('notes')})")
+        why, _ = judged(times, named, lambda at: min(at, 49.5), {a: [], b: []}, {119: timeline}, {})
+        holds(any(f"{a}, on the upgraded release, still holds its Lease" in line for line in why), True,
+              f"planted: the named process still running, its Lease unrenewed, is its holder still, {said} ({why})")
+        why, _ = judged(times, named, lambda at: at - 1, {a: [50], b: []}, {119: timeline}, {a: failed[1]})
+        holds(any(f"{a}, on the upgraded release, still holds its Lease" in line for line in why), True,
+              f"planted: a Lease renewed a second before the last look is held, its named process ended or not: a fresh "
+              f"renew, {said} ({why})")
+    look = {"at": 176.0, "pods": {}, "named": {lease: first}, "holders": {lease: a}, "renewed": {lease: None},
+            "lasts": {lease: 6}}
+    holds(moved.holds(look, lease) == a, True, "planted: a Lease that gives no renew time is its holder's")
+
+
 def a_held_stores_records_are_read_once_more_after_the_first_look(holds):
     """Point 5: a take between the read before the second upgrade and its
     first look, given up before that look, is in neither: the records are
@@ -244,10 +352,12 @@ def a_held_stores_records_are_read_once_more_after_the_first_look(holds):
     late = f"conductor-new-b|{moved.TAKEN_FREE[0]}|190000000000"
     leases, read = {"conductor": ("conductor-new-a", 107)}, {"conductor": {119: timeline}}
 
-    def begun(*reads):
-        """The second upgrade begun, each read of the records answering the next of `reads`."""
+    def begun(*reads, named=None, began="1970-01-01T00:01:35Z"):
+        """The second upgrade begun, each read of the records answering the
+        next of `reads`; its Lease as `named`, nobody's where not given."""
         s, order, left = Checks(), [], list(reads)
         look = (0, [pod("conductor-new-a", ready=False), *servers((THEIRS, -9))], {"conductor": ("", 4)})
+        look[1][0]["status"]["containerStatuses"][0]["state"] = {"running": {"startedAt": began}}
 
         def records(component, above, upto):
             order.append("read")
@@ -256,7 +366,8 @@ def a_held_stores_records_are_read_once_more_after_the_first_look(holds):
         def kubectl(args, **_):
             order.append("look" if "leases" in args else "annotate" if "annotate" in args else "")
             return SimpleNamespace(returncode=0, stdout=json.dumps({"items": look[1] if "pods" in args else [
-                {"metadata": {"name": f"{FULL}-conductor"}, "spec": {"holderIdentity": "", "leaseTransitions": 4}}]}))
+                {"metadata": {"name": f"{FULL}-conductor"},
+                 "spec": {"holderIdentity": "", "leaseTransitions": 4, **(named or {})}}]}))
         watch = rolls.Rolls("ns", "fo", FULL, OURS, ["conductor"], ["conductor"], run=kubectl, say=lambda _: None,
                             threaded=False, clock=lambda: 100.0, wait=lambda _: None)
         watch.begin(s, "the second upgrade", nobody=moved.none_raised_since(s, ["conductor"], leases, read, records),
@@ -271,6 +382,19 @@ def a_held_stores_records_are_read_once_more_after_the_first_look(holds):
           and "epoch 120 raised by conductor-new-b" in s.failed()[0], True,
           f"planted: a take recorded between the read before and the first look, given up before the look, fails at "
           f"the read after it ({s.failed()})")
+    ended = {"holderIdentity": f"conductor-new-a_{round(40e9):x}", "renewTime": "1970-01-01T00:01:33.500000Z",
+             "leaseDurationSeconds": 6}
+    s, _ = begun({119: timeline}, {119: timeline}, named=ended)
+    holds(not s.failed() and any("counted as nobody's" in line for line in s.noted), True,
+          f"a held store's Lease naming a process that ended, unrenewed for its own duration, is nobody's at the second "
+          f"upgrade's first look, and the run says so ({s.failed()}, {s.noted})")
+    s, _ = begun({119: timeline}, {119: timeline}, named={**ended, "renewTime": "1970-01-01T00:01:38.500000Z"})
+    holds(any("held all the same: conductor by conductor-new-a" in line for line in s.failed()), True,
+          f"planted: the same Lease renewed 1.5 s before that look is held: a fresh renew ({s.failed()})")
+    s, _ = begun({119: timeline}, {119: timeline}, named=ended, began="1970-01-01T00:00:40Z")
+    holds(any("held all the same: conductor by conductor-new-a" in line for line in s.failed()), True,
+          f"planted: the same Lease, its pod's container begun in the second the process named itself, is held: the named "
+          f"process still running ({s.failed()})")
     run = (__import__("pathlib").Path(__file__).resolve().parents[1] / "failover/run.py").read_text()
     begins = [line for line in run.splitlines() if 'ROLLS.begin(s, "the second upgrade"' in line]
     holds(len(begins) == 1 and "again=lambda: rollout.ruled_moved.none_raised_since(s, free, leases, recorded, "
@@ -290,5 +414,6 @@ def self_test(holds):
     a_pod_is_ready_from_its_ready_conditions_time(holds)
     the_broker_rolled_at_its_servers_latest_ready_transition(holds)
     a_held_stores_takes_are_judged_by_their_records_times(holds)
+    a_step_down_whose_release_failed_leaves_its_lease_to_lapse(holds)
     a_held_stores_records_are_read_once_more_after_the_first_look(holds)
     moves_withins_comment_gives_the_longest_spell_seen(holds)

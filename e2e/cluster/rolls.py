@@ -255,6 +255,8 @@ def seen(pod):
                          for c in status.get("conditions") or []),
             "since": next((turned_at(c) for c in status.get("conditions") or [] if c.get("type") == "Ready"), None),
             "going": bool(meta.get("deletionTimestamp")),
+            "began": {c["name"]: turned_at({"lastTransitionTime": ((c.get("state") or {}).get("running") or {}).get("startedAt")})
+                      for c in statuses},
             "job": meta.get("labels", {}).get(JOB, ""), "done": status.get("phase") == "Succeeded",
             "runs": {c["name"]: (c.get("restartCount", 0),
                                  ((c.get("lastState") or {}).get("terminated") or {}).get("exitCode"))
@@ -272,6 +274,8 @@ def look(pods, leases, at):
     return {"at": at, "pods": {p["metadata"]["name"]: seen(p) for p in pods},
             "named": {lease: spec.get("holderIdentity") or "" for lease, spec in specs.items()},
             "rises": {lease: spec.get("leaseTransitions") for lease, spec in specs.items()},
+            "renewed": {lease: spec.get("renewTime") for lease, spec in specs.items()},
+            "lasts": {lease: spec.get("leaseDurationSeconds") for lease, spec in specs.items()},
             "holders": {item["metadata"]["name"]: ((item.get("spec") or {}).get("holderIdentity") or "").split("_", 1)[0]
                         for item in leases}}
 
@@ -314,7 +318,8 @@ def changed(before, now):
         was, named = before.get("named", before["holders"]).get(lease, ""), now.get("named", now["holders"]).get(lease, "")
         if before["holders"].get(lease, "") != now["holders"].get(lease, "") or was != named:
             events.append({"at": at, "what": "holder", "who": lease, "held": now["holders"].get(lease, ""),
-                           "after": before["at"], "name": named})
+                           "after": before["at"], "name": named,
+                           "was": (was, before.get("renewed", {}).get(lease), before.get("lasts", {}).get(lease))})
         rose = [look.get("rises", {}).get(lease) for look in (before, now)]
         if None not in rose and rose[1] > rose[0]:
             events.append({"at": at, "what": "rise", "who": lease, "by": rose[1] - rose[0], "after": before["at"]})
@@ -1269,8 +1274,12 @@ class Rolls:
             self.watch.thread.start()
         first = self.watch.roll["first"] or {"holders": {}, "pods": {}}
         nobody = [c for c in self.leased if not first["holders"].get(f"{self.full}-{c}") and c not in self.nobody]
+        import moved
         taken = [f"{c} by {first['holders'][f'{self.full}-{c}']}" for c in self.nobody
-                 if first["holders"].get(f"{self.full}-{c}")]
+                 if answered and moved.holds(first, f"{self.full}-{c}")]
+        lapsed = [f"{c}: {why}" for c in self.nobody for why in [answered and moved.ended(first, f"{self.full}-{c}")] if why]
+        if lapsed:
+            s.note(f"{what}: counted as nobody's, a step-down whose release failed: {'; '.join(lapsed)}")
         s.check(answered and not nobody and not taken, f"{what}: the watch's first look was answered, and found a "
                 f"holder of each leased store's Lease" + (f" but those ruled to serve nothing while rolled back, "
                                            f"held by nobody as ruled (allowed nobody: "
@@ -1303,7 +1312,8 @@ class Rolls:
         look: its pod's name, "" for nobody. None where no look of this
         roll was answered, or none is watched: no answer, never "nobody"."""
         last = self.watch.roll["last"] if self.watch else None
-        return None if last is None else last["holders"].get(f"{self.full}-{component}", "")
+        import moved  # a Lease naming an ended process, unrenewed for its duration, is nobody's
+        return None if last is None else moved.holds(last, f"{self.full}-{component}")
 
     def held(self, stores):
         """Why, by the watch's last answered look, each of `stores` (held

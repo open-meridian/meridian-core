@@ -19,6 +19,9 @@ run, its Lease held by nobody (`lease_free`). Every other rollback keeps the
 checks it had: one on one grammar, and a store that did not move. `rollout.py --self-test` holds these to cases (moved_self_test.py).
 """
 
+import calendar
+import time
+
 from rolls import BUS_REFUSED, REFUSED, REFUSED_BY_THE_BROKER, STANDBY, STEPPED_DOWN, WORDS, brokers_rolled
 
 # INTERIM(v33): across the bus's grammar change a rollback over a leased store's migration is held to that store serving nothing: its published copy ended on the schema, a kept copy stepped down and each step-down judged by itself, no take of its Lease once the broker's last server was rolled back, every kept copy not ready and refused on its present connection, the dashboard's kept copy refused too, shown by a run for the configuration store alone; until the published chart is on the six-token grammar, when the rollback crosses nothing and a kept copy serves again
@@ -97,6 +100,104 @@ TAKEN_FREE = ("the writer released its lease", "no member held the lease")
 # The causes that say a take of the Lease, each one take. A lapse is not
 # among them: a refused writer gives its Lease up.
 TAKES = TAKEN_FREE
+# What a takeover record says where its member took a Lease that named
+# another process and went unrenewed for its duration (crates/changes/src/lib.rs,
+# LEASE_LAPSED). Here only after a step-down whose release failed.
+LAPSED = "the writer's lease lapsed"
+# What a writer says as it steps down where its release of the Lease failed,
+# or did not end within its second: the Lease names its process, which ends,
+# until it lapses (crates/member/src/member.rs, `let_go_stepping_down`;
+# crates/member/src/member/tests/standing.rs registers it).
+NOT_GIVEN_UP = ("stepping down: the lease could not be given up",
+                "stepping down: the lease was not given up within its bound")
+
+
+def stamp(text):
+    """A Lease's `renewTime` as the clock's seconds, to its microsecond;
+    None where it gives none."""
+    try:
+        return calendar.timegm(time.strptime((text or "")[:19], "%Y-%m-%dT%H:%M:%S")) + float("0" + (text[19:-1] or ".0"))
+    except ValueError:
+        return None
+
+
+def ended(look, lease):
+    """What shows, at one look, that `lease` names a process that ended and
+    went unrenewed for its own duration; nothing where it does not. A
+    holder is `<pod>_<its start>`, the start its clock's nanoseconds in hex
+    (crates/member/src/member.rs, `holder`). That process ended where its
+    pod is gone, or none of its pod's containers on the runtime's image
+    runs that began by then: a container's start is kept in whole seconds,
+    so one that began in the second its process named itself counts as
+    running still. Unrenewed: its `renewTime` at least its
+    `leaseDurationSeconds` before the look, the holder's clock against the
+    watch's (one host in CI). A Lease that gives either none shows nothing."""
+    named = (look.get("named") or {}).get(lease) or ""
+    name, _, start = named.rpartition("_")
+    renewed, lasts = stamp((look.get("renewed") or {}).get(lease)), (look.get("lasts") or {}).get(lease)
+    try:
+        started = int(start, 16) / 1e9
+    except ValueError:
+        return ""
+    if not name or renewed is None or not lasts or look["at"] - renewed < lasts:
+        return ""
+    pod = look["pods"].get(name)
+    began = None if pod is None else [at for container, at in (pod.get("began") or {}).items() if container in pod["runtime"]]
+    if pod is not None and (not began or any(at is not None and at <= started for at in began)):
+        return ""
+    return (f"its Lease names {named}, a process that ended (" + ("its pod is gone" if pod is None else
+            "its pod runs no container that began by its start") + f"), not renewed for {look['at'] - renewed:.1f}s, "
+            f"its own duration {lasts}s")
+
+
+def holds(look, lease):
+    """Who holds a store's Lease, held to nobody while rolled back, by one
+    look: its pod's name; "" for nobody, and for a Lease that names a
+    process that ended and went unrenewed for its own duration (`ended`),
+    as the product counts a lapsed Lease (the decisions log, 2026-12-25,
+    "Part 3a's harness after its second look", 6): nobody may take it once
+    the broker is rolled back, so it names that process until the release
+    is applied again."""
+    return "" if ended(look, lease) else look["holders"].get(lease, "")
+
+
+def lapse_as_ruled(roll, lease, at, spent):
+    """`(fault, whose)`: why a takeover record saying its Lease lapsed
+    (LAPSED), made `at` by its member's clock, is not as ruled, or the pod
+    whose Lease it was. A refused writer gives its Lease up, so a lapse is
+    allowed only where the member the Lease named stepped down saying its
+    release failed (NOT_GIVEN_UP): the pod named at the look before the
+    one that first saw another holder at or after `at`; a container of its
+    ended with STEPPED_DOWN, seen since a look before `at`, saying so;
+    that exit not `spent` by a lapse before (one a failed release); and
+    the Lease's renewal that look saw at least its duration before `at`.
+    Red: the named process still running (no such exit), a fresh renew, a
+    lapse with no such line."""
+    seen = next((e for e in roll.get("events") or []
+                 if e["what"] == "holder" and e["who"] == lease and e["at"] >= at and e.get("was")), None)
+    if seen is None:
+        return "no look at or after it saw its Lease pass from a holder it named whole", None
+    named, renewed, lasts = seen["was"]
+    whose, renewed = named.rpartition("_")[0], stamp(renewed)
+    if not whose:
+        return "its Lease named nobody at the look before: nothing lapsed", None
+    downs = [e for e in roll["events"] if e["what"] == "restarted" and e["who"] == whose and e["runtime"]
+             and e["exit"] == STEPPED_DOWN and e.get("after", e["at"]) < at]
+    if not downs:
+        return (f"{whose}, which its Lease named, did not step down before it: the named process still ran, and a "
+                f"running writer's Lease does not lapse"), None
+    left = [e for e in downs if any(line in said for said in e["said"] for line in NOT_GIVEN_UP) and id(e) not in spent]
+    if not left:
+        return (f"{whose}, which its Lease named, did not say \"{NOT_GIVEN_UP[0]}\" or \"{NOT_GIVEN_UP[1]}\" as it "
+                f"stepped down, or a lapse before this one followed that step-down: a refused writer gives its Lease "
+                f"up, and one failed release leaves one lapse"), None
+    if renewed is None or not lasts:
+        return "its Lease gave no renew time or duration at the look before: no lapse is shown", None
+    if at - renewed < lasts:
+        return (f"its Lease, naming {named}, was renewed {at - renewed:.1f}s before, inside its own {lasts}s: a fresh "
+                f"renew, no lapse"), None
+    spent.add(id(left[0]))
+    return None, whose
 
 
 def recorded(record):
@@ -137,7 +238,10 @@ def lease_free(component, was, holder, raised, roll, ours, full):
     published member never takes; a record with no time, or with the
     servers never seen rolled, shows nothing. The first writer's raise on a
     new database timeline (ON_A_NEW_TIMELINE) is allowed, and that of a
-    member with an allowed take before it; any other cause is a fault.
+    member with an allowed take before it; a lapse is a take too, allowed
+    only after a step-down whose release failed (`lapse_as_ruled`), and
+    said (`notes`); any other cause is a fault. A Lease left naming such a
+    process, unrenewed for its own duration, is nobody's (`holds`), said too.
 
     The records are not shown complete: a Lease can be taken and given up
     before a raise. So the Lease's own count of its takes is read too
@@ -176,17 +280,23 @@ def lease_free(component, was, holder, raised, roll, ours, full):
             left.append(f"{saw}, and the watch {never}")
         elif seen_after >= past:
             left.append(f"{saw}, {after_it}; nobody takes then")
-    takers, took = set(), []
+    takers, took, spent, notes = set(), [], set(), []
+    gone = "" if holder else ended(roll.get("last") or {}, lease)
+    notes += [f"the {component}, held to nobody: {gone}: counted as nobody's, a step-down whose release failed"] if gone else []
     for each in sorted(raised):
         member, why, at = recorded(raised[each])
         said = f"epoch {each} raised by {member or 'no member recorded'}, {why or 'no cause recorded'}"
         if why == ON_A_NEW_TIMELINE and member in (was, *takers):
             continue
-        if why not in TAKES:
+        fault, whose = lapse_as_ruled(roll, lease, at, spent) if why == LAPSED and at is not None else (None, None)
+        if why not in TAKES and whose is None:
             left.append(f"{said}; only {was}'s own, {ON_A_NEW_TIMELINE}, or a kept copy's take of the Lease before the "
                         f"broker's last server was rolled back, wanted, that one saying \"{TAKEN_FREE[0]}\", "
-                        f"\"{TAKEN_FREE[1]}\" or, after it, a new timeline's words")
+                        f"\"{TAKEN_FREE[1]}\" or, after it, a new timeline's words"
+                        + (f"; a lapse only after a step-down whose release failed, and {fault}" if fault else ""))
             continue
+        notes += [f"the {component}, held to nobody: {said}, allowed: {whose} stepped down saying its Lease was not "
+                  f"given up, and it went unrenewed for its own duration"] if whose else []
         took.append((at, member))
         if ours not in pods.get(member, {}).get("images", []):
             left.append(f"{said}: no pod of the upgraded release the watch saw; a published member never takes")
@@ -210,7 +320,7 @@ def lease_free(component, was, holder, raised, roll, ours, full):
     else:
         told = (f"its Lease's count of takes rose by {rose[1] - rose[0]} in the rollback, {len(took)} of them recorded "
                 f"with a raise: {rose[1] - rose[0] - len(took)} taken and given up before one")
-    roll.setdefault("notes", []).extend([f"the {component}, held to nobody: {told}"] if told else [])
+    roll.setdefault("notes", []).extend(notes + ([f"the {component}, held to nobody: {told}"] if told else []))
     return left
 
 
