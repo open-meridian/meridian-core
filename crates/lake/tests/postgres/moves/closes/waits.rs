@@ -11,14 +11,17 @@ use meridian_domain::v1::MoveAbortCause;
 fn watched(url: &str) {
     session(url)
         .batch_execute(
-            "CREATE TABLE waits_seen (at bigserial, change text NOT NULL, waits text NOT NULL);
+            "CREATE TABLE waits_seen (at bigserial, change text NOT NULL, waits text NOT NULL,
+                                      op text NOT NULL, tx bigint NOT NULL, of text);
              CREATE FUNCTION waits_see() RETURNS trigger LANGUAGE plpgsql AS $$
              BEGIN
-                 INSERT INTO waits_seen (change, waits)
+                 INSERT INTO waits_seen (change, waits, op, tx, of)
                  VALUES (CASE WHEN TG_TABLE_NAME = 'lake_partition' AND TG_OP <> 'DELETE'
                               THEN to_jsonb(NEW) ->> 'state'
                               ELSE TG_OP || ' ' || TG_TABLE_NAME END,
-                         current_setting('synchronous_commit'));
+                         current_setting('synchronous_commit'), TG_OP, txid_current(),
+                         CASE WHEN TG_TABLE_NAME = 'lake_partition'
+                              THEN coalesce(to_jsonb(NEW), to_jsonb(OLD)) ->> 'dataset' END);
                  RETURN NULL;
              END $$;
              CREATE CONSTRAINT TRIGGER waits_range AFTER INSERT OR UPDATE OR DELETE
@@ -31,12 +34,19 @@ fn watched(url: &str) {
         .unwrap();
 }
 
-/// What was seen in `url` since the last call, each kind of change once.
+/// What was seen in `url` since the last call, each kind of change once. A
+/// range's row made and deleted by one transaction is no change: the lock a
+/// copy of latest versions takes where the range has no row yet.
 fn seen(url: &str) -> Vec<(String, String)> {
     session(url)
         .query(
-            "WITH gone AS (DELETE FROM waits_seen RETURNING change, waits)
-             SELECT DISTINCT change, waits FROM gone ORDER BY change, waits",
+            "WITH gone AS (DELETE FROM waits_seen RETURNING *),
+             locks AS (SELECT made.at AS made, ended.at AS ended
+                         FROM gone made JOIN gone ended USING (tx, of)
+                        WHERE made.op = 'INSERT' AND ended.op = 'DELETE' AND made.at < ended.at)
+             SELECT DISTINCT change, waits FROM gone
+              WHERE NOT EXISTS (SELECT 1 FROM locks WHERE gone.at IN (made, ended))
+              ORDER BY change, waits",
             &[],
         )
         .unwrap()
