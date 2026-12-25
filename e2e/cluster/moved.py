@@ -19,7 +19,7 @@ run, its Lease held by nobody (`lease_free`). Every other rollback keeps the
 checks it had: one on one grammar, and a store that did not move. `rollout.py --self-test` holds these to cases (moved_self_test.py).
 """
 
-from rolls import BUS_REFUSED, REFUSED, REFUSED_BY_THE_BROKER, STANDBY, STEPPED_DOWN, WORDS, brokers_rolled_at
+from rolls import BUS_REFUSED, REFUSED, REFUSED_BY_THE_BROKER, STANDBY, STEPPED_DOWN, WORDS, brokers_rolled
 
 # INTERIM(v33): across the bus's grammar change a rollback over a leased store's migration is held to that store serving nothing: its published copy ended on the schema, a kept copy stepped down and each step-down judged by itself, no take of its Lease once the broker's last server was rolled back, every kept copy not ready and refused on its present connection, the dashboard's kept copy refused too, shown by a run for the configuration store alone; until the published chart is on the six-token grammar, when the rollback crosses nothing and a kept copy serves again
 # INTERIM(v33): while rolled back across the bus's grammar change over the configuration store's migration its published copy restarts with exit 1 naming the schema again and again, nobody holds its Lease and the dashboard cannot be used, said to the operator in deploy/chart/README.md and INSTALL.md; whether the crash loop or the refused copies file repeated notices is not checked; until the published chart is on the six-token grammar
@@ -94,6 +94,17 @@ ON_A_NEW_TIMELINE = "the writer's database is on a new timeline"
 # (crates/changes/src/lib.rs, LEASE_RELEASED and LEASE_FREE;
 # crates/member/src/lease.rs, `takeover`).
 TAKEN_FREE = ("the writer released its lease", "no member held the lease")
+# The causes that say a take of the Lease, each one take. A lapse is not
+# among them: a refused writer gives its Lease up.
+TAKES = TAKEN_FREE
+
+
+def recorded(record):
+    """`(member, why, at)` of a takeover record, "member|why|at_ns": `at`
+    in the clock's seconds, by the member's own clock; None where the
+    record carries no time."""
+    member, why, at = ((record or "").split("|") + ["", ""])[:3]
+    return member, why, int(at) / 1e9 if at.isdigit() else None
 
 
 def held_to_nobody(leases, stepping, across):
@@ -116,49 +127,90 @@ def lease_free(component, was, holder, raised, roll, ours, full):
     rollback as watched (rolls.py).
 
     Nobody holds it: an upgraded copy still holding it is a fault, and so is
-    a published one, which cannot read the schema. A kept upgraded copy may
-    have taken it only before the broker's last server was rolled back: a
-    take the watch saw at a look after the one that saw every server rolled
-    (`rolls.brokers_rolled_at`) is a fault, and so is any where it never
-    saw that. A published member never takes. Each recorded raise is the
-    first writer's on a new database timeline (ON_A_NEW_TIMELINE), or a
-    member's the watch saw make such an allowed take, with the product's
-    own cause for a take of a free Lease (TAKEN_FREE), or that member's on
-    a new timeline while it held: a lapse recorded there is a fault, since
-    a refused writer gives its Lease up."""
+    a published one, which cannot read the schema. Its takes are judged by
+    the times the system recorded, not by when the watch looked (the
+    decisions log, 2026-12-25, "Part 3a's harness after its second look",
+    1). Each record that says a take (TAKES) is one: by a kept upgraded
+    copy, a pod on `ours` the watch saw, at its own `at_ns`, no later than
+    the end of the Ready second of the broker's last server rolled back or
+    the look that saw it, whichever is sooner (`rolls.brokers_rolled`). A
+    published member never takes; a record with no time, or with the
+    servers never seen rolled, shows nothing. The first writer's raise on a
+    new database timeline (ON_A_NEW_TIMELINE) is allowed, and that of a
+    member with an allowed take before it; any other cause is a fault.
+
+    The records are not shown complete: a Lease can be taken and given up
+    before a raise. So the Lease's own count of its takes is read too
+    (`rises`): one raise a take, so more records saying a take than the
+    count rose by is a fault; fewer is said (`notes`). A rise of the count,
+    or a holder seen, between two looks both past the roll is a fault,
+    recorded or not; so is a published holder seen at any look. What the
+    records say of each take is kept for the watch (`took`:
+    rolls.restarts_as_ruled)."""
     if not was:
         return ["no holder before the rollback"]
     lease, left, began = f"{full}-{component}", [], (roll.get("first") or {}).get("at", 0)
+    pods = roll.get("pods") or {}
     if holder is None:
         left.append("no look of the watch's at its Lease was answered: who holds it is not known, and that is "
                     "never nobody")
     elif holder:
-        pod = (roll.get("pods") or {}).get(holder)
+        pod = pods.get(holder)
         left.append(f"{holder}, " + ("a pod the watch never saw, is named by its Lease" if pod is None
                                      else "on the upgraded release, still holds its Lease past the rollout's bound"
                                      if ours in pod["images"] else "of the published release, holds its Lease")
                     + "; nobody wanted until the release is applied again")
-    rolled, took = brokers_rolled_at(roll, ours, seen=True) if roll.get("first", {}).get("pods") else None, set()
+    rolled = brokers_rolled(roll, ours) if roll.get("first", {}).get("pods") else None
+    past = rolled and min(rolled[0] + 1, rolled[1])
+    never = "never saw every server of the broker rolled back: no take is shown to be before"
+    after_it = "after every server of the broker was rolled back" + (f" (+{rolled[0] - began:.0f}s)" if rolled else "")
     for event in roll.get("events") or []:
-        if event["what"] != "holder" or event["who"] != lease or not event["held"]:
+        if event["who"] != lease or event["what"] not in ("holder", "rise") or event["what"] == "holder" and not event["held"]:
             continue
-        saw = f"the watch saw {event['held']} take its Lease +{round(event['at'] - began)}s into the rollback"
-        if ours not in (roll.get("pods") or {}).get(event["held"], {}).get("images", []):
+        seen_after, at = event.get("after", event["at"]), f"+{round(event['at'] - began)}s into the rollback"
+        saw = (f"the watch saw {event['held']} take its Lease {at}" if event["what"] == "holder"
+               else f"its Lease's count of takes rose by {event['by']}, seen {at}")
+        if event["what"] == "holder" and ours not in pods.get(event["held"], {}).get("images", []):
             left.append(f"{saw}, no pod of the upgraded release it saw; a published member never takes")
-        elif rolled is None:
-            left.append(f"{saw}, and never saw every server of the broker rolled back: no take is shown to be before")
-        elif event["at"] > rolled:
-            left.append(f"{saw}, after every server of the broker was rolled back (+{round(rolled - began)}s); "
+        elif past is None:
+            left.append(f"{saw}, and the watch {never}")
+        elif seen_after >= past:
+            left.append(f"{saw}, {after_it}; nobody takes then")
+    takers, took = set(), []
+    for each in sorted(raised):
+        member, why, at = recorded(raised[each])
+        said = f"epoch {each} raised by {member or 'no member recorded'}, {why or 'no cause recorded'}"
+        if why == ON_A_NEW_TIMELINE and member in (was, *takers):
+            continue
+        if why not in TAKES:
+            left.append(f"{said}; only {was}'s own, {ON_A_NEW_TIMELINE}, or a kept copy's take of the Lease before the "
+                        f"broker's last server was rolled back, wanted, that one saying \"{TAKEN_FREE[0]}\", "
+                        f"\"{TAKEN_FREE[1]}\" or, after it, a new timeline's words")
+            continue
+        took.append((at, member))
+        if ours not in pods.get(member, {}).get("images", []):
+            left.append(f"{said}: no pod of the upgraded release the watch saw; a published member never takes")
+        elif at is None:
+            left.append(f"{said}: its record carries no time, so it is not shown to be before the broker rolled")
+        elif past is None:
+            left.append(f"{said}, +{at - began:.1f}s by its record: the watch {never}")
+        elif at > past:
+            left.append(f"{said}, +{at - began:.1f}s by its record, {after_it}, its last server's Ready second ended; "
                         f"nobody takes then")
         else:
-            took.add(event["held"])
-    for each in sorted(raised):
-        member, _, why = (raised[each] or "").partition("|")
-        if not (member == was and why == ON_A_NEW_TIMELINE or member in took and why in (*TAKEN_FREE, ON_A_NEW_TIMELINE)):
-            left.append(f"epoch {each} raised by {member or 'no member recorded'}, {why or 'no cause recorded'}; "
-                        f"only {was}'s own, {ON_A_NEW_TIMELINE}, or a kept copy's the watch saw take the Lease "
-                        f"before the broker's last server was rolled back, wanted, that one saying "
-                        f"\"{TAKEN_FREE[0]}\", \"{TAKEN_FREE[1]}\" or a new timeline's words")
+            takers.add(member)
+    roll.setdefault("took", {})[lease] = [one for one in took if one[0] is not None]
+    rose = [((roll.get(look) or {}).get("rises") or {}).get(lease) for look in ("first", "last")]
+    if None in rose or rose[1] < rose[0]:
+        told = "its Lease gave no count of its takes at the first look and the last: its raises are not held to one"
+    elif len(took) > rose[1] - rose[0]:
+        told = ""
+        left.append(f"{len(took)} raise(s) recorded saying a take of its Lease, and its Lease's own count of takes rose "
+                    f"by {rose[1] - rose[0]} in the rollback: one raise a take")
+    else:
+        told = (f"its Lease's count of takes rose by {rose[1] - rose[0]} in the rollback, {len(took)} of them recorded "
+                f"with a raise: {rose[1] - rose[0] - len(took)} taken and given up before one")
+    roll.setdefault("notes", []).extend([f"the {component}, held to nobody: {told}"] if told else [])
     return left
 
 
@@ -172,7 +224,7 @@ def raised_since(component, read, now):
         return [f"the {component}'s takeovers were not read at the rollback: nothing to hold these to"]
 
     def named(each, record):
-        member, _, why = (record or "").partition("|")
+        member, why, _ = recorded(record)
         return f"epoch {each} raised by {member or 'no member recorded'}, {why or 'no cause recorded'}"
     return ([f"the {component}: {named(each, now[each])}, since the rollback read its takeovers; nobody takes until "
              f"the release is applied again" for each in sorted(set(now) - set(read))]

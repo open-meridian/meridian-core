@@ -585,9 +585,9 @@ def took_over_record(component, epoch):
 
 def took_over_records(component, above, upto):
     """The store's takeovers recorded above one epoch, up to another:
-    `{epoch: "member|why"}`, only the epochs it recorded one at."""
+    `{epoch: "member|why|at_ns"}`, only the epochs it recorded one at."""
     table = {"bor": "book", "conductor": "config"}.get(component, component)
-    said = psql(f"select coalesce(string_agg(epoch || '=' || member || '|' || why, E'\\n' order by epoch), '') "
+    said = psql(f"select coalesce(string_agg(epoch || '=' || member || '|' || why || '|' || at_ns, E'\\n' order by epoch), '') "
                 f"from {table}_writer_took_over where epoch > {int(above)} and epoch <= {int(upto)}")
     return {int(epoch): record for epoch, _, record in (row.partition("=") for row in filter(None, said.split("\n")))}
 

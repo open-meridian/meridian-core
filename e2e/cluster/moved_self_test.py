@@ -215,7 +215,8 @@ def a_moved_leased_stores_lease_is_nobodys_while_rolled_back(holds, judge=None):
     # The review's finding 2, by hand: the writer, refused, steps down; the
     # other copy, still taken by a server not rolled back, takes the free
     # Lease, is refused in turn and steps down. A correct run.
-    took = f"{other}|{moved.TAKEN_FREE[0]}"
+    # Each take's record carries its time (`at_ns`): +3.5 s into the roll.
+    took, at = f"{other}|{moved.TAKEN_FREE[0]}|103500000000", "|103500000000"
 
     def sequence(take, give=None, taker=other, rolled=4, end=8):
         """Looks a second apart: the broker's last server rolled back at
@@ -231,7 +232,7 @@ def a_moved_leased_stores_lease_is_nobodys_while_rolled_back(holds, judge=None):
     judged(True, "the same, the take seen at the look that saw the last server rolled",
            watched=sequence(4, 6), raised={119: timeline, 120: took})
     judged(True, "the same, the writer itself taking it again", watched=sequence(3, 6, taker=was),
-           raised={119: timeline, 120: f"{was}|{moved.TAKEN_FREE[1]}"})
+           raised={119: timeline, 120: f"{was}|{moved.TAKEN_FREE[1]}{at}"})
     judged(False, "a take after the last server of the broker was rolled back", watched=sequence(5, 7),
            raised={119: timeline, 120: took})
     judged(False, "a take with the last server never seen rolled", watched=sequence(3, 6, rolled=99),
@@ -253,7 +254,7 @@ def a_moved_leased_stores_lease_is_nobodys_while_rolled_back(holds, judge=None):
           f"the causes allowed are the product's words for a take of a released Lease and of a free one "
           f"(crates/changes/src/lib.rs; crates/member/src/lease.rs, `takeover`): {moved.TAKEN_FREE}")
     judged(True, "an allowed take of a Lease its taker never saw held", watched=sequence(3, 6),
-           raised={119: timeline, 120: f"{other}|{moved.TAKEN_FREE[1]}"})
+           raised={119: timeline, 120: f"{other}|{moved.TAKEN_FREE[1]}{at}"})
     judged(True, "an allowed take, its taker raising again on a new timeline while it held", watched=sequence(3, 6),
            raised={119: timeline, 120: took, 121: f"{other}|{moved.ON_A_NEW_TIMELINE}"})
     for cause in ("the writer's lease lapsed", "the writer started, holding no lease", "the lease was free", ""):

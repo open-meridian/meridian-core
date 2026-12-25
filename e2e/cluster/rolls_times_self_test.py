@@ -24,10 +24,11 @@ def turned(name, image=OURS, ready=True, since=None, **how):
     return made
 
 
-def watched(looks, said=None):
+def watched(looks, said=None, before=None):
     """The roll a Watch keeps of `looks`, each `(at, pods, {component:
     holder})` at its own time, the holder whole or `(holder, transitions)`;
-    `said` is each pod's lines, `(at, line)`, read once said."""
+    `said` is each pod's lines, `(at, line)`, read once said, and `before`
+    what each pod's container said before it last ended."""
     now = {}
 
     def kubectl(args, **_):
@@ -40,6 +41,8 @@ def watched(looks, said=None):
                 {"metadata": {"name": f"{FULL}-{component}"},
                  "spec": {"holderIdentity": who, **({} if rises is None else {"leaseTransitions": rises})}}
                 for component, (who, rises) in held.items()]}))
+        if "--previous" in args:
+            return SimpleNamespace(returncode=0, stdout="\n".join((before or {}).get(args[4], [])))
         lines = [line for when, line in (said or {}).get(args[4], []) if when <= at]
         return SimpleNamespace(returncode=0 if lines else 1, stdout="\n".join(lines))
     watch = rolls.Watch("ns", "fo", run=kubectl, clock=lambda: 100.0 + now["look"][0])
@@ -101,7 +104,8 @@ def the_broker_rolled_at_its_servers_latest_ready_transition(holds):
           f"({rolled(two)})")
     holds(rolled(two, three) == 114, True, "the broker rolled back at the latest Ready transition of its servers, "
           f"+14s, not at the look that saw it, +20s ({rolled(two, three)})")
-    holds(rolled(two, three, seen=True) == 120, True, "and the look that first saw it is kept beside it")
+    holds(rolls.brokers_rolled(watched([first, two, three]), OURS)[1] == 120, True,
+          "and the look that first saw it is kept beside it")
     late = (20, servers((THEIRS, None), (THEIRS, 5), (THEIRS, 8)), {})
     holds(rolls.brokers_rolled(watched([first, two, late]), OURS) == (120, 120, ["broker-0"]), True,
           "a server whose condition gives no time is taken at the look that saw it ready, and named")
@@ -151,6 +155,86 @@ def the_broker_rolled_at_its_servers_latest_ready_transition(holds):
           f"refused 6.2 s past the end of the broker's Ready second passes ({waited(0, 10, 20, 30, since=15)})")
 
 
+def a_held_stores_takes_are_judged_by_their_records_times(holds):
+    """Points 1 and 2, the review's finding 1 on PR CI 259's clock: a take
+    of a store held to nobody is judged by its takeover record's `at_ns`
+    and the Lease's own count, and a step-down by the take's record or the
+    writer's own words, where no look saw the holder."""
+    import moved
+    from rolls_self_test import STEPPED
+    a, b, old = "conductor-new-a", "conductor-new-b", "conductor-old-x"
+    apart, each = [0, 27, 37, 47, 56, 66, 76], range(78)
+    timeline, free = f"{a}|{moved.ON_A_NEW_TIMELINE}|101000000000", moved.TAKEN_FREE
+
+    def record(member, at, why=free[0]):
+        return f"{member}|{why}|{round((100 + at) * 1e9)}"
+
+    def judged(times, holder, downs, raised, rises=None, before=None):
+        """`holder(at)` is the Lease's holder, whole, and `downs` when each
+        copy's container ended with 75; the broker's last server is Ready
+        +58 s by its condition."""
+        rises = rises or (lambda at: len({holder(t / 2) for t in range(int(at * 2) + 1)} - {""}) - 1)
+        looks = [(at, [*(pod(name, ready=not [d for d in when if d <= at], restarts=len([d for d in when if d <= at]),
+                             ended=75 if [d for d in when if d <= at] else None) for name, when in downs.items()),
+                       pod(old, THEIRS, ready=False),
+                       *servers(*((THEIRS, since) if at >= since else (OURS, -50) for since in (30, 45, 58)))],
+                  {"conductor": (holder(at), rises(at))}) for at in times]
+        roll = watched(looks, before={name: STEPPED for name in downs} if before is None else before)
+        last = roll["last"]["holders"][f"{FULL}-conductor"]
+        return (moved.lease_free("conductor", a, last, raised, roll, OURS, FULL)
+                + rolls.restarts_as_ruled(roll, ["conductor"], OURS, FULL, across=True)[0]), roll
+
+    # a. The writer steps down +39 s; the other copy takes +39.5 s, on a
+    # server that closes +40 s, and steps down +47 s: no look 10 s apart
+    # sees it hold the Lease.
+    def other(at):
+        return f"{a}_1766600000" if at < 39 else f"{b}_1766600001" if 39.5 <= at < 47 else ""
+    both, took = {a: [39], b: [47]}, {119: timeline, 120: record(b, 39.5)}
+    for times, said in ((apart, "looks 10 s apart"), (each, "looks a second apart")):
+        why, roll = judged(times, other, both, took)
+        holds(why, False, f"the other copy's take between two looks, before the broker rolled, and its step-down, "
+              f"{said} ({why})")
+        holds(any("rose by 1 in the rollback, 1 of them recorded" in line for line in roll["notes"]), True,
+              f"and the Lease's count of takes is said beside its records, {said} ({roll.get('notes')})")
+        why, _ = judged(times, other, both, {119: timeline, 120: record(b, 60.2)})
+        holds(any("epoch 120" in line and "+60.2s by its record, after every server" in line for line in why), True,
+              f"planted: the take's record timed after the last server's Ready second fails, {said} ({why})")
+        why, _ = judged(times, other, both, {119: timeline, 120: record(old, 39.5)})
+        holds(any("epoch 120" in line and "a published member never takes" in line for line in why), True,
+              f"planted: a published member's take fails, {said} ({why})")
+        why, _ = judged(times, other, both, {**took, 121: record(b, 41)})
+        holds(any("2 raise(s) recorded saying a take" in line and "rose by 1" in line for line in why), True,
+              f"planted: a second raise by the taker with one rise of the Lease's count fails, {said} ({why})")
+        why, _ = judged(times, lambda at: other(at) if at < 39 else "", both, {119: timeline})
+        holds(any(f"{b}/conductor restarted" in line and "did not see it hold its store's Lease" in line
+                  for line in why), True, f"planted: a step-down of a pod that never held the Lease fails, {said} ({why})")
+        why, _ = judged(times, lambda at: other(at) if at < 39 else "", both, {119: timeline}, rises=lambda at: at >= 70)
+        holds(any("count of takes rose by 1" in line and "after every server" in line for line in why), True,
+              f"planted: the Lease's count rising after the broker rolled, no holder seen, fails, {said} ({why})")
+        why, _ = judged(times, other, both, {119: timeline, 120: record(b, 39.5, "the writer's lease lapsed")})
+        holds(any("epoch 120" in line and "lapsed" in line for line in why), True,
+              f"planted: a take recorded as a lapse fails, by its cause, {said} ({why})")
+    why, _ = judged(apart, other, both, {119: timeline}, before={a: STEPPED, b: [*STEPPED, f"INFO {rolls.GIVEN_UP}"]})
+    holds(why, False, f"a take given up before its raise, its taker saying it gave the Lease up as it stepped down: "
+          f"no record, and no fault before the broker rolled ({why})")
+
+    # b. The writer steps down +36 s and its pod's new process takes the
+    # Lease back +36.4 s, is refused again and steps down +44 s.
+    def again(at):
+        return f"{a}_1766600000" if at < 36 else f"{a}_1766600036" if 36.4 <= at < 44 else ""
+    twice = {a: [36, 44], b: []}
+    for times, said in ((apart, "looks 10 s apart"), (each, "looks a second apart")):
+        why, _ = judged(times, again, twice, {119: timeline, 120: record(a, 36.4, free[1])})
+        holds(why, False, f"the writer's pod taking its own Lease back as a new process, a new holder, {said} ({why})")
+        why, _ = judged(times, lambda at: again(at) if at < 60 else f"{a}_1766600060" if at < 65 else "",
+                        {a: [36, 44, 65], b: []}, {119: timeline, 120: record(a, 36.4, free[1])})
+        holds(any("after every server of the broker was rolled back" in line
+                  or "did not see it hold its store's Lease since its step-down before" in line for line in why), True,
+              f"planted: the same pod's new process taking it after the broker rolled fails, by the take where two "
+              f"looks past the roll show it, else by its step-down, which no look or record of since shows, {said} ({why})")
+
+
 def self_test(holds):
     a_pod_is_ready_from_its_ready_conditions_time(holds)
     the_broker_rolled_at_its_servers_latest_ready_transition(holds)
+    a_held_stores_takes_are_judged_by_their_records_times(holds)

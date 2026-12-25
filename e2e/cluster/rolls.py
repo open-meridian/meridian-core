@@ -84,6 +84,8 @@ KEPT_COST = "1000"
 # INTERIM(v33): this checkout's lake stepping down where its plugin shards' epochs were not raised within one lease duration of its take is ruled (the decisions log, 2026-12-24, batch h point 2) and is red in a watched roll: with one database, as the ha upgrade run has, the step asks nothing, so an allowance here would be code nothing reaches; a run with several databases brings one, held to these terms: the lake only, exit 75, by one, saying the shards' step-down words; its why a cause of the connection's class (CUT's kind, rolls_published.py), never another SQLSTATE; the watch saw it hold the Lease and saw a database pod replaced in that roll, with no more step-downs than those; the next holder took the Lease sooner than a lapse; and the time from its Lease to its step-down is within the stated figure
 STEPPED_DOWN = 75
 REFUSED_BY_THE_BROKER = "the broker refuses this writer's subscriptions"
+# What a writer stepping down says once its Lease is given up (crates/member/src/member.rs).
+GIVEN_UP = "stepping down: the lease given up"
 # The containers a roll is held to restarting none of: the runtime's, of
 # either release (as e2e/cluster/run.py's upgrade holds them).
 RUNTIME = "meridian-runtime"
@@ -262,8 +264,14 @@ def seen(pod):
 def look(pods, leases, at):
     """One look at a release: its pods (`seen`) and who holds each Lease,
     by the Lease's name, from both as the API answers them. The holder is a
-    process: its pod's name, then `_` and its start."""
+    process: its pod's name, then `_` and its start. `named` keeps that
+    whole, and `rises` the Lease's own count of its takes
+    (`leaseTransitions`: a take of a Lease naming nobody or another
+    process adds one, a renewal and a release none; crates/member/src/lease.rs)."""
+    specs = {item["metadata"]["name"]: item.get("spec") or {} for item in leases}
     return {"at": at, "pods": {p["metadata"]["name"]: seen(p) for p in pods},
+            "named": {lease: spec.get("holderIdentity") or "" for lease, spec in specs.items()},
+            "rises": {lease: spec.get("leaseTransitions") for lease, spec in specs.items()},
             "holders": {item["metadata"]["name"]: ((item.get("spec") or {}).get("holderIdentity") or "").split("_", 1)[0]
                         for item in leases}}
 
@@ -298,13 +306,18 @@ def changed(before, now):
             by = count - (was or {"runs": {}})["runs"].get(container, (0, None))[0]
             if by > 0:
                 events.append({"at": at, "what": "restarted", "who": name, "container": container, "by": by, "count": count,
-                               "exit": ended, "runtime": container in pod["runtime"], "said": []})
+                               "exit": ended, "runtime": container in pod["runtime"], "said": [], "after": before["at"]})
     events += [{"at": at, "what": "gone", "who": name, "after": before["at"]}
                for name in sorted(set(before["pods"]) - set(now["pods"]))]
     for lease in sorted(set(before["holders"]) | set(now["holders"])):
-        if before["holders"].get(lease, "") != now["holders"].get(lease, ""):
+        # A pod's new process is a new holder: by the whole name where both looks kept it.
+        was, named = before.get("named", before["holders"]).get(lease, ""), now.get("named", now["holders"]).get(lease, "")
+        if before["holders"].get(lease, "") != now["holders"].get(lease, "") or was != named:
             events.append({"at": at, "what": "holder", "who": lease, "held": now["holders"].get(lease, ""),
-                           "after": before["at"]})
+                           "after": before["at"], "name": named})
+        rose = [look.get("rises", {}).get(lease) for look in (before, now)]
+        if None not in rose and rose[1] > rose[0]:
+            events.append({"at": at, "what": "rise", "who": lease, "by": rose[1] - rose[0], "after": before["at"]})
     return events
 
 
@@ -385,12 +398,12 @@ def brokers_rolled(roll, ours, back=True):
     return None
 
 
-def brokers_rolled_at(roll, ours, back=True, seen=False):
+def brokers_rolled_at(roll, ours, back=True):
     """When every server of the broker was rolled (`brokers_rolled`): the
-    latest Ready transition of its servers, a whole second; or, `seen`,
-    the look that first saw it. None where the roll never saw it."""
+    latest Ready transition of its servers, a whole second. None where the
+    roll never saw it."""
     rolled = brokers_rolled(roll, ours, back)
-    return rolled and rolled[1 if seen else 0]
+    return rolled and rolled[0]
 
 
 def counted_at(roll, full):
@@ -625,7 +638,10 @@ def restarts_as_ruled(roll, leased, ours, full, across=False, refusing=(), publi
     last lines show the broker refusing it on both connections
     (`refused_twice`), or do not reach back that far, which is said; and a
     store has no more of them than the broker had servers at the roll's
-    start. Another exit code, a pod that did not hold the Lease, a pod of
+    start. It held the Lease where a look saw it, or a takeover record of
+    its is unspent since its exit before (`took`, kept of a held store by
+    moved.lease_free: a take and its step-down fit between two looks), or
+    its own last words say GIVEN_UP, which only a holder says. Another exit code, a pod that did not hold the Lease, a pod of
     the published release, a store with no Lease, a step-down on no
     refusal shown, one too many, and a restart whose last words were not
     read are each a fault. A roll never looked at is one too.
@@ -641,7 +657,7 @@ def restarts_as_ruled(roll, leased, ours, full, across=False, refusing=(), publi
     if not roll["looks"]:
         return ["the roll was never looked at: no restart could have been seen"], []
     servers = sum(1 for pod in roll["first"]["pods"].values() if pod["component"] == BROKER)
-    faults, allowed, stepped, last = [], [], {}, {}
+    faults, allowed, stepped, last, spent = [], [], {}, {}, {}
     for event in (e for e in roll["events"] if e["what"] == "restarted" and e["runtime"]):
         who, pod = event["who"], roll["pods"].get(event["who"], {})
         component = pod.get("component", "")
@@ -671,6 +687,10 @@ def restarts_as_ruled(roll, leased, ours, full, across=False, refusing=(), publi
         held = {e["held"] for e in roll["events"] if e["what"] == "holder" and e["who"] == lease
                 and (since is None or e["at"] > since) and e["at"] <= event["at"]}
         held.add(roll["first"]["holders"].get(lease, "") if since is None else holder_at(roll, lease, since))
+        took = sorted(at for at, member in roll.get("took", {}).get(lease, [])
+                      if member == who and spent.get(who, 0) < at <= event["at"])  # after its exit before, and unspent
+        how = ("" if who in held else "by its takeover record, no look having seen it hold the Lease, " if took
+               else "by its own words that it gave the Lease up, " if any(GIVEN_UP in line for line in event["said"]) else None)
         shown = refused_twice(event["said"])
         why = None
         if not across:
@@ -681,8 +701,9 @@ def restarts_as_ruled(roll, leased, ours, full, across=False, refusing=(), publi
             why = f"one exit with {STEPPED_DOWN} wanted"
         elif not any(REFUSED_BY_THE_BROKER in line for line in event["said"]):
             why = f"it did not say \"{REFUSED_BY_THE_BROKER}\" before it ended"
-        elif who not in held:
-            why = "the roll did not see it hold its store's Lease" + (" since its step-down before" if since else "")
+        elif how is None:
+            why = ("the roll did not see it hold its store's Lease" + (" since its step-down before" if since else "")
+                   + f", no takeover record of its is left, and it did not say \"{GIVEN_UP}\"")
         elif shown is False:
             why = "its log, whole, does not show the broker refusing it before and after it made its connection again"
         elif stepped.get(component, 0) >= servers:
@@ -691,8 +712,9 @@ def restarts_as_ruled(roll, leased, ours, full, across=False, refusing=(), publi
             faults.append(f"{ended}: {why}")
             continue
         stepped[component], last[who] = stepped.get(component, 0) + 1, event["at"]
+        spent[who] = took[0] if who not in held and took else max(spent.get(who, 0), event.get("after", event["at"]))
         allowed.append(f"{ended}, saying \"{REFUSED_BY_THE_BROKER}\": the {component}'s writer, stepped down, "
-                       f"step-down {stepped[component]} of at most {servers}, "
+                       f"step-down {stepped[component]} of at most {servers}, {how}"
                        + ("the broker's refusal shown on both its connections" if shown
                           else f"its last {BEFORE} lines not reaching back to the refusals"))
     return faults, allowed
@@ -1069,7 +1091,7 @@ def told(roll, last=12):
     each time in seconds from its first look: every Ready transition, every
     Lease's change of holder, every pod made, going and gone, every restart
     with what the container said before it, and each deleted pod's last
-    lines."""
+    lines; and what a check said of the roll while it was watched (`notes`)."""
     began, lines = roll["first"]["at"], []
     lines.append(f"watched for {round(roll['last']['at'] - began)}s: {roll['looks']} look(s), {roll['missed']} not "
                  f"answered; at its start: " + "; ".join(
@@ -1078,6 +1100,8 @@ def told(roll, last=12):
         when, who = f"+{round(event['at'] - began)}s", event["who"]
         if event["what"] == "holder":
             lines.append(f"{when} {who}: held by {event['held'] or 'nobody'}")
+        elif event["what"] == "rise":
+            lines.append(f"{when} {who}: its count of takes rose by {event['by']} since +{round(event['after'] - began)}s")
         elif event["what"] == "restarted":
             lines.append(f"{when} {who}/{event['container']}: restarted {event['by']} time(s), ended with exit "
                          f"{event['exit']}")
@@ -1338,7 +1362,7 @@ class Rolls:
         roll = self.watch.stop()
         self.keep_restarts(roll, what)
         there, self.watch = self.jobs(), None
-        for line in told(roll):
+        for line in told(roll) + roll.get("notes", []):
             self.say(f"    | {what}, watched: {line}")
         for component, pod in sorted(self.kept.items()):
             first = went_first(roll, component)

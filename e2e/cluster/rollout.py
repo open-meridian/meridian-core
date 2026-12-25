@@ -673,7 +673,7 @@ def lease_kept(before, now, raised):
     if epoch > at and epoch not in raised:
         left.append(f"answers at epoch {epoch}, which no takeover recorded; by {was}, {ON_A_NEW_TIMELINE}, wanted")
     for each in sorted(raised):
-        member, _, why = (raised[each] or "").partition("|")
+        member, why = ((raised[each] or "").split("|") + [""])[:2]
         if member != was or why != ON_A_NEW_TIMELINE:
             left.append(f"epoch {each} raised by {member or 'no member recorded'}, {why or 'no cause recorded'}; "
                         f"by {was}, {ON_A_NEW_TIMELINE}, wanted")
