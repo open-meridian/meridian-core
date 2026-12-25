@@ -112,6 +112,7 @@ impl Marks {
     }
 
     /// The heads, once each of `datasets` was read.
+    // INTERIM(v32): while the control database does not answer, a read answered from memory is refused where its answer names a dataset the ownership record's map lacks, one declared and never written, and so is a list of outcomes, of expirations or of an instance's latest trades to a reader of such a dataset: its place is not known, and a reply says a place not known as 0, as if nothing was written; ended by rows PR 1c, a reply that can say a dataset's place is not known
     pub fn of<'a>(
         &self,
         datasets: impl IntoIterator<Item = &'a String>,
