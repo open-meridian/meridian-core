@@ -74,6 +74,32 @@ fn a_partition_placed_nowhere_with_no_head_at_its_owners_home_is_refused_by_name
     );
 }
 
+/// A book over two databases with no record wired, which no binary starts:
+/// an account the second one holds is looked for in neither, by a read or
+/// an act, and refused in words that say why, never "placed nowhere".
+#[test]
+fn an_account_of_several_databases_with_no_record_is_refused_and_never_looked_for() {
+    let h = two_databases();
+    let account = unique("ACC-UNRECORDED");
+    let stores: Vec<_> = h
+        .urls
+        .iter()
+        .map(|url| Arc::new(PostgresStore::connect(url, 2).unwrap().with_partitions(8)))
+        .collect();
+    stores[1].place_first(&account, &account).unwrap();
+    let groups = meridian_changes::groups::Groups::one();
+    let book = meridian_bor::spread::Spread::new(stores, groups);
+    let refused = |failed: Option<meridian_bor::store::StoreError>| {
+        let said = format!("{failed:?}");
+        assert!(
+            said.starts_with("Some(Unavailable(") && said.contains("no ownership record"),
+            "{said}"
+        );
+    };
+    refused(book.book(&account).err());
+    refused(super::super::seats::act_once(&book, &account).err());
+}
+
 /// DL 2026-12-25 01:10, 3: a partition moved between two databases of one
 /// group since its writer last read the record. The writer's next act there
 /// goes to where it is now, and reads the map again from the record.

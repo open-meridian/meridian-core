@@ -253,10 +253,9 @@ impl Spread {
     }
 
     /// The map read again for `crossed`, partitions not written where it
-    /// sent a read. With the record wired, the record's feed. Without, each
-    /// is found by the heads, for this read alone: the view is never written
-    /// from them here -- a reader's replicas share it with its own stores
-    /// ([`Self::follow_owner`]).
+    /// sent a read: from the record's feed. One database with no record has
+    /// nowhere else to look: each is read there again, for this read alone,
+    /// at the token it is held under or a later one ([`Self::routed`]).
     pub(super) fn found_again(&self, crossed: &[String]) -> Result<Found> {
         for partition in crossed {
             self.route_again(partition);
@@ -265,10 +264,13 @@ impl Spread {
             PostgresStore::read_owners_from(&self.stores)?;
             return Ok(Found::new());
         }
-        crossed
-            .iter()
-            .map(|partition| Ok((partition.clone(), self.follow_owner(partition)?)))
-            .collect()
+        if self.count() > 1 {
+            return Err(crate::postgres::no_record(&format!(
+                "partition {}",
+                crossed.join(", ")
+            )));
+        }
+        Ok(crossed.iter().map(|named| (named.clone(), 0)).collect())
     }
 
     /// A read naming an account from its database; one of every account

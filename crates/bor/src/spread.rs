@@ -348,7 +348,7 @@ impl Spread {
     ///   review, finding 3). A reader's replicas share it with its own
     ///   stores, and one behind a move would write the owner before it.
     ///
-    /// INTERIM(v32): a stop-gap for a view of the owners read on a timer, with two callers left: an account's `journal`, with a record wired, until PR 1c reads it where the record names it; and a crossed read's second look (`found_again`), only where no record is wired, until every member is wired one
+    /// INTERIM(v32): a stop-gap for a view of the owners read on a timer, with one caller left, an account's `journal`, until PR 1c reads it where the record names it
     fn follow_owner(&self, partition: &str) -> Result<u32> {
         if self.stores.len() == 1 || partition == crate::store::CONTROL_PARTITION {
             return Ok(self.of(partition));
@@ -437,11 +437,11 @@ impl Spread {
             }
             return Ok(placed);
         }
-        // INTERIM(v32): every database is asked, the first first, for an account where no record is wired -- compose adopts with none -- until rows PR 1b deletes this probe and the record alone answers (DL 2026-12-21, rows PR 1 scope)
-        Ok(self
-            .stores
-            .iter()
-            .find_map(|store| store.placement_held(account_id)))
+        // One database holds every account's row, and needs no record.
+        if self.stores.len() > 1 {
+            return Err(crate::postgres::no_record(&format!("account {account_id}")));
+        }
+        Ok(self.own().placement_held(account_id))
     }
 
     /// The store holding `account_id`'s partition: where it is placed, else
