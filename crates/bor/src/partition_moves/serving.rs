@@ -162,6 +162,13 @@ pub fn rebalance(bus: &meridian_bus::Bus, store: &dyn Store, mover: &Mover) -> V
             tracing::warn!(%failed, "the partitions not named yet were not named");
         }
     }
+    // Each pin reads its own database's heads into the view, the last read
+    // winning: an aborted move's copy names the target's group. Read over
+    // every database, by the record where it is wired, before the count is
+    // compared (DL 2026-12-24 22:30, 3).
+    if let Err(failed) = PostgresStore::read_owners_from(&mover.stores) {
+        tracing::warn!(%failed, "the partitions' owners were not read");
+    }
     // Each move the record holds `moving` that no mover is under way of --
     // its mover stopped, or its abort not made -- finished or undone from
     // the record first (M2 4.2, Crashes).

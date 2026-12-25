@@ -436,3 +436,44 @@ fn a_takeover_in_the_target_does_not_end_a_copy_holding_its_lock() {
     assert!(matches!(ran, Ok(Ended::Moved(_))), "{ran:?}");
     assert_eq!(stores[1].accounts_in(&partition).unwrap(), [account]);
 }
+
+/// An aborted move's copy in the target names the target's group, and the
+/// sweep's pins read each database's heads in turn, the last read winning:
+/// after each sweep the partition's owner is the one the record names (DL
+/// 2026-12-24 22:30, 3), so no move home is asked for, nothing is left
+/// `moving`, and its writer writes. Whether the abort let its copies go or
+/// left them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn the_sweep_after_an_aborted_move_leaves_the_partition_with_its_owner() {
+    let mut said = Vec::new();
+    for copies_left in [false, true] {
+        let h = blocking(two_databases_handing_opens);
+        let (partition, account, _) = written(&h, "ACC-SWEEP-OWNER").await;
+        blocking(|| match copies_left {
+            true => aborted_with_its_copies_left(&h.mover, &partition),
+            false => stopped_at(&h.mover, "book.switch.copied", &partition),
+        });
+        let row = blocking(|| now(&h.record, &partition));
+        assert_eq!((row.writer_group, row.moving_to), (0, None), "aborted");
+        for sweep in 0..3 {
+            let ended = blocking(|| swept(&h)).len();
+            let row = blocking(|| now(&h.record, &partition));
+            let owner = h.zero.1.database(0).groups().owner(&partition);
+            let wrote = write_once(&h.zero.0, &account, 2 + sweep).await;
+            said.push((
+                (copies_left, sweep),
+                (ended, owner, row.writer_group, row.moving_to, wrote.is_ok()),
+            ));
+        }
+        blocking(move || drop(h));
+    }
+    let wrong: Vec<_> = said
+        .iter()
+        .filter(|(_, stands)| *stands != (0, 0, 0, None, true))
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "(copies left, sweep), (moves ended, owner here, the record's, moving to, written): \
+         {wrong:?} of {said:?}"
+    );
+}
