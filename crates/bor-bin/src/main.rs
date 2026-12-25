@@ -889,6 +889,11 @@ fn run() -> Result<(), String> {
                 });
             }
         }
+        // Its raises done and its handlers in place, a move's among them, it
+        // answers what is addressed to its writer group (M5 4.2). A reader
+        // of the book answers `any` alone: no row of the book's is its
+        // readers'.
+        bus.serve_as_writer_of(groups.mine())?;
         // The start's snapshots (v26; W9.10): every account whose journal
         // since its latest snapshot of this format reaches the interval --
         // a quiet one, or one upgraded from an older format -- kept now, off
@@ -1077,20 +1082,19 @@ fn run() -> Result<(), String> {
         // No lease fences this writer's group (the tolerant default), and
         // its replacement starts beside it while it serves on: it commits
         // nothing more, from now (stage T's review, finding 3; ruled
-        // 2026-11-15). Every write it receives is handed on -- its own
+        // 2026-11-15). What is addressed to its group is left to its
+        // replacement first (M5 5.5). Every write it receives is handed on -- its own
         // group's to its group, where its replacement answers once it
         // serves -- its reads and its shared work are left to the members
         // that serve them, and every commit of its own is refused. It only
         // keeps the store's public write topics served meanwhile. With a
         // lease nothing changes: no standby writes until it is given up.
-        if !holding.took_over()
-            && groups.mine() != 0
-            && groups.several()
-            && bus.stop_writing_here(meridian_bus::read_after::is_read)
-        {
-            for store in &every_database {
-                store.stop_committing();
-            }
+        if !holding.took_over() && groups.mine() != 0 && groups.several() {
+            meridian_member::member::stop_writing(&bus, || {
+                for store in &every_database {
+                    store.stop_committing();
+                }
+            });
             tracing::info!(
                 writer_group = groups.mine(),
                 "told to stop with no lease: committing nothing more, every write handed on"

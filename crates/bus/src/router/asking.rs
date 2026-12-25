@@ -127,25 +127,78 @@ impl Bus {
     /// Serve every topic served here that `serves` names to requests
     /// addressed `owner` too (M5 4.2): `g<n>` once the seat's eager raise is
     /// done, `r<n>` for a member serving reads from group n's database. Each
-    /// in a queue group of that owner's own, so one member answers it.
-    pub fn serve_owner(&self, owner: &str, serves: impl Fn(&str) -> bool) -> Result<(), String> {
+    /// in a queue group of that owner's own, so one member answers it. A
+    /// topic served after this is offered to `owner` as it is served, until
+    /// the owner is left ([`Bus::leave_owner`]): which came first says
+    /// nothing of what is answered.
+    pub fn serve_owner(
+        &self,
+        owner: &str,
+        serves: impl Fn(&str) -> bool + Send + Sync + 'static,
+    ) -> Result<(), String> {
         if !routing::is_owner(owner) {
             return Err(format!("{owner:?} cannot stand as an owner segment"));
         }
-        let handlers: Vec<(String, Handler)> = self
-            .handlers
-            .read()
-            .expect("handler lock poisoned")
-            .iter()
-            .filter(|(topic, _)| routing::takes_tail(topic) && serves(topic))
-            .map(|(topic, handler)| (topic.clone(), Arc::clone(handler)))
-            .collect();
-        for (topic, handler) in handlers {
-            let handler = routing::asked::addressed(owner, handler);
-            self.backend_for(&topic)
-                .serve_owner(&topic, &self.instance_id, owner, handler);
+        let serves: super::Serves = Arc::new(serves);
+        let offered: Vec<(String, Handler)> = {
+            // Said under the handlers' lock: one registered meanwhile is
+            // offered here or by `register`, and never by both.
+            let handlers = self.handlers.read().expect("handler lock poisoned");
+            self.owners
+                .write()
+                .expect("owners poisoned")
+                .push((owner.to_string(), Arc::clone(&serves)));
+            handlers
+                .iter()
+                .filter(|(topic, _)| routing::takes_tail(topic) && serves(topic))
+                .map(|(topic, handler)| (topic.clone(), Arc::clone(handler)))
+                .collect()
+        };
+        for (topic, handler) in offered {
+            self.offer_to_owner(&topic, owner, handler);
         }
         Ok(())
+    }
+
+    /// Answer as writer group `group`'s writer (M5 4.2): every topic served
+    /// here at `g<n>`, and at `r<n>` what its readers answer, the writer one
+    /// of them. A store says it once its eager raise is done.
+    pub fn serve_as_writer_of(&self, group: u32) -> Result<(), String> {
+        self.serve_owner(&routing::writer(group), |_| true)?;
+        self.serve_as_reader_of(group)
+    }
+
+    /// Answer `r<n>` for writer group `group`, whose database this member
+    /// reads (4.2): the topics whose row the contract gives to its readers.
+    pub fn serve_as_reader_of(&self, group: u32) -> Result<(), String> {
+        self.serve_owner(&routing::readers(group), |topic| {
+            routing::row(topic).is_some_and(|row| row.answerer == routing::Answerer::Readers)
+        })
+    }
+
+    /// `handler` held as `topic`'s here, and offered to each owner value
+    /// this member answers ([`Bus::serve_owner`]).
+    pub(super) fn register(&self, topic: &str, handler: &Handler) {
+        let owners: Vec<String> = {
+            let mut handlers = self.handlers.write().expect("handler lock poisoned");
+            handlers.insert(topic.to_string(), Arc::clone(handler));
+            self.owners
+                .read()
+                .expect("owners poisoned")
+                .iter()
+                .filter(|(_, serves)| routing::takes_tail(topic) && serves(topic))
+                .map(|(owner, _)| owner.clone())
+                .collect()
+        };
+        for owner in owners {
+            self.offer_to_owner(topic, &owner, Arc::clone(handler));
+        }
+    }
+
+    fn offer_to_owner(&self, topic: &str, owner: &str, handler: Handler) {
+        let handler = routing::asked::addressed(owner, handler);
+        self.backend_for(topic)
+            .serve_owner(topic, &self.instance_id, owner, handler);
     }
 
     /// Serve `topic` to requests addressed `owner` alone, never `any`
@@ -219,8 +272,21 @@ impl Bus {
     /// Stop serving requests addressed `owner`, first, before what was
     /// delivered is answered (M5 5.5: letting a seat go is a drain).
     pub fn leave_owner(&self, owner: &str) {
+        self.owners
+            .write()
+            .expect("owners poisoned")
+            .retain(|(served, _)| served != owner);
         for backend in self.backends.values() {
             backend.leave_owner(owner);
+        }
+    }
+
+    /// [`Bus::leave_owner`] for every owner value this member answers: what
+    /// a store's member does first when it stops, or lets its seat go.
+    pub fn leave_owners(&self) {
+        let served = std::mem::take(&mut *self.owners.write().expect("owners poisoned"));
+        for (owner, _) in served {
+            self.leave_owner(&owner);
         }
     }
 

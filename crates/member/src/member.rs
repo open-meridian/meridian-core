@@ -52,6 +52,7 @@ mod kept;
 mod minding;
 mod refused;
 mod standing;
+mod stopping;
 mod taking;
 
 use asked::Asked;
@@ -59,6 +60,7 @@ use minding::minding;
 #[cfg(test)]
 use minding::MINDED;
 use standing::StandingBy;
+pub use stopping::stop_writing;
 #[cfg(test)]
 use taking::given_back_where_refused;
 use taking::NotSeated;
@@ -1577,7 +1579,9 @@ impl Holding {
     /// topics from here, to be asked again ([`Bus::refuse_from_here`]),
     /// one that already hands every write on, with no lease, too (ruled
     /// 2026-11-18, item 120: nothing more handed on by the owners it last
-    /// read); and it ends when this does, not at the fence.
+    /// read); and it ends when this does, not at the fence. The owner values
+    /// it answers are left at the fence, else as this ends: before its lease
+    /// is given up.
     pub async fn serve_on_until_another_group_serves<F, S>(
         &self,
         mine: u32,
@@ -1617,25 +1621,25 @@ impl Holding {
         S: FnOnce() + Send + 'static,
         U: FnOnce() + Send + 'static,
     {
-        let bus = Arc::clone(bus);
-        self.serving_on
+        let fenced = Arc::clone(bus);
+        let served = self
+            .serving_on
             .within(
                 mine,
                 count,
                 told_at_ns,
                 look,
-                // Refusing before it stops committing: a request admitted
-                // meanwhile has its commit refused, answered "ask again"
-                // as a refused one is (review-c5n5 F1).
                 move || {
                     unready();
-                    bus.refuse_from_here();
-                    stop_committing();
+                    stopping::stop_fenced(&fenced, stop_committing);
                 },
                 SERVES_ON_AT_MOST,
                 SERVES_ON_LOOKS_EVERY,
             )
-            .await
+            .await;
+        // Its lease is given up next, and its process ends.
+        bus.leave_owners();
+        served
     }
 
     /// Give the lease up on a planned stop: the standby takes over at its

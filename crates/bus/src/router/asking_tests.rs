@@ -667,3 +667,74 @@ fn a_write_addressed_to_an_owner_value_is_never_handed_on() {
     assert!(routing::is_ownership_refusal(&answered.unwrap_err()));
     assert_eq!(crate::owners::take_hand_to(), None);
 }
+
+/// What is offered to each owner value, and left: `+<topic> <owner>`,
+/// `-<owner>`.
+#[derive(Default)]
+struct Offered(std::sync::Mutex<Vec<String>>);
+
+impl Offered {
+    fn taken(&self) -> Vec<String> {
+        let mut said = std::mem::take(&mut *self.0.lock().unwrap());
+        said.sort();
+        said
+    }
+}
+
+impl Backend for Offered {
+    fn publish(&self, _: &str, _: Envelope) -> Result<u64, BusError> {
+        Ok(0)
+    }
+    fn subscribe(&self, pattern: &str) -> Subscription {
+        crate::MemoryBackend::new().subscribe(pattern)
+    }
+    fn subscribe_shared(&self, pattern: &str, _: &str) -> Subscription {
+        self.subscribe(pattern)
+    }
+    fn request<'a>(&'a self, topic: &'a str, _: Envelope, _: Duration) -> Answer<'a> {
+        Box::pin(async move { Err(BusError::NoHandler(topic.to_string())) })
+    }
+    fn serve_owner(&self, topic: &str, _: &str, owner: &str, _: crate::backend::Handler) {
+        self.0.lock().unwrap().push(format!("+{topic} {owner}"));
+    }
+    fn leave_owner(&self, owner: &str) {
+        self.0.lock().unwrap().push(format!("-{owner}"));
+    }
+    fn dropped(&self) -> u64 {
+        0
+    }
+}
+
+/// M5 4.2: a writer answers every topic it serves at `g<n>`, and at `r<n>`
+/// the rows the contract gives to readers; a topic registered after it said
+/// so is offered to both as one registered before, until they are left.
+#[test]
+fn a_topic_served_after_its_owner_value_is_offered_to_it_until_it_is_left() {
+    let offered = Arc::new(Offered::default());
+    let bus = Bus::single(
+        "lake",
+        Arc::clone(&offered) as Arc<dyn Backend>,
+        Arc::new(ManualClock::at(0)),
+    );
+    let answer = |_: Envelope| Ok(("ok".to_string(), Vec::new()));
+    bus.serve(WANTS, answer);
+    bus.serve_as_writer_of(1).unwrap();
+    assert_eq!(offered.taken(), vec![format!("+{WANTS} g1")]);
+    bus.serve(PRICES, answer);
+    bus.serve_delivered(ORDER, answer, Arc::default());
+    // No request row: it takes no tail, so no owner value.
+    bus.serve("platform.test.event.happened", answer);
+    assert_eq!(
+        offered.taken(),
+        vec![
+            format!("+{ORDER} g1"),
+            format!("+{PRICES} g1"),
+            format!("+{PRICES} r1")
+        ]
+    );
+    bus.leave_owners();
+    assert_eq!(offered.taken(), vec!["-g1", "-r1"]);
+    bus.serve(SPLIT, answer);
+    bus.leave_owners();
+    assert_eq!(offered.taken(), Vec::<String>::new());
+}

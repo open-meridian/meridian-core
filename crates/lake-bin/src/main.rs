@@ -482,6 +482,11 @@ fn run() -> Result<(), String> {
             );
             let lake = meridian_lake::service::serve(bus.clone(), reading, clock());
             lake.build_at_most(answers_at_once);
+            // It reads every writer group's database, so it answers what is
+            // addressed to the readers of each (M5 4.2).
+            for group in 0..groups.count() {
+                bus.serve_as_reader_of(group)?;
+            }
             let (primary, whole) = (Arc::clone(&record), Arc::clone(&record));
             member.read(
                 &bus,
@@ -935,6 +940,10 @@ fn run() -> Result<(), String> {
         // The book's writer groups (`bor.writerGroups`; step 3d, checkpoint
         // 5, item 32): each raises a shard's epoch before a take is answered.
         lake.with_book_groups(book_writer_groups()?);
+        // Its raises done and its handlers in place, it answers what is
+        // addressed to its writer group, and what that group's readers
+        // answer (M5 4.2).
+        bus.serve_as_writer_of(groups.mine())?;
 
         // The write-ahead stream in `ha` (the resilience spec's section 4;
         // the rulings of 2026-11-08): the data plugins' writes taken from
@@ -988,20 +997,19 @@ fn run() -> Result<(), String> {
         // No lease fences this writer's group (the tolerant default), and
         // its replacement starts beside it while it serves on: it commits
         // nothing more, from now (stage T's review, finding 3; ruled
-        // 2026-11-15). Every write it receives is handed on -- its own
+        // 2026-11-15). What is addressed to its group is left to its
+        // replacement first (M5 5.5). Every write it receives is handed on -- its own
         // group's to its group, where its replacement answers once it
         // serves -- its reads and its shared work are left to the members
         // that serve them, and every commit of its own is refused. It only
         // keeps the store's public write topics served meanwhile. With a
         // lease nothing changes: no standby writes until it is given up.
-        if !holding.took_over()
-            && groups.mine() != 0
-            && groups.several()
-            && bus.stop_writing_here(meridian_bus::read_after::is_read)
-        {
-            for store in &every_database {
-                store.stop_committing();
-            }
+        if !holding.took_over() && groups.mine() != 0 && groups.several() {
+            meridian_member::member::stop_writing(&bus, || {
+                for store in &every_database {
+                    store.stop_committing();
+                }
+            });
             tracing::info!(
                 writer_group = groups.mine(),
                 "told to stop with no lease: committing nothing more, every write handed on"
