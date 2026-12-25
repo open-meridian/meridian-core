@@ -1,5 +1,6 @@
 //! M2 2.3, 4.2: an account's switch in the record whose answer was lost, as
-//! the store that asked for it goes on.
+//! the store that asked for it goes on; and one asked for late, after the
+//! account moved on.
 
 use super::*;
 use meridian_bor::StoreError;
@@ -152,4 +153,53 @@ fn an_accounts_switch_on_a_frozen_record_is_not_known_in_time() {
     frozen.answers();
     lost.switch().unwrap();
     assert_eq!(lost.held_in(), lost.to);
+}
+
+/// Two requests make one account's move. The first closes it and is held
+/// there; the second finds the close, switches and opens it, and the account
+/// is moved back. The first then goes on to its switch, of a close opened
+/// already: the record's row stays where the account is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "not built yet: an account's switch in the record names the close it is of"]
+async fn a_switch_asked_for_after_its_account_moved_on_and_back_never_moves_its_row() {
+    use meridian_changes::moves::points;
+    let h = Arc::new(blocking(two_databases));
+    let (from, to) = (partition_of(1, 0), partition_of(0, 0));
+    let account = accounts_in("ACC-LATE-SWITCH", &from, 1, &h.one.0, h.one.1.as_ref())
+        .await
+        .remove(0);
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (moving, there, back, made) = (h.clone(), to.clone(), from.clone(), done.clone());
+    let runtime = tokio::runtime::Handle::current();
+    let point = "book.account.closed";
+    points::arm(
+        point,
+        &account,
+        Arc::new(move |account: &str| {
+            points::disarm(point, account);
+            let moves = async {
+                moved_by_request(&moving, 1, account, &there).await?;
+                moved_by_request(&moving, 0, account, &back).await
+            };
+            std::thread::scope(|scope| scope.spawn(|| runtime.block_on(moves)).join().unwrap())?;
+            made.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }),
+    );
+    let late = moved_by_request(&h, 1, &account, &to).await;
+    points::disarm(point, &account);
+    assert!(
+        done.load(std::sync::atomic::Ordering::SeqCst),
+        "moved there and back by another meanwhile: {late:?}"
+    );
+    assert_eq!(
+        blocking(|| account_causes(&h, &account)),
+        ["first-placement", "AccountMoved", "AccountMoved"],
+        "switched there and back, and never again; the late one: {late:?}"
+    );
+    assert_eq!(
+        blocking(|| held_in(&h, &account)).as_deref(),
+        Some(from.as_str())
+    );
+    blocking(move || drop(h));
 }
