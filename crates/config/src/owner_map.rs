@@ -21,7 +21,9 @@ use std::sync::Arc;
 use meridian_bus::bus_tables::Request;
 use meridian_bus::sender::{verified, Class, Verified};
 use meridian_bus::{refusal_status_retrying, refusal_with_status, Bus, RefusalStatus};
-use meridian_changes::owner_map::{self as record, Alone, Asked, NotRead, Page, BOOK, HEADROOM};
+use meridian_changes::owner_map::{
+    self as record, Alone, Asked, NotRead, Page, Position, BOOK, HEADROOM,
+};
 use meridian_domain::v1::{
     OwnerMapChangedEvent, OwnerMapEntry, ReadOwnerMapReply, ReadOwnerMapRequest,
 };
@@ -234,12 +236,23 @@ fn asked(
         datasets: datasets.map(|held| held.into_iter().collect()),
         alone,
         bytes_most: payload_most.saturating_sub(HEADROOM),
-        whole: true,
     })
 }
 
-/// The answer to `request` from `sender`, inside `payload_most` bytes.
-// INTERIM(v32): an asker can't read on at all until contract 32.1, so a listing is answered whole or refused by name; and a change of the asker's scope moves no position
+/// Where `request` says its asker has read to: the position and the
+/// generation it was read under, both as the answer before gave them. None
+/// where the sequence is 0, before any change of the record's.
+fn named(request: &ReadOwnerMapRequest) -> Option<Position> {
+    let named = Position {
+        sequence: request.after_map_position,
+        generation: request.after_generation,
+    };
+    (named.sequence > 0).then_some(named)
+}
+
+/// The answer to `request` from `sender`, inside `payload_most` bytes: what
+/// changed after the position it names, read on by the position and the
+/// generation this one gives until an answer holds no entry.
 pub fn answered(
     store: &dyn Store,
     sender: &Verified,
@@ -258,7 +271,7 @@ pub fn answered(
         entries,
         position,
         shapes,
-    } = store.owner_map(whose, None, ANSWERS_WITHIN, &|configuration| {
+    } = store.owner_map(whose, named(request), ANSWERS_WITHIN, &|configuration| {
         asked(request, scope(configuration, sender)?, payload_most)
     })?;
     Ok(ReadOwnerMapReply {
@@ -273,10 +286,11 @@ pub fn answered(
 /// The refusal an asker is given where the map was not read.
 pub(crate) fn unread(why: NotRead) -> String {
     match why {
-        NotRead::TooMany { .. } | NotRead::PastOne { .. } => {
-            refusal_with_status(RefusalStatus::FailedPrecondition, &[], why)
-        }
-        NotRead::Silent(_) | NotRead::NotRaised | NotRead::NotSeeded(_) => silent(&why.to_string()),
+        NotRead::TooMany { .. } => refusal_with_status(RefusalStatus::FailedPrecondition, &[], why),
+        NotRead::Silent(_)
+        | NotRead::NotRaised
+        | NotRead::Behind { .. }
+        | NotRead::NotSeeded(_) => silent(&why.to_string()),
     }
 }
 

@@ -7,15 +7,15 @@
 //! shapes and the position are of one snapshot, and bounded: a page of
 //! [`ENTRIES_MOST`] entries, inside the bytes the broker carries, cut only
 //! between two of the record's changes. The position answered is how far the answer is
-//! complete, so an asker that can name it reads on after it until an answer
-//! holds no entry. One that can't asks for the whole ([`Asked::whole`]).
+//! complete, so an asker reads on after it until an answer holds no entry.
 //!
 //! A position is a sequence under the generation it was read in ([`Position`]).
 //! One the record has not reached, or of another generation, was answered by a
 //! record that has since gone back, and is answered from the first, as is an
 //! asker that names none. One that is the record's own is answered nothing,
 //! before anything else is read. A control database the generation was not
-//! raised for answers nothing at all (M2 6.4).
+//! raised for answers nothing at all (M2 6.4), nor does one an asker names a
+//! generation above: a generation only rises, so that record was left behind.
 
 use std::time::{Duration, Instant};
 
@@ -67,10 +67,6 @@ pub struct Asked {
     /// The bytes of entries an answer holds at most: what the broker
     /// carries less [`HEADROOM`].
     pub bytes_most: usize,
-    /// All of it in one answer, or a refusal by name ([`NotRead::PastOne`]):
-    /// for an asker that can't read on after a cut one. The bytes alone
-    /// bound it, never [`ENTRIES_MOST`].
-    pub whole: bool,
 }
 
 impl Default for Asked {
@@ -80,7 +76,6 @@ impl Default for Asked {
             datasets: None,
             alone: None,
             bytes_most: 1024 * 1024 - HEADROOM,
-            whole: false,
         }
     }
 }
@@ -112,6 +107,9 @@ pub enum NotRead {
     /// The control database is on a timeline the record's generation was not
     /// raised for, or in recovery (M2 6.4): its last mints may be missing.
     NotRaised,
+    /// The asker names a generation above the record's own: this record was
+    /// left behind the one that answered the asker before.
+    Behind { named: u32, own: u32 },
     /// The record holds no passed seed for the store (M2 2.5): its items
     /// are not all here yet.
     NotSeeded(String),
@@ -124,8 +122,6 @@ pub enum NotRead {
         entries: u64,
         bytes_most: usize,
     },
-    /// What was asked whole is more entries than one answer holds.
-    PastOne { entries: u64, bytes_most: usize },
 }
 
 impl std::fmt::Display for NotRead {
@@ -137,6 +133,12 @@ impl std::fmt::Display for NotRead {
                 "the owner map was not read: the ownership record's generation has not been \
                  raised for the control database it is read on, so its tokens may be behind \
                  those minted"
+            ),
+            NotRead::Behind { named, own } => write!(
+                f,
+                "the owner map was not read: its asker names generation {named}, above the \
+                 ownership record's own, {own}, so the control database it is read on was left \
+                 behind"
             ),
             NotRead::NotSeeded(store) => write!(
                 f,
@@ -154,15 +156,6 @@ impl std::fmt::Display for NotRead {
                 "the owner map was not read: the change at position {position} touched {entries} \
                  entries, {store}'s in {owner_segment} among them, more than one answer holds \
                  ({bytes_most} bytes), and an answer is never cut inside a change"
-            ),
-            NotRead::PastOne {
-                entries,
-                bytes_most,
-            } => write!(
-                f,
-                "the owner map was not read: it holds {entries} entries for this asker, more than \
-                 one answer holds ({bytes_most} bytes), and what is past the first could not be \
-                 asked for"
             ),
         }
     }
@@ -205,13 +198,16 @@ impl Deadline {
 }
 
 /// The map's entries `asked` for that changed after the position `after`,
-/// every one where none is named, with the shapes and the position.
+/// every one where none is named, with the shapes and the position. An entry
+/// looked up alone is read after none: it is answered whenever it last
+/// changed, and never told that nothing changed.
 pub fn read(
     client: &mut postgres::Client,
     after: Option<Position>,
     asked: &Asked,
 ) -> Result<Page, NotRead> {
     let by = Deadline::default();
+    let after = after.filter(|_| asked.alone.is_none());
     read_as(client, by, after, |unread| unread, |_| Ok(asked.clone()))
 }
 
@@ -237,6 +233,10 @@ pub fn read_as<E>(
             let newest = stands(tx, by).map_err(&refused)?;
             if after == Some(newest) {
                 return Ok((newest, None));
+            }
+            let own = newest.generation;
+            if let Some(named) = after.map(|held| held.generation).filter(|held| *held > own) {
+                return Err(refused(NotRead::Behind { named, own }));
             }
             let asked = asks(tx)?;
             let read = read_in(tx, after, &asked, by).map_err(&refused)?;
@@ -266,12 +266,6 @@ fn paged((shapes, rows): Read, newest: Position, asked: &Asked) -> Result<Page, 
         entries.push(entry(row).map_err(silent)?);
     }
     let (entries, sequence) = cut(entries, total, together, newest.sequence, asked.bytes_most)?;
-    if asked.whole && (entries.len() as u64) < total {
-        return Err(NotRead::PastOne {
-            entries: total,
-            bytes_most: asked.bytes_most,
-        });
-    }
     Ok(Page {
         entries,
         position: Position { sequence, ..newest },
@@ -358,11 +352,6 @@ fn read_in(
         Some(Alone::Account(account)) => (None, Some(account)),
     };
     let read_most = i32::try_from(asked.bytes_most / ENTRY_LEAST).unwrap_or(i32::MAX);
-    let most = if asked.whole {
-        read_most
-    } else {
-        ENTRIES_MOST as i32
-    };
     by.bounds(tx)?;
     let rows = tx
         .query_typed(
@@ -376,7 +365,7 @@ fn read_in(
                 (&asked.datasets, Type::TEXT_ARRAY),
                 (&item, Type::TEXT),
                 (&account, Type::TEXT),
-                (&most, Type::INT4),
+                (&(ENTRIES_MOST as i32), Type::INT4),
                 (&read_most, Type::INT4),
             ],
         )
@@ -389,7 +378,7 @@ fn read_in(
 /// Where they are more bytes than an answer holds, those of whole changes
 /// that fit; where the first change alone, `together` entries, is more,
 /// refused by name.
-// INTERIM(v32): a change past one answer is refused by name until bundle 32.1's cursor inside a position
+// INTERIM(v32): a change past one answer is refused by name until the conductor gives the contract's cursor inside a position (ReadOwnerMapReply.next_cursor)
 fn cut(
     mut entries: Vec<OwnerMapEntry>,
     total: u64,

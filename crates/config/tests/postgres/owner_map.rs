@@ -8,15 +8,13 @@ use super::ownership::{client, raise, seed, take};
 use super::*;
 use meridian_bus::sender::{Class, Sender, Verified};
 use meridian_changes::assignment::{self, Change, Moved, Mover};
-use meridian_changes::owner_map::{
-    read, Alone, Asked, NotRead, Page, Position, ENTRIES_MOST, HEADROOM,
-};
+use meridian_changes::owner_map::{read, Alone, Asked, NotRead, Page, Position, HEADROOM};
 use meridian_changes::scratch::answered_here;
 use meridian_changes::token::Token;
 use meridian_config::owner_map::{answered, changed_subject, spawn_tail, Whose};
 use meridian_config::shared::Shared;
 use meridian_domain::v1::{
-    DatasetEntitlement, OwnerMapChangedEvent, OwnerMapEntry, OwnerMapEntryState,
+    DatasetEntitlement, OwnerMapChangedEvent, OwnerMapEntry, OwnerMapEntryState, ReadOwnerMapReply,
     ReadOwnerMapRequest, StoreShape,
 };
 use meridian_pb::v1::{Catalogue, DatasetDeclaration};
@@ -304,37 +302,109 @@ fn a_take_past_the_payload_is_refused_by_name() {
     }
 }
 
-/// Over the bus an asker can't read on, so a listing past one answer is
-/// refused by name: cut, it would read as the whole map with its newest
-/// changes missing. The bytes alone decide what one answer holds.
-#[test]
-fn a_listing_past_one_answer_is_refused_by_name_and_never_cut() {
-    let (_url, store, mut record) = mapped("map_past_one");
-    let listing = |payload_most| {
-        let request = ReadOwnerMapRequest::default();
-        answered(&store, &Verified::Here, &request, payload_most)
-    };
-    let refused = listing(HEADROOM + 2 * ONE_ENTRY)
-        .map(|cut| cut.entries.len())
-        .unwrap_err();
-    assert!(refused.contains("failed-precondition"), "{refused}");
-    let bytes = format!("{} bytes", 2 * ONE_ENTRY);
-    for named in ["7 entries", bytes.as_str()] {
-        assert!(refused.contains(named), "{named}: {refused}");
+/// The request that reads on after `reply`: its position and its
+/// generation, both named back.
+fn on_after(reply: &ReadOwnerMapReply) -> ReadOwnerMapRequest {
+    ReadOwnerMapRequest {
+        after_map_position: reply.map_position,
+        after_generation: reply.generation,
+        ..Default::default()
     }
-
-    for n in 0..ENTRIES_MOST {
-        assignment::seed(&mut record, &item("lake", &format!("feed-2:d{n}")), 0, 0, 1).unwrap();
-    }
-    let whole = listing(1024 * 1024).unwrap();
-    assert_eq!(whole.entries.len(), 7 + ENTRIES_MOST);
 }
 
-/// The same take, read across answers with bundle 32.1's cursor inside a
-/// position: each item once, and the read ends. Red until core pins it.
-// INTERIM(v32): held out until bundle 32.1's cursor lets an answer be cut inside a change
+/// A listing past one answer is read on by the position and the generation
+/// each answer gives: every item once, to an answer that holds none, which
+/// says its generation as every other does.
 #[test]
-#[ignore = "not built yet: bundle 32.1's cursor inside a position"]
+fn a_listing_past_one_answer_is_read_on_by_its_position_and_generation() {
+    let (_url, store, _record) = mapped("map_read_on");
+    let listing = |request: &ReadOwnerMapRequest| {
+        answered(&store, &Verified::Here, request, HEADROOM + 2 * ONE_ENTRY).unwrap()
+    };
+    let (mut request, mut seen, mut answers) = (ReadOwnerMapRequest::default(), Vec::new(), 0);
+    let last = loop {
+        let reply = listing(&request);
+        assert!(reply.generation > 0, "{reply:?}");
+        answers += 1;
+        if reply.entries.is_empty() || answers > 9 {
+            break reply;
+        }
+        assert!(reply.entries.len() < 7, "cut to what one answer holds");
+        request = on_after(&reply);
+        seen.extend(reply.entries.into_iter().map(|entry| entry.item));
+    };
+    assert!(answers > 2, "two answers of entries or more");
+    seen.sort();
+    assert_eq!(
+        seen,
+        [
+            "P0",
+            "P1",
+            "P2",
+            "control",
+            "feed-1:daily/0000-7fff",
+            "feed-1:daily/8000-ffff",
+            "feed-1:minute"
+        ]
+    );
+    // Told nothing new by its position and generation, both as named.
+    assert_eq!(on_after(&last), request);
+    assert!(last.shapes.is_empty());
+}
+
+/// A generation only rises, so one named above the record's own shows a
+/// record left behind: unavailable, naming both, and never its older map.
+#[test]
+fn a_generation_named_above_the_records_is_unavailable() {
+    let (_url, store, _record) = mapped("map_left_behind");
+    let ask =
+        |request: &ReadOwnerMapRequest| answered(&store, &Verified::Here, request, 1024 * 1024);
+    let held = ask(&ReadOwnerMapRequest::default()).unwrap();
+    let above = ReadOwnerMapRequest {
+        after_generation: held.generation + 1,
+        ..on_after(&held)
+    };
+    let refused = ask(&above).map(|reply| reply.entries.len()).unwrap_err();
+    assert!(refused.contains("unavailable"), "{refused}");
+    for named in [
+        format!("generation {}", held.generation + 1),
+        format!("own, {}", held.generation),
+    ] {
+        assert!(refused.contains(&named), "{named}: {refused}");
+    }
+}
+
+/// A sequence of 0 names no position, whatever generation is beside it: a
+/// record that has shown no change yet is not at the asker's position, and
+/// a store whose seed has not passed is refused, never "nothing new".
+#[test]
+fn a_named_sequence_of_0_is_none_named() {
+    let (url, store) = store_at("map_from_0");
+    let mut record = client(&url);
+    answered_here(&mut record);
+    let row = record
+        .query_one(
+            "SELECT sequence, generation FROM ownership_map_position()",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(row.get::<_, i64>(0), 0, "nothing shown yet");
+    let request = ReadOwnerMapRequest {
+        after_generation: row.get::<_, i32>(1) as u32,
+        ..Default::default()
+    };
+    let refused = answered(&store, &Verified::Here, &request, 1024 * 1024)
+        .map(|reply| reply.entries.len())
+        .unwrap_err();
+    assert!(refused.contains("seed"), "{refused}");
+}
+
+/// The same take, read across answers with the contract's cursor inside a
+/// position: each item once, and the read ends. Red until the conductor
+/// gives one.
+// INTERIM(v32): held out until the conductor gives the contract's cursor (ReadOwnerMapReply.next_cursor), so that an answer may be cut inside a change
+#[test]
+#[ignore = "not built yet: the contract's cursor inside a position"]
 fn a_take_past_the_payload_is_read_across_answers() {
     let (_url, _store, mut record) = mapped("map_across");
     let mut after = read(&mut record, None, &all()).unwrap().position;
@@ -633,7 +703,7 @@ fn one_listing_of_1608_ranges_is_one_answer_inside_the_deadline() {
         (reply.unwrap(), took[10], took[19])
     };
     let (page, median, most) = timed(None);
-    let reply = meridian_domain::v1::ReadOwnerMapReply {
+    let reply = ReadOwnerMapReply {
         entries: page.entries,
         map_position: page.position.sequence,
         generation: page.position.generation,
@@ -775,11 +845,11 @@ fn a_position_of_another_generation_is_answered_the_whole_map() {
     }
 }
 
-/// Over the bus an asker can't say its generation yet, so a position is no
-/// ground for "nothing new": the map is answered whole, over a raise that
-/// took the number of the one change lost too.
+/// A position named with no generation is no ground for "nothing new": the
+/// map is answered whole, over a raise that took the number of the one
+/// change lost too.
 #[test]
-fn a_request_that_cannot_name_its_generation_is_answered_the_whole_map() {
+fn a_request_that_names_no_generation_is_answered_the_whole_map() {
     let (_url, store, mut record) = mapped("map_unnamed_generation");
     changed_five_times(&mut record);
     let listing = |after: u64| {
@@ -949,6 +1019,14 @@ fn a_lookup_at_the_records_own_position_is_answered_its_entry() {
                 .unwrap();
             assert_eq!(items(&page), ["P2"], "{whose:?} at {at:?}");
             assert_eq!(page.shapes.len(), 1);
+            // The record's own read holds a lookup to the same.
+            let asked = Asked {
+                stores: vec!["bor".into()],
+                alone: Some(alone.clone()),
+                ..Default::default()
+            };
+            let read = read(&mut record, Some(at), &asked).unwrap();
+            assert_eq!(items(&read), ["P2"], "{alone:?} at {at:?}");
         }
     }
 }
