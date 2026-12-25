@@ -76,44 +76,120 @@ fn a_silent_database_refuses_at_once_but_one_that_looks_until_it_answers() {
     assert_eq!(pool.answers().refusal(), None);
 }
 
-/// A statement under way as its database falls silent is ended, by name,
-/// once another ask's check is not answered; alone, once the server would
-/// have ended it. One that is slow on a database that answers goes on.
+/// Statements that wait on a lock past the bound, on every session or on
+/// one of a database asked nothing else, mark nothing, though more ask for a
+/// session than there are: the server answers a look.
 #[test]
-fn a_statement_under_way_is_ended_by_silence_and_not_by_time() {
-    let silence = Silence::before(&url());
-    let pool = sessions(&clear(&silence.through(&url())), 4);
-    let sleeps = |seconds: &str| {
-        let (mut session, asks) = (pool.get().unwrap(), format!("SELECT pg_sleep({seconds})"));
-        std::thread::spawn(move || {
-            let began = Instant::now();
-            let ran = session.batch_execute(&asks);
-            let said = ran.map_err(|failed| meridian_changes::serving::described(&failed));
-            (said, began.elapsed())
-        })
-    };
-    let slow = sleeps("2");
-    std::thread::sleep(ANSWERS_WITHIN + LATE);
-    drop(pool.get().unwrap());
-    assert_eq!(slow.join().unwrap().0, Ok(()));
+fn statements_that_wait_on_a_lock_mark_no_healthy_database() {
+    let (url, _made) = isolated();
+    let mut holder = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    holder.batch_execute("CREATE TABLE held (id INT)").unwrap();
+    for (size, asks) in [(1, 1), (2, 6)] {
+        let pool = sessions(&clear(&url), size);
+        let mut held = holder.transaction().unwrap();
+        held.batch_execute("LOCK TABLE held IN ACCESS EXCLUSIVE MODE")
+            .unwrap();
+        std::thread::scope(|threads| {
+            for _ in 0..asks {
+                threads.spawn(|| {
+                    let mut session = pool.get().expect("refused by a healthy database");
+                    session.batch_execute("SELECT * FROM held").unwrap();
+                });
+            }
+            let until = Instant::now() + ANSWERS_WITHIN * 4;
+            while Instant::now() < until {
+                std::thread::sleep(ANSWERS_WITHIN / 20);
+                assert_eq!(pool.answers().refusal(), None, "{asks} asks");
+            }
+            held.rollback().unwrap();
+        });
+    }
+}
 
-    let under_way = sleeps("0.5");
-    std::thread::sleep(ANSWERS_WITHIN / 10);
+/// Every session held, by statements and idle, as the server stops behind a
+/// host that still takes connections: one waiter's look marks it within two
+/// bounds, and later asks are refused at once.
+#[test]
+fn a_stopped_server_is_known_by_a_waiter_where_every_session_is_held() {
+    let silence = Silence::before(&url());
+    let pool = sessions(&clear(&silence.through(&url())), 2);
+    let _held = std::mem::ManuallyDrop::new([pool.get().unwrap(), pool.get().unwrap()]);
+    silence.falls();
+    let asks = || {
+        let pool = pool.clone();
+        std::thread::spawn(move || refused(|| pool.get_timeout(SERVED_WITHIN)))
+    };
+    let waited: Vec<_> = (0..4).map(|_| asks()).collect();
+    for ask in waited {
+        let (by_name, took) = ask.join().unwrap();
+        assert!(by_name && took < ANSWERS_WITHIN * 2 + LATE, "{took:?}");
+    }
+    let mut asked: Vec<_> = (0..4).map(|_| asks()).collect();
+    let asked: Vec<_> = asked.drain(..).map(|ask| ask.join().unwrap()).collect();
+    let at_once = asked.iter().filter(|(_, took)| *took < LATE);
+    assert!(at_once.count() >= 3, "{asked:?}");
+    assert!(asked.iter().all(|(by_name, _)| *by_name), "{asked:?}");
+}
+
+/// Waiters are given a session in the order they asked, however long each
+/// has waited.
+#[test]
+fn a_waiter_keeps_its_place() {
+    let pool = sessions(&clear(&url()), 1);
+    let held = pool.get().unwrap();
+    let given = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|threads| {
+        for waiter in 0..5 {
+            let (pool, given) = (&pool, &given);
+            threads.spawn(move || {
+                let _session = pool.get().unwrap();
+                given.lock().unwrap().push(waiter);
+            });
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        drop(held);
+    });
+    assert_eq!(*given.lock().unwrap(), [0, 1, 2, 3, 4]);
+}
+
+/// A COMMIT that takes longer than a serving statement may, its database
+/// heard from by nobody else meanwhile, is not ended by us: its answer comes.
+#[test]
+fn a_commit_that_takes_long_is_answered_as_committed() {
+    let (url, _made) = isolated();
+    let mut session = sessions(&clear(&url), 1).get().unwrap();
+    session
+        .batch_execute(
+            "CREATE TABLE slow (id INT);
+             CREATE FUNCTION sleeps() RETURNS trigger LANGUAGE plpgsql AS
+                 $$ BEGIN PERFORM pg_sleep(6.5); RETURN NULL; END $$;
+             CREATE CONSTRAINT TRIGGER at_commit AFTER INSERT ON slow
+                 DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION sleeps()",
+        )
+        .unwrap();
+    let mut tx = session.transaction().unwrap();
+    tx.batch_execute("SET LOCAL statement_timeout = 0; INSERT INTO slow VALUES (1)")
+        .unwrap();
+    let began = Instant::now();
+    tx.commit().expect("ended before its answer");
+    assert!(began.elapsed() > Duration::from_secs(6));
+    let kept = session.query_one("SELECT count(*) FROM slow", &[]).unwrap();
+    assert_eq!(kept.get::<_, i64>(0), 1);
+}
+
+/// A read ended by its caller's own time, on a database already known as not
+/// answering, does not end that: only the server's word does.
+#[test]
+fn a_session_ended_by_its_callers_time_is_not_heard() {
+    let silence = Silence::before(&url());
+    let pool = sessions(&clear(&silence.through(&url())), 2);
+    let mut held = pool.get().unwrap();
     silence.falls();
     assert!(refused(|| pool.get()).0);
-    let (said, took) = under_way.join().unwrap();
-    assert!(said.unwrap_err().contains("database 7"));
-    assert!(took < ANSWERS_WITHIN + LATE * 2, "{took:?}");
-
-    let silence = Silence::before(&url());
-    let pool = sessions(&clear(&silence.through(&url())), 4);
-    let mut alone = pool.get().unwrap();
-    silence.falls();
-    let began = Instant::now();
-    let said = alone.batch_execute("SELECT 1").unwrap_err();
-    let bound = meridian_changes::serving::STATEMENT_TIMEOUT + ANSWERS_WITHIN;
-    assert!(meridian_changes::serving::described(&said).contains("database 7"));
-    assert!(began.elapsed() < bound + LATE, "{:?}", began.elapsed());
+    let end = meridian_clock::Deadline::after(ANSWERS_WITHIN / 5);
+    let read = meridian_changes::answering::until(end, || held.batch_execute("SELECT 1"));
+    assert!(read.is_err());
+    assert!(pool.answers().refusal().is_some());
 }
 
 /// Asks of a record that takes connections and answers nothing, more than

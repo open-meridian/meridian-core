@@ -350,7 +350,10 @@ pub struct Watching(pub std::sync::Arc<Watch>);
 
 impl r2d2::CustomizeConnection<postgres::Client, postgres::Error> for Watching {
     fn on_acquire(&self, client: &mut postgres::Client) -> Result<(), postgres::Error> {
-        let identity = database_identity(client)?;
+        // Its opening's own time still: a server silent from here on would
+        // hold the pool's opener, and the place of the session it opens.
+        let end = meridian_clock::Deadline::after(crate::DATABASE_GIVE_UP);
+        let identity = crate::answering::until(end, || database_identity(client))?;
         if self.0.opened(&identity) {
             return Ok(());
         }

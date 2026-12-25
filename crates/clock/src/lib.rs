@@ -40,11 +40,6 @@ impl Deadline {
     pub fn passed(&self) -> tokio::time::Sleep {
         tokio::time::sleep_until(self.0)
     }
-
-    /// `answer`, or none once it has passed.
-    pub async fn ends<T>(&self, answer: impl std::future::Future<Output = T>) -> Option<T> {
-        tokio::time::timeout_at(self.0, answer).await.ok()
-    }
 }
 
 /// Where the time comes from: nanoseconds since the Unix epoch.
