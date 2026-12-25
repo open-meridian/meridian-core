@@ -22,7 +22,7 @@ use meridian_bus::bus_tables::Request;
 use meridian_bus::sender::{verified, Class, Verified};
 use meridian_bus::{refusal_status_retrying, refusal_with_status, Bus, RefusalStatus};
 use meridian_changes::owner_map::{
-    self as record, Alone, Asked, NotRead, Page, Position, BOOK, HEADROOM,
+    self as record, After, Alone, Asked, Inside, NotRead, Page, Position, BOOK, HEADROOM,
 };
 use meridian_domain::v1::{
     OwnerMapChangedEvent, OwnerMapEntry, ReadOwnerMapReply, ReadOwnerMapRequest,
@@ -240,19 +240,71 @@ fn asked(
 }
 
 /// Where `request` says its asker has read to: the position and the
-/// generation it was read under, both as the answer before gave them. None
-/// where the sequence is 0, before any change of the record's.
-fn named(request: &ReadOwnerMapRequest) -> Option<Position> {
-    let named = Position {
+/// generation it was read under, and its cursor, each as the answer before
+/// gave them. None where the sequence is 0 with no cursor, before any change
+/// of the record's, or where the cursor is of another generation than the
+/// one beside it: answered whole. A cursor of another position, or that no
+/// answer gave, is refused.
+fn named(request: &ReadOwnerMapRequest) -> Result<Option<After>, String> {
+    let position = Position {
         sequence: request.after_map_position,
         generation: request.after_generation,
     };
-    (named.sequence > 0).then_some(named)
+    if request.cursor.is_empty() {
+        return Ok((position.sequence > 0).then(|| position.into()));
+    }
+    let Some(given) = given(&request.cursor) else {
+        return Err(invalid(
+            "cursor",
+            "not a cursor the owner map gave: start again without one",
+        ));
+    };
+    if given.position.sequence != position.sequence {
+        return Err(invalid(
+            "cursor",
+            "given with another position: start again without one",
+        ));
+    }
+    Ok((given.position.generation == position.generation).then_some(given))
+}
+
+/// The cursor of an answer complete to `position` that stopped `inside` the
+/// next change. Its item stands last, so no character of one ends it.
+fn cursor(position: Position, inside: &Inside) -> String {
+    let Position {
+        sequence,
+        generation,
+    } = position;
+    let Inside { at, store, item } = inside;
+    format!("{sequence}:{generation}:{at}:{store}:{item}")
+}
+
+/// [`cursor`] read back; none where it is not one.
+fn given(cursor: &str) -> Option<After> {
+    let mut parts = cursor.splitn(5, ':');
+    let position = Position {
+        sequence: parts.next()?.parse().ok()?,
+        generation: parts.next()?.parse().ok()?,
+    };
+    let inside = Inside {
+        at: parts.next()?.parse().ok()?,
+        store: parts.next()?.into(),
+        item: parts.next()?.into(),
+    };
+    // No item of the record's holds a NUL, nor can the record be asked one.
+    (inside.at > position.sequence && !cursor.contains('\0')).then_some(After {
+        position,
+        inside: Some(inside),
+    })
 }
 
 /// The answer to `request` from `sender`, inside `payload_most` bytes: what
-/// changed after the position it names, read on by the position and the
-/// generation this one gives until an answer holds no entry.
+/// changed after the position it names, read on by the position, the
+/// generation and the cursor this one gives until an answer holds no entry.
+///
+/// A read answered whole for another generation, or for a position the
+/// record went back from, that stops inside its first change is complete to
+/// position 0, never to the one named.
 pub fn answered(
     store: &dyn Store,
     sender: &Verified,
@@ -270,8 +322,9 @@ pub fn answered(
     let Page {
         entries,
         position,
+        inside,
         shapes,
-    } = store.owner_map(whose, named(request), ANSWERS_WITHIN, &|configuration| {
+    } = store.owner_map(whose, named(request)?, ANSWERS_WITHIN, &|configuration| {
         asked(request, scope(configuration, sender)?, payload_most)
     })?;
     Ok(ReadOwnerMapReply {
@@ -279,17 +332,18 @@ pub fn answered(
         map_position: position.sequence,
         generation: position.generation,
         shapes,
-        ..Default::default()
+        next_cursor: inside.map_or_else(String::new, |inside| cursor(position, &inside)),
     })
 }
 
 /// The refusal an asker is given where the map was not read.
 pub(crate) fn unread(why: NotRead) -> String {
     match why {
-        NotRead::TooMany { .. } => refusal_with_status(RefusalStatus::FailedPrecondition, &[], why),
+        NotRead::TooLong { .. } => refusal_with_status(RefusalStatus::FailedPrecondition, &[], why),
         NotRead::Silent(_)
         | NotRead::NotRaised
         | NotRead::Behind { .. }
+        | NotRead::Lost { .. }
         | NotRead::NotSeeded(_) => silent(&why.to_string()),
     }
 }

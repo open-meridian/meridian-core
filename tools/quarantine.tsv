@@ -7,7 +7,6 @@ crates/bor/tests/postgres.rs::a_head_whose_digest_is_not_its_last_entrys_is_name
 crates/bor/tests/postgres.rs::an_entry_put_in_the_chain_without_a_digest_is_named_by_the_scrub	2026-11-27	bor	not built yet: the scrub naming a book entry whose digest is wrong or missing	v32
 crates/bor/tests/postgres.rs::an_entry_put_past_the_head_without_a_digest_is_named_by_the_scrub_and_not_replayed	2026-11-27	bor	not built yet: the scrub naming a book entry whose digest is wrong or missing	v32
 crates/config/src/plugins/unanswered/tests.rs::a_create_made_late_lands_after_the_remove_that_follows_its_lost_answer	2026-12-06	config	a known gap: a create answered late can land after the remove that followed it	v32
-crates/config/tests/postgres/owner_map.rs::a_take_past_the_payload_is_read_across_answers	2026-12-23	config	not built yet: a change past one answer read across two, by the contract's cursor inside a position	v32
 crates/lake/tests/postgres.rs::a_batch_from_the_stream_commits_on_the_synchronous_standby	2026-11-27	lake	not built yet: the lake committing a batch on the synchronous standby	v32
 crates/lake/tests/postgres.rs::a_long_history_written_under_reads_stays_within_its_lock_budget	2026-11-23	lake	a known gap: the lock budget under a long history written while it is read	v32
 crates/lake/tests/postgres.rs::a_write_refused_and_answered_is_not_recorded_when_the_lakes_place_is_taken_back	2026-11-27	lake	a known gap: a write refused and answered can be recorded once the lake's place is taken back	v32

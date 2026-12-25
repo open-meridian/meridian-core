@@ -43,7 +43,8 @@ fn split(record: &mut postgres::Client) {
 
 /// The conductor's answers, each of a few entries, and the record split once
 /// the parent was told: the reader holds both children and no parent, at the
-/// position the last answer gave, and reads a take of a group on from there.
+/// position the last answer gave, and reads a take of a group on from there,
+/// one past an answer too.
 #[test]
 fn a_reader_lists_across_answers_with_a_split_between_two() {
     let (url, store, mut record) = mapped("map_reader");
@@ -93,7 +94,19 @@ fn a_reader_lists_across_answers_with_a_split_between_two() {
     let before = map.read_position().unwrap();
     let (_, epoch) = take(&mut record, "bor", 0, 2, (None, 4), "bor-0").unwrap();
     runtime.block_on(reader.read()).unwrap();
-    assert_eq!(*told.lock().unwrap(), [2, 0], "P0 and P1 alone");
+    let answers = std::mem::take(&mut *told.lock().unwrap());
+    assert_eq!(answers, [2, 0], "P0 and P1 alone");
     assert_eq!(map.item("bor", "P0").unwrap().token.epoch, epoch as u64);
     assert_eq!(map.read_position().unwrap().sequence, before.sequence + 1);
+
+    // The lake's five items, one change past one answer: read on inside it.
+    let (_, epoch) = take(&mut record, "lake", 0, 1, (None, 2), "lake-0").unwrap();
+    runtime.block_on(reader.read()).unwrap();
+    let answers = std::mem::take(&mut *told.lock().unwrap());
+    assert_eq!(answers.iter().sum::<usize>(), 5, "each once: {answers:?}");
+    assert!(answers.len() > 2, "{answers:?}");
+    for item in [CHILDREN[0], CHILDREN[1], "feed-1:minute", "control"] {
+        assert_eq!(map.item("lake", item).unwrap().token.epoch, epoch as u64);
+    }
+    assert_eq!(map.read_position().unwrap().sequence, before.sequence + 2);
 }

@@ -5,9 +5,10 @@
 //!
 //! Read in one repeatable-read transaction, so the entries, the stores'
 //! shapes and the position are of one snapshot, and bounded: a page of
-//! [`ENTRIES_MOST`] entries, inside the bytes the broker carries, cut only
-//! between two of the record's changes. The position answered is how far the answer is
-//! complete, so an asker reads on after it until an answer holds no entry.
+//! [`ENTRIES_MOST`] entries, inside the bytes the broker carries, cut between
+//! two of the record's changes, or inside the first where it alone is more
+//! ([`Inside`]). The position answered is how far the answer is complete, so
+//! an asker reads on after it until an answer holds no entry.
 //!
 //! A position is a sequence under the generation it was read in ([`Position`]).
 //! One the record has not reached, or of another generation, was answered by a
@@ -31,7 +32,7 @@ use crate::generation::said;
 const CHANGES_CHANNEL: &str = "ownership_changes";
 
 /// The entries a page holds at most, but for those one change touched
-/// together.
+/// together and those read on inside one: the bytes alone bound these.
 pub const ENTRIES_MOST: usize = 2048;
 
 /// What of the broker's payload is left for an answer's envelope and shapes.
@@ -52,6 +53,34 @@ pub const BOOK: &str = "bor";
 pub struct Position {
     pub sequence: u64,
     pub generation: u32,
+}
+
+/// The last entry told of a change an answer stopped inside: the change's
+/// sequence, and the entry's store and item, by which one change's entries
+/// are told in order, byte by byte. Good only with the [`Position`] of that
+/// answer, which it is after.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Inside {
+    pub at: u64,
+    pub store: String,
+    pub item: String,
+}
+
+/// How far an asker has read: every change up to `position`, and of the next
+/// told to it, the entries up to `inside`'s.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct After {
+    pub position: Position,
+    pub inside: Option<Inside>,
+}
+
+impl From<Position> for After {
+    fn from(position: Position) -> Self {
+        Self {
+            position,
+            inside: None,
+        }
+    }
 }
 
 /// What an asker asks of the map, inside what it may see.
@@ -96,6 +125,9 @@ pub enum Alone {
 pub struct Page {
     pub entries: Vec<OwnerMapEntry>,
     pub position: Position,
+    /// Where the answer stopped inside the change after `position`: more of
+    /// it is there to read.
+    pub inside: Option<Inside>,
     pub shapes: Vec<StoreShape>,
 }
 
@@ -110,16 +142,16 @@ pub enum NotRead {
     /// The asker names a generation above the record's own: this record was
     /// left behind the one that answered the asker before.
     Behind { named: u32, own: u32 },
+    /// The asker read inside a change above the record's newest, under the
+    /// record's own generation: this record lost that change.
+    Lost { inside: u64, newest: u64 },
     /// The record holds no passed seed for the store (M2 2.5): its items
     /// are not all here yet.
     NotSeeded(String),
-    /// One change touched more entries than an answer can hold, and a page
-    /// is cut only between two changes. Names the first of them.
-    TooMany {
+    /// Not one entry fits in an answer. Names the first.
+    TooLong {
         store: String,
-        owner_segment: String,
-        position: u64,
-        entries: u64,
+        item: String,
         bytes_most: usize,
     },
 }
@@ -140,22 +172,25 @@ impl std::fmt::Display for NotRead {
                  ownership record's own, {own}, so the control database it is read on was left \
                  behind"
             ),
+            NotRead::Lost { inside, newest } => write!(
+                f,
+                "the owner map was not read: its asker has read inside the change at position \
+                 {inside}, past the ownership record's newest, {newest}, so the control database \
+                 it is read on was left behind"
+            ),
             NotRead::NotSeeded(store) => write!(
                 f,
                 "the owner map was not read: the ownership record's seed for {store} has not \
                  passed, so it does not hold every item of it yet"
             ),
-            NotRead::TooMany {
+            NotRead::TooLong {
                 store,
-                owner_segment,
-                position,
-                entries,
+                item,
                 bytes_most,
             } => write!(
                 f,
-                "the owner map was not read: the change at position {position} touched {entries} \
-                 entries, {store}'s in {owner_segment} among them, more than one answer holds \
-                 ({bytes_most} bytes), and an answer is never cut inside a change"
+                "the owner map was not read: {store}'s entry for {item} is longer than one \
+                 answer holds ({bytes_most} bytes)"
             ),
         }
     }
@@ -207,7 +242,7 @@ pub fn read(
     asked: &Asked,
 ) -> Result<Page, NotRead> {
     let by = Deadline::default();
-    let after = after.filter(|_| asked.alone.is_none());
+    let after = after.filter(|_| asked.alone.is_none()).map(After::from);
     read_as(client, by, after, |unread| unread, |_| Ok(asked.clone()))
 }
 
@@ -222,7 +257,7 @@ pub fn read(
 pub fn read_as<E>(
     client: &mut postgres::Client,
     by: Deadline,
-    after: Option<Position>,
+    after: Option<After>,
     refused: impl Fn(NotRead) -> E,
     asks: impl FnOnce(&mut crate::transaction::Tx<'_>) -> Result<Asked, E>,
 ) -> Result<Page, E> {
@@ -231,16 +266,14 @@ pub fn read_as<E>(
         |failed| refused(silent(failed)),
         |tx| {
             let newest = stands(tx, by).map_err(&refused)?;
-            if after == Some(newest) {
+            let after = held(after, newest).map_err(&refused)?;
+            if after == Some(newest.into()) {
                 return Ok((newest, None));
             }
-            let own = newest.generation;
-            if let Some(named) = after.map(|held| held.generation).filter(|held| *held > own) {
-                return Err(refused(NotRead::Behind { named, own }));
-            }
             let asked = asks(tx)?;
-            let read = read_in(tx, after, &asked, by).map_err(&refused)?;
-            Ok((newest, Some((read, asked))))
+            let read = read_in(tx, after.as_ref(), &asked, by).map_err(&refused)?;
+            let from = after.map_or(0, |after| after.position.sequence);
+            Ok((newest, Some((read, from, asked))))
         },
     )?;
     match changed {
@@ -248,27 +281,55 @@ pub fn read_as<E>(
             position: newest,
             ..Default::default()
         }),
-        Some((read, asked)) => paged(read, newest, &asked).map_err(refused),
+        Some((read, from, asked)) => paged(read, from, newest, &asked).map_err(refused),
+    }
+}
+
+/// `after`, where the record that stands at `newest` still holds it; none
+/// where it is of a record that went back, read again from the first entry.
+/// Refused where this record is the one left behind.
+fn held(after: Option<After>, newest: Position) -> Result<Option<After>, NotRead> {
+    let Some(after) = after else {
+        return Ok(None);
+    };
+    let (named, own) = (after.position.generation, newest.generation);
+    if named > own {
+        return Err(NotRead::Behind { named, own });
+    }
+    if named < own || after.position.sequence > newest.sequence {
+        return Ok(None);
+    }
+    match &after.inside {
+        Some(inside) if inside.at > newest.sequence => Err(NotRead::Lost {
+            inside: inside.at,
+            newest: newest.sequence,
+        }),
+        _ => Ok(Some(after)),
     }
 }
 
 /// What the two calls answered: each store's shape, and the items' rows.
 type Read = (Vec<StoreShape>, Vec<postgres::Row>);
 
-fn paged((shapes, rows): Read, newest: Position, asked: &Asked) -> Result<Page, NotRead> {
-    let (mut total, mut together) = (0, 0);
+fn paged(
+    (shapes, rows): Read,
+    from: u64,
+    newest: Position,
+    asked: &Asked,
+) -> Result<Page, NotRead> {
+    let mut total = 0;
     let mut entries = Vec::with_capacity(rows.len());
     for row in &rows {
         if entries.is_empty() {
             total = unsigned(row.try_get(8).map_err(silent)?);
-            together = unsigned(row.try_get(9).map_err(silent)?);
         }
         entries.push(entry(row).map_err(silent)?);
     }
-    let (entries, sequence) = cut(entries, total, together, newest.sequence, asked.bytes_most)?;
+    let (sequence, inside) = cut(&mut entries, total, from, newest.sequence, asked.bytes_most)?;
     Ok(Page {
         entries,
         position: Position { sequence, ..newest },
+        inside,
         shapes,
     })
 }
@@ -320,9 +381,15 @@ fn stands(tx: &mut crate::transaction::Tx<'_>, by: Deadline) -> Result<Position,
 }
 
 /// The two calls, in the one snapshot `tx` reads.
+///
+/// The entries of one change are put in the order [`Inside`] is of, whatever
+/// the database's collation, and those told already left out by that order,
+/// never by finding the last told, which may have changed since. The call
+/// orders and bounds by the collation, so it is given no bound where what it
+/// answers is put in order again here.
 fn read_in(
     tx: &mut crate::transaction::Tx<'_>,
-    after: Option<Position>,
+    after: Option<&After>,
     asked: &Asked,
     by: Deadline,
 ) -> Result<Read, NotRead> {
@@ -344,20 +411,38 @@ fn read_in(
             shape_number: unsigned(number),
         });
     }
-    let sequence = after.map_or(0, |held| i64::try_from(held.sequence).unwrap_or(i64::MAX));
-    let generation = after.map(|held| i32::try_from(held.generation).unwrap_or(i32::MAX));
+    let signed = |sequence| i64::try_from(sequence).unwrap_or(i64::MAX);
+    let sequence = after.map_or(0, |after| signed(after.position.sequence));
+    let generation =
+        after.map(|after| i32::try_from(after.position.generation).unwrap_or(i32::MAX));
+    let inside = after.and_then(|after| after.inside.as_ref());
+    let told_at = inside.map(|told| signed(told.at));
+    let told_store = inside.map(|told| &told.store);
+    let told_item = inside.map(|told| &told.item);
+    // Every entry there is where some were told: a page counted with those
+    // could hold them alone, and nothing of what comes after.
+    let entries_most = inside.map_or(ENTRIES_MOST as i32, |_| i32::MAX);
     let (item, account) = match &asked.alone {
         None => (None, None),
         Some(Alone::Item(item)) => (Some(item), None),
         Some(Alone::Account(account)) => (None, Some(account)),
     };
-    let read_most = i32::try_from(asked.bytes_most / ENTRY_LEAST).unwrap_or(i32::MAX);
+    let read_most = i64::try_from(asked.bytes_most / ENTRY_LEAST).unwrap_or(i64::MAX);
     by.bounds(tx)?;
     let rows = tx
         .query_typed(
             "SELECT store, item, writer_group, state, target_group, generation, epoch,
-                    changed_at, items, together
-               FROM ownership_map_items($1, $2, $3, $4, $5, $6, $7, $8)",
+                    changed_at, untold
+               FROM (SELECT m.*, t.told,
+                            m.items - count(*) FILTER (WHERE t.told) OVER () AS untold
+                       FROM ownership_map_items($1, $2, $3, $4, $5, $6, $7, 2147483647) m
+                      CROSS JOIN LATERAL
+                            (SELECT m.changed_at IS NOT DISTINCT FROM $8
+                                    AND (m.store COLLATE \"C\", m.item COLLATE \"C\")
+                                        <= ($9, $10) AS told) t) listed
+              WHERE NOT told
+              ORDER BY changed_at, store COLLATE \"C\", item COLLATE \"C\"
+              LIMIT $11",
             &[
                 (&sequence, Type::INT8),
                 (&generation, Type::INT4),
@@ -365,30 +450,33 @@ fn read_in(
                 (&asked.datasets, Type::TEXT_ARRAY),
                 (&item, Type::TEXT),
                 (&account, Type::TEXT),
-                (&(ENTRIES_MOST as i32), Type::INT4),
-                (&read_most, Type::INT4),
+                (&entries_most, Type::INT4),
+                (&told_at, Type::INT8),
+                (&told_store, Type::TEXT),
+                (&told_item, Type::TEXT),
+                (&read_most, Type::INT8),
             ],
         )
         .map_err(silent)?;
     Ok((shapes, rows))
 }
 
-/// The entries one answer holds, and how far it is complete: `watermark`
-/// where they are every one there is, the last one's change otherwise.
-/// Where they are more bytes than an answer holds, those of whole changes
-/// that fit; where the first change alone, `together` entries, is more,
-/// refused by name.
-// INTERIM(v32): a change past one answer is refused by name until the conductor gives the contract's cursor inside a position (ReadOwnerMapReply.next_cursor)
+/// Cut `entries`, of the `total` there are after `from`, to what one answer
+/// holds, and say how far it is complete: `watermark` where they are every
+/// one there is, the last one's change otherwise. Where they are more bytes
+/// than an answer holds, those of whole changes that fit; where the first
+/// change alone is more, those of it that fit, complete to `from` still and
+/// to the last of them [`Inside`] it.
 fn cut(
-    mut entries: Vec<OwnerMapEntry>,
+    entries: &mut Vec<OwnerMapEntry>,
     total: u64,
-    together: u64,
+    from: u64,
     watermark: u64,
     bytes_most: usize,
-) -> Result<(Vec<OwnerMapEntry>, u64), NotRead> {
+) -> Result<(u64, Option<Inside>), NotRead> {
     let mut bytes = 0;
     let mut whole = 0;
-    let mut fits = true;
+    let mut past = None;
     for (at, entry) in entries.iter().enumerate() {
         if at > 0 && entries[at - 1].map_position != entry.map_position {
             whole = at;
@@ -397,28 +485,37 @@ fn cut(
         let long = entry.encoded_len();
         bytes += 1 + prost::length_delimiter_len(long) + long;
         if bytes > bytes_most {
-            fits = false;
+            past = Some(at);
             break;
         }
     }
-    if !fits {
-        if whole == 0 {
+    match past {
+        Some(0) => {
             let first = entries.swap_remove(0);
-            return Err(NotRead::TooMany {
+            return Err(NotRead::TooLong {
                 store: first.store,
-                owner_segment: first.owner_segment,
-                position: first.map_position,
-                entries: together,
+                item: first.item,
                 bytes_most,
             });
         }
-        entries.truncate(whole);
+        Some(fits) if whole == 0 => {
+            entries.truncate(fits);
+            let last = &entries[fits - 1];
+            let inside = Inside {
+                at: last.map_position,
+                store: last.store.clone(),
+                item: last.item.clone(),
+            };
+            return Ok((from, Some(inside)));
+        }
+        Some(_) => entries.truncate(whole),
+        None => {}
     }
     let position = match entries.last() {
         Some(last) if (entries.len() as u64) < total => last.map_position,
         _ => watermark,
     };
-    Ok((entries, position))
+    Ok((position, None))
 }
 
 fn entry(row: &postgres::Row) -> Result<OwnerMapEntry, postgres::Error> {
@@ -563,15 +660,23 @@ mod tests {
         }
     }
 
+    type Cut = (Vec<OwnerMapEntry>, u64, Option<Inside>);
+
+    /// `held` cut, of `total` after position 2, the record's newest 9.
+    fn cut_to(mut held: Vec<OwnerMapEntry>, total: u64, bytes_most: usize) -> Result<Cut, NotRead> {
+        let (position, inside) = cut(&mut held, total, 2, 9, bytes_most)?;
+        Ok((held, position, inside))
+    }
+
     /// An answer holding every entry there is, is complete to the record's
     /// newest change; one holding a page of them, to its last entry's.
     #[test]
     fn a_page_is_complete_to_the_last_change_it_holds() {
         let both = vec![at(3, "a"), at(5, "b")];
-        let page = |entries, total| cut(entries, total, 1, 9, 1024).unwrap();
-        assert_eq!(page(both.clone(), 2), (both.clone(), 9));
-        assert_eq!(page(both.clone(), 7), (both, 5));
-        assert_eq!(page(Vec::new(), 0), (Vec::new(), 9));
+        let page = |entries, total| cut_to(entries, total, 1024).unwrap();
+        assert_eq!(page(both.clone(), 2), (both.clone(), 9, None));
+        assert_eq!(page(both.clone(), 7), (both, 5, None));
+        assert_eq!(page(Vec::new(), 0), (Vec::new(), 9, None));
     }
 
     /// An answer past the payload is cut back to the whole changes that fit.
@@ -579,9 +684,9 @@ mod tests {
     fn an_answer_past_the_payload_is_cut_between_two_changes() {
         let long = "x".repeat(300);
         let held = vec![at(3, &long), at(4, &long), at(5, &long), at(5, "b")];
-        let (entries, position) = cut(held, 4, 1, 9, 900).unwrap();
+        let (entries, position, inside) = cut_to(held, 4, 900).unwrap();
         assert_eq!(entries.len(), 2);
-        assert_eq!(position, 4);
+        assert_eq!((position, inside), (4, None));
     }
 
     /// The payload is measured, never a count of entries: what an answer
@@ -597,24 +702,29 @@ mod tests {
             .encoded_len()
         };
         let exactly = sent(&held);
-        assert_eq!(cut(held.clone(), 40, 1, 99, exactly).unwrap().0.len(), 40);
-        assert_eq!(cut(held, 40, 1, 99, exactly - 1).unwrap().0.len(), 39);
+        assert_eq!(cut_to(held.clone(), 40, exactly).unwrap().0.len(), 40);
+        assert_eq!(cut_to(held, 40, exactly - 1).unwrap().0.len(), 39);
     }
 
-    /// One change that touched more than an answer holds is refused by
-    /// name: cut inside it, the asker would read on past the rest of it.
+    /// One change that touched more than an answer holds is cut inside it:
+    /// complete no further than it was read on from, and to its last entry
+    /// told. One entry that no answer holds is refused by name.
     #[test]
-    fn one_change_past_the_payload_is_refused_by_name() {
+    fn one_change_past_the_payload_is_cut_inside_it() {
         let long = "x".repeat(600);
-        let held = vec![at(5, &long), at(5, &long), at(5, "b")];
-        let refused = cut(held, 8, 3, 9, 1000).unwrap_err().to_string();
-        for named in [
-            "position 5",
-            "3 entries",
-            "lake's in g0",
-            "1000 bytes",
-            "never cut",
-        ] {
+        let held = vec![at(5, "a"), at(5, "b"), at(5, &long), at(6, "c")];
+        let (entries, position, inside) = cut_to(held, 8, 500).unwrap();
+        assert_eq!(entries.len(), 2);
+        let last = Inside {
+            at: 5,
+            store: "lake".into(),
+            item: "b".into(),
+        };
+        assert_eq!((position, inside), (2, Some(last)));
+
+        let refused = cut_to(vec![at(5, &long), at(5, "b")], 2, 500).unwrap_err();
+        let refused = refused.to_string();
+        for named in ["lake's entry for xxx", "500 bytes"] {
             assert!(refused.contains(named), "{named}: {refused}");
         }
     }
