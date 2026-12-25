@@ -668,6 +668,7 @@ impl Store for Spread {
             if d == at as usize {
                 continue;
             }
+            // INTERIM(v32): a move whose let-go failed is let go by the same request sent again or the account's next move, and no sweep does it: the row stays until then, read as live by nothing, until PR 1c gives it a sweep
             if let Some(partition) = store.account_row_asked(account_id)? {
                 let gone = if partition == held.partition {
                     store.forget_settled(account_id, &partition, open)?
