@@ -186,8 +186,8 @@ impl PostgresStore {
     }
 
     /// `parent`'s split, committed in this database, made in the record from
-    /// its row as `read` before it. The split stands whatever this meets:
-    /// not made, it is owed.
+    /// its row as `read` before it. The split stands whatever this meets,
+    /// its commit having waited for the standby: not made, it is owed.
     pub(super) fn split_recorded(&self, parent: &str, children: &[String; 2], read: Assigned) {
         let Some(placing) = self.placing.get() else {
             return;

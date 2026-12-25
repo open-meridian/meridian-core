@@ -76,11 +76,49 @@ fn a_moved_range_whose_row_was_lost_under_its_writer_is_not_begun_again() {
     copied_never_begun(&a, &record, &one, &partition, closed);
 }
 
+/// Every ask refused, each past the first naming a half and that the record places it in
+/// database 1, with no row made of either half: by the writer that split the range, once a sweep has run,
+/// and by one that took the seat since.
+fn no_half_begun(a: &Across, record: &Scratch, one: &PostgresStore, of: &str) {
+    let stood = rows_held(&a.urls[1], of);
+    let asked = |by: &str, one: &PostgresStore| {
+        for ask in 0..3 {
+            let refused = write(one, of, "early", &a.low).expect_err("a half begun again");
+            assert_eq!(rows_held(&a.urls[1], of), stood, "{by}, {ask}: {refused}");
+            assert!(
+                ask == 0
+                    || refused.contains(&format!("{of}/")) && refused.contains("lake database 1"),
+                "{by}, {ask}: {refused}"
+            );
+        }
+    };
+    asked("its writer", one);
+    sweep(a, record);
+    assert_eq!(rows_held(&a.urls[1], of), stood, "nothing copied again");
+    asked("after the sweep", one);
+    asked("the next take", &member(a, record));
+    for half in halves(of) {
+        let row = now(record, &half);
+        assert_eq!((row.database, row.closed_sequence), (Some(1), None));
+    }
+}
+
+fn halves(of: &str) -> [String; 2] {
+    let ((lo, mid), (next, hi)) = meridian_lake::range::halves(0, u16::MAX).unwrap();
+    [
+        meridian_lake::range::id(of, lo, mid),
+        meridian_lake::range::id(of, next, hi),
+    ]
+}
+
 /// The range split since it was opened, and its row and its halves' lost
-/// with the split: a write finds neither, and the whole is refused.
+/// with the split: a write finds neither, and the whole is refused. The
+/// record names the halves here and holds no close to copy the range again
+/// by, so no sweep makes it: a mismatch, unserved until it is reconciled
+/// (M2 4.7 step 5; DL 2026-12-24 22:37, 1).
 #[test]
 fn a_half_whose_split_was_lost_is_not_begun_by_its_writer() {
-    let (a, record, partition, closed) = moved_across_then("lake-begun-half", |_, _, _| {});
+    let (a, record, partition, _) = moved_across_then("lake-begun-half", |_, _, _| {});
     no_stream(&a);
     sweep(&a, &record);
     let one = member(&a, &record);
@@ -90,18 +128,44 @@ fn a_half_whose_split_was_lost_is_not_begun_by_its_writer() {
     for (range, _) in rows_held(&a.urls[1], &partition) {
         row_gone(&a.urls[1], &range);
     }
-    for ask in 0..3 {
-        let refused = write(&one, &partition, "early", &a.low).expect_err("a half begun again");
-        assert_eq!(
-            rows_held(&a.urls[1], &partition),
-            [],
-            "ask {ask}: {refused}"
-        );
-    }
+    no_half_begun(&a, &record, &one, &partition);
+}
+
+/// The split alone lost, the range open here as before it: a restore of
+/// this database to between the range's open and its split. No write begins
+/// a half: what is taken goes on in the range itself, from its head.
+#[test]
+fn a_half_whose_split_alone_was_lost_is_not_begun_beside_its_open_range() {
+    let (a, record, partition, closed) = moved_across_then("lake-begun-unsplit", |_, _, _| {});
+    no_stream(&a);
     sweep(&a, &record);
-    assert_eq!(
-        rows_held(&a.urls[1], &partition),
-        [(partition.clone(), closed)],
-        "copied again, whole"
-    );
+    let one = member(&a, &record);
+    one.split_partition(&partition, "admin-1", "two halves", 1_100)
+        .expect("split");
+    let mut at_target = session(&a.urls[1]);
+    for sql in [
+        "DELETE FROM lake_partition WHERE parent = $1",
+        "UPDATE lake_partition SET closed_at = NULL WHERE dataset = $1",
+        "DELETE FROM lake_control_change WHERE $1 <> ''",
+    ] {
+        at_target.execute(sql, &[&partition]).unwrap();
+    }
+    let mut taken = 0;
+    let mut asked = |by: &str, one: &PostgresStore| {
+        for ask in 0..2 {
+            let key = format!("{by}-{ask}");
+            let wrote = write(one, &partition, &key, &a.low);
+            taken += i64::from(wrote.is_ok());
+            let stands = [(partition.clone(), closed + taken)];
+            assert_eq!(
+                rows_held(&a.urls[1], &partition),
+                stands,
+                "{key}: {wrote:?}"
+            );
+        }
+    };
+    asked("splitter", &one);
+    sweep(&a, &record);
+    asked("swept", &one);
+    asked("taken", &member(&a, &record));
 }

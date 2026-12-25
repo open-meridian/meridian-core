@@ -744,6 +744,8 @@ impl PostgresStore {
                 })?;
                 let owner = meridian_changes::groups::owner(dataset, count);
                 if owner != mine {
+                    // Handed here as its ranges' group, and no range here.
+                    self.read_ranges_from_record(placing, dataset)?;
                     meridian_bus::owners::hand_to(owner);
                     return Err(StoreError::NotOwned {
                         partition: dataset.to_string(),
@@ -798,7 +800,7 @@ impl PostgresStore {
                 // Refused and still not there: split, its ranges held where
                 // this member has not read them (DL 2026-12-22, follow-up 1).
                 // Read now, so the write asked again goes to them.
-                self.read_ranges_from_record(placing, dataset);
+                self.read_ranges_from_record(placing, dataset)?;
                 Err(begun_not(format!("{words}: ask again")))
             }
         }
@@ -806,25 +808,48 @@ impl PostgresStore {
 
     /// The writer group of each range of `dataset`, as the record names it,
     /// read into this member's view. Not read, the view is read again on its
-    /// own timer.
-    fn read_ranges_from_record(&self, placing: &Placing, dataset: &str) {
+    /// own timer. Refused where the record places a range with this writer
+    /// in this database, which holds no row of it: the split it holds was
+    /// lost here with its rows, and they are begun again by nothing (M2 4.7
+    /// step 5; DL 2026-12-24 22:37, 1).
+    fn read_ranges_from_record(&self, placing: &Placing, dataset: &str) -> Result<()> {
         let open = Arc::clone(&placing.open);
         let rows = in_time(move || {
             let mut client = open().map_err(|failed| silent(&failed))?;
             rows_of_all(&mut client)
         });
-        match rows {
-            Ok(rows) => {
-                for (item, row) in rows {
-                    if item != dataset && crate::range::dataset_of(&item) == dataset {
-                        self.groups.assign(&item, Some(row.writer_group));
-                    }
-                }
-            }
+        let rows = match rows {
+            Ok(rows) => rows,
             Err(failed) => {
-                tracing::warn!(dataset, %failed, "a split dataset's ranges were not read again")
+                tracing::warn!(dataset, %failed, "a split dataset's ranges were not read again");
+                return Ok(());
+            }
+        };
+        let ranges = rows
+            .into_iter()
+            .filter(|(item, _)| item != dataset && crate::range::dataset_of(item) == dataset);
+        let mut here = Vec::new();
+        for (range, row) in ranges {
+            self.groups.assign(&range, Some(row.writer_group));
+            let mine = (self.groups.mine(), Some(self.database), None);
+            if (row.writer_group, row.database, row.moving_to) == mine {
+                here.push(range);
             }
         }
+        for range in here {
+            if self.range_tip(&range)?.is_none() {
+                return Err(StoreError::Unserved(meridian_changes::not_served(
+                    &range,
+                    &format!(
+                        "the ownership record places it in {}, which holds no row of it: its \
+                         split was lost there, and it is served again once that database is \
+                         reconciled with the record",
+                        self.named_here()
+                    ),
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// The row the record holds of `dataset`, answered for this writer: its

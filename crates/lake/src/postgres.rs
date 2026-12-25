@@ -4210,6 +4210,11 @@ impl Store for PostgresStore {
         let recorded = self.split_read(partition)?;
         let mut conn = self.conn()?;
         let mut tx = conn.transaction().map_err(unavailable)?;
+        // Its commit waits for the standby as an open's does: the record is
+        // written after it (DL 2026-12-24 22:37, 1).
+        // INTERIM(v32): a split's commit whose wait for the standby was cancelled is taken as made, since no notice handler is installed to see the warning, and is lost only by a failover to a server without it, until v32 item 2's own connection driver reads it
+        tx.batch_execute("SET LOCAL synchronous_commit = on")
+            .map_err(unavailable)?;
         // Its batches wait for this one commit (section 6.1).
         lock_dataset(&mut tx, dataset)?;
         let held = tx

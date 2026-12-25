@@ -106,6 +106,17 @@ fn a_moves_commits_within_a_database_wait_for_the_standby() {
     all_on(&url, &["open"]);
 }
 
+/// A split's too: the ownership record is written after it, and holds the
+/// two halves whatever the store lost since (DL 2026-12-24 22:37, 1).
+#[test]
+fn a_splits_commit_waits_for_the_standby() {
+    let (url, zero, dataset, _record) = seated_lake("lake-waits-split");
+    watched(&url);
+    zero.split_partition(&dataset, "admin-1", "two halves", 1_100)
+        .expect("split");
+    all_on(&url, &["open"]);
+}
+
 /// How the last transaction to lock `partition`'s row in `url` ended.
 fn last_look(url: &str, partition: &str) -> String {
     session(url)

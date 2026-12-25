@@ -24,9 +24,9 @@ struct Table {
 struct Store {
     source: &'static str,
     tables: &'static [Table],
-    /// The functions whose own text puts a move's transaction on the
-    /// synchronous standby, in a store whose sessions leave it out: the one
-    /// way, and whatever else begins one.
+    /// The functions whose own text puts a move's transaction, or a split's,
+    /// on the synchronous standby, in a store whose sessions leave it out:
+    /// the one way, and whatever else begins one.
     waits: &'static [(&'static str, &'static str)],
     /// Shipped calls that hand an act no record, by the calling function.
     recordless: &'static [Named],
@@ -127,6 +127,7 @@ const LAKE: Store = Store {
     waits: &[
         ("postgres/heads.rs", "lock_as_read"),
         ("postgres/moves.rs", "switch_range_within"),
+        ("postgres.rs", "split_partition"),
     ],
     tables: &[
         Table {
@@ -150,7 +151,7 @@ const LAKE: Store = Store {
                     "postgres.rs",
                     "split_partition",
                     3,
-                    "a split, which is not a move between databases",
+                    "a split: its own lock on the range's row, the record written after its commit",
                 ),
                 (
                     "postgres.rs",
