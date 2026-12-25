@@ -34,7 +34,7 @@ use crate::store::{Snapshot, Store};
 mod whose;
 pub use whose::Whose;
 
-pub const READ_OWNER_MAP: &str = "platform.config.query.read-owner-map";
+pub use meridian_bus::routing::READ_OWNER_MAP;
 
 /// The lake's store name.
 const LAKE: &str = "lake";

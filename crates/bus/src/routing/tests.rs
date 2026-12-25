@@ -106,7 +106,7 @@ fn an_owner_segment_is_a_to_z_0_to_9_and_dash_at_most_32_and_a_sender_one_token(
 fn the_map_is_corrected_only_upward_by_token() {
     let map = OwnerMap::new();
     map.seed(&[entry("bor", "P3", "g1", 1, 4)], 7);
-    assert_eq!(map.position(), 7);
+    assert_eq!(map.read_position(), None, "a seed is no listing");
     // Lower and equal change nothing.
     assert_eq!(
         map.correct("bor", "P3", false, "g2", Token::new(1, 3), 9),
@@ -131,7 +131,7 @@ fn the_map_is_corrected_only_upward_by_token() {
         (owner.segment.as_str(), owner.token),
         ("g0", Token::new(2, 1))
     );
-    assert_eq!(map.position(), 11);
+    assert_eq!(map.read_position(), None, "nor is a correction");
     // A segment that could not stand is never taken.
     assert_eq!(
         map.correct("bor", "P3", false, "G9", Token::new(9, 9), 12),

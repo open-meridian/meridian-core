@@ -23,6 +23,10 @@ use meridian_pb::v1::{OwnershipFacts, RoutedToken};
 
 use crate::bus_tables::REQUESTS;
 
+pub mod range;
+mod reading;
+pub use reading::{OwnerMapReader, ReadPosition, Unread, READ_OWNER_MAP};
+
 /// The owner value every member of a component serves: a request about no
 /// owned item (4.2).
 pub const ANY: &str = "any";
@@ -185,6 +189,9 @@ pub struct OwnerMap {
     /// Told whenever an entry changes: a request held for "no responders"
     /// asks again at once (5.4).
     changed: tokio::sync::Notify,
+    /// Told when an entry names a generation above the one the map was read
+    /// under: a reason to read at once.
+    ahead: tokio::sync::Notify,
 }
 
 #[derive(Default)]
@@ -193,8 +200,12 @@ struct Held {
     items: HashMap<(String, String), Owner>,
     /// By (store, account): looked up on a miss, never listed (5.1).
     accounts: HashMap<(String, String), Owner>,
-    /// The highest map position read.
-    position: u64,
+    /// Each store's shape number, from the listings alone.
+    shapes: HashMap<String, u64>,
+    /// How far the listings read are complete. A listing alone moves it:
+    /// reading on after an event's or a refusal's position would skip what
+    /// was missed before it.
+    read: Option<ReadPosition>,
 }
 
 impl OwnerMap {
@@ -216,8 +227,6 @@ impl OwnerMap {
                 entry.map_position.max(position),
             );
         }
-        let mut held = self.held.write().expect("owner map poisoned");
-        held.position = held.position.max(position);
     }
 
     /// An account's owner, looked up or seeded, corrected as an item is.
@@ -225,7 +234,6 @@ impl OwnerMap {
         let mut held = self.held.write().expect("owner map poisoned");
         let key = (store.to_string(), account.to_string());
         if raised(held.accounts.get(&key), owner.token) {
-            held.position = held.position.max(owner.map_position);
             held.accounts.insert(key, owner);
             drop(held);
             self.changed.notify_waiters();
@@ -270,14 +278,10 @@ impl OwnerMap {
             .collect()
     }
 
-    /// The highest map position this map has read.
-    pub fn position(&self) -> u64 {
-        self.held.read().expect("owner map poisoned").position
-    }
-
     /// Correct `item`'s entry from a refusal's facts or the feed: taken only
     /// where it names a token above the entry's, or the map holds none
-    /// (5.1). A lower or equal token changes nothing. Filed among the
+    /// (5.1). A lower or equal token changes nothing. The position the map
+    /// was read to stays where it is. Filed among the
     /// accounts where `account`, else among the items.
     pub fn correct(
         &self,
@@ -309,9 +313,14 @@ impl OwnerMap {
                 map_position,
             },
         );
-        held.position = held.position.max(map_position);
+        let ahead = held
+            .read
+            .is_some_and(|read| token.generation > read.generation);
         drop(held);
         self.changed.notify_waiters();
+        if ahead {
+            self.ahead.notify_one();
+        }
         Corrected::Raised
     }
 
