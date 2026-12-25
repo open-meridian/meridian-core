@@ -104,6 +104,37 @@ fn a_reads_reply_is_made_beside_a_silent_database_that_holds_none_of_it() {
     assert!(refused.contains("retry="), "{refused}");
 }
 
+/// A `read_after` naming a dataset is held by the database that keeps it: it
+/// was held by every database's heads, so a silent one held them all. One
+/// naming the silent database's is not answered as reached.
+#[test]
+fn a_read_after_a_dataset_waits_for_no_silent_database_that_holds_none_of_it() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _on = runtime.enter();
+    let s = served("after");
+    let after = |(dataset, _): &(String, String)| {
+        let asked = meridian_pb::v1::Watermark {
+            partitions: vec![meridian_pb::v1::PartitionSequence {
+                partition: dataset.clone(),
+                sequence: 1,
+                ..Default::default()
+            }],
+        };
+        let until = std::time::Instant::now() + Duration::from_secs(4);
+        meridian_bus::read_after::within_deadline(Some(until), || {
+            meridian_bus::read_after::begin_read();
+            let topic = meridian_lake::service::LIST_TRADES;
+            let answered = s.bus.reads_after().answer(topic, &asked, || Ok(()));
+            answered.map(|_| ())
+        })
+    };
+    let silence = s.lake.silent(1);
+    let (near, far) = (after(&s.near), after(&s.far));
+    drop(silence);
+    assert_eq!(near, Ok(()), "held by a database that keeps none of it");
+    assert!(far.is_err(), "its head was not read");
+}
+
 /// The heads are asked where the record names the dataset after a move the
 /// reader's map has not seen: the one read holds the row a write after it
 /// was acknowledged at. Database 0, which it left, does not answer.

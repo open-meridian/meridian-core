@@ -449,14 +449,19 @@ fn run() -> Result<(), String> {
             );
             let lake = meridian_lake::service::serve(bus.clone(), reading, clock());
             lake.build_at_most(answers_at_once);
-            let primary = Arc::clone(&record);
+            let (primary, whole) = (Arc::clone(&record), Arc::clone(&record));
             member.read(
                 &bus,
                 followed,
                 Arc::new(LakeFollows(Arc::clone(&hot))),
-                Arc::new(meridian_bus::read_after::AllHeads(move || {
-                    primary.heads().map_err(|failed| failed.to_string())
-                })),
+                Arc::new(meridian_bus::read_after::HeadsOf {
+                    of: move |partitions: &[String]| {
+                        primary
+                            .heads_of(&meridian_lake::range::datasets_of(partitions))
+                            .map_err(|failed| failed.to_string())
+                    },
+                    all: move || whole.heads().map_err(|failed| failed.to_string()),
+                }),
             )?;
             let reporting = bus.clone();
             let schema = meridian_lake::migrations::latest();
