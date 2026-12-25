@@ -1184,9 +1184,29 @@ def the_second_upgrades_first_look_allows_nobody_for_the_stores_named(holds):
     s = again(taken="conductor-new-z")
     holds(only(s, "conductor: its Lease names conductor-new-z, no pod of it now there"), True,
           f"planted: a holder that is no pod there fails ({s.failed()})")
+    # Any holder at the first look is a fault for a store held to nobody:
+    # the rollback's watch had ended, and nobody takes once the broker is
+    # rolled back (the decisions log, 2026-12-25 04:17, 3).
     s = again(first="conductor-new-a")
-    holds(s.failed() == [] and any("conductor: held at the first look by conductor-new-a" in what for _, what in s.checked),
-          True, f"a store named that is held at the first look is said, and held to the same end ({s.checked})")
+    holds(len(s.failed()) == 1 and "ruled to serve nothing while rolled back and held all the same: conductor by "
+          "conductor-new-a" in s.failed()[0], True,
+          f"planted: a store named that is held at the first look fails, by name ({s.failed()})")
+    # The take rule at a rollback's end is asked of the stores held to
+    # another ruling too (`but`): the conductor's kept copy taking its Lease
+    # once every server of the broker is rolled back.
+    kept = [pod("conductor-new-a", ready=False), pod("conductor-old-x", THEIRS, ready=False)]
+
+    def back(take):
+        return driven([([pod("bor-old-1", THEIRS), *kept, *brokers(n)],
+                        {"bor": "bor-old-1", "conductor": "conductor-new-a" if at in (0, take) else ""})
+                       for at, n in enumerate((0, 2, 3, 3, 3))], leased=("bor", "conductor"),
+                      stepping=("bor", "conductor"), across=True, but=("conductor",))[0]
+    took = [what for what in back(3).failed() if "took a store's Lease" in what]
+    holds(len(took) == 1 and "conductor-new-a, on the upgraded release, took the conductor's Lease +3s, after every "
+          "server of the broker was rolled back (+2s)" in took[0], True,
+          f"planted: a held store's kept copy taking its Lease once the broker is rolled back fails ({back(3).failed()})")
+    holds(not [what for what in back(2).failed() if "took a store's Lease" in what], True,
+          "its take seen at the look that saw the last server rolled back is not that fault")
 
 
 def the_second_upgrade_allows_a_moved_stores_published_copy_its_crash_loop_and_no_other(holds):

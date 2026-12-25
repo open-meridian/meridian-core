@@ -1109,7 +1109,10 @@ class Rolls:
         ebbdb1e5..c2c7e322, F3). The stores named in `nobody` alone are
         allowed no holder: each a moved store rolled back across the grammar
         change, ruled to serve nothing until this upgrade (moved.py), and
-        held by `end` to a holder again. `ahead` are the moved stores'
+        held by `end` to a holder again; and any holder of one at this look
+        is a fault, by name: nobody takes once the broker is rolled back,
+        and no watch ran since the rollback's (the decisions log,
+        2026-12-25, "Part 3a's harness after its second red round", 3). `ahead` are the moved stores'
         workloads the rollback held, by name: in an upgrade, the published
         copy of one may end on the schema again (`ended_ahead`)."""
         self.nobody, self.ahead = [c for c in self.leased if c in nobody], list(ahead)
@@ -1122,9 +1125,14 @@ class Rolls:
             self.watch.thread.start()
         first = self.watch.roll["first"] or {"holders": {}, "pods": {}}
         nobody = [c for c in self.leased if not first["holders"].get(f"{self.full}-{c}") and c not in self.nobody]
-        s.check(answered and not nobody, f"{what}: the watch's first look was answered, and found a holder of each "
-                f"leased store's Lease" + (f" but those ruled to serve nothing while rolled back (allowed nobody: "
+        taken = [f"{c} by {first['holders'][f'{self.full}-{c}']}" for c in self.nobody
+                 if first["holders"].get(f"{self.full}-{c}")]
+        s.check(answered and not nobody and not taken, f"{what}: the watch's first look was answered, and found a "
+                f"holder of each leased store's Lease" + (f" but those ruled to serve nothing while rolled back, "
+                                           f"held by nobody as ruled (allowed nobody: "
                                            f"{', '.join(self.nobody)})" if self.nobody else "")
+                + (f" (ruled to serve nothing while rolled back and held all the same: {', '.join(taken)})"
+                   if taken else "")
                 + ("" if answered else f" (not answered within {FIRST_LOOK_WITHIN}s: no "
                                            f"store's first holder is known)")
                 + (f" (held by nobody: {', '.join(nobody)})" if answered and nobody else ""))
@@ -1270,8 +1278,9 @@ class Rolls:
                     s.note(f"{what}: the {component}'s kept writer {pod} did not step down: "
                            f"its seat went another way (the lines above say how)")
             last, judged = roll["last"], [c for c in self.leased if c not in but]
-            taken, rolled = taken_once_the_broker_rolled(roll, [c for c in self.stepping if c not in but],
-                                                         self.ours, self.full)
+            # Asked of the stores held to another ruling too (`but`): a
+            # kept copy of one takes nothing either once the broker is rolled.
+            taken, rolled = taken_once_the_broker_rolled(roll, self.stepping, self.ours, self.full)
             s.check(not taken, f"{what}, across the bus's grammar change: no member of the upgraded release took a "
                     f"store's Lease once every server of the broker was rolled back"
                     + (f" ({'; '.join(taken)})" if taken else f" ({last_take(roll, self.stepping, self.ours, self.full)})"
