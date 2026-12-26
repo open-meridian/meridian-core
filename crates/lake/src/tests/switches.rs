@@ -378,6 +378,11 @@ pub(super) fn closes_now(h: &Harness, instance: &str, round: &str, venues: usize
 /// A page of two of a default read of the latest closes now: the
 /// sources its rows came from, and its next page's cursor.
 fn page_of_two(h: &Harness, cursor: &str) -> Result<(Vec<String>, String), String> {
+    page_as_of(h, 0, cursor)
+}
+
+/// The same, as of `as_of_ns`.
+fn page_as_of(h: &Harness, as_of_ns: i64, cursor: &str) -> Result<(Vec<String>, String), String> {
     let asked = ReadRequest {
         data_type: DataType::Price,
         subjects: vec![SubjectRef {
@@ -391,7 +396,7 @@ fn page_of_two(h: &Harness, cursor: &str) -> Result<(Vec<String>, String), Strin
         business_date: String::new(),
         valid_from_ns: 0,
         valid_until_ns: 0,
-        as_of_ns: 0,
+        as_of_ns,
         page_size: 2,
         cursor: cursor.into(),
         after: None,
@@ -445,6 +450,47 @@ async fn a_source_stalled_since_the_first_page_answers_the_later_ones() {
     rows.extend(pages_made_again(&h, cursor));
     assert_eq!(rows, vec![COINBASE.to_string(); 3]);
     assert!(switches(&h).is_empty(), "{:?}", switches(&h));
+}
+
+/// Two sources of three rows each: coinbase stalled at the read's cut-off and
+/// alive before its second page, which, made again, would be coinbase's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_page_that_would_choose_another_source_is_refused() {
+    let h = harness();
+    prioritised(&h);
+    closes_now(&h, "coinbase-1", "c", 3);
+    h.clock.advance(CEILING + SECOND);
+    closes_now(&h, "kraken-1", "k", 3);
+    let (rows, cursor) = page_of_two(&h, "").unwrap();
+    assert_eq!(rows, vec![KRAKEN.to_string(); 2]);
+    h.clock.advance(SECOND);
+    alive(&h, h.clock.now_ns());
+    // From the first page's answer, held: its own.
+    let held = page_of_two(&h, &cursor).unwrap();
+    assert_eq!(held, (vec![KRAKEN.to_string()], String::new()));
+    configured(&h);
+    let refused = page_of_two(&h, &cursor).unwrap_err();
+    assert!(
+        refused.ends_with("ask again from the first page"),
+        "{refused}"
+    );
+    let (mut rows, cursor) = page_of_two(&h, "").unwrap();
+    rows.extend(pages_made_again(&h, cursor));
+    assert_eq!(rows, vec![COINBASE.to_string(); 3]);
+}
+
+/// A read whose caller names its time passes over no stalled source, at its
+/// later pages neither, asked by their cursor alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_page_of_a_named_time_is_asked_by_its_cursor_alone() {
+    let h = harness();
+    prioritised(&h);
+    closes_now(&h, "coinbase-1", "c", 3);
+    h.clock.advance(CEILING + SECOND);
+    closes_now(&h, "kraken-1", "k", 3);
+    let (mut rows, cursor) = page_as_of(&h, h.clock.now_ns(), "").unwrap();
+    rows.extend(pages_made_again(&h, cursor));
+    assert_eq!(rows, vec![COINBASE.to_string(); 3]);
 }
 
 /// Judged at the read's cut-off, a later page names a source passed over

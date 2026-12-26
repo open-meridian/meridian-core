@@ -4894,10 +4894,10 @@ impl Lake {
         // the writer alone holds.
         let alive = (!self.reads_only).then(|| self.alive());
         // A later page passes over what its first did: judged at the read's
-        // cut-off, never at its own time.
-        // A stated limit: a source stalled then and alive since is not told
-        // from one never stalled, liveness being its latest alone.
-        let live = request.as_of_ns == 0;
+        // cut-off, never at its own time; one that would choose otherwise is
+        // refused ([`Cursor::chose`]). Its cursor says whether it does.
+        let own = request.as_of_ns == 0;
+        let live = cursor.as_ref().map_or(own, |at| at.choice.is_some());
         let against = Against {
             config: &config,
             priorities: &priorities,
@@ -4928,6 +4928,9 @@ impl Lake {
                 Some(held) => Arc::clone(held),
                 None => {
                     let mut built = self.answer_whole(&read, &against, offset, wants, &reader)?;
+                    if let Some(at) = &cursor {
+                        at.chose(built.choice)?;
+                    }
                     crate::reader::answered(&mut marks.heads);
                     built.marks = marks.clone();
                     // core#67's hold is the record's (step 3b; ruling 1062's
@@ -5021,7 +5024,7 @@ impl Lake {
                 }
             }
         }
-        let total = placed.rows.len();
+        let (total, choice) = (placed.rows.len(), placed.choice);
         let start = offset.min(total);
         let end = start.saturating_add(page).min(total);
         let next = (end < total).then(|| {
@@ -5033,6 +5036,7 @@ impl Lake {
                 as_of_ns,
                 offset,
                 count: total,
+                choice,
                 heads,
             }
             .text()
@@ -5084,6 +5088,7 @@ impl Lake {
             next_cursor: next.unwrap_or_default(),
             as_of_ns: as_of,
             count: total,
+            choice,
             heads: marks.heads.clone(),
         }))
     }
@@ -5148,6 +5153,7 @@ impl Lake {
         if offset == 0 {
             self.note_switches(read.data_type, &switching);
         }
+        let choice = against.live.then(|| paged::choice(&switching));
         drop(switching);
         // A dataset served, not kept (W10.7; ruling 734): the read that
         // asked hears what is served within its wait; any other is told it
@@ -5179,6 +5185,7 @@ impl Lake {
         Ok(crate::pages::Placed {
             rows,
             not_served: answered.not_served,
+            choice,
             marks: Default::default(),
         })
     }
@@ -5412,6 +5419,7 @@ impl Lake {
                     as_of_ns,
                     offset,
                     count,
+                    choice: answer.choice,
                     heads,
                 }
                 .text();
@@ -8010,6 +8018,8 @@ pub struct ReadAnswer {
     pub as_of_ns: i64,
     /// The rows its whole answer held, for its next page's cursor.
     pub count: usize,
+    /// The sources it was chosen from, for its next page's cursor.
+    pub choice: Option<i64>,
     /// The heads its first page was marked at, for its next page's cursor.
     pub heads: BTreeMap<String, u64>,
 }

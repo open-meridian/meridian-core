@@ -95,6 +95,8 @@ pub struct Whole {
 pub struct Placed {
     pub rows: Vec<Place>,
     pub not_served: Vec<NotServed>,
+    /// The sources it was chosen from, for its later pages' cursors.
+    pub choice: Option<i64>,
     /// Where each dataset it may be of stood before its rows were chosen.
     pub marks: Marks,
 }
@@ -662,6 +664,7 @@ mod tests {
     fn placed(rows: usize) -> Arc<Placed> {
         let dataset: Arc<str> = Arc::from("tradier:options");
         Arc::new(Placed {
+            choice: None,
             marks: Marks::default(),
             rows: (0..rows)
                 .map(|i| Place::Kept(crate::read::dataset_id(&dataset), 0, i as u64 + 1))
@@ -673,6 +676,7 @@ mod tests {
     /// The same rows held as they are.
     fn held(whole: &Whole) -> Placed {
         Placed {
+            choice: None,
             marks: Marks::default(),
             rows: whole
                 .rows

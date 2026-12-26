@@ -39,9 +39,12 @@ fn over_memory(record: &Arc<MemoryStore>, reads_only: bool) -> (Harness, Arc<Hot
     (h, hot)
 }
 
-/// A page of coinbase's latest closes of BTC: each row's key and quality,
-/// whether memory answered, and the next page's cursor.
-fn page(h: &Harness, cursor: &str) -> Result<(Vec<(String, i32)>, bool, String), String> {
+/// Each row's key and quality, whether memory answered, and the next page's
+/// cursor.
+type Page = (Vec<(String, i32)>, bool, String);
+
+/// A page of coinbase's latest closes of BTC.
+fn page(h: &Harness, cursor: &str) -> Result<Page, String> {
     crate::reader::begin();
     let asked = ReadRequest {
         data_type: DataType::Price,

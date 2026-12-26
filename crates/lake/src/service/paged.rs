@@ -1,14 +1,15 @@
 //! A read's cursor (M2 section 5 rules 1 and 3): where its next page starts,
 //! the cut-off every page reads at, the marks the first page read before it
-//! fixed that cut-off, and how many rows its answer held. A later page is
-//! marked where its first was, is never made by a member behind it, and is
-//! cut from no answer of another count.
+//! fixed that cut-off, how many rows its answer held and the sources it was
+//! chosen from. A later page is marked where its first was, is never made by
+//! a member behind it, and is cut from no answer of another count or choice.
 
 use std::collections::{BTreeMap, HashMap};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use meridian_bus::read_after;
+use meridian_domain::v1::SourceSwitchReason;
 use meridian_pb::v1::{PartitionSequence, Watermark};
 use prost::Message as _;
 
@@ -27,14 +28,19 @@ pub(super) struct Cursor {
     pub offset: usize,
     /// The rows the first page's whole answer held.
     pub count: usize,
+    /// The first page's [`choice`]; none where its caller named the cut-off,
+    /// which passes over no source: a later page may name neither.
+    pub choice: Option<i64>,
     /// The first page's heads, each partition's.
     pub heads: BTreeMap<String, u64>,
 }
 
 impl Cursor {
     pub fn text(&self) -> String {
-        let mut bytes =
-            format!("lake:{}:{}:{}:", self.as_of_ns, self.offset, self.count).into_bytes();
+        let (as_of_ns, offset, count) = (self.as_of_ns, self.offset, self.count);
+        let choice = self.choice.map(|choice| choice.to_string());
+        let choice = choice.unwrap_or_default();
+        let mut bytes = format!("lake:{as_of_ns}:{offset}:{count}:{choice}:").into_bytes();
         bytes.extend(self.marks().encode_to_vec());
         URL_SAFE_NO_PAD.encode(bytes)
     }
@@ -47,16 +53,21 @@ impl Cursor {
         }
         let read = || {
             let bytes = URL_SAFE_NO_PAD.decode(text).ok()?;
-            let mut parts = bytes.splitn(5, |byte| *byte == b':');
+            let mut parts = bytes.splitn(6, |byte| *byte == b':');
             let lake = parts.next()? == b"lake";
             let mut number = || std::str::from_utf8(parts.next()?).ok()?.parse::<i64>().ok();
             let (as_of_ns, offset, count) = (number()?, number()?, number()?);
+            let choice = match parts.next()? {
+                b"" => None,
+                said => Some(std::str::from_utf8(said).ok()?.parse().ok()?),
+            };
             let marks = Watermark::decode(parts.next()?).ok()?;
             let heads = marks.partitions.into_iter();
             lake.then_some(Cursor {
                 as_of_ns,
                 offset: usize::try_from(offset).ok()?,
                 count: usize::try_from(count).ok()?,
+                choice,
                 heads: heads.map(|at| (at.partition, at.sequence)).collect(),
             })
         };
@@ -81,6 +92,19 @@ impl Cursor {
         ))
     }
 
+    /// Refused where a page made again would be chosen from other sources
+    /// than the first page's: one stalled at the read's cut-off may be alive
+    /// since, liveness being its latest alone. The read asked again finds it
+    /// alive at its first page.
+    pub fn chose(&self, choice: Option<i64>) -> Result<(), String> {
+        if choice == self.choice {
+            return Ok(());
+        }
+        let refused = "cursor: this read's sources are not those of its first page: ask again \
+                       from the first page";
+        Err(refused.into())
+    }
+
     fn marks(&self) -> Watermark {
         let at = |(partition, sequence): (&String, &u64)| PartitionSequence {
             partition: partition.clone(),
@@ -93,6 +117,28 @@ impl Cursor {
             partitions: self.heads.iter().map(at).collect(),
         }
     }
+}
+
+/// What a default read of the latest chose, for its cursor: a digest of each
+/// source that served a subject and kind and each passed over there as stalled
+/// or quarantined, in one order. The same at every member and build. A silent
+/// source is not in it: its rows say so at the cut-off, at every page.
+pub(super) fn choice(switching: &[read::Switching]) -> i64 {
+    let mut said: Vec<String> = switching
+        .iter()
+        .map(|at| {
+            let mut one = format!("{}\u{1f}{}\u{1f}{}", at.kind, at.subject, at.served);
+            for (dataset, reason) in &at.passed {
+                if *reason != SourceSwitchReason::Silent {
+                    one.push_str(&format!("\u{1f}{dataset}\u{1f}{}", *reason as i32));
+                }
+            }
+            one
+        })
+        .collect();
+    said.sort_unstable();
+    let digest = meridian_changes::integrity::digest(said.join("\u{1e}").as_bytes());
+    i64::from_be_bytes(*digest.first_chunk().expect("a SHA-256 is 32 bytes"))
 }
 
 impl Lake {
@@ -194,6 +240,24 @@ impl Lake {
 mod tests {
     use super::*;
 
+    /// Written down, so a build that would digest another way is found here:
+    /// members of two builds answer one read's pages.
+    #[test]
+    fn a_choice_is_one_number_whatever_order_it_was_made_in() {
+        let (stalled, silent) = (SourceSwitchReason::Stalled, SourceSwitchReason::Silent);
+        let at = |subject: &str, reason| read::Switching {
+            kind: 1,
+            subject: subject.into(),
+            served: "b".into(),
+            passed: vec![("a".into(), reason)],
+        };
+        let made = choice(&[at("x", stalled), at("y", silent)]);
+        assert_eq!(made, choice(&[at("y", silent), at("x", stalled)]));
+        assert_ne!(made, choice(&[at("x", silent), at("y", silent)]));
+        assert_ne!(made, choice(&[at("x", stalled), at("y", stalled)]));
+        assert_eq!(made, 2_991_769_185_707_670_674);
+    }
+
     #[test]
     fn a_cursor_says_its_cut_off_its_place_and_its_marks() {
         let heads = [("a:daily", 7), ("a:daily/00000000-7fffffff", 58)];
@@ -201,18 +265,26 @@ mod tests {
             as_of_ns: 12,
             offset: 100,
             count: 1_440,
+            choice: Some(-7),
             heads: heads.map(|(at, head)| (at.to_string(), head)).into(),
         };
-        assert_eq!(Cursor::of(&given.text()).unwrap(), Some(given));
+        assert_eq!(Cursor::of(&given.text()).unwrap(), Some(given.clone()));
+        let named = Cursor {
+            choice: None,
+            ..given
+        };
+        assert_eq!(Cursor::of(&named.text()).unwrap(), Some(named));
         assert_eq!(Cursor::of("").unwrap(), None);
         for bad in [
-            "lake:12:100:1440",
+            "lake:12:100:1440:7",
+            "lake:12:100:1440:",
             "lake:12:100:",
             "lake:12",
-            "book:12:100:1440:",
-            "lake:12:-1:1440:",
-            "lake:12:1:-1:",
-            "lake:12:1:2:x",
+            "book:12:100:1440:7:",
+            "lake:12:-1:1440:7:",
+            "lake:12:1:-1:7:",
+            "lake:12:1:2:7:x",
+            "lake:12:1:2:x:",
         ] {
             let refused = Cursor::of(&URL_SAFE_NO_PAD.encode(bad)).unwrap_err();
             assert_eq!(refused, "cursor: not a cursor this lake gave", "{bad}");
