@@ -18,7 +18,7 @@ use crate::row::DataType;
 use crate::store::When;
 
 /// What a cursor carries.
-// INTERIM(v32): a cursor carries each partition's sequence and not the token it was read under, so a page made after a restore, or after a takeover that lost rows, whose sequences have since passed the first page's is answered from the new lineage as the same read, and may repeat a row or leave one out; ended once a store's heads, and what a reader has applied, are read with their tokens (M2 section 5 rules 1 and 6)
+// INTERIM(v32): a cursor carries each partition's sequence and not the token it was read under, so a page made after a restore, or after a takeover that lost rows, whose sequences have since passed the first page's is answered from the new lineage as the same read, and may repeat a row or leave one out; ended with the watermark's token (M2 section 5 rule 1); a later page is then refused at a new generation, and at a takeover only until the lake's commits are synchronous (v32 item 2), after which one loses no row
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Cursor {
     pub as_of_ns: i64,
