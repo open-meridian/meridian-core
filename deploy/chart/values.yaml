@@ -440,6 +440,12 @@ bor:
   # <release>-bor-database-<d>, each with the brought database's
   # standbys, read replicas and WAL archive; with one somebody else runs,
   # bor.database.groupSecrets names each past the first.
+  # A book that runs one partition cannot be given a second database in the
+  # same step as more partitions. Raise the partitions, wait for that roll to
+  # end, then add the database. The chart refuses the combined step where it
+  # can read the cluster. An apply that renders without the cluster (helm
+  # template, a GitOps sync) or a rollback is not checked: there, an account
+  # opened during the roll can be opened twice.
   databases: 1
   # How often its writer re-reads its record, at low priority (step 3b,
   # integrity at rest): every row and digest checked, the journal's chain

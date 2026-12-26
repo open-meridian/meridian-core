@@ -120,6 +120,8 @@ spec:
 {{ include "meridian-runtime.memberBudget" (dict "top" $ "component" "bor" "values" $.Values.bor) }}
 {{- /* Never lowered in ha, nor with several databases. */}}
 {{- include "meridian-runtime.storeCountsNotLowered" (dict "top" $ "component" "bor" "values" .Values.bor) }}
+{{- /* Nor a database added while any of it runs one partition. */}}
+{{- include "meridian-runtime.bookDatabaseNotAddedEarly" $ }}
 {{- /* Each writer group past the first (step 3d): its own writer
        Deployment, Lease and standby, `bor.writerGroups` in all. */}}
 {{ include "meridian-runtime.writerGroupDeployments" (dict "top" $ "component" "bor" "values" .Values.bor "rendered" (include "meridian-runtime.bor.deployment" .)) }}

@@ -682,6 +682,71 @@ a dict: top, component, values.
 {{- end -}}
 
 {{/*
+The book's pods that still run one partition, as a JSON list of names: its
+running Deployment where it says so, and each pod of its writers, groups and
+readers, one terminating included, since it writes until it exits though the
+Deployment no longer counts it. A pod that says no count runs one; one that
+has ended (Succeeded, Failed) writes nothing. Takes a dict: instance;
+deployment and pods, each as `lookup` answers it, empty where nothing can
+be read.
+*/}}
+{{- define "meridian-runtime.bookOnOnePartition" -}}
+{{- $found := list -}}
+{{- $pods := list -}}
+{{- with .deployment -}}
+{{- $pods = append $pods (dict "name" (printf "Deployment %s" .metadata.name) "spec" .spec.template.spec) -}}
+{{- end -}}
+{{- range (dig "items" (list) (.pods | default dict)) -}}
+{{- $labels := .metadata.labels | default dict -}}
+{{- $ours := and (eq (index $labels "app.kubernetes.io/instance" | default "") $.instance) (regexMatch "^bor(-group-[0-9]+|-reader)?$" (index $labels "meridian.dev/component" | default "")) -}}
+{{- if and $ours (not (has (dig "status" "phase" "" .) (list "Succeeded" "Failed"))) -}}
+{{- $pods = append $pods (dict "name" (printf "pod %s" .metadata.name) "spec" .spec) -}}
+{{- end -}}
+{{- end -}}
+{{- range $pod := $pods -}}
+{{- $partitions := 1 -}}
+{{- range $pod.spec.containers -}}
+{{- range (.env | default list) -}}
+{{- if eq .name "MERIDIAN_BOR_PARTITIONS" -}}{{- $partitions = int .value -}}{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if eq $partitions 1 -}}{{- $found = append $found $pod.name -}}{{- end -}}
+{{- end -}}
+{{- toJson $found -}}
+{{- end -}}
+
+{{/*
+Refuses a database added to the book while any of it still runs one
+partition: that writer opens a new account in P0 while a member of the new
+database places it by its key, and the account has two books. Takes a dict:
+running and asked, the book's databases; instance, deployment and pods
+(bookOnOnePartition).
+*/}}
+{{- /* INTERIM(v32): a book leaving one partition while a database is added can open one account in two partitions where the chart's refusal read no cluster, or the old writer's node was frozen; ended by PR 2's shape change (rows part 7) */}}
+{{- define "meridian-runtime.databaseNotAddedOnOnePartition" -}}
+{{- if gt (int .asked) (int .running) -}}
+{{- with (include "meridian-runtime.bookOnOnePartition" . | fromJsonArray) -}}
+{{- fail (printf "bor.databases is %d, but this deployment's book runs on %d and still runs one partition (%s). A database added now could open one account in two partitions. Raise bor.partitions with bor.databases at %d, wait for that roll to end and its old pods to go, then set bor.databases to %d. Nothing was changed." (int $.asked) (int $.running) (join ", " .) (int $.running) (int $.asked)) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+databaseNotAddedOnOnePartition of what the book runs now and what this
+render asks, its pods listed only where a database is added. Read with the
+login that installs, as every lookup here. Takes the chart's top.
+*/}}
+{{- define "meridian-runtime.bookDatabaseNotAddedEarly" -}}
+{{- $running := (include "meridian-runtime.runningCounts" (dict "top" . "component" "bor") | fromJson).databases | int -}}
+{{- $asked := int (include "meridian-runtime.storeDatabases" (dict "top" . "component" "bor" "values" .Values.bor)) -}}
+{{- if gt $asked $running -}}
+{{- $deployment := lookup "apps/v1" "Deployment" .Release.Namespace (printf "%s-bor" (include "meridian-runtime.fullname" .)) -}}
+{{- $pods := lookup "v1" "Pod" .Release.Namespace "" -}}
+{{- include "meridian-runtime.databaseNotAddedOnOnePartition" (dict "running" $running "asked" $asked "instance" .Release.Name "deployment" $deployment "pods" $pods) -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 Each writer group past the first of a store (step 3d): group 0's writer
 Deployment as `rendered`, made again as `<release>-<store>-group-<g>` --
 its name, its component label (so its writer and its standby repel each
