@@ -1994,7 +1994,11 @@ pub(crate) mod tests {
             asking.lock().unwrap().push((request, meta.shard_epoch));
             Ok((
                 "meridian.v1.TakeShardReply".into(),
-                meridian_domain::v1::TakeShardReply { epoch: 7 }.encode_to_vec(),
+                meridian_domain::v1::TakeShardReply {
+                    epoch: 7,
+                    generation: 0,
+                }
+                .encode_to_vec(),
             ))
         });
         let seen = Arc::new(Mutex::new(None));
@@ -2099,7 +2103,11 @@ pub(crate) mod tests {
                 .map_err(|refused| format!("fenced: {refused:?}"))?;
             Ok((
                 "meridian.v1.TakeShardReply".into(),
-                meridian_domain::v1::TakeShardReply { epoch }.encode_to_vec(),
+                meridian_domain::v1::TakeShardReply {
+                    epoch,
+                    generation: 0,
+                }
+                .encode_to_vec(),
             ))
         });
         bus

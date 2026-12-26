@@ -65,6 +65,9 @@ const HOLD_WANTS_FOR: std::time::Duration =
 /// against its Lease.
 const HELD_AT_THE_BROKER_WITHIN: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// How often a serving looks whether its owner map was read.
+const OWNER_MAP_LOOKED_AT_EVERY: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// One pod of several (step 3d; the resilience spec's section 7): nothing
 /// is served -- no plugin surface, no front door, nothing on the bus --
 /// until a shard's Lease is this pod's. A standby waits here, and its
@@ -283,7 +286,17 @@ pub async fn serve<L: Leases + 'static>(
         tracing::info!("live: the development endpoint is on");
     }
 
-    tracing::info!(instance_id, %listening, "the sidecar is serving");
+    // The owners of what its plugin's requests are for (M5 5.1): read on a
+    // timer for as long as this serving runs, and each request asked of its
+    // item's owner by it.
+    let owners = meridian_sidecar::owner_map::follow(&sidecar)?;
+    // Neither the surface nor the front door is bound before it is held
+    // (M5 7.1): a plugin that connects is one whose requests can be routed.
+    // A shard is taken by then and its Lease kept: given back, the pod that
+    // took it would wait for the same answer. The wait ends as serving does,
+    // told to stop or its shard lost.
+    let ready = tokio::sync::OnceCell::new();
+    let held = || ready.get_or_init(|| owner_map_held(owners.map()));
 
     // What it knows of its plugin, for the conductor and the dashboard
     // (W4.8): now, on each registration, and every 30s.
@@ -298,6 +311,7 @@ pub async fn serve<L: Leases + 'static>(
         let Some((at, verifier, tls)) = front else {
             return std::future::pending().await;
         };
+        held().await;
         let door = FrontDoor::new(door_sidecar, Arc::clone(verifier))?;
         let listener = tokio::net::TcpListener::bind(*at)
             .await
@@ -317,17 +331,22 @@ pub async fn serve<L: Leases + 'static>(
         "the plugin's share at its sidecar"
     );
     let share = Share::new(limits);
-    let surface = tonic::transport::Server::builder()
-        .add_service(Shared::new(
-            SidecarServiceServer::from_arc(Arc::clone(&sidecar)),
-            Arc::clone(&share),
-        ))
-        // The typed operations (spec/typed-sidecar-operations).
-        .add_service(Shared::new(
-            PluginOperationsServer::from_arc(sidecar),
-            share,
-        ))
-        .serve(listening);
+    let surface = async {
+        held().await;
+        tracing::info!(instance_id, %listening, "the sidecar is serving");
+        tonic::transport::Server::builder()
+            .add_service(Shared::new(
+                SidecarServiceServer::from_arc(Arc::clone(&sidecar)),
+                Arc::clone(&share),
+            ))
+            // The typed operations (spec/typed-sidecar-operations).
+            .add_service(Shared::new(
+                PluginOperationsServer::from_arc(sidecar),
+                share,
+            ))
+            .serve(listening)
+            .await
+    };
 
     // Whichever ended first.
     enum Woke {
@@ -399,6 +418,24 @@ pub async fn serve<L: Leases + 'static>(
             }
             Ok(Served::Stopped)
         }
+    }
+}
+
+/// Once `owners` was read whole. Said in the log where that takes longer than
+/// a conductor that serves does, and then every
+/// [`meridian_member::WAIT_SAY_EVERY`], as every waiting member says what it
+/// waits for. A map once held stays, whatever the conductor does after.
+async fn owner_map_held(owners: &meridian_bus::routing::OwnerMap) {
+    let mut say_at = meridian_clock::Deadline::after(meridian_member::WAIT_AGAIN_AFTER);
+    while owners.read_position().is_none() {
+        if say_at.left().is_zero() {
+            tracing::info!(
+                "waiting for the owner map: the conductor has not answered its read, and the \
+                 plugin's surface is not bound until it does"
+            );
+            say_at = meridian_clock::Deadline::after(meridian_member::WAIT_SAY_EVERY);
+        }
+        meridian_clock::wait(OWNER_MAP_LOOKED_AT_EVERY).await;
     }
 }
 

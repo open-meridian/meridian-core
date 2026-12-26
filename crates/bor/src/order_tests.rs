@@ -109,7 +109,7 @@ fn wired_with(store: MemoryStore) -> Wired {
                 }),
                 ..record(AssetClass::Debt, "CHF")
             }),
-            POOL => Some(InstrumentRecord {
+            pool if pool.starts_with(POOL) => Some(InstrumentRecord {
                 instrument_type: InstrumentType::MbsPool as i32,
                 mbs_pool: Some(MbsPool::default()),
                 ..record(AssetClass::Debt, "CHF")

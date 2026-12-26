@@ -79,6 +79,11 @@ struct Buses {
     made: Mutex<Vec<Arc<Bus>>>,
     /// Each take's holder and reason (`TakeoverReason`).
     takes: Arc<Mutex<Vec<(String, i32)>>>,
+    /// The making whose serving each ask for the owner map came on.
+    maps: Arc<Mutex<Vec<usize>>>,
+    /// Whether the conductor serves no owner map: none is there, or one of
+    /// the release before.
+    no_map: AtomicBool,
     /// The next this many makings never end, as a broker that does not
     /// answer.
     hang: AtomicU32,
@@ -126,14 +131,34 @@ fn make(buses: &Arc<Buses>) -> MakeBus {
                     "meridian.v1.TakeShardReply".into(),
                     meridian_domain::v1::TakeShardReply {
                         epoch: takes.len() as u64,
+                        generation: 0,
                     }
                     .encode_to_vec(),
                 ))
             });
+            let (maps, serving) = (Arc::clone(&buses.maps), buses.made.lock().unwrap().len());
+            if !buses.no_map.load(SeqCst) {
+                answers_the_map(&bus, move || maps.lock().unwrap().push(serving));
+            }
             buses.made.lock().unwrap().push(Arc::clone(&bus));
             Ok(bus)
         })
     })
+}
+
+/// A conductor on `bus` that answers the owner map, each ask told to `asked`.
+fn answers_the_map(bus: &Bus, asked: impl Fn() + Send + Sync + 'static) {
+    use prost::Message as _;
+    bus.serve(meridian_bus::routing::READ_OWNER_MAP, move |_| {
+        asked();
+        let reply = meridian_domain::v1::ReadOwnerMapReply {
+            generation: 1,
+            map_position: 5,
+            ..Default::default()
+        };
+        let named = "meridian.v1.ReadOwnerMapReply".into();
+        Ok((named, reply.encode_to_vec()))
+    });
 }
 
 /// A data plugin's sidecar at `surface`, its front door at `door`.
@@ -255,6 +280,8 @@ fn a_shard_s_serving_ends_whole_and_the_next_serves_afresh() {
         assert!(first.publish(READ, "t", Vec::new(), None, None).is_ok());
         let mut connection = plugin(pod.surface).await;
         assert!(!closed(&mut connection).await);
+        let asked = |serving| pod.buses.maps.lock().unwrap().contains(&serving);
+        assert!(within!(5.0, asked(0)), "no owner map was asked for");
 
         // A store refuses a write as fenced: that serving ends.
         meridian_sidecar::shards::say_fenced("a test's refusal");
@@ -286,6 +313,7 @@ fn a_shard_s_serving_ends_whole_and_the_next_serves_afresh() {
             "the fence heard before ended the next serving"
         );
         assert!(!pod.ended.is_finished());
+        assert!(within!(5.0, asked(1)), "the next asked for no owner map");
         let second = pod.buses.made(1);
         assert!(second.publish(READ, "t", Vec::new(), None, None).is_ok());
 
@@ -311,6 +339,99 @@ fn a_shard_s_serving_ends_whole_and_the_next_serves_afresh() {
             "the pod served on with no surface"
         );
         drop(taken);
+    });
+}
+
+/// M5 5.1 and 7.1: beside a conductor that serves no owner map nothing is
+/// bound, the shard held meanwhile; once one answers the read, both are. One
+/// that stops answering afterwards changes nothing.
+#[test]
+fn nothing_is_bound_until_the_owner_map_is_held() {
+    local(async {
+        let buses = Arc::new(Buses::default());
+        buses.no_map.store(true, SeqCst);
+        let pod = pod(Arc::clone(&buses));
+        assert!(within!(10.0, buses.takes().len() == 1), "no take");
+        // Past its Lease's lapse and the first asks.
+        tokio::time::sleep(LASTS * 3).await;
+        assert!(!up(pod.surface).await && !up(pod.door).await);
+        assert_eq!(buses.takes().len(), 1, "its shard was given up");
+        assert!(!pod.ended.is_finished());
+
+        // A new conductor.
+        let bus = buses.made(0);
+        answers_the_map(&bus, || {});
+        assert!(within!(10.0, pod.serving().await), "never bound");
+        assert_eq!(buses.takes().len(), 1, "the same serving");
+        bus.serve(meridian_bus::routing::READ_OWNER_MAP, |_| {
+            Err("not answered".into())
+        });
+        tokio::time::sleep(LASTS * 2).await;
+        assert!(pod.serving().await, "a map once held is not waited for");
+    });
+}
+
+/// The lines a subscriber was given.
+#[derive(Clone, Default)]
+struct Lines(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Lines {
+    fn write(&mut self, said: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(said);
+        Ok(said.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// ... and says so in its log: once, not at every look.
+#[test]
+fn a_wait_for_the_owner_map_is_said_once_and_then_seldom() {
+    let lines = Lines::default();
+    let writer = lines.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .finish();
+    // A second one, alive throughout: with one alone, tracing keeps for a line
+    // the answer of the first thread to reach it, and a test beside this one,
+    // on a thread with none, answers that nobody listens.
+    let _beside = tracing::Dispatch::new(tracing_subscriber::fmt().finish());
+    let _said = tracing::subscriber::set_default(subscriber);
+    local(async {
+        let owners = meridian_bus::routing::OwnerMap::new();
+        let waited = meridian_member::WAIT_AGAIN_AFTER * 2;
+        let held = tokio::time::timeout(waited, owner_map_held(&owners)).await;
+        assert!(held.is_err(), "held with nothing read");
+    });
+    let said = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+    let times = said.matches("waiting for the owner map").count();
+    assert_eq!(times, 1, "{said}");
+}
+
+/// ... and a pod that waits for it stops when told to, and gives its shard up
+/// to another that took it.
+#[test]
+fn a_shard_lost_while_the_owner_map_is_waited_for_is_given_up() {
+    local(async {
+        let buses = Arc::new(Buses::default());
+        buses.no_map.store(true, SeqCst);
+        let pod = Arc::new(pod(Arc::clone(&buses)));
+        assert!(within!(10.0, buses.takes().len() == 1), "no take");
+        let b = pod.b_holds();
+        let first = buses.made(0);
+        assert!(
+            within!(
+                5.0,
+                first.publish(READ, "t", Vec::new(), None, None).is_err()
+            ),
+            "the lost serving still waits"
+        );
+        drop(b);
+        pod.held_by("").await;
+        assert!(within!(10.0, buses.takes().len() == 2), "no second take");
+        pod._stopper.send(true).unwrap();
+        assert!(within!(10.0, pod.ended.is_finished()), "it waits on");
     });
 }
 
@@ -395,3 +516,20 @@ fn a_broker_not_answering_never_ends_the_pod_and_a_bus_set_up_wrongly_does() {
 
 // Ruling 184 (B): a taker serves its share within 10 s, driven whole.
 mod takes;
+
+/// Each shard lost and taken again is served on a bus of its own: the last
+/// serving's is let go of, with the reader of its owner map, once it ended.
+#[test]
+fn a_shard_lost_leaves_nothing_of_its_servings_bus_behind() {
+    local(async {
+        let buses = Arc::new(Buses::default());
+        let pod = Arc::new(pod(Arc::clone(&buses)));
+        assert!(within!(20.0, pod.serving().await), "not serving");
+        let first = Arc::downgrade(&buses.made.lock().unwrap().remove(0));
+        assert!(first.strong_count() > 0, "gone while it is served");
+        let other = pod.b_holds();
+        assert!(within!(20.0, !pod.serving().await), "the shard not lost");
+        assert!(within!(10.0, first.strong_count() == 0), "the bus is held");
+        drop(other);
+    });
+}

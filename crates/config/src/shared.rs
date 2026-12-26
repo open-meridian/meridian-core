@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::store::*;
-use meridian_changes::owner_map::{Asked, Page, Position};
+use meridian_changes::owner_map::{After, Asked, Page};
 use meridian_domain::v1::DatasetEntitlement;
 use meridian_domain::v1::VenueCatalogue;
 use meridian_domain::v1::{
@@ -204,7 +204,7 @@ impl Store for Shared {
     fn owner_map(
         &self,
         whose: crate::owner_map::Whose<'_>,
-        after: Option<Position>,
+        after: Option<After>,
         within: Duration,
         asks: &dyn Fn(&Snapshot) -> std::result::Result<Asked, String>,
     ) -> std::result::Result<Page, String> {

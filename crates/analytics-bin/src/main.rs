@@ -100,6 +100,10 @@ fn run() -> Result<(), String> {
     meridian_member::serve_metrics();
     on_runtime(async move {
         let bus = bus_from_env(&instance_id).await?;
+        // Each request is asked of its item's owner, by the map the
+        // conductor answers; of `any` until it has answered once (M5 5.1).
+        let owners = meridian_member::owner_map::follow("analytics", &bus);
+        meridian_member::owner_map::route(&bus, Some(owners))?;
         // Its own hop's ages, to the monitor (W4.16; ruling 606).
         meridian_member::background(meridian_member::report_latency_forever(Arc::clone(&bus)));
         // The units' work queue on JetStream, where the broker keeps one

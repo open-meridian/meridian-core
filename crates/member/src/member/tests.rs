@@ -8,6 +8,7 @@ mod at_a_broker;
 mod ready;
 pub(super) use ready::{count, follow_as};
 mod refused;
+mod refused_past_the_queue;
 mod standing;
 mod taking;
 mod waited;
@@ -2733,7 +2734,7 @@ async fn a_writer_stepping_down_gives_its_own_lease_up_and_never_one_another_too
         Ok(Standing::Held)
     );
     let elector = tokio::sync::Mutex::new(elector);
-    let_go_stepping_down(&elector, "bor").await;
+    let_go_stepping_down(&ServingOn::default(), &elector, "bor").await;
     let left = api.held.lock().unwrap().clone().unwrap();
     assert_eq!(
         left.holder, "",
@@ -2753,7 +2754,7 @@ async fn a_writer_stepping_down_gives_its_own_lease_up_and_never_one_another_too
         current.resource_version = "9".into();
     }
     let elector = tokio::sync::Mutex::new(elector);
-    let_go_stepping_down(&elector, "bor").await;
+    let_go_stepping_down(&ServingOn::default(), &elector, "bor").await;
     assert_eq!(
         api.held.lock().unwrap().as_ref().unwrap().holder,
         "bor-c_1",
@@ -2776,7 +2777,12 @@ async fn a_writer_stepping_down_gives_its_own_lease_up_and_never_one_another_too
         Ok(Standing::Held)
     );
     let began = tokio::time::Instant::now();
-    let_go_stepping_down(&tokio::sync::Mutex::new(slowly), "bor").await;
+    let_go_stepping_down(
+        &ServingOn::default(),
+        &tokio::sync::Mutex::new(slowly),
+        "bor",
+    )
+    .await;
     assert!(
         began.elapsed() <= STEP_DOWN_RELEASE,
         "it waited {:?} to give the lease up",
@@ -3686,7 +3692,12 @@ async fn a_writer_stepping_down_whose_first_read_failed_gives_its_lease_up_withi
     let elector = holding_on(&api).await;
     api.reads_failing.store(1, Ordering::SeqCst);
     let began = tokio::time::Instant::now();
-    let_go_stepping_down(&tokio::sync::Mutex::new(elector), "bor").await;
+    let_go_stepping_down(
+        &ServingOn::default(),
+        &tokio::sync::Mutex::new(elector),
+        "bor",
+    )
+    .await;
     assert!(began.elapsed() <= STEP_DOWN_RELEASE);
     assert_eq!(
         api.holder(),
@@ -4594,17 +4605,17 @@ fn a_writer_with_no_lease_waits_in_place_for_its_seat_and_adopts_nothing() {
     );
 }
 
-/// DL 2026-12-21, condition 5 (the CTO's red 10): the conductor told the
-/// record and no floor does not start, by name; a store told none waits
-/// for the raise; told the floor, either raises.
+/// DL 2026-12-21, condition 5: the conductor told the record and no floor
+/// does not start, by name; a store waits; told the floor, either raises.
 #[test]
 fn the_conductor_told_the_record_and_no_floor_does_not_start() {
-    let said = crate::record::raises("conductor", false).expect_err("no floor");
+    use crate::record::{raises, Floor};
+    let said = raises("conductor", &Floor::NotTold).expect_err("no floor");
     assert!(
         said.contains("conductor") && said.contains("MERIDIAN_GENERATION_FLOOR_CONFIG_MAP"),
         "{said}"
     );
-    assert_eq!(crate::record::raises("conductor", true), Ok(true));
-    assert_eq!(crate::record::raises("bor", false), Ok(false));
-    assert_eq!(crate::record::raises("lake", true), Ok(true));
+    assert_eq!(raises("conductor", &Floor::Kept("a".into())), Ok(true));
+    assert_eq!(raises("bor", &Floor::NotTold), Ok(false));
+    assert_eq!(raises("lake", &Floor::Kept("a".into())), Ok(true));
 }

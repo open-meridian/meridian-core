@@ -6,6 +6,7 @@ fn entry(store: &str, item: &str, segment: &str, generation: u32, epoch: u64) ->
         store: store.into(),
         item: item.into(),
         owner_segment: segment.into(),
+        read_segment: segment.replacen('g', "r", 1),
         generation,
         epoch,
         map_position: 7,
@@ -106,7 +107,7 @@ fn an_owner_segment_is_a_to_z_0_to_9_and_dash_at_most_32_and_a_sender_one_token(
 fn the_map_is_corrected_only_upward_by_token() {
     let map = OwnerMap::new();
     map.seed(&[entry("bor", "P3", "g1", 1, 4)], 7);
-    assert_eq!(map.position(), 7);
+    assert_eq!(map.read_position(), None, "a seed is no listing");
     // Lower and equal change nothing.
     assert_eq!(
         map.correct("bor", "P3", "g2", Token::new(1, 3), 9),
@@ -131,7 +132,7 @@ fn the_map_is_corrected_only_upward_by_token() {
         (owner.segment.as_str(), owner.token),
         ("g0", Token::new(2, 1))
     );
-    assert_eq!(map.position(), 11);
+    assert_eq!(map.read_position(), None, "nor is a correction");
     // A segment that could not stand is never taken.
     assert_eq!(
         map.correct("bor", "P3", "G9", Token::new(9, 9), 12),
@@ -206,6 +207,55 @@ fn a_one_item_request_is_addressed_to_its_owner_with_its_token_and_a_miss_to_any
     // A row answered by any member: `any` whatever the map holds.
     let none = row_of("platform.book.command.accept-execution");
     assert_eq!(address(&map, &none, "ACC-1", true), Address::any());
+}
+
+/// The read segment is the entry's own words, never made of the owner
+/// segment; and where it names none that can stand, the owner segment is
+/// addressed (M5 5.1).
+#[test]
+fn a_read_is_addressed_by_its_entrys_read_segment_and_without_one_by_its_owner() {
+    let map = OwnerMap::new();
+    let named = |item: &str, segment: &str, epoch, read: &str| OwnerMapEntry {
+        read_segment: read.into(),
+        ..entry("lake", item, segment, 1, epoch)
+    };
+    let every = row_of("platform.lake.query.list-prices");
+    let read = Row {
+        key: Key::Control,
+        ..every
+    };
+    let write = Row {
+        answerer: Answerer::Writer,
+        ..read
+    };
+    let to = |row: &Row| address(&map, row, "control", false).owner;
+    for (epoch, said, addressed) in [
+        (3, "readers-7", "readers-7"),
+        (4, "", "g1"),
+        (5, "R.1", "g1"),
+    ] {
+        map.seed(&[named("control", "g1", epoch, said)], 7);
+        assert_eq!(to(&read), addressed, "{said:?}");
+        assert_eq!(to(&write), "g1");
+    }
+    // A refusal's facts name no read segment: the writer serves reads too.
+    map.seed(&[named("control", "g1", 6, "readers-7")], 7);
+    map.correct("lake", "control", "g2", Token::new(1, 7), 9);
+    assert_eq!(to(&read), "g2");
+    // Over every owner, a group's is the one any entry of it names, whichever
+    // the map holds first: two entries, each in turn the one that names it.
+    // The map may be laid out anew by the first rounds, never by the last.
+    for epoch in 1..=6 {
+        let mut said = ["", "readers-7"];
+        said.rotate_left(epoch as usize % 2);
+        let group = [("a-0", said[0]), ("a-1", said[1])];
+        map.seed(&group.map(|(item, read)| named(item, "g1", epoch, read)), 7);
+        let sent: Vec<String> = every_owner(&map, &every)
+            .into_iter()
+            .map(|address| address.owner)
+            .collect();
+        assert_eq!(sent, ["readers-7", "g2"], "round {epoch}, {said:?}");
+    }
 }
 
 #[test]
@@ -366,13 +416,39 @@ fn a_lower_named_token_changes_nothing_and_the_maps_own_owner_is_asked_once() {
         false,
         &sent,
     );
-    assert_eq!(
-        next,
-        Next::Send(Address {
-            owner: "g2".into(),
-            routed: Some(Token::new(1, 9).routed("control")),
-        })
-    );
+    let held = || Address {
+        owner: "g2".into(),
+        routed: Some(Token::new(1, 9).routed("control")),
+    };
+    assert_eq!(next, Next::ReadFirst(held()), "a map never read");
+    // Read to 12 under generation 1: an answer from behind it is the one
+    // that needs no read. Another generation's position is not compared,
+    // and 0 is none said.
+    let read = |sequence, generation| ReadPosition {
+        sequence,
+        generation,
+    };
+    for (said, position, at, reads) in [
+        ((1, 5), 11, read(12, 1), false),
+        ((1, 5), 12, read(12, 1), true),
+        ((1, 5), 0, read(12, 1), true),
+        ((1, 5), 11, read(12, 2), true),
+        ((0, 0), 11, read(12, 1), true),
+    ] {
+        map.held.write().unwrap().read = Some(at);
+        let facts = OwnershipFacts {
+            map_position: position,
+            ..facts("g0", said.0, said.1)
+        };
+        let heard = Heard::Ownership(Some(facts));
+        let next = Retry::default().after(&heard, &map, &write, "control", false, &sent);
+        let expected = if reads {
+            Next::ReadFirst(held())
+        } else {
+            Next::Send(held())
+        };
+        assert_eq!(next, expected, "{said:?} at {position}, read to {at:?}");
+    }
     assert_eq!(map.item("lake", "control").unwrap().token, Token::new(1, 9));
     // An equal token naming another segment is followed: a reader naming
     // its writer.
@@ -455,6 +531,14 @@ fn fenced_is_known_in_one_place_by_its_value_or_its_prefix_and_not_the_owner_by_
     );
     assert!(is_ownership_refusal(&fenced));
     assert!(is_ownership_refusal("fenced: words alone"));
+    // Its writer told to stop, as a store says it (`Fenced::on_the_bus`).
+    let stopped = crate::refusal_status_retrying(
+        crate::RefusalStatus::Unavailable,
+        1,
+        "this writer was told to stop and commits nothing more; its group's writer that \
+         replaces it commits it: ask again",
+    );
+    assert!(is_ownership_refusal(&stopped));
     for other in [
         crate::refusal(RefusalReason::ShardFenced as i32, "fenced: a shard"),
         "fenced: this shard's epoch is no longer the instance's".to_string(),
@@ -467,6 +551,32 @@ fn fenced_is_known_in_one_place_by_its_value_or_its_prefix_and_not_the_owner_by_
     }
     // Contract 32's value, once a member sends it.
     assert!(is_ownership_refusal(&crate::refusal(59, "fenced")));
+}
+
+/// M5 5.4: a request nobody served its owner is told apart from a member's
+/// own UNAVAILABLE, and from one that tells of another request held out.
+#[test]
+fn a_request_held_out_is_known_by_its_own_words_and_no_members_refusal_is_one() {
+    let held = held_out("platform.lake.query.list-factors", "r0");
+    assert!(is_held_out("platform.lake.query.list-factors", &held));
+    assert!(!is_ownership_refusal(&held));
+    assert!(!is_held_out("platform.lake.query.list-datasets", &held));
+    let unavailable =
+        |words: &str| crate::refusal_status_retrying(crate::RefusalStatus::Unavailable, 1, words);
+    for other in [
+        unavailable("its database did not answer"),
+        unavailable(
+            "platform.lake.query.list-factors was not read: platform.instrument.command.resolve \
+             was held for g0, whom nobody served before its deadline",
+        ),
+        "platform.lake.query.list-factors was held for r0, whom nobody served before its deadline"
+            .to_string(),
+    ] {
+        assert!(
+            !is_held_out("platform.lake.query.list-factors", &other),
+            "{other}"
+        );
+    }
 }
 
 /// M5 5.3: a store reads the route of a request addressed to an owner value

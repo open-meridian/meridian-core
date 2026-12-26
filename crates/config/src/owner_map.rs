@@ -18,10 +18,11 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use meridian_bus::bus_tables::Request;
+use meridian_bus::routed::{component_stores, routed_stores};
 use meridian_bus::sender::{verified, Class, Verified};
-use meridian_bus::{refusal_status_retrying, refusal_with_status, Bus, RefusalStatus};
-use meridian_changes::owner_map::{self as record, Alone, Asked, NotRead, Page, BOOK, HEADROOM};
+use meridian_bus::{refusal_with_status, Bus, RefusalStatus};
+use meridian_changes::owner_map::request::{invalid, named, reply};
+use meridian_changes::owner_map::{self as record, Alone, Asked, BOOK, HEADROOM};
 use meridian_domain::v1::{
     OwnerMapChangedEvent, OwnerMapEntry, ReadOwnerMapReply, ReadOwnerMapRequest,
 };
@@ -32,7 +33,9 @@ use crate::store::{Snapshot, Store};
 mod whose;
 pub use whose::Whose;
 
-pub const READ_OWNER_MAP: &str = "platform.config.query.read-owner-map";
+pub(crate) use meridian_changes::owner_map::request::refused as unread;
+
+pub use meridian_bus::routing::READ_OWNER_MAP;
 
 /// The lake's store name.
 const LAKE: &str = "lake";
@@ -41,9 +44,6 @@ const LAKE: &str = "lake";
 /// its control partition, and the reserved dataset's ranges its kept state
 /// is in (M5 4.4). Neither names anyone's data.
 const EVERY_ASKERS: [&str; 2] = [meridian_changes::CONTROL, "kept-state"];
-
-/// How long an asker waits before it asks a silent record again.
-const ASK_AGAIN_SECONDS: u32 = 2;
 
 /// How long an answer waits for a connection of the pool's to be free and
 /// for its statements, together: for a lock, a slow read, a busy pool. Inside
@@ -74,16 +74,6 @@ struct Scope {
     accounts: Option<BTreeSet<String>>,
 }
 
-/// The stores a request is routed to by an item of theirs, of those `sent`
-/// admits.
-fn routed_stores(sent: impl Fn(&Request) -> bool) -> BTreeSet<&'static str> {
-    meridian_bus::bus_tables::REQUESTS
-        .iter()
-        .filter(|request| request.routing_key != "none" && sent(request))
-        .filter_map(|request| request.queue_group)
-        .collect()
-}
-
 /// What `sender` may see, as `configuration` holds it. One of the
 /// deployment's own components sees each store its request rows name, every
 /// dataset of the lake, and any account it looks up; the conductor itself,
@@ -97,14 +87,7 @@ fn scope(configuration: &Snapshot, sender: &Verified) -> Result<Scope, String> {
     let instance = match sender {
         Verified::Here => return Ok(of(routed_stores(|_| true))),
         Verified::Sender(sender) if sender.class == Class::Component => {
-            // `dashboard-1` is the dashboard's credential.
-            let component = sender
-                .name
-                .trim_end_matches(|c: char| c.is_ascii_digit())
-                .trim_end_matches('-');
-            return Ok(of(routed_stores(|request| {
-                request.sender.contains(&component)
-            })));
+            return Ok(of(component_stores(&sender.name)));
         }
         Verified::Sender(sender) => &sender.name,
         Verified::Unnamed => {
@@ -116,17 +99,8 @@ fn scope(configuration: &Snapshot, sender: &Verified) -> Result<Scope, String> {
             "{instance} is no plugin of this deployment"
         )));
     };
-    let grants = &meridian_grants::broker_tables::TOPICS;
     Ok(Scope {
-        stores: routed_stores(|request| {
-            grants.iter().any(|row| {
-                row.topic == request.topic
-                    && row
-                        .publisher
-                        .iter()
-                        .any(|who| *who == "sidecar" || roles.iter().any(|role| role == who))
-            })
-        }),
+        stores: meridian_grants::role_stores(roles),
         datasets: Some(datasets_of(configuration, instance)),
         accounts: Some(accounts_of(configuration, instance)),
     })
@@ -162,14 +136,6 @@ fn accounts_of(snapshot: &Snapshot, instance: &str) -> BTreeSet<String> {
 
 fn denied(words: impl std::fmt::Display) -> String {
     refusal_with_status(RefusalStatus::PermissionDenied, &[], words)
-}
-
-fn invalid(field: &str, words: &str) -> String {
-    refusal_with_status(RefusalStatus::InvalidArgument, &[field.to_string()], words)
-}
-
-fn silent(why: &str) -> String {
-    refusal_status_retrying(RefusalStatus::Unavailable, ASK_AGAIN_SECONDS, why)
 }
 
 /// `request` as the record is asked it, inside `scope`; refused where it
@@ -234,12 +200,16 @@ fn asked(
         datasets: datasets.map(|held| held.into_iter().collect()),
         alone,
         bytes_most: payload_most.saturating_sub(HEADROOM),
-        whole: true,
     })
 }
 
-/// The answer to `request` from `sender`, inside `payload_most` bytes.
-// INTERIM(v32): an asker can't read on at all until contract 32.1, so a listing is answered whole or refused by name; and a change of the asker's scope moves no position
+/// The answer to `request` from `sender`, inside `payload_most` bytes: what
+/// changed after the position it names, read on by the position, the
+/// generation and the cursor this one gives until an answer holds no entry.
+///
+/// A read answered whole for another generation, or for a position the
+/// record went back from, that stops inside its first change is complete to
+/// position 0, never to the one named.
 pub fn answered(
     store: &dyn Store,
     sender: &Verified,
@@ -254,28 +224,10 @@ pub fn answered(
         account: &request.account_id,
         item: &request.item,
     };
-    let Page {
-        entries,
-        position,
-        shapes,
-    } = store.owner_map(whose, None, ANSWERS_WITHIN, &|configuration| {
+    let page = store.owner_map(whose, named(request)?, ANSWERS_WITHIN, &|configuration| {
         asked(request, scope(configuration, sender)?, payload_most)
     })?;
-    Ok(ReadOwnerMapReply {
-        entries,
-        map_position: position.sequence,
-        shapes,
-    })
-}
-
-/// The refusal an asker is given where the map was not read.
-pub(crate) fn unread(why: NotRead) -> String {
-    match why {
-        NotRead::TooMany { .. } | NotRead::PastOne { .. } => {
-            refusal_with_status(RefusalStatus::FailedPrecondition, &[], why)
-        }
-        NotRead::Silent(_) | NotRead::NotRaised | NotRead::NotSeeded(_) => silent(&why.to_string()),
-    }
+    Ok(reply(page))
 }
 
 struct Serving {

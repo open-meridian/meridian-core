@@ -231,6 +231,41 @@ fn the_runtime_answers_a_launched_plugin_on_its_inboxes() {
     assert!(!written.contains("\"_INBOX.>\""), "{written}");
 }
 
+/// Every plugin role launched after install, entitled to no dataset, and a
+/// plugin of no role: none is rendered with an empty side, which the server
+/// would read as every subject.
+#[test]
+fn no_launched_plugin_is_rendered_with_a_side_granted_nothing() {
+    let contract = meridian_grants::Contract::embedded();
+    let launched: Vec<Launched> = contract
+        .roles()
+        .map(|role| Launched {
+            instance_id: format!("{role}-2"),
+            roles: vec![role.to_string()],
+            datasets: vec![],
+        })
+        .chain([Launched {
+            instance_id: "no-role-2".into(),
+            roles: vec![],
+            datasets: vec![],
+        }])
+        .collect();
+    let hashes = launched
+        .iter()
+        .map(|plugin| (plugin.instance_id.clone(), "$2b$12$abc".to_string()))
+        .collect::<BTreeMap<_, _>>();
+    let (written, left_out) = configuration("", contract, &[], &launched, &hashes).unwrap();
+    assert_eq!(left_out, Vec::<String>::new());
+    for plugin in &launched {
+        let line = written
+            .lines()
+            .find(|line| line.contains(&format!("user: {},", plugin.instance_id)))
+            .unwrap_or_else(|| panic!("{} is admitted", plugin.instance_id));
+        assert!(!line.contains("allow: []"), "{line}");
+        assert!(!line.contains("deny: [\">\"]"), "{line}");
+    }
+}
+
 /// A plugin launched after install is answered as a chart's is by each core
 /// credential serving a request it may send (v31a, item 2, as restated
 /// 2026-11-20): the dashboard's, which every sidecar files a ticket with,

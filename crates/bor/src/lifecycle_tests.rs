@@ -1053,3 +1053,41 @@ async fn a_proposed_tba_allocation_is_told_it_is_only_reported() {
         .unwrap_or_default();
     assert_eq!(named, vec!["events[0].kind".to_string()], "{refused}");
 }
+
+/// T31's member (M5 11.3, P-d): a request names one account. One naming two
+/// is refused before anything is recorded, for either.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_proposing_for_two_accounts_is_refused_and_nothing_recorded() {
+    let (bus, store) = wired();
+    open(&bus).await;
+    let before = store.journal(ACC).unwrap().len();
+    let expiry = LifecycleEvent {
+        kind: LifecycleEventKind::Expiry as i32,
+        event_date: "2026-11-20".into(),
+        deliveries: vec![],
+        cash: None,
+        external_event_id: String::new(),
+        ..exercise()
+    };
+    let anothers = LifecycleEvent {
+        account_id: "ACC-2".into(),
+        ..expiry.clone()
+    };
+    let refused = send(
+        &bus,
+        PROPOSE_LIFECYCLE_EVENTS,
+        "meridian.v1.ProposeLifecycleEventsRequest",
+        &ProposeLifecycleEventsRequest {
+            events: vec![expiry, anothers],
+            idempotency_key: "propose-1".into(),
+        },
+        None,
+    )
+    .await
+    .unwrap_err();
+    let (status, fields, _) = meridian_bus::read_refusal_status(&refused).expect(&refused);
+    assert_eq!(status, meridian_bus::RefusalStatus::InvalidArgument);
+    assert_eq!(fields, vec!["events[].account_id".to_string()]);
+    assert_eq!(store.journal(ACC).unwrap().len(), before);
+    assert!(store.journal("ACC-2").unwrap_or_default().is_empty());
+}

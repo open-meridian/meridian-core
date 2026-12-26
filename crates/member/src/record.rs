@@ -23,6 +23,41 @@ pub const URL_VAR: &str = "MERIDIAN_CONTROL_DATABASE_URL";
 /// every seat holder with a lease, whose look raises through it (M2 6.4).
 pub const FLOOR_VAR: &str = "MERIDIAN_GENERATION_FLOOR_CONFIG_MAP";
 
+/// [`FLOOR_VAR`]'s value where a deployment keeps no generation floor: one
+/// with no Kubernetes API to keep it in, as a compose file's. Said, never
+/// left out: a setting left out is a mistake, and refused as one. A pod told
+/// it does not start ([`Floor::told`]).
+pub const NO_FLOOR: &str = "none";
+
+/// What a member is told of the generation floor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Floor {
+    /// Nothing: a store that waits for the conductor's raise.
+    NotTold,
+    /// This deployment keeps none ([`NO_FLOOR`]).
+    NotKept,
+    /// Its ConfigMap, by name.
+    Kept(String),
+}
+
+impl Floor {
+    /// `said`, [`FLOOR_VAR`]'s value. [`NO_FLOOR`] is refused `in_a_pod`:
+    /// there the floor can be kept, and a store's database can hold a
+    /// generation the control database lost (M2 10.3).
+    pub fn told(said: Option<String>, in_a_pod: bool) -> Result<Self, String> {
+        match said {
+            None => Ok(Self::NotTold),
+            Some(name) if name != NO_FLOOR => Ok(Self::Kept(name)),
+            Some(_) if in_a_pod => Err(format!(
+                "{FLOOR_VAR} is {NO_FLOOR:?} in a Kubernetes pod: only a deployment outside \
+                 Kubernetes keeps no generation floor; here it is the ConfigMap the chart makes \
+                 (M2 6.4)"
+            )),
+            Some(_) => Ok(Self::NotKept),
+        }
+    }
+}
+
 /// How a member opens a session on the record.
 pub type Open = dyn Fn() -> Result<postgres::Client, String> + Send + Sync;
 
@@ -30,6 +65,16 @@ pub type Open = dyn Fn() -> Result<postgres::Client, String> + Send + Sync;
 /// type: how a [`Seats`] opens its own, and what the lake's pin reads the
 /// record's rows on ([`Seats::session_by_type`]).
 pub type Opening = dyn Fn() -> Result<postgres::Client, Unread> + Send + Sync;
+
+/// How a process opens its sessions on the record at `url`: by a store's own
+/// database configuration, as its component's login.
+pub(crate) fn opening(url: &str) -> Result<Arc<Opening>, String> {
+    let config = meridian_changes::database_config(url)
+        .map_err(|failed| format!("the record's database URL: {failed}"))?;
+    let tls = meridian_changes::tls::database_tls()
+        .map_err(|failed| format!("the record's database TLS: {failed}"))?;
+    Ok(Arc::new(move || crate::floor::opened(&config, tls.clone())))
+}
 
 /// How a member holding no seat, a reader, reads the record at [`URL_VAR`]:
 /// as its component's own login, which may ([`Seats::from_env`]'s). Each
@@ -41,10 +86,10 @@ pub fn reading_from_env() -> Result<Option<Arc<Open>>, String> {
     let Some(url) = crate::var(URL_VAR) else {
         return Ok(None);
     };
-    let (config, tls) = reached(&url)?;
+    let open = opening(&url)?;
     let look = crate::floor::Look::waiting();
     Ok(Some(Arc::new(move || {
-        let mut client = crate::floor::opened(&config, tls.clone())?;
+        let mut client = open()?;
         look.on(&mut client)?;
         Ok(client)
     })))
@@ -56,16 +101,6 @@ pub async fn waited_for(read: impl Fn() -> Result<(), String>) {
     let pause = std::time::Duration::from_secs(1);
     let look = || std::future::ready(read());
     crate::until_it_succeeds("the ownership record's first read", pause, pause, look).await;
-}
-
-/// The record at `url`, as a store's own database is reached: its connect
-/// timeout, its login and its TLS.
-fn reached(url: &str) -> Result<(postgres::Config, meridian_changes::tls::DatabaseTls), String> {
-    let config = meridian_changes::database_config(url)
-        .map_err(|failed| format!("the record's database URL: {failed}"))?;
-    let tls = meridian_changes::tls::database_tls()
-        .map_err(|failed| format!("the record's database TLS: {failed}"))?;
-    Ok((config, tls))
 }
 
 /// A member's seat, and the record it takes it through. Every session its
@@ -109,7 +144,9 @@ impl Seats {
     /// new control timeline; told none, it waits for that raise and holds
     /// no API client ([`crate::floor::Look::waiting`]; DL 2026-12-21,
     /// condition 4). The conductor told the record and not the floor does
-    /// not start ([`raises`]).
+    /// not start ([`raises`]). Told that none is kept ([`NO_FLOOR`]), a
+    /// record holding no seat of this store is refused
+    /// ([`Self::seeded_where_no_floor_is_kept`]).
     pub fn from_env(
         component: &str,
         api_within: std::time::Duration,
@@ -120,30 +157,57 @@ impl Seats {
         if !meridian_changes::serving::SEAT_HOLDERS.contains(&component) {
             return Ok(None);
         }
-        let floor = crate::var(FLOOR_VAR);
-        let look = if raises(component, floor.is_some())? {
-            let floors = crate::floor::KubeFloors {
-                api: Arc::new(crate::lease::KubeLeases::in_cluster(api_within)?),
-                name: floor.unwrap_or_default(),
-                deployment: crate::var("MERIDIAN_DEPLOYMENT_ID").unwrap_or_default(),
-            };
-            crate::floor::Look::at(&url, floors, crate::member::member_name())?
-        } else {
-            crate::floor::Look::waiting()
+        let in_a_pod = crate::var("KUBERNETES_SERVICE_HOST").is_some();
+        let floor = Floor::told(crate::var(FLOOR_VAR), in_a_pod)?;
+        let raises = raises(component, &floor)?;
+        let kept = floor != Floor::NotKept;
+        let look = match floor {
+            Floor::Kept(name) => {
+                let floors = crate::floor::KubeFloors {
+                    api: Arc::new(crate::lease::KubeLeases::in_cluster(api_within)?),
+                    name,
+                    deployment: crate::var("MERIDIAN_DEPLOYMENT_ID").unwrap_or_default(),
+                };
+                crate::floor::Look::at(&url, floors, crate::member::member_name())?
+            }
+            Floor::NotKept if raises => crate::floor::Look::keeping_none(&url)?,
+            Floor::NotKept | Floor::NotTold => crate::floor::Look::waiting(),
         };
         let groups = meridian_changes::groups::Groups::from_env()?;
-        let (config, tls) = reached(&url)?;
-        Ok(Some(Self {
+        let open = opening(&url)?;
+        let seats = Self {
             seat: Seat {
                 store: component.to_string(),
                 writer_group: groups.mine(),
                 writer_groups: groups.count(),
             },
-            open: Arc::new(move || crate::floor::opened(&config, tls.clone())),
+            open,
             look: Arc::new(look),
             taken: Arc::default(),
             first: Arc::default(),
-        }))
+        };
+        if !kept {
+            seats.seeded_where_no_floor_is_kept()?;
+        }
+        Ok(Some(seats))
+    }
+
+    /// Refused where the record holds nothing of this seat's store: a local
+    /// database whose stores were made before the record was kept there.
+    /// Nothing seeds it while its stores run, so a take of the seat would
+    /// wait for ever. A record not read is no such database: the take waits
+    /// for it, as any does.
+    pub fn seeded_where_no_floor_is_kept(&self) -> Result<(), String> {
+        match self.newer() {
+            Ok(crate::member::Count::NoneYet) => Err(format!(
+                "the ownership record holds no seat of {0}: this database was made before the \
+                 record was kept here, or its stores were not migrated after the conductor. \
+                 Discard it with `docker compose down -v` and migrate again, the conductor \
+                 first; or, to keep it, migrate each store again in that order",
+                self.seat.store
+            )),
+            Ok(_) | Err(_) => Ok(()),
+        }
     }
 
     /// Whether this seat's look raises for a new control timeline (a member
@@ -348,19 +412,23 @@ fn named(client: &mut postgres::Client, component: &str, failed: String) -> Stri
 }
 
 /// Whether `component`, told the record, raises for a new control timeline:
-/// where it is told the floor (`floor`). A store told none waits for that
-/// raise (DL 2026-12-21, condition 4). The conductor told none does not
-/// start: it is the raiser in every profile (condition 5), and with none
-/// nobody would answer a new control timeline (M2 6.4).
-pub fn raises(component: &str, floor: bool) -> Result<bool, String> {
-    if !floor && component == "conductor" {
-        return Err(format!(
+/// where it is told a floor. A store told none waits for that raise (DL
+/// 2026-12-21, condition 4), and so does one told that none is kept. The
+/// conductor is the raiser in every profile (condition 5): told that none is
+/// kept it raises by the record alone ([`crate::floor::raise_by_the_record`]),
+/// and told nothing it does not start, since nobody would answer a new
+/// control timeline (M2 6.4).
+pub fn raises(component: &str, floor: &Floor) -> Result<bool, String> {
+    match floor {
+        Floor::Kept(_) => Ok(true),
+        Floor::NotKept => Ok(component == "conductor"),
+        Floor::NotTold if component != "conductor" => Ok(false),
+        Floor::NotTold => Err(format!(
             "the conductor takes its seat through the ownership record ({URL_VAR}) and is told \
              no generation floor ({FLOOR_VAR} unset): it raises for every new control timeline, \
              and with no floor nobody would answer one (M2 6.4)"
-        ));
+        )),
     }
-    Ok(floor)
 }
 
 /// Seed `component`'s seats in the record at [`URL_VAR`] from `epochs`,
@@ -770,3 +838,6 @@ pub fn seed_captured(
     );
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

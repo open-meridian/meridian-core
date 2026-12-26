@@ -1355,9 +1355,10 @@ fn numeric(value: &Option<meridian_pb::v1::Decimal>) -> Option<String> {
 /// the first's reply, another request or another actor refused; then the
 /// key's old forms; then under the (account, sender, message) the same
 /// request answered, another refused. An entry kept before its sender was
-/// (empty) is matched by the same request alone, until N+1 (3.8 step 6); for
-/// a caller of no sender it is in its own scope, so other bytes conflict
-/// (review F14). The book's own acts compare no actor.
+/// (empty) is matched by the same request until N+1 (3.8 step 6); by another
+/// it is the caller's where its cause names it, as the backfill will make it,
+/// or where the caller has no sender (review F14), and passed over else. The
+/// book's own acts compare no actor.
 fn repeated(
     tx: &mut Transaction<'_>,
     account_id: &str,
@@ -1397,7 +1398,7 @@ fn repeated_under(
     let rows = tx
         .query(
             &format!(
-                "SELECT reply, request, meta, sender FROM book_entry
+                "SELECT reply, request, meta, sender, cause FROM book_entry
                   WHERE account_id = $1 AND {column} = $2 AND sender IN ($3, '')
                   ORDER BY sender DESC"
             ),
@@ -1406,9 +1407,8 @@ fn repeated_under(
         .map_err(unavailable)?;
     for row in rows {
         let held: Vec<u8> = row.get(1);
-        let sender: String = row.get(3);
         if held != request {
-            if sender.is_empty() && !caller.sender.is_empty() {
+            if !caller.sender.is_empty() && !is_the_callers(row.get(3), row.get(4), caller) {
                 continue;
             }
             return Ok(Some(Err(if column == "message_id" {
@@ -1428,6 +1428,13 @@ fn repeated_under(
         return Ok(Some(Ok(Acted::Duplicate(row.get(0)))));
     }
     Ok(None)
+}
+
+/// Whether an entry read under the caller's sender or an empty one is the
+/// caller's: its sender kept, or, still empty, its cause naming the caller.
+fn is_the_callers(sender: &str, cause: &[u8], caller: &crate::store::Caller) -> bool {
+    let named = |cause| ChangeCause::decode(cause).is_ok_and(|c| c.instance_id == caller.sender);
+    !sender.is_empty() || named(cause)
 }
 
 /// A key's old form, kept before the cut-over by the same sender at the new
@@ -1453,13 +1460,8 @@ fn repeated_under_old_forms(
             )
             .map_err(unavailable)?;
         for row in rows {
-            let sender: String = row.get(2);
-            if sender.is_empty() {
-                let cause: Vec<u8> = row.get(3);
-                let named = ChangeCause::decode(cause.as_slice()).map(|cause| cause.instance_id);
-                if named.ok().as_deref() != Some(caller.sender.as_str()) {
-                    continue;
-                }
+            if !is_the_callers(row.get(2), row.get(3), caller) {
+                continue;
             }
             let held: Vec<u8> = row.get(1);
             if crate::execution_id::held_at_old_forms_level(&held) {
@@ -2932,10 +2934,8 @@ impl PostgresStore {
         // (M8 3.2, 3.9): the same command by the same actor under the same
         // (account, sender, key); else the same command under the same
         // (account, sender, message). Another command under either, or the
-        // same by another actor under the key, is refused. An entry kept
-        // before its sender was (the expand, 3.8 step 6) is matched by the
-        // same request alone. A batch's earlier command is seen: it is in
-        // this transaction.
+        // same by another actor under the key, is refused. A batch's earlier
+        // command is seen: it is in this transaction.
         if let Some(acted) = repeated(tx, account_id, caller, idempotency_key, message_id, request)?
         {
             return Ok(acted);

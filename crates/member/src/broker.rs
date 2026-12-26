@@ -31,6 +31,19 @@ fn own_inbox(user: &str) -> String {
     inbox::grant(user)
 }
 
+/// Whether a component's own credential has an inbox: where it serves or
+/// sends a request, or uses JetStream, whose answers land there. The broker's
+/// alone does none (P-1 amendment 2), so it hears nothing and nobody
+/// publishes into an inbox of its name.
+fn has_inbox(contract: &Contract, component: &str) -> bool {
+    contract.requests().any(|(asking, serving)| {
+        asking
+            .iter()
+            .chain(serving)
+            .any(|name| name.as_str() == component)
+    }) || !jetstream_subjects(&[component]).is_empty()
+}
+
 /// What a credential is, for the inboxes it answers on.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Answering {
@@ -56,7 +69,7 @@ enum Answering {
 ///   and subscribe alike, which would read every holder as answering every
 ///   other.
 /// - The runtime's credential answers every one of them already, so it gets
-///   every other credential's: the lake's writer also answers a write it
+///   every other credential's that has one: the lake's writer also answers a write it
 ///   took from the write-ahead stream on the inbox the write named (W10.4),
 ///   carried there by no request, and answers only an inbox of the instance
 ///   whose subject the write came on (`meridian_lake::write_ahead`).
@@ -124,7 +137,11 @@ pub fn answer_grants(contract: &Contract, instances: &[Instance], users: &mut [U
             }
         }
     }
-    let inboxes: Vec<String> = users.iter().map(|user| own_inbox(&user.user)).collect();
+    // None for a credential that hears no inbox ([`has_inbox`]).
+    let inboxes: Vec<Option<String>> = users
+        .iter()
+        .map(|user| Some(own_inbox(&user.user)).filter(|own| user.subscribe.contains(own)))
+        .collect();
     for (index, user) in users.iter_mut().enumerate() {
         let theirs = (0..inboxes.len()).filter(|&other| {
             other != index
@@ -135,9 +152,9 @@ pub fn answer_grants(contract: &Contract, instances: &[Instance], users: &mut [U
                 }
         });
         // Each inbox once; [`rendered`] sorts every allow list.
-        for other in theirs {
-            if !user.publish.contains(&inboxes[other]) {
-                user.publish.push(inboxes[other].clone());
+        for inbox in theirs.filter_map(|other| inboxes[other].as_ref()) {
+            if !user.publish.contains(inbox) {
+                user.publish.push(inbox.clone());
             }
         }
     }
@@ -471,8 +488,10 @@ pub fn users(contract: &Contract, instances: &[Instance]) -> Result<Vec<User>, S
         publish.extend(internal_published);
         subscribe.extend(internal_subscribed);
         publish.extend(jetstream_subjects(&[component]));
-        publish.push(own_inbox(component));
-        subscribe.push(own_inbox(component));
+        if has_inbox(contract, component) {
+            publish.push(own_inbox(component));
+            subscribe.push(own_inbox(component));
+        }
         users.push(User {
             user: component.to_string(),
             password: Password::Env(variable(component)),
@@ -589,8 +608,8 @@ pub fn rendered(header: &str, users: &[User]) -> String {
     for user in users {
         out.push_str(&format!("    # {}\n", user.note));
         out.push_str(&format!(
-            "    {{ user: {}, password: {}, permissions: {{ publish: {{ allow: {} }}, \
-             subscribe: {{ allow: {} }}, allow_responses: {{ max: 1, expires: \"{}s\" }} }} }}\n",
+            "    {{ user: {}, password: {}, permissions: {{ publish: {}, \
+             subscribe: {}, allow_responses: {{ max: 1, expires: \"{}s\" }} }} }}\n",
             user.user,
             match &user.password {
                 Password::Env(variable) => format!("${variable}"),
@@ -598,13 +617,23 @@ pub fn rendered(header: &str, users: &[User]) -> String {
                 // variable.
                 Password::Bcrypt(hash) => format!("\"{hash}\""),
             },
-            list(&user.publish),
-            list(&user.subscribe),
+            side(&user.publish),
+            side(&user.subscribe),
             tables::ANSWERED_WITHIN.as_secs(),
         ));
     }
     out.push_str("  ]\n}\n");
     out
+}
+
+/// One side of a user's permissions. Nothing granted is written as
+/// everything denied: the server reads an empty allow list as no limit at
+/// all, so `allow: []` would grant every subject.
+fn side(subjects: &[String]) -> String {
+    if subjects.is_empty() {
+        return "{ deny: [\">\"] }".to_string();
+    }
+    format!("{{ allow: {} }}", list(subjects))
 }
 
 /// A subject list, spelled as the broker's own examples do: sorted, each

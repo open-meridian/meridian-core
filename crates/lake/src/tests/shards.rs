@@ -46,7 +46,11 @@ fn book_group(bus: &Bus, group: u32) -> Arc<meridian_changes::shard_fence::Memor
         let epoch = raising.raise_to(&took.instance, took.shard, took.epoch);
         Ok((
             "meridian.v1.TakeShardReply".into(),
-            TakeShardReply { epoch }.encode_to_vec(),
+            TakeShardReply {
+                epoch,
+                generation: 0,
+            }
+            .encode_to_vec(),
         ))
     });
     fence
@@ -310,7 +314,11 @@ async fn a_take_is_answered_inside_the_sidecar_s_wait_however_slow_a_group_is() 
         std::thread::sleep(meridian_changes::shard_fence::ASK_EACH - Duration::from_millis(10));
         Ok((
             "meridian.v1.TakeShardReply".into(),
-            TakeShardReply { epoch: 0 }.encode_to_vec(),
+            TakeShardReply {
+                epoch: 0,
+                generation: 0,
+            }
+            .encode_to_vec(),
         ))
     });
     let answered = bus

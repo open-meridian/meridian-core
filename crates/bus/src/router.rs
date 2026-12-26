@@ -377,6 +377,10 @@ pub struct Bus {
     /// The owner map it routes by, and how a request's items are read
     /// ([`Bus::route_by`]); unset, every request is addressed `any`.
     asking: std::sync::OnceLock<asking::Asking>,
+
+    /// Each owner value this member answers, and the topics it answers it on
+    /// ([`Bus::serve_owner`]): a topic served later is offered to it too.
+    owners: RwLock<Vec<(String, Serves)>>,
 }
 
 /// A bus's own gate on what it sends: `Err(why)` holds a topic back.
@@ -504,6 +508,7 @@ impl Bus {
             shard: Arc::default(),
             gate: Arc::default(),
             asking: std::sync::OnceLock::new(),
+            owners: RwLock::default(),
         }
     }
 
@@ -693,10 +698,7 @@ impl Bus {
         let handler = self.held_to_read_after(topic, Arc::new(handler));
         let handler = self.routed(topic, handler);
         let handler = self.refused_once_fenced(topic, handler);
-        self.handlers
-            .write()
-            .expect("handler lock poisoned")
-            .insert(topic.to_string(), Arc::clone(&handler));
+        self.register(topic, &handler);
 
         // And offered to other processes, where the backend has somewhere to
         // offer it, every copy of this component one group (contract v25),
@@ -1035,10 +1037,7 @@ impl Bus {
             return;
         }
         let handler = self.held_to_read_after(topic, Arc::new(handler));
-        self.handlers
-            .write()
-            .expect("handler lock poisoned")
-            .insert(topic.to_string(), Arc::clone(&handler));
+        self.register(topic, &handler);
 
         self.backend_for(topic)
             .serve_delivered(topic, &self.instance_id, handler, delivered);
@@ -2009,6 +2008,7 @@ mod tests {
             shard: Arc::default(),
             gate: Arc::default(),
             asking: std::sync::OnceLock::new(),
+            owners: RwLock::default(),
         };
 
         let mut on_reference = reference_backend.subscribe("platform.reference.**");

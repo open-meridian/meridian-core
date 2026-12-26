@@ -3065,7 +3065,9 @@
         "ReadOwnerMapReply"
       ],
       "publisher": [
-        "sidecar"
+        "sidecar",
+        "dashboard",
+        "analytics"
       ],
       "publisher_scoped": false,
       "queue_group": "conductor",

@@ -25808,6 +25808,11 @@ pub struct ShardTookOver {
     /// By the lake's clock, at the raise's commit.
     #[prost(int64, tag = "7")]
     pub took_over_at_ns: i64,
+    /// The generation the epoch was raised under: the token is the generation,
+    /// then the epoch, two fields and never packed. 0 where the generation isn't
+    /// said; a reader then keeps to the epoch alone.
+    #[prost(uint32, tag = "8")]
+    pub generation: u32,
 }
 /// A sidecar that took a shard's Lease asks the lake to raise the shard's
 /// epoch before it serves (W8.3; step 3d, checkpoint 5, item 32; the act and
@@ -25849,6 +25854,10 @@ pub struct TakeShardReply {
     /// The shard's new epoch, raised in every writer group. Never zero.
     #[prost(uint64, tag = "1")]
     pub epoch: u64,
+    /// The generation the epoch was raised under. 0 where the generation isn't
+    /// said; a reader then keeps to the epoch alone.
+    #[prost(uint32, tag = "2")]
+    pub generation: u32,
 }
 /// A store's record found changed where it rests (W6.39, plan 5j; the record
 /// approved by 1057): its own record in the store's control partition, a
@@ -26039,6 +26048,18 @@ pub struct ReadOwnerMapRequest {
     /// the partition that holds it.
     #[prost(string, tag = "4")]
     pub account_id: ::prost::alloc::string::String,
+    /// The generation `after_map_position` was read under: the reply's
+    /// `generation` that gave it. Compared for equality, never order: one that
+    /// differs from the record's, or 0, is answered whole, from the first entry.
+    #[prost(uint32, tag = "5")]
+    pub after_generation: u32,
+    /// `next_cursor` of the answer before; empty for none. Opaque: names the
+    /// last entry told of the next position told to this asker, never a count.
+    /// Good only with the position and generation of the answer that gave it:
+    /// under another generation the read is answered whole; with another
+    /// position it is refused.
+    #[prost(string, tag = "6")]
+    pub cursor: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ReadOwnerMapReply {
@@ -26047,9 +26068,24 @@ pub struct ReadOwnerMapReply {
     /// The ownership record's change sequence the reply was read at.
     #[prost(uint64, tag = "2")]
     pub map_position: u64,
-    /// Each store's shape number the reply was read under.
+    /// Each store's shape number the reply was read under. On an answer to an
+    /// asker already at the record's newest position and generation, `shapes` is
+    /// empty and means unchanged: a shape change moves the position. Every other
+    /// answer carries them, one that stops inside a position included.
     #[prost(message, repeated, tag = "3")]
     pub shapes: ::prost::alloc::vec::Vec<StoreShape>,
+    /// The generation `map_position` was read under, set on every answer, one
+    /// with no entry too. An asker holding another replaces its map with the
+    /// answer, never merges the two. 0 where the generation isn't said.
+    #[prost(uint32, tag = "4")]
+    pub generation: u32,
+    /// On an answer that stops inside a position, `map_position` is the newest
+    /// position told whole, and `next_cursor` names the last entry told of the
+    /// next. Where not even the first position fits, `map_position` is the
+    /// request's own `after_map_position`. An empty `next_cursor` means the
+    /// answer stops at the end of a position.
+    #[prost(string, tag = "5")]
+    pub next_cursor: ::prost::alloc::string::String,
 }
 /// A store and the shape number its owner map was read under.
 #[derive(Clone, PartialEq, ::prost::Message)]

@@ -33,8 +33,10 @@
 //!
 //! What is left, stated and not closed here:
 //!
-//! - a refusal the library dropped from that queue is not counted (as
-//!   before this: an undercount);
+//! - a refusal the library dropped from that queue is not counted. Judged
+//!   of one subject, the broker is asked of that subject alone once the
+//!   queue may have been full ([`Refused::unsure`]); judged of all of a
+//!   member's, it is an undercount, and any one refusal counted refuses it;
 //! - a refusal read only after the next connection was made is counted on
 //!   that one, until the `Disconnected` or `Connected` behind it in the
 //!   queue is read, which restarts the count; with both of those dropped it
@@ -46,7 +48,7 @@
 //!   asks for again on that connection is judged by what is said of it,
 //!   not of the one before (the third review of C1 part 3, F11).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -59,6 +61,33 @@ pub(super) struct Refused {
     statistics: OnceLock<Arc<async_nats::Statistics>>,
     /// The connection counted on, and the refusals said on it.
     counted: Mutex<Counted>,
+    /// What tells whether the library's queue of events may have been full.
+    queue: Mutex<Queue>,
+}
+
+/// The events the library's queue holds before it drops one (async-nats
+/// 0.47, `connect_with_options`: `mpsc::channel(128)`).
+const EVENTS_QUEUED: u64 = 128;
+
+/// The owner value a topic's subscription is asked of alone at
+/// ([`Refused::unsure`]): no request is addressed to it, so nothing meant
+/// for a member is taken by asking, and every grant of a request row's
+/// subscription holds any owner value (M5 4.2).
+const ALONE: &str = "alone";
+
+/// The events read on one connection. One dropped found
+/// [`EVENTS_QUEUED`] before it in the queue, and each of those is read
+/// after it: fewer read since a subject was asked of, and none said of it
+/// was dropped.
+#[derive(Default)]
+struct Queue {
+    connection: u64,
+    events: u64,
+    /// The events read as each subject was last asked of alone; none for
+    /// one not asked of on this connection.
+    asked: HashMap<String, u64>,
+    /// The request topics served here, on whichever connection.
+    served: HashSet<String>,
 }
 
 /// The refusals said on one connection: the subject each named, or none
@@ -102,7 +131,6 @@ impl Refused {
     /// A server refused a publish to `subject`, where it named one: counted
     /// on the connection now. Whether it is the first of that subject said
     /// on this connection, which is when our own line says it.
-    // INTERIM(v33): a refusal the client library drops from its queue of 128 events is not counted, so a writer whose `read-changes` refusal was dropped keeps its Lease refused; not reached while a writer serves each topic's `any` form only (about 77 requests at the most); ends before owner forms are served, by asking the broker of that one subscription or reading a full queue as no verdict
     pub(super) fn published(&self, subject: Option<String>) -> bool {
         let now = self.connection();
         let mut counted = self.counted();
@@ -142,6 +170,48 @@ impl Refused {
             publishes,
             lost: false,
         }
+    }
+
+    /// The events' count, begun again where the connection is another.
+    /// `renewed` leaves it: events queued before the connection was made
+    /// took room from what was said on it.
+    fn queue(&self) -> std::sync::MutexGuard<'_, Queue> {
+        let now = self.connection();
+        let mut queue = self
+            .queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if queue.connection != now {
+            queue.connection = now;
+            queue.events = 0;
+            queue.asked.clear();
+        }
+        queue
+    }
+
+    /// Whether a refusal of `subject` may have been dropped on this
+    /// connection, none of it being counted, whether or not it was asked
+    /// of since: an asking begun elsewhere may not have been answered.
+    pub(super) fn may_have_dropped(&self, subject: &str) -> bool {
+        self.of_on(self.connection(), Some(subject)) == 0 && self.queue().events >= EVENTS_QUEUED
+    }
+
+    /// Whether a refusal of `subject` may have been dropped since it was
+    /// last asked of on this connection, none of it being counted: no
+    /// verdict, never read as held.
+    pub(super) fn unsure(&self, subject: &str) -> bool {
+        if self.of_on(self.connection(), Some(subject)) > 0 {
+            return false;
+        }
+        let queue = self.queue();
+        let since = queue.asked.get(subject).copied().unwrap_or(0);
+        queue.events - since >= EVENTS_QUEUED
+    }
+
+    /// `topic`'s requests are served here, so a refusal of it is this
+    /// member's to know.
+    pub(super) fn serves(&self, topic: &str) {
+        self.queue().served.insert(topic.to_string());
     }
 
     /// The library said the connection was lost, or made: whatever was
@@ -209,9 +279,13 @@ impl Refused {
     /// held once the subject is asked for again. No path holds two
     /// subscriptions to one subject on a connection (the fourth review, G6).
     pub(super) fn subscribed_again(&self, subject: &str) {
+        // What was said of its topic asked of alone goes with it.
+        let alone = subject
+            .rsplit_once(".*.")
+            .map(|(topic, _)| crate::routing::served_subject(topic, ALONE));
         self.counted()
             .subjects
-            .retain(|said| said.as_deref() != Some(subject));
+            .retain(|said| said.as_deref() != Some(subject) && (said.is_none() || *said != alone));
     }
 
     fn counted(&self) -> std::sync::MutexGuard<'_, Counted> {
@@ -288,6 +362,7 @@ impl Refused {
     /// a publish a server refused, on the connection now; the connection
     /// lost or made, whatever was counted before it let go.
     pub(super) fn heard(&self, event: &async_nats::Event) {
+        self.queue().events += 1;
         match event {
             async_nats::Event::ServerError(error) if refused_a_subscription(error) => {
                 self.said(subject_refused(&error.to_string()));
@@ -311,6 +386,41 @@ impl Refused {
 }
 
 impl super::NatsBackend {
+    /// What a server refused of `topic` now, for a look that waits for
+    /// nothing. Where a refusal of a topic served here may have been
+    /// dropped, the broker is asked of it alone, once until the queue may
+    /// have been full again; its answer is in a later look.
+    pub(super) fn refusals_of(&self, topic: &str) -> crate::backend::Refusals {
+        let subject = Self::subject(topic);
+        if self.refused.queue().served.contains(&subject) && self.refused.unsure(&subject) {
+            self.handle.spawn(Self::ask_alone(
+                self.client.clone(),
+                Arc::clone(&self.refused),
+                subject.clone(),
+            ));
+        }
+        self.refused.now(&subject)
+    }
+
+    /// Ask the broker whether it takes a subscription to `subject`: made
+    /// alone, and ended as it is sent. A refusal is counted as any is.
+    pub(super) async fn ask_alone(
+        client: async_nats::Client,
+        refused: Arc<Refused>,
+        subject: String,
+    ) {
+        let alone = crate::routing::served_subject(&subject, ALONE);
+        {
+            // Marked before it is sent: one asked for twice is harmless.
+            let mut queue = refused.queue();
+            let read = queue.events;
+            queue.asked.insert(subject, read);
+        }
+        if let Ok(asked) = client.subscribe(alone).await {
+            drop(asked);
+        }
+    }
+
     /// The connections it has made, by the client library's count, and the
     /// name of the server the last was made at.
     pub fn connection(&self) -> (u64, String) {
@@ -329,6 +439,41 @@ mod tests {
         let refused = Refused::default();
         refused.of(Arc::clone(&statistics));
         (refused, statistics)
+    }
+
+    /// As many events as the library's queue holds, none of them of the
+    /// subject: a refusal of it may have been dropped, until it is asked
+    /// of alone, and again once as many more are read. On the next
+    /// connection the count begins again, though its `Connected` is read
+    /// behind events of the one before.
+    #[test]
+    fn a_full_queue_is_no_verdict_until_the_subject_is_asked_of_alone() {
+        let (refused, statistics) = watched();
+        let topic = "platform.book.internal.read-changes";
+        let other = server_said("Permissions Violation for Subscription to \"a.b\"");
+        for _ in 1..EVENTS_QUEUED {
+            refused.heard(&other);
+        }
+        assert!(!refused.unsure(topic), "each was read");
+        refused.heard(&async_nats::Event::Connected);
+        assert!(refused.unsure(topic), "one behind them may be dropped");
+        let read = refused.queue().events;
+        refused.queue().asked.insert(topic.into(), read);
+        assert!(!refused.unsure(topic));
+        assert!(refused.may_have_dropped(topic), "its answer may be to come");
+        for _ in 0..EVENTS_QUEUED {
+            refused.heard(&other);
+        }
+        assert!(refused.unsure(topic), "the asking's own may be dropped");
+        // Refused, asked of alone: its topic's refusal, and gone with the
+        // subscription made again.
+        let alone = crate::routing::served_subject(topic, ALONE);
+        refused.said(Some(alone));
+        assert!(!refused.unsure(topic) && refused.judged(1, Some(topic)).is_err());
+        refused.subscribed_again(&crate::routing::served_subject(topic, "g0"));
+        assert!(refused.judged(1, Some(topic)).is_ok());
+        statistics.connects.fetch_add(1, Ordering::Relaxed);
+        assert!(!refused.unsure(topic) && !refused.may_have_dropped(topic));
     }
 
     #[test]

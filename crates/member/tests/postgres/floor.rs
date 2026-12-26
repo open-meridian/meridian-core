@@ -597,7 +597,7 @@ fn a_take_whose_statement_on_the_record_times_out_is_refused_naming_the_control_
 /// The record's answered identity set to `identity`, none where `None`: as
 /// a raise on another identity, or one made before the record kept it,
 /// leaves it.
-fn plant_named(url: &str, identity: Option<&str>) {
+pub(super) fn plant_named(url: &str, identity: Option<&str>) {
     postgres::Client::connect(url, postgres::NoTls)
         .unwrap()
         .execute(

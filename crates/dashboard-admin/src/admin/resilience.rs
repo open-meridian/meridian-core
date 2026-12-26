@@ -1057,6 +1057,7 @@ mod tests {
                 previous_holder: "pod-a".into(),
                 reason: TakeoverReason::LeaseLapsed as i32,
                 took_over_at_ns: 9,
+                generation: 0,
             })),
         };
         assert_eq!(

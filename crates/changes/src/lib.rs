@@ -1353,8 +1353,7 @@ pub fn passed_by(above: u64) -> String {
     format!("{FENCED}: another writer took it over at epoch {above}")
 }
 
-/// The words a commit is refused with once its writer was told to stop.
-pub const STOPPED: &str = "this writer was told to stop and commits nothing more";
+pub use meridian_bus::routing::STOPPED;
 
 impl Fenced {
     /// `mine` where no epoch refused the commit: its writer was told to

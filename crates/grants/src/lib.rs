@@ -15,5 +15,7 @@ pub mod contract;
 pub mod edge;
 pub mod grants;
 pub mod held;
+pub mod routed;
 
 pub use grants::{Contract, Grants};
+pub use routed::role_stores;

@@ -71,6 +71,7 @@ pub mod constants;
 pub mod inbox;
 pub mod owners;
 pub mod read_after;
+pub mod routed;
 pub mod routing;
 pub mod sender;
 pub mod topic;
