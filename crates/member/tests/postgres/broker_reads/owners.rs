@@ -2,8 +2,9 @@
 //! broker with the generated grants (M5 4.2, 5.5): the in-process backend
 //! drops the owner a request is addressed, so nothing less shows it.
 //!
-//! The stores are the lake's and the book's own, over memory, each serving
-//! as its binary does. The asker is the tests' credential.
+//! The store is the lake's own, over memory, serving as its binary does; the
+//! book's is shown the same way in its binary's crate
+//! (crates/bor-bin/tests/broker.rs). The asker is the tests' credential.
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -15,44 +16,8 @@ use meridian_bus::routing::ANY;
 use meridian_bus::{Backend as _, Bus, BusError, Envelope, MessageMeta, NatsBackend};
 use meridian_changes::groups::Groups;
 
-use super::runtime_bus;
-
-/// The change logs, which the test beside this one asks of its own servers:
-/// not served here, so none of its asks is answered by these stores.
-fn is_no_change_log(topic: &str) -> bool {
-    !topic.ends_with(".read-changes")
-}
-
-async fn asker() -> NatsBackend {
-    let url = std::env::var("MERIDIAN_TEST_BROKER_URL")
-        .expect("MERIDIAN_TEST_BROKER_URL is not set; run `make test-broker`.");
-    NatsBackend::connect(&url).await.unwrap()
-}
-
-/// The rows of `store` answered at `owner`: an answer or a refusal, not "no
-/// responders".
-async fn answered_at(asker: &NatsBackend, store: &str, owner: &str) -> BTreeSet<&'static str> {
-    let mut answered = BTreeSet::new();
-    for row in REQUESTS.iter().filter(|row| row.queue_group == Some(store)) {
-        let envelope = Envelope {
-            meta: Some(MessageMeta {
-                message_id: row.name.to_string(),
-                topic: row.topic.to_string(),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let asked = asker.request_to(row.topic, owner, envelope, Duration::from_secs(5));
-        match asked.await {
-            Err(BusError::NoHandler(_)) => {}
-            Ok(_) | Err(BusError::HandlerFailed { .. }) => {
-                answered.insert(row.topic);
-            }
-            Err(other) => panic!("{} at {owner}: {other:?}", row.topic),
-        }
-    }
-    answered
-}
+use super::as_the_runtime::{held, runtime_bus};
+use super::what_answers::{answered_at, asker, is_no_change_log};
 
 /// The lake's rows the contract gives to its readers.
 fn readers_rows() -> BTreeSet<&'static str> {
@@ -65,13 +30,6 @@ fn readers_rows() -> BTreeSet<&'static str> {
 
 fn lake_store() -> Arc<dyn meridian_lake::Store> {
     Arc::new(meridian_lake::MemoryStore::new())
-}
-
-/// Every subscription held by the broker, none refused by a grant.
-async fn held(bus: &Bus) {
-    bus.subscribed()
-        .await
-        .expect("the runtime's grants hold every subscription, each owner value's among them");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -136,28 +94,7 @@ async fn each_member_of_the_lake_answers_its_own_owner_values_and_no_others() {
     assert_eq!(answered_at(&asker, "lake", "g1").await, at_g1);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_books_writer_answers_at_its_groups_owner_value_every_row_it_serves() {
-    let asker = asker().await;
-    let book = Arc::new(runtime_bus("bor", "bor").await);
-    book.serve_only(is_no_change_log);
-    meridian_bor::service::serve(
-        Arc::clone(&book),
-        Arc::new(meridian_bor::MemoryStore::new()),
-        meridian_member::clock(),
-    );
-    book.serve_as_writer_of(0).unwrap();
-    held(&book).await;
-    let at_g0 = answered_at(&asker, "bor", "g0").await;
-    assert!(at_g0.contains("platform.book.command.record-order"));
-    assert_eq!(at_g0, answered_at(&asker, "bor", ANY).await);
-    for other in ["g1", "r0"] {
-        let answered = answered_at(&asker, "bor", other).await;
-        assert_eq!(answered, BTreeSet::new(), "at {other}");
-    }
-}
-
-/// A topic no component serves, so neither store above answers it.
+/// A topic no component serves, so the store above does not answer it.
 const WRITE: &str = "platform.stopping-test.command.record";
 
 /// A writer of group 1 in `component`, counting what it is asked and

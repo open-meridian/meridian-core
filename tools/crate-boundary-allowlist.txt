@@ -14,7 +14,6 @@ meridian-street-bin->meridian-street	The same composition root, for the street s
 meridian-bor-bin->meridian-bor	The same composition root, for the book of record: it opens the store and hands it to the service, and calls no store method itself but `rebuild`, the binary's own subcommand.
 meridian-conductor-bin->meridian-config	The composition root for the configuration store: the conductor's binary opens the database and hands it to the service that uses it, joined to the platform through an Upstream. It calls no store method itself.
 meridian-lake-bin->meridian-lake	The same composition root, for the lake (contract v18): it opens the store and hands it to the service, and calls no store method itself.
-meridian-member->meridian-bor	A test edge only: the broker's tests serve the book over memory, to show what it answers at its owner value.
 meridian-member->meridian-lake	A test edge only: the broker's tests grant the lake's topics, and the Postgres suites migrate and read its database.
 meridian-member->meridian-street	A test edge only: the Postgres suites start the street store before its database answers.
 meridian-conductor-bin->meridian-bor	A test edge only: the parity tests hold the book's routing against the bus's tables, the upgrade preflight's suite its migrations against its own list, and the wiring test reads its topic names.

@@ -2166,6 +2166,17 @@ test-broker: network runtime-image tests-image
 		     tail -40 .test-broker-reads.log >&2; exit 1; }
 	@grep -q 'the_book_and_the_conductor_read_other_stores_change_logs_as_themselves' .test-broker-reads.log \
 		|| { echo "test-broker FAILED: the change-log reads' test did not run (.test-broker-reads.log)" >&2; exit 1; }
+	@# What the book's process answers and asks at an owner value, in its
+	@# binary's crate, so the member's names no store of record.
+	@$(COMPOSE_TEST) run --rm -T tests \
+		run-tests -p meridian-bor-bin --test broker \
+		>.test-broker-owners.log 2>&1 \
+		|| { echo "test-broker FAILED: the store processes' owner values. The last 40 lines, and the whole of it in .test-broker-owners.log:" >&2; \
+		     tail -40 .test-broker-owners.log >&2; exit 1; }
+	@for ran in the_books_writer_answers_at_its_groups_owner_value_every_row_it_serves; do \
+		grep -q "$$ran" .test-broker-owners.log \
+			|| { echo "test-broker FAILED: $$ran did not run (.test-broker-owners.log)" >&2; exit 1; }; \
+	done
 	@# The seat's one property on the three-server cluster (DL 2026-12-23,
 	@# the roll across the grammar, third round): a writer one server
 	@# refuses and the next holds keeps its Lease, one every server refuses

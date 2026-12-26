@@ -48,9 +48,8 @@ tracing-subscriber.workspace = true
 [dev-dependencies]
 axum.workspace = true
 # The stores and the dashboard its Postgres suites migrate and read (tests/postgres),
-# and the lake and the book whose topics the broker's tests grant.
+# and the lake whose topics the broker's tests grant.
 meridian-lake = { path = "../lake" }
-meridian-bor = { path = "../bor" }
 meridian-street = { path = "../street" }
 meridian-config = { path = "../config" }
 meridian-dashboard-sign-in = { path = "../dashboard-sign-in" }

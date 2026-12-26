@@ -85,8 +85,8 @@ dev = ["meridian-domain"]
 kind = "library"
 deps = ["meridian-budget", "meridian-bus", "meridian-changes", "meridian-clock", "meridian-domain",
         "meridian-first-run", "meridian-grants", "meridian-telemetry"]
-dev = ["meridian-analytics", "meridian-bor", "meridian-changes", "meridian-config",
-       "meridian-dashboard-sign-in", "meridian-lake", "meridian-street"]
+dev = ["meridian-analytics", "meridian-changes", "meridian-config", "meridian-dashboard-sign-in",
+       "meridian-lake", "meridian-street"]
 
 # ── Component crates ───────────────────────────────────────────────────────
 [crates.meridian-bor]
