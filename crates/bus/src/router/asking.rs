@@ -62,6 +62,30 @@ struct Asked<'a> {
     row: &'a routing::Row,
     item: &'a str,
     account: bool,
+    /// Whether its asker named its owner ([`Bus::call_named`]): never sent
+    /// to `any`.
+    named: bool,
+}
+
+/// The item a request of `row` that names `items` is routed by, and whether
+/// it is an account: routed by the partition the map holds it in everywhere
+/// after (5.1). None for a row the asker splits or fans out, or one naming no
+/// item: `any`, the member's split and hand-on answering until the asker's
+/// split and assembly land.
+fn item_of(row: &routing::Row, items: &[String]) -> (String, bool) {
+    match (row.key, items.first()) {
+        (routing::Key::Control, _) | (routing::Key::AccountElseControl, None) => {
+            ("control".to_string(), false)
+        }
+        (routing::Key::Account | routing::Key::AccountElseControl, Some(account)) => {
+            (account.clone(), true)
+        }
+        // An item the request names: a partition, the sender's range.
+        (routing::Key::Field(_) | routing::Key::SenderInstance, Some(item)) => {
+            (item.clone(), false)
+        }
+        _ => (String::new(), false),
+    }
 }
 
 impl RoutedBy {
@@ -70,7 +94,9 @@ impl RoutedBy {
     /// [`looking_up`] gives of its `deadline`. One the record places
     /// nowhere, or whose lookup is not answered, goes to `any`.
     async fn address(&self, asked: &Asked<'_>, deadline: &Deadline) -> Address {
-        let &Asked { row, item, account } = asked;
+        let &Asked {
+            row, item, account, ..
+        } = asked;
         let map = self.map();
         if let RoutedBy::Reader(reader) = self {
             let owned = row.answerer != routing::Answerer::Any;
@@ -104,7 +130,9 @@ impl RoutedBy {
     /// partition. A re-route followed at an equal token (a reader naming its
     /// writer) keeps asking where it went.
     fn newer(&self, asked: &Asked<'_>, sent: &Address) -> Option<Address> {
-        let &Asked { row, item, account } = asked;
+        let &Asked {
+            row, item, account, ..
+        } = asked;
         let (by, owner) = self.map().owner(row.store, item, account)?;
         let newer = sent.routed.as_ref().is_none_or(|sent| {
             sent.item != by || owner.token > routing::Token::new(sent.generation, sent.epoch)
@@ -284,6 +312,85 @@ impl Bus {
         .await
     }
 
+    /// Ask `topic` of the owner `named` says, by its token: what one of a
+    /// store's writers asks another for, the ownership record read already.
+    /// From there it is [`Bus::ask_owner`]'s: the routed token stamped,
+    /// re-routed once on an ownership refusal, held while nobody serves the
+    /// owner asked, all inside `timeout` (M5 5.2 to 5.4). The map this bus
+    /// routes by learns what `named` says, and where it holds a newer owner
+    /// that one is asked first. Never sent to `any`, nor answered here.
+    pub async fn call_named(
+        &self,
+        topic: &str,
+        named: &routing::asked::OwnershipFacts,
+        payload_type: &str,
+        payload: Vec<u8>,
+        timeout: Option<Duration>,
+        stamp: &super::Stamp,
+    ) -> crate::Result<(String, Vec<u8>)> {
+        self.may_send(topic)?;
+        let segment = named.owner_segment.as_str();
+        let Some(row) = routing::row(topic).filter(|_| routing::is_owner(segment)) else {
+            return Err(BusError::NotPublishable(format!("{topic} to {segment:?}")));
+        };
+        let timeout = timeout.unwrap_or(self.default_timeout);
+        let deadline = Deadline::after(timeout);
+        let envelope = self.request_of(topic, payload_type, payload, None, timeout, stamp);
+        let (item, account) = item_of(&row, &routing::items_of(topic, &envelope));
+        let by = self
+            .asking
+            .get()
+            .map_or_else(|| Arc::new(OwnerMap::new()).into(), |to| to.by.clone());
+        let token = routing::Token::new(named.owner_generation, named.owner_epoch);
+        if account {
+            by.map().seed_account(row.store, &item, &named.item);
+        }
+        by.map()
+            .correct(row.store, &named.item, segment, token, named.map_position);
+        let asked = Asked {
+            row: &row,
+            item: &item,
+            account,
+            named: true,
+        };
+        let said = Address {
+            owner: segment.to_string(),
+            routed: (!token.is_none()).then(|| token.routed(&named.item)),
+        };
+        let sent = by.newer(&asked, &said).unwrap_or(said);
+        let backend = Arc::clone(self.backend_for(topic));
+        let answered = self
+            .asked_of(&backend, topic, envelope, &deadline, &by, &asked, sent)
+            .await?;
+        Ok((answered.payload_type, answered.payload))
+    }
+
+    /// The request of `topic` this bus sends, stamped, with when its asker
+    /// stops waiting for it.
+    pub(super) fn request_of(
+        &self,
+        topic: &str,
+        payload_type: &str,
+        payload: Vec<u8>,
+        correlation_id: Option<&str>,
+        timeout: Duration,
+        stamp: &super::Stamp,
+    ) -> Envelope {
+        let message_id = uuid::Uuid::new_v4().to_string();
+        let mut meta = self.meta(&message_id, topic, correlation_id, None, stamp);
+        // Contract 31, row 1: a request core sends carries when its caller
+        // stops waiting, beside its sending, unless its stamp carries one
+        // already. Nothing is refused on it in 31 (P31b-0, item 2).
+        if meta.deadline_ns == 0 {
+            meta.deadline_ns = super::deadline_after(meta.published_at_ns, timeout);
+        }
+        Envelope {
+            meta: Some(meta),
+            payload_type: payload_type.to_string(),
+            payload,
+        }
+    }
+
     /// A request nobody here serves, asked of whoever does: of `owner`
     /// itself where one is named, else by the map ([`Bus::ask_owner`]).
     pub(super) async fn ask_elsewhere(
@@ -363,28 +470,12 @@ impl Bus {
         // spent holding is (5.4, "the time left travels with each attempt").
         let deadline = Deadline::after(timeout);
         let items = (asking.items_of)(topic, &envelope);
-        // The item, and whether it is an account: routed by the partition
-        // the map holds it in everywhere after (5.1).
-        let (item, account) = match (row.key, items.first()) {
-            (routing::Key::Control, _) | (routing::Key::AccountElseControl, None) => {
-                ("control".to_string(), false)
-            }
-            (routing::Key::Account | routing::Key::AccountElseControl, Some(account)) => {
-                (account.clone(), true)
-            }
-            // An item the request names: a partition, the sender's range.
-            (routing::Key::Field(_) | routing::Key::SenderInstance, Some(item)) => {
-                (item.clone(), false)
-            }
-            // A row the asker splits or fans out, or names no item:
-            // `any`, the member's split and hand-on answering until the
-            // asker's split and assembly land.
-            _ => (String::new(), false),
-        };
+        let (item, account) = item_of(&row, &items);
         let asked = Asked {
             row: &row,
             item: &item,
             account,
+            named: false,
         };
         let sent = if item.is_empty() {
             Address::any()
@@ -408,7 +499,9 @@ impl Bus {
         asked: &Asked<'_>,
         mut sent: Address,
     ) -> crate::Result<Envelope> {
-        let &Asked { row, item, account } = asked;
+        let &Asked {
+            row, item, account, ..
+        } = asked;
         let map = by.map();
         let mut retry = Retry::default();
         // Whether it was held once: its owner is asked after at the first.
@@ -453,11 +546,13 @@ impl Bus {
                     if routing::hold_budget(deadline.left()).is_zero() {
                         return answered;
                     }
-                    sent = if read {
-                        by.address(asked, deadline).await
-                    } else {
-                        unread
+                    sent = match read {
+                        true => by.address(asked, deadline).await,
+                        false => unread.clone(),
                     };
+                    if asked.named && sent.owner == routing::ANY {
+                        sent = unread;
+                    }
                 }
                 // The second ownership refusal, as it came: "not the owner"
                 // and "fenced" each reach the plugin UNAVAILABLE, retry-after

@@ -971,6 +971,14 @@ pub trait Store: Send + Sync {
     /// its own: a default would answer for one that reads the record.
     fn answers_as_routed(&self, partition: &str) -> Result<()>;
 
+    /// The owner the ownership record names for `partition`, another
+    /// group's, for a request to be sent it: its group and its token.
+    /// `group`, which this member was refused `partition` for, with no
+    /// token, where no record is wired or it does not answer.
+    fn owner_named(&self, partition: &str, group: u32) -> meridian_pb::v1::OwnershipFacts {
+        meridian_changes::owning::facts(partition, None, None, Some(group))
+    }
+
     /// An account's move settled where it crossed databases (step 3d;
     /// section 6.4, "a move between databases copies the data"): once its
     /// open is journalled in the new partition's database, every other

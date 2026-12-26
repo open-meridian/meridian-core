@@ -56,6 +56,7 @@ impl Away {
             Arc::new(meridian_clock::SystemClock),
         ));
         bus.hand_writes_on(INTERNAL_COMMAND, group, is_command);
+        bus.serve_as_writer_of(group).unwrap();
         bus
     }
 

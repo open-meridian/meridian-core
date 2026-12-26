@@ -713,7 +713,6 @@ pub(super) fn swept_until_opened(h: &TwoDatabases, account: &str, to: &str) -> b
             &h.zero.0,
             h.zero.1.as_ref(),
             &databases,
-            &meridian_changes::moves::Settings::default(),
             meridian_clock::Clock::now_ns(&meridian_clock::SystemClock) + 1_000_000_000,
         );
         if opened_in(h, account, to) {

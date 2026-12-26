@@ -1208,20 +1208,9 @@ impl Bus {
             .get(&asking::served_here(topic, owner))
             .cloned();
 
-        let message_id = uuid::Uuid::new_v4().to_string();
         let timeout = timeout.unwrap_or(self.default_timeout);
-        let mut meta = self.meta(&message_id, topic, correlation_id, None, stamp);
-        // Contract 31, row 1: a request core sends carries when its caller
-        // stops waiting, beside its sending, unless its stamp carries one
-        // already. Nothing is refused on it in 31 (P31b-0, item 2).
-        if meta.deadline_ns == 0 {
-            meta.deadline_ns = deadline_after(meta.published_at_ns, timeout);
-        }
-        let envelope = Envelope {
-            meta: Some(meta),
-            payload_type: payload_type.to_string(),
-            payload,
-        };
+        let envelope =
+            self.request_of(topic, payload_type, payload, correlation_id, timeout, stamp);
 
         let topic_owned = topic.to_string();
 

@@ -622,6 +622,10 @@ impl Store for Spread {
         }
     }
 
+    fn owner_named(&self, partition: &str, group: u32) -> meridian_pb::v1::OwnershipFacts {
+        self.own().owner_named(partition, group)
+    }
+
     fn settle_move(&self, account_id: &str) -> Result<()> {
         if self.stores.len() == 1 {
             return Ok(());

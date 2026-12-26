@@ -236,7 +236,7 @@ pub fn rebalance(bus: &meridian_bus::Bus, store: &dyn Store, mover: &Mover) -> V
     // Each account's move closed and never opened, opened: a close older
     // than two switches' bound, so a move under way finishes its own.
     let before = mover.clock.now_ns() - 2 * mover.settings.switch.as_nanos() as i64;
-    crate::moves::finish_opens(bus, store, &mover.stores, &mover.settings, before);
+    crate::moves::finish_opens(bus, store, &mover.stores, before);
     ended
 }
 
@@ -254,7 +254,7 @@ pub fn sweep_one_group(bus: &meridian_bus::Bus, store: &dyn Store, mover: &Mover
         }
     }
     let before = mover.clock.now_ns() - 2 * mover.settings.switch.as_nanos() as i64;
-    crate::moves::finish_opens(bus, store, &mover.stores, &mover.settings, before);
+    crate::moves::finish_opens(bus, store, &mover.stores, before);
     finished
 }
 

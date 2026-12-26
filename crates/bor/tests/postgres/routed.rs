@@ -17,6 +17,7 @@ use meridian_bor::spread::Spread;
 use meridian_bor::store::StoreError;
 use meridian_bus::routing::asked::{self, Asked, OwnershipFacts};
 use meridian_bus::routing::{self, Heard, Next, OwnerMap, Retry, Token};
+use on_any::moved_at;
 
 /// `account` acted on by `book` as a command addressed `owner`, routed by
 /// `routed`, the token its asker's map holds for the partition it holds the
@@ -195,33 +196,6 @@ async fn a_command_routed_to_the_group_its_partition_left_names_the_target() {
     blocking(move || drop(h));
 }
 
-/// `account`'s move to `to`, answered by `h`'s member that `owner`
-/// addresses, as the bus would carry it.
-fn moved_at(
-    h: &TwoDatabases,
-    owner: &str,
-    account: &str,
-    to: &str,
-) -> Result<meridian_domain::v1::AccountMoved, String> {
-    let (bus, book) = addressed(h, owner);
-    let now = bus.clock().now_ns();
-    let ctx = meridian_bor::decide::Context {
-        acting_for: PERSON.into(),
-        message_id: unique("move-routed"),
-        received_at_ns: now,
-        committed_at_ns: now,
-        ..Default::default()
-    };
-    let request = meridian_domain::v1::MoveAccountRequest {
-        account_id: account.to_string(),
-        target_partition: to.to_string(),
-        reason: "to the other writer group".into(),
-        idempotency_key: String::new(),
-    };
-    meridian_bor::moves::move_account(bus, book.as_ref(), &ctx, &request)
-        .map_err(|failed| failed.on_the_bus())
-}
-
 /// M5 5.2 and 5.3: an account's move into the other group's partition,
 /// `to`, from `from`, group 0's, each asked as an asker's bus asks it. The
 /// member that is not its account's owner closes nothing. The owner closes
@@ -235,7 +209,10 @@ fn closed_by_its_owner_and_opened_by_the_next(
 ) {
     let map = mapped(h, account, from);
     let entries = || h.zero.1.journal(account).unwrap().len();
-    let handed = h.broker.handed.load(Ordering::SeqCst);
+    let (handed, addressed) = (
+        h.broker.handed.load(Ordering::SeqCst),
+        ADDRESSED.lock().unwrap().len(),
+    );
     let before = entries();
     let missed = asked::within(Asked::new("g1", &[token_of(h, from).routed(from)]), || {
         moved_at(h, "g1", account, to)
@@ -253,10 +230,11 @@ fn closed_by_its_owner_and_opened_by_the_next(
     assert!(opened.opening_sequence > 0, "{opened:?}");
     assert!(placing::opened_in(h, account, to), "open at its answer");
     assert_eq!(
-        h.broker.handed.load(Ordering::SeqCst),
-        handed + 1,
+        ADDRESSED.lock().unwrap().len(),
+        addressed + 1,
         "the open, asked of the new partition's writer once"
     );
+    assert_eq!(h.broker.handed.load(Ordering::SeqCst), handed);
     acted(&h.one.1, account).expect("written where it went");
 
     let held = h.one.1.journal(account).unwrap().len();

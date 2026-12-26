@@ -11,6 +11,8 @@ use super::*;
 use crate::backend::{Answer, Backend, Subscription};
 use crate::routing::{Token, ANY};
 
+#[path = "asking_named_tests.rs"]
+mod named;
 #[path = "asking_reading_tests.rs"]
 mod reading;
 

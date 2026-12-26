@@ -36,7 +36,7 @@ mod tests {
     fn a_components_stores_are_those_its_request_rows_are_routed_to() {
         for (component, stores) in [
             ("analytics", &["lake"][..]),
-            ("bor", &["lake"]),
+            ("bor", &["bor", "lake"]),
             ("conductor", &["bor"]),
             ("dashboard", &["bor", "lake"]),
             ("dashboard-1", &["bor", "lake"]),

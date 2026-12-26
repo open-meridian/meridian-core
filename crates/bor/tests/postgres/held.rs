@@ -36,6 +36,7 @@ fn held_member(
     ));
     if let Some(groups) = groups {
         bus.hand_writes_on(INTERNAL_COMMAND, groups.mine(), is_command);
+        bus.serve_as_writer_of(groups.mine()).unwrap();
     }
     let writer = Arc::new(Writer::new(
         Arc::clone(&store) as Arc<dyn Store>,

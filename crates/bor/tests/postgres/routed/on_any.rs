@@ -3,6 +3,9 @@
 //! that its asker reaches it in one re-route, or that it is to be asked
 //! again. The member it is delivered to first is each test's to choose.
 
+#[path = "opens_alone.rs"]
+mod opens_alone;
+
 use super::*;
 
 /// A request of `topic`, for `item` where its row names one, delivered on
@@ -42,6 +45,57 @@ pub(super) fn on_any<R>(
 const ORDER: &str = "platform.book.command.record-order";
 const MOVE: &str = "platform.book.command.move-account";
 
+/// `account`'s move to `to`, answered by `h`'s member that `owner`
+/// addresses, as the bus would carry it.
+pub(super) fn moved_at(
+    h: &TwoDatabases,
+    owner: &str,
+    account: &str,
+    to: &str,
+) -> Result<meridian_domain::v1::AccountMoved, String> {
+    let (bus, book) = addressed(h, owner);
+    let now = bus.clock().now_ns();
+    // What the request names, as its asker's bus stamps it.
+    let left = meridian_bus::read_after::deadline()
+        .map(|at| at.saturating_duration_since(std::time::Instant::now()));
+    let ctx = meridian_bor::decide::Context {
+        acting_for: PERSON.into(),
+        message_id: unique("move-routed"),
+        received_at_ns: now,
+        committed_at_ns: now,
+        deadline_ns: left.map_or(0, |left| now + left.as_nanos() as i64),
+        ..Default::default()
+    };
+    let request = meridian_domain::v1::MoveAccountRequest {
+        account_id: account.to_string(),
+        target_partition: to.to_string(),
+        reason: "to the other writer group".into(),
+        idempotency_key: String::new(),
+    };
+    meridian_bor::moves::move_account(bus, book.as_ref(), &ctx, &request)
+        .map_err(|failed| failed.on_the_bus())
+}
+
+/// `times` opens were asked in all, each of `owner` by the token the record
+/// holds of `to`, for the person who moved the account, and none handed on.
+fn opens_asked(h: &TwoDatabases, times: usize, owner: &str, to: &str) {
+    let held = token_of(h, to);
+    let asked = ADDRESSED.lock().unwrap();
+    let opens = asked.iter().filter(|(_, meta)| meta.topic == MOVE);
+    let opens: Vec<_> = opens
+        .map(|(owner, meta)| {
+            (
+                owner.as_str(),
+                &meta.acting_for_subject,
+                &meta.routed_tokens,
+            )
+        })
+        .collect();
+    let one = (owner, &PERSON.to_string(), &vec![held.routed(to)]);
+    assert_eq!(opens, vec![one; times]);
+    assert_eq!(h.broker.handed.load(Ordering::SeqCst), 0, "none handed on");
+}
+
 /// An account's move closed here is never answered "not the owner", which
 /// says nothing was recorded, though its open is another group's: its new
 /// partition's writer is asked for that open, in the one call (CTO batch
@@ -66,14 +120,14 @@ async fn an_account_move_closed_here_on_any_is_never_not_the_owner() {
         assert_eq!(owners, ["g1", "g0"]);
         assert!(moved.closing_sequence > 0 && moved.opening_sequence > 0);
         assert!(placing::opened_in(&h, &account, &to), "open at its answer");
-        assert_eq!(h.broker.handed.load(Ordering::SeqCst), 1, "the open alone");
+        opens_asked(&h, 1, "g1", &to);
         let before = entries();
         let (owners, again) = ask("g0");
         assert_eq!(owners, ["g0", "g1"], "{again:?}");
         let again = again.expect("answered as it opened");
         assert_eq!(again.opening_sequence, moved.opening_sequence);
         assert_eq!(entries(), before, "opened once");
-        assert_eq!(h.broker.handed.load(Ordering::SeqCst), 1);
+        opens_asked(&h, 1, "g1", &to);
     });
     blocking(move || drop(h));
 }
@@ -95,13 +149,14 @@ async fn an_account_move_closed_by_the_first_member_on_any_is_opened_in_the_one_
         assert_eq!(owners, ["g0"], "asked of no second member");
         assert!(moved.opening_sequence > 0);
         assert!(placing::opened_in(&h, &account, &to), "open at its answer");
-        assert_eq!(h.broker.handed.load(Ordering::SeqCst), 1, "the open alone");
+        opens_asked(&h, 1, "g1", &to);
     });
     blocking(move || drop(h));
 }
 
 /// The same, its new partition's writer silent: its open is said to be owed,
-/// inside its caller's deadline.
+/// inside its caller's deadline; and the sweep opens it once that writer
+/// answers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn an_account_move_closed_by_the_first_member_on_any_says_its_open_is_owed() {
     let h = blocking(two_databases);
@@ -110,9 +165,9 @@ async fn an_account_move_closed_by_the_first_member_on_any_says_its_open_is_owed
         .await
         .remove(0);
     blocking(|| {
-        let internal = (meridian_bor::writer::INTERNAL_COMMAND.to_string(), 1);
-        let serving = h.broker.groups.lock().unwrap().remove(&internal);
-        assert!(serving.is_some(), "group 1 answered what it was handed");
+        let asked = (MOVE.to_string(), 1);
+        let serving = h.broker.groups.lock().unwrap().remove(&asked);
+        let serving = serving.expect("group 1 answered what it was asked");
         let wait = std::time::Duration::from_secs(3);
         let until = std::time::Instant::now() + wait;
         let (owners, closed) = meridian_bus::read_after::within_deadline(Some(until), || {
@@ -124,6 +179,12 @@ async fn an_account_move_closed_by_the_first_member_on_any_says_its_open_is_owed
         hold_ended(&closed);
         assert!(closed.contains(&to), "names where it goes: {closed}");
         assert_eq!(owners, ["g0"], "asked of no second member");
+        assert!(!placing::opened_in(&h, &account, &to));
+        h.broker.groups.lock().unwrap().insert(asked, serving);
+        assert!(
+            placing::swept_until_opened(&h, &account, &to),
+            "by the sweep"
+        );
     });
     blocking(move || drop(h));
 }

@@ -447,6 +447,10 @@ impl Store for Writer {
         self.inner.answers_as_routed(partition)
     }
 
+    fn owner_named(&self, partition: &str, group: u32) -> meridian_pb::v1::OwnershipFacts {
+        self.inner.owner_named(partition, group)
+    }
+
     fn settle_move(&self, account_id: &str) -> Result<()> {
         self.inner.settle_move(account_id)
     }

@@ -20,8 +20,8 @@ async fn a_routed_move_whose_target_is_silent_says_its_open_is_owed_and_the_swee
     blocking(|| {
         let map = mapped(&h, &account, &from);
         let asks = || asked_by(&map, &account, |owner| moved_at(&h, owner, &account, &to));
-        // Group 1's member answers nothing handed to it.
-        let internal = (meridian_bor::writer::INTERNAL_COMMAND.to_string(), 1);
+        // Group 1's member answers nothing asked of it.
+        let internal = (meridian_bor::moves::MOVE_ACCOUNT.to_string(), 1);
         let serving = h.broker.groups.lock().unwrap().remove(&internal).unwrap();
         let wait = Duration::from_secs(3);
         let began = Instant::now();

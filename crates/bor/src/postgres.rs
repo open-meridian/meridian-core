@@ -3437,6 +3437,11 @@ impl Store for PostgresStore {
         }
     }
 
+    fn owner_named(&self, partition: &str, group: u32) -> meridian_pb::v1::OwnershipFacts {
+        let row = self.row_in_record(partition).ok().flatten();
+        meridian_changes::owning::facts(partition, None, row.as_ref(), Some(group))
+    }
+
     fn act_stamped(
         &self,
         account_id: &str,

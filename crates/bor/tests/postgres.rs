@@ -3386,6 +3386,11 @@ struct GroupsBroker {
 static HANDED_IN_ORDER: std::sync::Mutex<Vec<(String, String, u32)>> =
     std::sync::Mutex::new(Vec::new());
 
+/// Each request a [`GroupsBroker`] was asked of an owner value, in order:
+/// the owner, and what it carried.
+static ADDRESSED: std::sync::Mutex<Vec<(String, meridian_bus::MessageMeta)>> =
+    std::sync::Mutex::new(Vec::new());
+
 /// The groups each message of `topic` was handed to, in order, by message.
 fn handed_by_message(topic: &str) -> std::collections::BTreeMap<String, Vec<u32>> {
     let mut by_message = std::collections::BTreeMap::<String, Vec<u32>>::new();
@@ -3419,6 +3424,64 @@ impl meridian_bus::Backend for GroupsBroker {
             .lock()
             .unwrap()
             .insert((topic.to_string(), group), handler);
+    }
+
+    /// What a writer group's member answers `g<n>`, by the topic and group.
+    fn serve_owner(&self, topic: &str, _: &str, owner: &str, handler: meridian_bus::Handler) {
+        if let Some(group) = owner.strip_prefix('g').and_then(|n| n.parse().ok()) {
+            let mut groups = self.groups.lock().unwrap();
+            groups.insert((topic.to_string(), group), handler);
+        }
+    }
+
+    /// Asked of an owner value by one of the book's writers: its member runs
+    /// it with the sender the broker verified, `bor`.
+    fn request_to<'a>(
+        &'a self,
+        topic: &'a str,
+        owner: &'a str,
+        envelope: Envelope,
+        timeout: std::time::Duration,
+    ) -> meridian_bus::Answer<'a> {
+        let group = owner.strip_prefix('g').and_then(|n| n.parse().ok());
+        let served = |group| {
+            self.groups
+                .lock()
+                .unwrap()
+                .get(&(topic.into(), group))
+                .cloned()
+        };
+        let handler = group.and_then(served);
+        let meta = envelope.meta.clone().unwrap_or_default();
+        ADDRESSED.lock().unwrap().push((owner.to_string(), meta));
+        Box::pin(async move {
+            let handler = handler.ok_or(meridian_bus::BusError::NoHandler(topic.into()))?;
+            let deadline = std::time::Instant::now() + timeout;
+            let asked = tokio::task::spawn_blocking(move || {
+                use meridian_bus::sender::{class_of, within, Sender, Verified};
+                let (name, class) = ("bor".to_string(), class_of("bor"));
+                within(Verified::Sender(Sender { name, class }), || {
+                    meridian_bus::read_after::within_deadline(Some(deadline), || handler(envelope))
+                })
+            });
+            let answered = tokio::time::timeout(timeout, asked).await;
+            let Ok(answered) = answered else {
+                let timeout_ms = timeout.as_millis() as u64;
+                let topic = topic.to_string();
+                return Err(meridian_bus::BusError::Timeout { topic, timeout_ms });
+            };
+            match answered.unwrap() {
+                Ok((payload_type, payload)) => Ok(Envelope {
+                    meta: None,
+                    payload_type,
+                    payload,
+                }),
+                Err(detail) => Err(meridian_bus::BusError::HandlerFailed {
+                    topic: topic.to_string(),
+                    detail,
+                }),
+            }
+        })
     }
 
     fn request_to_group<'a>(
@@ -3512,6 +3575,7 @@ async fn writer_groups_hand_a_command_to_its_partitions_owner_and_follow_a_move(
             Arc::new(meridian_clock::SystemClock),
         ));
         bus.hand_writes_on(INTERNAL_COMMAND, group, is_command);
+        bus.serve_as_writer_of(group).unwrap();
         let writer: Arc<dyn Store> = Arc::new(Writer::new(
             Arc::clone(&store) as Arc<dyn Store>,
             Arc::clone(&bus),
@@ -3646,6 +3710,7 @@ async fn m11_a_move_between_groups_is_opened_whichever_member_was_asked_and_the_
             Arc::new(meridian_clock::SystemClock),
         ));
         bus.hand_writes_on(INTERNAL_COMMAND, group, is_command);
+        bus.serve_as_writer_of(group).unwrap();
         let writer: Arc<dyn Store> = Arc::new(Writer::new(
             Arc::clone(&store) as Arc<dyn Store>,
             Arc::clone(&bus),
@@ -3711,45 +3776,30 @@ async fn m11_a_move_between_groups_is_opened_whichever_member_was_asked_and_the_
     .await;
     meridian_changes::moves::points::disarm("book.account.closed", &account);
     assert!(stopped.is_err(), "stopped between its close and its open");
-    // What reaches group 1's writer from here on, as it reaches it.
-    let reached: Arc<std::sync::Mutex<Vec<meridian_bus::MessageMeta>>> = Arc::default();
-    {
-        let mut groups = broker.groups.lock().unwrap();
-        let key = (INTERNAL_COMMAND.to_string(), 1);
-        let served = groups.get(&key).cloned().expect("group 1's writer serves");
-        let seen = Arc::clone(&reached);
-        let keeping: meridian_bus::Handler = Arc::new(move |envelope: Envelope| {
-            if let Some(meta) = &envelope.meta {
-                seen.lock().unwrap().push(meta.clone());
-            }
-            served(envelope)
-        });
-        groups.insert(key, keeping);
-    }
+    // What group 1's writer is asked from here on.
+    let before = ADDRESSED.lock().unwrap().len();
     // The control group's sweep: the open is group 1's, and asked of it.
     let opened = blocking(|| {
         meridian_bor::moves::finish_opens(
             &zero,
             zero_writer.as_ref(),
             std::slice::from_ref(&zero_store),
-            &meridian_changes::moves::Settings::default(),
             meridian_clock::Clock::now_ns(&meridian_clock::SystemClock) + 1_000_000_000,
         )
     });
     assert_eq!(opened, 1, "the sweep had its open made by group 1's writer");
     // Contract 31, rows 74 and 1 (review-p31b-2 F6): the open the sweep
-    // hands on names the person who moved the account as a person, and
+    // asks for names the person who moved the account as a person, and
     // says when it stops being waited for beside its sending, at the bus's
     // default wait.
-    let open = reached
-        .lock()
-        .unwrap()
-        .iter()
-        .find(|meta| {
-            meta.topic == meridian_bor::moves::MOVE_ACCOUNT && meta.message_id.contains(":sweep:")
-        })
-        .cloned()
-        .expect("the sweep's open reached group 1's writer");
+    let asked = ADDRESSED.lock().unwrap()[before..].to_vec();
+    let [(owner, open)] = &asked[..] else {
+        panic!("the sweep asked once: {asked:?}");
+    };
+    assert_eq!(
+        (owner.as_str(), open.topic.as_str()),
+        ("g1", meridian_bor::moves::MOVE_ACCOUNT)
+    );
     assert_eq!(open.acting_for_subject, PERSON);
     assert_eq!(
         open.acting_for_kind,
@@ -4681,6 +4731,7 @@ async fn capacity_book_hand_off() {
             ));
             if groups > 1 {
                 bus.hand_writes_on(INTERNAL_COMMAND, group, is_command);
+                bus.serve_as_writer_of(group).unwrap();
                 // The owner decided from the request first, as the book's
                 // binary routes (the ownership pre-check, 2026-11-13).
                 let placing = Arc::clone(&store);
@@ -4990,6 +5041,7 @@ async fn capacity_book_partitions() {
             ));
             if groups > 1 {
                 bus.hand_writes_on(INTERNAL_COMMAND, group, is_command);
+                bus.serve_as_writer_of(group).unwrap();
                 let placing = Arc::clone(&store);
                 bus.route_writes_by(move |topic, envelope| {
                     let account =
@@ -6156,6 +6208,7 @@ fn serving_member(broker: &Arc<GroupsBroker>, group: u32, store: &Arc<PostgresSt
         Arc::new(meridian_clock::SystemClock),
     ));
     bus.hand_writes_on(INTERNAL_COMMAND, group, is_command);
+    bus.serve_as_writer_of(group).unwrap();
     let writer: Arc<dyn Store> = Arc::new(Writer::new(
         Arc::clone(store) as Arc<dyn Store>,
         Arc::clone(&bus),
@@ -7097,6 +7150,7 @@ async fn a_book_partition_moved_between_databases_under_load_is_copied_and_switc
             Arc::new(meridian_clock::SystemClock),
         ));
         bus.hand_writes_on(INTERNAL_COMMAND, group, is_command);
+        bus.serve_as_writer_of(group).unwrap();
         serve(bus.clone(), spread.clone(), bus.clock());
         resolving_equities(&bus);
         (bus, spread)
@@ -8712,6 +8766,7 @@ async fn a_raised_database_count_writes_where_each_head_is_and_moves_each_partit
             Arc::new(meridian_clock::SystemClock),
         ));
         bus.hand_writes_on(INTERNAL_COMMAND, group, is_command);
+        bus.serve_as_writer_of(group).unwrap();
         serve(bus.clone(), spread.clone(), bus.clock());
         resolving_equities(&bus);
         (bus, spread)
@@ -9061,6 +9116,7 @@ fn databases_reached(
             Arc::new(meridian_clock::SystemClock),
         ));
         bus.hand_writes_on(INTERNAL_COMMAND, group, is_command);
+        bus.serve_as_writer_of(group).unwrap();
         serve(bus.clone(), spread.clone(), bus.clock());
         resolving_equities(&bus);
         (bus, spread)
@@ -10842,7 +10898,6 @@ async fn review_elle_an_account_between_its_close_and_its_open_reads_whole() {
             &bus_zero,
             zero.as_ref(),
             &[zero.database(0).clone(), zero.database(1).clone()],
-            &meridian_changes::moves::Settings::default(),
             meridian_clock::Clock::now_ns(&meridian_clock::SystemClock) + 1_000_000_000,
         )
     });
@@ -10894,7 +10949,6 @@ async fn review_elle_an_account_between_its_close_and_its_open_reads_whole() {
                 &bus_zero,
                 zero.as_ref(),
                 &[zero.database(0).clone(), zero.database(1).clone()],
-                &meridian_changes::moves::Settings::default(),
                 meridian_clock::Clock::now_ns(&meridian_clock::SystemClock) + 1_000_000_000,
             ),
             0
@@ -11240,7 +11294,6 @@ async fn m9_an_account_between_its_close_and_its_open_is_in_a_read_of_every_acco
             &bus_zero,
             zero.as_ref(),
             &[zero.database(0).clone(), zero.database(1).clone()],
-            &meridian_changes::moves::Settings::default(),
             meridian_clock::Clock::now_ns(&meridian_clock::SystemClock) + 1_000_000_000,
         )
     });
