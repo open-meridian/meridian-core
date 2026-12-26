@@ -65,12 +65,13 @@ def at_home(reads):
                    if line.endswith("|home"))
 
 
-def outcome_faults(sent, answers, held):
+def outcome_faults(sent, answers, held, kinds=("price", "order")):
     """The faults of a window's writes: each ends once, recorded or refused;
     a recorded one has one row (an order one entry too), a refused one none.
-    `held` is at_home's count by table: `price`, `order`, `entry`."""
+    `held` is at_home's count by table: `price`, `order`, `entry`; `kinds`
+    those the window is of, each sent in it."""
     faults = []
-    for kind in ("price", "order"):
+    for kind in kinds:
         if not any(k == kind for k, _ in sent):
             faults.append(f"no {kind} was sent in it: wanted one or more, read 0")
     for kind, ident in sorted(sent):
@@ -95,10 +96,10 @@ def outcome_faults(sent, answers, held):
     return faults
 
 
-def counted(sent, answers):
+def counted(sent, answers, kinds=("price", "order")):
     """The window's writes by kind and outcome, as words."""
     said = []
-    for kind in ("price", "order"):
+    for kind in kinds:
         mine = [key for key in sent if key[0] == kind]
         by = Counter(outcome for key in mine for outcome, _ in answers.get(key, []))
         said.append(f"{kind}: {len(mine)} sent, " + ", ".join(f"{by[o]} {o}" for o in (RECORDED, REFUSED, UNKNOWN)))

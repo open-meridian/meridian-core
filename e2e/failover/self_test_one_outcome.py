@@ -6,6 +6,7 @@ import asyncio
 import importlib.util
 import os
 import sys
+import tempfile
 import types
 import unittest
 from collections import Counter
@@ -13,6 +14,7 @@ from unittest import mock
 
 from stand_ins import Checks  # noqa: E402  (first: it puts the harness on the path)
 import run  # noqa: E402
+import frozen_holder as frozen  # noqa: E402
 import one_outcome as one  # noqa: E402
 
 SENT = {("price", "p1"), ("price", "p2"), ("order", "7")}
@@ -194,6 +196,92 @@ class TheDriverSaysHowEachWriteEnded(unittest.TestCase):
         self.assertEqual(kept["/tmp/keyed"][0], ["KEYED", number, account, first])
         self.assertEqual(kept["/tmp/keyed"][1][3:5], ["-", "ABORTED:"])
         self.assertEqual(len(kept["/tmp/sent"]), 1)
+
+    def test_an_order_not_known_is_sent_again_when_asked_until_it_is(self):
+        book, kept, acts = self.told("UNAVAILABLE", "ABORTED", "UNAVAILABLE", ["ORD-1"])
+        for _ in range(2):
+            asyncio.run(book.append(1))
+        driver = type(book).append.__globals__
+        with tempfile.TemporaryDirectory() as beside:
+            ask = driver["KEYED_ASK"] = os.path.join(beside, "ask")
+            driver["stopped"] = lambda: not os.path.exists(ask)
+            for _ in range(3):
+                with open(ask, "w", encoding="utf-8") as held:
+                    held.write("unsettled\n")
+                asyncio.run(driver["keyed"](book))
+        self.assertEqual([act["idempotency_key"] for act in acts].count(acts[0]["idempotency_key"]), 3)
+        self.assertEqual(len(acts), 4)  # the refused one never again
+        sent = one.sent_between(kept["/tmp/sent"], 0, 2**62)
+        answers = one.ended(kept["/tmp/ended"])
+        self.assertEqual(frozen.unsettled(sent, answers), [])
+        self.assertEqual(sorted(each for (each,) in frozen.settled(answers).values()),
+                         [("recorded", "ORD-1"), ("refused", "-")])
+
+
+class AFrozenHoldersShareEnds(unittest.TestCase):
+    WROTE = {"cid": 7, "ip": "10.0.0.7", "subscriptions_list_detail": [
+        {"subject": "platform.book.command.record-order.*.g0", "qgroup": "book"}, {"subject": "_INBOX.a.*"}]}
+
+    def test_the_bound_is_the_brokers_own_settings(self):
+        config = os.path.join(os.path.dirname(os.path.abspath(run.__file__)),
+                              "../../crates/broker-config-bin/src/lib.rs")
+        with open(config, encoding="utf-8") as held:
+            said = held.read()
+        self.assertIn(f'ping_interval: \\"{frozen.PING_INTERVAL_S}s\\"\nping_max: {frozen.PING_MAX}\n', said)
+        self.assertEqual(frozen.PING_BOUND_S, 8)
+
+    def test_the_owners_connection_is_the_members_own(self):
+        others = [{**self.WROTE, "cid": 8, "ip": "10.0.0.8"}, {"cid": 9, "ip": "10.0.0.7"}]
+        self.assertEqual(frozen.owner_connections({"connections": [*others, self.WROTE]}, "10.0.0.7"),
+                         [(7, ["platform.book.command.record-order.*.g0"])])
+
+    def test_a_connection_kept_or_dropped_late_or_not_found_is_named(self):
+        at = frozen.seconds("2026-12-26T10:00:00Z")
+
+        def faults(stop):
+            return frozen.drop_faults({"connections": [{"cid": 7, "stop": stop, "reason": "Stale Connection"}]}, at)[0]
+        self.assertEqual(faults("2026-12-26T10:00:07.912345678Z"), [])
+        self.assertIn("read 8.5 s (Stale Connection)", faults("2026-12-26T10:00:08.5Z")[0])
+        self.assertIn("read it open", faults(None)[0])
+        self.assertIn("read 0", frozen.drop_faults({}, at)[0][0])
+
+    def held(self, ended, entries):
+        """The class's checks on its orders, over what the driver kept."""
+        checks, asks = [], []
+        lines = {"/tmp/sent": ["SENT order 7 50", "SENT order 8 900"], "/tmp/ended": ended}
+        h = types.SimpleNamespace(
+            driver_lines=lambda path: [line.split() for line in lines[path]], driver_pod=lambda _: "drive-oms-0",
+            kubectl=lambda *args: (asks.append(args[-1]), ended.append("ENDED order 7 recorded ORD-7")),
+            happens=lambda ready, seconds, every: any(ready() for _ in range(3)))
+        rows = {"price": Counter(), "order": Counter({"ORD-7": entries}), "entry": Counter({"drive-7": entries})}
+        with mock.patch.object(one, "held_now", lambda h: rows):
+            frozen.orders_settled(types.SimpleNamespace(check=lambda ok, said: checks.append((ok, said))), h, 0, 100)
+        return checks, asks
+
+    def test_an_order_not_known_is_asked_for_again_and_held_once(self):
+        ((ok, said),), asks = self.held(["ENDED order 7 unknown -"], 1)
+        self.assertTrue(ok, said)
+        self.assertEqual(len(asks), 1)
+        self.assertIn("1 sent, 0 recorded, 0 refused, 1 unknown", said)
+        ((ok, said),), _ = self.held(["ENDED order 7 unknown -"], 2)
+        self.assertFalse(ok)
+        self.assertIn("read 2 of its entry", said)
+
+    def test_node_freeze_holds_the_frozen_writer_to_it(self):
+        turns = []
+        asked = types.SimpleNamespace()
+        with mock.patch.multiple(
+                run, wait_for=mock.DEFAULT, members_settled=mock.DEFAULT, writer_pod=lambda _: "bor-0",
+                node_of=lambda _: "agent-1", restarts=lambda _: 0, epoch_now=mock.DEFAULT, holder=lambda _: "bor-1",
+                run=lambda *args: turns.append(args[1]), happens=lambda *_, **__: True, claim=mock.DEFAULT,
+                takeovers_since=lambda *_: [("book", 1, 0)]), \
+                mock.patch.object(run.time, "sleep"), \
+                mock.patch.object(run.frozen_holder, "before", lambda h, c: turns.append("before") or asked), \
+                mock.patch.object(run.frozen_holder, "after", lambda *_, **said: turns.append(("after", *said))):
+            run.epoch_now.side_effect = [11, 15]
+            run.node_freeze(mock.MagicMock())
+        self.assertEqual(turns, ["before", "pause", "unpause", ("after", "took_over_at")])
+        self.assertGreaterEqual(asked.woken_at, asked.frozen_at)
 
 
 if __name__ == "__main__":

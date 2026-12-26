@@ -28,7 +28,7 @@ Failure classes (`FAILURE=`, comma-separated; all the profile's by default):
 writer's process killed outright, SIGKILL from its node, so its lease lapses
 unreleased); `node-freeze` (the writer's node paused past its
 lease, then resumed: nothing it does after the lease is kept, and it steps
-down); `split-brain` (the writer cut from the broker and the API server but
+down; its requests and its subscription, frozen_holder.py); `split-brain` (the writer cut from the broker and the API server but
 not the database, by packets dropped on its node, established connections
 included: it steps down before its lease ends, the standby takes over, and
 nothing it writes is kept); `node` (the writer's node stopped);
@@ -160,6 +160,7 @@ FIGURES = os.environ.get("E2E_FAILOVER_FIGURES", ".e2e-failover-figures.jsonl")
 # so the run and CI's claims-check judge a line by one rule.
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools"))
 import claims as claims_tool  # noqa: E402
+import frozen_holder  # noqa: E402
 import one_outcome  # noqa: E402
 import second_database  # noqa: E402
 import shard_accounts  # noqa: E402
@@ -2880,24 +2881,28 @@ def node_freeze(s):
     component = "bor"
     print(f"F: node-freeze: the {component} writer's node paused past its lease, then resumed", flush=True)
     wait_for(f"{component} settled", lambda: members_settled(component), seconds=300)
+    asked = frozen_holder.before(sys.modules[__name__], component)
     writer = writer_pod(component)
     node = node_of(writer)
     before = restarts(writer)
     epoch = epoch_now(component)
     began, began_ns = time.time(), time.time_ns()
     run("docker", "pause", node)
+    asked.frozen_at = time.time()
     try:
         back = happens(lambda: answering(component, avoid=(writer,), above_epoch=epoch), HA[component] + 30, every=0.5)
         took = time.time() - began
         # Paused past the lease and the standby's look, then some.
         time.sleep(max(0.0, 14 - (time.time() - began)))
     finally:
+        asked.woken_at = time.time()
         run("docker", "unpause", node)
     if not back:
         s.check(False, "node-freeze: the standby never took over while the writer's node was paused")
         explain(s, "node-freeze", component)
         return
     claim(s, "node-freeze", component, took, HA[component], {"epoch_before": epoch})
+    claimed = took
     # The old writer wakes, finds the lease another's, and steps down.
     stepped = happens(lambda: restarts(writer) > before, 60)
     s.check(stepped, "node-freeze: the frozen writer stepped down on waking (its container restarted)")
@@ -2910,6 +2915,7 @@ def node_freeze(s):
     took, now = sum(n for _, n, _ in takeovers_since("book", began_ns)), epoch_now(component)
     s.check(took == 1 and now > epoch, f"node-freeze: one takeover, no flapping back ({took} recorded since the "
             f"freeze; epoch {epoch} before, {now} now)")
+    frozen_holder.after(s, sys.modules[__name__], asked, writer, took_over_at=began + claimed)
 
 
 def pod_ip(pod_name):

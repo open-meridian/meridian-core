@@ -99,10 +99,8 @@ UNSPLIT = "/tmp/unsplit"
 UNKEPT_KEY = "unkept"
 # Every call bounded: a stop is heard within this, whatever the stores do.
 CALL_SECONDS = 10
-# A key takes this many appends at most, so a read of it is one page: 400,
-# or what DRIVER_PER_KEY says (the reconfigure run's, longer from stage T,
-# takes twice as many a key, so its orders are appended to its end; a
-# key's read is then two pages, which the read follows).
+# A key takes this many appends at most: 400, which a read has in one page,
+# or what DRIVER_PER_KEY says (the reconfigure run, longer, takes 800: two).
 PER_KEY = int(os.environ.get("DRIVER_PER_KEY", "400"))
 # Appends to a key before the next key is taken.
 RUN_OF = 40
@@ -160,10 +158,8 @@ def refused(kind, ident, began, said):
     """A write refused, or answered by nothing, kept in /tmp/refused as
     `REFUSED <kind> <id> <unix ms refused> <ms taken> <its words>`: what the
     rebalance class holds to none inside a move's hold. Its time taken, as
-    a TOOK line's, so a write is placed by when it began: a call timed out
-    at its deadline is refused that long after it began (PR CI 45225932982:
-    an order begun before a move's window, refused 5 s later inside it).
-    `said` is the refusal (its words are made here) or its words."""
+    a TOOK line's, so a write is placed by when it began, not by when its
+    call timed out (PR CI 45225932982). `said` is the refusal or its words."""
     now = time.time()
     text = said if isinstance(said, str) else refusal_words(said)
     kept("/tmp/refused", f"REFUSED {kind} {ident} {int(now * 1000)} {int((now - began) * 1000)} {text}")
@@ -416,14 +412,10 @@ async def drive_data(plugin, gen):
                 acked("price", key)
                 noted("ENDED", "price", key, "recorded", key)
             else:
-                # Answered, and its one row not counted (CI 43656183991, ha:
-                # every price after its range moved to another writer group
-                # was answered 0, 0, 0): never acknowledged, and kept as a
-                # refusal is, so a move's window holds it to none.
-                # Its own name: `words` is the module's function, which the
-                # except below calls (CI 43804841979: a local of that name
-                # made every refused price an UnboundLocalError, which ended
-                # the driver's loop and hid what the lake said).
+                # Answered, and its one row not counted (CI 43656183991):
+                # never acknowledged, and kept as a refusal is, so a move's
+                # window holds it to none. Never named `words`, the function
+                # the except below calls (CI 43804841979).
                 uncounted = (f"UNCOUNTED: answered recorded {done.recorded}, restated {done.restated}, "
                              f"unchanged {done.unchanged} for one row")
                 say(f"REFUSED price {key}: {uncounted}")
@@ -509,6 +501,8 @@ class Book:
         self.next = 0
         self.full = False
         self.lock = asyncio.Lock()
+        # Each order whose outcome isn't known, and its account.
+        self.unsettled = {}
 
     def key_now(self):
         """The account taking appends: the next in turn after each run of
@@ -524,10 +518,8 @@ class Book:
         return ops.RecordOrderParams(
             account_id=account, instrument_id=INSTRUMENT, side=ops.Side.SIDE_BUY,
             quantity=decimal("1"), order_type=ops.OrderType.ORDER_TYPE_MARKET,
-            # Good till cancelled, never a day order: an unreleased day order
-            # expires at the deployment's day end, a change of its own, and the
-            # reads below order the list by each order's last change -- a run
-            # crossing midnight read its lists reordered (CI run 42536769361).
+            # Never a day order: unreleased, it expires at the day's end, and
+            # the reads below order by last change (CI run 42536769361).
             time_in_force=ops.TimeInForce.TIME_IN_FORCE_GOOD_TILL_CANCELLED,
             venue_order_id=str(number), origin=ops.OrderOrigin.ORDER_ORIGIN_TELEPHONED,
             idempotency_key=f"drive-{number}", acting_for=self.person.assertion())
@@ -561,6 +553,7 @@ class Book:
                 say(f"REFUSED order {number}: {words(failed)}")
                 return "fail"
             self.history.write("info", process, value)
+            self.unsettled[number] = account
             say(f"UNKNOWN order {number}: {words(failed)}")
             return "info"
         took("order", began)
@@ -573,9 +566,13 @@ class Book:
         """That order sent again: no append of the history, being held once."""
         try:
             said = (await bounded(self.stub.RecordOrder(self.order_of(number, account)))).order.order_id
+            ended = ("recorded", said)
         except (asyncio.TimeoutError, grpc.aio.AioRpcError) as failed:
             said = f"- {words(failed)}"
+            ended = ("refused" if definitely_not(failed) else "unknown", "-")
         noted("KEYED", number, account, said)
+        if ended[0] != "unknown" and self.unsettled.pop(number, None):
+            noted("ENDED", "order", number, *ended)
 
     async def read(self, process):
         account = self.key_now() or ACCOUNTS[0]
@@ -611,9 +608,8 @@ def as_recorded(numbered):
     change before it -- and its number.
 
     A partition numbers its own sequences, so after a move an order may
-    carry a lower one than an order recorded before it: sorted by sequence
-    alone, a read after ACC-DRIVE-00's move to P1 put its new orders first,
-    and Elle read eight incompatible orders (PR CI 43662032539, ha). The
+    carry a lower one than an order recorded before it, and sequence alone
+    is no order (PR CI 43662032539). The
     book says the order itself: within a partition its sequence does, and
     each change names the one before it, in whichever partition that was
     (crates/bor/tests/postgres.rs,
@@ -655,11 +651,14 @@ async def worker(book, slot, gen):
 
 
 async def keyed(book):
-    """`<number> <account>` in KEYED_ASK: that order sent again."""
+    """`<number> <account>` in KEYED_ASK: that order sent again; `unsettled`:
+    each whose outcome isn't known, its ending then kept as another's is."""
     while not stopped():
         if os.path.exists(KEYED_ASK):
             with open(KEYED_ASK, encoding="utf-8") as held:
-                await book.again(*held.read().split())
+                asked = held.read().split()
+            for each in list(book.unsettled.items()) if asked == ["unsettled"] else [asked]:
+                await book.again(*each)
             os.remove(KEYED_ASK)
         await asyncio.sleep(0.5)
 

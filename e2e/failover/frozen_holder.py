@@ -1,0 +1,158 @@
+"""A frozen holder's requests and its subscription (M5 5.5 and T23; run.py's
+node-freeze, the book's writer).
+
+A member frozen while it is subscribed to its writer group keeps its share
+of the group's requests until the broker drops its connection. Held here:
+
+- each order the driver sent from the freeze to its successor's answer ends
+  recorded or refused. One that ended "not known" is sent again by the driver
+  under its own key and settles once. One refused is settled as it is: the
+  driver's history says it failed, so it is never sent again;
+- one entry and one row for each recorded, none for a refused;
+- the broker dropped the frozen member's connection, and its subscription as
+  the group's owner with it, inside the ping bound (PING_BOUND_S), by the
+  broker's own record of the connection;
+- the frozen writer's container ended after it woke, and when.
+
+`h` is the harness (run.py's module), as second_database.py has it.
+"""
+
+from __future__ import annotations
+
+import calendar
+import json
+import re
+import time
+import types
+
+import one_outcome as one
+
+# The broker's, for a client that says nothing (broker-config-bin/src/lib.rs,
+# `ping_interval` and `ping_max`; self_test_one_outcome.py holds them equal).
+PING_INTERVAL_S, PING_MAX = 2, 2
+# When a silent client is dropped, at the latest, from its last word. The
+# broker looks at it each interval, and pings it only once it has been silent
+# for a whole one: so the first ping leaves inside two intervals. Each look
+# after sends one more, and the look that finds PING_MAX unanswered drops it.
+PING_BOUND_S = PING_INTERVAL_S * (2 + PING_MAX)
+# An owner's subscription: the internal or routed subject's last token.
+OWNER = re.compile(r"\.g\d+$")
+OPEN = "/connz?subs=detail&limit=4096"
+
+
+def owner_connections(said, ip):
+    """The connections from `ip` in a /connz answer that hold an owner's
+    subscription: (its id, those subjects)."""
+    found = []
+    for connection in said.get("connections") or []:
+        subjects = sorted(sub.get("subject", "") for sub in connection.get("subscriptions_list_detail") or []
+                          if OWNER.search(sub.get("subject", "")))
+        if connection.get("ip") == ip and subjects:
+            found.append((connection["cid"], subjects))
+    return found
+
+
+def seconds(said):
+    """A broker's time, as RFC 3339 in UTC to the nanosecond, in seconds."""
+    whole, _, fraction = said.rstrip("Z").partition(".")
+    return calendar.timegm(time.strptime(whole, "%Y-%m-%dT%H:%M:%S")) + float(f"0.{fraction or 0}")
+
+
+def drop_faults(said, frozen_at):
+    """The faults of one connection of the frozen member, by the broker's
+    /connz of it alone, open or closed; and how long after the freeze it was
+    dropped, None where it was not."""
+    found = said.get("connections") or []
+    if len(found) != 1:
+        return [f"wanted the broker's record of the connection, read {len(found)}"], None
+    if not found[0].get("stop"):
+        return ["wanted the connection dropped, read it open"], None
+    after = seconds(found[0]["stop"]) - frozen_at
+    if after > PING_BOUND_S:
+        return [f"wanted it dropped inside {PING_BOUND_S} s, read {after:.1f} s ({found[0].get('reason')})"], after
+    return [], after
+
+
+def unsettled(sent, answers):
+    """The writes sent whose last word is "not known", or that have none."""
+    return sorted(key for key in sent if (answers.get(key) or [(one.UNKNOWN, "-")])[-1][0] == one.UNKNOWN)
+
+
+def settled(answers):
+    """Each write's endings, less each "not known" a later one settled."""
+    return {key: [each for each in said[:-1] if each[0] != one.UNKNOWN] + said[-1:] for key, said in answers.items()}
+
+
+def read(h, server, path):
+    status, text = h.monitored(server, [path]).get(path, (0, ""))
+    return json.loads(text) if status == 200 else {}
+
+
+def before(h, component):
+    """The frozen member's part before its node is paused. The driver's
+    requests are the class's subject, so a writer on the driver's node is
+    replaced first, by the standby, which is on another: frozen with it, the
+    driver would send nothing."""
+    writer = h.writer_pod(component)
+    if h.node_of(writer) == h.node_of(h.driver_pod("drive-oms")):
+        print(f"  the {component} writer shares the driver's node: its standby takes over first", flush=True)
+        h.kubectl("delete", "pod", writer, "--wait=false")
+        h.wait_for(f"{component} on another node", lambda: h.members_settled(component)
+                   and h.writer_pod(component) not in (writer, "", None), seconds=300)
+        writer = h.writer_pod(component)
+    ip, node = h.pod_ip(writer), h.node_of(writer)
+    held = [(server, h.node_of(server) == node, *each) for server in h.broker_servers()
+            for each in owner_connections(read(h, server, OPEN), ip)]
+    return types.SimpleNamespace(held=held, frozen_at=0.0, woken_at=0.0)
+
+
+def after(s, h, asked, writer, took_over_at):
+    """Held once the frozen member is back and its successor serves."""
+    dropped_in_time(s, h, asked)
+    pod = json.loads(h.out("get", "pod", writer, "-o", "json", check=False) or "{}")
+    ends = [each["lastState"]["terminated"] for each in pod.get("status", {}).get("containerStatuses", [])
+            if (each.get("lastState") or {}).get("terminated")]
+    said = [f"{seconds(end['finishedAt']) - asked.woken_at:.0f} s after it woke, exit {end.get('exitCode')}"
+            for end in ends if end.get("finishedAt") and seconds(end["finishedAt"]) >= int(asked.woken_at)]
+    s.check(bool(said), f"node-freeze: the frozen writer's own end, once awake ({'; '.join(said) or 'none seen'})")
+    orders_settled(s, h, int(asked.frozen_at * 1000), int(took_over_at * 1000))
+
+
+def dropped_in_time(s, h, asked):
+    s.check(bool(asked.held), f"node-freeze: the writer held an owner's subscription before it froze "
+            f"({len(asked.held)} connection(s))")
+    for server, frozen_too, cid, subjects in asked.held:
+        if frozen_too:
+            # Its own broker server was frozen with it, so no ping of its
+            # timed it: nothing this run can say.
+            s.note(f"node-freeze: NOT SHOWN: the frozen writer's connection was to {server}, on the same node; the "
+                   f"ping bound is not measured by this run")
+            continue
+        faults, took = drop_faults(read(h, server, f"/connz?cid={cid}&state=all"), asked.frozen_at)
+        s.check(not faults, f"node-freeze: the broker dropped the frozen writer, and its share of the group with it, "
+                f"inside {PING_BOUND_S} s ({'none' if took is None else f'{took:.1f} s'}; {len(subjects)} subjects; "
+                f"{server}{'; ' + '; '.join(faults) if faults else ''})")
+
+
+def orders_settled(s, h, began_ms, until_ms):
+    """The orders sent to a frozen writer's group, each ended once."""
+    def now():
+        sent = {key for key in one.sent_between(h.driver_lines("/tmp/sent"), began_ms, until_ms) if key[0] == "order"}
+        return sent, one.ended(h.driver_lines("/tmp/ended"))
+
+    def ask():
+        sent, answers = now()
+        if unsettled(sent, answers):
+            h.kubectl("exec", h.driver_pod("drive-oms"), "-c", "plugin", "--", "sh", "-c",
+                      f"echo unsettled > {one.KEYED_ASK}.new && mv {one.KEYED_ASK}.new {one.KEYED_ASK}")
+            return False
+        return True
+
+    sent, first = now()
+    h.happens(ask, one.KEYED_WITHIN_S, every=one.READ_EVERY_S)
+    sent, answers = now()
+    faults = one.outcome_faults(sent, settled(answers), one.held_now(h), kinds=("order",))
+    s.check(not faults, f"node-freeze: every order sent while the writer was frozen ended once, those not known by "
+            f"their own key sent again, and the rows and entries held are those acknowledged, none twice "
+            f"({one.counted(sent, first, kinds=('order',))} before any was sent again"
+            f"{'; ' + str(len(faults)) + ' at fault: ' + '; '.join(faults[:5]) if faults else ''})")
