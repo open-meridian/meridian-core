@@ -11,7 +11,7 @@
 use std::sync::Mutex;
 
 use meridian_domain::v1::{
-    InstrumentReplacedEvent, ListReplacementsReply, ListReplacementsRequest,
+    InstrumentRecord, InstrumentReplacedEvent, ListReplacementsReply, ListReplacementsRequest,
 };
 
 use super::{Lake, LIST_REPLACEMENTS};
@@ -21,6 +21,15 @@ use super::{Lake, LIST_REPLACEMENTS};
 /// again.
 #[derive(Default)]
 pub(super) struct Listed(Mutex<(u64, i64)>);
+
+/// The record replaced and the one that stays: none where the event names
+/// only one.
+fn named(event: InstrumentReplacedEvent) -> Option<(String, InstrumentRecord)> {
+    let (replaced, record) = (event.replaced_instrument_id, event.instrument?);
+    let stays = &record.instrument_id;
+    let two = !replaced.is_empty() && !stays.is_empty() && replaced != *stays;
+    two.then_some((replaced, record))
+}
 
 impl Lake {
     /// A replacement heard. One not kept now is asked for at the next sweep.
@@ -34,27 +43,21 @@ impl Lake {
         }
     }
 
-    /// The one path of a replacement, heard or listed. Every member holds
-    /// the record that stays as the store said it; the writer that keeps the
-    /// aliases keeps this one, the first of a record standing.
+    /// One heard: every member remembers the record that stays as the store
+    /// said it, and the writer that keeps the aliases keeps this one, the
+    /// first of a record standing.
     fn take_replaced(&self, event: InstrumentReplacedEvent) -> crate::store::Result<()> {
-        let replaced = event.replaced_instrument_id;
-        let record = event.instrument.unwrap_or_default();
-        let stays = &record.instrument_id;
-        if replaced.is_empty() || stays.is_empty() || replaced == *stays {
+        let Some((replaced, record)) = named(event) else {
             return Ok(());
-        }
-        // Dated when the lake took it, never `replaced_at_ns`: the time is
-        // the control change's commit time too, which a replacement listed a
-        // month late would otherwise put before the changes it follows. No
-        // read goes by it.
+        };
         let now = self.clock.now_ns();
         let kept = if self.keeps() {
+            let stays = &record.instrument_id;
             self.store.keep_alias(&replaced, stays, now)
         } else {
             Ok(())
         };
-        self.remember(stays, &record, now);
+        self.remember(&record.instrument_id, &record, now);
         kept
     }
 
@@ -94,18 +97,30 @@ impl Lake {
                     return;
                 }
             };
-            let mut refused = None;
+            // Dated when the lake took them, never `replaced_at_ns`: the
+            // time is the control change's commit time too, which one listed
+            // a month late would otherwise put before the changes it
+            // follows. No read goes by it.
+            let now = self.clock.now_ns();
+            let (mut missed, mut records) = (Vec::new(), Vec::new());
             for event in page.replacements {
                 let sequence = event.sequence;
-                if !known.contains_key(&event.replaced_instrument_id) {
-                    if let Err(failed) = self.take_replaced(event) {
-                        refused = Some(failed);
-                        break;
-                    }
-                }
                 after = after.max(sequence);
-                *self.listed.0.lock().expect("listed poisoned") = (epoch, after);
+                let passed = known.contains_key(&event.replaced_instrument_id);
+                if let Some((replaced, record)) = named(event).filter(|_| !passed) {
+                    missed.push((replaced, record.instrument_id.clone(), now));
+                    records.push((sequence, record));
+                }
             }
+            let (kept, refused) = self.store.keep_aliases(&missed);
+            for (_, record) in &records[..kept] {
+                self.remember(&record.instrument_id, record, now);
+            }
+            // Up to the one refused, which the next sweep asks for again.
+            if let Some((sequence, _)) = refused.as_ref().and(records.get(kept)) {
+                after = sequence - 1;
+            }
+            *self.listed.0.lock().expect("listed poisoned") = (epoch, after);
             aliases = Some(known);
             self.publish_control();
             if let Some(failed) = refused {
