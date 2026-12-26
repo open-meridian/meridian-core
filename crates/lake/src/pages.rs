@@ -178,6 +178,16 @@ impl Marks {
         Marks { heads, of, unread }
     }
 
+    /// Those a cursor carries, of a read of `of`. One of them it says nothing
+    /// of is marked at 0, from where a catch-up is given every row.
+    pub fn carried(heads: BTreeMap<String, u64>, of: Vec<String>) -> Marks {
+        Marks {
+            heads,
+            of: of.into_iter().collect(),
+            unread: BTreeMap::new(),
+        }
+    }
+
     /// The heads, once each of `datasets` was read.
     // A stated limit: while the control database does not answer, a list of
     // outcomes, of expirations or of an instance's latest trades is refused to

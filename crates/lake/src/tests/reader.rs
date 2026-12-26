@@ -620,11 +620,16 @@ fn reading(primary: &Arc<MemoryStore>, replica: Option<Arc<dyn Store>>, applied:
 
 /// The trades recorded after `after`, a page of `page_size` at `cursor`:
 /// their keys' first two letters, the place they are answered at, and the next page's cursor.
-fn caught_up(
+fn caught_up(h: &Harness, after: u64, page: (i64, u32, &str)) -> (Vec<String>, u64, String) {
+    page_at(h, after, page).unwrap()
+}
+
+/// The same, or why it is refused.
+fn page_at(
     h: &Harness,
     after: u64,
     (as_of_ns, page_size, cursor): (i64, u32, &str),
-) -> (Vec<String>, u64, String) {
+) -> Result<(Vec<String>, u64, String), String> {
     crate::reader::begin();
     let request = ReadRequest {
         data_type: DataType::Trade,
@@ -652,12 +657,12 @@ fn caught_up(
         fields: Vec::new(),
     };
     let signal = envelope("signal-1", true, "");
-    let answer = tokio::task::block_in_place(|| h.lake.read(request, &signal)).unwrap();
+    let answer = tokio::task::block_in_place(|| h.lake.read(request, &signal))?;
     let keys = answer.rows.iter();
     let keys = keys.map(|row| row.meta().row_key[..2].to_string());
     let at = answer.watermark.partitions.iter();
     let at = at.filter(|at| at.partition == LIVE).map(|at| at.sequence);
-    (keys.collect(), at.sum(), answer.next_cursor)
+    Ok((keys.collect(), at.sum(), answer.next_cursor))
 }
 
 /// A trade recorded as a reader asks its primary's heads is given by that
@@ -765,4 +770,47 @@ async fn a_row_a_querys_mark_counts_is_in_its_answer() {
     let reply = tokio::task::block_in_place(|| h.lake.query_lake(request, &by)).unwrap();
     assert_eq!(stands(reply.watermark.as_ref(), DAILY), 2);
     assert_eq!(reply.prices.len(), 2, "counted by its mark, and left out");
+}
+
+/// A later page made by a member behind the first page: refused past its
+/// wait. It was answered from what that member had, short of rows the first
+/// page had counted, and nothing said so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_page_is_never_made_behind_the_first() {
+    let (primary, late) = (Arc::new(MemoryStore::new()), Arc::new(MemoryStore::new()));
+    sold(primary.as_ref(), &["t1", "t2", "t3"], NOW);
+    sold(late.as_ref(), &["t1"], NOW);
+    let (_, _, cursor) = caught_up(&reading(&primary, None, 3), 0, (0, 1, ""));
+    let behind = reading(&primary, Some(late), 1);
+    behind
+        .bus
+        .reads_after()
+        .set_bound(Duration::from_millis(20));
+    let refused = page_at(&behind, 0, (0, 1, &cursor)).expect_err("answered from behind it");
+    assert!(refused.contains("behind read_after"), "{refused}");
+}
+
+/// A later page of an answer this member does not hold is marked where its
+/// first page was, whatever was recorded since.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_page_another_member_makes_is_marked_as_the_first() {
+    let primary = Arc::new(MemoryStore::new());
+    sold(primary.as_ref(), &["t1", "t2"], NOW);
+    let (_, first, cursor) = caught_up(&reading(&primary, None, 2), 0, (0, 1, ""));
+    sold(primary.as_ref(), &["t3"], NOW + 1_000);
+    let (keys, at, next) = caught_up(&reading(&primary, None, 3), 0, (0, 1, &cursor));
+    assert_eq!((keys, next), (vec!["t2".to_string()], String::new()));
+    assert_eq!((first, at), (2, 2), "past the first page's cut-off");
+}
+
+/// A cursor that carries no marks, as the release before gave, is refused
+/// as any this lake did not give.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cursor_without_marks_is_refused() {
+    use base64::Engine as _;
+    let primary = Arc::new(MemoryStore::new());
+    sold(primary.as_ref(), &["t1", "t2"], NOW);
+    let old = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!("lake:{NOW}:1"));
+    let refused = page_at(&reading(&primary, None, 2), 0, (0, 1, &old)).unwrap_err();
+    assert_eq!(refused, "cursor: not a cursor this lake gave");
 }

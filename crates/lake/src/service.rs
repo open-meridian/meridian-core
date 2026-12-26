@@ -77,7 +77,9 @@ use prost::Message;
 pub use meridian_clock::Clock;
 
 mod filings;
+mod paged;
 mod replacements;
+use paged::Cursor;
 
 use crate::config::{DataConfig, Reader};
 use crate::read::{self, Against, Read};
@@ -4605,45 +4607,23 @@ impl Lake {
         self.read_within(reader_of(envelope), request, true, narrowed, None)
     }
 
-    /// The marks of a read of `kind` whose caller fixes its cut-off itself,
-    /// once it has them, and names it to each read it makes.
-    pub(crate) fn marks_of_the_past(
-        &self,
-        reader: &Reader,
-        kind: DataType,
-        sources: Option<&SourceChoice>,
-    ) -> crate::pages::Marks {
-        let sources = sources.cloned().unwrap_or_default();
-        let latest = When::Latest { at_ns: 0 };
-        let of = crate::pages::marked(&self.config(), reader, kind, &sources, &latest);
-        crate::pages::Marks::before(self.store.as_ref(), of, true)
+    /// The answer held for the later pages of the read `key` names.
+    fn page_held(&self, key: &str) -> Option<Arc<crate::pages::Placed>> {
+        let mut pages = self.pages.lock().expect("pages poisoned");
+        pages.find(key, std::time::Instant::now())
     }
 
-    /// A read as `reader`; `wants` says whether what it finds missing is
-    /// asked of the data plugins (a list read's; never QueryLake's, which
-    /// is read-only, W10.10). It keeps only the rows `narrowed` keeps
-    /// besides (contract v28, the filings slice: a fact's concepts, a
-    /// holding's reports), before the page is cut; and is marked at `marks`,
-    /// where its caller read them before it fixed the cut-off it names.
-    pub(crate) fn read_within(
+    /// [`Lake::read_within`]'s page at `cursor`, from the answer `held` where
+    /// it is, found by `held_as` and its cut-off.
+    fn read_page(
         &self,
         reader: Reader,
         request: ReadRequest,
         wants: bool,
         narrowed: read::Narrowed,
         marks: Option<crate::pages::Marks>,
+        (cursor, held, held_as): (Option<Cursor>, Option<Arc<crate::pages::Placed>>, String),
     ) -> Result<ReadAnswer, String> {
-        // What a held answer is found by (rulings 798, 808): this read, but
-        // for its page, and the configuration it is answered under.
-        let held_as = {
-            let mut asked = request.clone();
-            asked.cursor.clear();
-            asked.page_size = 0;
-            format!(
-                "{}|{wants}|{reader:?}|{narrowed:?}|{asked:?}",
-                self.generation.load(std::sync::atomic::Ordering::SeqCst)
-            )
-        };
         if !bounds::LIST_PRICES_REQUEST_SUBJECTS_COUNT.admits(request.subjects.len()) {
             return Err(format!(
                 "subjects names {}; 1 to 500",
@@ -4808,16 +4788,20 @@ impl Lake {
         let config = self.config();
         // The heads first, then the cut-off and the rows (M2 section 5 rule
         // 3): a catch-up from the mark is given what is written meanwhile.
-        let mut marks = marks.unwrap_or_else(|| {
-            crate::pages::Marks::before(
-                self.store.as_ref(),
-                crate::pages::marked(&config, &reader, request.data_type, &sources, &when),
-                crate::pages::of_the_past(&request, &when),
-            )
-        });
+        // A later page is marked where its first was, as its cursor says.
+        let of = || crate::pages::marked(&config, &reader, request.data_type, &sources, &when);
+        let mut marks = match (&held, &cursor, marks) {
+            (Some(held), ..) => held.marks.clone(),
+            (None, Some(at), _) => crate::pages::Marks::carried(at.heads.clone(), of()),
+            (None, None, Some(marks)) => marks,
+            (None, None, None) => {
+                let past = crate::pages::of_the_past(&request, &when);
+                crate::pages::Marks::before(self.store.as_ref(), of(), past)
+            }
+        };
         // The cut-off, carried by the cursor so every page reads as one.
-        let (as_of, offset) = match cursor_of(&request.cursor)? {
-            Some((as_of, offset)) => (as_of, offset),
+        let (as_of, offset) = match &cursor {
+            Some(at) => (at.as_of_ns, at.offset),
             None => (
                 if request.as_of_ns == 0 {
                     self.clock.now_ns()
@@ -4858,19 +4842,6 @@ impl Lake {
             }
         }
         let held_as = format!("{as_of}|{held_as}");
-        let held = (offset > 0)
-            .then(|| {
-                self.pages
-                    .lock()
-                    .expect("pages poisoned")
-                    .find(&held_as, std::time::Instant::now())
-            })
-            .flatten();
-        // A later page of an answer held says where its first page stood.
-        // INTERIM(v32): a later page of an answer not held -- made from memory, pushed out, or its first page made by another member -- is marked by the heads as it is made again, past the first page's cut-off, so a caller that catches up from a later page's mark and not from the first's never hears a row recorded between the two; ended by rows PR 1c, whose cursors carry the mark
-        if let Some(held) = &held {
-            marks = held.marks.clone();
-        }
         let priorities = self
             .store
             .priorities()
@@ -5052,7 +5023,16 @@ impl Lake {
         let total = placed.rows.len();
         let start = offset.min(total);
         let end = start.saturating_add(page).min(total);
-        let next = (end < total).then(|| cursor(as_of, end));
+        let next = (end < total).then(|| {
+            let heads = marks.heads.clone();
+            let (as_of_ns, offset) = (as_of, end);
+            Cursor {
+                as_of_ns,
+                offset,
+                heads,
+            }
+            .text()
+        });
         {
             let mut pages = self.pages.lock().expect("pages poisoned");
             if next.is_none() {
@@ -5099,6 +5079,7 @@ impl Lake {
             watermark: watermark(heads, &answered_from),
             next_cursor: next.unwrap_or_default(),
             as_of_ns: as_of,
+            heads: marks.heads.clone(),
         })
     }
 
@@ -5349,7 +5330,7 @@ impl Lake {
         let mut watermark = None;
         let next_cursor = loop {
             let lacking = most.saturating_sub(series.len()).min(500) as u32;
-            let start = cursor_of(&cursor)?.map_or(0, |(_, offset)| offset);
+            let start = Cursor::of(&cursor)?.map_or(0, |at| at.offset);
             let answer = self.read(
                 ReadRequest {
                     data_type: DataType::Series,
@@ -5417,7 +5398,14 @@ impl Lake {
                 series.push(listed);
             }
             if let Some(i) = full_at {
-                break crate::service::cursor(answer.as_of_ns, start + i);
+                let (as_of_ns, offset) = (answer.as_of_ns, start + i);
+                let heads = answer.heads;
+                break Cursor {
+                    as_of_ns,
+                    offset,
+                    heads,
+                }
+                .text();
             }
             if answer.next_cursor.is_empty() || series.len() >= most {
                 break answer.next_cursor;
@@ -8008,31 +7996,8 @@ pub struct ReadAnswer {
     /// The recorded-time cut-off the read was answered at, which every page
     /// of it reads at.
     pub as_of_ns: i64,
-}
-
-fn cursor(as_of: i64, offset: usize) -> String {
-    use base64::Engine as _;
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!("lake:{as_of}:{offset}"))
-}
-
-fn cursor_of(text: &str) -> Result<Option<(i64, usize)>, String> {
-    use base64::Engine as _;
-    if text.is_empty() {
-        return Ok(None);
-    }
-    let bad = || "cursor: not a cursor this lake gave".to_string();
-    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(text)
-        .map_err(|_| bad())?;
-    let said = String::from_utf8(bytes).map_err(|_| bad())?;
-    let mut parts = said.split(':');
-    match (parts.next(), parts.next(), parts.next(), parts.next()) {
-        (Some("lake"), Some(as_of), Some(offset), None) => Ok(Some((
-            as_of.parse().map_err(|_| bad())?,
-            offset.parse().map_err(|_| bad())?,
-        ))),
-        _ => Err(bad()),
-    }
+    /// The heads its first page was marked at, for its next page's cursor.
+    pub heads: BTreeMap<String, u64>,
 }
 
 thread_local! {
