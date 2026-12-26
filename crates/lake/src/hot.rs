@@ -1072,6 +1072,10 @@ impl Store for HotStore {
         self.inner.range_between(dataset)
     }
 
+    fn writes_a_transaction(&self, datasets: &[&str]) -> Result<usize> {
+        self.inner.writes_a_transaction(datasets)
+    }
+
     fn record_write_ahead(
         &self,
         batch: crate::store::WriteAheadBatch,

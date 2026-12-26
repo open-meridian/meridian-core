@@ -3003,6 +3003,15 @@ impl Lake {
         Ok(reply.encode_to_vec())
     }
 
+    /// How many of the first of `datasets`, each a write's in the stream's
+    /// order, one transaction records ([`crate::store::Store`]'s).
+    pub(crate) fn writes_a_transaction(
+        &self,
+        datasets: &[&str],
+    ) -> Result<usize, crate::store::StoreError> {
+        self.store.writes_a_transaction(datasets)
+    }
+
     /// What the lake found its write-ahead stream `stream` dropped, and each
     /// dataset's latest valid time recorded from it (W10.14).
     pub fn write_ahead_found(

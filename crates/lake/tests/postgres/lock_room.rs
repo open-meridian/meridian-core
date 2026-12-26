@@ -1,0 +1,409 @@
+//! A member's transactions held to its share of its server's lock table
+//! (v32; the lake's lock budget, `gate.rs`): one there is no room for waits
+//! before it is begun, holding no session and no head's lock, and is
+//! answered as it would have been.
+
+use super::*;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use meridian_changes::answering;
+use meridian_clock::Deadline;
+use meridian_lake::store::StoreError;
+
+/// The months of a dataset here, and the locks a read of them and a write
+/// beside them are counted at.
+const MONTHS: u64 = 10;
+const A_READ: u64 = 14 * MONTHS;
+const A_WRITE: u64 = 16 * (MONTHS + 8);
+const FROM_NS: i64 = 631_152_000 * 1_000_000_000;
+
+/// A database of `datasets`, each of one row and [`MONTHS`] months.
+struct Lake {
+    url: Scratch,
+    datasets: Vec<String>,
+}
+
+impl Lake {
+    fn of(datasets: usize) -> Self {
+        let url = databases(1).remove(0);
+        let lake = Self {
+            url,
+            datasets: (0..datasets).map(|_| unique("coinbase-1:room")).collect(),
+        };
+        let store = lake.member(4);
+        for dataset in &lake.datasets {
+            store
+                .record(dataset, vec![trade(dataset, "m0", "INS-1", FROM_NS)], 1)
+                .unwrap();
+            lake.made(dataset, 1..MONTHS);
+        }
+        lake
+    }
+
+    fn raw(&self) -> postgres::Client {
+        postgres::Client::connect(&self.url, postgres::NoTls).unwrap()
+    }
+
+    fn made(&self, dataset: &str, months: std::ops::Range<u64>) {
+        let mut raw = self.raw();
+        for m in months {
+            let month = format!("{:04}-{:02}", 1990 + m / 12, m % 12 + 1);
+            raw.execute("SELECT lake_make_month($1, $2)", &[&dataset, &month])
+                .unwrap();
+        }
+    }
+
+    fn member(&self, sessions: u32) -> PostgresStore {
+        let joined = if self.url.contains('?') { "&" } else { "?" };
+        let url = format!("{}{joined}application_name=lake_room", &*self.url);
+        PostgresStore::connect(&url, sessions).unwrap()
+    }
+
+    /// The member's sessions in a transaction, as the server has them.
+    fn begun(&self) -> i64 {
+        self.raw()
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity
+                  WHERE application_name = 'lake_room' AND datname = current_database()
+                    AND xact_start IS NOT NULL",
+                &[],
+            )
+            .unwrap()
+            .get(0)
+    }
+}
+
+/// `true` once `is` is, looked at for ten seconds at most.
+fn soon(is: impl Fn() -> bool) -> bool {
+    let end = Deadline::after(Duration::from_secs(10));
+    while !end.left().is_zero() {
+        if is() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    false
+}
+
+fn read(store: &PostgresStore, dataset: &str) -> Result<Vec<String>, StoreError> {
+    let rows = store.read(&latest_query(dataset, "INS-1", true))?;
+    Ok(keys_of(&rows))
+}
+
+/// A read of `dataset` stopped at its first row, its transaction open until
+/// it is let go.
+fn held(store: &Arc<PostgresStore>, dataset: &str) -> (Sender<()>, JoinHandle<()>) {
+    let (go, stopped): (_, Receiver<()>) = channel();
+    let (began, at_its_row) = channel();
+    let (store, query) = (Arc::clone(store), latest_query(dataset, "INS-1", true));
+    let reading = std::thread::spawn(move || {
+        store
+            .read_each(&query, &mut |_| {
+                began.send(()).unwrap();
+                stopped.recv().unwrap();
+                Ok(())
+            })
+            .unwrap();
+    });
+    at_its_row
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the read began");
+    (go, reading)
+}
+
+#[test]
+fn two_reads_past_the_share_go_one_after_the_other_and_both_are_answered() {
+    let lake = Lake::of(1);
+    let dataset = &lake.datasets[0];
+    let store = Arc::new(lake.member(2).with_lock_budget(A_READ + A_READ / 2));
+    let (go, first) = held(&store, dataset);
+    assert_eq!(store.locks_in_flight().1, A_READ);
+
+    let second = {
+        let (store, dataset) = (Arc::clone(&store), dataset.clone());
+        std::thread::spawn(move || read(&store, &dataset))
+    };
+    assert!(soon(|| store.locks_in_flight().2 == 1), "it never waited");
+    // It holds no snapshot, no head's lock, and not the other session of
+    // the member's two.
+    assert_eq!(lake.begun(), 1, "the first alone is begun");
+    let other = answering::until(Deadline::after(Duration::from_secs(2)), || store.heads());
+    other.expect("the other session is free");
+    lake.raw()
+        .execute("SELECT 1 FROM lake_partition FOR UPDATE NOWAIT", &[])
+        .expect("no head is held");
+
+    go.send(()).unwrap();
+    first.join().unwrap();
+    assert_eq!(second.join().unwrap().unwrap(), ["m0"]);
+    assert_eq!(store.locks_in_flight().1, 0);
+}
+
+#[test]
+fn a_write_asked_while_a_read_waits_is_recorded_before_it() {
+    let lake = Lake::of(1);
+    let dataset = lake.datasets[0].clone();
+    let store = Arc::new(lake.member(4).with_lock_budget(A_READ + A_READ / 2));
+    let (go, first) = held(&store, &dataset);
+    let waits = {
+        let (store, dataset) = (Arc::clone(&store), dataset.clone());
+        std::thread::spawn(move || read(&store, &dataset))
+    };
+    assert!(
+        soon(|| store.locks_in_flight().2 == 1),
+        "the read never waited"
+    );
+    let writes = {
+        let (store, dataset) = (Arc::clone(&store), dataset.clone());
+        let row = trade(&dataset, "w", "INS-1", FROM_NS + 1);
+        std::thread::spawn(move || store.record(&dataset, vec![row], 2))
+    };
+    assert!(
+        soon(|| store.locks_in_flight().2 == 2),
+        "the write never waited"
+    );
+    lake.raw()
+        .execute("SELECT 1 FROM lake_partition FOR UPDATE NOWAIT", &[])
+        .expect("the write that waits holds no head");
+    go.send(()).unwrap();
+    first.join().unwrap();
+    writes.join().unwrap().unwrap();
+    // The read asked first began after the write committed.
+    assert_eq!(waits.join().unwrap().unwrap(), ["w"]);
+    assert_eq!(store.locks_in_flight().1, 0);
+}
+
+#[test]
+fn a_place_is_given_back_after_an_error_a_panic_and_a_caller_that_gave_up() {
+    let lake = Lake::of(1);
+    let dataset = &lake.datasets[0];
+    let store = Arc::new(lake.member(4).with_lock_budget(A_READ));
+    let query = latest_query(dataset, "INS-1", true);
+    // Its epoch adopted, which no ask with an end does.
+    let again = vec![trade(dataset, "m0", "INS-1", FROM_NS)];
+    store.record(dataset, again, 2).unwrap();
+
+    let failed = store.read_each(&query, &mut |_| {
+        assert_eq!(store.locks_in_flight().1, A_READ);
+        Err(StoreError::Unavailable("its caller's".into()))
+    });
+    assert!(failed.is_err());
+    assert_eq!(store.locks_in_flight().1, 0, "after an error");
+
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        store.read_each(&query, &mut |_| panic!("its caller's"))
+    }));
+    assert!(panicked.is_err());
+    assert_eq!(store.locks_in_flight().1, 0, "after a panic");
+
+    // One given up on as its statement waits for the table.
+    let mut raw = lake.raw();
+    let mut locks = raw.transaction().unwrap();
+    locks
+        .batch_execute("LOCK TABLE lake_latest IN ACCESS EXCLUSIVE MODE")
+        .unwrap();
+    let ended = answering::until(Deadline::after(Duration::from_millis(300)), || {
+        read(&store, dataset)
+    });
+    assert!(ended.is_err(), "{ended:?}");
+    assert_eq!(store.locks_in_flight().1, 0, "after its caller gave up");
+    locks.rollback().unwrap();
+
+    // One given up on as it waits its turn: refused for load, not begun.
+    let (go, first) = held(&store, dataset);
+    let ended = answering::until(Deadline::after(Duration::from_millis(100)), || {
+        read(&store, dataset)
+    });
+    let said = ended.unwrap_err().to_string();
+    assert!(said.contains(meridian_bus::OUT_OF_LOCKS), "{said}");
+    assert!(said.contains("no room yet"), "{said}");
+    let row = trade(dataset, "w", "INS-1", FROM_NS + 1);
+    let ended = answering::until(Deadline::after(Duration::from_millis(100)), || {
+        store.record(dataset, vec![row], 2)
+    });
+    assert!(matches!(ended, Err(StoreError::Held(_))), "{ended:?}");
+    assert_eq!(store.locks_in_flight(), (Some(A_READ), A_READ, 0));
+    go.send(()).unwrap();
+    first.join().unwrap();
+    assert_eq!(read(&store, dataset).unwrap(), ["m0"]);
+}
+
+#[test]
+fn a_read_that_finds_more_months_than_were_known_is_counted_at_them() {
+    let lake = Lake::of(2);
+    let (grew, other) = (&lake.datasets[0], &lake.datasets[1]);
+    let store = Arc::new(lake.member(4).with_lock_budget(3 * A_READ));
+    assert_eq!(read(&store, grew).unwrap(), ["m0"]);
+    lake.made(grew, MONTHS..2 * MONTHS);
+
+    // Room for them: taken as the read finds them, and it is answered.
+    let (go, first) = held(&store, grew);
+    assert_eq!(store.locks_in_flight().1, 2 * A_READ);
+    go.send(()).unwrap();
+    first.join().unwrap();
+
+    // None: not waited for in its snapshot, and the next asks for them all.
+    lake.made(grew, 2 * MONTHS..3 * MONTHS);
+    let (go, first) = held(&store, other);
+    let said = read(&store, grew).unwrap_err().to_string();
+    assert!(said.contains(meridian_bus::OUT_OF_LOCKS), "{said}");
+    assert_eq!(store.locks_in_flight().1, A_READ);
+    let again = {
+        let (store, grew) = (Arc::clone(&store), grew.clone());
+        std::thread::spawn(move || read(&store, &grew))
+    };
+    assert!(soon(|| store.locks_in_flight().2 == 1), "it never waited");
+    go.send(()).unwrap();
+    first.join().unwrap();
+    assert_eq!(again.join().unwrap().unwrap(), ["m0"]);
+}
+
+#[test]
+fn a_write_to_a_range_made_since_it_was_counted_is_counted_at_its_lineage() {
+    let lake = Lake::of(2);
+    let (split, other) = (&lake.datasets[0], &lake.datasets[1]);
+    let store = Arc::new(lake.member(4).with_lock_budget(A_READ + A_WRITE));
+    let row = |key: &str, at: i64| vec![trade(split, key, "INS-1", FROM_NS + at)];
+    store.record(split, row("a", 1), 2).unwrap();
+    // Split and given months by another member, unknown to this one.
+    lake.member(2)
+        .split_partition(split, "test", "its size", 3)
+        .unwrap();
+    let child: String = lake
+        .raw()
+        .query_one(
+            "SELECT dataset FROM lake_partition
+              WHERE closed_at IS NULL AND starts_with(dataset, $1 || '/')
+                AND lo <= $2 AND hi >= $2",
+            &[split, &i32::from(meridian_lake::range::hash("INS-1"))],
+        )
+        .unwrap()
+        .get(0);
+    lake.made(&child, 0..MONTHS);
+
+    let (go, first) = held(&store, other);
+    let refused = store.record(split, row("b", 2), 4);
+    assert!(matches!(refused, Err(StoreError::Held(_))), "{refused:?}");
+    assert_eq!(store.locks_in_flight().1, A_READ);
+    go.send(()).unwrap();
+    first.join().unwrap();
+    store.record(split, row("b", 2), 5).unwrap();
+    assert_eq!(read(&store, split).unwrap(), ["b"]);
+    assert_eq!(store.locks_in_flight().1, 0);
+}
+
+#[test]
+fn a_read_of_few_months_by_its_window_waits_for_nothing() {
+    let lake = Lake::of(1);
+    let dataset = &lake.datasets[0];
+    let store = Arc::new(lake.member(4).with_lock_budget(A_READ));
+    let (go, first) = held(&store, dataset);
+    let mut query = latest_query(dataset, "INS-1", false);
+    query.when = When::Range {
+        from_ns: FROM_NS,
+        until_ns: FROM_NS + 86_400 * 1_000_000_000,
+    };
+    assert_eq!(keys_of(&store.read(&query).unwrap()), ["m0"]);
+    assert!(store.rows_in_force().is_ok(), "the catalogue's figure");
+    assert_eq!(store.locks_in_flight().1, A_READ);
+    go.send(()).unwrap();
+    first.join().unwrap();
+}
+
+#[test]
+fn a_write_ahead_batch_is_cut_where_its_datasets_pass_the_share() {
+    let lake = Lake::of(3);
+    let [a, b, c] = [0, 1, 2].map(|at| lake.datasets[at].as_str());
+    let store = lake.member(4);
+    let cut = |store: &PostgresStore, of: &[&str]| store.writes_a_transaction(of).unwrap();
+    assert_eq!(
+        cut(&store.with_lock_budget(A_WRITE - 1), &[a, b]),
+        1,
+        "one at least"
+    );
+    let two = lake.member(4).with_lock_budget(A_WRITE + 16 * MONTHS);
+    assert_eq!(cut(&two, &[a, b, c]), 2);
+    assert_eq!(cut(&two, &[a, b, a, b, c, a]), 4, "a dataset counted once");
+    assert_eq!(cut(&two, &[c, "", c]), 3);
+}
+
+/// The writer cuts what it took from the stream there, and the rest is the
+/// next transaction's, in the stream's order.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_write_ahead_writer_records_a_cut_batch_in_the_streams_order() {
+    use meridian_lake::write_ahead::{cut, Taken};
+    tokio::task::block_in_place(|| {
+        let made = Lake::of(3);
+        let store = made.member(4).with_lock_budget(A_WRITE + 16 * MONTHS);
+        let lake = ha_lake(&Arc::new(store), "lake-1", &made.datasets[0]);
+        let taken = |n: u64| Taken {
+            sequence: n,
+            at_ns: n as i64,
+            topic: meridian_lake::service::RECORD_TRADES.into(),
+            reply_to: None,
+            after: None,
+            envelope: meridian_bus::Envelope::default(),
+            dataset: made.datasets[(n as usize - 1) % 3].clone(),
+            timeout_ms: None,
+        };
+        let mut batch: Vec<Taken> = (1..=7).map(taken).collect();
+        let mut cuts = Vec::new();
+        while !batch.is_empty() {
+            let left = tokio::runtime::Handle::current().block_on(cut(&lake, &mut batch));
+            cuts.push(batch.iter().map(|w| w.sequence).collect::<Vec<_>>());
+            batch = left;
+        }
+        assert_eq!(cuts, [vec![1, 2], vec![3, 4], vec![5, 6], vec![7]]);
+    });
+}
+
+/// The share is by the server's own figures, read as a connection to it is
+/// opened, and nothing is held back where it has none to share.
+#[test]
+fn a_members_share_is_read_from_its_server() {
+    let lake = Lake::of(1);
+    let row = lake
+        .raw()
+        .query_one(
+            "SELECT current_setting('max_locks_per_transaction')::bigint,
+                    current_setting('max_connections')::bigint",
+            &[],
+        )
+        .unwrap();
+    let (setting, connections): (i64, i64) = (row.get(0), row.get(1));
+    let budget = ((setting - 64).max(0) * (connections + 22) / 2) as u64;
+    let share = |store: &PostgresStore| store.locks_in_flight().0;
+    let store = lake.member(4);
+    assert_eq!(share(&store), Some(budget).filter(|budget| *budget > 0));
+    let store = store.among(16);
+    assert_eq!(
+        share(&store),
+        Some(budget / 4).filter(|share| *share > 0),
+        "4 of the lake's 16"
+    );
+}
+
+/// The count a read is held to beside what its transaction is seen to hold.
+#[test]
+fn a_reads_count_is_what_its_months_lock() {
+    let lake = Lake::of(1);
+    let store = Arc::new(lake.member(2).with_lock_budget(1_000_000));
+    let (go, first) = held(&store, &lake.datasets[0]);
+    let locked: i64 = lake
+        .raw()
+        .query_one(
+            "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+               JOIN pg_class c ON c.oid = l.relation
+              WHERE a.application_name = 'lake_room'
+                AND a.datname = current_database() AND l.locktype = 'relation'
+                AND c.relname ~ '^lake_row_[0-9a-f]{16}_'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    go.send(()).unwrap();
+    first.join().unwrap();
+    assert_eq!(locked as u64, A_READ);
+}

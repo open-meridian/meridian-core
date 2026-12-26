@@ -1,0 +1,416 @@
+//! What each transaction of this store that names no month asks of its
+//! member's [`Gate`], and how many months that is: each range's count, from
+//! Postgres's catalogue, as this store last read it.
+//!
+//! The place is asked for before a session is taken, by the count known by
+//! then. A transaction that finds more once begun takes the more where
+//! there is room and is refused where there is none, never waiting as it
+//! holds a snapshot or a lock: what it found is known to the next.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
+
+use meridian_clock::Deadline;
+use postgres::{GenericClient, Transaction};
+
+use super::{unavailable, Connection, PostgresStore, Result, StoreError};
+use crate::gate::{Asks, Place, A_MONTH_READ, A_MONTH_WRITTEN};
+use crate::leaves::MONTHS_A_TRANSACTION;
+use crate::row::Observation;
+
+/// How old the lake's own count of months may be: it is every range's, which
+/// no one transaction reads.
+const EVERY_MONTH_KEPT_FOR: Duration = Duration::from_secs(60);
+
+/// The longest window whose months are read uncounted: a year.
+pub(super) const FEW_MONTHS_NS: i64 = 366 * 86_400 * 1_000_000_000;
+
+/// Every partition of the datasets ($1), open and closed, with the months'
+/// tables each has.
+const RANGES_AND_MONTHS: &str = "SELECT p.dataset,
+            (SELECT count(*) FROM pg_inherits i
+              WHERE i.inhparent = to_regclass('lake_row_' ||
+                    left(encode(sha256(convert_to(p.dataset, 'UTF8')), 'hex'), 16)))
+       FROM lake_partition p
+      WHERE p.dataset = ANY($1)
+         OR EXISTS (SELECT 1 FROM unnest($1::text[]) AS d(id)
+                     WHERE starts_with(p.dataset, d.id || '/'))";
+
+/// Every month's table of `lake_row`, whatever its range.
+const EVERY_MONTH: &str = "SELECT count(*) FROM pg_inherits m
+       JOIN pg_inherits r ON r.inhrelid = m.inhparent
+      WHERE r.inhparent = 'lake_row'::regclass";
+
+/// The months' tables a store knows of.
+#[derive(Debug, Default)]
+pub(super) struct Months {
+    /// Each dataset's partitions, each with its own.
+    of: Mutex<HashMap<String, BTreeMap<String, u64>>>,
+    /// Every one the lake keeps, and when that is read again.
+    every: Mutex<Option<(u64, Deadline)>>,
+}
+
+impl Months {
+    fn of(&self) -> std::sync::MutexGuard<'_, HashMap<String, BTreeMap<String, u64>>> {
+        self.of.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn every(&self) -> std::sync::MutexGuard<'_, Option<(u64, Deadline)>> {
+        self.every.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Each read again before its next transaction: a batch failed.
+    pub(super) fn forget(&self) {
+        self.of().clear();
+        *self.every() = None;
+    }
+
+    /// The datasets of `partitions` read again likewise: some were made.
+    pub(super) fn made_in<'a>(&self, partitions: impl IntoIterator<Item = &'a str>) {
+        let mut known = self.of();
+        for partition in partitions {
+            known.remove(crate::range::dataset_of(partition));
+        }
+    }
+}
+
+/// What one write's transaction may lock, across its datasets.
+pub(super) struct Room<'a> {
+    place: &'a mut Place,
+    locks: u64,
+}
+
+impl<'a> Room<'a> {
+    pub(super) fn of(place: &'a mut Place) -> Self {
+        Self {
+            place,
+            locks: MADE_IN_IT,
+        }
+    }
+}
+
+/// The months a write's own transaction may make.
+const MADE_IN_IT: u64 = MONTHS_A_TRANSACTION as u64 * A_MONTH_WRITTEN;
+
+/// The months of those of `known`'s ranges that hold one of `anchors`: the
+/// open one each is written to and every one that was split from.
+fn months_of_lineages(known: &BTreeMap<String, u64>, anchors: &BTreeSet<u16>) -> u64 {
+    known
+        .iter()
+        .filter(|(partition, _)| {
+            let (_, lo, hi) = crate::range::parse(partition);
+            anchors.range(lo..=hi).next().is_some()
+        })
+        .map(|(_, months)| months)
+        .sum()
+}
+
+/// Every partition of `datasets`, and its months' tables.
+pub(super) fn ranges_and_months(
+    client: &mut impl GenericClient,
+    datasets: &[String],
+) -> Result<BTreeMap<String, u64>> {
+    let found = client
+        .query(RANGES_AND_MONTHS, &[&datasets])
+        .map_err(unavailable)?;
+    Ok(found
+        .iter()
+        .map(|row| (row.get(0), row.get::<_, i64>(1) as u64))
+        .filter(|(partition, _): &(String, u64)| crate::range::is_of_any(partition, datasets))
+        .collect())
+}
+
+impl PostgresStore {
+    /// The store, one of `connections` the lake's members may hold to its
+    /// database in all, as the chart counts them: its share of the locks
+    /// its server has room for is by them ([`crate::gate`]).
+    pub fn among(self, connections: u32) -> Self {
+        self.gate.among(connections);
+        self
+    }
+
+    /// The store, `budget` in place of what its server has room for: a
+    /// test's.
+    #[doc(hidden)]
+    pub fn with_lock_budget(self, budget: u64) -> Self {
+        self.gate.given(budget);
+        self
+    }
+
+    /// The member's share of its server's locks, none where it holds
+    /// nothing back; what its transactions in flight may take of it; and
+    /// how many wait: a test's.
+    #[doc(hidden)]
+    pub fn locks_in_flight(&self) -> (Option<u64>, u64, usize) {
+        let (in_flight, waiting) = self.gate.in_flight();
+        (self.gate.share(), in_flight, waiting)
+    }
+
+    /// When a transaction asked for now is given up on: the pool's own time
+    /// for a session, the place's wait within it.
+    fn given_up_at(&self) -> Deadline {
+        Deadline::after(self.pool.wait())
+    }
+
+    /// Room for `locks`, waited for until `end`, and no longer than this
+    /// thread's caller waits.
+    fn room(&self, asks: Asks, locks: u64, end: Deadline) -> Result<Place> {
+        let (_, mut until) = meridian_changes::answering::within(end.left());
+        if let Some(waiting) = meridian_budget::waiting() {
+            let caller = Deadline::at(waiting.until);
+            if caller.left() < until.left() {
+                until = caller;
+            }
+        }
+        self.gate
+            .enter(asks, locks, until)
+            .map_err(|(in_flight, share)| {
+                no_room(
+                    asks,
+                    &format!(
+                        "{locks} locks, beside the {in_flight} its member's others may take of a \
+                         share of {share}"
+                    ),
+                )
+            })
+    }
+
+    /// The months of each of `datasets`' ranges, read where one is not known.
+    fn months_known(
+        &self,
+        datasets: &[String],
+        end: Deadline,
+    ) -> Result<HashMap<String, BTreeMap<String, u64>>> {
+        let unknown: Vec<String> = {
+            let known = self.months.of();
+            let unknown = datasets.iter().filter(|of| !known.contains_key(*of));
+            unknown.cloned().collect()
+        };
+        if !unknown.is_empty() {
+            let found = ranges_and_months(&mut *self.conn_by(end)?, &unknown)?;
+            self.know(&unknown, &found);
+        }
+        let known = self.months.of();
+        let each = datasets.iter();
+        Ok(each
+            .map(|of| (of.clone(), known.get(of).cloned().unwrap_or_default()))
+            .collect())
+    }
+
+    /// `found`, every partition of `datasets`, known from here on.
+    fn know(&self, datasets: &[String], found: &BTreeMap<String, u64>) {
+        let mut known = self.months.of();
+        for dataset in datasets {
+            let its = found
+                .iter()
+                .filter(|(p, _)| crate::range::is_of(p, dataset));
+            let its = its.map(|(p, months)| (p.clone(), *months)).collect();
+            known.insert(dataset.clone(), its);
+        }
+    }
+
+    /// A session to read every month of `datasets`' ranges on, and its place
+    /// among its member's: the session goes back first.
+    pub(super) fn conn_to_read(&self, datasets: &[String]) -> Result<(Place, Connection)> {
+        let end = self.given_up_at();
+        let mut months = 0;
+        if self.gate.share().is_some() {
+            let known = self.months_known(datasets, end)?;
+            months = known.values().flat_map(BTreeMap::values).sum();
+        }
+        let place = self.room(Asks::Read, months * A_MONTH_READ, end)?;
+        Ok((place, self.conn_by(end)?))
+    }
+
+    /// A session for a statement that names no range, and its place: it
+    /// locks every month the lake keeps.
+    ///
+    /// KNOWN GAP: one that needs more than the member's whole share goes
+    /// uncounted, as before the gate. A page's rows are read so
+    /// (`rows_at`), many a second, and one at a time they would hold each
+    /// other up; they are to name their ranges.
+    pub(super) fn conn_to_read_every_month(&self) -> Result<(Place, Connection)> {
+        let end = self.given_up_at();
+        let Some(share) = self.gate.share() else {
+            return Ok((Place::uncounted(), self.conn_by(end)?));
+        };
+        let known = *self.months.every();
+        let months = match known.filter(|(_, until)| !until.left().is_zero()) {
+            Some((months, _)) => months,
+            None => {
+                let months: i64 = self
+                    .conn_by(end)?
+                    .query_one(EVERY_MONTH, &[])
+                    .map_err(unavailable)?
+                    .get(0);
+                let until = Deadline::after(EVERY_MONTH_KEPT_FOR);
+                *self.months.every() = Some((months as u64, until));
+                months as u64
+            }
+        };
+        let locks = months * A_MONTH_READ;
+        let place = match locks <= share {
+            true => self.room(Asks::Read, locks, end)?,
+            false => Place::uncounted(),
+        };
+        Ok((place, self.conn_by(end)?))
+    }
+
+    /// `found`, the ranges a read is about to name in its transaction, held
+    /// to `place`.
+    pub(super) fn read_holds(
+        &self,
+        place: &mut Place,
+        datasets: &[String],
+        found: &BTreeMap<String, u64>,
+    ) -> Result<()> {
+        self.know(datasets, found);
+        let locks = found.values().sum::<u64>() * A_MONTH_READ;
+        match place.grows_to(locks) {
+            true => Ok(()),
+            false => Err(no_room(Asks::Read, &grown(locks))),
+        }
+    }
+
+    /// A session to record `parts` on, each a dataset and its rows, in one
+    /// transaction, and its place: a write reads its subjects' last
+    /// sequences in every month of the ranges they were ever in.
+    pub(super) fn conn_to_write<'a>(
+        &self,
+        parts: impl Iterator<Item = (&'a str, &'a [Observation])>,
+    ) -> Result<(Place, Connection)> {
+        let end = self.given_up_at();
+        let mut months = 0;
+        if self.gate.share().is_some() {
+            let mut anchors: BTreeMap<&str, BTreeSet<u16>> = BTreeMap::new();
+            for (dataset, rows) in parts {
+                let subjects: BTreeSet<&str> = rows.iter().map(Observation::subject).collect();
+                let hashed = subjects.into_iter().map(crate::range::hash);
+                anchors.entry(dataset).or_default().extend(hashed);
+            }
+            let datasets: Vec<String> = anchors.keys().map(|of| of.to_string()).collect();
+            let known = self.months_known(&datasets, end)?;
+            let every_key = self.every_key_latest();
+            for (dataset, anchors) in &anchors {
+                let known = &known[*dataset];
+                months += match every_key {
+                    true => months_of_lineages(known, anchors),
+                    false => known.values().sum(),
+                };
+            }
+        }
+        let place = self.room(Asks::Write, months * A_MONTH_WRITTEN + MADE_IN_IT, end)?;
+        Ok((place, self.conn_by(end)?))
+    }
+
+    /// Whether `lake_latest` was found to hold every key, so a write reads
+    /// its keys' latest versions there and not in every range.
+    fn every_key_latest(&self) -> bool {
+        self.latest_all.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// `dataset`'s rows about to be written in `tx` to the ranges holding
+    /// `anchors`, held to `room` with what `tx` wrote of others before:
+    /// `open` its open ranges as `tx` read them, one of which this store may
+    /// not know. Before any head's lock is taken.
+    pub(super) fn write_holds(
+        &self,
+        tx: &mut Transaction<'_>,
+        dataset: &str,
+        open: &[crate::range::Open],
+        anchors: &BTreeSet<u16>,
+        room: &mut Room<'_>,
+    ) -> Result<()> {
+        if self.gate.share().is_none() {
+            return Ok(());
+        }
+        let known = self.months.of().get(dataset).cloned();
+        let known = known.filter(|known| open.iter().all(|o| known.contains_key(&o.partition)));
+        let known = match known {
+            Some(known) => known,
+            None => {
+                let datasets = [dataset.to_string()];
+                let found = ranges_and_months(tx, &datasets)?;
+                self.know(&datasets, &found);
+                found
+            }
+        };
+        let months = match self.every_key_latest() {
+            true => months_of_lineages(&known, anchors),
+            false => known.values().sum(),
+        };
+        room.locks += months * A_MONTH_WRITTEN;
+        match room.place.grows_to(room.locks) {
+            true => Ok(()),
+            false => Err(no_room(Asks::Write, &grown(room.locks))),
+        }
+    }
+
+    /// How many of the first of `datasets`, each a write's, one transaction
+    /// is to record: as many as its member's share has room for, and one at
+    /// least.
+    pub(super) fn writes_a_transaction(&self, datasets: &[&str]) -> Result<usize> {
+        let Some(share) = self.gate.share() else {
+            return Ok(datasets.len());
+        };
+        let named: BTreeSet<&str> = datasets.iter().copied().collect();
+        let named: Vec<String> = named.into_iter().map(str::to_string).collect();
+        let mut known = self.months_known(&named, self.given_up_at())?;
+        let mut locks = MADE_IN_IT;
+        let fit = datasets.iter().position(|dataset| {
+            // Counted once: the next write to it reads the same months.
+            let its = known.remove(*dataset).unwrap_or_default();
+            locks += its.values().sum::<u64>() * A_MONTH_WRITTEN;
+            locks > share
+        });
+        Ok(fit.unwrap_or(datasets.len()).max(1))
+    }
+}
+
+fn grown(locks: u64) -> String {
+    format!("{locks} locks, more than were asked for: months were made since they were counted")
+}
+
+/// Refused for load, before anything is sent or with nothing kept: a read
+/// in the words a full lock table is answered in, a write as one held.
+fn no_room(asks: Asks, why: &str) -> StoreError {
+    let said = format!("the database's lock table has no room yet for {why}; ask again");
+    match asks {
+        Asks::Read => StoreError::Unavailable(format!("{said} {}", meridian_bus::OUT_OF_LOCKS)),
+        Asks::Write => StoreError::Held(said),
+    }
+}
+
+/// What a connection opened reads of its server for the member's [`Gate`],
+/// after its timeline ([`meridian_changes::timeline::Watching`]): either
+/// figure changes only as the server is started again, which ends every
+/// connection to it.
+///
+/// [`Gate`]: crate::gate::Gate
+#[derive(Debug)]
+pub(super) struct Opened {
+    pub(super) watching: meridian_changes::timeline::Watching,
+    pub(super) gate: std::sync::Arc<crate::gate::Gate>,
+}
+
+impl r2d2::CustomizeConnection<postgres::Client, postgres::Error> for Opened {
+    fn on_acquire(
+        &self,
+        client: &mut postgres::Client,
+    ) -> std::result::Result<(), postgres::Error> {
+        self.watching.on_acquire(client)?;
+        // Within the opening's own time, as the timeline's look is.
+        let end = Deadline::after(meridian_changes::DATABASE_GIVE_UP);
+        let read = meridian_changes::answering::until(end, || {
+            client.query_one(
+                "SELECT current_setting('max_locks_per_transaction')::bigint,
+                        current_setting('max_connections')::bigint",
+                &[],
+            )
+        })?;
+        let (setting, connections): (i64, i64) = (read.get(0), read.get(1));
+        self.gate.server(setting as u64, connections as u64);
+        Ok(())
+    }
+}

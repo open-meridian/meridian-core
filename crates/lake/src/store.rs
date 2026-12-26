@@ -978,6 +978,13 @@ pub trait Store: Send + Sync {
         Err(no_write_ahead())
     }
 
+    /// How many of the first of `datasets`, each a write's from the
+    /// write-ahead stream in its order, one transaction records: every one,
+    /// where the store bounds none.
+    fn writes_a_transaction(&self, datasets: &[&str]) -> Result<usize> {
+        Ok(datasets.len())
+    }
+
     /// What the write-ahead stream dropped that the lake has found, and each
     /// dataset's latest valid time recorded from it (W10.14): what a writer
     /// that starts goes on with.

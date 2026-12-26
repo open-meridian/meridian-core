@@ -16889,6 +16889,9 @@ mod never_split;
 #[path = "postgres/moves.rs"]
 mod moves;
 
+#[path = "postgres/lock_room.rs"]
+mod lock_room;
+
 #[path = "postgres/moved_in.rs"]
 mod moved_in;
 

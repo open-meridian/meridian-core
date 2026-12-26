@@ -1667,11 +1667,21 @@ async fn written_until_gone(
             }
         };
         let mut stall = Stall::new(STALL_AFTER);
+        // Taken from the stream and left to the next transaction.
+        let mut left = Vec::new();
         loop {
             let next = writer.next();
             place.store(next, Ordering::Relaxed);
-            let batch = match read(&mut messages, &mut stall, next, &mut stream, &writer).await {
-                Read::Batch(batch) => batch,
+            let came = if left.is_empty() {
+                read(&mut messages, &mut stall, next, &mut stream, &writer).await
+            } else {
+                Read::Batch(std::mem::take(&mut left))
+            };
+            let batch = match came {
+                Read::Batch(mut batch) => {
+                    left = cut(&lake, &mut batch).await;
+                    batch
+                }
                 Read::TakenBack => {
                     tracing::info!(
                         next,
@@ -1759,6 +1769,34 @@ async fn written_until_gone(
                     break;
                 }
             }
+        }
+    }
+}
+
+/// `batch` cut to the writes one transaction records
+/// ([`Store::writes_a_transaction`]): the rest, left to the next.
+///
+/// [`Store::writes_a_transaction`]: crate::store::Store::writes_a_transaction
+pub async fn cut(lake: &Arc<Lake>, batch: &mut Vec<Taken>) -> Vec<Taken> {
+    if batch.len() < 2 {
+        return Vec::new();
+    }
+    let named: Vec<String> = batch.iter().map(|write| write.dataset.clone()).collect();
+    let lake = Arc::clone(lake);
+    let most = tokio::task::spawn_blocking(move || {
+        let named: Vec<&str> = named.iter().map(String::as_str).collect();
+        lake.writes_a_transaction(&named)
+    });
+    match most.await {
+        Ok(Ok(most)) => batch.split_off(most.max(1).min(batch.len())),
+        Ok(Err(failed)) => {
+            // Whole, as it came: its transaction says why.
+            tracing::debug!(%failed, "a write-ahead batch was not cut");
+            Vec::new()
+        }
+        Err(failed) => {
+            tracing::warn!(%failed, "a write-ahead batch was not cut");
+            Vec::new()
         }
     }
 }

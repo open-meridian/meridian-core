@@ -31,6 +31,7 @@
 //! the platform, and no row, licence or entitlement is in any report.
 
 pub mod config;
+pub(crate) mod gate;
 pub mod hot;
 pub(crate) mod leaves;
 pub mod migrations;

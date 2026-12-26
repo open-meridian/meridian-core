@@ -31,6 +31,15 @@
 //! the statement reads) or *lake* (14 x every month the lake keeps). None
 //! is walked a month a transaction yet.
 //!
+//! A member holds its reads and writes to its share of that table
+//! ([`crate::gate`], v32): one of the *range* class is counted at 14 a month
+//! of its ranges (16 where it writes) before it is begun, and waits its turn
+//! where there is no room; a read by a window of over a year is counted as
+//! its ranges are. One of the *lake* class is counted where every month the
+//! lake keeps fits the share. KNOWN GAP: past that it is not, nor is
+//! anything here that no caller waits on: retention, the backfills, the
+//! scrub, a page converted, and a move's statements.
+//!
 //! | Statement of `lake_row` (`postgres.rs`) | Statements | Class | Locks |
 //! |---|---|---|---|
 //! | months made before the rows (`make_months`: write, move, legacy conversion) | by function | bounded | eight a transaction, of one range, about 19 each |

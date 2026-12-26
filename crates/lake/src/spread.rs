@@ -1390,6 +1390,10 @@ impl Store for Spread {
         Ok(None)
     }
 
+    fn writes_a_transaction(&self, datasets: &[&str]) -> Result<usize> {
+        self.own().writes_a_transaction(datasets)
+    }
+
     fn record_write_ahead(
         &self,
         mut batch: WriteAheadBatch,

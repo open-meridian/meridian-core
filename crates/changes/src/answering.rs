@@ -76,7 +76,7 @@ pub fn ends() -> bool {
 
 /// `bound` from now and its end, or what is left of this thread's asks where
 /// that is sooner, for what is asked for it on another.
-pub(crate) fn within(bound: Duration) -> (Duration, Deadline) {
+pub fn within(bound: Duration) -> (Duration, Deadline) {
     match UNTIL.get().map(|end| (end.left(), end)) {
         Some(sooner) if sooner.0 < bound => sooner,
         _ => (bound, Deadline::after(bound)),
@@ -274,6 +274,11 @@ impl Sessions {
 
     pub fn answers(&self) -> &Arc<Answers> {
         &self.answers
+    }
+
+    /// The pool's own time for a session.
+    pub fn wait(&self) -> Duration {
+        self.pool.connection_timeout()
     }
 
     /// A session, waited for as long as the pool's own time.
