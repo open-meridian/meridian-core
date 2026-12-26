@@ -9023,6 +9023,17 @@ fn opened_by_the_follower(urls: &[Scratch], partition: &str) {
     }
 }
 
+/// One pass of `member`'s follower, as bor-bin runs it, where `unopened`:
+/// the partitions the record gives its group opened from the record by its
+/// own writer, which the mover's hand-on of the open did before it.
+fn followed_once(member: &meridian_bor::spread::Spread, unopened: bool) {
+    if unopened {
+        let stores: Vec<_> = (0..2).map(|d| member.database(d).clone()).collect();
+        PostgresStore::read_owners_from(&stores).unwrap();
+        stores.iter().for_each(|store| store.opens_owned());
+    }
+}
+
 /// `member`'s follower running, as bor-bin runs it: each partition the
 /// record gives its group is opened from the record, whoever moved it.
 fn follows(member: &meridian_bor::spread::Spread) {
@@ -9371,6 +9382,8 @@ async fn a_takeover_of_a_moves_target_group_while_it_opens_leaves_the_head_at_th
         assert!(h.mover.begin(&partition));
         h.mover.run(&partition, 1, &Asked::default())
     });
+    let unopened = taking.lock().unwrap().is_none();
+    blocking(|| followed_once(&h.one.1, unopened));
     points::disarm("book.open.epoch", &partition);
     assert!(matches!(ended, Ok(Ended::Moved(_))), "{ended:?}");
     let took = taking.lock().unwrap().take().expect("the open was reached");
@@ -10059,6 +10072,8 @@ async fn a_takeover_at_one_group_while_a_later_groups_writer_opens_from_the_reco
         assert!(h.mover.begin(&partition));
         h.mover.run(&partition, 1, &Asked::default())
     });
+    let unopened = taking.lock().unwrap().is_none();
+    blocking(|| followed_once(&h.one.1, unopened));
     meridian_changes::moves::points::disarm("book.open.epoch", &partition);
     assert!(matches!(ended, Ok(Ended::Moved(_))), "{ended:?}");
     let took = taking.lock().unwrap().take().expect("the open was reached");
@@ -10150,6 +10165,8 @@ async fn a_writer_frozen_at_its_open_from_the_record_with_its_token_chosen_holds
         assert!(h.mover.begin(&partition));
         h.mover.run(&partition, 1, &Asked::default())
     });
+    let unopened = frozen.lock().unwrap().is_none();
+    blocking(|| followed_once(&h.one.1, unopened));
     points::disarm("book.open.epoch", &partition);
     let (ones_took, zeros_took, waited) =
         frozen.lock().unwrap().take().expect("the open was reached");
@@ -10237,6 +10254,8 @@ async fn a_mover_frozen_at_its_open_holds_no_other_groups_takeover_past_the_open
         assert!(h.mover.begin(&partition));
         h.mover.run(&partition, 1, &Asked::default())
     });
+    let unopened = frozen.lock().unwrap().is_none();
+    blocking(|| followed_once(&h.one.1, unopened));
     points::disarm("book.open.written", &partition);
     let (ones_took, zeros_took, waited) = frozen.lock().unwrap().take().expect(
         "the open was frozen with its head written (book.open.written), and group 1's takeover \
