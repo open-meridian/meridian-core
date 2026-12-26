@@ -4704,6 +4704,9 @@ chart-check:
 		|| { echo "chart-check FAILED: the preflight does not judge the tolerant database's memory by its 107 connections" >&2; exit 1; }; \
 	echo "$$plain" | grep -A1 "name: MERIDIAN_PREFLIGHT_DATABASE_MAX_LOCKS" | grep -q 'value: "512"' \
 		|| { echo "chart-check FAILED: the preflight does not judge the tolerant database's memory by its 512 locks a transaction" >&2; exit 1; }; \
+	$(HELM_TEMPLATE) check deploy/chart $$base --set lake.writerGroups=2 --set lake.databases=2 --show-only templates/preflight-job.yaml 2>/dev/null \
+		| grep -A1 "name: MERIDIAN_LAKE_DATABASES" | grep -q 'value: "2"' \
+		|| { echo "chart-check FAILED: the preflight is not told the lake is on 2 databases, so it cannot say the second's months were not counted" >&2; exit 1; }; \
 	patroni="$$($(HELM_TEMPLATE) check deploy/chart $$base $$ha 2>/dev/null)"; \
 	echo "$$patroni" | grep -q "^ *max_connections: 303$$" \
 		|| { echo "chart-check FAILED: the ha database is not given max_connections: 303 under Patroni" >&2; exit 1; }; \

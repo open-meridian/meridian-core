@@ -201,6 +201,13 @@ spec:
                   name: {{ .Values.lake.database.existingSecret | default (include "meridian-runtime.databaseSecret" $) }}
                   key: {{ .Values.lake.database.key | default .Values.database.key }}
                   optional: true
+            {{- $lakes := int (include "meridian-runtime.storeDatabases" (dict "top" $ "component" "lake" "values" .Values.lake)) }}
+            {{- if gt $lakes 1 }}
+            # Its databases, of which the check reads this first alone: it
+            # says that the others' months were not counted.
+            - name: MERIDIAN_LAKE_DATABASES
+              value: {{ $lakes | quote }}
+            {{- end }}
             - name: MERIDIAN_DATABASE_URL
               valueFrom:
                 secretKeyRef:

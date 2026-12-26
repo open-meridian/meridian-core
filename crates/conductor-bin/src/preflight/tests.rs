@@ -164,29 +164,50 @@ fn memory_past_its_limit_warns_and_connections_near_the_max_warn() {
 /// month, beside the 64 each connection is left (v32).
 #[test]
 fn a_lake_of_more_months_than_the_lock_table_holds_is_not_migrated() {
-    // (512 - 64) x 100 = 44,800 locks: 2,800 months.
-    assert_eq!(
-        judge_lake_months(Ok(2_800), 100, 512).verdict,
-        Verdict::Ready
+    // 512 x 100 = 51,200 locks in all, 44,800 of them past 64 a connection.
+    let judged = |months, locks| judge_lake_months(Ok(months), 100, locks);
+    let says = |found: &Finding, all: &[&str]| {
+        for said in all {
+            assert!(found.why.contains(said), "{said}: {}", found.why);
+        }
+    };
+    assert_eq!(judged(2_800, 512).verdict, Verdict::Ready);
+    let tight = judged(2_801, 512);
+    assert_eq!(tight.verdict, Verdict::Warning);
+    let raise = "max_locks_per_transaction to 513";
+    says(
+        &tight,
+        &["2801 months", "44816 locks", "51200", "44800", raise],
     );
-    let past = judge_lake_months(Ok(2_801), 100, 512);
+    assert_eq!(judged(2_801, 513).verdict, Verdict::Ready);
+    assert_eq!(judged(3_200, 512).verdict, Verdict::Warning);
+    let past = judged(3_201, 512);
     assert_eq!(past.verdict, Verdict::Blocked);
-    for said in [
-        "2801 months",
-        "44816 locks",
-        "44800",
-        "max_locks_per_transaction to 513",
-    ] {
-        assert!(past.why.contains(said), "{said}: {}", past.why);
-    }
-    assert_eq!(
-        judge_lake_months(Ok(2_801), 100, 513).verdict,
-        Verdict::Ready
+    let raise = "max_locks_per_transaction to 577";
+    says(
+        &past,
+        &["3201 months", "51216 locks", "51200", "44800", raise],
     );
+    // As Postgres ships it, with ten months and with more than it holds.
+    let shipped = judged(10, 64);
+    assert_eq!(shipped.verdict, Verdict::Warning);
+    says(&shipped, &["max_locks_per_transaction to 66"]);
+    assert_eq!(judged(401, 64).verdict, Verdict::Blocked);
     assert_eq!(judge_lake_months(Ok(0), 100, 64).verdict, Verdict::Ready);
     let unread = judge_lake_months(Err("no answer".to_string()), 100, 512);
     assert_eq!(unread.verdict, Verdict::Warning);
     assert!(unread.why.contains("no answer"), "{}", unread.why);
+}
+
+#[test]
+fn the_lakes_other_databases_are_said_not_to_be_counted() {
+    assert!(lakes_not_counted(0).is_none());
+    let said = lakes_not_counted(2).unwrap();
+    assert_eq!(
+        (said.check, said.verdict),
+        ("lake_months", Verdict::Warning)
+    );
+    assert!(said.why.contains("2 other database(s)"), "{}", said.why);
 }
 
 /// Ruled 2026-11-08, built in contract v30's stage E: the brought ha

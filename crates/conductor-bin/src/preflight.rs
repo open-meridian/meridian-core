@@ -343,8 +343,10 @@ const LOCKS_A_CONNECTION: u64 = 64;
 
 /// The lake's `months`, every one of which the migration's backfills lock in
 /// one statement, against what the server's lock table is sure to hold
-/// beside what each connection is left: past it the migration would be
-/// refused part of the way, or another session would.
+/// beside what each connection is left: past it the migration may be refused
+/// part of the way, or another session's statement. Past the whole table it
+/// is refused whatever the others hold, so only that blocks: a server at the
+/// setting Postgres ships has nothing beside, and room for many months.
 pub fn judge_lake_months(
     months: Result<u64, String>,
     max_connections: u64,
@@ -364,24 +366,53 @@ pub fn judge_lake_months(
         }
     };
     let needed = months * LOCKS_A_MONTH;
+    let table = max_locks * max_connections;
     let room = max_locks.saturating_sub(LOCKS_A_CONNECTION) * max_connections;
     let why = format!(
         "the migration locks the lake's {months} months at once, {needed} locks; the database's \
-         lock table has room for {room} beside its {max_connections} connections' own"
+         lock table is sure to hold {table}, {room} beside its {max_connections} connections' own"
     );
     if needed <= room {
         return finding("lake_months", Verdict::Ready, why);
     }
     let raised = LOCKS_A_CONNECTION + needed.div_ceil(max_connections.max(1));
+    let raise = format!(
+        "Raise max_locks_per_transaction to {raised} or more \
+         (database.brought.maxLocksPerTransaction where the chart brings the database; \
+         another's is started again for it)"
+    );
+    if needed <= table {
+        return finding(
+            "lake_months",
+            Verdict::Warning,
+            format!(
+                "{why}: while its other sessions hold many, the migration or one of theirs may \
+                 be refused. {raise}."
+            ),
+        );
+    }
     finding(
         "lake_months",
         Verdict::Blocked,
-        format!(
-            "{why}. Raise max_locks_per_transaction to {raised} or more \
-             (database.brought.maxLocksPerTransaction where the chart brings the database; \
-             another's is started again for it), then upgrade again."
-        ),
+        format!("{why}. {raise}, then upgrade again."),
     )
+}
+
+/// Of the lake's databases past its first, which this check does not connect
+/// to: the chart gives it no address of theirs.
+fn lakes_not_counted(others: u32) -> Option<Finding> {
+    (others > 0).then(|| {
+        finding(
+            "lake_months",
+            Verdict::Warning,
+            format!(
+                "the months of the lake's {others} other database(s) were not counted: this check \
+                 reads its first alone. The migration locks each one's at once, {LOCKS_A_MONTH} \
+                 locks a month, and is refused where they pass its server's \
+                 max_locks_per_transaction x max_connections (one this upgrade adds has none yet)"
+            ),
+        )
+    })
 }
 
 /// The lake's months in `client`'s database, judged by the figures its server
@@ -926,6 +957,8 @@ pub struct Inputs {
     /// Its max_locks_per_transaction once the upgrade is applied, which
     /// sizes the lock table the memory is judged with.
     pub max_locks: Option<u64>,
+    /// The lake's databases past its first, whose months are not counted.
+    pub lakes_not_read: u32,
     pub max_payload: u64,
     /// The backups' directory, mounted read-only, where backups are kept.
     pub backups: Option<String>,
@@ -976,6 +1009,8 @@ impl Inputs {
             max_connections: var("MERIDIAN_PREFLIGHT_DATABASE_MAX_CONNECTIONS")
                 .and_then(|n| n.parse().ok()),
             max_locks: var("MERIDIAN_PREFLIGHT_DATABASE_MAX_LOCKS").and_then(|n| n.parse().ok()),
+            // The chart renders a count alone; the migrate refuses another.
+            lakes_not_read: meridian_changes::databases::count_from_env("lake").unwrap_or(1) - 1,
             max_payload: var("MERIDIAN_PREFLIGHT_MAX_PAYLOAD")
                 .and_then(|q| quantity(&q))
                 .unwrap_or(1024 * 1024),
@@ -1235,6 +1270,7 @@ pub fn run(inputs: &Inputs) -> Vec<Finding> {
                 false => (None, None),
             };
             findings.push(lake_months_at(&mut client, given));
+            findings.extend(lakes_not_counted(inputs.lakes_not_read));
         }
         if let Some((table, migrations)) = migrations_of(store) {
             match applied(&mut client, table) {

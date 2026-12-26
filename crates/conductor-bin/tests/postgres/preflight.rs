@@ -79,6 +79,7 @@ fn inputs(url: &str) -> Inputs {
         memory_limit: None,
         max_connections: None,
         max_locks: None,
+        lakes_not_read: 0,
         max_payload: 1024 * 1024,
         backups: None,
         backup_configured: false,
@@ -165,13 +166,15 @@ fn the_lakes_months_are_counted_before_the_migration_locks_them() {
             .unwrap();
     }
     let (verdict, why) = judged(&given);
-    assert_eq!(verdict, Verdict::Blocked, "{why}");
+    assert_eq!(verdict, Verdict::Warning, "{why}");
     assert!(why.contains("2 months"), "{why}");
+    given.max_locks = Some(3);
+    assert_eq!(judged(&given).0, Verdict::Blocked, "past the whole table");
     given.max_locks = Some(68);
     assert_eq!(judged(&given).0, Verdict::Ready);
     // Another's own: what the chart gives its own database says nothing.
     given.max_locks = Some(64);
-    assert_eq!(judged(&given).0, Verdict::Blocked);
+    assert_eq!(judged(&given).0, Verdict::Warning);
     given.brought_host = None;
     let of: i64 = raw
         .query_one(
@@ -183,9 +186,13 @@ fn the_lakes_months_are_counted_before_the_migration_locks_them() {
     let own = if of > 64 {
         Verdict::Ready
     } else {
-        Verdict::Blocked
+        Verdict::Warning
     };
     assert_eq!(judged(&given).0, own);
+    given.lakes_not_read = 1;
+    let found = run(&given).into_iter();
+    let of: Vec<_> = found.filter(|f| f.check == "lake_months").collect();
+    assert_eq!(of.len(), 2, "its other database is said: {of:?}");
 }
 
 #[test]
