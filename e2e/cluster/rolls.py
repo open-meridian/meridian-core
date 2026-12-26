@@ -73,7 +73,7 @@ import subprocess
 import threading
 import time
 
-from ended_ahead import SCHEMA_AHEAD, UNRETRIEVABLE, ended_ahead  # noqa: F401 (rollout.py reads SCHEMA_AHEAD here)
+from ended_ahead import SCHEMA_AHEAD, UNRETRIEVABLE, ended_ahead, judged_in  # noqa: F401 (rollout.py reads SCHEMA_AHEAD here)
 from rolls_published import Published
 
 DELETION_COST = "controller.kubernetes.io/pod-deletion-cost"
@@ -663,11 +663,18 @@ def restarts_as_ruled(roll, leased, ours, full, across=False, refusing=(), publi
         # INTERIM(v33): in the second upgrade after a rollback across a moved store's migration, that store's published copy, crash-looping on the schema since the rollback, may end with exit 1 naming the schema again before the upgrade deletes it (PR CI 51739735267: seven times while rolled back, gone 56 s into the second upgrade), each counted and said; until v33 item 2, when the release before no longer meets a schema ahead of it
         way, unshown = ended_ahead(roll, event, pod, ahead) if ahead and ours not in pod.get("images", []) else ("", "")
         if way:
-            shown = stepped.setdefault(who, {"last": 0, "kept": 0})
+            shown = stepped.setdefault(who, {"last": 0, "kept": 0, "judged": 0})
             shown[way] += 1
+            if way == "judged":
+                was = roll["judged"][(pod["uid"], event["container"], event["count"] - 1)]
+                allowed.append(f"{who}/{event['container']} restarted, exit 1, its last words not read: the end of its "
+                               f"container of restart count {event['count'] - 1}, judged in the rollback (pod "
+                               f"{pod['uid']}; exit {was['exit']}, saying \"{was['words'][0]}\"), not judged again; the "
+                               f"{component}'s published copy, {sum(shown.values())} so far in this roll")
+                continue
             allowed.append(f"{who}/{event['container']} restarted, exit 1, saying its schema is \"{SCHEMA_AHEAD}\": "
                            f"the {component}'s published copy, on a schema ahead of it since the rollback, "
-                           f"{shown['last'] + shown['kept']} so far in this roll ({shown['last']} by its last words, "
+                           f"{sum(shown.values())} so far in this roll ({shown['last']} by its last words, "
                            f"{shown['kept']} by words the watch read of that container, its by the kubelet's times)")
             continue
         if published and ours not in pod.get("images", []):
@@ -1237,7 +1244,7 @@ class Rolls:
         self.leased, self.stepping, self.run, self.say, self.threaded = list(leased), stepping, run, say, threaded
         self.clock, self.wait = clock, wait
         self.published, self.kept_at, self.wrote = published, kept_at, False
-        self.watch, self.kept, self.nobody, self.ahead = None, {}, [], []
+        self.watch, self.kept, self.nobody, self.ahead, self.judged = None, {}, [], [], {}
 
     def begin(self, s, what, nobody=(), ahead=(), again=None):
         """Before a roll is applied: the watch started, and each leased
@@ -1257,6 +1264,7 @@ class Rolls:
         copy of one may end on the schema again (`ended_ahead`)."""
         self.nobody, self.ahead = [c for c in self.leased if c in nobody], list(ahead)
         self.watch = Watch(self.namespace, self.release, self.run, clock=self.clock)
+        self.watch.roll["judged"] = self.judged  # what the rollback before this roll judged, if one was (`judged_in`)
         began = self.clock()
         while not self.watch.look() and self.clock() - began < FIRST_LOOK_WITHIN:
             self.wait(1)
@@ -1367,6 +1375,10 @@ class Rolls:
         does not wait for the broker's servers itself (`broker` false:
         NATS's one-way step)."""
         roll = self.watch.stop()
+        self.judged = judged_in(roll, but, self.ours)
+        for key, was in sorted(self.judged.items()):
+            s.note(f"{what}: kept for the roll after it, the end of {was['who']}/{key[1]} (pod {key[0]}) at restart count "
+                   f"{key[2]}: " + (was["verdict"] or f"as ruled, exit 1, saying \"{was['words'][0]}\""))
         self.keep_restarts(roll, what)
         there, self.watch = self.jobs(), None
         for line in told(roll) + roll.get("notes", []):

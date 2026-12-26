@@ -57,6 +57,37 @@ def within(lines, ran):
             if None not in (start, finish, at[0]) and start <= at[0] <= finish + PAST]
 
 
+def judged_in(roll, held, ours):
+    """What a rollback leaves for the upgrade after it of the restarts it
+    judged, by `(pod uid, container, restart count)`: of each pod off this
+    checkout's image (`ours`) of a workload the rollback `held` to ending
+    on a schema ahead of it (rollout.refused_as_ruled), or of its reader,
+    the container that last ended as the roll's last look gave it, none
+    running since: its exit code, its two times, the latest word the watch
+    read within them (the lines read at its restart, and those kept while
+    the pod was not ready), and the `verdict`, "" where it is the ruled one
+    (exit 1, that word saying SCHEMA_AHEAD), else what it is in its place.
+    The kubelet counts a container's restart when it starts the next, so
+    the rise to the count after this one, seen in the next roll, tells of
+    this same end and of no other (`ended_ahead`, "judged")."""
+    record = {}
+    for name, pod in ((roll.get("last") or {}).get("pods") or {}).items():
+        if ours in pod["images"] or pod.get("job") or pod["component"].removesuffix("-reader") not in held:
+            continue
+        for container, (count, code) in pod["runs"].items():
+            if count < 1 or pod.get("began", {}).get(container) is not None:
+                continue
+            ran = [each for each in pod.get("ended", {}).get(container) or () if each]
+            read = [line for e in roll["events"] if e["what"] == "restarted" and (e["who"], e["container"]) == (name, container)
+                    for line in e["said"]] + [line for uid, c, line in roll.get("words", {}).get(name, ())
+                                              if (uid, c) == (pod["uid"], container)]
+            words = within(read, ran)[-1:]
+            record[(pod["uid"], container, count)] = {"who": name, "exit": code, "ran": ran, "words": words, "verdict": (
+                f"ended with exit {code}" if code != 1 else "the rollback's watch read no word of it within its times"
+                if not words else "" if SCHEMA_AHEAD in words[0] else f"its latest word was \"{words[0][-160:]}\"")}
+    return record
+
+
 def ended_ahead(roll, event, pod, ahead):
     """`(way, unshown)`: how a published pod's restart in a second upgrade is
     shown to be its store's crash loop on a schema ahead of it, going on from
@@ -65,8 +96,14 @@ def ended_ahead(roll, event, pod, ahead):
     held, by name) or that store's reader; the pod there at the roll's first
     look, not made in it, and restarted at least once by then; one exit in the
     event, with 1, as the pod's status says; and its words saying SCHEMA_AHEAD,
-    one of two ways. "last": the ended container's last words, read at the
-    restart. "kept": where the kubelet answered those with UNRETRIEVABLE and
+    one of three ways. "last": the ended container's last words, read at the
+    restart. "judged": where no last word was read, or the kubelet no longer
+    had them and the watch kept none, the verdict the rollback left of that
+    same container (`judged_in`: this pod's uid, this container, the count
+    before this restart), where it is the ruled one; a record with another
+    verdict, or none, is the fault, in its words: a higher count, and the
+    same count on another pod, have no record and are shown by their own
+    words or not at all (the decisions log, 2026-12-26, 1226c Q4). "kept": where the kubelet answered those with UNRETRIEVABLE and
     nothing else, of every line the watch read of this pod (its uid) and this
     container in the roll, those within the ended container's own times
     (`within`), as the pod's status gave them in the pod list of the look
@@ -80,15 +117,22 @@ def ended_ahead(roll, event, pod, ahead):
     kept = within([line for uid, container, line in roll.get("words", {}).get(event["who"], ())
                    if uid == pod.get("uid") and container == event["container"]], ran)
     last, times = any(SCHEMA_AHEAD in line for line in said), len(ran) == 2 and f"{ran[0]} to {PAST} s past the end of {ran[1]}"
+    key = (pod.get("uid"), event["container"], event.get("count", 0) - 1)
+    record = roll.get("judged", {}).get(key)
+    judged = bool(record) and not record["verdict"] and SCHEMA_AHEAD not in (kept or [""])[-1]
+    left = (f"; the rollback's verdict on that container ({', '.join(map(str, key[:2]))}, restart count {key[2]}) was: "
+            f"{record['verdict']}" if record else
+            f"; the rollback left no verdict on that container ({', '.join(map(str, key[:2]))}, restart count {key[2]})")
     unshown = next((why for shown, why in (
         (pod.get("component", "").removesuffix("-reader") in ahead, "its store is not one the rollback held as moved"),
         (first and first["uid"] == pod.get("uid"), "the pod was not there at the roll's first look"),
         (first and first["runs"].get(event["container"], (0, None))[0] >= 1, "it had not restarted by the roll's first look"),
         (event["by"] == 1 and event["exit"] == 1, "one exit with 1 is wanted"),
-        (last or said and all(UNRETRIEVABLE in w for w in said), f"its last words {'say something else' if said else 'were not read'}"),
-        (last or SCHEMA_AHEAD in (kept or [""])[-1], "the kubelet no longer had its last words, and " + (
+        (last or said and all(UNRETRIEVABLE in w for w in said) or judged and not said,
+         f"its last words {'say something else' if said else 'were not read' + left}"),
+        (last or judged or SCHEMA_AHEAD in (kept or [""])[-1], "the kubelet no longer had its last words, and " + (
             "the pod's status, at the look that saw the restart, did not give both times of its ended container" if not times else
             f"the latest the watch read of this container within its times, {times}, is \"{kept[-1][-160:]}\"" if kept
-            else f"the watch read no line of this container within its times, {times}"))) if not shown), "")
-    return (("" if unshown else "last" if last else "kept"),
+            else f"the watch read no line of this container within its times, {times}") + left)) if not shown), "")
+    return (("" if unshown else "last" if last else "judged" if judged else "kept"),
             unshown and f"; nor shown to be its store's crash loop on a schema ahead of it since the rollback: {unshown}")
