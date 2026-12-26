@@ -1311,18 +1311,26 @@ impl Store for HotStore {
         &self,
         datasets: &[String],
     ) -> (BTreeMap<String, u64>, BTreeMap<String, String>) {
-        // Of the latest, where memory stands: it reads no head, and a row
-        // committed and not taken yet is past the mark.
+        // Of the latest, each dataset where memory stands: it reads no head,
+        // and a row committed and not taken yet is past the mark. Those
+        // memory has no place of are the store's to say.
         let latest = !crate::reader::marks_the_past();
-        let held = (latest && self.holds(datasets))
-            .then(|| self.layer().taken.heads_of(datasets))
-            .flatten();
-        let marked = match held {
-            Some(heads) => (heads, BTreeMap::new()),
-            None => self.inner.heads_apart(datasets),
-        };
-        taken::marked_at(marked.0.clone());
-        marked
+        let (mut heads, mut asked) = (BTreeMap::new(), Vec::new());
+        for of in datasets.chunks(1) {
+            let held = (latest && self.holds(of)).then(|| self.layer().taken.heads_of(of));
+            match held.flatten() {
+                Some(places) => heads.extend(places),
+                None => asked.extend_from_slice(of),
+            }
+        }
+        let mut unread = BTreeMap::new();
+        if !asked.is_empty() {
+            let (rest, silent) = self.inner.heads_apart(&asked);
+            heads.extend(rest);
+            unread = silent;
+        }
+        taken::marked_at(heads.clone());
+        (heads, unread)
     }
 
     fn counts(&self) -> Result<BTreeMap<String, (u64, u64)>> {

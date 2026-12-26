@@ -219,3 +219,16 @@ fn rows_served_and_not_kept_leave_no_gap() {
     hot.record(LIVE, quote_at(NOW + 3), NOW + 3).unwrap();
     assert_eq!(marked(&hot), (3, 3, true));
 }
+
+/// A read naming no source is marked at every dataset it may choose from:
+/// one memory never held is asked of the record, and only that one.
+#[test]
+fn only_a_dataset_memory_has_no_place_of_is_asked_of_the_record() {
+    let (record, hot) = holding(1);
+    committed(&record, 2);
+    let other = "kraken-1:live".to_string();
+    noted::begin();
+    let (heads, _) = hot.heads_apart(&[LIVE.to_string(), other]);
+    assert_eq!(heads[LIVE], 1, "where memory stands");
+    assert_eq!(answered(&hot), (1, true));
+}
