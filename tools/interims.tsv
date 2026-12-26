@@ -162,6 +162,7 @@ v32	crates/member/src/broker.rs	the runtime's shared credential may send a reque
 v32	crates/member/src/floor.rs	said in the member's log alone, while `meridian status` shows ready counts, until the CLI's next release prints it for each pod that waits
 v32	crates/member/src/lib.rs	this Job write waits unbounded on a strict quorum with both standbys down
 v32	crates/member/src/lib.rs	this Job write waits unbounded on a strict quorum with both standbys down
+v32	crates/member/src/member.rs	a planned stop does not answer what was already delivered to this member: a request in a handler as the process ends goes unanswered, and one taken after the fence is refused as fenced, until B2 part 4's drain answers each before the seat is let go (M5 5.5)
 v32	crates/member/src/provision.rs	this Job write waits unbounded on a strict quorum with both standbys down
 v32	crates/member/src/record.rs	the process's fenced flag set here outlives an attempt at the seat that is given up: where a look re-takes the seat inside an attempt, another member is found to have taken it, and the raise then fails, this member stands by with the flag set, so its next rightful grant steps down once at its first renewal: one restart and one more passing of the Lease, nothing written (by reading; no test shows it); ended by the proposal owed for M2 4.1.1(d) (DL 2026-12-25 12:07, C)
 v32	crates/member/tests/postgres/database_rights.rs	F14, each login's connection limit from its connections row lands at v32.8"]

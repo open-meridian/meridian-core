@@ -1605,6 +1605,7 @@ impl Holding {
     /// the fence that this member is not ready: the process's readiness
     /// ([`crate::mark_ready`]), or a test's own, which leaves the process's
     /// to the tests that read it (review-c5n5 F5).
+    // INTERIM(v32): a planned stop does not answer what was already delivered to this member: a request in a handler as the process ends goes unanswered, and one taken after the fence is refused as fenced, until B2 part 4's drain answers each before the seat is let go (M5 5.5)
     #[allow(clippy::too_many_arguments)]
     async fn serve_on_saying<F, S, U>(
         &self,
