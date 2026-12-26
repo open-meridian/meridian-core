@@ -177,6 +177,22 @@ fn each_stores_binary_looks_for_what_is_out_of_its_reach_as_it_starts() {
     }
 }
 
+/// A partition switched to another writer group is opened by that group's
+/// writer, asked for or not (M2 4.2 step 5): the book's writer runs its
+/// follower, and its reader, which opens nothing, does not.
+#[test]
+fn the_books_writer_follows_its_partitions_and_its_reader_opens_none() {
+    let main = include_str!("../../bor-bin/src/main.rs");
+    let (_, reader) = main
+        .split_once("if member.is_reader() {")
+        .expect("a reader");
+    let (reader, writer) = (reader.split_once("holding.stops_by(")).expect("a writer");
+    let follows = "meridian_member::background(meridian_bor::partition_moves::follow_owners( \
+                   every_database.clone(), ));";
+    assert!(holds(writer, follows), "the writer's follower");
+    assert!(!holds(reader, "follow_owners("), "the reader opens nothing");
+}
+
 /// Routing (spec 6.2, unit (operation, routing key)): for every request the
 /// bus's tables list, its routing key is what the store's own closure
 /// decides its owner by -- the book's `account_of_write`, read before its

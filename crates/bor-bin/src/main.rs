@@ -419,9 +419,19 @@ fn run() -> Result<(), String> {
             meridian_member::look_every_few_seconds(move || {
                 reads.iter().try_for_each(|store| store.look_out_of_reach())
             });
-            meridian_member::background(meridian_bor::partition_moves::follow_owners(
-                every_database.clone(),
-            ));
+            let reading = every_database.clone();
+            meridian_member::background(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    let stores = reading.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Err(failed) = PostgresStore::read_owners_from(&stores) {
+                            tracing::debug!(%failed, "the writer groups were not read again");
+                        }
+                    })
+                    .await;
+                }
+            });
             // INTERIM(v32): a reader starts by the heads of every book database, so while one is silent no reader started again comes up, and the reads of the others' accounts have the readers left and the writers alone; one running goes on, until PR 1c starts it on the databases that answer
             let start = tokio::task::block_in_place(|| meridian_bor::Store::heads(record.as_ref()))
                 .map_err(|failed| format!("the book's heads could not be read: {failed}"))?;
@@ -655,19 +665,9 @@ fn run() -> Result<(), String> {
                 let account = meridian_bor::service::account_of_write(topic, &envelope.payload)?;
                 meridian_bor::Store::writer_group_of(placing.as_ref(), &account)
             });
-            let reading = every_database.clone();
-            meridian_member::background(async move {
-                loop {
-                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                    let stores = reading.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        if let Err(failed) = PostgresStore::read_owners_from(&stores) {
-                            tracing::debug!(%failed, "the writer groups were not read again");
-                        }
-                    })
-                    .await;
-                }
-            });
+            meridian_member::background(meridian_bor::partition_moves::follow_owners(
+                every_database.clone(),
+            ));
             tracing::info!(
                 group = groups.mine(),
                 groups = groups.count(),
