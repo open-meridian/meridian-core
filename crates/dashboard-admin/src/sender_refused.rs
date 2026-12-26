@@ -109,6 +109,8 @@ impl Standing {
 fn reason_words(reason: &str) -> &'static str {
     match reason {
         "reply-subject" => "its reply subject was not under its own inbox",
+        "publisher-instance-id" => "it named another instance as its publisher",
+        "topic" => "it named another topic than the one it was sent on",
         _ => "its subject was not one the component serves",
     }
 }

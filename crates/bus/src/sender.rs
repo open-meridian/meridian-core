@@ -12,6 +12,11 @@
 //!    sender and its owner (4.1). One that does not parse, or is not the
 //!    topic and owner this member serves, cannot be answered as anyone's: it
 //!    is dropped and counted.
+//! 2. **The envelope agrees**: its `publisher_instance_id` is the sender's
+//!    own name -- a component's, one of the names reserved to it
+//!    ([`component_of`]) -- and its `topic` the subject's first four tokens.
+//!    One that does not is refused `PERMISSION_DENIED`, SENDER_MISMATCH,
+//!    naming the field and never a value: final, and nothing recorded.
 //! 3. **The reply subject** is under `_INBOX.<sender>.` (3.3): the asker's
 //!    own inbox, which only its credential hears. One that is not is dropped
 //!    and counted, never answered: an answer would go into another's inbox.
@@ -21,8 +26,8 @@
 //!    through one accessor, [`verified`]. A request that did not come by the
 //!    broker came from this process, and is its own component's.
 //!
-//! Steps 2, 5 and 6 (the envelope agreeing, core-only fields, stamped
-//! fields) are the stores', after this.
+//! Steps 5 and 6 (core-only fields, stamped fields) are the stores', after
+//! this.
 //!
 //! **Never silent** (3.4's event list): every drop is counted by its reason
 //! and its sender, logged at most once a minute per (sender, reason), and
@@ -132,6 +137,11 @@ pub enum Dropped {
     Unparsed,
     /// Step 3: the reply subject is not under the sender's own inbox prefix.
     Reply,
+    /// Step 2: the envelope names another publisher than the sender. The
+    /// request is refused, and counted as a dropped one is.
+    Publisher,
+    /// Step 2: the envelope names another topic than the subject's.
+    Topic,
 }
 
 impl Dropped {
@@ -140,7 +150,27 @@ impl Dropped {
         match self {
             Dropped::Unparsed => "subject",
             Dropped::Reply => "reply-subject",
+            Dropped::Publisher => "publisher-instance-id",
+            Dropped::Topic => "topic",
         }
+    }
+
+    /// The answer a refused request is given (step 2), naming the envelope's
+    /// field and no value; none for one that is dropped unanswered.
+    fn refusal(self) -> Option<String> {
+        let (field, words) = match self {
+            Dropped::Unparsed | Dropped::Reply => return None,
+            Dropped::Publisher => (
+                "publisher_instance_id",
+                "publisher_instance_id: not the instance whose credential sent this request",
+            ),
+            Dropped::Topic => ("topic", "topic: not the topic this request was sent on"),
+        };
+        Some(crate::refusal_naming(
+            meridian_pb::v1::RefusalReason::SenderMismatch as i32,
+            &[field.to_string()],
+            words,
+        ))
     }
 }
 
@@ -159,8 +189,19 @@ pub fn check(
     bound: bool,
 ) -> Result<Verified, Dropped> {
     if !crate::routing::takes_tail(topic) {
-        // INTERIM(v32): a row that carries no sender segment (analytics' standing relay, `platform.analytics.internal.standing.*`) is answered as nobody's with its reply subject unread, step 3 not applied to it, until B3 part 2 holds its reply subject to the inboxes of the credentials its row grants, from 32.0's generated tables (M5 3.6, row 4)
-        return Ok(Verified::Unnamed);
+        if !topic.starts_with(STANDING) {
+            return Ok(Verified::Unnamed);
+        }
+        // The credential that asked is the inbox's: `analytics`, or none
+        // that may.
+        let of = |name: &str| component_of(name, release()) == Some(ANALYTICS);
+        if bound && !crate::inbox::owner(reply).is_some_and(of) {
+            return Err(Dropped::Reply);
+        }
+        return Ok(Verified::Sender(Sender {
+            name: ANALYTICS.to_string(),
+            class: Class::Component,
+        }));
     }
     let tokens: Vec<&str> = delivered.split('.').collect();
     let [head @ .., sender, owned] = tokens.as_slice() else {
@@ -182,29 +223,116 @@ pub fn check(
     }))
 }
 
-/// [`check`] as a member's subscription runs it: who asked, or none where
-/// the request is dropped, which is counted ([`count`]) by `clock`, the
-/// bus's, where the bus gave its backend one.
+/// Step 2 for a request [`check`] let through on `topic`: whether `meta`
+/// names the sender as its publisher, in this deployment's `release`, and
+/// `topic` as its topic. A development broker binds no sender (`bound`), so
+/// no publisher is held to one there.
+fn agrees(
+    asked_by: &Verified,
+    topic: &str,
+    meta: Option<&crate::MessageMeta>,
+    bound: bool,
+    release: Option<&str>,
+) -> Result<(), Dropped> {
+    let Verified::Sender(sender) = asked_by else {
+        return Ok(());
+    };
+    if handed_on(topic) {
+        return Ok(());
+    }
+    let (publisher, said) = meta.map_or(("", ""), |meta| {
+        (&meta.publisher_instance_id, meta.topic.as_str())
+    });
+    let own = match component_of(&sender.name, release) {
+        Some(component) => component_of(publisher, release) == Some(component),
+        None => publisher == sender.name,
+    };
+    if bound && !own {
+        return Err(Dropped::Publisher);
+    }
+    if said != topic {
+        return Err(Dropped::Topic);
+    }
+    Ok(())
+}
+
+/// What the sender check makes of a delivered request ([`admit`]).
+// One a request, taken apart at once: no use boxing what its handler is given.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug)]
+pub enum Admitted {
+    /// Who asked, and what: for its handler.
+    Asked(Verified, crate::Envelope),
+    /// Answered with this refusal, its handler never run (step 2).
+    Refused(String),
+    /// Left unanswered: dropped and counted, or no envelope at all.
+    Left,
+}
+
+/// The check as a member's subscription runs it, whole: steps 1, 3 and 4
+/// ([`check`]) on what the broker delivered, then `payload` read, once, into
+/// the envelope its handler is given, and step 2 on it. What is dropped or
+/// refused is counted ([`count`]) by `clock`, the bus's, where the bus gave
+/// its backend one.
 pub fn admit(
     delivered: &str,
     topic: &str,
     owner: &str,
     reply: &str,
+    payload: impl prost::bytes::Buf,
     bound: bool,
     clock: Option<&std::sync::Arc<dyn meridian_clock::Clock>>,
-) -> Option<Verified> {
-    check(delivered, topic, owner, reply, bound)
-        .map_err(|why| {
-            count(
-                why,
-                delivered,
-                topic,
-                clock.map(|clock| clock.now_ns()),
-                bound,
-            )
-        })
-        .ok()
+) -> Admitted {
+    admit_in(
+        release(),
+        delivered,
+        topic,
+        owner,
+        reply,
+        payload,
+        bound,
+        clock,
+    )
 }
+
+#[allow(clippy::too_many_arguments)]
+fn admit_in(
+    release: Option<&str>,
+    delivered: &str,
+    topic: &str,
+    owner: &str,
+    reply: &str,
+    payload: impl prost::bytes::Buf,
+    bound: bool,
+    clock: Option<&std::sync::Arc<dyn meridian_clock::Clock>>,
+) -> Admitted {
+    let counted = |why: Dropped| {
+        let now = clock.map(|clock| clock.now_ns());
+        count(why, delivered, topic, now, bound);
+        why.refusal().map_or(Admitted::Left, Admitted::Refused)
+    };
+    let asked_by = match check(delivered, topic, owner, reply, bound) {
+        Ok(asked_by) => asked_by,
+        Err(why) => return counted(why),
+    };
+    let envelope = match <crate::Envelope as prost::Message>::decode(payload) {
+        Ok(envelope) => envelope,
+        Err(failed) => {
+            tracing::warn!(topic, %failed, "undecodable request");
+            return Admitted::Left;
+        }
+    };
+    match agrees(&asked_by, topic, envelope.meta.as_ref(), bound, release) {
+        Ok(()) => Admitted::Asked(asked_by, envelope),
+        Err(why) => counted(why),
+    }
+}
+
+/// The rows an analytics coordinator asks another for a standing job on,
+/// `standing.{member}` (M5 3.6, row 4): no sender segment, published by the
+/// analytics credential alone, so that is who asked, its inbox saying so.
+const STANDING: &str = "platform.analytics.internal.standing.";
+const ANALYTICS: &str = "analytics";
 
 fn answered_to_its_own(sender: &str, reply: &str) -> bool {
     if crate::inbox::owner(reply) == Some(sender) {
@@ -217,19 +345,28 @@ fn answered_to_its_own(sender: &str, reply: &str) -> bool {
 /// Whether `topic` is the row a lake member hands a write on by, to its
 /// owner, keeping its first asker's reply subject (`nats.rs`'s pass).
 fn handed_on(topic: &str) -> bool {
-    // INTERIM(v32): a write a lake member hands on to its owner keeps its first asker's reply subject, so on the one hand-on row (granted to the lake alone) step 3 is not applied; and the owner's handler is given the lake as the verified sender, not the plugin that first asked, whose name its envelope still carries, so steps 2, 5 and 6 cannot be checked there; until A2 (v32.2) deletes the hand-on (M5 3.4 step 7, 3.6, section 9)
+    // INTERIM(v32): a write a lake member hands on to its owner keeps its first asker's reply subject, so on the one hand-on row (granted to the lake alone) steps 2 and 3 are not applied; and the owner's handler is given the lake as the verified sender, not the plugin that first asked, whose name its envelope still carries, checked where it first arrived, so steps 5 and 6 cannot be checked there; until A2 (v32.2) deletes the hand-on (M5 3.4 step 7, 3.6, section 9)
     topic == crate::owners::INTERNAL_RECORD
 }
 
 static DROPPED_SUBJECT: AtomicU64 = AtomicU64::new(0);
 static DROPPED_REPLY: AtomicU64 = AtomicU64::new(0);
+static REFUSED_PUBLISHER: AtomicU64 = AtomicU64::new(0);
+static REFUSED_TOPIC: AtomicU64 = AtomicU64::new(0);
+
+/// Its reason's count.
+fn total(why: Dropped) -> &'static AtomicU64 {
+    match why {
+        Dropped::Unparsed => &DROPPED_SUBJECT,
+        Dropped::Reply => &DROPPED_REPLY,
+        Dropped::Publisher => &REFUSED_PUBLISHER,
+        Dropped::Topic => &REFUSED_TOPIC,
+    }
+}
 
 /// How many delivered requests this process has dropped for `why`.
 pub fn dropped(why: Dropped) -> u64 {
-    match why {
-        Dropped::Unparsed => DROPPED_SUBJECT.load(Ordering::Relaxed),
-        Dropped::Reply => DROPPED_REPLY.load(Ordering::Relaxed),
-    }
+    total(why).load(Ordering::Relaxed)
 }
 
 /// The most (sender, reason) pairs whose drops are counted apart; past it,
@@ -332,17 +469,20 @@ fn logged_now(last: Option<i64>, now: Option<i64>) -> bool {
 /// the pair's last day too ([`refused_in_the_last_day`]). Whether it was
 /// logged.
 pub fn count(why: Dropped, delivered: &str, topic: &str, now_ns: Option<i64>, bound: bool) -> bool {
-    match why {
-        Dropped::Unparsed => DROPPED_SUBJECT.fetch_add(1, Ordering::Relaxed),
-        Dropped::Reply => DROPPED_REPLY.fetch_add(1, Ordering::Relaxed),
-    };
+    total(why).fetch_add(1, Ordering::Relaxed);
     // The sender as the subject names it, where it has one in its place;
     // never anything else the request says.
-    let named = delivered
-        .split('.')
-        .nth(4)
-        .filter(|segment| crate::routing::is_sender(segment))
-        .unwrap_or("");
+    // A standing row's own last token is a member's name, no sender's: the
+    // credential granted it is analytics'.
+    let named = if topic.starts_with(STANDING) {
+        ANALYTICS
+    } else {
+        delivered
+            .split('.')
+            .nth(4)
+            .filter(|segment| crate::routing::is_sender(segment))
+            .unwrap_or("")
+    };
     let (n, logged) = {
         let mut held = BY_SENDER
             .lock()
@@ -379,7 +519,7 @@ pub fn count(why: Dropped, delivered: &str, topic: &str, now_ns: Option<i64>, bo
             reason = why.reason(),
             dropped_from_sender = n,
             dropped = dropped(why),
-            "a request was dropped by the sender check before it was answered (M5 3.4)"
+            "the sender check refused a request before its handler ran (M5 3.4)"
         );
     }
     logged
@@ -426,7 +566,12 @@ pub struct Refusal {
 }
 
 /// The reasons' words a member's report may say ([`refusals_said`]).
-const REASONS: [Dropped; 2] = [Dropped::Unparsed, Dropped::Reply];
+const REASONS: [Dropped; 4] = [
+    Dropped::Unparsed,
+    Dropped::Reply,
+    Dropped::Publisher,
+    Dropped::Topic,
+];
 
 /// The credentials whose requests this process refused in the last day at
 /// `now_ns`, by reason, the most refused first.
@@ -787,15 +932,30 @@ mod tests {
         );
     }
 
-    /// A row outside the request form carries no sender: nobody's.
+    /// A row outside the request form carries no sender: nobody's. The
+    /// analytics relay's is the analytics credential's (3.6, row 4), by the
+    /// inbox it is answered on, and no other's may ask there.
     #[test]
-    fn a_row_with_no_sender_segment_is_unnamed() {
-        let topic = "platform.analytics.internal.standing.member-1";
+    fn a_row_with_no_sender_segment_is_unnamed_but_the_analytics_relays() {
+        let other = "platform.analytics.internal.compute-unit";
         assert_eq!(
-            check(topic, topic, "any", "_INBOX.analytics.x", true),
+            check(other, other, "any", "_INBOX.analytics.x", true),
             Ok(Verified::Unnamed)
         );
         assert!(!within(Verified::Unnamed, || sent_by("analytics")));
+        let topic = "platform.analytics.internal.standing.member-1";
+        let asked = check(topic, topic, "any", "_INBOX.analytics.x", true).unwrap();
+        assert!(within(asked, || sent_by("analytics")));
+        for reply in ["_INBOX.custody-test-1.x", "_INBOX.runtime.x", "elsewhere"] {
+            assert_eq!(
+                check(topic, topic, "any", reply, true),
+                Err(Dropped::Reply),
+                "{reply}"
+            );
+        }
+        let before = dropped_from("member-1", Dropped::Reply);
+        count(Dropped::Reply, topic, topic, None, true);
+        assert_eq!(dropped_from("member-1", Dropped::Reply), before);
     }
 
     /// A store's shard raise takes the sender (4.3): the lake's, on the
@@ -820,6 +980,153 @@ mod tests {
             check(&format!("{topic}.1"), topic, "g1", "_INBOX.runtime.x", true),
             Err(Dropped::Unparsed)
         );
+    }
+
+    /// The requests of every row a member serves by the request form: the
+    /// contract's, and each store's internal ones.
+    fn every_row() -> Vec<(String, String)> {
+        let mut rows: Vec<(String, String)> = crate::bus_tables::REQUESTS
+            .iter()
+            .map(|row| {
+                let from = match row.sender[0] {
+                    "instance" => "custody-test-1",
+                    component => component,
+                };
+                (row.topic.to_string(), from.to_string())
+            })
+            .collect();
+        for (domain, action, from) in [
+            ("book", "command", "bor"),
+            ("book", "raise-shard", "lake"),
+            ("book", "read-changes", "bor"),
+            ("config", "read-changes", "conductor"),
+            ("lake", "raise-shard", "lake"),
+            ("lake", "read-changes", "lake"),
+            ("lake", "read-from-writer", "lake"),
+            ("lake", "record", "lake"),
+            ("reference", "read-changes", "instrument"),
+            ("street", "read-changes", "street"),
+        ] {
+            let topic = format!("platform.{domain}.internal.{action}");
+            assert!(crate::routing::takes_tail(&topic), "{topic}");
+            rows.push((topic, from.to_string()));
+        }
+        rows
+    }
+
+    /// `topic` asked by the credential `from` , its envelope
+    /// naming `publisher` and `said`: the field it is refused for, or none
+    /// where its handler is given it.
+    fn asked(topic: &str, from: &str, publisher: &str, said: &str) -> Option<String> {
+        let (delivered, reply) = if crate::routing::takes_tail(topic) {
+            (format!("{topic}.{from}.any"), format!("_INBOX.{from}.x"))
+        } else {
+            (topic.to_string(), format!("_INBOX.{from}.x"))
+        };
+        let envelope = crate::Envelope {
+            meta: Some(crate::MessageMeta {
+                publisher_instance_id: publisher.to_string(),
+                topic: said.to_string(),
+                ..Default::default()
+            }),
+            payload_type: "meridian.v1.Asked".to_string(),
+            payload: vec![7],
+        };
+        let sent = prost::Message::encode_to_vec(&envelope);
+        let rel = Some("rel");
+        match admit_in(rel, &delivered, topic, "any", &reply, &sent[..], true, None) {
+            Admitted::Asked(_, given) => {
+                assert_eq!(given, envelope, "{topic}");
+                None
+            }
+            Admitted::Refused(detail) => {
+                let (reason, words) = crate::read_refusal(&detail).expect("a reason");
+                assert_eq!(
+                    reason,
+                    meridian_pb::v1::RefusalReason::SenderMismatch as i32
+                );
+                for value in [publisher, said, from] {
+                    assert!(value.is_empty() || !words.contains(value), "{words}");
+                }
+                Some(crate::refusal_fields(&detail).join(";"))
+            }
+            Admitted::Left => panic!("{topic} by {from} was left unanswered"),
+        }
+    }
+
+    const PUBLISHER: Option<&str> = Some("publisher_instance_id");
+
+    /// T1, over every request row: an envelope naming another instance, no
+    /// instance, or another topic than the subject's is refused before the
+    /// handler, naming the field; the sender's own is given to it. The lake's
+    /// hand-on is the one row it is not held on, until A2.
+    #[test]
+    fn a_forged_envelope_is_refused_on_every_request_row_but_the_hand_on() {
+        let mut held = 0;
+        let mut exempt = Vec::new();
+        for (topic, from) in every_row() {
+            assert_eq!(asked(&topic, &from, &from, &topic), None, "{topic}");
+            let forged = [
+                asked(&topic, &from, "custody-test-2", &topic),
+                asked(&topic, &from, "", &topic),
+                asked(&topic, &from, &from, "platform.book.command.another"),
+                asked(&topic, &from, &from, &format!("{topic}.{from}.any")),
+            ];
+            if forged.iter().all(Option::is_none) {
+                exempt.push(topic);
+                continue;
+            }
+            let field = Some("topic");
+            assert_eq!(
+                forged.each_ref().map(Option::as_deref),
+                [PUBLISHER, PUBLISHER, field, field],
+                "{topic}"
+            );
+            held += 1;
+        }
+        assert_eq!(exempt, [crate::owners::INTERNAL_RECORD]);
+        assert_eq!(held, crate::bus_tables::REQUESTS.len() + 9);
+        // The analytics relay's row, the credential being analytics'.
+        let standing = "platform.analytics.internal.standing.member-1";
+        assert_eq!(
+            asked(standing, "analytics", "rel-analytics", standing),
+            None
+        );
+        assert_eq!(
+            asked(standing, "analytics", "custody-test-2", standing).as_deref(),
+            PUBLISHER
+        );
+    }
+
+    /// T1's component cases: a component's envelope may name any name
+    /// reserved to it -- its own, one with a number, its own release's --
+    /// and no other: not another release's, another component's or a
+    /// plugin's. A plugin's names itself exactly.
+    #[test]
+    fn a_components_envelope_names_a_name_reserved_to_it() {
+        let topic = "platform.config.query.read-snapshot-for-test";
+        for (from, publisher, refused) in [
+            ("instrument", "instrument", false),
+            ("instrument", "instrument-1", false),
+            ("instrument", "rel-instrument", false),
+            ("dashboard-1", "rel-dashboard", false),
+            ("instrument", "other-instrument", true),
+            ("instrument", "rel-instrument-1", true),
+            ("instrument", "rel-lake", true),
+            ("lake", "bor", true),
+            ("lake", "runtime", true),
+            ("instrument", "custody-test-1", true),
+            ("custody-test-1", "custody-test-1", false),
+            ("custody-test-1", "custody-test-10", true),
+            ("custody-test-1", "rel-lake", true),
+            ("sample-analytics", "analytics", true),
+        ] {
+            assert_eq!(
+                asked(topic, from, publisher, topic).as_deref(),
+                PUBLISHER.filter(|_| refused),
+                "{publisher} from {from}"
+            );
+        }
     }
 
     /// Step 7: a handler reads its sender through the accessor, set only

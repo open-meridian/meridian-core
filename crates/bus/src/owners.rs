@@ -29,6 +29,12 @@ pub const INTERNAL_RECORD: &str = "platform.lake.internal.record";
 /// INTERIM(v32): removed by contract 31's row 24; v32's A2 deletes the hand-off, the lake's of a write of rows.
 pub const WRITER_GROUP_HEADER: &str = "Meridian-Writer-Group";
 
+/// The writer group a hand-off's header addresses, where it names one.
+pub(crate) fn addressed(message: &async_nats::Message) -> Option<u32> {
+    let said = message.headers.as_ref()?.get(WRITER_GROUP_HEADER)?;
+    said.to_string().parse().ok()
+}
+
 thread_local! {
     static HAND_TO: Cell<Option<u32>> = const { Cell::new(None) };
     static HANDED: Cell<bool> = const { Cell::new(false) };

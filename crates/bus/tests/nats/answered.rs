@@ -26,7 +26,7 @@ fn serves_held(bus: &Bus, topic: &str, go: &Arc<AtomicBool>) {
 async fn asked(topic: String, to: &'static str) -> Result<Envelope, BusError> {
     let asker = backend().await;
     asker
-        .request_to(&topic, to, envelope(to), Duration::from_secs(10))
+        .request_to(&topic, to, request_of(&topic, to), Duration::from_secs(10))
         .await
 }
 

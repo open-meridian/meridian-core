@@ -43,7 +43,7 @@ async fn the_book_asks_a_named_writer_to_open_an_account_and_a_plugin_may_not() 
         "the book, a plugin as the book, a plugin as itself"
     );
 
-    let (asking, answering) = (book("bor-g6").await, book("bor-g7").await);
+    let (asking, answering) = (book("bor-6").await, book("bor-7").await);
     let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = Arc::clone(&heard);
     answering.serve_for(MOVE, "g7", move |envelope| {

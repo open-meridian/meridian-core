@@ -45,6 +45,14 @@ fn envelope(deployment: &str) -> Envelope {
     }
 }
 
+/// A request of `topic`, as its asker's bus stamps it: naming its topic, or
+/// the sender check refuses it (M5 3.4, step 2).
+fn request_of(topic: &str, id: &str) -> Envelope {
+    let mut asked = envelope(id);
+    asked.meta.as_mut().unwrap().topic = topic.to_string();
+    asked
+}
+
 /// Subscriptions at a broker are established asynchronously, so a publish that
 /// races the subscribe is lost rather than delayed: at-most-once is the rule
 /// here too.
@@ -1029,7 +1037,7 @@ async fn a_request_goes_on_its_tail_and_an_owner_is_answered_by_its_servers_alon
         let (asker, topic) = (&asker, topic.clone());
         async move {
             asker
-                .request_to(&topic, to, envelope(to), Duration::from_secs(2))
+                .request_to(&topic, to, request_of(&topic, to), Duration::from_secs(2))
                 .await
         }
     };
@@ -1165,7 +1173,7 @@ async fn a_group_s_raise_is_answered_by_that_group_alone_never_the_askers_own() 
     assert!(matches!(unserved, BusError::NoHandler(_)), "{unserved:?}");
     let any = backend()
         .await
-        .request_to(&row, "any", envelope("any"), Duration::from_secs(2))
+        .request_to(&row, "any", request_of(&row, "any"), Duration::from_secs(2))
         .await
         .expect_err("a group's raise is served to `any` by nobody");
     assert!(matches!(any, BusError::NoHandler(_)), "{any:?}");
@@ -1590,11 +1598,17 @@ async fn an_answer_reaches_its_caller_on_the_callers_own_inbox() {
 /// sender segment of the subject it was delivered on, which the broker
 /// binds -- whatever sender the bus or the request names.
 #[tokio::test]
-async fn a_handler_knows_the_credential_that_asked_by_its_subject() {
-    let asking = Bus::single(
-        "custody-test-2",
-        Arc::new(as_custody().await),
-        Arc::new(meridian_clock::SystemClock),
+async fn a_handler_knows_the_credential_that_asked_and_hears_no_other_name() {
+    let as_named = |name: &'static str| async move {
+        Bus::single(
+            name,
+            Arc::new(as_custody().await),
+            Arc::new(meridian_clock::SystemClock),
+        )
+    };
+    let (asking, forging) = (
+        as_named("custody-test-1").await,
+        as_named("custody-test-2").await,
     );
     let runtime = NatsBackend::connect(
         &std::env::var("MERIDIAN_TEST_BROKER_URL_RUNTIME")
@@ -1622,12 +1636,29 @@ async fn a_handler_knows_the_credential_that_asked_by_its_subject() {
     });
     settle().await;
 
-    // The bus names itself custody-test-2; its credential is custody-test-1's.
     let (_, payload) = asking
         .call(topic, "meridian.test.Question", Vec::new(), None, None)
         .await
         .expect("answered");
     assert_eq!(String::from_utf8_lossy(&payload), "custody-test-1");
+
+    // T1 at a real broker: a bus that names itself custody-test-2 on
+    // custody-test-1's credential is refused before the handler, and told
+    // which field.
+    let refused = forging
+        .call(topic, "meridian.test.Question", Vec::new(), None, None)
+        .await;
+    let Err(BusError::HandlerFailed { detail, .. }) = refused else {
+        panic!("another instance's name was answered: {refused:?}");
+    };
+    assert_eq!(
+        meridian_bus::read_refusal(&detail).map(|(reason, _)| reason),
+        Some(meridian_pb::v1::RefusalReason::SenderMismatch as i32)
+    );
+    assert_eq!(
+        meridian_bus::refusal_fields(&detail),
+        ["publisher_instance_id"]
+    );
 }
 
 /// The review of v31a-core-2, F1(c); M5 T14 and T17: the broker checks no
@@ -1667,7 +1698,8 @@ async fn a_take_shard_sent_on_another_credentials_inbox_is_not_asked_as_it() {
     let take = Envelope {
         meta: Some(MessageMeta {
             message_id: mark("forged-take"),
-            publisher_instance_id: "custody-test-2".into(),
+            publisher_instance_id: "custody-test-1".into(),
+            topic: topic.into(),
             ..Default::default()
         }),
         payload_type: "meridian.v1.TakeShardRequest".into(),
@@ -1905,7 +1937,11 @@ async fn an_answer_is_announced_only_once_it_has_reached_the_broker() {
     );
 
     let answer = asking
-        .request(&subject, envelope("ask"), Duration::from_secs(5))
+        .request(
+            &subject,
+            request_of(&subject, "ask"),
+            Duration::from_secs(5),
+        )
         .await
         .expect("the handler answered");
     assert_eq!(answer.payload, b"answered");

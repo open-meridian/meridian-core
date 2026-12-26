@@ -27,6 +27,27 @@ pub(super) struct Owned {
     left: Mutex<Vec<watch::Sender<bool>>>,
 }
 
+/// Answer a request whose envelope does not agree with its sender (M5 3.4,
+/// step 2) with its refusal, `detail`: no handler run, nothing recorded.
+/// `unanswered` is held until the answer is flushed.
+pub(super) async fn refuse<T: Send>(
+    client: async_nats::Client,
+    reply_to: async_nats::Subject,
+    detail: String,
+    unanswered: T,
+) {
+    let mut headers = async_nats::HeaderMap::new();
+    headers.insert(super::REFUSAL_HEADER, super::header_words(&detail).as_str());
+    let empty = prost::Message::encode_to_vec(&crate::Envelope::default());
+    let sent = client
+        .publish_with_headers(reply_to, headers, empty.into())
+        .await;
+    if sent.is_err() || client.flush().await.is_err() {
+        tracing::warn!("a sender's refusal did not reach the broker");
+    }
+    drop(unanswered);
+}
+
 impl Owned {
     pub(super) fn new(url: &str) -> Self {
         let user = user_in(url);
