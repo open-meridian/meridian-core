@@ -87,6 +87,9 @@ pub struct Context {
     pub correlation_id: String,
     pub event_time_ns: i64,
     pub received_at_ns: i64,
+    /// When the command's caller stops waiting for its answer (contract 31,
+    /// row 1), by the deployment's clock; 0 where it named none.
+    pub deadline_ns: i64,
     pub committed_at_ns: i64,
     /// The instrument store's version of each instrument the command names,
     /// where it has one.

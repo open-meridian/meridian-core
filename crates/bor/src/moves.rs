@@ -354,10 +354,13 @@ fn aborted(
 /// What a move's request is refused once its own act has closed the
 /// account, whatever `failed` after it: never as one about ownership, which
 /// is final and says nothing was recorded (M5 5.3), nor in words that leave
-/// the close unsaid (M2 6.1). The close is made and the rest owed, so it is
-/// to be asked again: the owner then names the partition the account went
-/// to, and its writer opens it. A request not addressed to an owner is
-/// answered as before.
+/// the close unsaid (M2 6.1). The close is made and the rest owed: an open
+/// that is another group's was asked of that group ([`ask_for_the_open`])
+/// and not made inside this request's deadline. Nothing asks again for the
+/// caller: where it does, the owner names the partition the account went
+/// to, and its writer opens it; otherwise the control group's sweep opens
+/// it ([`finish_opens`]). A request not addressed to an owner is answered
+/// as before.
 fn owed_after(account: &str, target: &str, failed: StoreError) -> StoreError {
     if meridian_bus::routing::asked::now().is_none() {
         return failed;
@@ -366,6 +369,95 @@ fn owed_after(account: &str, target: &str, failed: StoreError) -> StoreError {
         "account {account} is closed for its move to {target}, and what follows its close, its \
          open there first, is not finished ({failed}): ask again in a moment"
     ))
+}
+
+/// The open of an account's move asked of `group`, the writer group of the
+/// partition it goes to, and answered with that writer's reply: by the
+/// source's writer for a request addressed to it, which nothing hands on
+/// (M5 5.3), and by the control group's sweep. Under `message_id`, its own:
+/// the close holds the request's, and the book holds a message once. It
+/// stops being waited for at `deadline_ns`. Called with no lane held: the
+/// open's act has ended, refused, before it.
+fn ask_for_the_open(
+    bus: &meridian_bus::Bus,
+    group: u32,
+    request: &meridian_domain::v1::MoveAccountRequest,
+    by: &str,
+    message_id: String,
+    (at_ns, deadline_ns): (i64, i64),
+) -> meridian_bus::HandlerReply {
+    use prost::Message;
+    let envelope = meridian_bus::Envelope {
+        meta: Some(meridian_bus::MessageMeta {
+            topic: MOVE_ACCOUNT.into(),
+            acting_for_subject: by.to_string(),
+            // Contract 31, row 74: a person, said so.
+            acting_for_kind: meridian_bus::kind_of(
+                by,
+                meridian_pb::v1::SubjectKind::Unspecified as i32,
+                "",
+            ),
+            publisher_instance_id: bus.instance_id().to_string(),
+            message_id,
+            published_at_ns: at_ns,
+            // Contract 31, row 1: when it stops being waited for, beside
+            // its sending.
+            deadline_ns,
+            ..Default::default()
+        }),
+        payload_type: "meridian.v1.MoveAccountRequest".into(),
+        payload: request.encode_to_vec(),
+    };
+    // INTERIM(v32): the open is asked on the store's hand-on topic, which names a writer group and no owner value, carries no token and is not asked again inside the deadline where the group answers "ask again" or nothing, so such an open waits for the request sent again or the sweep, until B2 part 4 session 4 swaps the transport inside this one function for the addressed request with the retry rule (CTO batch 1226c, Q1)
+    bus.hand_to_owner(group, MOVE_ACCOUNT, envelope)
+}
+
+/// The open of `closed`, which this request's own act closed, asked of
+/// `group` for a request addressed to this writer (CTO batch 1226c, Q1):
+/// until the deadline the request names less `ANSWER_BACK`, the bus's
+/// default wait where it names none. `None` where it was not made, said in the
+/// log: [`owed_after`]'s answer then stands, and the sweep finishes it.
+fn opened_by_its_writer(
+    bus: &meridian_bus::Bus,
+    group: u32,
+    ctx: &Context,
+    request: &meridian_domain::v1::MoveAccountRequest,
+    key: &str,
+) -> Option<meridian_domain::v1::AccountMoved> {
+    let now = bus.clock().now_ns();
+    let deadline_ns = match ctx.deadline_ns {
+        0 => bus.deadline_from(now),
+        named => named,
+    }
+    .saturating_sub(meridian_bus::constants::ANSWER_BACK);
+    let asked = match deadline_ns > now {
+        true => ask_for_the_open(
+            bus,
+            group,
+            request,
+            &ctx.acting_for,
+            format!("{key}:asked:{now}"),
+            (now, deadline_ns),
+        ),
+        false => Err("the caller's deadline left no time to ask".into()),
+    };
+    let opened = asked.and_then(|(_, reply)| {
+        <meridian_domain::v1::MoveAccountReply as prost::Message>::decode(reply.as_slice())
+            .ok()
+            .and_then(|reply| reply.moved)
+            .filter(|moved| moved.opening_sequence > 0)
+            .ok_or_else(|| "its reply names no open".to_string())
+    });
+    opened
+        .inspect_err(|failed| {
+            tracing::warn!(
+                account_id = request.account_id,
+                group,
+                %failed,
+                "an account's open asked of its new partition's writer is not made yet"
+            )
+        })
+        .ok()
 }
 
 /// [`move_account`] under `settings` (`moves.switchSeconds`, readyLagMs,
@@ -641,7 +733,21 @@ fn moved_by(
             if matches!(failed, StoreError::NotOwned { .. }) {
                 meridian_bus::owners::named_by_the_record();
             }
-        })?;
+        });
+    let acted = match acted {
+        // Addressed to this writer, which closed it: nothing hands it on
+        // (M5 5.3), so its new partition's writer is asked for the open
+        // here, the lane of the refused act let go.
+        Err(StoreError::NotOwned { partition, group })
+            if *closed_here && meridian_bus::routing::asked::now().is_some() =>
+        {
+            match opened_by_its_writer(bus, group, ctx, request, &key) {
+                Some(opened) => return Ok(opened),
+                None => return Err(StoreError::NotOwned { partition, group }),
+            }
+        }
+        other => other?,
+    };
     let opened = match acted {
         crate::store::Acted::Committed(decided) => {
             crate::service::announce(bus, &decided, None, None);
@@ -753,33 +859,16 @@ pub fn finish_opens(
                 // answering it. The sweep answers no request, so nothing
                 // hands it on for it (CI 43662032539: such an open stayed
                 // owed, and the account unwritable).
-                Err(StoreError::NotOwned { group, .. }) => {
-                    use prost::Message;
-                    let envelope = meridian_bus::Envelope {
-                        meta: Some(meridian_bus::MessageMeta {
-                            topic: MOVE_ACCOUNT.into(),
-                            acting_for_subject: moved.moved_by.clone(),
-                            // Contract 31, row 74: a person, said so.
-                            acting_for_kind: meridian_bus::kind_of(
-                                &moved.moved_by,
-                                meridian_pb::v1::SubjectKind::Unspecified as i32,
-                                "",
-                            ),
-                            publisher_instance_id: bus.instance_id().to_string(),
-                            message_id: format!("{key}:sweep:{}", ctx.received_at_ns),
-                            published_at_ns: ctx.received_at_ns,
-                            // Contract 31, row 1: when it stops being
-                            // waited for, beside its sending.
-                            deadline_ns: bus.deadline_from(ctx.received_at_ns),
-                            ..Default::default()
-                        }),
-                        payload_type: "meridian.v1.MoveAccountRequest".into(),
-                        payload: request.encode_to_vec(),
-                    };
-                    bus.hand_to_owner(group, MOVE_ACCOUNT, envelope)
-                        .map(|_| ())
-                        .map_err(StoreError::Unavailable)
-                }
+                Err(StoreError::NotOwned { group, .. }) => ask_for_the_open(
+                    bus,
+                    group,
+                    &request,
+                    &moved.moved_by,
+                    format!("{key}:sweep:{}", ctx.received_at_ns),
+                    (ctx.received_at_ns, bus.deadline_from(ctx.received_at_ns)),
+                )
+                .map(|_| ())
+                .map_err(StoreError::Unavailable),
                 other => other.map(|_| ()),
             };
             match asked {

@@ -412,7 +412,7 @@ impl OwnerMapReader {
                 continue;
             };
             if run.whole {
-                tracing::debug!(
+                tracing::info!(
                     entries = run.entries.len(),
                     shapes = run.shapes.len(),
                     position = run.at.map(|at| at.sequence),

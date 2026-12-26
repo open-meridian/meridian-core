@@ -108,7 +108,10 @@ S10 What ships under Apache-2.0 (licence_scan) carries no GPL or AGPL
 S7  A fix names the test that failed first: every `Failing-First: <file>::
     <test name>` line in the change's commits names a file at the head that
     holds the name and that the change touches; a branch named `fix-...`
-    carries one. The branch is the one --branch gives (a merge queue's run
+    carries one. A named file gone from the head holds only where this same
+    change made it and moved the test since: the commit that carries the
+    line has the test in that file, the change's base has no such file, and
+    the files the change touches define the test, as a test, exactly once. The branch is the one --branch gives (a merge queue's run
     passes its pull request's head ref, which its event does not carry),
     else CI's head ref, else the local branch; queue-branch reads that pull
     request's branch from the queue's ref, with `gh api`.
@@ -202,7 +205,10 @@ def main(argv: list[str]) -> int:
         if "--base" not in argv:
             return 2
         given = argv[argv.index("--branch") + 1] if "--branch" in argv else None
-        found = check_failing_first(root, argv[argv.index("--base") + 1], branch_of(root, given))
+        notes: list[str] = []
+        found = check_failing_first(root, argv[argv.index("--base") + 1], branch_of(root, given), notes)
+        for note in notes:
+            print(note)
     elif command == "queue-branch":
         if len(argv) != 2:
             return 2

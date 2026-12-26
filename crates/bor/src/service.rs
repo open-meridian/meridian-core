@@ -274,6 +274,7 @@ pub(crate) fn context_of(envelope: &Envelope, clock: &dyn Clock) -> Context {
         correlation_id: meta.correlation_id,
         event_time_ns: meta.published_at_ns,
         received_at_ns: now,
+        deadline_ns: meta.deadline_ns,
         committed_at_ns: now,
         reference_versions: Default::default(),
         records: Default::default(),

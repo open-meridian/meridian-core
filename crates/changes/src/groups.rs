@@ -359,6 +359,17 @@ pub fn owner(partition: &str, count: u32) -> u32 {
         .unwrap_or(0)
 }
 
+/// The group of `count` that writes `item` of `store` where the record names
+/// none inside the count: a lake range's by its dataset, whose ranges stay
+/// with one group, any other item's by its own name. What its member writes
+/// by ([`Groups::owner_by`]), for the owner map to name.
+pub fn placed(store: &str, item: &str, count: u32) -> u32 {
+    match store {
+        "lake" => owner(dataset_of(item), count),
+        _ => owner(item, count),
+    }
+}
+
 /// A partition's weight for a group: the first eight bytes of SHA-256 over
 /// `<partition>/<group>`, a constant of the product.
 fn weight(partition: &str, group: u32) -> u64 {
@@ -400,6 +411,26 @@ mod tests {
         // Spread about evenly.
         let ones = two.iter().filter(|g| **g == 1).count();
         assert!((150..250).contains(&ones), "{ones} of 400 at group 1");
+    }
+
+    /// What the owner map names past a lowered count is what a member
+    /// writes by: a range by its dataset, as [`Groups::owner_by`] is asked.
+    #[test]
+    fn an_item_is_placed_as_its_member_places_it() {
+        for n in 0..32 {
+            let dataset = format!("feed-{n}:daily");
+            let range = format!("{dataset}/0000-7fff");
+            for count in 1..=4 {
+                let groups = Groups::new(0, count).unwrap();
+                assert_eq!(
+                    placed("lake", &range, count),
+                    groups.owner_by(&range, dataset_of(&range)),
+                );
+                assert_eq!(placed("lake", &dataset, count), owner(&dataset, count));
+                assert_eq!(placed("bor", &range, count), groups.owner(&range));
+            }
+        }
+        assert_eq!(placed("lake", crate::CONTROL, 4), 0);
     }
 
     #[test]

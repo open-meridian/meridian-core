@@ -983,3 +983,28 @@ class MovedHomeReadsLetGo(unittest.TestCase):
         self.assertEqual(self.read(Heads(), lambda: run.let_go_at("bor", 0)), {"P1": 760})
         self.assertEqual(self.read(Heads(), lambda: run.let_go_at("lake", 0)), {"drive": 40})
         self.assertEqual(self.read(Heads(), lambda: run.let_go_at("bor", 1)), {})
+
+
+class TheReadersCheckHoldsEveryReadAnsweredNotSomeHandedOn(unittest.TestCase):
+    """M5 5.3 (the decisions log, 2026-12-26, 1226c Q3): a read that needs
+    the writer's own acts is answered "not the owner" by a reader and asked
+    of the writer; none need be handed on."""
+
+    def heard(self, served, handed):
+        s, files = Checks(), {"/tmp/unkept.log": f"UNKEPT answered={served} served={served} other=0",
+                              "/tmp/unkept-wants.log": "WANT 1"}
+        with mock.patch.multiple(run, pods=lambda component: [{"metadata": {"name": "lake-reader-0"}}],
+                                 flood_entitled=lambda s: None, flood_set=lambda mode: None,
+                                 happens=lambda ready, seconds, every=2.0: ready(),
+                                 driver_file=lambda instance, path: files[path],
+                                 handed_list_prices=lambda pod, since: handed):
+            run.reader_hands_on(s)
+        return [what for ok, what in s.said if not ok], s.notes
+
+    def test_every_read_answered_and_none_handed_on_is_green_and_said(self):
+        failed, notes = self.heard(26, 0)
+        self.assertEqual(failed, [])
+        self.assertTrue(any("handed 0 of those reads" in note for note in notes), notes)
+
+    def test_too_few_reads_answered_the_price_served_stays_a_fault_however_many_were_handed_on(self):
+        self.assertEqual(len(self.heard(run.UNKEPT_READS - 1, 5)[0]), 1)

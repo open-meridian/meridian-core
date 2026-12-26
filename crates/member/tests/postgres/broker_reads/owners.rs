@@ -3,8 +3,8 @@
 //! drops the owner a request is addressed, so nothing less shows it.
 //!
 //! The store is the lake's own, over memory, serving as its binary does; the
-//! book's is shown the same way in its binary's crate
-//! (crates/bor-bin/tests/broker.rs,
+//! book's is shown the same way where the book is linked already
+//! (crates/conductor-bin/tests/it/broker/book.rs,
 //! `the_books_writer_answers_at_its_groups_owner_value_every_row_it_serves`).
 //! The asker is the tests' credential.
 
