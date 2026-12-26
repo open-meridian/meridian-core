@@ -78,7 +78,30 @@ async fn an_account_move_closed_here_on_any_is_never_not_the_owner() {
     blocking(move || drop(h));
 }
 
-/// The same, closed at the member it first reached.
+/// The same, closed at the member it first reached: opened in the one call,
+/// as the caller's is that was re-routed (CTO batch 1226a, point 4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_account_move_closed_by_the_first_member_on_any_is_opened_in_the_one_call() {
+    let h = blocking(two_databases);
+    let (from, to) = (partition_of(0, 0), partition_of(1, 0));
+    let account = accounts_in("ACC-ANY-ONE", &from, 1, &h.zero.0, h.zero.1.as_ref())
+        .await
+        .remove(0);
+    blocking(|| {
+        let (owners, moved) = on_any(MOVE, (&account, true), "g0", |owner| {
+            moved_at(&h, owner, &account, &to)
+        });
+        let moved = moved.expect("closed and opened in the one call");
+        assert_eq!(owners, ["g0"], "asked of no second member");
+        assert!(moved.opening_sequence > 0);
+        assert!(placing::opened_in(&h, &account, &to), "open at its answer");
+        assert_eq!(h.broker.handed.load(Ordering::SeqCst), 1, "the open alone");
+    });
+    blocking(move || drop(h));
+}
+
+/// The same, its new partition's writer silent: its open is said to be owed,
+/// inside its caller's deadline.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn an_account_move_closed_by_the_first_member_on_any_says_its_open_is_owed() {
     let h = blocking(two_databases);
@@ -87,8 +110,15 @@ async fn an_account_move_closed_by_the_first_member_on_any_says_its_open_is_owed
         .await
         .remove(0);
     blocking(|| {
-        let (owners, closed) = on_any(MOVE, (&account, true), "g0", |owner| {
-            moved_at(&h, owner, &account, &to)
+        let internal = (meridian_bor::writer::INTERNAL_COMMAND.to_string(), 1);
+        let serving = h.broker.groups.lock().unwrap().remove(&internal);
+        assert!(serving.is_some(), "group 1 answered what it was handed");
+        let wait = std::time::Duration::from_secs(3);
+        let until = std::time::Instant::now() + wait;
+        let (owners, closed) = meridian_bus::read_after::within_deadline(Some(until), || {
+            on_any(MOVE, (&account, true), "g0", |owner| {
+                moved_at(&h, owner, &account, &to)
+            })
         });
         let closed = closed.unwrap_err();
         hold_ended(&closed);

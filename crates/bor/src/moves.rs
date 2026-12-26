@@ -373,7 +373,7 @@ fn owed_after(account: &str, target: &str, failed: StoreError) -> StoreError {
 
 /// The open of an account's move asked of `group`, the writer group of the
 /// partition it goes to, and answered with that writer's reply: by the
-/// source's writer for a request addressed to it, which nothing hands on
+/// source's writer for a request delivered to it, which nothing hands on
 /// (M5 5.3), and by the control group's sweep. Under `message_id`, its own:
 /// the close holds the request's, and the book holds a message once. It
 /// stops being waited for at `deadline_ns`. Called with no lane held: the
@@ -413,7 +413,7 @@ fn ask_for_the_open(
 }
 
 /// The open of `closed`, which this request's own act closed, asked of
-/// `group` for a request addressed to this writer (CTO batch 1226c, Q1):
+/// `group` for a request delivered to this writer (CTO batch 1226c, Q1):
 /// until the deadline the request names less `ANSWER_BACK`, the bus's
 /// default wait where it names none. `None` where it was not made, said in the
 /// log: [`owed_after`]'s answer then stands, and the sweep finishes it.
@@ -735,11 +735,11 @@ fn moved_by(
             }
         });
     let acted = match acted {
-        // Addressed to this writer, which closed it: nothing hands it on
-        // (M5 5.3), so its new partition's writer is asked for the open
+        // Delivered to this writer, addressed or on `any`, which closed it:
+        // nothing hands it on (M5 5.3), so its new partition's writer is asked for the open
         // here, the lane of the refused act let go.
         Err(StoreError::NotOwned { partition, group })
-            if *closed_here && meridian_bus::routing::asked::now().is_some() =>
+            if *closed_here && meridian_bus::routing::asked::delivered() =>
         {
             match opened_by_its_writer(bus, group, ctx, request, &key) {
                 Some(opened) => return Ok(opened),
