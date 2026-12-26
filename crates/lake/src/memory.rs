@@ -322,18 +322,6 @@ pub(crate) fn rule_five(
         .collect()
 }
 
-/// Whether two subjects name one record: replaced by, or merged into, one
-/// another or one that stays, each followed through `aliases` (replaced to
-/// the one that stays) as the lake follows a placeholder's replacement. A
-/// record is replaced by one other, so two that meet stay as the same.
-pub(crate) fn same_record(aliases: &BTreeMap<String, String>, was: &str, is: &str) -> bool {
-    let followed = |from| {
-        std::iter::successors(Some(from), |at: &&str| aliases.get(*at).map(String::as_str)).take(65)
-    };
-    let of_was: Vec<&str> = followed(was).collect();
-    followed(is).any(|at| of_was.contains(&at))
-}
-
 /// [`number`], for several batches of one dataset numbered in turn as one
 /// (the write-ahead stream's, the resilience spec's section 4): each part is
 /// decided against what is held and what every part before it numbered, and
@@ -482,7 +470,7 @@ impl Store for MemoryStore {
         let aliases = held.aliases.clone();
         if let Some(Some(refused)) =
             rule_five(std::slice::from_ref(&rows), latest_held, |was, is| {
-                same_record(&aliases, was, is)
+                crate::aliases::same_record(&aliases, was, is)
             })
             .pop()
         {
@@ -694,7 +682,7 @@ impl Store for MemoryStore {
                         .max_by_key(|h| h.meta().version)
                         .cloned()
                 },
-                |was, is| same_record(&held.aliases, was, is),
+                |was, is| crate::aliases::same_record(&held.aliases, was, is),
             );
             let (places, rows): (Vec<usize>, Vec<Vec<Observation>>) = places
                 .into_iter()

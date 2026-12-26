@@ -250,3 +250,129 @@ async fn a_writer_serves_while_the_instrument_store_does_not_list() {
     swept(&h);
     assert_eq!(answered(&h, AAPL), [LOCAL]);
 }
+
+/// Each record's replacement by the next of `chain`, heard in that order: the
+/// record it became is itself replaced later.
+fn became(h: &Harness, chain: &[&str]) {
+    for (i, step) in chain.windows(2).enumerate() {
+        h.lake
+            .hear(announced(event(step[0], step[1], i as i64 + 1)));
+    }
+}
+
+/// A close kept under each of `records`, each its own key.
+fn a_close_of_each(h: &Harness, records: &[&str]) {
+    for subject in records {
+        let row = close("coinbase-1", subject, subject, "2026-10-07", "3");
+        let row = Observation::Price(Box::new(row));
+        let dataset = row.dataset().to_string();
+        h.store.record(&dataset, vec![row], NOW - 1_000).unwrap();
+    }
+}
+
+/// [`answered`], in the order of their names.
+fn sorted(h: &Harness, subject: &str) -> Vec<String> {
+    let mut rows = answered(h, subject);
+    rows.sort();
+    rows
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chain_of_replacements_is_read_whole() {
+    let store = Arc::new(MemoryStore::new());
+    let h = begun(&store, &Listing::of(Vec::new()));
+    let chain = ["LCL-1", "LCL-2", "LCL-3", "LCL-4"];
+    a_close_of_each(&h, &chain);
+    became(&h, &chain[..3]);
+    assert_eq!(sorted(&h, "LCL-3"), chain[..3], "two steps");
+    became(&h, &chain[2..]);
+    assert_eq!(sorted(&h, "LCL-4"), chain, "three steps");
+    // One replaced since answers what was recorded up to it, no more.
+    assert_eq!(sorted(&h, "LCL-2"), chain[..2]);
+    let kept = store.aliases().unwrap();
+    assert_eq!(kept["LCL-1"], "LCL-2", "each alias as it was kept");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_is_answered_once_under_the_farthest_record_asked() {
+    let store = Arc::new(MemoryStore::new());
+    let h = begun(&store, &Listing::of(Vec::new()));
+    a_close_of_each(&h, &["LCL-1"]);
+    became(&h, &["LCL-1", "LCL-2", "LCL-3"]);
+    for asked in [["LCL-2", "LCL-3"], ["LCL-3", "LCL-2"], ["LCL-1", "LCL-3"]] {
+        let choice = SourceChoice::default();
+        let answer = read(&h, "reporting-1", &asked, "2026-10-07", choice, 0);
+        assert_eq!(answer.rows.len(), 1, "once, asked {asked:?}");
+        let without = answer.unanswered.iter().flat_map(|said| &said.subject);
+        let mut without: Vec<&str> = without.map(|s| s.entity_id.as_str()).collect();
+        without.dedup();
+        let other = asked.iter().find(|s| **s != "LCL-3").unwrap();
+        assert_eq!(without, [*other], "under LCL-3, asked {asked:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ring_of_replacements_is_read_once_round() {
+    let store = Arc::new(MemoryStore::new());
+    let h = begun(&store, &Listing::of(Vec::new()));
+    let ring = ["LCL-1", "LCL-2", "LCL-3"];
+    a_close_of_each(&h, &ring);
+    became(&h, &["LCL-1", "LCL-2", "LCL-3", "LCL-1"]);
+    for asked in ring {
+        assert_eq!(sorted(&h, asked), ring, "asked {asked}");
+    }
+}
+
+/// The option chain of an underlying replaced twice: its expirations, its
+/// series, and a quote read by the window its series expire in.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_option_chain_is_read_through_every_replacement_of_its_underlying() {
+    use crate::chain_tests::{self as chain, CHAIN};
+
+    let store = Arc::new(MemoryStore::new());
+    let h = begun(&store, &Listing::of(Vec::new()));
+    h.lake.configured(&chain::configuration());
+    let of = |mut row: Observation| {
+        let meta = match &mut row {
+            Observation::Series(series) => series.meta.as_mut(),
+            Observation::Quote(quote) => quote.meta.as_mut(),
+            _ => None,
+        };
+        meta.unwrap().subjects[0].entity_id = "LCL-1".into();
+        row
+    };
+    let osi = "AAPL  261120C00230000";
+    let series = chain::series(osi, "call", "230", "2026-11-20");
+    let quote = chain::quote(osi, "1.10", "1.20", NOW);
+    let rows = vec![
+        of(Observation::Series(series)),
+        of(Observation::Quote(Box::new(quote))),
+    ];
+    store.record(CHAIN, rows, NOW).unwrap();
+    became(&h, &["LCL-1", "LCL-2", chain::AAPL]);
+
+    let by = envelope("signal-1", true, "");
+    let subjects = vec![SubjectRef {
+        entity_id: chain::AAPL.into(),
+        ..Default::default()
+    }];
+    let (expirations, listed, quotes) = tokio::task::block_in_place(|| {
+        let asked = meridian_domain::v1::ListExpirationsRequest {
+            underlying_id: chain::AAPL.into(),
+            ..Default::default()
+        };
+        let expirations = h.lake.list_expirations(asked, &by).unwrap().expirations;
+        let asked = meridian_domain::v1::ListSeriesRequest {
+            subjects: subjects.clone(),
+            ..Default::default()
+        };
+        let listed = h.lake.list_series(asked, &by).unwrap().series;
+        let mut asked = chain::quotes_request(0, "");
+        asked.window.from = meridian_domain::date::Date::parse("2026-11-01").ok();
+        (expirations, listed, h.lake.read(asked, &by).unwrap().rows)
+    });
+    let dates = expirations.iter().map(|e| e.expiration_date.as_str());
+    assert_eq!(dates.collect::<Vec<_>>(), ["2026-11-20"], "its expirations");
+    assert_eq!(listed.len(), 1, "its series");
+    assert_eq!(quotes.len(), 1, "its quotes in the window");
+}

@@ -2688,7 +2688,7 @@ impl PostgresStore {
         let refused = crate::memory::rule_five(
             &parts,
             |row| latest.get(&key_of(row)).map(|held| held.row.clone()),
-            |was, is| crate::memory::same_record(&aliases, was, is),
+            |was, is| crate::aliases::same_record(&aliases, was, is),
         );
         // Each row's range: its key's anchor's, the first version's
         // subject's hash, held across every later version. A subject's hash

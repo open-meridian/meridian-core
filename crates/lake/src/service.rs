@@ -81,6 +81,7 @@ mod paged;
 mod replacements;
 use paged::Cursor;
 
+use crate::aliases::Asked;
 use crate::config::{DataConfig, Reader};
 use crate::read::{self, Against, Read};
 use crate::row::{DataType, Observation};
@@ -250,6 +251,11 @@ pub fn ranges_of_rows(
         .into_iter()
         .map(|anchor| holding(&open, dataset, anchor))
         .collect())
+}
+
+/// The IDs `subjects` name, in order.
+fn ids_of(subjects: &[SubjectRef]) -> Vec<String> {
+    subjects.iter().map(|s| s.entity_id.clone()).collect()
 }
 
 /// The anchor each of `rows` of `dataset`, one write's, goes by: the hash of
@@ -4835,15 +4841,11 @@ impl Lake {
             .priorities()
             .map_err(|failed| failed.to_string())?;
         let declined = Arc::clone(&self.declined.lock().expect("declined poisoned"));
-        let aliases = self.store.aliases().map_err(|failed| failed.to_string())?;
+        let asked = self.asked(ids_of(&request.subjects))?;
         let read = Read {
             reader: reader.clone(),
             data_type: request.data_type,
-            subjects: request
-                .subjects
-                .iter()
-                .map(|s| s.entity_id.clone())
-                .collect(),
+            subjects: ids_of(&request.subjects),
             kinds: request.kinds,
             interval_ns: request.interval_ns,
             sources,
@@ -4868,9 +4870,7 @@ impl Lake {
             listed: (held.is_none()
                 && request.window.is_set()
                 && request.data_type != DataType::Series)
-                .then(|| {
-                    self.listed_within(&config, &aliases, &request.subjects, &request.window, as_of)
-                })
+                .then(|| self.listed_within(&config, &asked, &request.window, as_of))
                 .transpose()?,
             window: request.window,
             fields: request.fields.into_iter().collect(),
@@ -4888,7 +4888,7 @@ impl Lake {
             config: &config,
             priorities: &priorities,
             declined: &declined,
-            aliases: &aliases,
+            asked: &asked,
             now_ns: if live { as_of } else { self.clock.now_ns() },
             liveness: alive.as_ref(),
             live,
@@ -5531,14 +5531,7 @@ impl Lake {
             });
         }
         // The underlying, and the records it replaced (W10.8).
-        let aliases = self.store.aliases().map_err(|failed| failed.to_string())?;
-        let mut subjects = vec![underlying.clone()];
-        subjects.extend(
-            aliases
-                .iter()
-                .filter(|(_, stays)| **stays == underlying)
-                .map(|(replaced, _)| replaced.clone()),
-        );
+        let subjects = self.asked(vec![underlying.clone()])?.records();
         let listing = self
             .store
             .listing(&readable, &subjects, 0)
@@ -5625,7 +5618,13 @@ impl Lake {
         })
     }
 
-    /// The series the lake's listing holds of `subjects` expiring in
+    /// The records a read of `subjects` asks for, by the aliases kept.
+    fn asked(&self, subjects: Vec<String>) -> Result<Asked, String> {
+        let aliases = self.store.aliases().map_err(|failed| failed.to_string())?;
+        Ok(Asked::of(subjects, &aliases))
+    }
+
+    /// The series the lake's listing holds of the records `asked` expiring in
     /// `window`, named as [`read::series_named`] names them, at the
     /// recorded-time cut-off (contract v28, amended 2026-10-28; ruling 821):
     /// every dataset's listing, since what it answers is only which rows a
@@ -5633,8 +5632,7 @@ impl Lake {
     fn listed_within(
         &self,
         config: &DataConfig,
-        aliases: &BTreeMap<String, String>,
-        subjects: &[SubjectRef],
+        asked: &Asked,
         window: &read::Window,
         as_of_ns: i64,
     ) -> Result<BTreeSet<String>, String> {
@@ -5647,18 +5645,11 @@ impl Lake {
         if datasets.is_empty() {
             return Ok(BTreeSet::new());
         }
-        let named: Vec<String> = subjects.iter().map(|s| s.entity_id.clone()).collect();
-        let mut asked = named.clone();
-        for (replaced, stays) in aliases {
-            if named.contains(stays) && !asked.contains(replaced) {
-                asked.push(replaced.clone());
-            }
-        }
         let rows = self
             .store
             .read(&Query {
                 datasets,
-                subjects: asked,
+                subjects: asked.records(),
                 data_type: DataType::Series,
                 kinds: Vec::new(),
                 interval_ns: 0,
@@ -6199,15 +6190,11 @@ impl Lake {
         } else {
             request.as_of_ns
         };
-        let aliases = self.store.aliases().map_err(|failed| failed.to_string())?;
+        let asked = self.asked(ids_of(&request.subjects))?;
         let read = Read {
             reader: reader.clone(),
             data_type: DataType::Outcome,
-            subjects: request
-                .subjects
-                .iter()
-                .map(|s| s.entity_id.clone())
-                .collect(),
+            subjects: ids_of(&request.subjects),
             kinds: Vec::new(),
             interval_ns: 0,
             sources: SourceChoice {
@@ -6235,7 +6222,7 @@ impl Lake {
                 config: &config,
                 priorities: &[],
                 declined: &read::Declined::new(),
-                aliases: &aliases,
+                asked: &asked,
                 now_ns: self.clock.now_ns(),
                 liveness: None,
                 live: false,
@@ -7094,12 +7081,12 @@ impl Lake {
             .priorities()
             .map_err(|failed| failed.to_string())?;
         let declined = read::Declined::new();
-        let aliases = BTreeMap::new();
+        let asked = Asked::default();
         let against = Against {
             config: &config,
             priorities: &priorities,
             declined: &declined,
-            aliases: &aliases,
+            asked: &asked,
             now_ns: self.clock.now_ns(),
             liveness: None,
             live: false,

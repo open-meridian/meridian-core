@@ -2,7 +2,9 @@
 //! kept in each of two lake databases.
 
 use meridian_domain::v1::{InstrumentRecord, InstrumentReplacedEvent, ListPricesReply};
-use meridian_domain::v1::{ListPricesRequest, ListReplacementsReply, ListReplacementsRequest};
+use meridian_domain::v1::{
+    ListPricesRequest, ListReplacementsReply, ListReplacementsRequest, SourceChoice,
+};
 use meridian_lake::service;
 use prost::Message;
 
@@ -63,38 +65,11 @@ fn a_replacement_never_heard_is_kept_in_both_databases_and_read_by() {
             reply.encode_to_vec(),
         ))
     });
-    let handle = runtime.handle().clone();
-    // The closes a read by the record that stays answers, as recorded.
-    let read = || {
-        let asked = ListPricesRequest {
-            subjects: vec![SubjectRef {
-                entity_id: "INS-STAYS".into(),
-                ..Default::default()
-            }],
-            sources: Some(meridian_domain::v1::SourceChoice {
-                named_datasets: vec![theirs.clone()],
-                ..Default::default()
-            }),
-            business_date: "2026-10-07".into(),
-            ..Default::default()
-        };
-        let kind = "meridian.v1.ListPricesRequest";
-        let within = Some(std::time::Duration::from_secs(10));
-        let (_, payload) = handle
-            .block_on(bus.call(
-                service::LIST_PRICES,
-                kind,
-                asked.encode_to_vec(),
-                None,
-                within,
-            ))
-            .unwrap();
-        let prices = ListPricesReply::decode(&payload[..]).unwrap().prices;
-        let subjects = prices.into_iter().filter_map(|price| price.meta);
-        subjects
-            .map(|meta| meta.subjects[0].entity_id.clone())
-            .collect::<Vec<_>>()
+    let sources = SourceChoice {
+        named_datasets: vec![theirs.clone()],
+        ..Default::default()
     };
+    let read = || closes_read(runtime.handle(), &bus, sources.clone(), "INS-STAYS");
     tokio::task::block_in_place(|| {
         assert_eq!(read(), Vec::<String>::new());
         lake.keep_listed();
@@ -103,5 +78,91 @@ fn a_replacement_never_heard_is_kept_in_both_databases_and_read_by() {
             assert_eq!(kept[&old], "INS-STAYS", "in database {database}");
         }
         assert_eq!(read(), std::slice::from_ref(&old));
+    });
+}
+
+/// The subjects of the closes a read by `subject` answers, as recorded.
+fn closes_read(
+    runtime: &tokio::runtime::Handle,
+    bus: &meridian_bus::Bus,
+    sources: SourceChoice,
+    subject: &str,
+) -> Vec<String> {
+    let asked = ListPricesRequest {
+        subjects: vec![SubjectRef {
+            entity_id: subject.into(),
+            ..Default::default()
+        }],
+        sources: Some(sources),
+        business_date: "2026-10-07".into(),
+        ..Default::default()
+    };
+    let kind = "meridian.v1.ListPricesRequest";
+    let within = Some(std::time::Duration::from_secs(10));
+    let (_, payload) = runtime
+        .block_on(bus.call(
+            service::LIST_PRICES,
+            kind,
+            asked.encode_to_vec(),
+            None,
+            within,
+        ))
+        .unwrap();
+    let prices = ListPricesReply::decode(&payload[..]).unwrap().prices;
+    let subjects = prices.into_iter().filter_map(|price| price.meta);
+    let mut subjects: Vec<String> = subjects
+        .map(|meta| meta.subjects[0].entity_id.clone())
+        .collect();
+    subjects.sort();
+    subjects
+}
+
+#[test]
+fn a_chain_of_replacements_is_read_whole_over_two_databases() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _entered = runtime.enter();
+    let chain = ["INS-1", "INS-2", "INS-3", "INS-4"].map(unique);
+    let (_urls, zero, ours, theirs) = tokio::task::block_in_place(|| {
+        let urls = two_databases();
+        let (ours, theirs) = (owned_by(0), owned_by(1));
+        let (zero, one) = (spread(&urls, 0), spread(&urls, 1));
+        zero.adopt().unwrap();
+        one.adopt().unwrap();
+        // The first and the third in one database, the others in the other.
+        for (i, subject) in chain.iter().enumerate() {
+            let (store, dataset) = [(&one, &theirs), (&zero, &ours)][i % 2];
+            let row = close(dataset, subject, subject, "2026-10-07", 20);
+            store.record(dataset, vec![row], 1_000).unwrap();
+        }
+        for step in chain.windows(2) {
+            zero.keep_alias(&step[0], &step[1], 1_000).unwrap();
+        }
+        (urls, Arc::new(zero), ours, theirs)
+    });
+    let store: Arc<dyn Store> = zero.clone();
+    let (bus, lake) = ha_lake_on(
+        Arc::new(meridian_bus::MemoryBackend::new()),
+        store,
+        meridian_changes::groups::Groups::new(0, 2).unwrap(),
+        "lake-0",
+        &theirs,
+    );
+    let mut prices = kept(&[&ours, &theirs]);
+    for dataset in &mut prices.datasets {
+        dataset.declaration.as_mut().unwrap().data_types = vec!["meridian.v1.Price".into()];
+    }
+    lake.configured(&prices);
+    let sources = SourceChoice {
+        side_by_side: true,
+        ..Default::default()
+    };
+    let read = |subject| closes_read(runtime.handle(), &bus, sources.clone(), subject);
+    tokio::task::block_in_place(|| {
+        assert_eq!(read(&chain[3]), chain, "three steps");
+        assert_eq!(read(&chain[2]), chain[..3], "replaced since");
+        for database in 0..2 {
+            let kept = zero.database(database).aliases().unwrap();
+            assert_eq!(kept[&chain[0]], chain[1], "as kept, in {database}");
+        }
     });
 }
