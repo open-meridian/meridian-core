@@ -12,6 +12,27 @@ use meridian_domain::v1::{
 
 const KEY: &str = "propose-1";
 
+/// Every instrument `bus` asks after is a future.
+fn resolving_futures(bus: &Bus) {
+    bus.serve(RESOLVE_INSTRUMENT, |envelope| {
+        let asked = ResolveInstrumentRequest::decode(&envelope.payload[..]).unwrap();
+        let instrument = InstrumentRecord {
+            instrument_id: asked.instrument_id,
+            asset_class: AssetClass::Derivative as i32,
+            instrument_type: meridian_domain::v1::InstrumentType::Future as i32,
+            currency: "USD".into(),
+            version: 1,
+            ..Default::default()
+        };
+        let reply = ResolveInstrumentReply {
+            found: true,
+            instrument: Some(instrument),
+        };
+        let kind = "meridian.v1.ResolveInstrumentReply";
+        Ok((kind.into(), reply.encode_to_vec()))
+    });
+}
+
 /// A writer group's member as the broker reaches it: its handler of the
 /// proposals, asked at its owner value.
 struct Member {
@@ -29,23 +50,7 @@ impl Member {
             Arc::new(meridian_clock::SystemClock),
         ));
         serve(bus.clone(), book.clone(), bus.clock());
-        bus.serve(RESOLVE_INSTRUMENT, |envelope| {
-            let asked = ResolveInstrumentRequest::decode(&envelope.payload[..]).unwrap();
-            let instrument = InstrumentRecord {
-                instrument_id: asked.instrument_id,
-                asset_class: AssetClass::Derivative as i32,
-                instrument_type: meridian_domain::v1::InstrumentType::Future as i32,
-                currency: "USD".into(),
-                version: 1,
-                ..Default::default()
-            };
-            let reply = ResolveInstrumentReply {
-                found: true,
-                instrument: Some(instrument),
-            };
-            let kind = "meridian.v1.ResolveInstrumentReply";
-            Ok((kind.into(), reply.encode_to_vec()))
-        });
+        resolving_futures(&bus);
         let handler = served.offered.lock().unwrap()[PROPOSE_LIFECYCLE_EVENTS].clone();
         Self {
             owner,
@@ -57,10 +62,7 @@ impl Member {
     /// A request proposing an event for each of `accounts`, routed by the
     /// token the record holds for the first's partition: the events' ids.
     fn asked(&self, h: &TwoDatabases, accounts: &[&Placed]) -> Result<Vec<String>, String> {
-        let request = ProposeLifecycleEventsRequest {
-            events: accounts.iter().map(|at| variation(&at.account)).collect(),
-            idempotency_key: KEY.into(),
-        };
+        let request = proposing(accounts);
         let envelope = Envelope {
             meta: Some(Default::default()),
             payload_type: "meridian.v1.ProposeLifecycleEventsRequest".into(),
@@ -99,6 +101,14 @@ fn variation(account: &str) -> LifecycleEvent {
         }),
         settlement_price: usd("5787.50"),
         ..Default::default()
+    }
+}
+
+/// An event proposed for each of `accounts`, under the key.
+fn proposing(accounts: &[&Placed]) -> ProposeLifecycleEventsRequest {
+    ProposeLifecycleEventsRequest {
+        events: accounts.iter().map(|at| variation(&at.account)).collect(),
+        idempotency_key: KEY.into(),
     }
 }
 
@@ -158,6 +168,45 @@ async fn proposals_for_accounts_of_two_groups_are_each_recorded_once() {
 /// second's in group 1's.
 fn once_each() -> (Vec<usize>, Vec<usize>) {
     (vec![1, 0], vec![0, 1])
+}
+
+/// Each part asked of `any`, as the sidecar asks it today, and taken by the
+/// other group's member: handed on once to its account's owner, which records
+/// it once, in its own group's database. Again under the key it is answered
+/// as it was recorded, whichever member takes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_part_taken_by_the_other_groups_member_is_handed_on_and_recorded_once() {
+    let (h, members, [first, second]) = two_groups("ACC-T31-ANY", true).await;
+    for (bus, _) in [&h.zero, &h.one] {
+        resolving_futures(bus);
+    }
+    let parts = [&first, &second];
+    let (zero, one) = (&h.zero.0, &h.one.0);
+    let mut recorded: Option<[String; 2]> = None;
+    // The members that take the parts, and the groups they are handed to.
+    let other = ([one, zero], vec![0, 1]);
+    for (taken_by, handed_to) in [other.clone(), other, ([zero, one], vec![])] {
+        let mut events = Vec::new();
+        for (bus, at) in taken_by.into_iter().zip(parts) {
+            let reply = send(bus, PROPOSE_LIFECYCLE_EVENTS, &proposing(&[at]), None).await;
+            let reply = ProposeLifecycleEventsReply::decode(&reply.unwrap()[..]).unwrap();
+            let [event] = &reply.events[..] else {
+                panic!("one event a part: {reply:?}");
+            };
+            assert_eq!(event.account_id, at.account);
+            events.push(event.event_id.clone());
+        }
+        let handed: Vec<u32> = std::mem::take(&mut *HANDED_IN_ORDER.lock().unwrap())
+            .into_iter()
+            .filter(|(topic, ..)| topic == PROPOSE_LIFECYCLE_EVENTS)
+            .map(|(_, _, group)| group)
+            .collect();
+        assert_eq!(handed, handed_to);
+        blocking(|| assert_eq!((proposed(&h, &first), proposed(&h, &second)), once_each()));
+        let events: [String; 2] = events.try_into().unwrap();
+        assert_eq!(recorded.get_or_insert(events.clone()), &events, "again");
+    }
+    blocking(move || drop((members, h)));
 }
 
 /// The second refused, its account not opened yet: the first is recorded.
