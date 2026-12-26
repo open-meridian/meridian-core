@@ -70,7 +70,7 @@ pub fn still_seated(held: &Mover, now: &Now) -> bool {
 /// token held, and the owner as the record's row names it, its token beside
 /// it; where no row was read, the group the member's view names (`viewed`),
 /// without a token. Until its switch a moving item is its source's.
-// INTERIM(v32): the map position and the shape number are left unsaid (0) in an ownership refusal's facts, since no function of the record answers either for one item, until part 3 serves the owner map at a position (M5 5.1, 5.3)
+// INTERIM(v32): the map position and the shape number are left unsaid (0) in an ownership refusal's facts: a position is good only beside the generation it was read in, which the facts have no field for, and no read of one item answers either, until the contract gives the facts that generation (M5 5.1, 5.3)
 pub fn facts(
     item: &str,
     held: Option<Token>,
