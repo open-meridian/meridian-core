@@ -7,9 +7,12 @@
 //!   whatever is loaded after holds every row up to it.
 //! - **It moves** with what commits told of, over a run with no gap: two
 //!   commits can be taken in the other order.
-//! - **It never stays behind for good**: a gap that has outlasted as many
-//!   later commits as a member runs at once is no commit still on its way,
-//!   and the dataset is dropped from memory, place and all, to load again.
+//! - **It stays behind no longer than its dataset is quiet**: a gap that has
+//!   outlasted as many later commits as a member runs at once is no commit
+//!   still on its way, and the dataset is dropped from memory, place and all,
+//!   to load again. One that no later commit follows stays: a commit whose
+//!   answer was lost, made once the dataset was loaded again
+//!   (`HotStore::unanswered`'s INTERIM).
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
