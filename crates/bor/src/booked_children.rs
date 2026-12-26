@@ -3,7 +3,7 @@
 
 use crate::book::Book;
 use crate::booking::{self, ChildMove};
-use crate::booking_service::{block_members, member_views};
+use crate::booking_service::member_views;
 use crate::decide::Context;
 use crate::store::Store;
 
@@ -38,4 +38,20 @@ pub(crate) fn corrected_moves(
 pub(crate) fn left_to_the_sweep(failed: impl std::fmt::Display) -> Vec<ChildMove> {
     tracing::warn!(%failed, "a committed booking's child entries could not be worked out; the sweep makes them");
     Vec::new()
+}
+
+/// A block's members, where the order is one (W11.1). Refused where the
+/// book is not read, never taken for "no members" (M2 section 5 rule 8).
+pub(crate) fn block_members(
+    store: &dyn Store,
+    account: &str,
+    order_id: &str,
+) -> Result<Vec<String>, String> {
+    let book = store.book(account).map_err(|failed| failed.on_the_bus())?;
+    Ok(book
+        .ledger
+        .orders
+        .get(order_id)
+        .map(|held| booking::joined_members(&held.order))
+        .unwrap_or_default())
 }
