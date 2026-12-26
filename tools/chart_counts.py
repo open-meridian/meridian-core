@@ -76,7 +76,8 @@ ADDED = [
     ("a fresh install, or no cluster read", 1, 2, None, None, None),
     ("the partitions are several already", 1, 2, book(2), [pod(2)], None),
     ("no database is added", 1, 1, book(1), [pod(1)], None),
-    ("two databases already", 2, 2, book(1), [pod(1)], None),
+    ("two databases on one partition already", 2, 2, book(1), [pod(1)], "(Deployment r-bor, pod old). Raising bor.partitions there could"),
+    ("two databases on several partitions already", 2, 2, book(8), [pod(8)], None),
 ]
 # The book's databases and partitions asked, at any render, and what the
 # refusal names; None where it is taken.
