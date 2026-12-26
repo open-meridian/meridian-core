@@ -2362,7 +2362,12 @@ impl Lake {
         let mut said = Said::default();
         if let Some(first) = first {
             let (whole, keys) = (std::mem::take(&mut pending), &keys[..]);
-            let sent = as_routed::AsSent { field, keys, first };
+            let sent = as_routed::AsSent {
+                field,
+                keys,
+                first,
+                envelope,
+            };
             self.record_as_routed(whole, want_id, shard.as_ref(), now, &mut said, &sent)?;
         }
         // A range a move is switching holds its rows -- its siblings'

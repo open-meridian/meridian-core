@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use super::routed::{addressed_until, of_three_datasets};
 use super::*;
-use crate::store::StoreError;
+use crate::store::{StoreError, WantChangeKind};
 
 const DAILY: &str = "coinbase-1:daily";
 const HOURLY: &str = "coinbase-1:hourly";
@@ -227,4 +227,67 @@ async fn a_part_taken_short_and_then_refused_says_some_are_recorded() {
     let prices = vec![price(HOURLY, "k", "7"), price(HOURLY, "l", "8")];
     let refused = write(&g, 0, prices, "").await.unwrap_err();
     says_some_are_recorded(&refused, meridian_changes::STOPPED);
+}
+
+/// The kinds of a want's changes, one of daily's prices, after a write
+/// naming it, of two datasets' rows in the order they are written, was
+/// recorded without the second's.
+async fn want_after_a_write_of(first: &str, left: &str) -> Vec<WantChangeKind> {
+    use meridian_bus::routing::asked::{within, Asked};
+    let h = harness();
+    let mut configured = configuration(true, &[]);
+    let mut other = configured.datasets[0].clone();
+    other.dataset = [first, left]
+        .into_iter()
+        .find(|d| *d != DAILY)
+        .unwrap()
+        .into();
+    let series = other.dataset.rsplit(':').next().unwrap().to_string();
+    other.declaration.as_mut().unwrap().key = series;
+    configured.datasets.push(other);
+    h.lake.configured(&configured);
+    read(
+        &h,
+        "reporting-1",
+        &[BTC],
+        "2026-10-07",
+        SourceChoice::default(),
+        0,
+    );
+    let want_id = h.store.want_changes().unwrap()[0].want_id.clone();
+    h.store.answer_as_routed(|_, _| Ok(()));
+    let silent = left.to_string();
+    h.store.on_write(move |dataset| match dataset == silent {
+        true => Err(StoreError::Unavailable("its database is silent".into())),
+        false => Ok(()),
+    });
+    let rows = [first, left].map(|dataset| price(dataset, "k", "7"));
+    let refused = within(Asked::new("g0", &[]), || {
+        record(&h, "coinbase-1", rows.to_vec(), &want_id)
+    })
+    .unwrap_err();
+    assert!(refused.contains("1 other rows are recorded"), "{refused}");
+    let changes = h.store.want_changes().unwrap();
+    assert!(changes.iter().all(|change| change.want_id == want_id));
+    changes.into_iter().map(|change| change.kind).collect()
+}
+
+/// Review b2-part3c F7: a want's own dataset recorded whole by a write that
+/// left another is answered then, since the rows left are asked for alone.
+/// Before, it stayed open with its rows recorded, and was asked again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_want_is_answered_by_a_write_that_recorded_its_dataset_and_left_another() {
+    let kinds = want_after_a_write_of(DAILY, HOURLY).await;
+    assert!(
+        matches!(kinds[..], [WantChangeKind::Asked, WantChangeKind::Answered]),
+        "{kinds:?}"
+    );
+}
+
+/// One whose own dataset was left stays open, whatever else was recorded of
+/// its subjects.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_want_whose_own_dataset_a_write_left_stays_open() {
+    let kinds = want_after_a_write_of("coinbase-1:close", DAILY).await;
+    assert!(matches!(kinds[..], [WantChangeKind::Asked]), "{kinds:?}");
 }
