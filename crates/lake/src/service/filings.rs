@@ -578,6 +578,7 @@ impl Lake {
                 concepts: request.concepts.into_iter().collect(),
                 reports: None,
             },
+            None,
         )?;
         Ok(ListReportedFactsReply {
             facts: answer
@@ -699,6 +700,11 @@ impl Lake {
             }
         }
         let dates = dates_of(&request.from_date, &request.to_date)?;
+        let reader = reader_of(envelope);
+        // The heads first, then the cut-off (M2 section 5 rule 3).
+        let sources = request.sources.as_ref();
+        let marks = (request.cursor.is_empty())
+            .then(|| self.marks_of_the_past(&reader, DataType::Holding, sources));
         // One recorded-time cut for the holdings and their reports, carried
         // by the cursor so every page reads as one.
         let as_of = match cursor_of(&request.cursor)? {
@@ -706,16 +712,11 @@ impl Lake {
             None if request.as_of_ns != 0 => request.as_of_ns,
             None => self.clock.now_ns(),
         };
-        let reader = reader_of(envelope);
-        let include_quarantined = request
-            .sources
-            .as_ref()
-            .is_some_and(|sources| sources.include_quarantined);
         let reports = self.reports_of(
             &reader,
             as_of,
             request.published_as_of_ns.max(0),
-            include_quarantined,
+            sources.is_some_and(|sources| sources.include_quarantined),
         )?;
         let narrowed = read::Narrowed {
             concepts: BTreeSet::new(),
@@ -750,7 +751,7 @@ impl Lake {
             cursor: request.cursor,
             after: None,
         };
-        let answer = self.read_within(reader, asked.request()?, true, narrowed)?;
+        let answer = self.read_within(reader, asked.request()?, true, narrowed, marks)?;
         let mut holdings = Vec::new();
         let mut answered: Vec<HoldingsReport> = Vec::new();
         let mut once: BTreeSet<(String, String)> = BTreeSet::new();

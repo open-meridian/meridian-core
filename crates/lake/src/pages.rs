@@ -30,6 +30,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use meridian_domain::v1::SourceChoice;
+use meridian_pb::v1::Watermark;
 
 use crate::config::{DataConfig, Reader};
 use crate::read::{NotServed, Place};
@@ -207,6 +208,18 @@ impl Marks {
             .chain(&self.of)
             .chain(self.unread.values());
         named.map(|name| name.len() + 48).sum()
+    }
+}
+
+/// `mark` held to `next` as well, the mark of another part of one answer:
+/// each partition at the lower of the two, and at the one that says it.
+pub fn held_to(mark: &mut Watermark, next: Watermark) {
+    for at in next.partitions {
+        let held = mark.partitions.iter_mut();
+        match held.into_iter().find(|held| held.partition == at.partition) {
+            Some(held) => held.sequence = held.sequence.min(at.sequence),
+            None => mark.partitions.push(at),
+        }
     }
 }
 
@@ -591,6 +604,24 @@ impl Held {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mark_of_two_answers_is_the_lower_of_each_partition() {
+        let mark = |at: &[(&str, u64)]| Watermark {
+            partitions: at
+                .iter()
+                .map(|(partition, sequence)| meridian_pb::v1::PartitionSequence {
+                    partition: partition.to_string(),
+                    sequence: *sequence,
+                    epoch: 0,
+                    generation: 0,
+                })
+                .collect(),
+        };
+        let mut both = mark(&[("a", 5), ("b", 3)]);
+        held_to(&mut both, mark(&[("b", 4), ("a", 2), ("c", 9)]));
+        assert_eq!(both, mark(&[("a", 2), ("b", 3), ("c", 9)]));
+    }
     use meridian_domain::v1::{ObservationMeta, Quote};
 
     fn whole(rows: usize) -> Whole {

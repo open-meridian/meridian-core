@@ -4601,30 +4601,37 @@ impl Lake {
         request: ReadRequest,
         envelope: &Envelope,
     ) -> Result<ReadAnswer, String> {
-        self.read_as(reader_of(envelope), request, true)
+        let narrowed = read::Narrowed::default();
+        self.read_within(reader_of(envelope), request, true, narrowed, None)
+    }
+
+    /// The marks of a read of `kind` whose caller fixes its cut-off itself,
+    /// once it has them, and names it to each read it makes.
+    pub(crate) fn marks_of_the_past(
+        &self,
+        reader: &Reader,
+        kind: DataType,
+        sources: Option<&SourceChoice>,
+    ) -> crate::pages::Marks {
+        let sources = sources.cloned().unwrap_or_default();
+        let latest = When::Latest { at_ns: 0 };
+        let of = crate::pages::marked(&self.config(), reader, kind, &sources, &latest);
+        crate::pages::Marks::before(self.store.as_ref(), of, true)
     }
 
     /// A read as `reader`; `wants` says whether what it finds missing is
     /// asked of the data plugins (a list read's; never QueryLake's, which
-    /// is read-only, W10.10).
-    pub(crate) fn read_as(
-        &self,
-        reader: Reader,
-        request: ReadRequest,
-        wants: bool,
-    ) -> Result<ReadAnswer, String> {
-        self.read_within(reader, request, wants, read::Narrowed::default())
-    }
-
-    /// [`Lake::read_as`], keeping only the rows `narrowed` keeps besides
-    /// (contract v28, the filings slice: a fact's concepts, a holding's
-    /// reports), before the page is cut.
+    /// is read-only, W10.10). It keeps only the rows `narrowed` keeps
+    /// besides (contract v28, the filings slice: a fact's concepts, a
+    /// holding's reports), before the page is cut; and is marked at `marks`,
+    /// where its caller read them before it fixed the cut-off it names.
     pub(crate) fn read_within(
         &self,
         reader: Reader,
         request: ReadRequest,
         wants: bool,
         narrowed: read::Narrowed,
+        marks: Option<crate::pages::Marks>,
     ) -> Result<ReadAnswer, String> {
         // What a held answer is found by (rulings 798, 808): this read, but
         // for its page, and the configuration it is answered under.
@@ -4801,11 +4808,13 @@ impl Lake {
         let config = self.config();
         // The heads first, then the cut-off and the rows (M2 section 5 rule
         // 3): a catch-up from the mark is given what is written meanwhile.
-        let mut marks = crate::pages::Marks::before(
-            self.store.as_ref(),
-            crate::pages::marked(&config, &reader, request.data_type, &sources, &when),
-            crate::pages::of_the_past(&request, &when),
-        );
+        let mut marks = marks.unwrap_or_else(|| {
+            crate::pages::Marks::before(
+                self.store.as_ref(),
+                crate::pages::marked(&config, &reader, request.data_type, &sources, &when),
+                crate::pages::of_the_past(&request, &when),
+            )
+        });
         // The cut-off, carried by the cursor so every page reads as one.
         let (as_of, offset) = match cursor_of(&request.cursor)? {
             Some((as_of, offset)) => (as_of, offset),
@@ -6131,13 +6140,15 @@ impl Lake {
         request: ListOutcomesRequest,
         envelope: &Envelope,
     ) -> Result<ListOutcomesReply, String> {
-        self.list_outcomes_as(reader_of(envelope), request)
+        self.list_outcomes_as(reader_of(envelope), request, None)
     }
 
+    /// Outcomes as `reader`, marked at `marks` as [`Lake::read_within`] is.
     pub(crate) fn list_outcomes_as(
         &self,
         reader: Reader,
         request: ListOutcomesRequest,
+        marks: Option<crate::pages::Marks>,
     ) -> Result<ListOutcomesReply, String> {
         if !bounds::LIST_OUTCOMES_REQUEST_SUBJECTS_COUNT.admits(request.subjects.len()) {
             return Err(format!(
@@ -6173,8 +6184,10 @@ impl Lake {
         let config = self.config();
         // The heads first, as [`Lake::read`] reads them.
         let readable = config.readable(&reader, DataType::Outcome);
-        let heads = self.store.heads_of(&readable);
-        let mut heads = heads.map_err(|failed| failed.to_string())?;
+        let mut heads = match marks {
+            Some(marks) => marks.of(&readable)?.clone(),
+            None => self.store.heads_of(&readable).map_err(|e| e.to_string())?,
+        };
         let as_of = if request.as_of_ns == 0 {
             let now = self.clock.now_ns();
             crate::reader::cut_off_its_own(now);

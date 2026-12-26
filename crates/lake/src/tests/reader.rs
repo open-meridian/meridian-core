@@ -718,3 +718,51 @@ async fn a_later_page_of_a_replicas_answer_says_no_more_than_the_replica_had() {
     sold(replica.as_ref(), &["t3"], NOW);
     assert_eq!(caught_up(&h, at, (0, 0, "")).0, ["t3"], "never given");
 }
+
+/// Another member's row, recorded once, as `h`'s store next says its heads.
+fn as_its_heads_are_asked(h: &Harness, dataset: &'static str, row: Observation) {
+    let (once, clock) = (std::sync::Once::new(), h.clock.clone());
+    let writer = Arc::downgrade(&h.store);
+    h.store.on_heads_read(move || {
+        once.call_once(|| {
+            clock.advance(1_000);
+            let store = writer.upgrade().unwrap();
+            let at = meridian_clock::Clock::now_ns(clock.as_ref());
+            store.record(dataset, vec![row.clone()], at).unwrap();
+        })
+    });
+}
+
+/// How far `mark` stands on `partition`.
+fn stands(mark: Option<&Watermark>, partition: &str) -> u64 {
+    let of = mark.unwrap().partitions.iter();
+    of.filter(|at| at.partition == partition)
+        .map(|at| at.sequence)
+        .sum()
+}
+
+/// A row recorded as QueryLake asks the heads it is marked at is in its
+/// answer: the cut-off was fixed first, left the row out, and the mark
+/// counted it, so no catch-up from there ever gave it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_a_querys_mark_counts_is_in_its_answer() {
+    let h = harness();
+    let day = |key: &str, date: &str| close("coinbase-1", key, BTC, date, "1");
+    record(&h, "coinbase-1", vec![day("d5", "2026-10-05")], "").unwrap();
+    let late = Observation::Price(Box::new(day("d6", "2026-10-06")));
+    as_its_heads_are_asked(&h, DAILY, late);
+    let request = meridian_domain::v1::QueryLakeRequest {
+        kind: "prices".into(),
+        subjects: vec![SubjectRef {
+            entity_id: BTC.into(),
+            ..Default::default()
+        }],
+        from_date: "2026-10-05".into(),
+        to_date: "2026-10-06".into(),
+        ..Default::default()
+    };
+    let by = envelope("reporting-1", true, "");
+    let reply = tokio::task::block_in_place(|| h.lake.query_lake(request, &by)).unwrap();
+    assert_eq!(stands(reply.watermark.as_ref(), DAILY), 2);
+    assert_eq!(reply.prices.len(), 2, "counted by its mark, and left out");
+}
