@@ -59,6 +59,15 @@ fn unlearnt(item: &str, words: String) -> StoreError {
     ))
 }
 
+/// `refused` where the record did not answer: the same words, and marked to
+/// be asked again where its write was routed.
+fn unread(refused: StoreError) -> StoreError {
+    match refused {
+        StoreError::Unavailable(words) => StoreError::RecordUnread(words),
+        refused => refused,
+    }
+}
+
 /// The record's store name for the lake's items.
 pub(super) const LAKE: &str = "lake";
 
@@ -616,7 +625,7 @@ impl PostgresStore {
         }
         let row = self.recorded_row(item).map_err(|unread| {
             self.fence.ask_again(item, unread.clone());
-            StoreError::Unavailable(unread)
+            StoreError::RecordUnread(unread)
         })?;
         if row.is_none() {
             if let Some(words) = self.split_lost_now(item)? {
@@ -702,7 +711,7 @@ impl PostgresStore {
         let rows = rows.map_err(|words| {
             let unread = format!("{item}'s split cannot be read ({words}): ask again");
             self.fence.ask_again(item, unread.clone());
-            StoreError::Unavailable(unread)
+            StoreError::RecordUnread(unread)
         })?;
         self.split_lost(item, rows.iter(), |range| {
             Ok(self.range_tip(range)?.is_some())
@@ -720,7 +729,15 @@ impl PostgresStore {
             return Ok(());
         };
         if !self.fence.is_record_answered(item) {
-            return Err(self.held_unserved(item, words));
+            // Held since a database did not answer the take, its own words
+            // say so, and the write is tried where that one answers now
+            // (`Spread::routed`); else the record has not answered for it.
+            return Err(match self.held_unserved(item, words) {
+                StoreError::Unavailable(words) if !meridian_changes::is_not_served(&words) => {
+                    StoreError::RecordUnread(words)
+                }
+                held => held,
+            });
         }
         // The answer read before the lock: the record places the range
         // elsewhere only after its row here is let go, which `tx` sees.
@@ -812,7 +829,7 @@ impl PostgresStore {
     /// it (3.3 N1), and one its writer's raise did not reach: every write
     /// after finds it at the token.
     pub(super) fn admitted_below(&self, tx: &mut Transaction<'_>, item: &str) -> Result<()> {
-        let row = self.recorded_row(item).map_err(StoreError::Unavailable)?;
+        let row = self.recorded_row(item).map_err(StoreError::RecordUnread)?;
         self.admitted_as(tx, item, row)
     }
 
@@ -872,13 +889,15 @@ impl PostgresStore {
         }
         let item = lakes(dataset);
         let mine = self.groups.mine();
-        let (held, seat) = self.placed_now(placing, &item).map_err(begun_not)?;
+        let (held, seat) =
+            (self.placed_now(placing, &item)).map_err(|why| unread(begun_not(why)))?;
         let assigned = match held {
             Some(assigned) => assigned,
             None => {
                 // The owner over the record's count, never this member's
                 // configured one (4.3 step 5).
-                let count = seat.map_err(begun_not)?.writer_groups.ok_or_else(|| {
+                let seat = seat.map_err(|why| unread(begun_not(why)))?;
+                let count = seat.writer_groups.ok_or_else(|| {
                     begun_not("the ownership record holds no count for the lake yet".into())
                 })?;
                 let owner = meridian_changes::groups::owner(dataset, count);
@@ -929,13 +948,15 @@ impl PostgresStore {
                     item_epoch: None,
                 })
             }
-            Err(NotSet::Failed(words)) => Err(begun_not(words)),
+            Err(NotSet::Failed(words)) => Err(unread(begun_not(words))),
             Err(NotSet::Refused(words)) => {
-                let (held, seat) = self.placed_now(placing, item).map_err(&begun_not)?;
+                let read = self.placed_now(placing, item);
+                let (held, seat) = read.map_err(|why| unread(begun_not(why)))?;
                 if let Some(held) = held {
                     return Ok(held);
                 }
-                self.still_seated(&seat.map_err(&begun_not)?, dataset, &by)?;
+                let seat = seat.map_err(|why| unread(begun_not(why)))?;
+                self.still_seated(&seat, dataset, &by)?;
                 // Refused and still not there: split, its ranges held where
                 // this member has not read them (DL 2026-12-22, follow-up 1).
                 // Read now, so the write asked again goes to them.

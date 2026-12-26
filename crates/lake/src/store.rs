@@ -209,7 +209,18 @@ impl StoreError {
             }
             StoreError::Fenced(fenced) => fenced.on_the_bus(),
             // A row's range not read: refused naming the dataset, to be
-            // asked again (M2 section 5 rule 8).
+            // asked again (M2 section 5 rule 8), after its retry-after where
+            // it was addressed to an owner value.
+            StoreError::Unavailable(words)
+                if words.contains(RANGE_UNREAD)
+                    && meridian_bus::routing::asked::now().is_some() =>
+            {
+                meridian_bus::refusal_status_retrying(
+                    meridian_bus::RefusalStatus::Unavailable,
+                    meridian_changes::moves::HELD_RETRY_SECONDS,
+                    words,
+                )
+            }
             StoreError::Unavailable(words) if words.contains(RANGE_UNREAD) => {
                 meridian_bus::refusal_with_status(
                     meridian_bus::RefusalStatus::Unavailable,

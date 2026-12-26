@@ -323,3 +323,24 @@ async fn a_routed_write_held_out_before_any_row_is_recorded_is_marked_to_be_aske
     assert!(fields.is_empty(), "{refused}");
     assert_eq!(g.store.heads().unwrap().get("coinbase-1:weekly"), None);
 }
+
+/// A row's range not read, the write addressed to an owner value: nothing
+/// is recorded, and it is marked to be asked again. Any other hears the
+/// words alone, as before.
+#[test]
+fn a_routed_write_whose_ranges_are_not_read_is_marked_to_be_asked_again() {
+    let silent = crate::store::StoreError::Unavailable("silent".into());
+    let unread =
+        || crate::store::StoreError::range_unread("coinbase-1:daily", &silent).on_the_bus();
+    let routed = asked::within(Asked::new("g0", &[]), unread);
+    assert_eq!(meridian_bus::refusal_retry_after(&routed), Some(1));
+    let alone = unread();
+    assert_eq!(meridian_bus::refusal_retry_after(&alone), None);
+    let words = |said: &str| {
+        meridian_bus::read_refusal_status(said)
+            .unwrap()
+            .2
+            .to_string()
+    };
+    assert_eq!(words(&routed), words(&alone));
+}

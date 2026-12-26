@@ -105,7 +105,7 @@ fn opener(record: &Scratch) -> Arc<OpenRecord> {
 }
 
 /// A new dataset whose rendezvous owner over two groups is `group`.
-fn owned_by(group: u32, tag: &str) -> String {
+pub(super) fn owned_by(group: u32, tag: &str) -> String {
     (0..)
         .map(|n| unique(&format!("coinbase-1:{tag}{n}")))
         .find(|dataset| meridian_changes::groups::owner(dataset, 2) == group)
@@ -347,7 +347,7 @@ fn a_silent_control_database_refuses_a_new_dataset_naming_it() {
     );
     let dataset = owned_by(1, "silent");
     match write(&silent, &dataset, "s0") {
-        Err(StoreError::Unavailable(words)) => assert!(
+        Err(StoreError::RecordUnread(words)) => assert!(
             words.contains(&format!("dataset {dataset} cannot be begun"))
                 && words.contains(CONTROL_SILENT),
             "{words}"
@@ -374,7 +374,7 @@ fn a_one_group_lake_begins_a_new_dataset_with_no_record_wired_and_none_where_it_
     );
     let new = unique("coinbase-1:two");
     match write(&store, &new, "n0") {
-        Err(StoreError::Unavailable(words)) => assert!(
+        Err(StoreError::RecordUnread(words)) => assert!(
             words.contains(&format!("dataset {new} cannot be begun"))
                 && words.contains(CONTROL_SILENT),
             "{words}"
