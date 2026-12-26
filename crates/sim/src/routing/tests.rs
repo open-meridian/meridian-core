@@ -5,7 +5,7 @@ use super::hosts::run;
 use super::*;
 
 /// M5 as written: every path these name is taken in the fast tier.
-const PATHS: [&str; 20] = [
+const PATHS: [&str; 21] = [
     "answered",
     "held answers",
     "held answers after the raise, no rule-5 signal yet: cut off",
@@ -13,6 +13,7 @@ const PATHS: [&str; 20] = [
     "not the owner",
     "fenced",
     "a routed token above its own",
+    "learnt from the record",
     "no responders",
     "woken on a stale view",
     "window commits",
@@ -201,6 +202,12 @@ fn keeps_copy_on_lease() {
         "held-after-drop",
         "dropped on the Lease",
     );
+}
+
+/// The routed token is the asker's word: only the record's row is learnt.
+#[test]
+fn learns_routed() {
+    planted(Design::LearnsRouted, "token-not-answered", None);
 }
 
 #[test]

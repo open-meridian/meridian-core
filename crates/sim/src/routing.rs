@@ -7,7 +7,9 @@
 //! the subject's sender segment; the envelope and the reply subject must
 //! agree), 5.1 (an asker's map, listed and followed on the tail, corrected
 //! from a refusal's facts only upward by token), 5.3 (the member's check
-//! before any work, and the facts a refusal carries), 5.4 (one re-route; a
+//! before any work, and the facts a refusal carries; a routed token above
+//! the member's own reads the record's row once, as ruled 2026-12-26: a row
+//! naming the member is learnt, and served by), 5.4 (one re-route; a
 //! lower named token changes nothing and the map is read unless the
 //! answer's map position is below the asker's; "no responders" held at the
 //! asker and re-asked until the deadline; no answer is "not known"), 5.5
@@ -70,7 +72,8 @@
 //!   ends answered.
 //!
 //! Paths counted and asserted above 0 in the fast tier: row 6 (a routed
-//! token above the member's), "no responders", a woken member acting on a
+//! token above the member's) and the record's row it then learns, "no
+//! responders", a woken member acting on a
 //! stale view, the deposed writer's window commits, each of the four drop
 //! signals, the lower-token row of 5.4, map gaps and lagging map reads, the
 //! hostile asker's refusals, the head read past the bound and the drop it
@@ -90,6 +93,8 @@
 //! - `BorrowedToken` (the variant shipped before: presents the token its
 //!   view gives the item's owner): I2;
 //! - `NoRoutedCompare` (row 6 removed): R1;
+//! - `LearnsRouted` (takes the routed token as its own, the record's row
+//!   not read): I2;
 //! - `Forward` (`f2`'s `Today`: a member with no token passes the request
 //!   to the group its view names) and `SenderEpoch` (the same, with the
 //!   owner refusing a stale sender's epoch): R1 `passed-on`;
@@ -187,6 +192,9 @@ pub enum Design {
     KeepsHeldCopy,
     /// Planted: the Lease showing another holder leaves them too.
     KeepsCopyOnLease,
+    /// Planted: a request routed above its token gives the member that
+    /// token, the record's row not read.
+    LearnsRouted,
     /// Planted: a request routed above its token leaves its held copy.
     KeepsCopyRoutedAbove,
     /// Planted: the new owner folds from its compare-and-set, not its raise.
@@ -825,6 +833,39 @@ impl World {
         };
     }
 
+    /// What a refusal of `name`'s says of `item`, by its view.
+    fn facts(&self, name: &'static str, item: usize) -> Facts {
+        let member = &self.members[name];
+        let view = &member.view;
+        let mut token = view.token(item);
+        if self.design == Design::InflatedFacts {
+            token.epoch += 1;
+        }
+        Facts {
+            held: member.holds(name, item),
+            owner: view
+                .owner(item)
+                .map(|_| (view.assignments[item].group, token)),
+            position: member.position,
+        }
+    }
+
+    /// A routed token above the member's own: the record's row read once. A
+    /// row naming this member at that token or above is learnt; under any
+    /// other, or one not read (cut off), it does not own the item.
+    fn learn(&mut self, name: &'static str, ask: &Ask) -> Option<Token> {
+        if self.design == Design::LearnsRouted {
+            return Some(ask.routed);
+        }
+        self.refresh(name);
+        let token = self.members[name].holds(name, ask.item)?;
+        if token < ask.routed {
+            return None;
+        }
+        self.count("learnt from the record");
+        Some(token)
+    }
+
     /// The member's handling of one request: an answer, or none if it
     /// passed it on.
     fn serve(&mut self, name: &'static str, ask: Ask) -> Option<Said> {
@@ -844,24 +885,11 @@ impl World {
                 ask.by
             }
         };
-        let member = &self.members[name];
-        let held = member.holds(name, item);
-        let view = &member.view;
+        let mut facts = self.facts(name, item);
+        let mut held = facts.held;
+        let view = &self.members[name].view;
         let (view_token, seat_epochs) =
             (view.token(item), [view.seats[0].epoch, view.seats[1].epoch]);
-        let mut facts = Facts {
-            held,
-            owner: view
-                .owner(item)
-                .map(|_| (view.assignments[item].group, view_token)),
-            position: member.position,
-        };
-        if design == Design::InflatedFacts {
-            facts.owner = facts.owner.map(|(g, t)| {
-                let epoch = t.epoch + 1;
-                (g, Token { epoch, ..t })
-            });
-        }
         let unnamed = Facts {
             owner: None,
             ..facts
@@ -877,7 +905,7 @@ impl World {
         }
         // The member's check (M5 5.3), before any work.
         if !matches!(design, Design::UncheckedOwn | Design::BorrowedToken) {
-            let Some(own) = held else {
+            if held.is_none() {
                 if matches!(design, Design::Forward | Design::SenderEpoch) && !relayed {
                     if let Some((group, _)) = facts.owner {
                         let mine = usize::from(name == "a1");
@@ -887,13 +915,21 @@ impl World {
                         return None;
                     }
                 }
-                return Some(Said::NotTheOwner(facts));
-            };
-            if ask.routed > own && design != Design::NoRoutedCompare {
+            }
+            if ask.routed > held.unwrap_or(view_token) && design != Design::NoRoutedCompare {
                 self.count("a routed token above its own");
-                self.drop_held(name, &[item], "dropped on a routed token above");
-                self.refresh(name);
-                return Some(Said::NotTheOwner(unnamed));
+                let had = held.is_some();
+                if had {
+                    self.drop_held(name, &[item], "dropped on a routed token above");
+                }
+                held = self.learn(name, &ask);
+                if had && held.is_none() {
+                    return Some(Said::NotTheOwner(unnamed));
+                }
+                facts = self.facts(name, item);
+            }
+            if held.is_none() {
+                return Some(Said::NotTheOwner(facts));
             }
         }
         if ask.write {
