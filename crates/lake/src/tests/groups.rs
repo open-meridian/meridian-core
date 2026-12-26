@@ -152,6 +152,8 @@ struct Groups2 {
     client: Arc<Bus>,
     /// Each member's view of the ranges' owners, by its group.
     views: Vec<Groups>,
+    /// Each member's bus, by its group.
+    members: Vec<Arc<Bus>>,
 }
 
 fn two_groups() -> Groups2 {
@@ -179,6 +181,7 @@ fn two_groups_built(pre_check: bool, hot: bool) -> Groups2 {
     });
     let store = Arc::new(MemoryStore::new());
     let mut views = Vec::new();
+    let mut members = Vec::new();
     for group in 0..2 {
         let bus = Arc::new(Bus::single("lake-1", broker.clone(), clock.clone()));
         stand_ins(&bus);
@@ -188,6 +191,7 @@ fn two_groups_built(pre_check: bool, hot: bool) -> Groups2 {
         }
         let view = Groups::new(group, 2).unwrap();
         views.push(view);
+        members.push(bus.clone());
         if pre_check {
             bus.route_writes_by(move |topic, envelope| {
                 service::owner_of_write(view, topic, envelope)
@@ -209,6 +213,7 @@ fn two_groups_built(pre_check: bool, hot: bool) -> Groups2 {
         store,
         client,
         views,
+        members,
     }
 }
 
@@ -259,7 +264,10 @@ async fn write_within(
         )
         .await
         .map(|(_, reply)| RecordObservationsReply::decode(&reply[..]).unwrap())
-        .map_err(|failed| failed.to_string())
+        .map_err(|failed| match failed {
+            BusError::HandlerFailed { detail, .. } => detail,
+            failed => failed.to_string(),
+        })
 }
 
 fn named(reply: &RecordObservationsReply) -> Vec<String> {

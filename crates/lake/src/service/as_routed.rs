@@ -69,6 +69,24 @@ fn left_to_ask(left: &[(String, StoreError)], said: &Said, sent: &AsSent) -> Str
     meridian_bus::refusal_with_status(status, &named, words)
 }
 
+/// `refused`, what a write not addressed to an owner value is answered with,
+/// as it is said once some of its rows are recorded, here or by the group
+/// they were handed to: a retry-after with no reason says that nothing was,
+/// so it is left out, and the words say that some are. A reason's own figure
+/// stays: OVERLOADED is sent again whole (ruled 2026-11-15).
+pub(super) fn in_part(refused: String, said: &Said) -> String {
+    if said.datasets.is_empty() && !said.taken_short {
+        return refused;
+    }
+    match meridian_bus::read_refusal_status(&refused) {
+        Some((status, fields, why)) if meridian_bus::refusal_retry_after(&refused).is_some() => {
+            let words = format!("some of this write's rows are recorded, and others not: {why}");
+            meridian_bus::refusal_with_status(status, &fields, words)
+        }
+        _ => refused,
+    }
+}
+
 /// Whether this request's caller waits no longer than its answer needs to
 /// get back.
 fn callers_time_is_over() -> bool {

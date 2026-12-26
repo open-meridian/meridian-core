@@ -133,3 +133,98 @@ async fn a_routed_write_past_its_callers_time_leaves_the_rest_untried() {
     assert!(words.contains("not tried"), "{words}");
     assert!(recorded(&g, HOURLY) && !recorded(&g, WEEKLY));
 }
+
+/// A write not addressed to an owner value, of daily and hourly, asked of
+/// group 0's member: what it is refused with.
+async fn refused_of_two(g: &Groups2) -> String {
+    let prices = vec![price(DAILY, "k", "7"), price(HOURLY, "k", "8")];
+    write(g, 0, prices, "").await.unwrap_err()
+}
+
+/// UNAVAILABLE, saying some rows are recorded and why the others are not,
+/// with no retry-after.
+fn says_some_are_recorded(refused: &str, why: &str) {
+    let (status, _, words) = meridian_bus::read_refusal_status(refused).expect("a status");
+    assert_eq!(status, meridian_bus::RefusalStatus::Unavailable);
+    assert!(
+        words.starts_with("some of this write's rows are recorded"),
+        "{refused}"
+    );
+    assert!(words.contains(why), "{refused}");
+    assert_eq!(meridian_bus::refusal_retry_after(refused), None);
+}
+
+/// What a writer replaced by another refuses a commit with.
+fn fenced() -> StoreError {
+    StoreError::Fenced(meridian_changes::Fenced::stopped(Default::default()))
+}
+
+/// Review b2-part3c F3: a member's own dataset recorded, and the other's
+/// range moved to a group it hands nothing on to, no longer writing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_recorded_in_part_by_a_member_that_no_longer_writes_says_so() {
+    let g = two_groups();
+    let (view, member) = (g.views[0], g.members[0].clone());
+    view.assign(HOURLY, Some(0));
+    g.store.on_write(move |dataset| {
+        if dataset != HOURLY {
+            return Ok(());
+        }
+        view.assign(HOURLY, Some(1));
+        member.refuse_from_here();
+        Err(StoreError::NotOwned {
+            partition: HOURLY.into(),
+            group: 1,
+        })
+    });
+    let refused = refused_of_two(&g).await;
+    assert!(recorded(&g, DAILY) && !recorded(&g, HOURLY));
+    says_some_are_recorded(&refused, "a writer that no longer writes");
+}
+
+/// F3: a dataset recorded, here or by the group it was handed to, and a
+/// later one fenced. With nothing recorded, the retry-after stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_fenced_after_a_dataset_is_recorded_says_so() {
+    for (hourly, fences, kept) in [(0, HOURLY, DAILY), (1, DAILY, HOURLY)] {
+        let g = two_groups();
+        g.views[0].assign(HOURLY, Some(hourly));
+        g.store.on_write(move |dataset| match dataset {
+            dataset if dataset == fences => Err(fenced()),
+            _ => Ok(()),
+        });
+        let refused = refused_of_two(&g).await;
+        assert!(recorded(&g, kept) && !recorded(&g, fences));
+        says_some_are_recorded(&refused, meridian_changes::STOPPED);
+    }
+    let g = two_groups();
+    g.store.on_write(|_| Err(fenced()));
+    let refused = refused_of_two(&g).await;
+    assert!(!recorded(&g, DAILY) && !recorded(&g, HOURLY));
+    assert_eq!(meridian_bus::refusal_retry_after(&refused), Some(1));
+}
+
+/// F3: a group that took a part of what it was handed, then refused the
+/// rest as a writer that recorded nothing of it: relayed, not word for word.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_part_taken_short_and_then_refused_says_some_are_recorded() {
+    let g = two_groups();
+    let asked = AtomicUsize::new(0);
+    g.broker.groups.lock().unwrap().insert(
+        (service::INTERNAL_RECORD.to_string(), 1),
+        Arc::new(move |_| match asked.fetch_add(1, Ordering::SeqCst) {
+            0 => Ok((
+                "meridian.v1.RecordObservationsReply".to_string(),
+                RecordObservationsReply {
+                    recorded: 1,
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            )),
+            _ => Err(fenced().on_the_bus()),
+        }),
+    );
+    let prices = vec![price(HOURLY, "k", "7"), price(HOURLY, "l", "8")];
+    let refused = write(&g, 0, prices, "").await.unwrap_err();
+    says_some_are_recorded(&refused, meridian_changes::STOPPED);
+}
