@@ -1,5 +1,5 @@
 //! The locks this member's own statements in flight may take in one
-//! database's lock table, and the wait for room among them.
+//! server's lock table, and the wait for room among them.
 //!
 //! Postgres's lock table is the whole server's, and a statement that names
 //! no month takes 14 locks for each month of the ranges it reads
@@ -8,7 +8,8 @@
 //! it is begun, and before a session is taken for it, so nothing waits here
 //! holding a head's lock, a snapshot or a session. Nothing is shared
 //! between members: each has its share of the server's budget, by its
-//! connections.
+//! connections. Its stores on several databases of one server share the one
+//! gate ([`LockTables`]).
 //!
 //! The budget is half of what the server's table holds past the 64 a
 //! connection that every other statement is left: `(setting - 64) x
@@ -19,7 +20,7 @@
 //! In the order asked, a write ahead of every read that waits. A
 //! transaction that needs more than the whole share goes alone.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -54,22 +55,22 @@ pub(crate) enum Asks {
     Write,
 }
 
-/// One member's count of its statements' locks in one database.
-#[derive(Debug)]
+/// One member's count of its statements' locks on one server.
+#[derive(Debug, Default)]
 pub(crate) struct Gate {
     counts: Mutex<Counts>,
     changed: Condvar,
-    /// The member's connections to the server.
-    connections: u64,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Counts {
     /// The server's setting and connections, as last read.
     server: Option<(u64, u64)>,
     /// Its budget, given by a test in the server's place.
     given: Option<u64>,
-    /// The connections every member of the lake may hold there.
+    /// The connections its stores may hold there, and every member of the
+    /// lake's may to the same databases.
+    connections: u64,
     of_the_lake: u64,
     /// What the transactions in flight may take.
     in_flight: u64,
@@ -80,10 +81,10 @@ struct Counts {
 
 impl Counts {
     /// The member's share: none where there is nothing to share out.
-    fn share(&self, connections: u64) -> Option<u64> {
+    fn share(&self) -> Option<u64> {
         let read = self.server.map(|(setting, of)| budget_of(setting, of));
         let budget = self.given.or(read).filter(|budget| *budget > 0)?;
-        Some(budget * connections / self.of_the_lake.max(connections))
+        (budget * self.connections).checked_div(self.of_the_lake)
     }
 
     fn fits(&self, share: u64, locks: u64) -> bool {
@@ -106,31 +107,22 @@ impl Counts {
 }
 
 impl Gate {
-    /// Of a member that holds `connections` to its server, alone on it until
-    /// told of the lake's others ([`Self::among`]).
-    pub(crate) fn new(connections: u32) -> Arc<Self> {
-        Arc::new(Self {
-            counts: Mutex::new(Counts {
-                server: None,
-                given: None,
-                of_the_lake: 0,
-                in_flight: 0,
-                next: 0,
-                writes: VecDeque::new(),
-                reads: VecDeque::new(),
-            }),
-            changed: Condvar::new(),
-            connections: u64::from(connections.max(1)),
-        })
-    }
-
     fn counts(&self) -> MutexGuard<'_, Counts> {
         self.counts.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The connections every member of the lake may hold to its server.
-    pub(crate) fn among(&self, of_the_lake: u32) {
-        self.counts().of_the_lake = u64::from(of_the_lake);
+    /// A store of `connections` joins, one of `of_the_lake` its database is
+    /// held to in all.
+    fn joins(&self, (connections, of_the_lake): (u64, u64)) {
+        let mut counts = self.counts();
+        counts.connections += connections;
+        counts.of_the_lake += of_the_lake;
+    }
+
+    fn leaves(&self, (connections, of_the_lake): (u64, u64)) {
+        let mut counts = self.counts();
+        counts.connections -= connections;
+        counts.of_the_lake -= of_the_lake;
     }
 
     /// `budget` in place of the server's.
@@ -159,7 +151,7 @@ impl Gate {
 
     /// The member's share, where it holds anything back.
     pub(crate) fn share(&self) -> Option<u64> {
-        self.counts().share(self.connections)
+        self.counts().share()
     }
 
     /// What is in flight, and how many wait.
@@ -178,7 +170,7 @@ impl Gate {
         end: Deadline,
     ) -> Result<Place, (u64, u64)> {
         let mut counts = self.counts();
-        if locks == 0 || counts.share(self.connections).is_none() {
+        if locks == 0 || counts.share().is_none() {
             return Ok(Place::uncounted());
         }
         let ticket = counts.next;
@@ -186,7 +178,7 @@ impl Gate {
         counts.queue(asks).push_back(ticket);
         loop {
             // Read at each look: a server restarted meanwhile has others.
-            let share = counts.share(self.connections).unwrap_or(u64::MAX);
+            let share = counts.share().unwrap_or(u64::MAX);
             let came = counts.is_next(asks, ticket) && counts.fits(share, locks);
             let left = end.left();
             if came || left.is_zero() {
@@ -212,6 +204,110 @@ impl Gate {
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
+    }
+}
+
+/// The lock tables a member's stores take their locks in, one [`Gate`] for
+/// each server they are on, known by its system identifier: a member that
+/// keeps several databases on one server counts them together.
+///
+/// A read replica answers its primary's identifier and has a lock table of
+/// its own: the stores opened to read replicas are given one of these, and
+/// the written ones another. Two replicas of one primary share a gate, which
+/// holds back more than it must.
+#[derive(Debug, Clone, Default)]
+pub struct LockTables(Arc<Mutex<HashMap<String, Arc<Gate>>>>);
+
+impl LockTables {
+    fn of(&self, server: &str) -> Arc<Gate> {
+        let mut servers = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(servers.entry(server.to_string()).or_default())
+    }
+}
+
+/// One store's part in the [`Gate`] of the server it is on, known once a
+/// connection is opened to it; left as the store is dropped.
+#[derive(Debug)]
+pub(crate) struct Joined(Mutex<At>);
+
+#[derive(Debug)]
+struct At {
+    tables: LockTables,
+    server: Option<String>,
+    gate: Arc<Gate>,
+    /// The store's connections, and of how many of the lake's.
+    connections: (u64, u64),
+}
+
+impl At {
+    fn joins(&mut self, gate: Arc<Gate>) {
+        self.gate.leaves(self.connections);
+        gate.joins(self.connections);
+        self.gate = gate;
+    }
+}
+
+impl Joined {
+    /// Of a store that holds `connections` to its server, its member's one
+    /// store there and the lake's one member, until told of others
+    /// ([`Self::shares`], [`Self::among`]).
+    pub(crate) fn new(connections: u32) -> Arc<Self> {
+        let connections = u64::from(connections.max(1));
+        let connections = (connections, connections);
+        let gate = Arc::<Gate>::default();
+        gate.joins(connections);
+        Arc::new(Self(Mutex::new(At {
+            tables: LockTables::default(),
+            server: None,
+            gate,
+            connections,
+        })))
+    }
+
+    fn at(&self) -> MutexGuard<'_, At> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn gate(&self) -> Arc<Gate> {
+        Arc::clone(&self.at().gate)
+    }
+
+    /// The connections every member of the lake may hold to its database.
+    pub(crate) fn among(&self, of_the_lake: u32) {
+        let mut at = self.at();
+        at.gate.leaves(at.connections);
+        at.connections.1 = u64::from(of_the_lake).max(at.connections.0);
+        at.gate.joins(at.connections);
+    }
+
+    /// At `tables`' gate for its server from here on.
+    pub(crate) fn shares(&self, tables: &LockTables) {
+        let mut at = self.at();
+        at.tables = tables.clone();
+        if let Some(server) = &at.server {
+            let gate = tables.of(server);
+            let figures = at.gate.counts().server;
+            gate.counts().server = figures;
+            at.joins(gate);
+        }
+    }
+
+    /// The server a connection was just opened to, and its figures.
+    pub(crate) fn server(&self, server: &str, setting: u64, connections: u64) {
+        let mut at = self.at();
+        if at.server.as_deref() != Some(server) {
+            let gate = at.tables.of(server);
+            at.server = Some(server.to_string());
+            at.joins(gate);
+        }
+        at.gate.server(setting, connections);
+    }
+}
+
+impl Drop for Joined {
+    fn drop(&mut self) {
+        let at = self.at();
+        at.gate.leaves(at.connections);
     }
 }
 
@@ -249,7 +345,7 @@ impl Place {
         };
         let more = locks - self.locks;
         let mut counts = gate.counts();
-        let share = counts.share(gate.connections).unwrap_or(u64::MAX);
+        let share = counts.share().unwrap_or(u64::MAX);
         let room = counts.in_flight == self.locks || counts.in_flight + more <= share;
         if room {
             counts.in_flight += more;
@@ -276,7 +372,8 @@ mod tests {
 
     /// A gate of a share of `share`, one member alone.
     fn gate(share: u64) -> Arc<Gate> {
-        let gate = Gate::new(8);
+        let gate = Arc::<Gate>::default();
+        gate.joins((8, 8));
         gate.given(share);
         gate
     }
@@ -307,21 +404,48 @@ mod tests {
 
     #[test]
     fn a_members_share_is_by_its_connections_among_the_lakes() {
-        let gate = Gate::new(8);
-        assert_eq!(gate.share(), None, "nothing read yet");
-        gate.server(512, 107);
-        assert_eq!(gate.share(), Some(28_896), "alone where it is told of none");
-        gate.among(32);
-        assert_eq!(gate.share(), Some(28_896 / 4));
-        gate.among(4);
-        assert_eq!(gate.share(), Some(28_896), "never more than the budget");
-        gate.server(64, 107);
-        assert_eq!(gate.share(), None, "nothing to share out");
+        let store = Joined::new(8);
+        assert_eq!(store.gate().share(), None, "nothing read yet");
+        store.server("one", 512, 107);
+        let share = || store.gate().share();
+        assert_eq!(share(), Some(28_896), "alone where it is told of none");
+        store.among(32);
+        assert_eq!(share(), Some(28_896 / 4));
+        store.among(4);
+        assert_eq!(share(), Some(28_896), "never more than the budget");
+        store.server("one", 64, 107);
+        assert_eq!(share(), None, "nothing to share out");
+    }
+
+    #[test]
+    fn stores_on_one_server_share_its_gate_by_their_connections_together() {
+        let tables = LockTables::default();
+        let of = |server: &str, connections: u32| {
+            let store = Joined::new(connections);
+            store.among(32);
+            store.server(server, 512, 107);
+            store.shares(&tables);
+            store
+        };
+        let (first, second, elsewhere) = (of("one", 8), of("one", 4), of("two", 8));
+        assert!(Arc::ptr_eq(&first.gate(), &second.gate()));
+        assert!(!Arc::ptr_eq(&first.gate(), &elsewhere.gate()));
+        assert_eq!(first.gate().share(), Some(28_896 * 12 / 64));
+        assert_eq!(elsewhere.gate().share(), Some(28_896 / 4));
+
+        // One whose database was restored on another server goes to its gate.
+        second.server("two", 512, 107);
+        assert!(Arc::ptr_eq(&second.gate(), &elsewhere.gate()));
+        assert_eq!(first.gate().share(), Some(28_896 / 4));
+        assert_eq!(elsewhere.gate().share(), Some(28_896 * 12 / 64));
+        drop(second);
+        assert_eq!(elsewhere.gate().share(), Some(28_896 / 4));
     }
 
     #[test]
     fn where_there_is_nothing_to_share_nothing_waits() {
-        let gate = Gate::new(8);
+        let gate = Arc::<Gate>::default();
+        gate.joins((8, 8));
         gate.server(64, 107);
         let held: Vec<Place> = (0..4)
             .map(|_| gate.enter(Asks::Read, 1_000_000, soon()).unwrap())

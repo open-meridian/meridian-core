@@ -64,6 +64,7 @@ mod rates_tests;
 #[cfg(test)]
 mod tests;
 
+pub use gate::LockTables;
 pub use memory::MemoryStore;
 pub use postgres::PostgresStore;
 pub use store::{Store, StoreError};

@@ -15,7 +15,7 @@ use meridian_clock::Deadline;
 use postgres::{GenericClient, Transaction};
 
 use super::{unavailable, Connection, PostgresStore, Result, StoreError};
-use crate::gate::{Asks, Place, A_MONTH_READ, A_MONTH_WRITTEN};
+use crate::gate::{Asks, LockTables, Place, A_MONTH_READ, A_MONTH_WRITTEN};
 use crate::leaves::MONTHS_A_TRANSACTION;
 use crate::row::Observation;
 
@@ -126,7 +126,14 @@ impl PostgresStore {
     /// database in all, as the chart counts them: its share of the locks
     /// its server has room for is by them ([`crate::gate`]).
     pub fn among(self, connections: u32) -> Self {
-        self.gate.among(connections);
+        self.joined.among(connections);
+        self
+    }
+
+    /// The store, counted with its member's others in `tables` where they
+    /// are on one server.
+    pub fn sharing(self, tables: &LockTables) -> Self {
+        self.joined.shares(tables);
         self
     }
 
@@ -134,7 +141,7 @@ impl PostgresStore {
     /// test's.
     #[doc(hidden)]
     pub fn with_lock_budget(self, budget: u64) -> Self {
-        self.gate.given(budget);
+        self.joined.gate().given(budget);
         self
     }
 
@@ -143,8 +150,8 @@ impl PostgresStore {
     /// how many wait: a test's.
     #[doc(hidden)]
     pub fn locks_in_flight(&self) -> (Option<u64>, u64, usize) {
-        let (in_flight, waiting) = self.gate.in_flight();
-        (self.gate.share(), in_flight, waiting)
+        let (in_flight, waiting) = self.joined.gate().in_flight();
+        (self.joined.gate().share(), in_flight, waiting)
     }
 
     /// When a transaction asked for now is given up on: the pool's own time
@@ -163,7 +170,8 @@ impl PostgresStore {
                 until = caller;
             }
         }
-        self.gate
+        self.joined
+            .gate()
             .enter(asks, locks, until)
             .map_err(|(in_flight, share)| {
                 no_room(
@@ -224,7 +232,7 @@ impl PostgresStore {
     pub(super) fn conn_to_read(&self, datasets: &[String]) -> Result<(Place, Connection)> {
         let end = self.given_up_at();
         let mut months = 0;
-        if self.gate.share().is_some() {
+        if self.joined.gate().share().is_some() {
             let known = self.months_known(datasets, end)?;
             months = known.values().flat_map(BTreeMap::values).sum();
         }
@@ -240,7 +248,7 @@ impl PostgresStore {
     /// are read so.
     pub(super) fn conn_to_read_every_month(&self) -> Result<(Place, Connection)> {
         let end = self.given_up_at();
-        let Some(share) = self.gate.share() else {
+        let Some(share) = self.joined.gate().share() else {
             return self.conn_at(Place::uncounted(), end);
         };
         let known = *self.months.every();
@@ -304,7 +312,7 @@ impl PostgresStore {
     ) -> Result<(Place, Connection)> {
         let end = self.given_up_at();
         let mut months = 0;
-        if self.gate.share().is_some() {
+        if self.joined.gate().share().is_some() {
             let mut anchors: BTreeMap<&str, BTreeSet<u16>> = BTreeMap::new();
             for (dataset, rows) in parts {
                 let subjects: BTreeSet<&str> = rows.iter().map(Observation::subject).collect();
@@ -344,7 +352,7 @@ impl PostgresStore {
         anchors: &BTreeSet<u16>,
         room: &mut Room<'_>,
     ) -> Result<()> {
-        if self.gate.share().is_none() {
+        if self.joined.gate().share().is_none() {
             return Ok(());
         }
         let known = self.months.of().get(dataset).cloned();
@@ -373,7 +381,7 @@ impl PostgresStore {
     /// is to record: as many as its member's share has room for, and one at
     /// least.
     pub(super) fn writes_a_transaction(&self, datasets: &[&str]) -> Result<usize> {
-        let Some(share) = self.gate.share() else {
+        let Some(share) = self.joined.gate().share() else {
             return Ok(datasets.len());
         };
         let named: BTreeSet<&str> = datasets.iter().copied().collect();
@@ -405,15 +413,15 @@ fn no_room(asks: Asks, why: &str) -> StoreError {
 }
 
 /// What a connection opened reads of its server for the member's [`Gate`],
-/// after its timeline ([`meridian_changes::timeline::Watching`]): either
-/// figure changes only as the server is started again, which ends every
+/// after its timeline ([`meridian_changes::timeline::Watching`]): which
+/// server it is, and its two figures, either of which changes only as the server is started again, which ends every
 /// connection to it.
 ///
 /// [`Gate`]: crate::gate::Gate
 #[derive(Debug)]
 pub(super) struct Opened {
     pub(super) watching: meridian_changes::timeline::Watching,
-    pub(super) gate: std::sync::Arc<crate::gate::Gate>,
+    pub(super) joined: std::sync::Arc<crate::gate::Joined>,
 }
 
 impl r2d2::CustomizeConnection<postgres::Client, postgres::Error> for Opened {
@@ -426,13 +434,16 @@ impl r2d2::CustomizeConnection<postgres::Client, postgres::Error> for Opened {
         let end = Deadline::after(meridian_changes::DATABASE_GIVE_UP);
         let read = meridian_changes::answering::until(end, || {
             client.query_one(
-                "SELECT current_setting('max_locks_per_transaction')::bigint,
+                "SELECT (SELECT system_identifier FROM pg_control_system())::text,
+                        current_setting('max_locks_per_transaction')::bigint,
                         current_setting('max_connections')::bigint",
                 &[],
             )
         })?;
-        let (setting, connections): (i64, i64) = (read.get(0), read.get(1));
-        self.gate.server(setting as u64, connections as u64);
+        let (server, setting, connections): (&str, i64, i64) =
+            (read.get(0), read.get(1), read.get(2));
+        self.joined
+            .server(server, setting as u64, connections as u64);
         Ok(())
     }
 }

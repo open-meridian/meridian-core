@@ -18,7 +18,7 @@
 use std::sync::Arc;
 
 use meridian_lake::store::StoreError;
-use meridian_lake::PostgresStore;
+use meridian_lake::{LockTables, PostgresStore};
 use meridian_member::{
     bus_from_env, clock, now_ns, on_runtime, report_inward_forever, required, shutdown, var,
     wait_for_store, Ready, Wait,
@@ -197,6 +197,8 @@ fn run() -> Result<(), String> {
     let databases = meridian_changes::databases::Databases::from_env("lake", &url)?;
     let own = databases.of_group(groups.mine());
     let among = lakes_connections()?;
+    // The databases themselves; the read replicas have others.
+    let lock_tables = LockTables::default();
     let connect = |d: u32, url: &str| {
         let what = if d == 0 {
             "the lake's database".to_string()
@@ -216,6 +218,7 @@ fn run() -> Result<(), String> {
                             .with_databases(databases.count())
                             .in_database(d)
                             .among(among)
+                            .sharing(&lock_tables)
                     })
                     .map_err(|failed| failed.to_string())
             },
@@ -293,7 +296,7 @@ fn run() -> Result<(), String> {
     // block_in_place after PR CI 43014977978's "Cannot start a runtime from
     // within a runtime").
     let replica = if member.is_reader() {
-        lake_replica(&databases, groups)?
+        lake_replica(&databases, groups, &lock_tables)?
     } else {
         None
     };
@@ -1008,10 +1011,11 @@ type Replicas = (Arc<dyn meridian_lake::Store>, Vec<Arc<PostgresStore>>);
 /// its own replica where the chart names one -- database 0's from
 /// `MERIDIAN_LAKE_READ_DATABASE_URL`, each past it from
 /// `MERIDIAN_LAKE_READ_DATABASE_URL_<d>` -- and from the database itself
-/// where it names none.
+/// where it names none, whose lock tables are `databases_own`.
 fn lake_replica(
     databases: &meridian_changes::databases::Databases,
     groups: meridian_changes::groups::Groups,
+    databases_own: &LockTables,
 ) -> Result<Option<Replicas>, String> {
     let verify = |store: &PostgresStore| {
         store
@@ -1019,13 +1023,16 @@ fn lake_replica(
             .map_err(|failed| Wait::NotYet(failed.to_string()))
     };
     let among = lakes_connections()?;
+    let replicas = LockTables::default();
     let connect = |url: &str| {
+        let replica = !databases.urls().iter().any(|own| own == url);
         PostgresStore::connect(url, 4)
             .map(|store| {
                 store
                     .with_groups(groups)
                     .with_databases(databases.count())
                     .among(among)
+                    .sharing(if replica { &replicas } else { databases_own })
             })
             .map_err(|failed| failed.to_string())
     };

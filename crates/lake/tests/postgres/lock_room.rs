@@ -11,6 +11,7 @@ use std::time::Duration;
 use meridian_changes::answering;
 use meridian_clock::Deadline;
 use meridian_lake::store::StoreError;
+use meridian_lake::LockTables;
 
 /// The months of a dataset here, and the locks a read of them and a write
 /// beside them are counted at.
@@ -27,7 +28,10 @@ struct Lake {
 
 impl Lake {
     fn of(datasets: usize) -> Self {
-        let url = databases(1).remove(0);
+        Self::on(databases(1).remove(0), datasets)
+    }
+
+    fn on(url: Scratch, datasets: usize) -> Self {
         let lake = Self {
             url,
             datasets: (0..datasets).map(|_| unique("coinbase-1:room")).collect(),
@@ -592,4 +596,41 @@ fn a_session_is_closed_after_a_transaction_past_the_share_and_kept_after_another
     assert_eq!(read(&store, grew).unwrap(), ["m0"]);
     assert!(another(third), "kept after a read that grew past the share");
     assert_eq!(store.locks_in_flight().1, 0);
+}
+
+/// Two of the lake's databases on one server, as a firm's own may be: they
+/// have the one lock table, and a member counts its locks in both together.
+#[test]
+fn a_member_on_two_databases_of_one_server_counts_them_at_one_gate() {
+    let lakes: Vec<Lake> = databases(2)
+        .into_iter()
+        .map(|url| Lake::on(url, 1))
+        .collect();
+    let tables = LockTables::default();
+    let member = |of: &Lake, tables: &LockTables| {
+        let store = of.member(2).sharing(tables);
+        Arc::new(store.with_lock_budget(A_READ + A_READ / 2))
+    };
+    let first = member(&lakes[0], &tables);
+    let second = member(&lakes[1], &tables);
+    // A read replica answers its primary's identifier: its stores are not
+    // counted with the written ones.
+    let replica = member(&lakes[1], &LockTables::default());
+
+    let (go, reading) = held(&first, &lakes[0].datasets[0]);
+    assert_eq!(second.locks_in_flight().1, A_READ, "one count");
+    let other = {
+        let (second, dataset) = (Arc::clone(&second), lakes[1].datasets[0].clone());
+        std::thread::spawn(move || read(&second, &dataset))
+    };
+    assert!(soon(|| first.locks_in_flight().2 == 1), "it never waited");
+    assert_eq!(lakes[1].begun(), 0, "begun in the other database");
+    assert_eq!(read(&replica, &lakes[1].datasets[0]).unwrap(), ["m0"]);
+    assert_eq!(first.locks_in_flight().1, A_READ, "the replica's own");
+
+    go.send(()).unwrap();
+    reading.join().unwrap();
+    assert_eq!(other.join().unwrap().unwrap(), ["m0"]);
+    assert_eq!(first.locks_in_flight(), second.locks_in_flight());
+    assert_eq!(first.locks_in_flight().1, 0);
 }

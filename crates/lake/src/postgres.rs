@@ -152,9 +152,9 @@ pub const SCHEMA_LOCK: i64 = 0x6c61_6b65_0000_0001_u64 as i64;
 
 pub struct PostgresStore {
     pool: Sessions,
-    /// The locks its transactions in flight may take in its server's lock
-    /// table, and the months each range has, which they are counted by.
-    gate: std::sync::Arc<crate::gate::Gate>,
+    /// The locks its member's transactions in flight may take in its server's
+    /// lock table, and the months each range has, which they are counted by.
+    joined: std::sync::Arc<crate::gate::Joined>,
     months: room::Months,
     /// The epoch this writer's batches commit under (step 3a).
     fence: meridian_changes::Fence,
@@ -462,17 +462,17 @@ impl PostgresStore {
         config.options(&options);
         let tls = meridian_changes::tls::database_tls().map_err(unavailable)?;
         let watch = std::sync::Arc::new(meridian_changes::timeline::Watch::default());
-        let gate = crate::gate::Gate::new(pool_size);
+        let joined = crate::gate::Joined::new(pool_size);
         let pool =
             meridian_changes::pool(pool_size).connection_customizer(Box::new(room::Opened {
                 watching: meridian_changes::timeline::Watching(std::sync::Arc::clone(&watch)),
-                gate: std::sync::Arc::clone(&gate),
+                joined: std::sync::Arc::clone(&joined),
             }));
         let pool = Sessions::new(pool, config, tls, Answers::of("the lake's database"))
             .map_err(unavailable)?;
         Ok(Self {
             pool,
-            gate,
+            joined,
             months: room::Months::default(),
             fence: meridian_changes::Fence::new(),
             watch,
