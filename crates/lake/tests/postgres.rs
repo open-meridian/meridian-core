@@ -16905,6 +16905,9 @@ mod placing;
 #[path = "postgres/reads.rs"]
 mod reads;
 
+#[path = "postgres/removed.rs"]
+mod removed;
+
 #[path = "postgres/seats.rs"]
 mod seats;
 

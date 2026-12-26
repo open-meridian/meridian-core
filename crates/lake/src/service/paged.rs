@@ -143,6 +143,38 @@ impl Lake {
         }
     }
 
+    /// Refused where the later page at `cursor`, its answer just made again,
+    /// may start past rows it owes: its place counts the rows before it, and
+    /// retention removed some of a dataset it answers from since its cut-off.
+    /// Asked once the rows are chosen, so a removal they show is found.
+    // A removal's own `recorded_before_ns` spares no read: a page's window is
+    // by valid time or by sequence, and no rule holds a row's valid time to
+    // when it was recorded.
+    // A stated limit: a removal is stamped before it commits, by its writer's
+    // clock, and the cut-off is its member's: one stamped before the cut-off
+    // and first seen after the first page's rows were chosen is not found.
+    pub(super) fn none_removed(
+        &self,
+        cursor: Option<&Cursor>,
+        marks: &crate::pages::Marks,
+    ) -> Result<(), String> {
+        let Some(cursor) = cursor else {
+            return Ok(());
+        };
+        let removed = self
+            .store
+            .removed_since(&marks.datasets(), cursor.as_of_ns)
+            .map_err(|failed| failed.to_string())?;
+        if removed {
+            return Err(
+                "cursor: retention removed rows of a dataset this read answers from after its \
+                 first page's cut-off: ask again from the first page"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
     /// `answer` made at or past the marks `cursor` carries, as a read naming
     /// them its `read_after` is: waited for within the member's bound, then
     /// the primary's or refused. One already held to them, by its caller's

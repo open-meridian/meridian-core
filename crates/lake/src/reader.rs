@@ -492,6 +492,11 @@ impl Store for ReaderStore {
         self.past(|store| store.removals())
     }
 
+    /// The primary's, which a replica that read the rows may be behind.
+    fn removed_since(&self, datasets: &[String], since_ns: i64) -> Result<bool> {
+        self.primary.removed_since(datasets, since_ns)
+    }
+
     fn count_miss(&self, _: &str, _: i64) -> Result<()> {
         Err(written())
     }

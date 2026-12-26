@@ -31,6 +31,7 @@ mod look;
 mod moves;
 mod pinned;
 mod placing;
+mod removed;
 pub(crate) use placing::whereabouts_unread;
 mod seed;
 pub(crate) mod split;
@@ -5261,6 +5262,10 @@ impl Store for PostgresStore {
                 at_ns: r.get(4),
             })
             .collect())
+    }
+
+    fn removed_since(&self, datasets: &[String], since_ns: i64) -> Result<bool> {
+        removed::since(&mut *self.conn()?, datasets, since_ns)
     }
 
     fn count_miss(&self, instance: &str, at_ns: i64) -> Result<()> {

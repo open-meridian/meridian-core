@@ -1271,6 +1271,10 @@ pub trait Store: Send + Sync {
 
     fn removals(&self) -> Result<Vec<Removal>>;
 
+    /// Whether a removal of rows of any of `datasets` is recorded at
+    /// `since_ns` or after.
+    fn removed_since(&self, datasets: &[String], since_ns: i64) -> Result<bool>;
+
     /// One miss an instance reported (W3.2, W3.15), counted.
     fn count_miss(&self, instance: &str, at_ns: i64) -> Result<()>;
 

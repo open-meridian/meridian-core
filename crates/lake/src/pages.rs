@@ -188,6 +188,11 @@ impl Marks {
         }
     }
 
+    /// The datasets the read may answer from.
+    pub fn datasets(&self) -> Vec<String> {
+        self.of.iter().cloned().collect()
+    }
+
     /// The heads, once each of `datasets` was read.
     // A stated limit: while the control database does not answer, a list of
     // outcomes, of expirations or of an instance's latest trades is refused to

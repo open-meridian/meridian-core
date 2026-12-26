@@ -4923,6 +4923,7 @@ impl Lake {
                 Some(held) => Arc::clone(held),
                 None => {
                     let mut built = self.answer_whole(&read, &against, offset, wants, &reader)?;
+                    self.none_removed(cursor.as_ref(), &marks)?;
                     crate::reader::answered(&mut marks.heads);
                     built.marks = marks.clone();
                     // core#67's hold is the record's (step 3b; ruling 1062's
