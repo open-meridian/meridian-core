@@ -1,6 +1,6 @@
 //! The owner map as the record holds it (M5 5.1, 4.3; M2 2.3): the calls of
-//! `ownership_map_position`, `ownership_map_shapes` and
-//! `ownership_map_items`, as the contract's entries, for the conductor to answer an asker with no login to the
+//! `ownership_map_position`, `ownership_map_shapes`, `ownership_map_items`
+//! and `ownership_map_seats`, as the contract's entries, for the conductor to answer an asker with no login to the
 //! control database.
 //!
 //! Read in one repeatable-read transaction, so the entries, the stores'
@@ -310,11 +310,15 @@ fn held(after: Option<After>, newest: Position) -> Result<Option<After>, NotRead
     }
 }
 
-/// What the two calls answered: each store's shape, and the items' rows.
-type Read = (Vec<StoreShape>, Vec<postgres::Row>);
+/// What the calls answered: each store's shape, the items' rows, and the
+/// stores' seats where a row names a group past its store's count.
+type Read = (Vec<StoreShape>, Vec<postgres::Row>, Seats);
+
+/// A store's seats and their epochs: its name, the writer group, the epoch.
+type Seats = Vec<(String, u32, u64)>;
 
 fn paged(
-    (shapes, rows): Read,
+    (shapes, rows, seats): Read,
     from: u64,
     newest: Position,
     asked: &Asked,
@@ -325,7 +329,7 @@ fn paged(
         if entries.is_empty() {
             total = unsigned(row.try_get(8).map_err(silent)?);
         }
-        entries.push(entry(row).map_err(silent)?);
+        entries.push(entry(row, &seats).map_err(silent)?);
     }
     let (sequence, inside) = cut(&mut entries, total, from, newest.sequence, asked.bytes_most)?;
     Ok(Page {
@@ -382,7 +386,8 @@ fn stands(tx: &mut crate::transaction::Tx<'_>, by: Deadline) -> Result<Position,
     }
 }
 
-/// The two calls, in the one snapshot `tx` reads.
+/// The calls, in the one snapshot `tx` reads: the seats only where a row
+/// names a group at or past its store's count ([`past`]).
 ///
 /// The entries of one change are put in the order [`Inside`] is of, whatever
 /// the database's collation, and those told already left out by that order,
@@ -434,7 +439,7 @@ fn read_in(
     let rows = tx
         .query_typed(
             "SELECT store, item, writer_group, state, target_group, generation, epoch,
-                    changed_at, untold
+                    changed_at, untold, writer_groups
                FROM (SELECT m.*, t.told,
                             m.items - count(*) FILTER (WHERE t.told) OVER () AS untold
                        FROM ownership_map_items($1, $2, $3, $4, $5, $6, $7, 2147483647) m
@@ -460,7 +465,33 @@ fn read_in(
             ],
         )
         .map_err(silent)?;
-    Ok((shapes, rows))
+    let mut seats = Seats::new();
+    if rows.iter().any(|row| !matches!(past(row), Ok(None))) {
+        by.bounds(tx)?;
+        for row in tx
+            .query_typed(
+                "SELECT store, writer_group, epoch FROM ownership_map_seats($1)",
+                &[(&asked.stores, Type::TEXT_ARRAY)],
+            )
+            .map_err(silent)?
+        {
+            let seat = |row: &postgres::Row| -> Result<_, postgres::Error> {
+                let (group, epoch) = (row.try_get(1)?, row.try_get(2)?);
+                Ok((row.try_get(0)?, counted(group), unsigned(epoch)))
+            };
+            seats.push(seat(&row).map_err(silent)?);
+        }
+    }
+    Ok((shapes, rows, seats))
+}
+
+/// The count of writer groups of `row`'s store, where the row names a group
+/// at or past it: the count was lowered, and the row keeps the going group's
+/// name. None for every other row, and where the record holds no count.
+fn past(row: &postgres::Row) -> Result<Option<u32>, postgres::Error> {
+    let named = counted(row.try_get(2)?);
+    let count: Option<i32> = row.try_get(9)?;
+    Ok(count.map(counted).filter(|count| named >= *count))
 }
 
 /// Cut `entries`, of the `total` there are after `from`, to what one answer
@@ -520,16 +551,31 @@ fn cut(
     Ok((position, None))
 }
 
-fn entry(row: &postgres::Row) -> Result<OwnerMapEntry, postgres::Error> {
-    let owner = counted(row.try_get(2)?);
+fn entry(row: &postgres::Row, seats: &Seats) -> Result<OwnerMapEntry, postgres::Error> {
+    let store: String = row.try_get(0)?;
+    let item: String = row.try_get(1)?;
+    let mut owner = counted(row.try_get(2)?);
+    let mut epoch = unsigned(row.try_get(6)?);
+    // INTERIM(v32): a row whose writer group is at or past its store's lowered count is answered in the owner map for the group the count places it in, under the greater of the item's epoch and that group's seat's, while the record's row keeps the going group's name; ended by rows part 6, a lowering refused while a going group holds an item
+    if let Some(count) = past(row)? {
+        // The group that writes it (`groups.rs`, the members' own rule),
+        // and the token that group holds for it (M2 2.3): the row's epoch
+        // came unjoined, the seat it names being the going group's.
+        owner = crate::groups::placed(&store, &item, count);
+        let seat = seats
+            .iter()
+            .find(|(of, group, _)| (of, *group) == (&store, owner))
+            .map_or(0, |(_, _, epoch)| *epoch);
+        epoch = epoch.max(seat);
+    }
     let moving = row.try_get::<_, String>(3)? == "moving";
     let target: Option<i32> = row.try_get(4)?;
     Ok(OwnerMapEntry {
-        store: row.try_get(0)?,
-        item: row.try_get(1)?,
+        store,
+        item,
         owner_segment: writer(owner),
         generation: counted(row.try_get(5)?),
-        epoch: unsigned(row.try_get(6)?),
+        epoch,
         state: if moving {
             OwnerMapEntryState::Moving
         } else {
