@@ -46,6 +46,7 @@ use crate::store::{
     Record, Result, Scope, Store, StoreError, CONTROL_PARTITION, FIRST_PARTITION,
 };
 
+mod closed_in;
 mod conservation;
 mod heads;
 mod look;
@@ -5526,6 +5527,8 @@ pub struct Switching<'a> {
     /// What the partition is owed from its source in another database, where
     /// the record has switched its move already: none for a move under way.
     pub owed: Option<Owed>,
+    /// The database that holds a partition's entries, as the record says.
+    pub opens_in: &'a dyn Fn(&str) -> Result<&'a PostgresStore>,
 }
 
 /// How a move's switch ended (step 3d; section 6.8).
@@ -5960,6 +5963,14 @@ impl PostgresStore {
                 .and_then(|switching| switching.read.row().closed_sequence)
                 .is_some_and(|closed| closing < closed)
         };
+        // A move under way takes no account's rows from its open. One the
+        // record has switched already is finished whatever it left.
+        let none_closed = |tx: &mut Transaction<'_>, after: u64| match switching
+            .filter(|switching| switching.owed.is_none())
+        {
+            Some(moving) => self.none_closed_in(tx, partition, after, moving.opens_in),
+            None => Ok(()),
+        };
         let mut conn = self.conn()?;
         let timed_out = |failed: &postgres::Error| {
             matches!(
@@ -6087,6 +6098,7 @@ impl PostgresStore {
                                 )
                                 .map_err(unavailable)?
                                 .get::<_, i64>(0) as u64;
+                            none_closed(snapshot, 0)?;
                             let (warmed_accounts, behind) =
                                 Self::placed_here(snapshot, partition, None)?;
                             Self::copy_accounts(
@@ -6116,6 +6128,8 @@ impl PostgresStore {
                             .map(|digest| (warmed, digest));
                     }
                     times.before = began.elapsed();
+                    meridian_changes::moves::points::reached("book.switch.warmed", partition)
+                        .map_err(StoreError::Unavailable)?;
                     let Some(source) =
                         Self::hold_partition(tx, partition, left(began), times, locked, timed_out)?
                     else {
@@ -6135,6 +6149,9 @@ impl PostgresStore {
                     {
                         self.still_owed(tx, partition, owed, read, &source)?;
                     }
+                    // Under the hold no account closes in it any more: those
+                    // closed up to `at` were asked of above.
+                    none_closed(tx, at)?;
                     // The target at N: the change log copied up to N while the
                     // source is held, its chain taken again from where it was
                     // before the hold.

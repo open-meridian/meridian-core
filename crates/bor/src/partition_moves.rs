@@ -1205,6 +1205,7 @@ impl Mover {
         let switch = intended
             .as_ref()
             .map(|intended| move |closing: u64| switch(intended, closing));
+        let opens_in = |partition: &str| self.written_in(partition);
         let switching = switch
             .as_ref()
             .zip(reading.as_ref())
@@ -1212,6 +1213,7 @@ impl Mover {
                 switch,
                 read,
                 owed: None,
+                opens_in: &opens_in,
             });
         let ended = self.warm_and_switch(
             partition,
@@ -1244,24 +1246,6 @@ impl Mover {
             }
         }
         ended
-    }
-
-    /// A move of `partition` let go and not switched, its row changed since
-    /// by a take of its source's group: undone from the record, as the sweep
-    /// undoes one. Left to the next sweep where that is refused.
-    fn undo_let_go(&self, partition: &str, intended: &Intended) {
-        let Some(target) = intended.moving.moving_to else {
-            return;
-        };
-        let ended = self.assigned_now(partition).and_then(|row| match row {
-            Some(row) if intended.moving.only_taken_since(&row) => {
-                self.finish_or_undo_one(partition, &row, target, true)
-            }
-            _ => Ok(None),
-        });
-        if let Err(failed) = ended {
-            tracing::warn!(partition, %failed, "a move let go and not switched is left to the next sweep");
-        }
     }
 
     /// [`Self::run_alone`]'s warm, gate, hold and switch, `switching` the
