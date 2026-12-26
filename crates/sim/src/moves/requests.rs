@@ -15,7 +15,8 @@
 //! it. After the switch the source answers "not the owner", naming the
 //! target and its token, and the asker sends once more, to the target, which
 //! holds it until its head opens. A routed token above the member's own has
-//! it read the record's row once: a row naming it is learnt. A hold ends
+//! it read the record's row once: a row naming it at that token or above is
+//! learnt, and any other is what its refusal names. A hold ends
 //! `UNAVAILABLE` after `moves.holdSeconds` at that member, or at the
 //! request's deadline if sooner. No answer by the deadline is "not known":
 //! the act is sent again under its key.
@@ -24,13 +25,15 @@
 //! - `served-by-owner` (R1): only the record's owner commits or answers from
 //!   its rows;
 //! - `named-owner`: "not the owner" comes from a member the record does not
-//!   name, and names the owner under a token of its ownership;
+//!   name, names the owner under a token the record held for it, and nothing
+//!   was recorded by the request it refuses;
 //! - `unanswered` (R4): nothing a live member was given passes its deadline
 //!   without an answer from it;
 //! - `unavailable`: only at the end of a hold, and nothing recorded by it;
 //! - `recorded-twice` (R3), `rows-acknowledged` (T8): at the end the owner's
-//!   rows are the acts acknowledged, each once.
-//!   T8's 1,000 seeds run with the unit tests;
+//!   rows are the acts acknowledged, each once. T8's 1,000 seeds run with
+//!   the unit tests;
+//! - `past-the-close`: the source has no row past the N its move closed at;
 //! - `settled`: one open head at the end, the record's, under its token.
 //!
 //! Left out: a lake write whose item changes database. Its place does not
@@ -57,6 +60,15 @@ enum Design {
     CopiedKeysIgnored,
     /// The source drops what it held at the switch, unanswered (R4).
     HeldDropped,
+    /// The source names the target under the token's next epoch.
+    NamesNextEpoch,
+    /// The store commits an act, then says `UNAVAILABLE`.
+    RecordedUnavailable,
+    /// The source commits under its own let-go head, until the switch.
+    CommitsLetGo,
+    /// The let-go leaves the source's seat open, and its writer doesn't
+    /// look at the head.
+    SeatLeftOpen,
 }
 
 const SOURCE: usize = 1;
@@ -180,8 +192,6 @@ struct World {
     close: Option<u64>,
     /// Every state of the row, and when: what a lagging view reads.
     rows: Vec<(Duration, Row)>,
-    /// The target's first token, from the switch.
-    switched: Option<Token>,
     db: [Db<Store>; 2],
     members: [Member; 2],
     step: Option<Step>,
@@ -228,6 +238,12 @@ impl World {
         let seen = now().saturating_sub(lag);
         let known = self.rows.iter().rev().find(|(at, _)| *at <= seen);
         known.unwrap_or(&self.rows[0]).1
+    }
+
+    /// Whether the record ever named `group` under `token`.
+    fn held(&self, group: usize, token: Token) -> bool {
+        let named = |row: &Row| (row.group, row.token) == (group, token);
+        self.rows.iter().any(|(_, row)| named(row))
     }
 
     /// A member's view: the feed's row, or the one it learnt while the feed
@@ -310,16 +326,27 @@ impl World {
     /// One look at one request: answered, or kept (false).
     fn look(&mut self, group: usize, request: &Rc<Request>) -> bool {
         // 5.3, as ruled 2026-12-26: a routed token above the member's own
-        // reads the record's row once.
+        // reads the record's row once, and only a row naming it at that
+        // token or above is learnt (`known` in both stores' owning.rs).
         if request.token > self.view(group).token {
             let row = self.row();
+            if row.group != group || row.token < request.token {
+                self.say(group, request, Said::NotOwner(row.group, row.token));
+                return true;
+            }
             self.members[group].learnt = Some(row);
             self.path("a routed token learnt from the record");
             self.open(group, "opened on a request");
         }
         let head = self.head(group);
         let held = self.members[group].open;
-        if held.is_some() && head.is_some_and(|h| h.open && Some(h.token) == held) {
+        let past_let_go = match self.design {
+            Design::CommitsLetGo => group == self.row().group,
+            Design::SeatLeftOpen => true,
+            _ => false,
+        };
+        let open = |h: Head| h.open || group == SOURCE && past_let_go;
+        if held.is_some() && head.is_some_and(|h| open(h) && Some(h.token) == held) {
             self.serve(group, request);
             return true;
         }
@@ -334,7 +361,9 @@ impl World {
             } else {
                 self.path("held at the source to the switch");
             }
-            self.say(group, request, Said::NotOwner(row.group, row.token));
+            let mut token = row.token;
+            token.epoch += u64::from(self.design == Design::NamesNextEpoch);
+            self.say(group, request, Said::NotOwner(row.group, token));
             return true;
         }
         let since = request.held.get().unwrap_or(now());
@@ -384,6 +413,9 @@ impl World {
                 });
                 request.recorded.set(true);
                 self.events.push(Ev::Committed(group, seq, act));
+                if self.design == Design::RecordedUnavailable {
+                    return self.say(group, request, Said::Unavailable);
+                }
                 seq
             }
         };
@@ -400,20 +432,26 @@ impl World {
                 "served-by-owner: act {act} answered by {}, the record names group {}",
                 MEMBERS[group], row.group
             )),
+            // Judged as it is given: the re-send would find the row.
             Said::NotOwner(named, token)
-                if row.group == group
+                if request.recorded.get()
+                    || row.group == group
                     || named != row.group
-                    || self.switched.is_none_or(|first| token < first) =>
+                    || !self.held(named, token) =>
             {
                 Some(format!(
-                    "named-owner: {} named group {named} {token} for act {act}, the record {row:?}",
-                    MEMBERS[group]
+                    "named-owner: {} named group {named} {token} for act {act}, recorded {}, \
+                     the record {row:?}",
+                    MEMBERS[group],
+                    request.recorded.get()
                 ))
             }
+            Said::Unavailable if request.recorded.get() => {
+                Some(format!("unavailable: act {act}, recorded by it"))
+            }
             Said::Unavailable
-                if request.recorded.get()
-                    || (request.held.get().is_none_or(|since| now() < since + HOLD)
-                        && now() + ANSWER_BACK < request.deadline) =>
+                if request.held.get().is_none_or(|since| now() < since + HOLD)
+                    && now() + ANSWER_BACK < request.deadline =>
             {
                 Some(format!("unavailable: act {act} at {:?}", now()))
             }
@@ -495,8 +533,9 @@ impl World {
     /// `moving` to `open` under the target, with a new epoch and N.
     fn switch(&mut self, n: u64) {
         let read = self.record.assignments[0];
-        let token = self.record.move_item(0, TARGET, read);
-        self.switched = token.ok();
+        self.record
+            .move_item(0, TARGET, read)
+            .expect("nobody else moves the item");
         (self.moving, self.close) = (false, Some(n));
         self.changed();
         self.path("switched");
@@ -787,7 +826,6 @@ fn run(design: Design, seed: u64) -> Outcome {
         moving: false,
         close: None,
         rows: Vec::new(),
-        switched: None,
         db: [
             Db::new(Store::default()),
             Db::new(Store {
@@ -853,18 +891,16 @@ fn judge(w: &World) -> Outcome {
         }
     }
     let kept = |(act, seq): (&u64, &u64)| owner.entries.get(seq).is_some_and(|e| e.0 == *act);
-    let past = w.close.is_some_and(|n| {
-        let source = w.db[SOURCE].read();
-        source
-            .entries
-            .keys()
-            .next_back()
-            .is_some_and(|last| *last > n)
-    });
+    let last = w.db[SOURCE].read().entries.keys().next_back().copied();
+    if w.close.is_some_and(|n| last > Some(n)) {
+        outcome.broken.push(format!(
+            "past-the-close: the source's rows run to {last:?}, its close {:?}",
+            w.close
+        ));
+    }
     if owner.entries.len() != w.acked.len()
         || w.acked.len() as u64 != ACTS
         || !w.acked.iter().all(kept)
-        || past
     {
         outcome.broken.push(format!(
             "rows-acknowledged: {} rows of the owner's, {} acknowledged of {ACTS}",
@@ -940,19 +976,41 @@ fn rare_paths() {
     }
 }
 
-/// Each planted variant, red on its own check within the fast tier.
+/// Each planted variant, red on the checks named for it and no other. A row
+/// the source commits past its close is lost to the target, so
+/// `rows-acknowledged` is red beside `past-the-close`, and a source that
+/// goes on past the switch is `served-by-owner`'s too: before it the record
+/// names the source, and that check alone passes. `settled` has no variant.
 #[test]
 fn planted_variants() {
-    for (design, kind) in [
-        (Design::NewKey, "recorded-twice"),
-        (Design::CopiedKeysIgnored, "recorded-twice"),
-        (Design::HeldDropped, "unanswered"),
+    let twice = ["recorded-twice", "rows-acknowledged"];
+    let lost = ["past-the-close", "rows-acknowledged"];
+    let mut wrong = Vec::new();
+    for (design, seeds, kinds) in [
+        (Design::NewKey, world::fast(), &twice[..]),
+        (Design::CopiedKeysIgnored, world::fast(), &twice),
+        (Design::HeldDropped, world::fast(), &["unanswered"]),
+        (Design::NamesNextEpoch, world::fast(), &["named-owner"]),
+        (Design::RecordedUnavailable, world::fast(), &["unavailable"]),
+        // Only a commit between the compare and the switch gets by: 4 of
+        // these 50 seeds, 13 of the first 400. Before the compare it undoes
+        // the move.
+        (Design::CommitsLetGo, 50..100, &lost),
+        (
+            Design::SeatLeftOpen,
+            world::fast(),
+            &["past-the-close", "rows-acknowledged", "served-by-owner"],
+        ),
     ] {
-        let tally = Tally::of(world::fast(), |seed| run(design, seed));
+        let tally = Tally::of(seeds, |seed| run(design, seed));
         let said = tally.say(&format!("moves {design:?}"));
         eprintln!("{said}");
-        assert!(tally.broke(kind), "{kind} never broke\n{said}");
+        let broke: Vec<_> = tally.first.keys().map(String::as_str).collect();
+        if broke != kinds {
+            wrong.push(format!("{design:?}: {broke:?}, not {kinds:?}"));
+        }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// T8's 1,000 seeds, in four parts that run beside each other: whatever the
