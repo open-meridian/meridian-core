@@ -17,12 +17,20 @@
 //! 64 that is nothing to share out, so nothing is held back and a full
 //! table is answered as the server says it ("overloaded"), as before.
 //!
-//! In the order asked, a write ahead of every read that waits. A
-//! transaction that needs more than the whole share goes when nothing else
+//! Writes go in the order asked, and so do reads, a write ahead of the reads
+//! that wait. A read that has waited a third of its own wait keeps the order
+//! it asked in: a write asked after it no longer passes it, one asked before
+//! it still goes first. So a read is passed for a third of its wait at most,
+//! and a write waits only for reads asked before it, each of which enters or
+//! gives up by its own time.
+//!
+//! A transaction that needs more than the whole share goes when nothing else
 //! of the member is in flight and what every session of its server holds
 //! leaves it room within the budget, as the server is asked: members do not
 //! see each other's gates. It keeps its turn as it asks and waits, holding
-//! nothing, so a write asked meanwhile goes ahead of it.
+//! nothing: a write asked meanwhile goes ahead of a read as above. A read
+//! the server has no room for counts its third again, and so do the reads
+//! behind it, or they would hold the writes back for nothing.
 //!
 //! One dataset's read past the whole budget is refused before anything of it
 //! is sent (`room.rs`): no wait makes it room. So is a write sent directly,
@@ -65,7 +73,8 @@ fn budget_of(setting: u64, connections: u64) -> u64 {
     setting.saturating_sub(LEFT_A_CONNECTION) * (connections + SERVERS_OWN) / 2
 }
 
-/// What a transaction asks for: a write goes ahead of the reads waiting.
+/// What a transaction asks for: a write goes ahead of the reads waiting, but
+/// of one that has waited a third of its time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Asks {
     Read,
@@ -100,7 +109,22 @@ struct Counts {
     said_refused: bool,
     next: u64,
     writes: VecDeque<u64>,
-    reads: VecDeque<u64>,
+    reads: VecDeque<Waiting>,
+}
+
+/// A read that waits: once `third`, a third of its whole wait, is over, no
+/// write with a later ticket passes it.
+#[derive(Debug)]
+struct Waiting {
+    ticket: u64,
+    third: Duration,
+    over: Deadline,
+}
+
+impl Waiting {
+    fn keeps_its_order(&self) -> bool {
+        self.over.left().is_zero()
+    }
 }
 
 impl Counts {
@@ -127,17 +151,45 @@ impl Counts {
         }
     }
 
-    fn queue(&mut self, asks: Asks) -> &mut VecDeque<u64> {
+    /// In its queue, for a wait until `end`: its ticket.
+    fn waits(&mut self, asks: Asks, end: Deadline) -> u64 {
+        let ticket = self.next;
+        self.next += 1;
         match asks {
-            Asks::Read => &mut self.reads,
-            Asks::Write | Asks::Taken => &mut self.writes,
+            Asks::Read => {
+                let third = end.left() / 3;
+                let over = Deadline::after(third);
+                self.reads.push_back(Waiting {
+                    ticket,
+                    third,
+                    over,
+                });
+            }
+            Asks::Write | Asks::Taken => self.writes.push_back(ticket),
+        }
+        ticket
+    }
+
+    /// Whether the first of its queue, and its queue's turn: the writes',
+    /// but where a read asked before the first of them keeps its order.
+    fn is_next(&self, asks: Asks, ticket: u64) -> bool {
+        let reads_turn = self.writes.front().is_none_or(|write| {
+            let mut before_it = self.reads.iter().take_while(|read| read.ticket < *write);
+            before_it.any(Waiting::keeps_its_order)
+        });
+        match asks {
+            Asks::Write | Asks::Taken => !reads_turn && self.writes.front() == Some(&ticket),
+            Asks::Read => {
+                reads_turn && self.reads.front().map(|first| first.ticket) == Some(ticket)
+            }
         }
     }
 
-    fn is_next(&self, asks: Asks, ticket: u64) -> bool {
-        match asks {
-            Asks::Write | Asks::Taken => self.writes.front() == Some(&ticket),
-            Asks::Read => self.writes.is_empty() && self.reads.front() == Some(&ticket),
+    /// The first read's server has no room for it: it and those behind it
+    /// that kept their order count their thirds again.
+    fn reads_give_way(&mut self) {
+        for read in self.reads.iter_mut().filter(|read| read.keeps_its_order()) {
+            read.over = Deadline::after(read.third);
         }
     }
 }
@@ -160,15 +212,14 @@ pub(crate) enum NoRoom<E> {
 /// its wait ended.
 struct Turn<'a> {
     gate: &'a Gate,
-    asks: Asks,
     ticket: u64,
 }
 
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
         let mut counts = self.gate.counts();
-        let queue = counts.queue(self.asks);
-        queue.retain(|waits| *waits != self.ticket);
+        counts.writes.retain(|waits| *waits != self.ticket);
+        counts.reads.retain(|waits| waits.ticket != self.ticket);
         // The next may have room too, or be first now.
         self.gate.changed.notify_all();
     }
@@ -270,14 +321,8 @@ impl Gate {
             if locks == 0 || counts.limits().is_none() {
                 return Ok(Place::uncounted());
             }
-            let ticket = counts.next;
-            counts.next += 1;
-            counts.queue(asks).push_back(ticket);
-            Turn {
-                gate: self,
-                asks,
-                ticket,
-            }
+            let ticket = counts.waits(asks, end);
+            Turn { gate: self, ticket }
         };
         // Dropped before the turn is, which counts again as it is left.
         let mut counts = self.counts();
@@ -303,12 +348,18 @@ impl Gate {
                 // the setting to raise.
                 counts.says_too_wide(locks, budget);
             } else if came && locks > share && !end.left().is_zero() {
-                // The counts let go as it asks: a write that comes goes ahead.
+                // The counts let go as it asks: a write that comes goes ahead
+                // of it, but of a read that keeps its order.
                 drop(counts);
                 let hold = held().map_err(NoRoom::Unasked)?;
                 others = Some(hold);
                 counts = self.counts();
-                came = its_turn(&counts) && hold + locks <= budget;
+                let room = hold + locks <= budget;
+                came = its_turn(&counts) && room;
+                if asks == Asks::Read && !room {
+                    counts.reads_give_way();
+                    self.changed.notify_all();
+                }
             } else if locks > share {
                 came = false;
             }
@@ -679,7 +730,7 @@ mod tests {
     fn one_that_comes_as_a_wide_one_asks_goes_ahead_and_a_failed_ask_leaves_the_line() {
         let (gate, _) = beside(0);
         let came = std::cell::RefCell::new(None);
-        let wide = gate.enter(Asks::Read, 200, soon(), || {
+        let wide = gate.enter(Asks::Read, 200, Deadline::after(AGES), || {
             let write = gate.enter(Asks::Write, 10, soon(), nobody).unwrap();
             came.borrow_mut().get_or_insert(write);
             nobody()
@@ -766,6 +817,103 @@ mod tests {
         }
         let order: Vec<&str> = order.try_iter().collect();
         assert_eq!(order, ["write", "first read", "second read"]);
+    }
+
+    /// A read's whole wait where a test has it wait past its third, which is
+    /// a third of this.
+    const AGES: Duration = Duration::from_millis(1_500);
+
+    /// Past the third of a read that waits [`AGES`].
+    fn a_third_goes() {
+        std::thread::sleep(AGES / 3 + LOOKS_EVERY);
+    }
+
+    #[test]
+    fn a_read_enters_while_writes_are_asked_for_ever() {
+        let gate = gate(100);
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    while !stop.load(Ordering::Relaxed) {
+                        let _place = gate.enter(Asks::Write, 100, long(), nobody).unwrap();
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                });
+            }
+            waits_for(&gate, 3);
+            let read = gate.enter(Asks::Read, 100, Deadline::after(AGES), nobody);
+            stop.store(true, Ordering::Relaxed);
+            assert_eq!(read.map(drop), Ok(()));
+        });
+    }
+
+    #[test]
+    fn a_write_enters_before_every_read_asked_after_it_however_long_they_waited() {
+        let gate = gate(100);
+        let held = gate.enter(Asks::Read, 100, soon(), nobody).unwrap();
+        let order = Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            for (name, asks) in ["write", "read", "read", "read"].into_iter().zip(1..) {
+                let (gate, order) = (&gate, &order);
+                s.spawn(move || {
+                    let (asks, wait) = match name {
+                        "write" => (Asks::Write, 20 * AGES),
+                        _ => (Asks::Read, asks * AGES),
+                    };
+                    let _place = gate.enter(asks, 100, Deadline::after(wait), nobody);
+                    order.lock().unwrap().push(name);
+                });
+                waits_for(gate, asks as usize);
+            }
+            // The first of the reads has waited its third.
+            std::thread::sleep(AGES);
+            drop(held);
+        });
+        assert_eq!(
+            order.into_inner().unwrap(),
+            ["write", "read", "read", "read"]
+        );
+    }
+
+    #[test]
+    fn a_read_that_waited_its_third_keeps_its_turn_as_its_server_is_asked() {
+        let (gate, _) = beside(0);
+        let read = gate.enter(Asks::Read, 200, Deadline::after(AGES), || {
+            a_third_goes();
+            let write = gate.enter(Asks::Write, 10, soon(), nobody);
+            assert_eq!(write.map(drop), Err(NoRoom::Share(0, 100)));
+            nobody()
+        });
+        assert_eq!(read.unwrap().locks, 200);
+    }
+
+    /// Its own, and those of the reads behind it, which wait for it: a
+    /// server that stays full holds no write back.
+    #[test]
+    fn a_read_its_server_has_no_room_for_lets_the_writes_go() {
+        for (wide, behind) in [(AGES, None), (20 * AGES, Some(AGES))] {
+            let (gate, held) = beside(201);
+            let asked = || Ok::<u64, &str>(held.load(Ordering::Relaxed));
+            std::thread::scope(|s| {
+                let wide = s.spawn(|| gate.enter(Asks::Read, 200, Deadline::after(wide), asked));
+                waits_for(&gate, 1);
+                if let Some(wait) = behind {
+                    let gate = &gate;
+                    s.spawn(move || gate.enter(Asks::Read, 10, Deadline::after(wait), nobody));
+                    waits_for(gate, 2);
+                }
+                let until = Deadline::after(AGES);
+                while !until.left().is_zero() {
+                    let end = Deadline::after(3 * LOOKS_EVERY);
+                    drop(gate.enter(Asks::Write, 10, end, nobody).unwrap());
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                held.store(0, Ordering::Relaxed);
+                assert_eq!(wide.join().unwrap().is_ok(), behind.is_some());
+            });
+            assert_eq!(gate.in_flight(), (0, 0));
+        }
     }
 
     #[test]
