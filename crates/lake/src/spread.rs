@@ -1705,10 +1705,6 @@ impl Store for Spread {
         Ok(out)
     }
 
-    fn removed_since(&self, datasets: &[String], since_ns: i64) -> Result<bool> {
-        self.removed_where_named(datasets, since_ns)
-    }
-
     fn count_miss(&self, instance: &str, at_ns: i64) -> Result<()> {
         self.home_writes()?.count_miss(instance, at_ns)
     }

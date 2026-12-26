@@ -385,34 +385,6 @@ impl Spread {
         }
     }
 
-    /// Whether a database named for `datasets` records a removal of rows of
-    /// one of them at `since_ns` or after, each asked once: a silent one that
-    /// holds none of them holds up no read (M2 6.2).
-    // A stated limit: a range moved between databases after rows of it were
-    // removed is copied without them, and their removal is not: a page made
-    // again since is answered.
-    pub(super) fn removed_where_named(&self, datasets: &[String], since_ns: i64) -> Result<bool> {
-        let open = self.own().record_open().filter(|_| self.stores.len() > 1);
-        let mut named = std::collections::BTreeSet::new();
-        match open {
-            Some(open) => {
-                let routed = self.routed_by_record(&open, datasets, false)?;
-                named.extend(routed.followed.into_values().flatten());
-            }
-            None => {
-                for dataset in datasets {
-                    named.extend(self.follow_owners(dataset)?);
-                }
-            }
-        }
-        for d in named {
-            if self.database(d).removed_since(datasets, since_ns)? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
     /// [`Self::heads_where_named`] of the datasets the record names in the
     /// same databases, together: one database silent, or the datasets the
     /// map lacks while the record is, leave out what is asked of them alone.

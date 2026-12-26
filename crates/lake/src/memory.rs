@@ -1056,12 +1056,6 @@ impl Store for MemoryStore {
         Ok(self.lock().removals.clone())
     }
 
-    fn removed_since(&self, datasets: &[String], since_ns: i64) -> Result<bool> {
-        let held = self.lock();
-        let mut removals = held.removals.iter();
-        Ok(removals.any(|gone| gone.at_ns >= since_ns && datasets.contains(&gone.dataset)))
-    }
-
     fn count_miss(&self, instance: &str, _at_ns: i64) -> Result<()> {
         *self.lock().misses.entry(instance.to_string()).or_default() += 1;
         Ok(())

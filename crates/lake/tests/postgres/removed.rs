@@ -21,9 +21,20 @@ fn member(store: Arc<dyn Store>, datasets: &[&str]) -> Arc<meridian_bus::Bus> {
 /// The keys of a page of `subject`'s trades in `dataset`, and the cursor after it.
 fn page(
     bus: &meridian_bus::Bus,
+    of: (&str, &str),
+    size: u32,
+    cursor: &str,
+) -> Result<(Vec<String>, String), String> {
+    page_as_of(bus, of, size, cursor, 0)
+}
+
+/// [`page`], of a read naming the recorded time it reads as of.
+fn page_as_of(
+    bus: &meridian_bus::Bus,
     (dataset, subject): (&str, &str),
     size: u32,
     cursor: &str,
+    as_of_ns: i64,
 ) -> Result<(Vec<String>, String), String> {
     let request = meridian_domain::v1::ListTradesRequest {
         subjects: vec![SubjectRef {
@@ -42,6 +53,7 @@ fn page(
         }),
         page_size: size,
         cursor: cursor.to_string(),
+        as_of_ns,
         ..Default::default()
     };
     let stamp = meridian_bus::Stamp {
@@ -112,8 +124,65 @@ fn a_page_made_again_after_retention_removed_rows_is_refused() {
     assert_eq!((first, second), (vec!["t2".into()], vec!["t3".to_string()]));
 }
 
-/// The same where the rows removed were another database's than the one
-/// asked first: a split's child, moved, and its own group's removal.
+/// A read naming a past time, older than retention's last run: its first
+/// page was read after the removal, so a page made again by another member
+/// starts where it is due, and is answered.
+#[test]
+fn a_page_of_a_past_time_made_again_after_an_earlier_removal_is_answered() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _on = runtime.enter();
+    let store = Arc::new(store());
+    let dataset = format!("coinbase-1:past-{}", now());
+    for (key, at) in [("t1", 1_000), ("t2", 2_000), ("t3", 3_000), ("t4", 4_000)] {
+        let row = trade(&dataset, key, "LCL-R", at);
+        store.record(&dataset, vec![row], at).unwrap();
+    }
+    let why = "retention under the dataset's licence: a test";
+    assert_eq!(store.remove_before(&dataset, 1_500, why, now()).unwrap(), 1);
+    let of = (dataset.as_str(), "LCL-R");
+    let mut cursor = String::new();
+    for due in ["t2", "t3", "t4"] {
+        // A member of its own each page, so every one is made again.
+        let bus = member(store.clone(), &[&dataset]);
+        let (keys, next) = page_as_of(&bus, of, 1, &cursor, 9_000).unwrap();
+        assert_eq!(keys, [due]);
+        cursor = next;
+    }
+    assert_eq!(cursor, "", "the read's last page");
+}
+
+/// Two reads alike naming one past time share the answer held. The second's
+/// first page, made after a removal, holds a shorter one: the first's cursor
+/// is refused there, and not answered past the rows it is owed.
+#[test]
+fn a_page_read_from_a_shorter_answer_held_is_refused() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _on = runtime.enter();
+    let store = Arc::new(store());
+    let dataset = format!("coinbase-1:shared-{}", now());
+    for (key, at) in [("t1", 1_000), ("t2", 2_000), ("t3", 3_000), ("t4", 4_000)] {
+        let row = trade(&dataset, key, "LCL-R", at);
+        store.record(&dataset, vec![row], at).unwrap();
+    }
+    let of = (dataset.as_str(), "LCL-R");
+    let bus = member(store.clone(), &[&dataset]);
+    let (first, longer) = page_as_of(&bus, of, 1, "", 9_000).unwrap();
+    assert_eq!(first, ["t1"]);
+    let why = "retention under the dataset's licence: a test";
+    assert_eq!(store.remove_before(&dataset, 1_500, why, now()).unwrap(), 1);
+    let (first, shorter) = page_as_of(&bus, of, 1, "", 9_000).unwrap();
+    assert_eq!(first, ["t2"]);
+    let refused = page_as_of(&bus, of, 1, &longer, 9_000).unwrap_err();
+    assert!(
+        refused.contains("ask again from the first page"),
+        "{refused}"
+    );
+    let (second, _) = page_as_of(&bus, of, 1, &shorter, 9_000).unwrap();
+    assert_eq!(second, ["t3"]);
+}
+
+/// A page made again where the rows removed were another database's than the
+/// one asked first: a split's child, moved, and its own group's removal.
 #[test]
 fn a_page_made_again_after_retention_removed_rows_in_another_database_is_refused() {
     let runtime = tokio::runtime::Runtime::new().unwrap();

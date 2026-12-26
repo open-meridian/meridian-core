@@ -4923,7 +4923,6 @@ impl Lake {
                 Some(held) => Arc::clone(held),
                 None => {
                     let mut built = self.answer_whole(&read, &against, offset, wants, &reader)?;
-                    self.none_removed(cursor.as_ref(), &marks)?;
                     crate::reader::answered(&mut marks.heads);
                     built.marks = marks.clone();
                     // core#67's hold is the record's (step 3b; ruling 1062's
@@ -4939,6 +4938,9 @@ impl Lake {
                     built
                 }
             };
+            if let Some(at) = &cursor {
+                at.counts(answer.rows.len())?;
+            }
             let start = offset.min(answer.rows.len());
             let end = start.saturating_add(page).min(answer.rows.len());
             match read::rows_of(
@@ -5026,6 +5028,7 @@ impl Lake {
             Cursor {
                 as_of_ns,
                 offset,
+                count: total,
                 heads,
             }
             .text()
@@ -5076,6 +5079,7 @@ impl Lake {
             watermark: watermark(heads, &answered_from),
             next_cursor: next.unwrap_or_default(),
             as_of_ns: as_of,
+            count: total,
             heads: marks.heads.clone(),
         }))
     }
@@ -5396,10 +5400,11 @@ impl Lake {
             }
             if let Some(i) = full_at {
                 let (as_of_ns, offset) = (answer.as_of_ns, start + i);
-                let heads = answer.heads;
+                let (count, heads) = (answer.count, answer.heads);
                 break Cursor {
                     as_of_ns,
                     offset,
+                    count,
                     heads,
                 }
                 .text();
@@ -7996,6 +8001,8 @@ pub struct ReadAnswer {
     /// The recorded-time cut-off the read was answered at, which every page
     /// of it reads at.
     pub as_of_ns: i64,
+    /// The rows its whole answer held, for its next page's cursor.
+    pub count: usize,
     /// The heads its first page was marked at, for its next page's cursor.
     pub heads: BTreeMap<String, u64>,
 }

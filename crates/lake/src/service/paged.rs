@@ -1,7 +1,8 @@
 //! A read's cursor (M2 section 5 rules 1 and 3): where its next page starts,
-//! the cut-off every page reads at, and the marks the first page read before
-//! it fixed that cut-off. A later page is marked where its first was, and is
-//! never made by a member behind it.
+//! the cut-off every page reads at, the marks the first page read before it
+//! fixed that cut-off, and how many rows its answer held. A later page is
+//! marked where its first was, is never made by a member behind it, and is
+//! cut from no answer of another count.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -22,14 +23,18 @@ use crate::store::When;
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Cursor {
     pub as_of_ns: i64,
+    /// The rows of the answer before the page's own.
     pub offset: usize,
+    /// The rows the first page's whole answer held.
+    pub count: usize,
     /// The first page's heads, each partition's.
     pub heads: BTreeMap<String, u64>,
 }
 
 impl Cursor {
     pub fn text(&self) -> String {
-        let mut bytes = format!("lake:{}:{}:", self.as_of_ns, self.offset).into_bytes();
+        let mut bytes =
+            format!("lake:{}:{}:{}:", self.as_of_ns, self.offset, self.count).into_bytes();
         bytes.extend(self.marks().encode_to_vec());
         URL_SAFE_NO_PAD.encode(bytes)
     }
@@ -42,20 +47,38 @@ impl Cursor {
         }
         let read = || {
             let bytes = URL_SAFE_NO_PAD.decode(text).ok()?;
-            let mut parts = bytes.splitn(4, |byte| *byte == b':');
+            let mut parts = bytes.splitn(5, |byte| *byte == b':');
             let lake = parts.next()? == b"lake";
             let mut number = || std::str::from_utf8(parts.next()?).ok()?.parse::<i64>().ok();
-            let (as_of_ns, offset) = (number()?, number()?);
+            let (as_of_ns, offset, count) = (number()?, number()?, number()?);
             let marks = Watermark::decode(parts.next()?).ok()?;
             let heads = marks.partitions.into_iter();
             lake.then_some(Cursor {
                 as_of_ns,
                 offset: usize::try_from(offset).ok()?,
+                count: usize::try_from(count).ok()?,
                 heads: heads.map(|at| (at.partition, at.sequence)).collect(),
             })
         };
         let bad = || "cursor: not a cursor this lake gave".to_string();
         read().map(Some).ok_or_else(bad)
+    }
+
+    /// Refused where the answer this cursor's page would be cut from holds
+    /// another count of rows than the first page's did: its place counts the
+    /// rows before it, and some were removed since (retention), or are no
+    /// longer the reader's (an entitlement withdrawn).
+    // A stated limit: rows removed and as many others added to the answer
+    // since its first page, at the same cut-off, leave the count as it was.
+    pub fn counts(&self, rows: usize) -> Result<(), String> {
+        if rows == self.count {
+            return Ok(());
+        }
+        Err(format!(
+            "cursor: this read had {} rows at its first page and now has {rows}: ask again from \
+             the first page",
+            self.count
+        ))
     }
 
     fn marks(&self) -> Watermark {
@@ -143,38 +166,6 @@ impl Lake {
         }
     }
 
-    /// Refused where the later page at `cursor`, its answer just made again,
-    /// may start past rows it owes: its place counts the rows before it, and
-    /// retention removed some of a dataset it answers from since its cut-off.
-    /// Asked once the rows are chosen, so a removal they show is found.
-    // A removal's own `recorded_before_ns` spares no read: a page's window is
-    // by valid time or by sequence, and no rule holds a row's valid time to
-    // when it was recorded.
-    // A stated limit: a removal is stamped before it commits, by its writer's
-    // clock, and the cut-off is its member's: one stamped before the cut-off
-    // and first seen after the first page's rows were chosen is not found.
-    pub(super) fn none_removed(
-        &self,
-        cursor: Option<&Cursor>,
-        marks: &crate::pages::Marks,
-    ) -> Result<(), String> {
-        let Some(cursor) = cursor else {
-            return Ok(());
-        };
-        let removed = self
-            .store
-            .removed_since(&marks.datasets(), cursor.as_of_ns)
-            .map_err(|failed| failed.to_string())?;
-        if removed {
-            return Err(
-                "cursor: retention removed rows of a dataset this read answers from after its \
-                 first page's cut-off: ask again from the first page"
-                    .into(),
-            );
-        }
-        Ok(())
-    }
-
     /// `answer` made at or past the marks `cursor` carries, as a read naming
     /// them its `read_after` is: waited for within the member's bound, then
     /// the primary's or refused. One already held to them, by its caller's
@@ -209,16 +200,19 @@ mod tests {
         let given = Cursor {
             as_of_ns: 12,
             offset: 100,
+            count: 1_440,
             heads: heads.map(|(at, head)| (at.to_string(), head)).into(),
         };
         assert_eq!(Cursor::of(&given.text()).unwrap(), Some(given));
         assert_eq!(Cursor::of("").unwrap(), None);
         for bad in [
-            "lake:12:100",
+            "lake:12:100:1440",
+            "lake:12:100:",
             "lake:12",
-            "book:12:100:",
-            "lake:12:-1:",
-            "lake:12:1:x",
+            "book:12:100:1440:",
+            "lake:12:-1:1440:",
+            "lake:12:1:-1:",
+            "lake:12:1:2:x",
         ] {
             let refused = Cursor::of(&URL_SAFE_NO_PAD.encode(bad)).unwrap_err();
             assert_eq!(refused, "cursor: not a cursor this lake gave", "{bad}");

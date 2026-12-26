@@ -15,7 +15,9 @@
 //! the licences or the priorities is a new generation, and an answer held
 //! from before it is read again, never served. A cursor whose answer is not
 //! held (expired, evicted, another replica's, a restart) is answered as
-//! before, by the whole read again, and that answer is held in turn.
+//! before, by the whole read again, and that answer is held in turn. An
+//! answer of another count of rows than the cursor's first page had answers
+//! none of its pages: the cursor's place counts rows.
 //!
 //! A whole answer is built a few at a time ([`Building`]; rulings 957, 958):
 //! building one copies its rows through several vectors on the way, about
@@ -186,11 +188,6 @@ impl Marks {
             of: of.into_iter().collect(),
             unread: BTreeMap::new(),
         }
-    }
-
-    /// The datasets the read may answer from.
-    pub fn datasets(&self) -> Vec<String> {
-        self.of.iter().cloned().collect()
     }
 
     /// The heads, once each of `datasets` was read.

@@ -1372,10 +1372,6 @@ impl Store for HotStore {
         self.inner.removals()
     }
 
-    fn removed_since(&self, datasets: &[String], since_ns: i64) -> Result<bool> {
-        self.inner.removed_since(datasets, since_ns)
-    }
-
     fn count_miss(&self, instance: &str, at_ns: i64) -> Result<()> {
         self.inner.count_miss(instance, at_ns)
     }

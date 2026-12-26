@@ -1027,7 +1027,8 @@ async fn a_signal_plugins_derived_series_and_saved_scenarios_are_kept_and_read()
 /// first page, and cuts each page after it from that answer, held until the
 /// last page is read; the pages are the answer a single read gives. A change
 /// to the configuration between pages is answered afresh, never from what
-/// was held under the old one.
+/// was held under the old one: a cursor whose rows it took away is refused,
+/// and the read asked again answers none of them.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_read_in_pages_is_answered_once_and_held_until_its_last_page() {
     let h = harness();
@@ -1041,7 +1042,7 @@ async fn a_read_in_pages_is_answered_once_and_held_until_its_last_page() {
     for chunk in rows.chunks(100) {
         record(&h, "quotes", chunk.to_vec()).unwrap();
     }
-    let page = |cursor: &str, size: u32| {
+    let asked = |cursor: &str, size: u32| {
         tokio::task::block_in_place(|| {
             h.lake.read(
                 ReadRequest {
@@ -1069,8 +1070,8 @@ async fn a_read_in_pages_is_answered_once_and_held_until_its_last_page() {
                 &envelope("signal-1"),
             )
         })
-        .unwrap()
     };
+    let page = |cursor: &str, size: u32| asked(cursor, size).unwrap();
     let key_of = |row: &Observation| row.meta().series_key[0].value.clone();
     let whole: Vec<String> = page("", 500).rows.iter().map(key_of).collect();
     assert_eq!(whole.len(), 250);
@@ -1098,11 +1099,12 @@ async fn a_read_in_pages_is_answered_once_and_held_until_its_last_page() {
     let mut withdrawn = configuration();
     withdrawn.entitlements.retain(|e| e.dataset != CHAIN);
     h.lake.configured(&withdrawn);
-    let after = page(&first.next_cursor, 100);
+    let refused = asked(&first.next_cursor, 100).unwrap_err();
     assert!(
-        after.rows.is_empty(),
-        "not entitled now: nothing served from the held answer"
+        refused.contains("ask again from the first page"),
+        "not entitled now: nothing served from the held answer: {refused}"
     );
+    assert!(page("", 100).rows.is_empty(), "not entitled now");
 }
 
 /// Step 3b (ruling 1062's carried item 3): core#67's hold is the record's.
