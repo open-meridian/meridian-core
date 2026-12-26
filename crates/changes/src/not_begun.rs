@@ -1,0 +1,210 @@
+//! What a reader of a store in several databases has not begun to serve
+//! (M2 6.2: with one database silent, the items in the others are served):
+//! the items the ownership record names in a database that did not answer as
+//! the reader started. Each is refused by name, retryably
+//! ([`crate::reach`]), and no page of it is followed, until its database
+//! answers and it is begun from the head read there.
+//!
+//! One set a process, shared by its follower, every store it reads and the
+//! look that begins what is left. The one thing that could lose a page is
+//! the look's reading a head on another thread than the follower's: a page
+//! let go meanwhile is after that head, and nobody would read it. So a page
+//! let go leaves its head here, under the lock the look begins an item
+//! under, and is a gap like any other once the item is begun.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+/// A database that did not answer, and what it, or the attempt, said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Silent {
+    pub database: u32,
+    pub why: Arc<str>,
+}
+
+/// What the databases that answered hold, and what the rest are named for.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Answered {
+    /// Each item's head, the furthest where a move left one in two.
+    pub heads: HashMap<String, u64>,
+    /// Each item the record names in a database that did not answer: none
+    /// has a head above, though a move left one in a database that did.
+    pub silent: BTreeMap<String, Silent>,
+}
+
+/// Each of `databases` databases asked for its heads. One that fails is
+/// silent, and the items `named` in it are left to begin, by name; where
+/// every one is, the first failure is the answer.
+///
+/// `named` is the record's word on each item ([`crate::reach::Reach::named`]),
+/// read before this. `control` is database 0's. An item the record places
+/// nowhere yet may be in the silent one, unless a head of it answered.
+///
+/// `ask` answers only for a database connected, verified and seeded: its
+/// caller's to hold.
+pub fn heads_answering(
+    named: &BTreeMap<String, Option<u32>>,
+    databases: u32,
+    ask: impl Fn(u32) -> Result<HashMap<String, u64>, String>,
+) -> Result<Answered, String> {
+    let mut heads: HashMap<String, u64> = HashMap::new();
+    let mut quiet: Vec<Silent> = Vec::new();
+    for database in 0..databases {
+        match ask(database) {
+            Ok(held) => {
+                for (item, head) in held {
+                    let at = heads.entry(item).or_insert(head);
+                    *at = (*at).max(head);
+                }
+            }
+            Err(why) => quiet.push(Silent {
+                database,
+                why: why.into(),
+            }),
+        }
+    }
+    if let (true, Some(first)) = (quiet.len() == databases as usize, quiet.first()) {
+        return Err(first.why.to_string());
+    }
+    let in_a_silent_one = |item: &str, database: Option<u32>| match database {
+        Some(database) => quiet.iter().find(|silent| silent.database == database),
+        None => quiet.first().filter(|_| !heads.contains_key(item)),
+    };
+    let control = (crate::CONTROL, Some(0));
+    let silent: BTreeMap<String, Silent> = named
+        .iter()
+        .map(|(item, database)| (item.as_str(), *database))
+        .filter(|(item, _)| *item != crate::CONTROL)
+        .chain([control])
+        .filter_map(|(item, database)| {
+            Some((item.to_string(), in_a_silent_one(item, database)?.clone()))
+        })
+        .collect();
+    heads.retain(|item, _| !silent.contains_key(item));
+    Ok(Answered { heads, silent })
+}
+
+/// An item not begun: where the record names it, and the furthest page of it
+/// let go meanwhile.
+struct Waiting {
+    silent: Silent,
+    heard: Option<u64>,
+}
+
+/// An item begun: from the head read, with the furthest page of it let go
+/// before, which is a gap where it is past that head.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Begun {
+    pub item: String,
+    pub head: u64,
+    pub heard: Option<u64>,
+}
+
+/// The items of `store` a reader has not begun.
+pub struct NotBegun {
+    store: &'static str,
+    items: Mutex<BTreeMap<String, Waiting>>,
+}
+
+impl NotBegun {
+    /// Of `store`'s items, as the record names it: none until some are left.
+    pub const fn new(store: &'static str) -> Self {
+        Self {
+            store,
+            items: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn items(&self) -> MutexGuard<'_, BTreeMap<String, Waiting>> {
+        self.items.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether every item is begun.
+    pub fn is_empty(&self) -> bool {
+        self.items().is_empty()
+    }
+
+    /// The items' names, as they stand.
+    pub fn names(&self) -> BTreeSet<String> {
+        self.items().keys().cloned().collect()
+    }
+
+    /// Each item, and the database it waits for.
+    pub(crate) fn silent(&self) -> BTreeMap<String, Silent> {
+        self.items()
+            .iter()
+            .map(|(item, waiting)| (item.clone(), waiting.silent.clone()))
+            .collect()
+    }
+
+    /// `item` left to begin, unless `begun` says it is: asked under the lock
+    /// an item is begun under. Whether it is left.
+    pub fn leave(&self, item: &str, silent: &Silent, begun: impl FnOnce() -> bool) -> bool {
+        let mut items = self.items();
+        if begun() {
+            return false;
+        }
+        items.entry(item.to_string()).or_insert_with(|| Waiting {
+            silent: silent.clone(),
+            heard: None,
+        });
+        true
+    }
+
+    /// A page of `item` heard, its head `head`: let go, and said so, where
+    /// the item is not begun.
+    pub fn let_go(&self, item: &str, head: u64) -> bool {
+        match self.items().get_mut(item) {
+            Some(waiting) => {
+                waiting.heard = waiting.heard.max(Some(head));
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Each item whose database `answered`, begun: `position` takes it
+    /// while its pages are still let go and its reads refused. One with no head there and no page heard was never
+    /// written, and is followed from its first page, as at a start. The rest
+    /// wait on, for the database the record names now. How many are left.
+    pub fn begin(&self, answered: &Answered, mut position: impl FnMut(Begun)) -> usize {
+        let mut items = self.items();
+        items.retain(|item, waiting| {
+            if let Some(silent) = answered.silent.get(item) {
+                waiting.silent = silent.clone();
+                return true;
+            }
+            let head = answered.heads.get(item).copied();
+            if let Some(head) = head.or(waiting.heard.map(|_| 0)) {
+                position(Begun {
+                    item: item.to_string(),
+                    head,
+                    heard: waiting.heard,
+                });
+            }
+            false
+        });
+        items.len()
+    }
+
+    /// Why `item` is refused, where it is not begun.
+    pub fn refuses(&self, item: &str) -> Option<String> {
+        let items = self.items();
+        let waiting = items.get(item)?;
+        Some(not_begun(self.store, item, &waiting.silent))
+    }
+}
+
+/// Why `item` of `store` is refused by a reader that has not begun it, and
+/// what comes next.
+pub(crate) fn not_begun(store: &str, item: &str, silent: &Silent) -> String {
+    let Silent { database, why } = silent;
+    format!(
+        "{item} is in database {database} of the {store} store, which has not answered this reader \
+         since it started ({why}): nothing of it is lost, and it is read here once that database \
+         answers. Next: ask again"
+    )
+}
+
+#[cfg(test)]
+mod tests;
