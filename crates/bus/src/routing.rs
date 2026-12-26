@@ -716,7 +716,8 @@ impl Retry {
                     },
                     None => sent.clone(),
                 };
-                if behind {
+                // Of no item, `any` whatever is read.
+                if behind || item.is_empty() {
                     Next::Send(held)
                 } else {
                     Next::ReadFirst(held)

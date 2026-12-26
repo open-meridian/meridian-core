@@ -418,6 +418,30 @@ async fn a_silent_read_first_leaves_one_re_send_inside_the_deadline() {
     assert_eq!(given, [SECOND, SECOND / 4], "ANSWER_BACK");
 }
 
+/// A request that names no item goes to `any` whatever the map says, so
+/// "fenced" sends it again at once: the map is not read for it, and a silent
+/// conductor takes nothing of its deadline.
+#[tokio::test(start_paused = true)]
+async fn a_fenced_request_that_names_no_item_is_sent_again_with_no_read() {
+    let fenced = std::sync::atomic::AtomicBool::new(false);
+    let asker = having_read(
+        |_| None,
+        move |_| match fenced.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            true => Some(answered()),
+            false => Some(Err(BusError::HandlerFailed {
+                topic: TAKE.to_string(),
+                detail: format!("{} its seat was taken", routing::FENCED),
+            })),
+        },
+    )
+    .await;
+    let start = meridian_clock::moment();
+    let take = asker.bus.call(TAKE, "t", Vec::new(), None, Some(SECOND));
+    take.await.expect("answered by the next writer");
+    assert_eq!(asker.asked(), ["any", "any"]);
+    assert!(meridian_clock::moment() - start < SECOND / 4);
+}
+
 /// A second refusal is the answer, whatever was read for the first: never a
 /// second read, never a third send; and the account's entry goes.
 #[tokio::test(start_paused = true)]
