@@ -3220,6 +3220,22 @@ chart-check:
 			case "$$first" in [A-Za-z]) ;; *) echo "chart-check FAILED: a broker password starts with '$$first', which the broker reads as the start of a number" >&2; exit 1;; esac; \
 		done || exit 1; \
 	done
+	@# A component's broker credential is under a name reserved to it, and a
+	@# sidecar's under none of them (M5 3.4, step 2): the stores read who asked
+	@# from that name. Each refused by its value's name, and the reserved forms
+	@# and a plugin named *-<component> rendered.
+	@names="--set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check"; \
+	for bad in dashboard.instanceId=desk dashboard.brokerKey=web-1 dashboard.instanceId=other-dashboard \
+		firstRun.brokerKey=wizard launcher.instanceId=starter 'sidecars[0].instanceId=lake-2' \
+		'sidecars[0].instanceId=runtime' 'sidecars[0].instanceId=check-meridian-runtime-bor'; do \
+		$(HELM_TEMPLATE) check deploy/chart $$names --set "$$bad" 2>&1 >/dev/null | grep -qE "a name (reserved to|the deployment's own)|not a name reserved to" \
+			|| { echo "chart-check FAILED: the chart rendered $$bad, a name the stores would read as another class of sender" >&2; exit 1; }; \
+	done; \
+	for good in dashboard.instanceId=dashboard dashboard.instanceId=check-meridian-runtime-dashboard launcher.instanceId=launcher-2 \
+		'sidecars[0].instanceId=sample-analytics'; do \
+		$(HELM_TEMPLATE) check deploy/chart $$names --set "$$good" >/dev/null 2>&1 \
+			|| { echo "chart-check FAILED: the chart refused $$good, a name it may mint" >&2; exit 1; }; \
+	done
 	@# One host port in the whole chart, the registry's node proxy, and on
 	@# 127.0.0.1 alone: on a node's other interfaces anybody who can reach the
 	@# node could pull a firm's plugins, and anything else holding a host port

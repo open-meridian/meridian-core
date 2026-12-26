@@ -218,6 +218,8 @@ spec:
               value: {{ join "," . | quote }}
             {{- end }}
             {{- end }}
+            - name: MERIDIAN_RELEASE
+              value: {{ include "meridian-runtime.fullname" $ | quote }}
             - name: MERIDIAN_INSTANCE_ID
               value: {{ include "meridian-runtime.fullname" . }}-conductor
             {{- include "meridian-runtime.memberEnv" (dict "top" $ "component" "conductor" "values" $.Values.conductor) | nindent 12 }}

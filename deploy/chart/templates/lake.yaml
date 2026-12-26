@@ -71,6 +71,8 @@ spec:
             capabilities:
               drop: [ALL]
           env:
+            - name: MERIDIAN_RELEASE
+              value: {{ include "meridian-runtime.fullname" $ | quote }}
             - name: MERIDIAN_INSTANCE_ID
               value: {{ include "meridian-runtime.fullname" . }}-lake
             {{- include "meridian-runtime.memberEnv" (dict "top" $ "component" "lake" "values" $.Values.lake) | nindent 12 }}

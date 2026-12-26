@@ -40,23 +40,13 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
-/// The deployment's own components (`meridian_grants::broker_tables::
-/// COMPONENTS`, held equal to it by a test there, since that crate depends
-/// on this one), and the runtime's credential.
-pub const COMPONENTS: [&str; 12] = [
-    "analytics",
-    "bor",
-    "broker",
-    "conductor",
-    "dashboard",
-    "first-run",
-    "instrument",
-    "lake",
-    "launcher",
-    "runtime",
-    "sidecar",
-    "street",
-];
+/// The deployment's own components, as the contract names them.
+pub use crate::bus_tables::COMPONENTS;
+
+/// The runtime's credential: no component's name, and one of the
+/// deployment's own.
+// INTERIM(v32): the runtime's credential, shared by four components, is classed a component by a name of its own beside the contract's, until B3 part 3 gives each its own credential (M5 3.2)
+const RUNTIME: &str = "runtime";
 
 /// The components sharing the runtime's credential, whose client makes its
 /// inboxes under `_INBOX.runtime.` (`meridian_grants::broker_tables::
@@ -66,19 +56,48 @@ pub const RUNTIME_COMPONENTS: [&str; 4] = ["bor", "conductor", "lake", "street"]
 /// What a request's sender is (step 4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Class {
-    /// One of the deployment's own components: a name of [`COMPONENTS`], or
-    /// one of them with a number (`dashboard-1`, the dashboard's credential).
+    /// One of the deployment's own components: a name reserved to one
+    /// ([`component_of`]), or the runtime's.
     Component,
     /// A plugin instance: any other name the broker admits.
     Plugin,
 }
 
-/// The class of the credential named `name`.
+/// What tells a process the deployment's release: the name the chart puts
+/// before a component's own, `<release>-<component>`.
+pub const RELEASE: &str = "MERIDIAN_RELEASE";
+
+/// This deployment's release, read once from [`RELEASE`]; none where the
+/// process is told none, a development run's, and then no name is reserved
+/// by one.
+pub fn release() -> Option<&'static str> {
+    static SAID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    SAID.get_or_init(|| std::env::var(RELEASE).ok().filter(|said| !said.is_empty()))
+        .as_deref()
+}
+
+/// The component `name` is reserved to in `release` (M5 3.4, step 2): `C`,
+/// `C-<n>` or `<release>-C`, exactly. Never `*-C`: a plugin may be
+/// `sample-analytics`. The chart mints a component under no other name, and
+/// a plugin under none of these (`meridian-runtime.requireNames`).
+pub fn component_of(name: &str, release: Option<&str>) -> Option<&'static str> {
+    let component = |said: &str| COMPONENTS.into_iter().find(|c| *c == said);
+    let numbered = || {
+        let (head, tail) = name.rsplit_once('-')?;
+        let number = !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit());
+        component(head).filter(|_| number)
+    };
+    let released = || component(name.strip_prefix(release?)?.strip_prefix('-')?);
+    component(name).or_else(numbered).or_else(released)
+}
+
+/// The class of the credential named `name`, in this deployment's release.
 pub fn class_of(name: &str) -> Class {
-    let numbered = name.rsplit_once('-').is_some_and(|(head, tail)| {
-        !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) && COMPONENTS.contains(&head)
-    });
-    if COMPONENTS.contains(&name) || numbered {
+    class_in(name, release())
+}
+
+fn class_in(name: &str, release: Option<&str>) -> Class {
+    if name == RUNTIME || component_of(name, release).is_some() {
         Class::Component
     } else {
         Class::Plugin
@@ -602,6 +621,53 @@ mod tests {
         assert_eq!(class_of("launcher-1"), Class::Component);
         assert_eq!(class_of("custody-test-1"), Class::Plugin);
         assert_eq!(class_of("lake-a"), Class::Plugin);
+    }
+
+    /// The names the chart mints a component's credential under are a
+    /// component's, its own release's among them; another's release, any
+    /// other prefix, and a name the runtime's is part of are a plugin's.
+    #[test]
+    fn a_components_names_are_the_reserved_forms_exactly() {
+        let ours = Some("meridian-runtime");
+        for (name, component) in [
+            ("dashboard", Some("dashboard")),
+            ("dashboard-12", Some("dashboard")),
+            ("meridian-runtime-dashboard", Some("dashboard")),
+            ("first-run", Some("first-run")),
+            ("meridian-runtime-first-run", Some("first-run")),
+            ("other-dashboard", None),
+            ("x-meridian-runtime-dashboard", None),
+            ("meridian-runtime-dashboard-1", None),
+            ("meridian-runtime", None),
+            ("sample-analytics", None),
+            ("dashboard-", None),
+            ("dashboard-1a", None),
+            ("runtime-1", None),
+            ("", None),
+        ] {
+            assert_eq!(component_of(name, ours), component, "{name}");
+            let class = component.map_or(Class::Plugin, |_| Class::Component);
+            assert_eq!(class_in(name, ours), class, "{name}");
+        }
+        assert_eq!(component_of("meridian-runtime-dashboard", None), None);
+        assert_eq!(class_in("runtime", ours), Class::Component);
+    }
+
+    /// The chart refuses a component's name outside the reserved forms, and
+    /// a plugin's inside them, by its own list of the components: the
+    /// contract's, as this module's is.
+    #[test]
+    fn the_charts_components_are_the_contracts() {
+        let helpers = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../deploy/chart/templates/_helpers.tpl"
+        );
+        let helpers = std::fs::read_to_string(helpers).unwrap();
+        let (_, list) = helpers
+            .split_once("{{- define \"meridian-runtime.components\" -}}")
+            .expect("the chart lists the components");
+        let (list, _) = list.split_once("{{- end -}}").unwrap();
+        assert_eq!(list.split_whitespace().collect::<Vec<_>>(), COMPONENTS);
     }
 
     /// Step 1: a subject that does not parse as the one served is nobody's.

@@ -41,6 +41,8 @@ spec:
             capabilities:
               drop: [ALL]
           env:
+            - name: MERIDIAN_RELEASE
+              value: {{ include "meridian-runtime.fullname" $ | quote }}
             - name: MERIDIAN_INSTANCE_ID
               value: {{ include "meridian-runtime.fullname" . }}-instrument
             {{- include "meridian-runtime.memberEnv" (dict "top" $ "component" "instrument" "values" $.Values.instrument) | nindent 12 }}
