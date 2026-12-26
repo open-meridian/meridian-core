@@ -182,13 +182,6 @@ pub(super) fn routed(bus: &Bus) {
 tokio::task_local! {
     /// Set where a test's member stops: [`once`].
     static ONCE: ();
-    /// Set where a test asks the member itself: [`of_the_member`].
-    static OF_THE_MEMBER: ();
-}
-
-/// `asking`, of the member itself, with no asker in front of it.
-pub(super) async fn of_the_member<R>(asking: impl std::future::Future<Output = R>) -> R {
-    OF_THE_MEMBER.scope((), asking).await
 }
 
 /// `asking`, by a caller who asks no more than the one re-route: what a
@@ -210,14 +203,15 @@ pub(super) async fn ask(
 ) -> Result<(String, Vec<u8>), BusError> {
     let at = std::ptr::from_ref(bus) as usize;
     let held = FRONTS.lock().unwrap().get(&at).cloned();
-    let Some((_, front)) =
-        held.filter(|(bus, _)| bus.strong_count() > 0 && OF_THE_MEMBER.try_with(|_| ()).is_err())
-    else {
+    let Some((_, front)) = held.filter(|(bus, _)| bus.strong_count() > 0) else {
         return bus
             .call_stamped(topic, payload_type, payload, None, timeout, stamp)
             .await;
     };
-    let asker = Bus::single("bor-asker-test", Arc::new(Asking(front)), bus.clock());
+    // Under the member's own name, the sender each test's requests had: a
+    // venue's fill is its placement's connectivity instance's to report,
+    // and one sent under another name is kept unplaced, naming no order.
+    let asker = Bus::single(bus.instance_id(), Arc::new(Asking(front)), bus.clock());
     routed(&asker);
     let unsaid = Duration::from_nanos(bus.deadline_from(0) as u64);
     let until = Instant::now() + timeout.unwrap_or(unsaid);
