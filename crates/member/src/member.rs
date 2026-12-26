@@ -1655,17 +1655,6 @@ impl Holding {
         self.serving_on.drain().await;
         served
     }
-
-    /// Give the lease up on a planned stop: the standby takes over at its
-    /// next look rather than after the lease lapses ([`release_on_stop`]).
-    /// Nothing commits after it: stopped before it serves, its fence stops
-    /// here.
-    pub async fn release(&self) {
-        self.serving_on.stop_at_once(|| ());
-        if let Some(elector) = &self.elector {
-            release_on_stop(elector, self.component).await;
-        }
-    }
 }
 
 /// The takeover this member makes now, for `why`, from `previous`: its seat

@@ -335,6 +335,9 @@ fn run() -> Result<(), String> {
             ));
             let watched = Arc::clone(postgres);
             let writing = Arc::clone(postgres);
+            // Before its lease is let go, however it stops (M5 5.5).
+            let stopping = Arc::clone(postgres);
+            holding.stops_by(true, move || stopping.stop_committing());
             holding.keep(
                 move || writing.epoch(),
                 move || watched.head_epoch().map_err(|failed| failed.to_string()),

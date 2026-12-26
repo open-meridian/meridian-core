@@ -194,6 +194,31 @@ fn the_books_writer_follows_its_partitions_and_its_reader_opens_none() {
     assert!(!holds(reader, "follow_owners("), "the reader opens nothing");
 }
 
+/// Every writer says what its fence stops by before it can let its lease go
+/// (M5 5.5): its release drains it, `any` left, and it commits nothing after.
+/// The launcher keeps no store, so it has no fence to stop.
+#[test]
+fn every_writer_says_what_it_stops_by_before_it_lets_its_lease_go() {
+    for (writer, main) in [
+        ("conductor", include_str!("main.rs")),
+        ("launcher", include_str!("../../launcher-bin/src/main.rs")),
+        (
+            "instrument",
+            include_str!("../../instrument-bin/src/main.rs"),
+        ),
+        ("street", include_str!("../../street-bin/src/main.rs")),
+        ("lake", include_str!("../../lake-bin/src/main.rs")),
+        ("bor", include_str!("../../bor-bin/src/main.rs")),
+    ] {
+        let (before, _) = main.split_once("holding.release()").expect("it lets go");
+        let (_, says) = before
+            .split_once("holding.stops_by(true, ")
+            .unwrap_or_else(|| panic!("{writer} says nothing"));
+        let (says, _) = says.split_once("holding.keep(").expect("beside it");
+        assert_eq!(says.contains("stop_committing()"), writer != "launcher");
+    }
+}
+
 /// Routing (spec 6.2, unit (operation, routing key)): for every request the
 /// bus's tables list, its routing key is what the store's own closure
 /// decides its owner by -- the book's `account_of_write`, and the lake's `is_record_write` and `owner_of_write`,
