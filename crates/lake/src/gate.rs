@@ -348,6 +348,8 @@ impl Gate {
                 // the setting to raise.
                 counts.says_too_wide(locks, budget);
             } else if came && locks > share && !end.left().is_zero() {
+                // INTERIM(v33): A read past its member's share of the lock budget goes alone and holds the member's writes back for its run, a direct one refused as held where its time ends first; ended once a write names its months.
+                //
                 // The counts let go as it asks: a write that comes goes ahead
                 // of it, but of a read that keeps its order.
                 drop(counts);
