@@ -728,7 +728,7 @@ impl Backend for NatsBackend {
     fn refused(&self, topic: &str) -> crate::backend::Refusals {
         crate::backend::Refusals {
             lost: self.client.connection_state() != async_nats::connection::State::Connected,
-            ..self.refused.now(&Self::subject(topic))
+            ..self.refusals_of(topic)
         }
     }
 
@@ -754,30 +754,17 @@ impl NatsBackend {
             .subscribe(inbox.clone())
             .await
             .map_err(|failed| unsettled(failed.to_string()))?;
-        self.client
-            .publish(inbox.clone(), Vec::new().into())
-            .await
-            .map_err(|failed| unsettled(failed.to_string()))?;
-        self.client
-            .flush()
-            .await
-            .map_err(|failed| unsettled(failed.to_string()))?;
-        match tokio::time::timeout(SUBSCRIBED_WITHIN, futures_util::StreamExt::next(&mut back))
-            .await
-        {
-            Ok(Some(_)) => {}
-            Ok(None) => return Err(unsettled("the connection is gone".into())),
-            Err(_) => {
-                return Err(unsettled(
-                    "the broker did not answer once the subscriptions were sent".into(),
-                ))
+        self.said_past(&inbox, &mut back).await?;
+        // One dropped by the client library's full queue is no verdict: the
+        // broker is asked of that subject alone, the queue read by now.
+        if let Some(subject) = subject.filter(|subject| self.refused.may_have_dropped(subject)) {
+            let refused = Arc::clone(&self.refused);
+            Self::ask_alone(self.client.clone(), refused, subject.to_string()).await;
+            self.said_past(&inbox, &mut back).await?;
+            if self.refused.unsure(subject) {
+                return Err(unsettled("the broker's refusals were not all read".into()));
             }
         }
-        // A subscription the server refused is said after the fact, on
-        // the client's events, which a task of its own reads: given a
-        // moment to be counted. The server said it before it sent the
-        // message heard above.
-        tokio::time::sleep(refused::REFUSALS_COUNTED_WITHIN).await;
         let unmade = self.subscriptions.never_made(subject);
         if unmade > 0 {
             return Err(BusError::HandlerFailed {
@@ -805,6 +792,40 @@ impl NatsBackend {
 }
 
 impl NatsBackend {
+    /// Until the broker has answered past every subscription sent to it,
+    /// by a message to `inbox` heard on `back`, and what it refused before
+    /// that is counted.
+    async fn said_past(
+        &self,
+        inbox: &str,
+        back: &mut async_nats::Subscriber,
+    ) -> Result<(), BusError> {
+        let unsettled = |detail: String| BusError::Unsettled { detail };
+        self.client
+            .publish(inbox.to_string(), Vec::new().into())
+            .await
+            .map_err(|failed| unsettled(failed.to_string()))?;
+        self.client
+            .flush()
+            .await
+            .map_err(|failed| unsettled(failed.to_string()))?;
+        match tokio::time::timeout(SUBSCRIBED_WITHIN, futures_util::StreamExt::next(back)).await {
+            Ok(Some(_)) => {}
+            Ok(None) => return Err(unsettled("the connection is gone".into())),
+            Err(_) => {
+                return Err(unsettled(
+                    "the broker did not answer once the subscriptions were sent".into(),
+                ))
+            }
+        }
+        // A subscription the server refused is said after the fact, on
+        // the client's events, which a task of its own reads: given a
+        // moment to be counted. The server said it before it sent the
+        // message heard above.
+        tokio::time::sleep(refused::REFUSALS_COUNTED_WITHIN).await;
+        Ok(())
+    }
+
     /// `probe`, which this client is subscribed to as `back`, asked through
     /// every server the broker advertises, each on a connection of its own,
     /// and answered here ([`Backend::subscribed`]).
@@ -1150,6 +1171,7 @@ impl NatsBackend {
         let group = group.to_string();
         let subscribing = self.subscriptions.begun(&subject);
         self.refused.subscribed_again(&served_on);
+        self.refused.serves(&subject);
         let mut withdrawing = self.withdrawn.subscribe();
 
         self.handle.spawn(async move {
