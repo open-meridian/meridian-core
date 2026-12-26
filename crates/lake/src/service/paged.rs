@@ -143,17 +143,19 @@ pub(super) fn choice(switching: &[read::Switching]) -> i64 {
 
 impl Lake {
     /// The marks of a read of `kind` whose caller fixes its cut-off itself,
-    /// once it has them, and names it to each read it makes.
-    pub(crate) fn marks_of_the_past(
+    /// once it has them, and names it to each read it makes: `of_the_past`, or
+    /// the latest.
+    pub(crate) fn marks_before(
         &self,
         reader: &Reader,
         kind: DataType,
         sources: Option<&SourceChoice>,
+        of_the_past: bool,
     ) -> crate::pages::Marks {
         let sources = sources.cloned().unwrap_or_default();
         let latest = When::Latest { at_ns: 0 };
         let of = crate::pages::marked(&self.config(), reader, kind, &sources, &latest);
-        crate::pages::Marks::before(self.store.as_ref(), of, true)
+        crate::pages::Marks::before(self.store.as_ref(), of, of_the_past)
     }
 
     /// A read as `reader`; `wants` says whether what it finds missing is

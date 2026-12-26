@@ -718,7 +718,7 @@ impl Lake {
         let sources = request.sources.as_ref();
         let marks = cursor
             .is_none()
-            .then(|| self.marks_of_the_past(&reader, DataType::Holding, sources));
+            .then(|| self.marks_before(&reader, DataType::Holding, sources, true));
         // One recorded-time cut for the holdings and their reports, carried
         // by the cursor so every page reads as one.
         let as_of = match cursor {

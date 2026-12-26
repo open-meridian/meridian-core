@@ -92,6 +92,12 @@ pub fn cut_off_its_own(as_of_ns: i64) {
     OWN_CUT_OFF.with(|held| held.set(Some(as_of_ns)));
 }
 
+/// What this thread reads next was cut off by its first page: the record's
+/// past, though its caller, one query of several pages, named no time.
+pub fn cut_off_before() {
+    OWN_CUT_OFF.with(|held| held.set(None));
+}
+
 /// Whether a read cut off at `as_of_ns` reads the latest: no cut-off, or the
 /// lake's own; a caller's is the record's past.
 pub(crate) fn latest_cut(as_of_ns: i64) -> bool {

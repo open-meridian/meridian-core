@@ -150,3 +150,71 @@ async fn a_writers_later_page_says_no_assessment_made_since_its_first() {
 async fn a_readers_later_page_says_no_assessment_made_since_its_first() {
     assessed_between_two_pages(true);
 }
+
+/// QueryLake's latest closes of BTC over both sources: how many rows, whether
+/// memory answered every row read, and where coinbase is marked.
+fn queried(h: &Harness, as_of_ns: i64) -> (usize, bool, u64) {
+    crate::reader::begin();
+    let request = meridian_domain::v1::QueryLakeRequest {
+        kind: "prices".into(),
+        subjects: vec![SubjectRef {
+            entity_id: BTC.into(),
+            ..Default::default()
+        }],
+        sources: Some(SourceChoice {
+            side_by_side: true,
+            ..Default::default()
+        }),
+        row_limit: 10_000,
+        as_of_ns,
+        ..Default::default()
+    };
+    let by = envelope("reporting-1", true, "");
+    let reply = tokio::task::block_in_place(|| h.lake.query_lake(request, &by)).unwrap();
+    let marks = reply.watermark.iter().flat_map(|mark| &mark.partitions);
+    let marked = marks.filter(|at| at.partition == COINBASE);
+    (
+        reply.prices.len(),
+        crate::hot::noted::peek().0,
+        marked.map(|at| at.sequence).sum(),
+    )
+}
+
+/// A query naming no time is a latest read: memory's where it holds the keys,
+/// marked at a reader where that member has applied to. One naming a time is
+/// the record's, and so is what is past the query's first page.
+fn a_query_of(coinbase: usize, kraken: usize, reads_only: bool) {
+    let writer = harness();
+    closes_now(&writer, "coinbase-1", "c", coinbase);
+    closes_now(&writer, "kraken-1", "k", kraken);
+    let (h, hot) = over_memory(&writer.store, reads_only);
+    queried(&h, 0);
+    hot.load_wanted();
+    h.clock.advance(1);
+    let rows = coinbase + kraken;
+    let one_page = rows <= 500;
+    // What the member has applied is ahead of the record here, to tell the two.
+    let at = if reads_only { 100 } else { coinbase as u64 };
+    assert_eq!(queried(&h, 0), (rows, one_page, at), "latest");
+    let named = h.clock.now_ns();
+    assert_eq!(
+        queried(&h, named),
+        (rows, false, coinbase as u64),
+        "at a time its caller named"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_writers_latest_query_is_memorys_and_one_naming_a_time_the_records() {
+    a_query_of(3, 1, false);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_readers_latest_query_is_memorys_and_one_naming_a_time_the_records() {
+    a_query_of(3, 1, true);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn past_a_querys_first_page_its_rows_are_the_records() {
+    a_query_of(300, 300, false);
+}

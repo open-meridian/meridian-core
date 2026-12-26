@@ -285,8 +285,12 @@ impl Lake {
         } as usize;
         let named = fields_named(kind, &request.fields)?;
         // The heads first, then the cut-off every read below is made at (M2
-        // section 5 rule 3), each marked at them.
-        let marks = self.marks_of_the_past(&reader, kind, request.sources.as_ref());
+        // section 5 rule 3), each marked at them. A query of the latest naming
+        // no time is a latest read, as a list read is: memory's to answer.
+        let latest = request.as_of_ns == 0
+            && request.subjects.iter().all(|subject| subject.role == 0)
+            && span_of(&request, kind, 0) == Ok(Span::Latest);
+        let marks = self.marks_before(&reader, kind, request.sources.as_ref(), !latest);
         let now = self.clock.now_ns();
         let as_of = if request.as_of_ns == 0 {
             now
@@ -294,6 +298,9 @@ impl Lake {
             request.as_of_ns
         };
         let span = span_of(&request, kind, now)?;
+        if latest {
+            crate::reader::cut_off_its_own(as_of);
+        }
 
         let mut rows: Vec<Observation> = Vec::new();
         let mut unanswered: BTreeMap<(String, String, String, i32), Unanswered> = BTreeMap::new();

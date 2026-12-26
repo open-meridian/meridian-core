@@ -4815,7 +4815,9 @@ impl Lake {
         };
         // The lake's own, its caller having named none: a latest read, which
         // the hot layer answers (contract v30, stage B); a later page's is past.
-        if request.as_of_ns == 0 && cursor.is_none() {
+        if cursor.is_some() {
+            crate::reader::cut_off_before();
+        } else if request.as_of_ns == 0 {
             crate::reader::cut_off_its_own(as_of);
         }
         let page = match request.page_size {
