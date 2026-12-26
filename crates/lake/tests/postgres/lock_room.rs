@@ -17,6 +17,8 @@ use meridian_lake::LockTables;
 mod named;
 #[path = "lock_room/runs.rs"]
 mod runs;
+#[path = "lock_room/waits.rs"]
+mod waits;
 
 /// The months of a dataset here, and the locks a read of them and a write
 /// beside them are counted at.

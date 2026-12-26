@@ -8140,8 +8140,9 @@ fn to_the_writer() -> String {
 }
 
 /// What a read handed to the writer leaves of its caller's deadline for its
-/// answer's way back from the writer through this member.
-const HANDED_BACK: Duration = Duration::from_millis(250);
+/// answer's way back from the writer through this member; and what a read
+/// made in runs leaves of it (`postgres/room.rs`).
+pub(crate) const HANDED_BACK: Duration = Duration::from_millis(250);
 
 impl Lake {
     /// A reader member's read of `topic` handed on, unchanged, to the writer

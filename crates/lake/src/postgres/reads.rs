@@ -7,8 +7,11 @@
 //! What a read in runs keeps: its rows' order, the runs being cut in the
 //! database's own order of the names; the heads it says it answers from,
 //! every dataset's read before its first run; its one cut-off, so a row
-//! stamped past it is in no run. A run is refused as the whole read is: once
-//! a row was handed on, always for the read to be asked again.
+//! stamped past it is in no run. Given none it has none, and those heads are
+//! its only bound: a row recorded between two runs may be in the later, past
+//! the heads the read says, and is never left out below them. A run is
+//! refused as the whole read is: once a row was handed on, always for the
+//! read to be asked again. Its waits are counted together ([`room::Waits`]).
 
 use super::*;
 use crate::gate::Place;
@@ -28,21 +31,18 @@ impl PostgresStore {
                 return self.read_run(query, None, at, each);
             }
         }
-        // The whole read's: every run's wait ends at it.
         let end = self.given_up_at();
         let Some(runs) = self.runs_to_read(&query.datasets, end)? else {
-            let at = self.conn_to_read_run(&query.datasets, end, false)?;
+            let at = self.conn_to_read_run(&query.datasets, end, None, false)?;
             return self.read_run(query, None, at, each);
         };
-        let heads = self.heads_before(&query.datasets, end)?;
+        let waits = room::Waits::of_this_read();
+        let heads = self.heads_before(&query.datasets, waits.end(end)?)?;
         let mut run = query.clone();
-        if run.as_of_ns == 0 {
-            // After the heads: no row at or below them is past it.
-            run.as_of_ns = meridian_changes::now_ns();
-        }
         let mut handed = false;
         for datasets in runs {
-            let at = self.conn_to_read_run(&datasets, end, handed)?;
+            let end = waits.end(self.given_up_at())?;
+            let at = self.conn_to_read_run(&datasets, end, Some(&waits), handed)?;
             run.datasets = datasets;
             self.read_run(&run, Some(&heads), at, &mut |row| {
                 handed = true;
