@@ -160,6 +160,35 @@ fn memory_past_its_limit_warns_and_connections_near_the_max_warn() {
     assert_eq!(judge_connections(95, 100).verdict, Verdict::Warning);
 }
 
+/// The migration's backfills lock every month the lake keeps, 16 locks a
+/// month, beside the 64 each connection is left (v32).
+#[test]
+fn a_lake_of_more_months_than_the_lock_table_holds_is_not_migrated() {
+    // (512 - 64) x 100 = 44,800 locks: 2,800 months.
+    assert_eq!(
+        judge_lake_months(Ok(2_800), 100, 512).verdict,
+        Verdict::Ready
+    );
+    let past = judge_lake_months(Ok(2_801), 100, 512);
+    assert_eq!(past.verdict, Verdict::Blocked);
+    for said in [
+        "2801 months",
+        "44816 locks",
+        "44800",
+        "max_locks_per_transaction to 513",
+    ] {
+        assert!(past.why.contains(said), "{said}: {}", past.why);
+    }
+    assert_eq!(
+        judge_lake_months(Ok(2_801), 100, 513).verdict,
+        Verdict::Ready
+    );
+    assert_eq!(judge_lake_months(Ok(0), 100, 64).verdict, Verdict::Ready);
+    let unread = judge_lake_months(Err("no answer".to_string()), 100, 512);
+    assert_eq!(unread.verdict, Verdict::Warning);
+    assert!(unread.why.contains("no answer"), "{}", unread.why);
+}
+
 /// Ruled 2026-11-08, built in contract v30's stage E: the brought ha
 /// database's memory is what this judge counts at the max_connections the
 /// chart derives with the lake's write-ahead writer counted, and since PO

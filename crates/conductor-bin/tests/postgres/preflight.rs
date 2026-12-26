@@ -144,6 +144,50 @@ fn the_memory_is_judged_by_the_connections_the_upgrade_allows() {
     assert!(memory.why.contains("(777 a transaction)"), "{memory:?}");
 }
 
+/// Counted in the lake's own database, against the lock table the upgrade
+/// gives the database this chart brings, and another's own.
+#[test]
+fn the_lakes_months_are_counted_before_the_migration_locks_them() {
+    let url = migrated("months");
+    let judged = |inputs: &Inputs| {
+        let found = run(inputs).into_iter();
+        let of: Vec<_> = found.filter(|f| f.check == "lake_months").collect();
+        assert_eq!(of.len(), 1, "{of:?}");
+        (of[0].verdict, of[0].why.clone())
+    };
+    let mut given = inputs(&url);
+    (given.max_connections, given.max_locks) = (Some(10), Some(67));
+    assert_eq!(judged(&given).0, Verdict::Ready, "no month yet");
+    let mut raw = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    raw.execute("SELECT lake_make_range('room')", &[]).unwrap();
+    for month in ["2026-10", "2026-11"] {
+        raw.execute("SELECT lake_make_month('room', $1)", &[&month])
+            .unwrap();
+    }
+    let (verdict, why) = judged(&given);
+    assert_eq!(verdict, Verdict::Blocked, "{why}");
+    assert!(why.contains("2 months"), "{why}");
+    given.max_locks = Some(68);
+    assert_eq!(judged(&given).0, Verdict::Ready);
+    // Another's own: what the chart gives its own database says nothing.
+    given.max_locks = Some(64);
+    assert_eq!(judged(&given).0, Verdict::Blocked);
+    given.brought_host = None;
+    let of: i64 = raw
+        .query_one(
+            "SELECT setting::bigint FROM pg_settings WHERE name = 'max_locks_per_transaction'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    let own = if of > 64 {
+        Verdict::Ready
+    } else {
+        Verdict::Blocked
+    };
+    assert_eq!(judged(&given).0, own);
+}
+
 #[test]
 fn a_store_newer_than_the_release_blocks_the_upgrade() {
     let url = migrated("newer");

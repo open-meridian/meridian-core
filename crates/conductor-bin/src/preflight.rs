@@ -333,6 +333,80 @@ pub fn judge_memory(
     }
 }
 
+/// The locks a statement that writes takes on a month's table of the lake:
+/// the table's, its indexes', and its TOAST table's.
+const LOCKS_A_MONTH: u64 = 16;
+
+/// What each connection's other statements are left of the lock table:
+/// `max_locks_per_transaction` as Postgres ships it.
+const LOCKS_A_CONNECTION: u64 = 64;
+
+/// The lake's `months`, every one of which the migration's backfills lock in
+/// one statement, against what the server's lock table is sure to hold
+/// beside what each connection is left: past it the migration would be
+/// refused part of the way, or another session would.
+pub fn judge_lake_months(
+    months: Result<u64, String>,
+    max_connections: u64,
+    max_locks: u64,
+) -> Finding {
+    let months = match months {
+        Ok(months) => months,
+        Err(failed) => {
+            return finding(
+                "lake_months",
+                Verdict::Warning,
+                format!(
+                    "the lake's months could not be counted ({failed}): the migration locks each \
+                     at once, and is refused where the database's lock table has no room for them"
+                ),
+            )
+        }
+    };
+    let needed = months * LOCKS_A_MONTH;
+    let room = max_locks.saturating_sub(LOCKS_A_CONNECTION) * max_connections;
+    let why = format!(
+        "the migration locks the lake's {months} months at once, {needed} locks; the database's \
+         lock table has room for {room} beside its {max_connections} connections' own"
+    );
+    if needed <= room {
+        return finding("lake_months", Verdict::Ready, why);
+    }
+    let raised = LOCKS_A_CONNECTION + needed.div_ceil(max_connections.max(1));
+    finding(
+        "lake_months",
+        Verdict::Blocked,
+        format!(
+            "{why}. Raise max_locks_per_transaction to {raised} or more \
+             (database.brought.maxLocksPerTransaction where the chart brings the database; \
+             another's is started again for it), then upgrade again."
+        ),
+    )
+}
+
+/// The lake's months in `client`'s database, judged by the figures its server
+/// will migrate under: `given`, the chart's own, or as the server says.
+fn lake_months_at(client: &mut postgres::Client, given: (Option<u64>, Option<u64>)) -> Finding {
+    let connections = given.0.or_else(|| setting_bytes(client, "max_connections"));
+    let locks = given
+        .1
+        .or_else(|| setting_bytes(client, "max_locks_per_transaction"));
+    let (Some(connections), Some(locks)) = (connections, locks) else {
+        let unread = "the lock table's settings were not read";
+        return judge_lake_months(Err(unread.to_string()), 0, 0);
+    };
+    let months = client
+        .query_one(
+            "SELECT count(*) FROM pg_inherits m
+               JOIN pg_inherits r ON r.inhrelid = m.inhparent
+              WHERE r.inhparent = to_regclass('lake_row')",
+            &[],
+        )
+        .map(|row| row.get::<_, i64>(0).max(0) as u64)
+        .map_err(|failed| failed.to_string());
+    judge_lake_months(months, connections, locks)
+}
+
 /// Each component's own login (the resilience spec's section 10a), tried
 /// with the serving role's password and asked its membership, as each
 /// component tries its own: one that does not serve, `missing`, is named
@@ -1153,6 +1227,14 @@ pub fn run(inputs: &Inputs) -> Vec<Finding> {
                     "the database's memory settings could not be read",
                 )),
             }
+        }
+        if *store == "lake" {
+            let brought = url.parse().is_ok_and(|at| inputs.brings(&at));
+            let given = match brought {
+                true => (inputs.max_connections, inputs.max_locks),
+                false => (None, None),
+            };
+            findings.push(lake_months_at(&mut client, given));
         }
         if let Some((table, migrations)) = migrations_of(store) {
             match applied(&mut client, table) {
