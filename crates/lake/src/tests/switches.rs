@@ -362,7 +362,7 @@ async fn a_plugin_reads_the_priorities_its_entitlements_allow() {
 }
 
 /// Closes of BTC now, all of one source, each of a venue of its own.
-fn closes_now(h: &Harness, instance: &str, round: &str, venues: usize) {
+pub(super) fn closes_now(h: &Harness, instance: &str, round: &str, venues: usize) {
     let rows = (0..venues).map(|i| {
         let mut price = close(instance, &format!("{round}-{i}"), BTC, "", "61000");
         let meta = price.meta.as_mut().unwrap();

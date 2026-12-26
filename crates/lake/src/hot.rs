@@ -28,9 +28,10 @@
 //! that a committed row evicts is queued for the loader, so the next read of
 //! it is not the record's.
 //!
-//! **Same answer.** Only a read of the latest now (no `as_of_ns`, no valid
-//! time, no published-time cut, not every version) or a listing as of now is
-//! answered from memory, and only when every key it names is held; any
+//! **Same answer.** Only a read of the latest now (no `as_of_ns` but the
+//! lake's own cut-off, none a cursor carried, no valid time, no
+//! published-time cut, not every version) or a listing as of now is answered
+//! from memory, and only when every key it names is held; any
 //! other read, and a read naming a key not yet held, goes to the record --
 //! never partly from memory (DAM requirement 10).
 //!
@@ -358,10 +359,13 @@ fn pruned(rows: Vec<Observation>) -> Vec<Observation> {
 }
 
 /// Whether a read is one memory may answer: the latest in force at the
-/// latest valid time, as recorded by now or by a cut-off at or after every
-/// row each key held reflects (checked key by key).
+/// latest valid time, as recorded by now or by the lake's own cut-off
+/// ([`crate::reader::cut_off_its_own`]). A time its caller names, and a later
+/// page's, is the record's: memory holds what a key answers now, and an
+/// assessment, a rate, an amendment or a removal since is no row of it.
 pub(crate) fn answers_latest(query: &Query) -> bool {
     query.latest_only
+        && crate::reader::latest_cut(query.as_of_ns)
         && matches!(query.when, When::Latest { at_ns: 0 })
         && query.published_as_of_ns == 0
         && !crate::store::every_version(query)

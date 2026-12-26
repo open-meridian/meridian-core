@@ -4814,8 +4814,8 @@ impl Lake {
             ),
         };
         // The lake's own, its caller having named none: a latest read, which
-        // a reader answers from its hot layer (contract v30, stage B).
-        if request.as_of_ns == 0 {
+        // the hot layer answers (contract v30, stage B); a later page's is past.
+        if request.as_of_ns == 0 && cursor.is_none() {
             crate::reader::cut_off_its_own(as_of);
         }
         let page = match request.page_size {
@@ -4933,9 +4933,8 @@ impl Lake {
                     // core#67's hold is the record's (step 3b; ruling 1062's
                     // carried item 3): an answer made wholly from the hot
                     // layer -- the latest, a listing -- is not held for its
-                    // next pages, each of which memory answers again at the
-                    // cursor's cut-off where nothing it holds has moved
-                    // since, and the record where something has.
+                    // next pages: the first of them is the record's, at the
+                    // cursor's cut-off, and is held for those after it.
                     from_memory = crate::hot::noted::peek().0;
                     fresh = true;
                     let built = Arc::new(built);

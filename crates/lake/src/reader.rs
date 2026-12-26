@@ -84,16 +84,17 @@ pub(crate) fn marks_the_past() -> bool {
 }
 
 /// The lake cut the read this thread answers off at `as_of_ns`, its own now,
-/// its caller having named no `as_of_ns`: a latest read, which a reader
-/// answers from its hot layer (contract v30, stage B; spec section 5,
-/// "latest and by-ID reads from its hot layer").
+/// its caller having named no `as_of_ns`: a latest read, which the hot layer
+/// answers (contract v30, stage B; spec section 5, "latest and by-ID reads
+/// from its hot layer"). Never a later page's, whose cut-off is its first's
+/// and so is past.
 pub fn cut_off_its_own(as_of_ns: i64) {
     OWN_CUT_OFF.with(|held| held.set(Some(as_of_ns)));
 }
 
 /// Whether a read cut off at `as_of_ns` reads the latest: no cut-off, or the
 /// lake's own; a caller's is the record's past.
-fn latest_cut(as_of_ns: i64) -> bool {
+pub(crate) fn latest_cut(as_of_ns: i64) -> bool {
     as_of_ns == 0 || OWN_CUT_OFF.with(Cell::get) == Some(as_of_ns)
 }
 
@@ -269,13 +270,6 @@ fn reached(heads: &BTreeMap<String, u64>) -> bool {
     behind(&asked, &heads).is_empty()
 }
 
-/// Whether a read is of now -- the latest in force, recorded by now or by the
-/// lake's own cut-off -- which the hot layer answers; any other, as of a time
-/// its caller named included, is the record's past.
-fn of_now(query: &Query) -> bool {
-    answers_latest(query) && latest_cut(query.as_of_ns)
-}
-
 /// A record read answered by the read replica, its watermark stamped from
 /// the snapshot it answered from (contract v30, stage C; the resilience
 /// spec's section 5): the head rows read in the same repeatable-read
@@ -348,7 +342,7 @@ impl Store for ReaderStore {
     }
 
     fn read(&self, query: &Query) -> Result<Vec<Observation>> {
-        if of_now(query) {
+        if answers_latest(query) {
             self.now().read(query)
         } else {
             self.past(|store| store.read(query))
@@ -360,7 +354,7 @@ impl Store for ReaderStore {
         query: &Query,
         each: &mut dyn FnMut(Observation) -> Result<()>,
     ) -> Result<()> {
-        if of_now(query) {
+        if answers_latest(query) {
             self.now().read_each(query, each)
         } else {
             self.past_each(each, |store, each| store.read_each(query, each))
