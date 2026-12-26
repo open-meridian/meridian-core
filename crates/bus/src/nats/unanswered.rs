@@ -8,6 +8,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tokio::sync::watch;
 
@@ -80,6 +81,31 @@ impl Drop for Delivered {
             open.numbers.remove(&self.number);
         }
         self.among.answered.send_replace(());
+    }
+}
+
+impl super::NatsBackend {
+    /// What [`crate::Backend::answered`] answers. First every subscription told to
+    /// leave has ended, so what this client had received is counted; then
+    /// the broker has answered past the leaving, a message of this client's
+    /// own heard back, so it delivers no more to them; then what was
+    /// delivered until now is answered.
+    pub(super) async fn answers_given(&self, at_most: Duration) -> usize {
+        let until = meridian_clock::moment() + at_most;
+        let left = async {
+            self.owned.all_left().await;
+            let inbox = self.client.new_inbox();
+            let mut back = self.client.subscribe(inbox.clone()).await.ok()?;
+            self.client.publish(inbox, Vec::new().into()).await.ok()?;
+            self.client.flush().await.ok()?;
+            futures_util::StreamExt::next(&mut back).await.map(|_| ())
+        };
+        if !matches!(meridian_clock::by(until, left).await, Ok(Some(()))) {
+            tracing::warn!("the broker did not say it had this member's leaving of its topics");
+        }
+        let mark = self.unanswered.so_far();
+        let _ = meridian_clock::by(until, self.unanswered.all_before(mark)).await;
+        self.unanswered.before(mark)
     }
 }
 
