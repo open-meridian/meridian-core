@@ -9,7 +9,7 @@
 //! The asker is the tests' credential.
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -99,13 +99,13 @@ async fn each_member_of_the_lake_answers_its_own_owner_values_and_no_others() {
 /// A topic no component serves, so the store above does not answer it.
 const WRITE: &str = "platform.stopping-test.command.record";
 
-/// A writer of group 1 in `component`, counting what it is asked and
-/// keeping the name of each write it takes; its fence stopped, it refuses
+/// A writer of group 1 in `component`, keeping the name of each write its
+/// handler had and of each it takes; its fence stopped, it refuses
 /// as a store whose fence stopped does.
 struct Writer {
     bus: Arc<Bus>,
     stopped: Arc<AtomicBool>,
-    asked: Arc<AtomicUsize>,
+    had: Arc<Mutex<Vec<String>>>,
     took: Arc<Mutex<Vec<String>>>,
 }
 
@@ -125,20 +125,21 @@ async fn writer_taking(each: Duration) -> Writer {
             meridian_member::clock(),
         )),
         stopped: Arc::default(),
-        asked: Arc::default(),
+        had: Arc::default(),
         took: Arc::default(),
     };
     let internal = "platform.stopping-test.internal.command";
     writer
         .bus
         .hand_writes_on(internal, 1, |topic| topic == WRITE);
-    let (stopped, asked, took) = (
+    let (stopped, had, took) = (
         Arc::clone(&writer.stopped),
-        Arc::clone(&writer.asked),
+        Arc::clone(&writer.had),
         Arc::clone(&writer.took),
     );
     writer.bus.serve(WRITE, move |envelope| {
-        asked.fetch_add(1, Ordering::SeqCst);
+        let named = String::from_utf8(envelope.payload).unwrap();
+        had.lock().unwrap().push(named.clone());
         if !each.is_zero() {
             std::thread::sleep(each);
         }
@@ -146,7 +147,6 @@ async fn writer_taking(each: Duration) -> Writer {
             let fenced = meridian_changes::Fenced::epochs(meridian_changes::Fenced::STOPPED, 5);
             return Err(fenced.on_the_bus());
         }
-        let named = String::from_utf8(envelope.payload).unwrap();
         took.lock().unwrap().push(named);
         Ok(("ok".to_string(), Vec::new()))
     });
@@ -173,7 +173,7 @@ async fn a_write_in_its_handler_as_the_writer_stops_is_taken_and_its_caller_told
     let asker = asker().await;
     let asked = tokio::spawn(async move { write(&asker, 0).await });
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(old.asked.load(Ordering::SeqCst), 1, "in its handler");
+    assert_eq!(old.had.lock().unwrap().len(), 1, "in its handler");
     old.stop().await;
     assert_eq!(
         *old.took.lock().unwrap(),
@@ -181,6 +181,90 @@ async fn a_write_in_its_handler_as_the_writer_stops_is_taken_and_its_caller_told
         "taken before its fence"
     );
     asked.await.unwrap().expect("its caller is answered");
+}
+
+/// F5: writes sent all through a stop, its replacement beside it. None is
+/// refused as fenced, and each a handler had is answered; what the client
+/// dropped as the writer left ([`Through::before`]) is said, not judged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_write_sent_through_a_stop_is_refused_and_each_a_handler_had_is_answered() {
+    let through = writes_through_a_stop().await;
+    println!("unanswered, by when each was sent: {through:?}");
+    let silent: Vec<_> = (through.before.iter().map(|(at, _, had)| (at, had)))
+        .chain(through.after.iter().map(|(at, had)| (at, had)))
+        .filter_map(|(at, had)| had.then_some(at))
+        .collect();
+    assert!(
+        silent.is_empty(),
+        "had by a handler, unanswered: {silent:?}"
+    );
+}
+
+/// F5 whole: nor is any sent before the leaving unanswered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "the v33 interim at the bus's leave (crates/bus/src/nats.rs): the client drops what the broker sends it as it leaves; run it to see the gap ended"]
+async fn no_write_sent_through_a_stop_is_refused_and_none_sent_before_it_is_unanswered() {
+    let through = writes_through_a_stop().await;
+    println!("sent as it left, unanswered: {:?}", through.after);
+    let before = through.before;
+    assert!(before.is_empty(), "sent before it left: {before:?}");
+}
+
+/// The writes no answer came to, each with whether a handler had it.
+#[derive(Debug)]
+struct Through {
+    /// Sent before the writer was told to stop, and by how long.
+    before: Vec<(usize, Duration, bool)>,
+    after: Vec<(usize, bool)>,
+}
+
+/// Writes sent to two writers of a group, one told to stop meanwhile. A
+/// refusal fails, as does one the stopped writer had after its drain.
+async fn writes_through_a_stop() -> Through {
+    let each = Duration::from_millis(10);
+    let (old, new) = (writer_taking(each).await, writer_taking(each).await);
+    let asker = Arc::new(asker().await);
+    let sending = tokio::spawn(async move {
+        let mut asks = tokio::task::JoinSet::new();
+        for at in 0..600 {
+            let asker = Arc::clone(&asker);
+            asks.spawn(async move {
+                let sent = std::time::Instant::now();
+                (at, sent, write(&asker, at).await)
+            });
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        asks.join_all().await
+    });
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let left = std::time::Instant::now();
+    old.stop().await;
+    let had = |writer: &Writer| writer.had.lock().unwrap().clone();
+    let old_had = had(&old);
+    let mut silent = Vec::new();
+    for (at, sent, answer) in sending.await.unwrap() {
+        match answer {
+            Ok(_) => {}
+            Err(BusError::Timeout { .. }) => silent.push((at, sent)),
+            Err(other) => panic!("write {at}: {other:?}"),
+        }
+    }
+    assert_eq!(had(&old), old_had, "had after its drain");
+    assert!(
+        !old_had.is_empty() && !had(&new).is_empty(),
+        "both had some"
+    );
+    let handled = [old_had, had(&new)].concat();
+    let handled = |at: usize| handled.contains(&format!("{at:04}"));
+    let (before, after): (Vec<_>, Vec<_>) = silent.into_iter().partition(|(_, sent)| *sent < left);
+    Through {
+        before: (before.into_iter())
+            .map(|(at, sent)| (at, left - sent, handled(at)))
+            .collect(),
+        after: (after.into_iter())
+            .map(|(at, _)| (at, handled(at)))
+            .collect(),
+    }
 }
 
 /// Review b2-part2b F4: a writer told to stop with its replacement beside
@@ -218,12 +302,12 @@ async fn writes_addressed_to_a_stopping_writers_group_are_its_replacements_and_n
     let old_took = old.took.lock().unwrap().len();
     held(&old.bus).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
-    let old_asked = old.asked.load(Ordering::SeqCst);
+    let old_asked = old.had.lock().unwrap().len();
     through.await.unwrap();
     ask(4100, 100).await;
 
     assert_eq!(
-        old.asked.load(Ordering::SeqCst),
+        old.had.lock().unwrap().len(),
         old_asked,
         "asked of the writer that had left"
     );
