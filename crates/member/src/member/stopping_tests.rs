@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use meridian_bus::{Backend, Bus, MemoryBackend};
 
-use crate::member::Holding;
+use crate::member::{Holding, ServingOn};
 
 const WRITE: &str = "platform.book.command.record-order";
 
@@ -144,4 +144,118 @@ async fn a_writer_that_served_on_leaves_its_owner_values_before_its_lease_is_giv
     let (before, said) = served_on(false).await;
     assert_eq!(before, Vec::<String>::new());
     assert_eq!(said, vec!["left g1, `any` served", "left r1, `any` served"]);
+}
+
+/// A Lease whose holder letting it go is told, in order with the rest.
+#[derive(Clone)]
+struct Lets {
+    told: Arc<Told>,
+    held: Arc<Mutex<Option<crate::lease::Record>>>,
+}
+
+impl crate::lease::Leases for Lets {
+    async fn get(&self, _: &str) -> Result<Option<crate::lease::Record>, String> {
+        Ok(self.held.lock().unwrap().clone())
+    }
+    async fn create(
+        &self,
+        _: &str,
+        record: &crate::lease::Record,
+    ) -> Result<crate::lease::Wrote, String> {
+        *self.held.lock().unwrap() = Some(record.clone());
+        Ok(crate::lease::Wrote::Done("1".into()))
+    }
+    async fn update(
+        &self,
+        _: &str,
+        record: &crate::lease::Record,
+    ) -> Result<crate::lease::Wrote, String> {
+        if record.holder.is_empty() {
+            self.told.say("lease let go");
+        }
+        *self.held.lock().unwrap() = Some(record.clone());
+        Ok(crate::lease::Wrote::Done("2".into()))
+    }
+}
+
+/// A leased writer answering group 1's owner values, not told to stop.
+async fn a_leased_writer() -> (
+    Arc<Told>,
+    Lets,
+    Arc<tokio::sync::Mutex<crate::lease::Elector<Lets>>>,
+    ServingOn,
+) {
+    let (told, bus) = a_writer();
+    let api = Lets {
+        told: Arc::clone(&told),
+        held: Arc::default(),
+    };
+    let mut elector = crate::lease::Elector::new(
+        api.clone(),
+        crate::lease::Settings {
+            name: "release-test".into(),
+            holder: "bor-a".into(),
+            renew: Duration::from_secs(2),
+            duration: Duration::from_secs(6),
+        },
+    );
+    let at = std::time::Instant::now();
+    assert_eq!(
+        elector.look(at, super::super::now_ns()).await,
+        Ok(crate::lease::Standing::Held)
+    );
+    let serving_on = Holding::sole_of("bor").on(&bus).serving_on;
+    (
+        told,
+        api,
+        Arc::new(tokio::sync::Mutex::new(elector)),
+        serving_on,
+    )
+}
+
+const LEFT: [&str; 2] = ["left g1, `any` served", "left r1, `any` served"];
+const LET_GO: &str = "lease let go, `any` served";
+
+/// Review B, F3: fenced while it is not serving on, it is in its owner's
+/// queue group no longer once its Lease can be taken. Its other tasks'
+/// step-downs after it leave nothing twice.
+#[tokio::test(start_paused = true)]
+async fn a_writer_fenced_while_it_is_not_serving_on_leaves_its_owner_values_first() {
+    let (told, _, elector, serving_on) = a_leased_writer().await;
+    super::super::fenced_stepping_down(&serving_on, Some(&elector), "bor").await;
+    assert_eq!(told.said(), [&LEFT[..], &[LET_GO]].concat());
+    let stepping = super::super::SteppingDown {
+        elector: Some(elector),
+        component: "bor",
+        serving_on,
+    };
+    stepping.before_stepping_down().await;
+    assert_eq!(told.said(), [&LEFT[..], &[LET_GO]].concat());
+}
+
+/// No fence: a task of its own that failed, a step-down all the same.
+#[tokio::test(start_paused = true)]
+async fn a_writer_stepping_down_of_itself_leaves_its_owner_values_first() {
+    let (told, _, elector, serving_on) = a_leased_writer().await;
+    let stepping = super::super::SteppingDown {
+        elector: Some(elector),
+        component: "bor",
+        serving_on,
+    };
+    stepping.before_stepping_down().await;
+    assert_eq!(told.said(), [&LEFT[..], &[LET_GO]].concat());
+}
+
+/// Its Lease another's already: none to let go, and its owner values left
+/// before it ends.
+#[tokio::test(start_paused = true)]
+async fn a_writer_whose_lease_is_anothers_leaves_its_owner_values_before_it_ends() {
+    let (told, api, elector, serving_on) = a_leased_writer().await;
+    if let Some(record) = api.held.lock().unwrap().as_mut() {
+        record.holder = "bor-b".into();
+    }
+    let ending = Arc::clone(&told);
+    let down = move |_, _: &str| ending.say("ended");
+    super::super::renew_while_writing(elector, "bor", serving_on, down).await;
+    assert_eq!(told.said(), [&LEFT[..], &["ended, `any` served"]].concat());
 }

@@ -24,12 +24,13 @@ use crate::service::{Identity, Sidecar};
 
 const PROPOSE: &str = "platform.book.command.propose-lifecycle-events";
 
-/// What a member does with a request of one account's: its refusal, or its
-/// silence once the account's events are recorded.
+/// What a member does with a request of one account's: its refusal, or, once
+/// the account's events are recorded, its silence or these bytes at once.
 #[derive(Clone)]
 enum Ends {
     Refused(String),
     RecordedAndGone,
+    RecordedAndAnswers(Vec<u8>),
 }
 
 #[derive(Default)]
@@ -79,7 +80,9 @@ async fn served(scope: &[String], wait: Duration) -> (Sidecar, Arc<Mutex<Book>>)
             book.ends.get(&account).cloned()
         };
         // Long enough that the requests asked at once overlap.
-        meridian_clock::wait_on_own_thread(Duration::from_millis(5));
+        if !matches!(ends, Some(Ends::RecordedAndAnswers(_))) {
+            meridian_clock::wait_on_own_thread(Duration::from_millis(5));
+        }
         let mut book = member.lock().unwrap();
         book.now -= 1;
         if let Some(Ends::Refused(detail)) = ends {
@@ -88,11 +91,13 @@ async fn served(scope: &[String], wait: Duration) -> (Sidecar, Arc<Mutex<Book>>)
         let kept = (account, request.idempotency_key);
         let events = book.recorded.entry(kept).or_insert(request.events).clone();
         drop(book);
-        if ends.is_some() {
-            meridian_clock::wait_on_own_thread(wait + Duration::from_millis(300));
+        let named = "meridian.v1.ProposeLifecycleEventsReply";
+        match ends {
+            Some(Ends::RecordedAndAnswers(reply)) => return Ok((named.into(), reply)),
+            Some(_) => meridian_clock::wait_on_own_thread(wait + Duration::from_millis(300)),
+            None => {}
         }
         let reply = ProposeLifecycleEventsReply { events };
-        let named = "meridian.v1.ProposeLifecycleEventsReply";
         Ok((named.into(), reply.encode_to_vec()))
     });
     let identity = Identity::new("servicing-1", vec!["servicing".into()]);
@@ -258,6 +263,35 @@ async fn a_part_not_answered_makes_the_call_not_known_and_the_same_key_completes
         book.lock().unwrap().ends.clear();
         assert_eq!(propose(&sidecar, &CALL).await.unwrap(), owned(&CALL));
         let once = owned(&[("A", "i-1"), ("B", "i-0"), ("B", "i-2")]);
+        assert_eq!(recorded(&book), once);
+    }
+}
+
+/// A part recorded whose reply can't be read, or has fewer events than were
+/// sent, makes the call not known, once the other part's answer is in. The
+/// same key again is answered as recorded, once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_not_read_or_short_makes_the_call_not_known_and_the_same_key_completes_it() {
+    let (sidecar, book) = served(&scope(&["A", "B"]), FIVE_S).await;
+    let short = ProposeLifecycleEventsReply::default().encode_to_vec();
+    for reply in [vec![0xff], short] {
+        {
+            let mut book = book.lock().unwrap();
+            book.recorded.clear();
+            book.ends
+                .insert("A".into(), Ends::RecordedAndAnswers(reply));
+        }
+        let ended = propose(&sidecar, &CALL).await.unwrap_err();
+        let once = owned(&[("A", "i-1"), ("B", "i-0"), ("B", "i-2")]);
+        assert_eq!(recorded(&book), once, "the other part waited for: {ended}");
+        assert_eq!(ended.code(), Code::Unknown, "{ended}");
+        let said = ended.metadata().get_bin(super::super::REFUSAL_METADATA);
+        let said = said.unwrap().to_bytes().unwrap();
+        let said = meridian_pb::v1::Refusal::decode(said).unwrap();
+        assert_eq!(said.reason(), RefusalReason::OutcomeNotKnown);
+
+        book.lock().unwrap().ends.clear();
+        assert_eq!(propose(&sidecar, &CALL).await.unwrap(), owned(&CALL));
         assert_eq!(recorded(&book), once);
     }
 }

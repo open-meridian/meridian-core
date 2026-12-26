@@ -144,7 +144,7 @@ pub(crate) async fn while_writing<L, D>(
             "the broker refuses this writer's change log on the connection it made again too: \
              giving its lease up, for a member the broker does not refuse"
         );
-        let_go_stepping_down(&elector, component).await;
+        let_go_stepping_down(&serving_on, &elector, component).await;
         if stopping() {
             return;
         }

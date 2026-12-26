@@ -86,10 +86,8 @@ pub(crate) struct Pass {
 impl Pass {
     /// Whether the lake is asked no more in this pass: nobody serves it, or
     /// two asks in a row timed out. One alone may be one instrument's read,
-    /// always slow, and keeps no other from being looked at. Two instruments
-    /// next to each other whose reads are both always slow end every pass
-    /// there, and those after them are not looked at: each pass's warnings
-    /// name the two.
+    /// always slow, and keeps no other from being looked at. Two next to each
+    /// other end the pass there, and the next starts past them.
     pub(crate) fn ended(&self) -> bool {
         self.ended
     }
@@ -110,7 +108,7 @@ impl Pass {
             Ok(rows) => Some(rows),
             Err(why) => {
                 let then = if self.ended {
-                    "; this pass ends, and the next starts again"
+                    "; this pass ends, and the next starts past it"
                 } else {
                     ""
                 };

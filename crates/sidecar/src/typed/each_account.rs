@@ -15,7 +15,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use meridian_bus::{Bus, BusError, Stamp};
-use meridian_domain::v1::{ProposeLifecycleEventsReply, ProposeLifecycleEventsRequest};
+use meridian_domain::v1::{
+    LifecycleEvent, ProposeLifecycleEventsReply, ProposeLifecycleEventsRequest,
+};
 use meridian_pb::bounds::PROPOSE_LIFECYCLE_EVENTS_REQUEST_EVENTS_COUNT as EVENTS;
 use meridian_pb::v1::RefusalReason;
 use prost::Message;
@@ -152,14 +154,14 @@ async fn each(
         let Some(done) = asking.join_next().await else {
             break;
         };
-        let (n, positions, asked) =
-            done.map_err(|failed| Status::internal(format!("a part of the call: {failed}")))?;
-        match asked {
-            Ok((_, reply)) => {
-                let reply = ProposeLifecycleEventsReply::decode(&reply[..])
-                    .map_err(|failed| Status::internal(failed.to_string()))?;
-                answered.extend(positions.into_iter().zip(reply.events));
-            }
+        // A part whose asking broke off names no place in the call, so
+        // another not known answers before it.
+        let (n, positions, asked) = done.unwrap_or_else(|failed| {
+            let failed = not_known(topic, &format!("a part of the call ended early: {failed}"));
+            (usize::MAX, Vec::new(), Err(failed))
+        });
+        match asked.and_then(|(_, reply)| events_of(topic, &reply, positions.len())) {
+            Ok(events) => answered.extend(positions.into_iter().zip(events)),
             Err(failed) => {
                 let failed = in_the_calls_positions(failed, &positions);
                 ended.push((Ended::of(&failed), n, refused(failed)));
@@ -172,6 +174,29 @@ async fn each(
     answered.sort_by_key(|(position, _)| *position);
     let events = answered.into_iter().map(|(_, event)| event).collect();
     Ok(ProposeLifecycleEventsReply { events }.encode_to_vec())
+}
+
+/// The events a part's reply answers, one for each of the `sent`. A reply
+/// that can't be read, or answers another number, doesn't say what was
+/// recorded: the part's outcome is not known.
+fn events_of(topic: &str, reply: &[u8], sent: usize) -> Result<Vec<LifecycleEvent>, BusError> {
+    let events = ProposeLifecycleEventsReply::decode(reply)
+        .map_err(|failed| not_known(topic, &format!("a reply that can't be read: {failed}")))?
+        .events;
+    if events.len() != sent {
+        let words = format!("a reply of {} events for the {sent} sent", events.len());
+        return Err(not_known(topic, &words));
+    }
+    Ok(events)
+}
+
+/// A part that may have been recorded, and `why` that isn't known.
+fn not_known(topic: &str, why: &str) -> BusError {
+    let words = format!("{why}: whether its events were recorded is not known");
+    BusError::HandlerFailed {
+        topic: topic.to_string(),
+        detail: meridian_bus::refusal(RefusalReason::OutcomeNotKnown as i32, words),
+    }
 }
 
 /// How a part ended that was not answered, the one that answers the call

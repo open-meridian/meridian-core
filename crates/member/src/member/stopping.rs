@@ -4,7 +4,11 @@
 //! delivered already is answered by the tokens it holds. Then its fence.
 //! `any` is passed on, or refused, last.
 
+use std::sync::Arc;
+
 use meridian_bus::{read_after, Bus};
+
+use super::{Holding, ServingOn};
 
 /// A writer no lease fences, told to stop: it commits nothing more
 /// (`stop_committing`, every database's), and every write it receives is
@@ -25,6 +29,26 @@ pub(super) fn stop_fenced(bus: &Bus, stop_committing: impl FnOnce()) {
     bus.leave_owners();
     bus.refuse_from_here();
     stop_committing();
+}
+
+impl Holding {
+    /// This hold, its owner values answered on `bus`.
+    pub(super) fn on(self, bus: &Arc<Bus>) -> Self {
+        let _ = self.serving_on.0.bus.set(Arc::clone(bus));
+        self
+    }
+}
+
+impl ServingOn {
+    /// A writer stepping down, whatever ended it: its owner values left
+    /// before its Lease is let go, so a request addressed to its writer
+    /// group is never shared between it and its replacement (M5 5.5). Left
+    /// already, nothing.
+    pub(super) fn leave_owners(&self) {
+        if let Some(bus) = self.0.bus.get() {
+            bus.leave_owners();
+        }
+    }
 }
 
 #[cfg(test)]
