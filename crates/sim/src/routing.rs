@@ -44,6 +44,11 @@
 //!   who published);
 //! - I2 `token-not-answered`: a member presents only a token the record
 //!   answered to it;
+//! - `held-past-bound` (rule 5's bound; DL 2026-12-11, P-7 (b)): no
+//!   held-copy answer one lease duration or more after the item's raise. A
+//!   member answers from memory only while its store confirmed its seat's
+//!   token inside that time, by a commit or a read of the seat's head; past
+//!   it, one head read confirms, or drops the seat's copies;
 //! - `held-after-drop`: no held-copy answer after any of rule 5's four drop
 //!   signals reached the member (a refused commit on its seat, the Lease
 //!   showing another holder, the feed showing the seat taken, a request
@@ -68,17 +73,15 @@
 //! token above the member's), "no responders", a woken member acting on a
 //! stale view, the deposed writer's window commits, each of the four drop
 //! signals, the lower-token row of 5.4, map gaps and lagging map reads, the
-//! hostile asker's refusals, and the known gap's answers by its cut-off
-//! route (its woken route on one directed seed, which none of the 32
-//! takes). A deposed writer that none of rule 5's signals has reached
+//! hostile asker's refusals, the head read past the bound and the drop it
+//! gives, and a deposed writer's answers from memory inside the bound by its
+//! cut-off route. A deposed writer that none of rule 5's signals has reached
 //! answers latest reads from memory, stamped with its old token, to callers
-//! whose `read_after` is not ahead of it, until a write, the feed, the Lease
-//! or a routed token tells it. It gets there idle at its database and cut
-//! off from the record and the Lease, or woken from a freeze and answering
-//! what was delivered to it before its first Lease or feed read (M2 6.3 and
-//! M5 5.5 as amended by the decision of 2026-12-08, the design text to
-//! follow). Its answers after the raise are counted by route (cut off,
-//! woken, other: a cut-off just ended, before its next feed read), not red.
+//! whose `read_after` is not ahead of it, until a signal tells it or the
+//! bound ends (M2 6.3). Those answers are counted by route (cut off, woken,
+//! other: a cut-off just ended, before its next feed read), and red at the
+//! bound. The woken route is empty: a freeze drawn outlasts the bound, which
+//! counts through it (one directed seed, which none of the 32 takes).
 //!
 //! Planted variants, each red on its own check:
 //! - `UncheckedOwn` (M5 8's first: skips the member's check, presents only
@@ -108,7 +111,9 @@
 //!   cut-off is implied by the view, and cannot fail in this model;
 //! - `StaleFold` (the new owner's copy is the one its compare-and-set saw,
 //!   with no read at the raise and no held-state check):
-//!   `fold-missing-commit`.
+//!   `fold-missing-commit`;
+//! - `PastBound` (a held copy answers from memory whatever the bound says):
+//!   `held-past-bound`, by the woken and the cut-off route.
 //!
 //! Left out, each with its home:
 //! - E1 to E5 in full, the lazy raise and more than one database: the
@@ -129,8 +134,10 @@
 //!   their askers only if the deadline has not passed (M5 5.5 A12 as
 //!   amended by the decision of 2026-12-08, the design text to follow). "No
 //!   responders" is re-asked at a fixed interval, not also on a map change.
-//! - The held copy's bound by the store's head (DL 2026-12-08, C): open for
-//!   v32; here the known gap stays open, and is counted.
+//! - A confirmation's reply delayed past a raise: a store access here is one
+//!   instant, so the window's start at the statement's send is the product's
+//!   own tests' (`meridian_changes::held`). One store database, so one bound
+//!   per seat.
 //!
 //! The parts: this file holds the world, the broker, the store and a
 //! member's handling of a request; `checks` every check; `hosts` the hosts,
@@ -184,9 +191,11 @@ pub enum Design {
     KeepsCopyRoutedAbove,
     /// Planted: the new owner folds from its compare-and-set, not its raise.
     StaleFold,
+    /// Planted: a held copy answers from memory whatever the bound says.
+    PastBound,
 }
 
-const DESIGNS: [Design; 17] = [
+const DESIGNS: [Design; 18] = [
     Design::Record,
     Design::UncheckedOwn,
     Design::BorrowedToken,
@@ -204,6 +213,7 @@ const DESIGNS: [Design; 17] = [
     Design::KeepsCopyOnLease,
     Design::KeepsCopyRoutedAbove,
     Design::StaleFold,
+    Design::PastBound,
 ];
 
 const MEMBERS: [&str; 3] = ["a0", "b0", "a1"];
@@ -214,6 +224,9 @@ const DEADLINE: Duration = Duration::from_millis(1_500);
 const REASK: Duration = Duration::from_millis(50);
 const SETTLED: Duration = Duration::from_millis(250);
 const RUN: Duration = Duration::from_secs(4);
+/// The held copy's bound, one lease duration (M2 5 rule 5): the longest a
+/// drawn Lease takes to lapse.
+const BOUND: Duration = Duration::from_millis(250);
 
 /// A watermark: the token, then the head's sequence (M2 5 rule 1).
 type Mark = (Token, u64);
@@ -330,6 +343,9 @@ struct Member {
     position: u64,
     /// Held copies (M2 5 rule 5), per item.
     held: BTreeMap<usize, Mark>,
+    /// When the store last confirmed its seat's token: a commit admitted, or
+    /// the seat's head read. It counts through a freeze.
+    confirmed: Duration,
     frozen: (Duration, Duration),
     /// Cut off from the control database: its feed, and its Lease.
     cut: (Duration, Duration),
@@ -379,6 +395,10 @@ struct World {
     /// Per item, per token, the highest sequence admitted under it.
     admitted: Vec<BTreeMap<Token, u64>>,
     let_go: BTreeMap<usize, (Token, usize, Token)>,
+    /// Each item's raises: the token, and when it was admitted.
+    raises: BTreeMap<usize, Vec<(Token, Duration)>>,
+    /// Each seat's head in the store: the epoch last raised there.
+    seat_heads: [u64; 2],
     rows: Vec<Row>,
     accesses: BTreeMap<(Key, &'static str), Access>,
     members: BTreeMap<&'static str, Member>,
@@ -758,14 +778,41 @@ impl World {
     /// check folds what the head admitted (M2 3.3).
     fn fold(&mut self, name: &'static str, item: usize, mark: Mark) {
         let stale = self.design == Design::StaleFold;
-        let held = &mut self.member(name).held;
-        match held.get_mut(&item) {
+        let member = self.member(name);
+        member.confirmed = now();
+        match member.held.get_mut(&item) {
             Some(copy) if stale => *copy = (mark.0, copy.1 + 1),
             _ => {
-                held.insert(item, mark);
+                member.held.insert(item, mark);
             }
         }
         self.dropped.remove(&(name, item));
+    }
+
+    /// The held copy's bound (M2 5 rule 5), the last step before an answer
+    /// from memory: the store confirmed the seat's token less than [`BOUND`]
+    /// ago, or one read of the seat's head does now. A higher head drops the
+    /// seat's copies, and the read goes to the record.
+    fn confirms(&mut self, name: &'static str) -> bool {
+        let member = &self.members[name];
+        if self.design == Design::PastBound || now() - member.confirmed < BOUND {
+            return true;
+        }
+        let Some(group) = member.group else {
+            return false;
+        };
+        let (woken, epoch) = (member.unread, member.view.seats[group].epoch);
+        self.count("head read past the bound");
+        if self.seat_heads[group] == epoch {
+            self.member(name).confirmed = now();
+            return true;
+        }
+        if woken {
+            self.count("dropped on the seat's head, woken");
+        }
+        let items: Vec<usize> = self.members[name].held.keys().copied().collect();
+        self.drop_held(name, &items, "dropped on the seat's head");
+        false
     }
 
     /// The let-go's answer names the target: the member's view of the item.
@@ -890,6 +937,7 @@ impl World {
             if held == Some(ask.routed)
                 && copy.0 == ask.routed
                 && (!behind || design == Design::HeldAhead)
+                && self.confirms(name)
             {
                 self.count("held answers");
                 return Some(Said::Served(copy));
