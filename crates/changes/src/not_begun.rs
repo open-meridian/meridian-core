@@ -139,6 +139,15 @@ pub struct Begun {
 }
 
 /// The items of `store` a reader has not begun.
+///
+/// Only an item the record names is left here, and a silent database never
+/// seeded holds no row of another: its migrate refuses a store from before
+/// the record, a store of several databases is written only with the record
+/// wired, and a writer there names a new dataset, or places a new account in
+/// a partition the record names, before its first row. A database a raise
+/// adds is so empty until it is seeded; and the store's databases are
+/// migrated in their order, so where database 0 was never seeded none is,
+/// and no reader starts beside it.
 pub struct NotBegun {
     store: &'static str,
     items: Mutex<BTreeMap<String, Waiting>>,
