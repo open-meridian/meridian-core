@@ -323,6 +323,60 @@ async fn a_ring_of_replacements_is_read_once_round() {
     }
 }
 
+/// W10.2 over a chain: the first dataset in order that holds a row of the
+/// record answers it, and one recorded under a replaced record is its row.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_range_read_is_answered_by_the_first_dataset_holding_a_replaced_records_row() {
+    let store = Arc::new(MemoryStore::new());
+    let h = begun(&store, &Listing::of(Vec::new()));
+    let row = |instance, subject| vec![close(instance, "k", subject, "2026-10-07", "3")];
+    record(&h, "coinbase-1", row("coinbase-1", LOCAL), "").unwrap();
+    record(&h, "kraken-1", row("kraken-1", AAPL), "").unwrap();
+    let range = |side_by_side| {
+        let asked = service::ReadRequest {
+            data_type: DataType::Price,
+            subjects: vec![SubjectRef {
+                entity_id: AAPL.into(),
+                ..Default::default()
+            }],
+            sources: Some(SourceChoice {
+                side_by_side,
+                ..Default::default()
+            }),
+            valid_from_ns: NOW - 30 * DAY,
+            valid_until_ns: NOW + DAY,
+            kinds: vec![],
+            interval_ns: 0,
+            at_ns: 0,
+            business_date: String::new(),
+            as_of_ns: 0,
+            page_size: 0,
+            cursor: String::new(),
+            after: None,
+            tenors: vec![],
+            published_as_of_ns: 0,
+            series_keys: vec![],
+            all_series: false,
+            dates: None,
+            window: Default::default(),
+            fields: vec![],
+        };
+        let by = envelope("reporting-1", true, "");
+        let answer = tokio::task::block_in_place(|| h.lake.read(asked, &by)).unwrap();
+        let rows = answer.rows.iter();
+        let rows = rows.map(|row| (row.dataset().to_string(), row.subject().to_string()));
+        rows.collect::<Vec<_>>()
+    };
+    let first = ("coinbase-1:daily".to_string(), LOCAL.to_string());
+    let second = ("kraken-1:daily".to_string(), AAPL.to_string());
+    let one = std::slice::from_ref;
+    became(&h, &["LCL-2", AAPL]);
+    assert_eq!(range(false), one(&second), "the first holds no row of it");
+    became(&h, &[LOCAL, "LCL-2"]);
+    assert_eq!(range(false), one(&first), "it does, two replacements away");
+    assert_eq!(range(true), [first, second], "side by side, both");
+}
+
 /// What `run` warns of on this thread, each its message and its fields.
 fn warned(run: impl FnOnce()) -> Vec<String> {
     #[derive(Clone, Default)]
