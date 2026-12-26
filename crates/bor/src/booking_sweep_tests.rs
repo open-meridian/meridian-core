@@ -24,16 +24,22 @@ async fn two_partitions() -> (Wired, String) {
 
 /// Ten bought in [`ACC`], booked four to `other`.
 async fn booked_to(w: &Wired, other: &str) -> Booking {
+    booked_among(w, &[(other, "4", "909.64"), (ACC, "6", "1364.46")]).await
+}
+
+/// Ten bought in [`ACC`], booked among `shares`: an account, its quantity and
+/// its amount.
+async fn booked_among(w: &Wired, shares: &[(&str, &str, &str)]) -> Booking {
     let (order, executions) = filled_in(w, ACC, "10", &["10"]).await;
-    let line = |account: &str, quantity: &str| AllocationLine {
-        account_id: account.into(),
+    let line = |(account, quantity, _): &(&str, &str, &str)| AllocationLine {
+        account_id: account.to_string(),
         quantity: d(quantity),
         ..Default::default()
     };
     let instruction = SetAllocationInstructionRequest {
         order_id: order.order_id.clone(),
         allocation_instruction: Some(AllocationInstruction {
-            lines: vec![line(other, "4"), line(ACC, "6")],
+            lines: shares.iter().map(line).collect(),
         }),
         reason: "the client's split".into(),
         idempotency_key: String::new(),
@@ -47,13 +53,18 @@ async fn booked_to(w: &Wired, other: &str) -> Booking {
     )
     .await
     .unwrap();
-    let allocations = vec![
-        allocation(other, "4", "909.64"),
-        allocation(ACC, "6", "1364.46"),
-    ];
-    book(w, &order.order_id, &executions, allocations, false)
-        .await
-        .unwrap()
+    let shares = shares.iter();
+    let allocations =
+        shares.map(|(account, quantity, amount)| allocation(account, quantity, amount));
+    book(
+        w,
+        &order.order_id,
+        &executions,
+        allocations.collect(),
+        false,
+    )
+    .await
+    .unwrap()
 }
 
 /// No child is made while this is so, as where another writer group's sweep
@@ -140,6 +151,35 @@ async fn a_booking_awaiting_a_child_whose_account_is_not_read_is_not_held() {
         children_stopped(&w, false);
         sweep_children(&w.bus, w.store.as_ref()).unwrap();
     }
+    legs_balance(&w);
+}
+
+/// Two children, one's account not read: the other made in this pass posts
+/// nothing, and the booking is posted once both are journalled.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_booking_is_not_posted_by_the_one_child_a_pass_makes_of_two() {
+    let (w, other) = two_partitions().await;
+    let home = w.store.partition_of(ACC).unwrap();
+    let another = (20..40)
+        .map(|n| format!("ACC-{n}"))
+        .find(|account| crate::store::placement_of(account, 3) != home);
+    let another = another.unwrap();
+    account(&w, &another).await;
+    children_stopped(&w, true);
+    let shares = [
+        (other.as_str(), "4", "909.64"),
+        (another.as_str(), "3", "682.23"),
+        (ACC, "3", "682.23"),
+    ];
+    let booking = booked_among(&w, &shares).await;
+    children_stopped(&w, false);
+    w.store.unreadable(Some(&another));
+    assert_eq!(sweep_children(&w.bus, w.store.as_ref()), Ok(1));
+    assert!(received(&w, &other, &booking));
+    assert!(!posted(&w, &booking), "posted, a child not journalled");
+    w.store.unreadable(None);
+    assert_eq!(sweep_children(&w.bus, w.store.as_ref()), Ok(2));
+    assert!(received(&w, &another, &booking) && posted(&w, &booking));
     legs_balance(&w);
 }
 
@@ -286,4 +326,47 @@ async fn a_child_made_for_a_booking_cancelled_meanwhile_is_taken_back() {
     }
     assert!(aapl_in(&w, &other).is_none_or(|held| read(&held.trade_date_quantity) == "0"));
     assert_eq!(sweep_children(&w.bus, w.store.as_ref()), Ok(0));
+}
+
+/// A booking read with its child journalled, and replaced before the pass
+/// posts it: the version that stands is not posted by the child of the one
+/// before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_booking_replaced_before_its_post_waits_for_its_own_children() {
+    let (w, other) = two_partitions().await;
+    let w = Arc::new(w);
+    w.store.crash_when(Some(Box::new(|_: &str, key: &str| {
+        key.starts_with("booking-post:")
+    })));
+    let booking = booked_to(&w, &other).await;
+    assert!(received(&w, &other, &booking) && !posted(&w, &booking));
+    w.store.crash_when(None);
+    hand_off(&w, &booking.booking_id, false).await.unwrap();
+    let allocations = vec![
+        allocation(&other, "5", "1137.05"),
+        allocation(ACC, "5", "1137.05"),
+    ];
+    let replaced = booking.clone();
+    swept_with(&w, |w| async move {
+        children_stopped(&w, true);
+        let replace = CorrectBookingRequest {
+            booking_id: replaced.booking_id.clone(),
+            kind: BookingCorrectionKind::Replace as i32,
+            allocations,
+            reason: "the allocation was five and five".into(),
+            ..Default::default()
+        };
+        correct(&w, &replace).await.unwrap();
+        children_stopped(&w, false);
+    })
+    .await;
+    assert!(holds(&w, &other).is_empty(), "taken back by the replace");
+    assert!(
+        !posted(&w, &booking),
+        "posted, its own child not journalled"
+    );
+    sweep_children(&w.bus, w.store.as_ref()).unwrap();
+    assert_eq!(holds(&w, &other), ["5"]);
+    assert!(posted(&w, &booking));
+    legs_balance(&w);
 }

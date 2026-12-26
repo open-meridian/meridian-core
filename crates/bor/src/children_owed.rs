@@ -270,15 +270,27 @@ impl Owed {
         (lost, withdrawn)
     }
 
-    /// Whether every child `held` awaits is journalled: read here, or
+    /// Whether `account`'s child of `booking_id` is journalled: read here, or
     /// `landed` since.
+    pub fn journalled(
+        &self,
+        booking_id: &str,
+        account: &str,
+        allocation_id: &str,
+        landed: &BTreeSet<(String, String)>,
+    ) -> bool {
+        let (booking_id, allocation_id) = (booking_id.to_string(), allocation_id.to_string());
+        landed.contains(&(booking_id.clone(), allocation_id.clone()))
+            || self
+                .received
+                .contains(&(account.to_string(), booking_id, allocation_id))
+    }
+
+    /// Whether every child `held` awaited when read is [`Self::journalled`].
     pub fn complete(&self, held: &Awaiting, landed: &BTreeSet<(String, String)>) -> bool {
-        held.children.iter().all(|(account, allocation_id)| {
-            let (booking_id, allocation_id) = (held.booking_id.clone(), allocation_id.clone());
-            landed.contains(&(booking_id.clone(), allocation_id.clone()))
-                || self
-                    .received
-                    .contains(&(account.clone(), booking_id, allocation_id))
+        let mut children = held.children.iter();
+        children.all(|(account, allocation_id)| {
+            self.journalled(&held.booking_id, account, allocation_id, landed)
         })
     }
 

@@ -310,19 +310,29 @@ pub fn post_key(booking_id: &str, version: u32) -> String {
     }
 }
 
-/// A booking posted in `account`, the book's own act, where its pending
-/// marker's children are each journalled. Says whether it posted now.
-pub fn post_owed(
+/// A booking posted in `account`, the book's own act, where every child its
+/// pending marker awaits is `journalled`, by its account and its allocation.
+/// Asked of the booking as the act finds it: one replaced since it was read
+/// awaits other children. Says whether it posted now.
+pub(crate) fn post_owed(
     bus: &Bus,
     store: &dyn Store,
     account: &str,
     booking_id: &str,
     version: u32,
+    journalled: &dyn Fn(&str, &str) -> bool,
 ) -> usize {
     meridian_bus::routing::asked::within_own(|| {
         let ctx = own_context(bus);
         let key = post_key(booking_id, version);
         let acted = store.act(account, "", &key, key.as_bytes(), &mut |book, head| {
+            let awaits = book.ledger.bookings.get(booking_id).is_some_and(|held| {
+                let mut pending = held.pending.iter();
+                pending.any(|(child, allocation_id, _)| !journalled(child, allocation_id))
+            });
+            if awaits {
+                return Err(StoreError::Invalid(NOTHING_OWED.into()));
+            }
             match booking::post_booking(book, head, &ctx, booking_id)? {
                 Some(made) => Ok(crate::service::decided(made, Vec::new())),
                 None => Err(StoreError::Invalid(NOTHING_OWED.into())),
@@ -480,8 +490,8 @@ pub fn make_children_lost(
             }
             made += said(bus, acted, correlation, causation);
         }
-        // Step 3d (section 6.3): each cleared booking whose every child here
-        // landed posts; one whose did not waits for the sweep.
+        // Step 3d (section 6.3): each cleared booking whose every child
+        // landed here posts; one whose did not waits for the sweep.
         let mut bookings: BTreeMap<(String, String), bool> = BTreeMap::new();
         for moved in moves.iter().filter(|moved| moved.cleared) {
             let all = bookings
@@ -504,7 +514,10 @@ pub fn make_children_lost(
                             .map(|held| held.version)
                     })
                     .unwrap_or(1);
-                made += post_owed(bus, store, &account, &booking_id, version);
+                let journalled = |_: &str, allocation_id: &str| {
+                    landed.contains(&(booking_id.clone(), allocation_id.to_string()))
+                };
+                made += post_owed(bus, store, &account, &booking_id, version, &journalled);
             }
         }
         (made, landed)
@@ -596,8 +609,11 @@ pub fn sweep_children(bus: &Bus, store: &dyn Store) -> Result<usize, String> {
     let now = bus.clock().now_ns();
     for held in &owed.awaiting {
         let (account, booking_id) = (&held.account, &held.booking_id);
+        let journalled = |child: &str, allocation_id: &str| {
+            owed.journalled(booking_id, child, allocation_id, &landed)
+        };
         let posted = owed.complete(held, &landed)
-            && post_owed(bus, store, account, booking_id, held.version) > 0;
+            && post_owed(bus, store, account, booking_id, held.version, &journalled) > 0;
         made += usize::from(posted);
         if !posted && owed.known(held) && now - held.since_ns >= booking::PENDING_BOUND_NS {
             made += hold_owed(bus, store, account, booking_id, held.version);
