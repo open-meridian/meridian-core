@@ -91,6 +91,9 @@ pub struct MemoryStore {
     #[cfg(test)]
     #[allow(clippy::type_complexity)]
     heads_read: Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
+    /// Whether the next batch's answer is lost, the batch committed.
+    #[cfg(test)]
+    answer_lost: std::sync::atomic::AtomicBool,
 }
 
 impl MemoryStore {
@@ -177,6 +180,13 @@ impl MemoryStore {
     #[cfg(test)]
     pub(crate) fn on_heads_read(&self, read: impl Fn() + Send + Sync + 'static) {
         *self.heads_read.lock().unwrap() = Some(std::sync::Arc::new(read));
+    }
+
+    /// Commit the next batch [`Store::record`] is given, and lose its answer.
+    #[cfg(test)]
+    pub(crate) fn lose_the_next_answer(&self) {
+        self.answer_lost
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Hold this store's writer at `epoch`, as a deposed writer holds the
@@ -515,6 +525,10 @@ impl Store for MemoryStore {
         held.rows.extend(done.rows.iter().cloned());
         let mut done = done;
         done.committed_under(dataset, epoch);
+        #[cfg(test)]
+        if (self.answer_lost).swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err(StoreError::Unavailable("the answer was lost".into()));
+        }
         Ok(done)
     }
 

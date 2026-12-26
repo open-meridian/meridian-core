@@ -78,6 +78,11 @@ pub fn marking(of_the_past: bool) {
     OF_THE_PAST.with(|held| held.set(of_the_past));
 }
 
+/// Whether the heads asked now mark a read of the record's past, taken.
+pub(crate) fn marks_the_past() -> bool {
+    OF_THE_PAST.with(Cell::take)
+}
+
 /// The lake cut the read this thread answers off at `as_of_ns`, its own now,
 /// its caller having named no `as_of_ns`: a latest read, which a reader
 /// answers from its hot layer (contract v30, stage B; spec section 5,
@@ -110,6 +115,7 @@ impl ReaderStore {
         replica: Option<Arc<dyn Store>>,
         applied: Applied,
     ) -> Arc<Self> {
+        hot.followed();
         Arc::new(Self {
             hot,
             primary,
@@ -388,7 +394,7 @@ impl Store for ReaderStore {
         &self,
         datasets: &[String],
     ) -> (BTreeMap<String, u64>, BTreeMap<String, String>) {
-        let of_the_past = OF_THE_PAST.with(Cell::take);
+        let of_the_past = marks_the_past();
         if answering_from_primary() {
             return self.primary.heads_apart(datasets);
         }

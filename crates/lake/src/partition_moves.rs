@@ -291,7 +291,7 @@ impl Mover {
             store: "lake".into(),
             item: partition.to_string(),
         };
-        // INTERIM(v32): a plugin's last trades in a dataset never written look at the record once for each subject and window (`latest_recorded`), and a commit whose answer was lost is never taken into the writer's memory; ended by rows PR 1c, one look a call, and a row found recorded taken into memory
+        // INTERIM(v32): a plugin's last trades in a dataset never written look at the record once for each subject and window (`latest_recorded`); ended by rows PR 1c, one look a call
         let (above, read) = self.recorded_now(partition, |client, item| {
             let above = crate::postgres::split::owed_above(client, &item.item)?;
             Ok((above, assignment::now(client, item)?))

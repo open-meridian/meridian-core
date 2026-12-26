@@ -1316,3 +1316,46 @@ fn a_split_on_a_frozen_record_is_owed_in_time() {
     });
     assert!(recorded, "owed still");
 }
+
+/// A split's children take their numbers up from their parent's: memory
+/// reads its places again after one, or an answer from it would be marked
+/// short of each child for good (the change-record spec's section 5, rule 5).
+#[test]
+fn an_answer_from_memory_after_a_split_is_marked_at_its_children() {
+    let lake = lake("hot-split");
+    let hot = meridian_lake::hot::HotStore::new(
+        lake.zero.clone() as Arc<dyn Store>,
+        meridian_lake::hot::Bounds::DEFAULT,
+    );
+    let of = [lake.dataset.clone()];
+    let query = Query {
+        datasets: of.to_vec(),
+        subjects: vec!["INS-hot".into()],
+        data_type: DataType::Trade,
+        kinds: Vec::new(),
+        interval_ns: 0,
+        when: When::Latest { at_ns: 0 },
+        as_of_ns: 0,
+        published_as_of_ns: 0,
+        latest_only: true,
+    };
+    let written = |key: &str, at: i64| {
+        let row = trade(&lake.dataset, key, "INS-hot", at);
+        hot.record(&lake.dataset, vec![row], at).unwrap();
+        meridian_lake::hot::noted::begin();
+        let (marked, _) = hot.heads_apart(&of);
+        let rows = hot.read(&query).unwrap();
+        let memory = meridian_lake::hot::noted::take().0;
+        hot.load_wanted();
+        (marked, rows.len(), memory)
+    };
+    written("h1", 1_600);
+    assert!(written("h2", 1_601).2, "held");
+    hot.split_partition(&lake.dataset, "tests", "a test", 1_700)
+        .unwrap();
+    written("h3", 1_800);
+    let (marked, _, memory) = written("h4", 1_801);
+    assert!(memory, "held again");
+    assert_eq!(marked, lake.zero.heads_of(&of).unwrap());
+    assert!(marked.len() > 1, "{marked:?}");
+}

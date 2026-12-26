@@ -1,0 +1,232 @@
+//! Up to where a writer's memory has taken every row its database committed,
+//! by partition: where an answer from memory is marked (the change-record
+//! spec's section 5, rule 5). A place too low makes a catch-up longer; one
+//! too high would lose its caller a row, so none is moved over a gap.
+//!
+//! - **It begins** at the head read before a dataset's first key is loaded:
+//!   whatever is loaded after holds every row up to it.
+//! - **It moves** with what commits told of, over a run with no gap: two
+//!   commits can be taken in the other order.
+//! - **It never stays behind for good**: a gap that has outlasted as many
+//!   later commits as a member runs at once is no commit still on its way,
+//!   and the dataset is dropped from memory, place and all, to load again.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
+
+use meridian_bus::read_after::{answering_after, behind};
+
+use crate::range::{is_of, is_of_any};
+use crate::service::met_by_children;
+use crate::store::Recorded;
+
+thread_local! {
+    /// The heads the read this thread answers is marked at, once asked.
+    static MARKED: RefCell<BTreeMap<String, u64>> = const { RefCell::new(BTreeMap::new()) };
+}
+
+/// The read this thread answers is marked at `heads`; at none as it begins.
+pub(super) fn marked_at(heads: BTreeMap<String, u64>) {
+    MARKED.with(|held| held.replace(heads));
+}
+
+/// What was taken past a partition's place: each commit's run by its first
+/// sequence, with its last.
+type Above = BTreeMap<u64, u64>;
+
+#[derive(Default)]
+struct Dataset {
+    /// Each partition's place; none while the heads they begin at are read.
+    /// A partition with none was never written: 0.
+    at: Option<BTreeMap<String, u64>>,
+    above: BTreeMap<String, Above>,
+    /// Which beginning it is: a head read for one dropped since is no other's.
+    begun: u64,
+}
+
+impl Dataset {
+    fn place(&self, partition: &str) -> u64 {
+        let at = self.at.as_ref().and_then(|at| at.get(partition));
+        at.copied().unwrap_or(0)
+    }
+
+    fn holds(&self, partition: &str, sequence: u64) -> bool {
+        let above = self.above.get(partition);
+        sequence <= self.place(partition)
+            || above
+                .and_then(|above| above.range(..=sequence).next_back())
+                .is_some_and(|(_, last)| sequence <= *last)
+    }
+
+    /// Moves each place over what follows it with no gap. False where a gap
+    /// has outlasted `at_once` later commits.
+    fn moved(&mut self, at_once: usize) -> bool {
+        let Some(at) = &mut self.at else {
+            return true;
+        };
+        self.above.retain(|partition, above| {
+            let place = at.entry(partition.clone()).or_insert(0);
+            while let Some(run) = above.first_entry().filter(|run| *run.key() <= *place + 1) {
+                *place = (*place).max(run.remove());
+            }
+            !above.is_empty()
+        });
+        self.above.values().all(|above| above.len() < at_once)
+    }
+}
+
+pub(super) struct Taken {
+    /// Kept by nobody here: a reader member's layer, whose place is what its
+    /// member has applied.
+    pub(super) followed: bool,
+    datasets: HashMap<String, Dataset>,
+    begun: u64,
+    /// How many commits a member runs at once.
+    at_once: usize,
+}
+
+impl Taken {
+    pub(super) fn new(at_once: usize) -> Self {
+        Self {
+            followed: false,
+            datasets: HashMap::new(),
+            begun: 0,
+            at_once,
+        }
+    }
+
+    /// Before a key of `dataset` is loaded: which beginning its heads are to
+    /// be read for, or none where its places are known.
+    pub(super) fn begins(&mut self, dataset: &str) -> Option<u64> {
+        if self.followed {
+            return None;
+        }
+        let next = self.begun + 1;
+        let held = self.datasets.entry(dataset.into()).or_insert_with(|| {
+            self.begun = next;
+            Dataset {
+                begun: next,
+                ..Default::default()
+            }
+        });
+        held.at.is_none().then_some(held.begun)
+    }
+
+    /// `heads` read for `begun`; none where they could not be. False where
+    /// the dataset has no places still.
+    pub(super) fn begin(
+        &mut self,
+        dataset: &str,
+        begun: u64,
+        heads: Option<BTreeMap<String, u64>>,
+    ) -> bool {
+        let Some(held) = self.datasets.get_mut(dataset) else {
+            return false;
+        };
+        if held.at.is_none() && held.begun == begun {
+            let Some(heads) = heads else {
+                self.datasets.remove(dataset);
+                return false;
+            };
+            held.at = Some(heads);
+            // One whose gap is past its bound already is dropped by its next
+            // commit.
+            held.moved(self.at_once);
+        }
+        held.at.is_some()
+    }
+
+    /// Whether memory has row `at` of `done`, a commit to `dataset`: a write
+    /// sent again answers rows already recorded.
+    pub(super) fn holds(&self, dataset: &str, done: &Recorded, at: usize) -> bool {
+        self.datasets.get(dataset).is_some_and(|held| {
+            held.holds(
+                partition_of(dataset, done, at),
+                done.rows[at].meta().sequence,
+            )
+        })
+    }
+
+    /// One commit, `parts` of it, was taken into memory. False where the dataset is to be
+    /// dropped from it.
+    pub(super) fn took(&mut self, dataset: &str, parts: &[&Recorded]) -> bool {
+        let Some(held) = self.datasets.get_mut(dataset) else {
+            return true;
+        };
+        let mut runs: BTreeMap<&str, Above> = BTreeMap::new();
+        let rows = parts
+            .iter()
+            .flat_map(|done| (0..done.rows.len()).map(move |at| (done, at)));
+        for (done, at) in rows {
+            let row = &done.rows[at];
+            let (partition, sequence) = (partition_of(dataset, done, at), row.meta().sequence);
+            if held.holds(partition, sequence) {
+                continue;
+            }
+            let runs = runs.entry(partition).or_default();
+            match runs.last_entry() {
+                Some(mut run) if *run.get() + 1 == sequence => *run.get_mut() = sequence,
+                _ => {
+                    runs.insert(sequence, sequence);
+                }
+            }
+        }
+        for (partition, runs) in runs {
+            held.above.entry(partition.into()).or_default().extend(runs);
+        }
+        held.moved(self.at_once)
+    }
+
+    pub(super) fn drop_dataset(&mut self, dataset: &str) {
+        self.datasets.remove(dataset);
+    }
+
+    pub(super) fn drop_all(&mut self) {
+        self.datasets.clear();
+    }
+
+    /// Where memory stands of every one of `datasets`; none where it has no
+    /// place of one, or is behind the `read_after` of the read this thread
+    /// answers.
+    pub(super) fn heads_of(&self, datasets: &[String]) -> Option<BTreeMap<String, u64>> {
+        let mut heads = BTreeMap::new();
+        for dataset in datasets {
+            let at = self.datasets.get(dataset)?.at.as_ref()?;
+            heads.extend(
+                at.iter()
+                    .map(|(partition, place)| (partition.clone(), *place)),
+            );
+        }
+        let Some(mut asked) = answering_after() else {
+            return Some(heads);
+        };
+        asked
+            .partitions
+            .retain(|asked| is_of_any(&asked.partition, datasets));
+        let reached = met_by_children(heads.clone()).into_iter().collect();
+        behind(&asked, &reached).is_empty().then_some(heads)
+    }
+
+    /// Whether memory may answer a read of `datasets` on this thread: it is
+    /// behind neither the read's mark nor its `read_after`.
+    pub(super) fn answers(&self, datasets: &[String]) -> bool {
+        if self.followed {
+            return true;
+        }
+        let Some(heads) = self.heads_of(datasets) else {
+            return false;
+        };
+        MARKED.with(|marked| {
+            marked.borrow().iter().all(|(partition, mark)| {
+                !datasets.iter().any(|dataset| is_of(partition, dataset))
+                    || heads.get(partition).copied().unwrap_or(0) >= *mark
+            })
+        })
+    }
+}
+
+/// The partition row `at` of `done` is in: its dataset's full range where
+/// none is said.
+fn partition_of<'a>(dataset: &'a str, done: &'a Recorded, at: usize) -> &'a str {
+    done.partitions.get(at).map_or(dataset, String::as_str)
+}
