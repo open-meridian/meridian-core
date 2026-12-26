@@ -66,7 +66,7 @@ def the_right_to_the_floor_is_held_with_it(holds):
                     {"name": component, "env": [{"name": FLOOR_TOLD if told else "OTHER", "value": floor}]}]}}
     kept = [pod("lake", "trial-member"), pod("bor", "trial-member"), pod("dashboard", "default", told=False)]
 
-    def cluster(pods=kept, gone=(), owner="trial", bound=("trial-member",), verbs=("get", "update"), listed=manifest,
+    def cluster(pods=kept, gone=(), no_account=(), owner="trial", bound=("trial-member",), verbs=("get", "update"), listed=manifest,
                 live=rules):
         def answered(args, **_):
             done = lambda said, code=0: type("Done", (), {"returncode": code, "stdout": said, "stderr": "" if code == 0 else said})()
@@ -81,6 +81,8 @@ def the_right_to_the_floor_is_held_with_it(holds):
                 return done(json.dumps({"rules": rules}))
             if what == "pods":
                 return done(json.dumps({"items": list(pods)}))
+            if what == "serviceaccount":
+                return done("NotFound", 1) if args[5] in no_account else done(json.dumps({"metadata": {"name": args[5]}}))
             return done("NotFound", 1) if what in gone else done(json.dumps(
                 {"metadata": {"annotations": {"meta.helm.sh/release-name": owner}}, "rules": live}))
         return answered
@@ -96,6 +98,9 @@ def the_right_to_the_floor_is_held_with_it(holds):
             ("another release's", {"owner": "other"}, "other release's"),
             ("a binding that names another account", {"bound": ("trial-conductor",)}, "trial-member may not get"),
             ("a Role that lost its write", {"verbs": ("get",)}, "trial-member may not update"),
+            # The API server says yes of a name, whether an account has it.
+            ("an account deleted, its name still granted", {"no_account": ("trial-member",)},
+             "no serviceaccount trial-member is read"),
             ("no pod left up, one due", {"pods": []}, "no pod of lake is told"),
             ("the one due going", {"pods": [pod("lake", "trial-member", going=True), pod("bor", "trial-member")]},
              "no pod of lake is told"),
@@ -114,22 +119,41 @@ def the_right_to_the_floor_is_held_with_it(holds):
 def each_pod_not_ready_is_named_with_its_last_line(holds):
     """A wait that ends names the clause that failed, a broker pod, and the
     cause was in stores it did not name (CI's rollback, 2026-12-25)."""
-    def pod(name, ready, phase="Running"):
-        return {"metadata": {"name": name}, "status": {"phase": phase, "conditions": [
-            {"type": "Ready", "status": "True" if ready else "False"}]}}
-    said = {"lake-0": "[pod/lake-0/lake] may not read the floor\n[pod/lake-0/wait] done\n", "bor-0": ""}
+    def pod(name, ready, phase="Running", init=(), containers=()):
+        return {"metadata": {"name": name}, "status": {
+            "phase": phase, "conditions": [{"type": "Ready", "status": "True" if ready else "False"}],
+            "initContainerStatuses": list(init), "containerStatuses": list(containers)}}
+    waits = {"waiting": {"reason": "ImagePullBackOff", "message": "Back-off pulling image x"}}
+    finished = {"terminated": {"reason": "Completed", "exitCode": 0}}
+    pods = [pod("lake-0", False), pod("street-0", True), pod("bor-0", False, "Pending"),
+            pod("migrate", False, "Succeeded"),
+            # Its init container has ended well, and its own cannot start:
+            # kubectl prints the first's line, then fails on the second.
+            pod("config-0", False, "Pending", [{"name": "wait", "state": finished}], [{"name": "config", "state": waits}]),
+            # Started again a moment ago, nothing said yet.
+            pod("instrument-0", False, "Running", (), [{"name": "instrument", "state": {"running": {}}, "lastState": {
+                "terminated": {"reason": "OOMKilled", "exitCode": 137}}}])]
+    said = {"lake-0": ("[pod/lake-0/lake] may not read the floor\n[pod/lake-0/wait] done\n", "", 0),
+            "bor-0": ("", "no log", 0), "instrument-0": ("", "", 0),
+            "config-0": ("[pod/config-0/wait] done\n",
+                         'Error from server (BadRequest): container "config" is waiting to start: image can\'t be pulled', 1)}
 
     def answered(args, **_):
-        listing = args[3] == "get"
-        return type("Done", (), {"returncode": 0, "stderr": "" if listing else "no log",
-                                 "stdout": json.dumps({"items": [
-                                     pod("lake-0", False), pod("street-0", True), pod("bor-0", False, "Pending"),
-                                     pod("migrate", False, "Succeeded")]}) if listing else said[args[4]]})()
+        out, err, code = (json.dumps({"items": pods}), "", 0) if args[3] == "get" else said[args[4]]
+        return type("Done", (), {"returncode": code, "stderr": err, "stdout": out})()
     found = not_ready_said("ns", "trial", run=answered)
-    holds(found == ["lake-0 (Running) not ready: [pod/lake-0/lake] may not read the floor",
-                    "lake-0 (Running) not ready: [pod/lake-0/wait] done",
-                    "bor-0 (Pending) not ready: nothing read of it: no log"], True,
+    holds(found[:3] == ["lake-0 (Running) not ready: [pod/lake-0/lake] may not read the floor",
+                        "lake-0 (Running) not ready: [pod/lake-0/wait] done",
+                        "bor-0 (Pending) not ready: nothing read of it: no log"], True,
           f"each pod not ready, and its last lines; the ready one and the finished Job's not ({found})")
+    holds([line for line in found if line.startswith("config-0")] == [
+        "config-0 (Pending) not ready: config waits: ImagePullBackOff (Back-off pulling image x)",
+        "config-0 (Pending) not ready: [pod/config-0/wait] done",
+        "config-0 (Pending) not ready: its logs not all read: Error from server (BadRequest): "
+        'container "config" is waiting to start: image can\'t be pulled'], True,
+        f"a container that cannot start, beside an init container's line: both, and why it waits ({found})")
+    holds("instrument-0 (Running) not ready: instrument ended before: OOMKilled, exit code 137" in found, True,
+          f"a container started again that has said nothing yet: how its last one ended ({found})")
 
 
 def self_test():

@@ -955,7 +955,8 @@ def floor_grant(namespace, full, release, due, adopted, run=subprocess.run, helm
     and RoleBinding stand, `release`'s by Helm's annotation; and the API
     server says each account a pod told the floor runs under may get and
     update it (`kubectl auth can-i`: over every binding, so one naming the
-    wrong account is not a pass). Each component of `due` has such a pod, so
+    wrong account is not a pass), and that account is there: `can-i` answers
+    of a name, whether or not an account has it. Each component of `due` has such a pod, so
     nothing found is no pass either. Where the release renders the floor
     (`adopted`; not after a rollback to a chart from before it), its manifest
     lists all three, and the Role's rules are the manifest's."""
@@ -986,6 +987,8 @@ def floor_grant(namespace, full, release, due, adopted, run=subprocess.run, helm
                    and any(e.get("name") == FLOOR_TOLD for c in p["spec"].get("containers", []) for e in c.get("env") or [])})
     left += [f"no pod of {component} is told the floor" for component in due if component not in {c for c, _ in told}]
     for account in sorted({account for _, account in told}):
+        if read("get", "serviceaccount", account) is None:
+            left.append(f"no serviceaccount {account} is read")
         for verb in ("get", "update"):
             may = asked("auth", "can-i", verb, f"configmaps/{name}", f"--as=system:serviceaccount:{namespace}:{account}")
             if may.stdout.strip() != "yes":
@@ -1007,11 +1010,32 @@ def floor_grant(namespace, full, release, due, adopted, run=subprocess.run, helm
     return left, [f"{component} as {account}" for component, account in told]
 
 
+def container_stops(pod):
+    """What each container of `pod` waits for, and how it or the one before
+    it ended, by the pod's status. An init container that ended well is not
+    said: every pod past it has one."""
+    said = []
+    status = pod.get("status", {})
+    for init, container in [(True, c) for c in status.get("initContainerStatuses") or []] + [
+            (False, c) for c in status.get("containerStatuses") or []]:
+        state, last = container.get("state") or {}, container.get("lastState") or {}
+        if waiting := state.get("waiting"):
+            why = f" ({waiting['message'].strip()[:200]})" if waiting.get("message") else ""
+            said.append(f"{container['name']} waits: {waiting.get('reason', 'no reason said')}{why}")
+        for words, ended in (("ended", state.get("terminated")), ("ended before", last.get("terminated"))):
+            if ended and not (init and ended.get("exitCode") == 0):
+                said.append(f"{container['name']} {words}: {ended.get('reason', 'no reason said')}, "
+                            f"exit code {ended.get('exitCode')}")
+    return said
+
+
 def not_ready_said(namespace, release, run=subprocess.run):
-    """Each pod of `release` that is not ready, a line for each of its
-    containers' last (`kubectl logs`), for a wait that ended unsettled: the
-    clause a wait stops at names one, and the cause may be in another. A
-    Job's finished pod is not one."""
+    """Each pod of `release` that is not ready, for a wait that ended
+    unsettled: the clause a wait stops at names one, and the cause may be in
+    another. A line for what each of its containers waits for or ended with
+    (`container_stops`), one for each container's last (`kubectl logs`), and
+    what kubectl says where it could not read them all: it prints the ones
+    it read first. A Job's finished pod is not one."""
     def asked(*args):
         return run(["kubectl", "--namespace", namespace, *args], capture_output=True, text=True, errors="replace")
     listed = asked("get", "pods", "-l", f"app.kubernetes.io/instance={release}", "-o", "json")
@@ -1025,8 +1049,13 @@ def not_ready_said(namespace, release, run=subprocess.run):
         name = pod["metadata"]["name"]
         done = asked("logs", name, "--all-containers", "--prefix", "--tail=1")
         lines = [line for line in re.sub(r"\x1b\[[0-9;]*m", "", done.stdout).splitlines() if line.strip()]
+        unread = done.stderr.strip()[-200:]
+        if not lines:
+            lines = [f"nothing read of it: {unread}"]
+        elif done.returncode != 0:
+            lines.append(f"its logs not all read: {unread}")
         said += [f"{name} ({phase}{', going' if pod['metadata'].get('deletionTimestamp') else ''}) not ready: {line[:500]}"
-                 for line in lines or [f"nothing read of it: {done.stderr.strip()[-200:]}"]]
+                 for line in container_stops(pod) + lines]
     return said
 
 
