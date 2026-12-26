@@ -8,8 +8,11 @@
 //! ([`now`]), and says the facts of an ownership refusal ([`note`]) where it
 //! reads them, before the refusal is put in words.
 //!
-//! A request addressed `any`, or asked in this process, is none of these:
-//! [`now`] answers none, and it is answered as before.
+//! A request the broker delivered on `any` was routed by no map: [`now`]
+//! answers none of it, and [`delivered`] says it came from an asker that
+//! follows the facts of a refusal (5.4). An act the process makes itself -- a
+//! sweep, a child entry, a mover's own -- is neither, and is never answered
+//! as a routed request is.
 
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -51,32 +54,69 @@ impl Asked {
     }
 }
 
+/// How the request this thread answers was delivered by the broker.
+#[derive(Debug, Clone, PartialEq)]
+enum Delivered {
+    To(Asked),
+    OnAny,
+}
+
 thread_local! {
-    static ASKED: RefCell<Option<Asked>> = const { RefCell::new(None) };
+    static DELIVERED: RefCell<Option<Delivered>> = const { RefCell::new(None) };
     static FACTS: RefCell<Option<OwnershipFacts>> = const { RefCell::new(None) };
 }
 
 /// The route of the request this thread answers, where it was addressed to
 /// an owner value.
 pub fn now() -> Option<Asked> {
-    ASKED.with(|asked| asked.borrow().clone())
+    DELIVERED.with(|held| match &*held.borrow() {
+        Some(Delivered::To(asked)) => Some(asked.clone()),
+        _ => None,
+    })
+}
+
+/// Whether the request this thread answers was delivered by the broker, to
+/// an owner value or on `any`: its asker follows the facts of an ownership
+/// refusal.
+pub fn delivered() -> bool {
+    DELIVERED.with(|held| held.borrow().is_some())
 }
 
 /// Run `answer` for a request routed as `asked`, given back as it was when
 /// the answer ends, by a panic too.
 pub fn within<R>(asked: Asked, answer: impl FnOnce() -> R) -> R {
-    struct Restore(Option<Asked>, Option<OwnershipFacts>);
+    as_delivered(Some(Delivered::To(asked)), answer)
+}
+
+/// [`within`], for a request the broker delivered on `any`.
+pub fn within_any<R>(answer: impl FnOnce() -> R) -> R {
+    as_delivered(Some(Delivered::OnAny), answer)
+}
+
+/// [`within`], for a write on `any` whose member hands on what it does not
+/// own: answered as before, with no facts, while that hand-on stands.
+pub(crate) fn within_hand_on<R>(answer: impl FnOnce() -> R) -> R {
+    as_delivered(None, answer)
+}
+
+fn as_delivered<R>(delivered: Option<Delivered>, answer: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Delivered>, Option<OwnershipFacts>);
     impl Drop for Restore {
         fn drop(&mut self) {
-            ASKED.with(|asked| *asked.borrow_mut() = self.0.take());
+            DELIVERED.with(|held| *held.borrow_mut() = self.0.take());
             FACTS.with(|facts| *facts.borrow_mut() = self.1.take());
         }
     }
     let _before = Restore(
-        ASKED.with(|held| held.replace(Some(asked))),
+        DELIVERED.with(|held| held.replace(delivered)),
         FACTS.with(|held| held.take()),
     );
     answer()
+}
+
+/// `handler` as it answers the requests the broker delivers on `any`.
+pub(crate) fn on_any(handler: Handler) -> Handler {
+    Arc::new(move |envelope: Envelope| within_any(|| handler(envelope)))
 }
 
 /// `handler` as it answers the requests addressed `owner`.

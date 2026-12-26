@@ -499,7 +499,8 @@ fn a_member_that_has_adopted_no_epoch_yet_is_the_owner_with_one_group() {
     });
 }
 
-/// The handlers a bus serves, for a test to ask as the broker delivers.
+/// The handlers a bus serves an owner value, for a test to ask as the broker
+/// delivers what is addressed to it.
 #[derive(Default)]
 struct Served {
     inner: MemoryBackend,
@@ -523,7 +524,7 @@ impl meridian_bus::Backend for Served {
         self.inner.dropped()
     }
 
-    fn serve(&self, topic: &str, _: &str, handler: meridian_bus::Handler) {
+    fn serve_owner(&self, topic: &str, _: &str, _: &str, handler: meridian_bus::Handler) {
         let mut offered = self.offered.lock().unwrap();
         offered.insert(topic.to_string(), handler);
     }
@@ -548,6 +549,7 @@ async fn a_routed_partition_move_is_not_the_owner_at_a_member_without_control() 
             .map(|d| h.one.1.database(d).clone())
             .collect(),
     );
+    bus.serve_owner("g1", |_| true).unwrap();
     let handler = served.offered.lock().unwrap()[MOVE_PARTITION].clone();
     let envelope = Envelope {
         payload_type: "meridian.v1.MoveBookPartitionRequest".into(),
@@ -560,7 +562,7 @@ async fn a_routed_partition_move_is_not_the_owner_at_a_member_without_control() 
         ..Default::default()
     };
     blocking(|| {
-        let refused = asked::within(Asked::new("g1", &[]), || handler(envelope)).unwrap_err();
+        let refused = handler(envelope).unwrap_err();
         let missed = facts_of(&refused);
         assert_eq!(missed.owner_segment, "g0");
         assert_eq!((missed.held_generation, missed.held_epoch), (0, 0));

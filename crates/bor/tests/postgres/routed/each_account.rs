@@ -36,7 +36,6 @@ fn resolving_futures(bus: &Bus) {
 /// A writer group's member as the broker reaches it: its handler of the
 /// proposals, asked at its owner value.
 struct Member {
-    owner: &'static str,
     handler: meridian_bus::Handler,
     _bus: Arc<Bus>,
 }
@@ -51,28 +50,25 @@ impl Member {
         ));
         serve(bus.clone(), book.clone(), bus.clock());
         resolving_futures(&bus);
+        bus.serve_owner(owner, |_| true).unwrap();
         let handler = served.offered.lock().unwrap()[PROPOSE_LIFECYCLE_EVENTS].clone();
-        Self {
-            owner,
-            handler,
-            _bus: bus,
-        }
+        Self { handler, _bus: bus }
     }
 
     /// A request proposing an event for each of `accounts`, routed by the
     /// token the record holds for the first's partition: the events' ids.
     fn asked(&self, h: &TwoDatabases, accounts: &[&Placed]) -> Result<Vec<String>, String> {
         let request = proposing(accounts);
+        let partition = &accounts[0].partition;
         let envelope = Envelope {
-            meta: Some(Default::default()),
+            meta: Some(meridian_bus::MessageMeta {
+                routed_tokens: vec![token_of(h, partition).routed(partition)],
+                ..Default::default()
+            }),
             payload_type: "meridian.v1.ProposeLifecycleEventsRequest".into(),
             payload: request.encode_to_vec(),
         };
-        let partition = &accounts[0].partition;
-        let routed = token_of(h, partition).routed(partition);
-        let (_, reply) = asked::within(Asked::new(self.owner, &[routed]), || {
-            (self.handler)(envelope)
-        })?;
+        let (_, reply) = (self.handler)(envelope)?;
         let reply = ProposeLifecycleEventsReply::decode(&reply[..]).unwrap();
         assert_eq!(reply.events.len(), accounts.len());
         for (event, at) in reply.events.iter().zip(accounts) {

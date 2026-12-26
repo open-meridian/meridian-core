@@ -723,6 +723,7 @@ impl Bus {
             },
             refusing,
         );
+        let handler = crate::routing::asked::on_any(handler);
         self.backend_for(topic)
             .serve_routed(topic, &self.instance_id, handler, route);
     }
@@ -946,7 +947,7 @@ impl Bus {
             }
             crate::owners::begin(handed);
             let kept = envelope.clone();
-            let answered = handler(envelope);
+            let answered = crate::routing::asked::within_hand_on(|| handler(envelope));
             let named = crate::owners::take_named();
             match crate::owners::take_hand_to() {
                 None => answered,
@@ -1039,6 +1040,7 @@ impl Bus {
         let handler = self.held_to_read_after(topic, Arc::new(handler));
         self.register(topic, &handler);
 
+        let handler = crate::routing::asked::on_any(handler);
         self.backend_for(topic)
             .serve_delivered(topic, &self.instance_id, handler, delivered);
     }

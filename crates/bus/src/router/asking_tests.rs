@@ -825,6 +825,59 @@ fn a_write_addressed_to_an_owner_value_is_never_handed_on() {
     assert_eq!(crate::owners::take_hand_to(), None);
 }
 
+/// The handler a bus offers the broker for each topic, on `any`.
+#[derive(Default)]
+struct OnAny(Mutex<HashMap<String, Handler>>);
+
+impl Backend for OnAny {
+    fn publish(&self, _: &str, _: Envelope) -> Result<u64, BusError> {
+        Ok(0)
+    }
+    fn subscribe(&self, pattern: &str) -> Subscription {
+        crate::MemoryBackend::new().subscribe(pattern)
+    }
+    fn subscribe_shared(&self, pattern: &str, _: &str) -> Subscription {
+        self.subscribe(pattern)
+    }
+    fn dropped(&self) -> u64 {
+        0
+    }
+    fn serve(&self, topic: &str, _: &str, handler: Handler) {
+        self.0.lock().unwrap().insert(topic.to_string(), handler);
+    }
+}
+
+/// M5 5.3: a request the broker delivered on `any` is told apart from an act
+/// this process makes itself, by the same handler. A write whose member hands
+/// on what it does not own is answered as before while that hand-on stands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_the_broker_delivers_on_any_is_no_act_of_this_process() {
+    let broker = Arc::new(OnAny::default());
+    let bus = Bus::single("bor", broker.clone(), Arc::new(ManualClock::at(1)));
+    let topic = "platform.book.command.record-order";
+    bus.serve(topic, |_| {
+        assert_eq!(routing::asked::now(), None, "routed by no map");
+        Ok((routing::asked::delivered().to_string(), Vec::new()))
+    });
+    let on_any = || {
+        let handler = Arc::clone(&broker.0.lock().unwrap()[topic]);
+        std::thread::spawn(move || {
+            let answered = handler(Envelope::default()).unwrap().0;
+            assert!(!routing::asked::delivered(), "kept past its answer");
+            answered
+        })
+        .join()
+        .unwrap()
+    };
+    assert_eq!(on_any(), "true");
+    let own = bus.call(topic, "Q", vec![], None, None).await.unwrap();
+    assert_eq!(own.0, "false", "an act of this process's own");
+    bus.hand_writes_on("platform.book.internal.command", 0, move |asked| {
+        asked == topic
+    });
+    assert_eq!(on_any(), "false", "the hand-on still answers it");
+}
+
 /// What is offered to each owner value, and left: `+<topic> <owner>`,
 /// `-<owner>`.
 #[derive(Default)]
