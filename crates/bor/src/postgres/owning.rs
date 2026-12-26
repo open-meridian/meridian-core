@@ -48,6 +48,22 @@ fn not_the_owner(said: asked::OwnershipFacts, words: String) -> StoreError {
     }
 }
 
+impl StoreError {
+    /// Whether this is an ownership refusal that names the owner: what a
+    /// routed command is answered where the record was read, and not
+    /// where it was not (M5 5.3, "the owner where known").
+    pub(crate) fn names_an_owner(&self) -> bool {
+        use meridian_pb::v1::refusal_facts::Kind;
+        match self {
+            StoreError::NotOwned { .. } => true,
+            StoreError::RefusedWithFacts { facts, .. } => {
+                matches!(&facts.kind, Some(Kind::Ownership(said)) if !said.owner_segment.is_empty())
+            }
+            _ => false,
+        }
+    }
+}
+
 impl PostgresStore {
     /// M5 5.3's table for `partition`, which the command's account was
     /// found in, before any work on a command addressed to an owner value:
