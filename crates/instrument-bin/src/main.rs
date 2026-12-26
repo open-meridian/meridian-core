@@ -96,6 +96,17 @@ fn run() -> Result<(), String> {
         // The changes the migration's own writes leave dated by the
         // deployment's clock, as a serving process's are (re-review R2).
         meridian_changes::set_clock(clock());
+        // From before the ownership record: refused before anything is
+        // applied to it.
+        meridian_member::before_the_record::refused(
+            "the instrument store's database",
+            &url,
+            meridian_member::before_the_record::Before::Column {
+                first: "instrument",
+                table: "instrument_writer_took_over",
+                column: "generation",
+            },
+        )?;
         meridian_member::migrate_once_it_answers(
             "the instrument store's database",
             &url,

@@ -71,6 +71,17 @@ fn run() -> Result<(), String> {
             if let Some(serving) = var("MERIDIAN_SERVING_DATABASE_URL") {
                 meridian_member::provision::provision_brought(&serving, &url)?;
             }
+            // From before the ownership record: refused before anything is
+            // applied to it.
+            meridian_member::before_the_record::refused(
+                "the lake's database",
+                &url,
+                meridian_member::before_the_record::Before::Version {
+                    history: "lake_schema_migration",
+                    last: meridian_lake::migrations::LAST_BEFORE_THE_RECORD,
+                    latest: meridian_lake::migrations::latest(),
+                },
+            )?;
             meridian_member::migrate_once_it_answers(
                 "the lake's database",
                 &url,

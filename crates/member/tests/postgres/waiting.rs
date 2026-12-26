@@ -21,6 +21,8 @@ use std::time::{Duration, Instant};
 
 use meridian_changes::scratch::Scratch;
 
+mod before_the_record;
+
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn base_url() -> String {

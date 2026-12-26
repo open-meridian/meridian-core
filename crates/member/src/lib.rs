@@ -10,6 +10,7 @@
 //! Each binary has a crate of its own, and each is small enough to read in one
 //! sitting, which is the point of them being separate.
 
+pub mod before_the_record;
 pub mod broker;
 pub mod floor;
 pub mod launched;
