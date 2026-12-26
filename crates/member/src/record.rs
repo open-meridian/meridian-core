@@ -193,6 +193,8 @@ impl Seats {
     }
 
     /// Take the seat for `holder`, saying `why` (4.1 step 1). Blocking.
+    ///
+    /// INTERIM(v33): a take has no bound of its own, so a writer whose take gets no answer from a control database that still holds the connection waits for as long as it does, and no standby takes over meanwhile (by reading; no test); ended by the proposal for M2 4.1.1(d), since giving up on a write needs its own read-back
     pub fn take(&self, holder: &str, why: &str) -> Result<meridian_changes::seat::Taken, NotTaken> {
         let mut first = self.first.lock().unwrap_or_else(|held| held.into_inner());
         meridian_changes::seat::take_items_since(

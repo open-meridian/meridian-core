@@ -397,9 +397,8 @@ impl Mover {
             return Vec::new();
         };
         let _alone = self.one.lock().expect("moves poisoned");
-        let listed = open()
-            .map_err(|failed| meridian_changes::seat::silent(&failed))
-            .and_then(|mut client| assignment::list(&mut client, "bor", None));
+        // Under the lock every move takes: given up on in time.
+        let listed = (self.asks).list_in_time(open, |client| assignment::list(client, "bor", None));
         let listed = match listed {
             Ok(listed) => listed,
             Err(failed) => {

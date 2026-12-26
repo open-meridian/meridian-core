@@ -229,3 +229,28 @@ fn a_feed_is_followed_to_its_end() {
     let now = Follower::now(Some(behind), &mut client, "bor").unwrap();
     assert_eq!(now.watermark(), end.watermark());
 }
+
+/// The sweep that finishes the moves a stopped mover left lists the
+/// record's items within the bound a list has: given up on, it holds
+/// neither its task nor the moves, which wait for one another. Before, a
+/// record that never answered held both as long as it did.
+#[test]
+fn a_sweep_of_the_moves_gives_up_on_a_record_that_never_answers() {
+    let h = two_databases();
+    let hangs = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = hangs.local_addr().unwrap().port();
+    let never = format!("postgres://meridian@127.0.0.1:{port}/record?sslmode=disable");
+    let member = asking(&h, || Err("not asked".into()));
+    let mover = Mover::new(
+        vec![member.database(0).clone(), member.database(1).clone()],
+        Groups::new(0, 2).unwrap(),
+        meridian_changes::moves::Settings::default(),
+        Arc::new(meridian_clock::SystemClock),
+    )
+    .through_record(Arc::new(move || session(&never)), Arc::new(|| None));
+    let (said, swept) = std::sync::mpsc::channel();
+    std::thread::spawn(move || said.send(mover.finish_or_undo().len()));
+    let swept = swept.recv_timeout(READ_WITHIN);
+    assert_eq!(swept, Ok(0), "the sweep is held by the record");
+    drop(hangs);
+}
