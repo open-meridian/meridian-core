@@ -120,6 +120,34 @@ fn a_split_on_any_is_told_its_owner_and_made_there_in_one_re_route() {
     assert!(again.is_err(), "split twice: {again:?}");
 }
 
+/// A range whose row names a writer group past the count, lowered since: the
+/// refusal names the group the count places it in, with no token, since the
+/// row's is not that group's.
+#[test]
+fn a_split_of_a_range_past_the_count_is_told_the_group_that_writes_it() {
+    let m = members("lakeanypast");
+    let past = "UPDATE ownership_assignment SET writer_group = 2
+                 WHERE store = 'lake' AND item = $1";
+    let mut record = postgres::Client::connect(&m.record, postgres::NoTls).unwrap();
+    assert_eq!(record.execute(past, &[&m.dataset]).unwrap(), 1);
+    let refused = asked::within_any(|| split_at(&m.members[0], &m.dataset)).unwrap_err();
+    assert_eq!(owner_of(&missed(&refused)), ("g1", Token::new(0, 0)));
+    // That group's own, under a token it does not hold: named the same.
+    let above = [Token::new(1, 1 << 40).routed(&m.dataset)];
+    let refused = asked::within(Asked::new("g1", &above), || {
+        split_at(&m.members[1], &m.dataset)
+    });
+    let facts = missed(&refused.unwrap_err());
+    assert_eq!(owner_of(&facts), ("g1", Token::new(0, 0)));
+    // By a token it holds, it is asked no other owner of: the split's own
+    // look refuses it until the count or the record is put right.
+    let refused = asked::within(Asked::new("g1", &[]), || {
+        split_at(&m.members[1], &m.dataset)
+    });
+    let refused = refused.unwrap_err();
+    assert!(!routing::is_ownership_refusal(&refused), "{refused}");
+}
+
 /// The range's row unread: UNAVAILABLE, to be asked again, naming no owner,
 /// and nothing split; the row read, its owner is named.
 #[test]
