@@ -339,6 +339,10 @@ archiver's last segment and whether it is failing.
 
 ## An upgrade checked before it changes anything
 
+Adding a database to the book (`bor.databases`) needs the right to list pods
+in the namespace: the chart refuses it while any of the book's pods still runs
+one partition.
+
 Every upgrade runs a preflight first (`preflight.enabled`, on by default): a
 pre-upgrade hook running `meridian-conductor preflight` from the release being
 installed. It answers ready, warning or blocked, each check with its reason,
