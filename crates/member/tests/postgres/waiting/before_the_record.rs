@@ -215,7 +215,11 @@ fn an_instrument_database_from_before_the_record_is_refused_with_nothing_written
         &url,
         "ALTER TABLE instrument_writer_took_over DROP COLUMN generation,
              ADD CONSTRAINT instrument_writer_took_over_pkey PRIMARY KEY (epoch)",
-        &["the instrument store's database", "no schema version"],
+        &[
+            "the instrument store's database",
+            "no schema version",
+            "this release's is 19",
+        ],
     );
 }
 

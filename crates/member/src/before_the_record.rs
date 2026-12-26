@@ -13,12 +13,14 @@ pub enum Before {
         last: i64,
         latest: i64,
     },
-    /// A store that kept none then: its `first` table is there, and `column`
-    /// of `table`, which its first file since the record adds, is not.
+    /// A store that kept no version then: its `first` table is there, and
+    /// `column` of `table`, which its first file since the record adds, is
+    /// not. `latest` is this release's.
     Column {
         first: &'static str,
         table: &'static str,
         column: &'static str,
+        latest: i64,
     },
 }
 
@@ -46,9 +48,10 @@ impl Before {
                 first,
                 table,
                 column,
+                latest,
             } => Ok(
                 (has(client, first, None)? && !has(client, table, Some(column))?).then(|| {
-                    format!("names no schema version, and has no {table}.{column}, which this release's has")
+                    format!("names no schema version, and has no {table}.{column}; this release's is {latest}")
                 }),
             ),
         }

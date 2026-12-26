@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 use meridian_changes::scratch::Scratch;
 
 mod before_the_record;
+mod rolled_back;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
