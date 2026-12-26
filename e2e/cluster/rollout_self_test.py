@@ -177,6 +177,22 @@ def self_test():
     holds("http://127.0.0.1:9" in hostpath, False, "host paths installs with the platform's address")
     holds('"scale", "statefulset"' in hostpath, False, "host paths never scales the database by hand")
     holds("/first-run/apply" in hostpath, True, "host paths answers the wizard")
+    # Root wrote its volumes: the published chart is installed with the
+    # conductor and the database kept as root, the first upgrade leaves that
+    # out, reusing no value, and the second puts it back.
+    helms = [hostpath.partition(begins)[2].partition(")\n")[0] for begins in (
+        'installed = helm("install"', 'up = helm("upgrade", release, CHART', 'kept = helm("upgrade", release, CHART')]
+    holds(["*kept_as_root" in said for said in helms] == [True, False, True], True,
+          "host paths keeps root at its install and its last upgrade, not at the upgrade between")
+    holds('"--reset-values"' in helms[1] and "reuse" not in helms[1], True, "and that one reuses no value")
+    kept = hostpath.partition("kept_as_root = [")[2].partition("]")[0]
+    holds(all(f'"{value}"' in kept for value in (
+        "conductor.runAsUser=0", "database.runAsUser=0", "podSecurityContext.runAsNonRoot=false")), True,
+        "host paths' root: the conductor, the database, and no pod held to runAsNonRoot")
+    makefile = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "Makefile")).read()
+    target = makefile.partition("\ne2e-cluster-host-paths:\n")[2].partition("\n\n")[0]
+    holds("E2E_UPGRADE_FROM=$(E2E_PUBLISHED_CHART)" in target and "E2E_UPGRADE_VERSION" not in target, True,
+          "host paths starts from the chart the other upgrade runs start from")
 
     # A store moved that is not ruled ends the arm before its rollback, every
     # moved store said first (amendment 5 of 2026-12-12; debug-236): each
@@ -1055,7 +1071,7 @@ def self_test():
     for what, text, found, upgrade in (
             ("the cluster's", harness, "floor_found(schemas)\n", "        upgraded(s)\n"),
             ("host paths'", harness, "floor_found(schemas, namespace, full, asked)\n",
-             'up = helm("upgrade", release, CHART, "--reset-then-reuse-values"'),
+             'up = helm("upgrade", release, CHART, "--reset-values"'),
             ("the failover harness's", failover, "UPGRADE_FLOOR.found(rollout.floor_asked(NAMESPACE, FULL), "
              "schemas)\n", '    began = time.time()\n    repository, _, tag = IMAGE.rpartition(":")')):
         holds(0 <= text.find(found) < text.find(upgrade, text.find(found)) < text.find(found) + 1500, True,

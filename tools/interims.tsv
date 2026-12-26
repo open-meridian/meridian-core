@@ -195,7 +195,7 @@ v32	tools/code-structure.toml	the lake keeps the replaced ID's alias from the ev
 v32	tools/code-structure.toml	the lake re-checks a dataset's closed days on a calendar's new version, heard once and sent once; until a re-sender a test shows
 v32	tools/code-structure.toml	the lake's count of a plugin's misses loses a dropped one, which nothing sends again; until a re-sender a test shows
 v32	tools/code-structure.toml	the lake's count of a plugin's misses loses a dropped one, which nothing sends again; until a re-sender a test shows
-v33	Makefile	the host paths run's base pinned to 0.1.852, the last chart whose pods wrote its volumes as root, until storage that takes no group is ruled, by the proposal due before v33's plan, and built in v33 items 9 and 10 (K2b known gaps, row 5)
+v33	Makefile	the host paths run keeps the conductor and the database as root on storage that takes no group (conductor.runAsUser and database.runAsUser 0), until storage that takes no group is ruled, by the proposal due before v33's plan, and built in v33 items 9 and 10 (K2b known gaps, row 5)
 v33	crates/bor/src/execution_id.rs	the old key forms of a fact key are matched for one release, expand-phase code N+1 drops (M8 24.1 item 3)
 v33	crates/bor/src/memory.rs	the old key forms of a fact key are matched for one release, expand-phase code N+1 drops (M8 24.1 item 3)
 v33	crates/bor/src/postgres.rs	the old key forms of a fact key are matched for one release, expand-phase code N+1 drops (M8 24.1 item 3)

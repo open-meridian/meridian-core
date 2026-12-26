@@ -1385,7 +1385,7 @@ e2e-cluster-oidc:
 # ha install where restricted is enforced; and in each a rollback to the
 # published chart, written to, and a second upgrade. The base is the latest
 # published chart, which runs each volume pod as this checkout's does: it
-# stands for the chart dev runs. The host paths run's base is pinned below.
+# stands for the chart dev runs. The host paths run starts from it too.
 #
 # The chart comes from where `publish` pushes it, the latest version unless
 # E2E_UPGRADE_VERSION names one, and its image from the registry it names: the
@@ -1420,17 +1420,15 @@ e2e-cluster-upgrade:
 # upgraded again with root kept. It runs in e2e-cluster's harness, the
 # platform beside it, and goes through first run by the wizard.
 #
-# Its base is the last published chart whose pods ran as root and wrote
-# those volumes as root, the crossing it tests, whatever E2E_UPGRADE_VERSION
-# the other upgrade runs are given.
-# INTERIM(v33): the host paths run's base pinned to 0.1.852, the last chart whose pods wrote its volumes as root, until storage that takes no group is ruled, by the proposal due before v33's plan, and built in v33 items 9 and 10 (K2b known gaps, row 5)
+# Its base is the published chart the other upgrade runs start from, its
+# conductor and database set to run as root: what wrote those volumes as
+# root, and what the upgrade then leaves out.
+# INTERIM(v33): the host paths run keeps the conductor and the database as root on storage that takes no group (conductor.runAsUser and database.runAsUser 0), until storage that takes no group is ruled, by the proposal due before v33's plan, and built in v33 items 9 and 10 (K2b known gaps, row 5)
 #
 #   make e2e-cluster-k3d E2E_CLUSTER_TARGET=e2e-cluster-host-paths
-E2E_HOST_PATHS_BASE = 0.1.852
 .PHONY: e2e-cluster-upgrade e2e-cluster-host-paths
 e2e-cluster-host-paths:
-	@$(MAKE) --no-print-directory e2e-cluster E2E_CLUSTER_METRICS_PORT= E2E_UPGRADE_FROM=$(E2E_PUBLISHED_CHART) \
-	 E2E_UPGRADE_VERSION=$(E2E_HOST_PATHS_BASE) E2E_HOST_PATHS=1
+	@$(MAKE) --no-print-directory e2e-cluster E2E_CLUSTER_METRICS_PORT= E2E_UPGRADE_FROM=$(E2E_PUBLISHED_CHART) E2E_HOST_PATHS=1
 
 # Any of the five cluster runs, on a k3d cluster made for it and removed after:
 # what CI runs, and what anybody with Docker and k3d can run to reproduce it.

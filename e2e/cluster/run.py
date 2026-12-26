@@ -3511,11 +3511,13 @@ def on_host_paths(s):
     """Host paths: storage where the kubelet gives a volume no group. A
     deployment of the published chart of its own, with a deployment of its
     own on the platform, taken through first run by the wizard as this
-    run's own is, its key and its database's data on hostPath volumes (as
-    local-path's `volumeType: hostPath` makes them), written by its root
+    run's own is, its conductor and its database run as root
+    (kept_as_root), its key and its database's data on hostPath volumes (as
+    local-path's `volumeType: hostPath` makes them), written by those root
     pods, its backups on backup.path, a directory on the node, with the WAL
     archive beside them, and an edge plugin whose image names no user
-    (postgres:16-alpine's); upgraded to this checkout's chart, whose conductor (10001) can't read
+    (postgres:16-alpine's); upgraded to this checkout's chart without those
+    settings, whose conductor (10001) can't read
     the key root wrote and stops naming it, so the upgrade's rollout never
     completes, while a backup is still written to backup.path by root
     beside a database now running as 70, and the plugin's container, held
@@ -3640,6 +3642,11 @@ def on_host_paths(s):
     claims = {"key": f"{full}-key", "data": f"data-{full}-database-0"}
     repository, _, tag = IMAGE.rpartition(":")
     ours = ["--set", f"image.repository={repository}", "--set", f"image.tag={tag}"]
+    # What storage that takes no group needs of a chart whose pods run as
+    # users of their own: the published one is installed so, the upgrade
+    # leaves it out, and the last puts it back.
+    kept_as_root = ["--set", "conductor.runAsUser=0", "--set", "database.runAsUser=0",
+                    "--set", "podSecurityContext.runAsNonRoot=false"]
     try:
         run("kubectl", "create", "namespace", namespace)
         apply(f"""
@@ -3675,8 +3682,9 @@ volumeBindingMode: WaitForFirstConsumer
                   "--set", f"sidecars[0].instanceId={STORE_INSTANCE}", "--set", "sidecars[0].roles={custody}",
                   "--set", f"sidecars[0].plugin.image={rootless}", "--set", "sidecars[0].plugin.pullPolicy=IfNotPresent",
                   "--set", "sidecars[0].plugin.args={sh,-c,exec sleep infinity}"]
-        installed = helm("install", release, *PUBLISHED, *values)
-        s.check(installed.returncode == 0, "host paths: the published chart installed, its key and data on hostPath"
+        installed = helm("install", release, *PUBLISHED, *values, *kept_as_root)
+        s.check(installed.returncode == 0, "host paths: the published chart installed, its conductor and database as "
+                "root, its key and data on hostPath"
                 + ("" if installed.returncode == 0 else f": {installed.stderr.strip()[-300:]}"))
         if installed.returncode != 0:
             return
@@ -3739,9 +3747,12 @@ volumeBindingMode: WaitForFirstConsumer
         schemas = schemas_now(asked)
         floor_found(schemas, namespace, full, asked)
         images_on_every_node(s, "host paths: before the upgrade")
-        up = helm("upgrade", release, CHART, "--reset-then-reuse-values", "--timeout", "10m",
-                  *helm_conflicts(release, namespace), *ours)
-        s.check(up.returncode == 0, "host paths: this chart applied"
+        # The values it was installed with, all but kept_as_root: reused, those
+        # would come along, and runAsNonRoot true in their place would hold
+        # backup.path's root pods to it.
+        up = helm("upgrade", release, CHART, "--reset-values", "--timeout", "10m",
+                  *helm_conflicts(release, namespace), *values, *ours)
+        s.check(up.returncode == 0, "host paths: this chart applied without the settings that keep root"
                 + ("" if up.returncode == 0 else f": {up.stderr.strip()[-300:]}"))
 
         def stopped():
@@ -3830,8 +3841,7 @@ volumeBindingMode: WaitForFirstConsumer
         images_on_every_node(s, "host paths: before the second upgrade")
         wrote = tuple(int(part) for part in asked(rollout.STREET_HEAD_SQL).split("|") if part.isdigit())
         kept = helm("upgrade", release, CHART, "--reset-then-reuse-values", "--timeout", "10m",
-                    *helm_conflicts(release, namespace), *ours, "--set", "conductor.runAsUser=0", "--set", "database.runAsUser=0",
-                    "--set", "podSecurityContext.runAsNonRoot=false")
+                    *helm_conflicts(release, namespace), *ours, *kept_as_root)
         s.check(kept.returncode == 0, "host paths: this chart applied with conductor.runAsUser and database.runAsUser 0 "
                 "and podSecurityContext.runAsNonRoot false"
                 + ("" if kept.returncode == 0 else f": {kept.stderr.strip()[-300:]}"))
