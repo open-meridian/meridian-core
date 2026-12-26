@@ -365,7 +365,7 @@ impl Spread {
     /// 1). By the moves' own entries, past the heads the look began with:
     /// the accounts' rows say nothing of a move opened and let go meanwhile.
     fn moved_since(&self, look: &Look) -> Result<Vec<String>> {
-        // INTERIM(v32): over replicas, one that lags can hold an account another holds too, or neither hold it, with no move during the read, and this look does not see it (by reading; no test); ended by a read of every account saying how far each replica is (M2 section 5 rule 4)
+        // INTERIM(v33): over replicas, a read of every account can count one twice or leave one out, silently, where one of them lags: no move was made during the read, so this look does not see it (by reading; no test); ended by a read of every account saying how far each replica is (M2 section 5 rule 4)
         let written = |partition: &String| {
             let holds = |share: &Share| share.partitions.contains(partition);
             look.shares.iter().position(holds)
