@@ -4856,10 +4856,8 @@ impl Store for PostgresStore {
                 self.ask_held(&range)?;
             }
         }
-        // Its rows are found by when they were recorded, which names no range:
-        // every month the lake keeps is locked, so it waits here, holding none
-        // of the heads it takes below.
-        let (_place, mut conn) = self.conn_for_a_timer()?;
+        // It waits here, holding none of the heads it takes below.
+        let (mut place, mut conn) = self.conn_to_remove(dataset)?;
         transaction::write(&mut conn, unavailable, |tx| {
             // A dataset's rows before a time, however many: without the
             // serving session's statement_timeout (section 10a).
@@ -4870,6 +4868,7 @@ impl Store for PostgresStore {
             // (2); migration 8).
             // Every range of the dataset held as a batch holds it (step 3d).
             lock_dataset(tx, dataset)?;
+            let named = self.removal_holds(tx, &mut place, dataset)?;
             let partitions = partitions_of(&mut **tx, &[dataset.to_string()])?;
             // With several groups, each group's own ranges, as this database's
             // rows name them (step 3d; section 6.4): a dataset whose ranges sit
@@ -4929,9 +4928,17 @@ impl Store for PostgresStore {
             } else {
                 ("", "k.recorded_at_ns >= $2")
             };
+            // Each statement of the rows names every range of the dataset, so
+            // it locks their months alone.
+            let within = |alias: &str, at: usize| match &named {
+                Some(_) => format!("AND {alias}.partition = ANY(${at})"),
+                None => String::new(),
+            };
+            let (of_it, its) = (within("lake_row", 3 + several as usize), named.as_ref());
+            let k = within("k", 3 + several as usize);
             let sql = format!(
                 "WITH gone AS (
-                DELETE FROM lake_row WHERE dataset = $1 AND recorded_at_ns < $2 {only}
+                DELETE FROM lake_row WHERE dataset = $1 AND recorded_at_ns < $2 {only} {of_it}
                 RETURNING coalesce(partition, dataset) AS partition, data_type, row_key,
                           sequence, version),
              per_key AS (
@@ -4942,7 +4949,7 @@ impl Store for PostgresStore {
                  WHERE NOT EXISTS (
                        SELECT 1 FROM lake_row k
                         WHERE k.dataset = $1 AND k.data_type = g.data_type
-                          AND k.row_key = g.row_key AND {kept})
+                          AND k.row_key = g.row_key {k} AND {kept})
                  GROUP BY g.partition),
              rows_gone AS (
                 SELECT partition, count(*) AS n, max(sequence) AS last FROM gone
@@ -4950,12 +4957,11 @@ impl Store for PostgresStore {
              SELECT r.partition, r.n, r.last, coalesce(k.n, 0)
                FROM rows_gone r LEFT JOIN keys_gone k USING (partition)"
             );
-            let gone = if several {
-                tx.query(&sql, &[&dataset, &recorded_before_ns, &ours])
-            } else {
-                tx.query(&sql, &[&dataset, &recorded_before_ns])
-            }
-            .map_err(unavailable)?;
+            let mut given: Vec<&(dyn postgres::types::ToSql + Sync)> =
+                vec![&dataset, &recorded_before_ns];
+            given.extend(several.then_some(&ours as &(dyn postgres::types::ToSql + Sync)));
+            given.extend(its.map(|its| its as &(dyn postgres::types::ToSql + Sync)));
+            let gone = tx.query(&sql, &given).map_err(unavailable)?;
             let mut removed = 0u64;
             for range in &gone {
                 let partition: String = range.get(0);
@@ -4977,16 +4983,18 @@ impl Store for PostgresStore {
                 // version went is gone whole, its earlier versions recorded
                 // before it; a key whose version in force went (a rate's, by
                 // published time) is in force at the one left that takes it.
-                tx.execute(
+                let (r, f) = (within("r", 2), within("f", 2));
+                let mut given: Vec<&(dyn postgres::types::ToSql + Sync)> = vec![&dataset];
+                given.extend(its.map(|its| its as &(dyn postgres::types::ToSql + Sync)));
+                let sql = format!(
                     "DELETE FROM lake_latest l
                   WHERE l.dataset = $1
                     AND NOT EXISTS (SELECT 1 FROM lake_row r
                                      WHERE r.dataset = l.dataset AND r.data_type = l.data_type
-                                       AND r.row_key = l.row_key AND r.version = l.version)",
-                    &[&dataset],
-                )
-                .map_err(unavailable)?;
-                tx.execute(
+                                       AND r.row_key = l.row_key AND r.version = l.version {r})"
+                );
+                tx.execute(&sql, &given).map_err(unavailable)?;
+                let sql = format!(
                     "UPDATE lake_latest l
                     SET (force_partition, force_sequence, force_version, force_published,
                          force_valid_from, subject, kind, venue_id, interval_ns, latest_key,
@@ -4996,17 +5004,16 @@ impl Store for PostgresStore {
                                 r.venue_id, r.interval_ns, r.latest_key, r.quality
                            FROM lake_row r
                           WHERE r.dataset = l.dataset AND r.data_type = l.data_type
-                            AND r.row_key = l.row_key
+                            AND r.row_key = l.row_key {r}
                           ORDER BY coalesce(r.published_at_ns, 0) DESC, r.version DESC
                           LIMIT 1)
                   WHERE l.dataset = $1
                     AND NOT EXISTS (SELECT 1 FROM lake_row f
                                      WHERE f.dataset = l.dataset AND f.data_type = l.data_type
                                        AND f.row_key = l.row_key
-                                       AND f.version = l.force_version)",
-                    &[&dataset],
-                )
-                .map_err(unavailable)?;
+                                       AND f.version = l.force_version {f})"
+                );
+                tx.execute(&sql, &given).map_err(unavailable)?;
                 tx.execute(
                 "INSERT INTO lake_removal (dataset, rows_removed, recorded_before_ns, why, at_ns)
                  VALUES ($1, $2, $3, $4, $5)",
@@ -5019,6 +5026,14 @@ impl Store for PostgresStore {
                 ],
             )
             .map_err(unavailable)?;
+            }
+            // A move copies a range here without the dataset's lock: one that
+            // came since the ranges were named was not looked at above.
+            if self.ranges_of_it(&mut **tx, dataset)?.0 != named {
+                return Err(StoreError::Held(format!(
+                    "dataset {dataset}: a range of it came as its rows were removed: none is, \
+                     and the next round removes them"
+                )));
             }
             Ok(removed)
         })

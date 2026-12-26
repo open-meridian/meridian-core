@@ -23,7 +23,7 @@
 //! figure is given, and classed by reading the statement where none is.
 //! "Statements" counts each naming of `lake_row` in the file's SQL: 58 in
 //! `postgres.rs`, 1 in `postgres/places.rs` and 6 in `postgres/moves.rs`,
-//! of which 6 are bounded, 1 is latest, 33 are a range's gap and 25 the
+//! of which 6 are bounded, 1 is latest, 38 are a range's gap and 20 the
 //! lake's.
 //!
 //! The classes: **bounded** (its months named, or few by rule), **latest**
@@ -39,7 +39,7 @@
 //! its ranges are. One of the *lake* class is counted where every month the
 //! lake keeps fits the share. KNOWN GAP: past that it is not, nor is
 //! anything here that no caller waits on, but retention, which waits its
-//! turn at every month (v32): the backfills, the scrub, a page converted,
+//! turn (v32): the backfills, the scrub, a page converted,
 //! and a move's statements.
 //!
 //! | Statement of `lake_row` (`postgres.rs`) | Statements | Class | Locks |
@@ -64,7 +64,7 @@
 //! | `lowest_kept`, `dated_range`, `dated_on`, `row_version` | 5 | KNOWN GAP, range | |
 //! | a dataset read whole (`read_dataset`, `read_dataset_each`, `read_dataset_versions`) | 4 | KNOWN GAP, range | |
 //! | the change log's page (`read_changes`) | 1 | KNOWN GAP, range | one range; it cuts at a sequence |
-//! | retention (`remove_before`) | 5 | KNOWN GAP, lake | 16 a month written; by recorded time, not valid time, and it names no range |
+//! | retention (`remove_before`) | 5 | KNOWN GAP, range | 16 a month written, of its dataset's ranges: by recorded time, not valid time. Lake, while the release before's table is converted or where a range's table has no row of `lake_partition` |
 //! | the backfills at every start (`backfill_latest_keys`, `backfill_listing`, `backfill_published`) | 6 | KNOWN GAP, lake | |
 //! | the scrub (`scrub_rows`) | 4 | KNOWN GAP, lake | |
 //!

@@ -48,6 +48,16 @@ const EVERY_MONTH: &str = "SELECT count(*) FROM pg_inherits m
        JOIN pg_inherits r ON r.inhrelid = m.inhparent
       WHERE r.inhparent = 'lake_row'::regclass";
 
+/// Whether a row's range may be one no row of `lake_partition` names: a
+/// range's table none does, or the release before's table, whose rows are of
+/// any, while it is still converted.
+const A_RANGE_UNNAMED: &str = "SELECT to_regclass('lake_row_legacy') IS NOT NULL OR EXISTS (
+     SELECT c.relname::text FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid
+      WHERE i.inhparent = 'lake_row'::regclass
+     EXCEPT
+     SELECT 'lake_row_' || left(encode(sha256(convert_to(p.dataset, 'UTF8')), 'hex'), 16)
+       FROM lake_partition p)";
+
 /// The datasets ($1) once each, in the order the database keeps their rows in.
 const IN_ITS_ORDER: &str = "SELECT d.id FROM unnest($1::text[]) AS d(id)
       GROUP BY d.id ORDER BY d.id";
@@ -461,20 +471,58 @@ impl PostgresStore {
         self.conn_at(place, end)
     }
 
+    /// The ranges retention names to remove `dataset`'s rows, and the months
+    /// it locks: its own, each with every month kept of it here, whichever
+    /// database answers for it; or none, and every month of the lake, where
+    /// one of its rows may be of a range that nothing names
+    /// ([`A_RANGE_UNNAMED`]).
+    pub(super) fn ranges_of_it(
+        &self,
+        client: &mut impl GenericClient,
+        dataset: &str,
+    ) -> Result<(Option<Vec<String>>, u64)> {
+        let unnamed = client.query_one(A_RANGE_UNNAMED, &[]);
+        if unnamed.map_err(unavailable)?.get(0) {
+            let months = client.query_one(EVERY_MONTH, &[]).map_err(unavailable)?;
+            return Ok((None, months.get::<_, i64>(0) as u64));
+        }
+        let found = ranges_and_months(client, &[dataset.to_string()])?;
+        let months = found.values().sum();
+        Ok((Some(found.into_keys().collect()), months))
+    }
+
+    /// A session to remove `dataset`'s rows on, and its place: for the lake's
+    /// own timer, which no caller waits on, so it takes a read's turn, behind
+    /// every write, and what it is refused its next round does.
+    pub(super) fn conn_to_remove(&self, dataset: &str) -> Result<(Place, Connection)> {
+        let end = self.given_up_at();
+        if self.joined.gate().share().is_none() {
+            return self.conn_at(Place::uncounted(), end);
+        }
+        let (_, months) = self.ranges_of_it(&mut *self.conn_by(end)?, dataset)?;
+        let place = self.room(Asks::Read, months * A_MONTH_WRITTEN, end)?;
+        self.conn_at(place, end)
+    }
+
+    /// [`Self::ranges_of_it`] as retention's transaction reads them, their
+    /// months held to its `place`, never waited for.
+    pub(super) fn removal_holds(
+        &self,
+        tx: &mut Transaction<'_>,
+        place: &mut Place,
+        dataset: &str,
+    ) -> Result<Option<Vec<String>>> {
+        let (named, months) = self.ranges_of_it(tx, dataset)?;
+        let locks = months * A_MONTH_WRITTEN;
+        match place.grows_to(locks, || held_by_others(tx))? {
+            true => Ok(named),
+            false => Err(no_room(Asks::Read, &grown(locks))),
+        }
+    }
+
     /// A session for a statement that names no range, and its place: it
     /// locks every month the lake keeps.
     pub(super) fn conn_to_read_every_month(&self) -> Result<(Place, Connection)> {
-        self.conn_for_every_month(A_MONTH_READ)
-    }
-
-    /// [`Self::conn_to_read_every_month`] for the lake's own timer, its
-    /// statement writing: no caller waits on it, so it takes a read's turn,
-    /// behind every write, and what it is refused its next round does.
-    pub(super) fn conn_for_a_timer(&self) -> Result<(Place, Connection)> {
-        self.conn_for_every_month(A_MONTH_WRITTEN)
-    }
-
-    fn conn_for_every_month(&self, a_month: u64) -> Result<(Place, Connection)> {
         let end = self.given_up_at();
         if self.joined.gate().share().is_none() {
             return self.conn_at(Place::uncounted(), end);
@@ -493,7 +541,7 @@ impl PostgresStore {
                 months as u64
             }
         };
-        let place = self.room(Asks::Read, months * a_month, end)?;
+        let place = self.room(Asks::Read, months * A_MONTH_READ, end)?;
         self.conn_at(place, end)
     }
 
