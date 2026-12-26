@@ -16904,6 +16904,9 @@ mod out_of_reach;
 #[path = "postgres/other_counts.rs"]
 mod other_counts;
 
+#[path = "postgres/places.rs"]
+mod places;
+
 #[path = "postgres/placing.rs"]
 mod placing;
 

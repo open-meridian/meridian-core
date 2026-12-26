@@ -30,6 +30,7 @@ mod listed;
 mod look;
 mod moves;
 mod pinned;
+mod places;
 mod placing;
 mod room;
 pub(crate) use placing::whereabouts_unread;
@@ -4798,7 +4799,10 @@ impl Store for PostgresStore {
             .iter()
             .map(|(dataset, sequence, _)| (dataset.clone(), *sequence as i64))
             .unzip();
-        let (_place, mut conn) = self.conn_to_read_every_month()?;
+        let mut named: Vec<String> = datasets.clone();
+        named.sort();
+        named.dedup();
+        let (mut place, mut conn) = self.conn_to_read(&named)?;
         let mut tx = conn
             .build_transaction()
             .isolation_level(IsolationLevel::RepeatableRead)
@@ -4806,26 +4810,17 @@ impl Store for PostgresStore {
             .start()
             .map_err(unavailable)?;
         // Its heads from this snapshot, where its thread asked (stage C).
-        note_snapshot(
-            &mut tx,
-            &places.iter().map(|(d, _, _)| d.clone()).collect::<Vec<_>>(),
-        )?;
+        note_snapshot(&mut tx, &named)?;
+        // Every range kept in this database, open or closed, and not those
+        // `served_partitions` answers here: a row was chosen where its range
+        // was read then, and one that is moving, read in neither database
+        // or in the other by now, still has it here.
+        let partitions = self.kept_partitions(&mut tx, &named, &mut place)?;
         let code = data_type.code();
-        // Each place by the month's unique (dataset, sequence) index alone:
-        // its data type named so no index leads with it. A month not yet
-        // analysed otherwise took the subject index, whose sequence follows
-        // the subject, and scanned the dataset's every row of the type for
-        // each place -- a page's 500 places in seconds, its burst past the
-        // pool's wait (CI run 43560029609; base fd50b1b0 the same, half its
-        // runs).
         let found = tx
             .query(
-                "SELECT r.body, p.n
-                   FROM unnest($1::text[], $2::bigint[]) WITH ORDINALITY AS p(dataset, sequence, n)
-                   JOIN lake_row r ON r.dataset = p.dataset AND r.sequence = p.sequence
-                  WHERE r.data_type + 0::smallint = $3
-                  ORDER BY p.n",
-                &[&datasets, &sequences, &code],
+                places::ROWS_AT,
+                &[&datasets, &sequences, &code, &partitions],
             )
             .map_err(unavailable)?;
         // Two ranges split from one number on from the same sequence: each
@@ -4839,9 +4834,6 @@ impl Store for PostgresStore {
                 out.push(found);
             }
         }
-        let mut named: Vec<String> = datasets;
-        named.sort();
-        named.dedup();
         let amendments = amendments_for(&mut tx, &out)?;
         let assessments = assessments_of(&mut tx, &out)?;
         tx.commit().map_err(unavailable)?;

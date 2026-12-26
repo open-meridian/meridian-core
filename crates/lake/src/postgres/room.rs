@@ -227,9 +227,8 @@ impl PostgresStore {
     /// locks every month the lake keeps.
     ///
     /// KNOWN GAP: one that needs more than the member's whole share goes
-    /// uncounted, as before the gate. A page's rows are read so
-    /// (`rows_at`), many a second, and one at a time they would hold each
-    /// other up; they are to name their ranges.
+    /// uncounted, as before the gate. The datasets' listing's counts alone
+    /// are read so.
     pub(super) fn conn_to_read_every_month(&self) -> Result<(Place, Connection)> {
         let end = self.given_up_at();
         let Some(share) = self.gate.share() else {

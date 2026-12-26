@@ -428,6 +428,46 @@ fn months_locked(lake: &Lake, dataset: &str, its: bool) -> i64 {
         .get(0)
 }
 
+pub(super) fn place_of(row: &Observation) -> (String, u64, u32) {
+    let key = meridian_lake::range::key_hash(&row.meta().row_key);
+    (row.dataset().to_string(), row.meta().sequence, key)
+}
+
+/// A page's rows read again by their places lock the months of the page's
+/// datasets alone, and are counted at them.
+#[test]
+fn a_pages_rows_lock_the_months_of_its_datasets_alone() {
+    let lake = Lake::of(3);
+    let dataset = &lake.datasets[0];
+    let store = Arc::new(lake.member(2).with_lock_budget(100 * A_READ));
+    let more = (1..4).map(|n| trade(dataset, &format!("m{n}"), "INS-1", FROM_NS + n));
+    store.record(dataset, more.collect(), 2).unwrap();
+    let chosen = store.read(&latest_query(dataset, "INS-1", false)).unwrap();
+    let mut places: Vec<_> = chosen.iter().map(place_of).collect();
+    places.reverse();
+    assert_eq!(places.len(), 4);
+
+    // Stopped past its rows, their locks held, at what was said of them.
+    let mut raw = lake.raw();
+    let mut held = raw.transaction().unwrap();
+    held.batch_execute("LOCK TABLE lake_closed_day IN ACCESS EXCLUSIVE MODE")
+        .unwrap();
+    let page = {
+        let (store, places) = (Arc::clone(&store), places.clone());
+        std::thread::spawn(move || store.rows_at(DataType::Trade, &places, 0))
+    };
+    assert!(
+        soon(|| months_locked(&lake, dataset, true) == MONTHS as i64),
+        "its rows were never read"
+    );
+    assert_eq!(months_locked(&lake, dataset, false), 0, "another's months");
+    assert_eq!(store.locks_in_flight().1, A_READ);
+    held.rollback().unwrap();
+    let rows = page.join().unwrap().unwrap();
+    assert_eq!(rows.iter().map(place_of).collect::<Vec<_>>(), places);
+    assert_eq!(store.locks_in_flight().1, 0);
+}
+
 /// The rows after a watermark lock the months of their datasets alone, and
 /// are counted at them, whichever way they are chosen: in force, as published by a time, and every version of an outcome.
 #[test]
