@@ -164,6 +164,32 @@ async fn proposals_for_accounts_of_two_groups_are_each_recorded_once() {
     blocking(move || drop((zero, one, h)));
 }
 
+/// The key is compared per account, and nothing compares the call's set of
+/// them: sent again under its key as (A, C) where it was (A, B), A is
+/// answered as recorded, C, of B's own group, is recorded once, and B's stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_key_sent_again_with_another_account_records_that_one_and_leaves_the_rest() {
+    let (h, [zero, one], [a, b]) = two_groups("ACC-T31S", true).await;
+    let opened = accounts_in("ACC-T31SC", &b.partition, 1, &h.one.0, h.one.1.as_ref()).await;
+    let c = Placed {
+        partition: b.partition.clone(),
+        account: opened.into_iter().next().unwrap(),
+    };
+    blocking(|| {
+        let first = [zero.asked(&h, &[&a]), one.asked(&h, &[&b])];
+        assert!(first.iter().all(Result::is_ok), "{first:?}");
+        let then = [zero.asked(&h, &[&a]), one.asked(&h, &[&c])];
+        assert_eq!(then[0], first[0], "A answered as recorded");
+        let added = then[1].as_ref().expect("C is new under the key");
+        assert_ne!(Ok(added), first[1].as_ref());
+        assert_eq!(one.asked(&h, &[&c]).as_ref(), Ok(added), "C recorded once");
+        assert_eq!((proposed(&h, &a), proposed(&h, &b)), once_each());
+        assert_eq!(proposed(&h, &c), [0, 1]);
+        assert_eq!(one.asked(&h, &[&b]), first[1], "B as it was");
+    });
+    blocking(move || drop((zero, one, h)));
+}
+
 /// One entry of the first account's in group 0's database, and one of the
 /// second's in group 1's.
 fn once_each() -> (Vec<usize>, Vec<usize>) {
