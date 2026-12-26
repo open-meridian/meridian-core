@@ -24,6 +24,7 @@ use meridian_domain::v1::{
     EntitlementsChangedEvent, InstrumentType, ObservationsWantedEvent, SourcePriority,
 };
 
+mod answering;
 mod counted;
 mod heads;
 mod listed;
@@ -443,6 +444,11 @@ impl PostgresStore {
     }
 
     pub fn connect(url: &str, pool_size: u32) -> Result<Self> {
+        Self::over(url, pool_size, Sessions::new)
+    }
+
+    /// The store over the sessions `made` makes of its pool.
+    fn over(url: &str, pool_size: u32, made: meridian_changes::answering::Made) -> Result<Self> {
         let mut config = meridian_changes::database_config(url).map_err(unavailable)?;
         // The lake's batches commit locally, never waiting on a synchronous
         // standby (step 3b, spec section 4, question 5): its rows are
@@ -464,8 +470,8 @@ impl PostgresStore {
         let pool = meridian_changes::pool(pool_size).connection_customizer(Box::new(
             meridian_changes::timeline::Watching(std::sync::Arc::clone(&watch)),
         ));
-        let pool = Sessions::new(pool, config, tls, Answers::of("the lake's database"))
-            .map_err(unavailable)?;
+        let pool =
+            made(pool, config, tls, Answers::of("the lake's database")).map_err(unavailable)?;
         Ok(Self {
             pool,
             fence: meridian_changes::Fence::new(),

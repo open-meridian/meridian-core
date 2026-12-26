@@ -24,6 +24,8 @@ mod heads;
 mod passed_over;
 #[path = "silent/record.rs"]
 mod record;
+#[path = "silent/starting.rs"]
+mod starting;
 #[path = "silent/sweeps.rs"]
 mod sweeps;
 #[path = "silent/taken_from.rs"]
