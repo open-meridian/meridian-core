@@ -524,15 +524,7 @@ impl PostgresStore {
     /// refused by its own rows once the stamp landed under it. Read on a
     /// connection as the pool gives it: a look that raises nothing.
     pub fn stamped(&self) -> Result<bool> {
-        let mut conn = self.pool.get().map_err(unavailable)?;
-        let generation: i32 = conn
-            .query_one(
-                "SELECT generation FROM lake_change_head WHERE partition = 'control'",
-                &[],
-            )
-            .map_err(unavailable)?
-            .get(0);
-        Ok(generation > 0)
+        Ok(self.control_stamped()?.is_some())
     }
 
     /// Stamp every head, range and writer-group row still at generation 0

@@ -32,9 +32,10 @@ fn a_silent_databases_items_are_named_and_a_head_a_move_left_elsewhere_is_not_th
     let answered = heads_answering(&named, 3, ask).unwrap();
     assert_eq!(
         answered.heads,
-        heads(&[("A", 4), ("C", 5), ("control", 9)]),
+        heads(&[("A", 4), ("C", 5)]),
         "each answering database's, the furthest where a move left two"
     );
+    assert_eq!(answered.control, Some(9), "said apart from the rest");
     assert_eq!(silent(&answered), [("B", 1)]);
     assert_eq!(&*answered.silent["B"].why, "no route to it");
 }
@@ -56,6 +57,7 @@ fn control_waits_for_database_0_alone() {
     let answered = heads_answering(&named(&[("A", Some(1))]), 2, ask).unwrap();
     assert_eq!(answered.heads, heads(&[("A", 1)]));
     assert_eq!(silent(&answered), [("control", 0)]);
+    assert_eq!(answered.control, None, "not database 1's");
 }
 
 #[test]
@@ -129,6 +131,7 @@ fn an_item_is_begun_at_the_head_read_with_the_furthest_page_let_go_before() {
     let answered = Answered {
         heads: heads(&[("A", 4), ("B", 3)]),
         silent: [("D".to_string(), still)].into(),
+        control: None,
     };
     let mut begun = Vec::new();
     assert_eq!(waiting.begin(&answered, |item| begun.push(item)), 1);

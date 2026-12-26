@@ -4,6 +4,8 @@
 use meridian_bus::read_after::Position;
 use meridian_changes::not_begun::{heads_answering, Answered, NotBegun};
 
+use meridian_changes::CONTROL;
+
 use super::*;
 
 type Then = Box<dyn FnOnce() + Send>;
@@ -11,6 +13,8 @@ type Then = Box<dyn FnOnce() + Send>;
 /// The record's two databases, as a reader's look reads them.
 struct Databases {
     record: Arc<Record>,
+    /// Which one falls silent.
+    which: u32,
     silent: AtomicBool,
     asked: AtomicU64,
     /// Done once, after the next look read the heads and before it has them.
@@ -19,8 +23,13 @@ struct Databases {
 
 impl Databases {
     fn of(record: &Arc<Record>, silent: bool) -> Arc<Self> {
+        Self::with(record, 1, silent)
+    }
+
+    fn with(record: &Arc<Record>, which: u32, silent: bool) -> Arc<Self> {
         Arc::new(Self {
             record: Arc::clone(record),
+            which,
             silent: AtomicBool::new(silent),
             asked: AtomicU64::new(0),
             then: Mutex::default(),
@@ -32,12 +41,13 @@ impl Databases {
         let named = [("P0".to_string(), Some(0)), ("P1".to_string(), Some(1))].into();
         let every = self.record.shape.lock().unwrap().heads.clone();
         let answered = heads_answering(&named, 2, |database| {
-            if database == 1 && self.silent.load(Ordering::SeqCst) {
+            if database == self.which && self.silent.load(Ordering::SeqCst) {
                 return Err("no route to it".into());
             }
             let its = format!("P{database}");
-            let held = every.get(&its).map(|head| (its, *head));
-            Ok(held.into_iter().collect())
+            let mut held = every.clone();
+            held.retain(|item, _| *item == its || (database == 0 && item == CONTROL));
+            Ok(held)
         });
         if let Some(then) = self.then.lock().unwrap().take() {
             then();
@@ -214,4 +224,61 @@ fn a_reader_started_from_every_databases_heads_begins_nothing_later() {
     assert_eq!(heads, [("P0".to_string(), 2)].into());
     followed.begin().unwrap();
     assert_eq!(followed.heads().len(), 1);
+}
+
+/// `control` begun at 0, with a page of it let go before, had the reader
+/// read the whole of its log. 41 is committed, and its page let go, after
+/// the look read the head, 40.
+#[tokio::test(flavor = "multi_thread")]
+async fn control_let_go_then_begun_is_read_from_its_own_head_and_no_further_back() {
+    let record = Record::of(&[("P0", 2), ("P1", 15), (CONTROL, 40)]);
+    let databases = Databases::with(&record, 0, true);
+    let (bus, followed, applied) = started("member-test-begun-control", &databases).await;
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+
+    databases.silent.store(false, Ordering::SeqCst);
+    let (committed, let_go) = (Arc::clone(&record), Arc::clone(&applied));
+    *databases.then.lock().unwrap() = Some(Box::new(move || {
+        committed.head(CONTROL, 41);
+        meridian_changes::publish(&bus, "book", 40, &[committed.change(CONTROL, 41)]);
+        let by = Instant::now() + Duration::from_secs(5);
+        while let_go.let_go.lock().unwrap().is_empty() {
+            assert!(Instant::now() < by, "control's page was not let go");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }));
+    let looking = Arc::clone(&followed);
+    let begun = tokio::task::spawn_blocking(move || looking.begin());
+    begun.await.unwrap().unwrap();
+
+    until("41 read", || followed.heads().get(CONTROL) == Some(&41)).await;
+    assert_eq!(*applied.changes.lock().unwrap(), [41]);
+    let asked = record.shape.lock().unwrap().asked.clone();
+    let of_control = asked.iter().filter(|(partition, _)| partition == CONTROL);
+    assert!(
+        of_control.clone().all(|(_, after)| *after == 40),
+        "{asked:?}"
+    );
+}
+
+/// Its head is the begin's alone: a reply's watermarks name `control` only
+/// once a page of it is applied, as a reader started whole names it.
+#[test]
+fn controls_head_is_in_no_position_a_reader_answers_with() {
+    let record = Record::of(&[("P0", 2), ("P1", 15), (CONTROL, 40)]);
+    for which in [0, 1] {
+        let databases = Databases::with(&record, which, true);
+        let read = Arc::clone(&databases);
+        let left = Arc::new(NotBegun::new("book"));
+        let followed = Followed::from_answering(move || read.read(), Arc::clone(&left)).unwrap();
+        assert_eq!(left.refuses(CONTROL).is_some(), which == 0);
+        assert_eq!(followed.heads().get(CONTROL), None, "at the start");
+        databases.silent.store(false, Ordering::SeqCst);
+        followed.begin().unwrap();
+        assert!(left.is_empty());
+        assert_eq!(
+            followed.heads(),
+            [("P0".into(), 2), ("P1".into(), 15)].into()
+        );
+    }
 }

@@ -587,7 +587,7 @@ impl ChangeLog for Record {
                     "the database is failing over".into(),
                 ));
             }
-            if partition == meridian_changes::CONTROL {
+            if partition == "control" && !shape.heads.contains_key(partition) {
                 return Ok(ReadChangesReply {
                     head: 0,
                     epoch: shape.control_epoch,

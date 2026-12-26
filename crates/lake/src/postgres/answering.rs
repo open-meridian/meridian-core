@@ -9,7 +9,7 @@ use std::sync::Arc;
 use meridian_changes::answering::Sessions;
 use meridian_changes::not_begun::{self, Answered};
 
-use super::PostgresStore;
+use super::{unavailable, PostgresStore};
 use crate::store::{Result, Store, StoreError};
 
 impl PostgresStore {
@@ -36,13 +36,30 @@ impl PostgresStore {
     /// Its heads, where it is at the schema this binary serves and its
     /// migrate has stamped it: until then the record may lack its items, and
     /// one it lacks would be answered as never begun (M2 2.5 rule 1).
+    /// `control`'s among them, read first: a reader begun from it reads what
+    /// was committed since.
     fn heads_to_serve(&self) -> Result<HashMap<String, u64>> {
         self.verify()?;
-        if !self.stamped()? {
+        let Some(control) = self.control_stamped()? else {
             return Err(StoreError::Unavailable(
                 "it is not seeded in the ownership record yet".into(),
             ));
-        }
-        Ok(self.heads()?.into_iter().collect())
+        };
+        let control = (meridian_changes::CONTROL.to_string(), control);
+        Ok(self.heads()?.into_iter().chain([control]).collect())
+    }
+
+    /// `control`'s head here, or none until the migrate has stamped it
+    /// ([`Self::stamped`]).
+    pub(super) fn control_stamped(&self) -> Result<Option<u64>> {
+        let mut conn = self.pool.get().map_err(unavailable)?;
+        let head = conn
+            .query_one(
+                "SELECT sequence, generation FROM lake_change_head WHERE partition = 'control'",
+                &[],
+            )
+            .map_err(unavailable)?;
+        let stamped = head.get::<_, i32>(1) > 0;
+        Ok(stamped.then(|| head.get::<_, i64>(0).max(0) as u64))
     }
 }

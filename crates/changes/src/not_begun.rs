@@ -30,6 +30,10 @@ pub struct Answered {
     /// Each item the record names in a database that did not answer: none
     /// has a head above, though a move left one in a database that did.
     pub silent: BTreeMap<String, Silent>,
+    /// `control`'s head in database 0, where it says one: the begin's alone
+    /// ([`NotBegun::begin`]). No reader starts from it, reconciles with it
+    /// or answers with it.
+    pub control: Option<u64>,
 }
 
 /// Each of `databases` databases asked for its heads, all at the same time,
@@ -39,7 +43,8 @@ pub struct Answered {
 ///
 /// `named` is the record's word on each item ([`crate::reach::Reach::named`]),
 /// read before this. `control` is database 0's. An item the record places
-/// nowhere yet may be in the silent one, unless a head of it answered.
+/// nowhere yet may be in the silent one, unless a head of it answered. Its
+/// head is said apart from the rest ([`Answered::control`]).
 ///
 /// `ask` answers only for a database connected, verified and seeded: its
 /// caller's to hold.
@@ -49,10 +54,13 @@ pub fn heads_answering(
     ask: impl Fn(u32) -> Asked + Sync,
 ) -> Result<Answered, String> {
     let mut heads: HashMap<String, u64> = HashMap::new();
+    let mut control = None;
     let mut quiet: Vec<Silent> = Vec::new();
     for (database, asked) in (0..).zip(at_the_same_time(databases, ask)) {
         match asked {
-            Ok(held) => {
+            Ok(mut held) => {
+                let its = held.remove(crate::CONTROL).filter(|_| database == 0);
+                control = control.or(its);
                 for (item, head) in held {
                     let at = heads.entry(item).or_insert(head);
                     *at = (*at).max(head);
@@ -71,18 +79,22 @@ pub fn heads_answering(
         Some(database) => quiet.iter().find(|silent| silent.database == database),
         None => quiet.first().filter(|_| !heads.contains_key(item)),
     };
-    let control = (crate::CONTROL, Some(0));
+    let of_control = (crate::CONTROL, Some(0));
     let silent: BTreeMap<String, Silent> = named
         .iter()
         .map(|(item, database)| (item.as_str(), *database))
         .filter(|(item, _)| *item != crate::CONTROL)
-        .chain([control])
+        .chain([of_control])
         .filter_map(|(item, database)| {
             Some((item.to_string(), in_a_silent_one(item, database)?.clone()))
         })
         .collect();
     heads.retain(|item, _| !silent.contains_key(item));
-    Ok(Answered { heads, silent })
+    Ok(Answered {
+        heads,
+        silent,
+        control,
+    })
 }
 
 /// What one database said of its heads, or why it did not.
@@ -204,7 +216,10 @@ impl NotBegun {
                 waiting.silent = silent.clone();
                 return true;
             }
-            let head = answered.heads.get(item).copied();
+            let head = match item.as_str() {
+                crate::CONTROL => answered.control,
+                _ => answered.heads.get(item).copied(),
+            };
             if let Some(head) = head.or(waiting.heard.map(|_| 0)) {
                 position(Begun {
                     item: item.to_string(),

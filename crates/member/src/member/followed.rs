@@ -80,7 +80,10 @@ impl Followed {
         }
         let answered = (beginning.read)()?;
         let left = beginning.left.begin(&answered, |begun| {
-            self.set(&begun.item, begun.head);
+            // `control`'s is the follower's alone, until a page is applied.
+            if begun.item != meridian_changes::CONTROL {
+                self.set(&begun.item, begun.head);
+            }
             beginning.begun.lock().expect("begun poisoned").push(begun);
         });
         if left < before {
@@ -139,6 +142,9 @@ impl Following {
     /// what is held of it dropped, as one first heard is, since the pages
     /// let go were never applied; and one past that head is a gap, read
     /// from the writer as any is.
+    /// A page of `control` lost on the tail meanwhile needs nothing more: a
+    /// silent database commits none, and all that is held is dropped here as
+    /// `control` is begun.
     pub(super) fn take_begun(
         &self,
         at: &mut HashMap<String, u64>,
@@ -181,13 +187,15 @@ impl Following {
                     let heads = primary.all_heads().unwrap_or_else(|| Ok(HashMap::new()))?;
                     Ok(Answered {
                         heads,
-                        silent: BTreeMap::new(),
+                        ..Answered::default()
                     })
                 })
             }
         };
         let answered = tokio::task::spawn_blocking(read).await;
-        let Answered { mut heads, silent } = match answered
+        let Answered {
+            mut heads, silent, ..
+        } = match answered
             .map_err(|failed| failed.to_string())
             .and_then(|answered| answered)
         {

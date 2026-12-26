@@ -66,8 +66,14 @@ fn a_database_is_read_by_a_starting_reader_once_it_answers_verified_and_seeded()
     version(1);
     left("newer than this binary");
     version(-1);
+    let head = "UPDATE lake_change_head SET sequence = $1 WHERE partition = 'control'";
+    for (d, at) in [(0, 7i64), (1, 9)] {
+        let mut admin = postgres::Client::connect(&lake.urls[d], postgres::NoTls).unwrap();
+        assert_eq!(admin.execute(head, &[&at]).unwrap(), 1);
+    }
     let answered = read();
     assert!(answered.silent.is_empty(), "{answered:?}");
     assert!(answered.heads[&near] > 0 && answered.heads[&far] > 0);
-    println!("control's head: {:?}", answered.heads.get("control"));
+    assert_eq!(answered.control, Some(7), "database 0's");
+    assert!(!answered.heads.contains_key("control"), "{answered:?}");
 }
