@@ -37,6 +37,7 @@ use prost::Message;
 use crate::book::Book;
 use crate::booked_children::{block_members, corrected_moves, left_to_the_sweep};
 use crate::booking::{self, ChildMove, MemberView};
+use crate::children_owed::Owed;
 use crate::decide::{Context, Made};
 use crate::prior_reads::order_records;
 pub use crate::prior_reads::{agent_orders_demo_only, local_record_orders};
@@ -577,131 +578,29 @@ pub fn link_net_members(
 
 /// Every child entry owed, across the deployment (W11.30): each allocation of
 /// a live booking received by its account, and each received allocation its
-/// booking no longer carries withdrawn. Says how many it made.
+/// booking no longer carries withdrawn. Says how many it made. An account
+/// that can't be read is left for the next pass ([`Owed`]).
 pub fn sweep_children(bus: &Bus, store: &dyn Store) -> Result<usize, String> {
-    // One account replayed at a time, its book dropped before the next
-    // (approved 2026-10-15, after the book's pod was OOMKilled): what the
-    // cross-account checks need is kept as keys alone -- the allocations
-    // each account received, and those each live booking carries.
-    let accounts = store.accounts().map_err(|failed| failed.to_string())?;
-    let mut moves = Vec::new();
-    let mut received_by: BTreeSet<(String, String, String)> = BTreeSet::new();
-    let mut carried_by: BTreeSet<(String, String, String)> = BTreeSet::new();
-    let mut receiving: Vec<(String, String, String, String)> = Vec::new();
-    let mut nets: Vec<(String, String, Vec<String>)> = Vec::new();
-    // Step 3d (section 6.3): each booking awaiting its children in other
-    // partitions -- its account, ID, version, the allocations it awaits and
-    // since when -- resumed from the legs that survive.
-    let mut awaiting: Vec<(String, String, u32, Vec<String>, i64)> = Vec::new();
-    // Every booking each account holds, cancelled or not.
-    let mut booked: BTreeSet<(String, String)> = BTreeSet::new();
-    for account in &accounts {
-        let book = store.book(account).map_err(|failed| failed.to_string())?;
-        for (id, held) in &book.ledger.bookings {
-            booked.insert((account.clone(), id.clone()));
-            if held.state == meridian_domain::v1::BookingState::Cancelled {
-                continue;
-            }
-            if !held.posted && !held.pending.is_empty() {
-                awaiting.push((
-                    account.clone(),
-                    id.clone(),
-                    held.version,
-                    held.pending
-                        .iter()
-                        .map(|(_, allocation_id, _)| allocation_id.clone())
-                        .collect(),
-                    held.pending_since_ns,
-                ));
-            }
-            for allocation in &held.booking.allocations {
-                carried_by.insert((
-                    account.clone(),
-                    id.clone(),
-                    allocation.allocation_id.clone(),
-                ));
-            }
-            let members: Vec<String> = book
-                .ledger
-                .orders
-                .get(&held.booking.order_id)
-                .map(|order| booking::joined_members(&order.order))
-                .unwrap_or_default();
-            let ctx = Context {
-                members: member_views(store, &members).map_err(|failed| failed.to_string())?,
-                ..Default::default()
-            };
-            moves.extend(booking::child_moves(&book, id, &ctx).map_err(|f| f.to_string())?);
-        }
-        // Contract v27 (W11.1): each live net's members linked to it.
-        for (id, held) in &book.ledger.orders {
-            if !held.order.net_member_order_ids.is_empty()
-                && book.ledger.order_live(id).unwrap_or(false)
-            {
-                nets.push((
-                    account.clone(),
-                    id.clone(),
-                    held.order.net_member_order_ids.clone(),
-                ));
-            }
-        }
-        for ((booking_id, allocation_id), received) in &book.ledger.received {
-            received_by.insert((account.clone(), booking_id.clone(), allocation_id.clone()));
-            if !received.withdrawn {
-                receiving.push((
-                    account.clone(),
-                    booking_id.clone(),
-                    allocation_id.clone(),
-                    received.from_account.clone(),
-                ));
-            }
-        }
-    }
-    moves.retain(|moved| {
-        !received_by.contains(&(
-            moved.allocation.account_id.clone(),
-            moved.booking_id.clone(),
-            moved.allocation.allocation_id.clone(),
-        ))
-    });
-    // A booking not in its account at all, though an allocation of it was
-    // received: lost by a restore across databases, each taken to its time
-    // (step 3d; section 6.4). Its child reversed, saying so.
-    let lost: BTreeSet<String> = receiving
-        .iter()
-        .filter(|(_, booking_id, _, from)| !booked.contains(&(from.clone(), booking_id.clone())))
-        .map(|(_, booking_id, _, _)| booking_id.clone())
-        .collect();
-    let withdrawals: Vec<(String, String, String)> = receiving
-        .into_iter()
-        .filter(|(_, booking_id, allocation_id, from)| {
-            !carried_by.contains(&(from.clone(), booking_id.clone(), allocation_id.clone()))
-        })
-        .map(|(account, booking_id, allocation_id, _)| (account, booking_id, allocation_id))
-        .collect();
+    let mut owed = Owed::across(store)?;
+    let moves = owed.moves();
+    let (lost, withdrawals) = owed.withdrawals();
     let (mut made, landed) =
         make_children_lost(bus, store, &moves, &withdrawals, &lost, None, None);
-    for (account, net, members) in &nets {
+    for (account, net, members) in &owed.nets {
         made += link_net_members(bus, store, account, net, members);
     }
     // Each booking awaiting its children: posted where every one is
     // journalled, a crash between its last child and its post put right;
     // held, its alert raised, where one is not past the bound. Nothing is
     // voided.
-    let received: BTreeSet<(String, String)> = received_by
-        .iter()
-        .map(|(_, booking_id, allocation_id)| (booking_id.clone(), allocation_id.clone()))
-        .chain(landed)
-        .collect();
     let now = bus.clock().now_ns();
-    for (account, booking_id, version, allocations, since) in awaiting {
-        let complete = allocations
-            .iter()
-            .all(|allocation_id| received.contains(&(booking_id.clone(), allocation_id.clone())));
-        let posted = complete && post_owed(bus, store, &account, &booking_id, version) > 0;
+    for held in &owed.awaiting {
+        let (account, booking_id) = (&held.account, &held.booking_id);
+        let posted = owed.complete(held, &landed)
+            && post_owed(bus, store, account, booking_id, held.version) > 0;
         made += usize::from(posted);
-        if !posted && now - since >= booking::PENDING_BOUND_NS {
-            made += hold_owed(bus, store, &account, &booking_id, version);
+        if !posted && owed.known(held) && now - held.since_ns >= booking::PENDING_BOUND_NS {
+            made += hold_owed(bus, store, account, booking_id, held.version);
         }
     }
     Ok(made)

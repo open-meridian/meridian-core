@@ -5,13 +5,9 @@ use super::*;
 use meridian_bor::booking_service::{sweep_children, sweep_every};
 use std::time::Duration;
 
-/// The two groups' members sweep at the product's interval, the child's
-/// just before the booking and the parent's as the bound passes: the worst
-/// they can stand to each other. The booking awaits its child inside its
-/// bound, so it is posted, and never held with an alert raised.
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn a_booking_whose_child_is_another_groups_is_posted_and_never_held() {
-    let h = blocking(two_databases);
+/// A booking of group 1's, its one allocation an account of group 0's: its
+/// account and its ID.
+async fn booked_elsewhere(h: &TwoDatabases) -> (String, String) {
     resolving_the_call(&h.one.0);
     meridian_domain::money::learn("USD", "INS-CASH-USD");
     let within = Duration::from_secs(20);
@@ -74,7 +70,23 @@ async fn a_booking_whose_child_is_another_groups_is_posted_and_never_held() {
     )
     .await
     .unwrap();
-    let id = booked.booking.unwrap().booking_id;
+    (parent, booked.booking.unwrap().booking_id)
+}
+
+/// `book`'s sweep, at `clock`.
+fn swept_by(name: &str, book: &Arc<Spread>, clock: &Arc<meridian_clock::ManualClock>) {
+    let bus = Bus::single(name, Arc::new(MemoryBackend::default()), clock.clone());
+    sweep_children(&bus, book.as_ref()).unwrap();
+}
+
+/// The two groups' members sweep at the product's interval, the child's
+/// just before the booking and the parent's as the bound passes: the worst
+/// they can stand to each other. The booking awaits its child inside its
+/// bound, so it is posted, and never held with an alert raised.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_booking_whose_child_is_another_groups_is_posted_and_never_held() {
+    let h = blocking(two_databases);
+    let (parent, id) = booked_elsewhere(&h).await;
     blocking(|| {
         let posted = || h.one.1.book(&parent).unwrap().ledger.bookings[&id].posted;
         let held = || {
@@ -89,10 +101,6 @@ async fn a_booking_whose_child_is_another_groups_is_posted_and_never_held() {
         assert!(!posted(), "its child is another group's to make");
 
         let clock = Arc::new(meridian_clock::ManualClock::at(h.one.0.clock().now_ns()));
-        let swept_by = |name: &str, book: &Arc<Spread>| {
-            let bus = Bus::single(name, Arc::new(MemoryBackend::default()), clock.clone());
-            sweep_children(&bus, book.as_ref()).unwrap();
-        };
         // Half a minute a step, half an hour of them.
         const STEP: u64 = 30;
         let every = sweep_every(2).as_secs() / STEP;
@@ -101,10 +109,10 @@ async fn a_booking_whose_child_is_another_groups_is_posted_and_never_held() {
             clock.advance(STEP as i64 * 1_000_000_000);
             // The parent's first: a child it needs is not made for it.
             if step % every == bound % every {
-                swept_by("bor-1", &h.one.1);
+                swept_by("bor-1", &h.one.1, &clock);
             }
             if step % every == 0 {
-                swept_by("bor-0", &h.zero.1);
+                swept_by("bor-0", &h.zero.1, &clock);
             }
             assert!(
                 !held(),
@@ -114,6 +122,36 @@ async fn a_booking_whose_child_is_another_groups_is_posted_and_never_held() {
             );
         }
         assert!(posted(), "posted once its child is journalled");
+    });
+    blocking(move || drop(h));
+}
+
+/// The review of B2 part 4's book, finding 3: accounts switched to another
+/// database and not opened there can't be read. One sweep in each group
+/// still makes the child of a booking between two others and posts it, and
+/// waits a move's hold once for them all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn accounts_that_cant_be_read_stop_no_other_accounts_children() {
+    let h = blocking(two_databases);
+    let (parent, id) = booked_elsewhere(&h).await;
+    let (from, to) = (partition_of(1, 0), partition_of(0, 0));
+    let stuck = accounts_in("ACC-4FC-STUCK", &from, 3, &h.one.0, h.one.1.as_ref()).await;
+    for account in &stuck {
+        placing::stopped_after_its_close(&h, 1, account, &from, &to).await;
+    }
+    blocking(|| {
+        for account in &stuck {
+            assert!(h.one.1.switch_account(account, &from, &to).unwrap());
+        }
+        h.zero.1.book(&stuck[0]).expect_err("not opened yet");
+        let clock = Arc::new(meridian_clock::ManualClock::at(h.one.0.clock().now_ns()));
+        for (name, book) in [("bor-0", &h.zero.1), ("bor-1", &h.one.1)] {
+            let began = std::time::Instant::now();
+            swept_by(name, book, &clock);
+            let hold = meridian_changes::moves::hold();
+            assert!(began.elapsed() < hold * 2, "{name}: {:?}", began.elapsed());
+        }
+        assert!(h.one.1.book(&parent).unwrap().ledger.bookings[&id].posted);
     });
     blocking(move || drop(h));
 }

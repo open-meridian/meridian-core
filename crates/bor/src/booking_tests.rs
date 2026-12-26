@@ -2707,3 +2707,6 @@ async fn a_correction_committed_is_answered_its_success_with_its_children_unread
     sweep_children(&w.bus, w.store.as_ref()).unwrap();
     assert_eq!(read(&aapl_in(&w, OTHER).unwrap().trade_date_quantity), "4");
 }
+
+#[path = "booking_sweep_tests.rs"]
+mod booking_sweep_tests;
