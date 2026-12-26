@@ -88,6 +88,8 @@ pub mod writer;
 mod memory;
 
 #[cfg(test)]
+mod by_id_alone_tests;
+#[cfg(test)]
 mod lifecycle_tests;
 #[cfg(test)]
 mod order_tests;

@@ -78,6 +78,7 @@
 //! in the trailing metadata [`REFUSAL_METADATA`]. A plugin acts on the code;
 //! the words are for a person reading a log, and may change.
 
+use meridian_bus::sender::BY_ID_ALONE;
 use meridian_bus::{BusError, Stamp};
 use meridian_domain::exact::Exact;
 use meridian_domain::v1 as domain;
@@ -120,51 +121,6 @@ pub(crate) const AS_ITSELF: [&str; 2] = [
 ];
 /// An `ems`'s venue account mapping (MapVenueAccount, W11.22, contract v22).
 const MAP_VENUE_ACCOUNT: &str = "platform.config.command.map-venue-account";
-/// The commands that name a record by its ID alone -- an order, a placement,
-/// a change request or a locate -- and no account (contract v22; W4.9, W11;
-/// the order-path plan's protos, point 8, ruled 2026-10-12): admitted on the
-/// role's grant and stamped with the sending instance's write scope, narrowed
-/// to the person's write access where it acts for one, which the book checks
-/// the record's account against. The generated operations hand these no
-/// account; a test holds this list to them.
-pub(crate) const BY_ID_ALONE: [&str; 25] = [
-    "meridian.v1.RequestOrderChangeRequest",
-    "meridian.v1.RecordCheckRequest",
-    "meridian.v1.DecideApprovalRequest",
-    "meridian.v1.ReleaseOrderRequest",
-    "meridian.v1.SetWorkingConditionRequest",
-    "meridian.v1.CreatePlacementRequest",
-    "meridian.v1.RequestPlacementChangeRequest",
-    "meridian.v1.ReportPlacementRequest",
-    "meridian.v1.ReportChargeRequest",
-    "meridian.v1.AcknowledgeOrderConditionRequest",
-    "meridian.v1.RecordLocateUseRequest",
-    // Contract v23 (W11.23, W11.24): executions named by their IDs alone.
-    "meridian.v1.AcceptExecutionRequest",
-    "meridian.v1.DontKnowExecutionRequest",
-    // Contract v24 (W11.26 to W11.34): an order's instruction and its
-    // booking named by the order, a booking by its ID, a give-up's answer by
-    // its execution, a sleeve cross by the account its record names, and an
-    // alert by its ID.
-    "meridian.v1.SetAllocationInstructionRequest",
-    "meridian.v1.BookOrderRequest",
-    "meridian.v1.HandOffBookingRequest",
-    "meridian.v1.CorrectBookingRequest",
-    "meridian.v1.ReportGiveUpRequest",
-    "meridian.v1.RecordSleeveCrossRequest",
-    "meridian.v1.AcknowledgeAlertRequest",
-    // Contract v27 (W11.40, W11.41): an RFQ placement's quote and its pick,
-    // named by the placement.
-    "meridian.v1.ReportPlacementQuoteRequest",
-    "meridian.v1.PickPlacementQuoteRequest",
-    // Contract v28 (W9.16 to W9.18): a lifecycle event names its account
-    // inside the event, each event's held to the scope; a release names
-    // the proposed event by its ID.
-    "meridian.v1.RecordLifecycleEventRequest",
-    "meridian.v1.ProposeLifecycleEventsRequest",
-    "meridian.v1.ReleaseLifecycleEventRequest",
-];
-
 /// The venue facts stamped from the venue account map (matrix/stamped.tsv's
 /// `venue-account-map`, contract v22), each with the topic it is sent on.
 const VENUE_FACTS: [(&str, &str); 3] = [

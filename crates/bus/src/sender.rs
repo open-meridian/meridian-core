@@ -51,11 +51,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 mod asked;
+mod by_id_alone;
 mod stamped;
 mod streamed;
 
 pub use asked::{account_scope, asked_by, sent_by, verified, within};
 pub(crate) use asked::{answered_for, handed_here, Counted};
+pub use by_id_alone::{scoped, BY_ID_ALONE};
 pub use stamped::{stamped, Field};
 pub use streamed::Streamed;
 

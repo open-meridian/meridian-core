@@ -319,8 +319,12 @@ fn expect(arrived: &str, wanted: &str) -> Result<(), String> {
     Err(format!("expected {wanted}, got {arrived}"))
 }
 
+/// A request's message, `wanted` its type: a plugin's command naming its
+/// record by ID alone only with the write scope it is held to.
 pub(crate) fn decode<M: Message + Default>(envelope: &Envelope, wanted: &str) -> Result<M, String> {
     expect(&envelope.payload_type, wanted)?;
+    // INTERIM(v32): a plugin's command that names its account, a venue's report included, is held to the plugin's write scope by its sidecar alone, so one sent past the sidecar under the plugin's own credential is taken for whatever account it names, and one naming its record by ID alone for whatever scope it says, until v32 item 8's act assertion (`acting_for_assertion`) carries the scope for the book to verify (M5 3.5)
+    meridian_bus::sender::scoped(envelope.meta.as_ref(), wanted)?;
     M::decode(&envelope.payload[..]).map_err(|failed| format!("undecodable {wanted}: {failed}"))
 }
 
