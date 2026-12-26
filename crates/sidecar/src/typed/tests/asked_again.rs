@@ -141,9 +141,9 @@ async fn a_call_with_a_key_recorded_in_part_keeps_its_refusals_retry_after() {
     );
 }
 
-/// A topic a store of the owner map serves, with nobody there: its writer is
-/// changing over, and nothing was delivered. Any other topic's says no more
-/// than that nothing serves it.
+/// A topic the contract gives a component to serve, whichever it is, with
+/// nobody there: nothing was delivered, and its writer may be changing over.
+/// A topic no component serves says no more than that nothing serves it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stores_topic_nobody_serves_is_marked_and_no_other_is() {
     let nobody = |topic: &str| {
@@ -154,15 +154,15 @@ async fn a_stores_topic_nobody_serves_is_marked_and_no_other_is() {
         assert_eq!(reason, RefusalReason::Unspecified, "no reason code");
         retry_after(&said)
     };
-    for topic in [PROPOSE, "platform.lake.command.record-prices"] {
+    for topic in [
+        PROPOSE,
+        "platform.lake.command.record-prices",
+        "platform.reference.query.resolve-identifier",
+        "platform.street.command.record-activity",
+    ] {
         assert_eq!(nobody(topic), 1, "{topic}");
     }
-    for topic in [
-        "platform.reference.query.resolve-identifier",
-        "platform.nobodys.query.anything",
-    ] {
-        assert_eq!(nobody(topic), 0, "{topic}");
-    }
+    assert_eq!(nobody("platform.nobodys.query.anything"), 0);
 
     // One part of a call with no key recorded, and nobody there for the next.
     let said = super::super::refused(BusError::NoHandler(PROPOSE.to_string()));
