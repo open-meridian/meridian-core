@@ -269,12 +269,21 @@ fn of_now(query: &Query) -> bool {
 /// transaction as its rows, each partition it read held to them -- exact,
 /// with no write position mapped, since the head row replicates with the
 /// rows; every other, to the replica's `heads` as first looked at for the
-/// read. Nothing depends on Postgres 19's WAIT FOR LSN.
+/// read. A read made of several asked of the store is held to the lowest
+/// snapshot any of them answered from: a row recorded between two of them
+/// is not in the first's. Nothing depends on Postgres 19's WAIT FOR LSN.
 fn stamp(heads: BTreeMap<String, u64>, snapshot: Option<BTreeMap<String, u64>>) {
+    let snapshot = snapshot.unwrap_or_default();
     REPLICA_ANSWERED.with(|held| {
-        held.borrow_mut()
-            .get_or_insert(heads)
-            .extend(snapshot.into_iter().flatten())
+        let mut held = held.borrow_mut();
+        let Some(held) = held.as_mut() else {
+            *held = Some(heads.into_iter().chain(snapshot).collect());
+            return;
+        };
+        for (partition, head) in snapshot {
+            let at = held.entry(partition).or_insert(head);
+            *at = (*at).min(head);
+        }
     });
 }
 

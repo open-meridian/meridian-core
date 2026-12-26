@@ -640,3 +640,47 @@ fn a_replica_behind_the_takeover_the_record_names_leaves_the_past_to_the_primary
     // A look at the record still running holds it past this test's end.
     record.drop_now();
 }
+
+/// A read made of several asked of a read replica is marked at the lowest
+/// snapshot any of them answered from. It was marked at the last one's, so a
+/// row replayed between two of them, in neither's rows, was counted, and no
+/// catch-up from the mark ever gave it.
+#[test]
+fn a_read_of_several_snapshots_is_marked_at_the_lowest() {
+    let replica: Arc<dyn Store> = Arc::new(store());
+    let (dataset, subject) = (unique("coinbase-1:daily"), unique("LCL-BTC"));
+    let recorded = |key: &str, at: i64| {
+        let row = close(&dataset, key, &subject, "2026-10-01", 1);
+        replica.record(&dataset, vec![row], at).unwrap();
+    };
+    recorded("a", 10);
+    let hot = meridian_lake::hot::HotStore::new(
+        Arc::clone(&replica),
+        meridian_lake::hot::Bounds::DEFAULT,
+    );
+    let primary = Arc::clone(&replica);
+    let reader = meridian_lake::reader::ReaderStore::new(
+        hot,
+        primary,
+        Some(Arc::clone(&replica)),
+        Arc::new(Default::default),
+    );
+    let past = Query {
+        datasets: vec![dataset.clone()],
+        subjects: vec![subject.clone()],
+        data_type: DataType::Price,
+        kinds: Vec::new(),
+        interval_ns: 0,
+        when: When::Latest { at_ns: 0 },
+        as_of_ns: 5_000,
+        published_as_of_ns: 0,
+        latest_only: false,
+    };
+    meridian_lake::reader::begin();
+    assert_eq!(keys_of(&reader.read(&past).unwrap()), ["a"]);
+    recorded("b", 20);
+    reader.read(&past).unwrap();
+    let mut mark = std::collections::BTreeMap::from([(dataset.clone(), 9)]);
+    meridian_lake::reader::answered(&mut mark);
+    assert_eq!(mark[&dataset], 1, "past the first read's snapshot");
+}
