@@ -200,6 +200,7 @@ deps = ["meridian-changes", "meridian-member", "meridian-street"]
 kind = "binary"
 component = "bor"
 deps = ["meridian-bor", "meridian-bus", "meridian-changes", "meridian-clock", "meridian-member"]
+dev = ["meridian-domain"]
 
 [crates.meridian-lake-bin]
 kind = "binary"
@@ -210,6 +211,7 @@ deps = ["meridian-bus", "meridian-changes", "meridian-lake", "meridian-member"]
 kind = "binary"
 component = "instrument"
 deps = ["meridian-bus", "meridian-changes", "meridian-instrument", "meridian-member"]
+dev = ["meridian-domain"]
 
 [crates.meridian-sidecar-bin]
 kind = "binary"

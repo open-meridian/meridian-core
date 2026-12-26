@@ -1926,6 +1926,7 @@ dependencies = [
  "meridian-bus",
  "meridian-changes",
  "meridian-clock",
+ "meridian-domain",
  "meridian-member",
  "tokio",
  "tracing",
@@ -2342,6 +2343,7 @@ version = "0.1.0"
 dependencies = [
  "meridian-bus",
  "meridian-changes",
+ "meridian-domain",
  "meridian-instrument",
  "meridian-member",
  "postgres",

@@ -14,7 +14,7 @@
 use std::sync::Arc;
 
 use meridian_bus::routed::component_stores;
-use meridian_bus::routing::{OwnerMap, OwnerMapReader};
+use meridian_bus::routing::{items_of, OwnerMap, OwnerMapReader};
 use meridian_bus::Bus;
 use meridian_changes::generation::Unread;
 use meridian_changes::owner_map::{request, Deadline, NotRead};
@@ -48,6 +48,16 @@ pub fn follow_on_the_record(component: &str) -> Result<Option<Arc<OwnerMapReader
     let map = Arc::new(OwnerMap::new());
     let reader = on_the_record(component, opening(&url)?, map);
     Ok(Some(keep_reading(reader)))
+}
+
+/// Route each request `bus` asks by `reader`'s map, its item read as every
+/// asker's is (M5 5.1, 5.2). With no reader, as where a store has no control
+/// database, each is asked of `any`.
+pub fn route(bus: &Bus, reader: Option<Arc<OwnerMapReader>>) -> Result<(), String> {
+    match reader {
+        Some(reader) => bus.route_by(reader, Arc::new(items_of)),
+        None => Ok(()),
+    }
 }
 
 /// `reader`, reading for as long as the process runs.
