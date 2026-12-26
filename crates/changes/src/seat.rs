@@ -667,6 +667,17 @@ pub const SHARD_SEED_REFUSED: &str = "shard seed refused:";
 /// raised, valid from `valid_from_ns` where the store keeps a time (none
 /// is a gap). Re-runnable. Answers the row's epoch after. One at the
 /// ceiling (M2 3.1) is refused by name, nothing written.
+///
+/// Its limit: the row is a floor, true as of the migrate that raised it. A
+/// shard's takes are numbered in the store ([`crate::shard_fence::take`]),
+/// so one after that migrate's read, by this release or the one before, is
+/// not in the row until the next migrate, and the seed's stamp compares no
+/// shard fence. Nothing reads the row in this release.
+///
+/// The follow-up, "the shard seed before a take the record numbers": the
+/// release that numbers takes from the record must seed the fences after
+/// the last writer that numbers from a store has stopped, and before its
+/// own first take.
 pub fn seed_shard(
     client: &mut postgres::Client,
     instance: &str,
