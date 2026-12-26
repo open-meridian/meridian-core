@@ -292,3 +292,50 @@ async fn a_command_sent_again_after_its_account_moved_between_databases_finds_it
     assert_eq!(after.len(), before.len(), "nothing written again");
     blocking(move || drop((zero_bus, zero_spread, one_bus, one_spread, h)));
 }
+
+/// An account's lifecycle events are answered from the book held, marked as
+/// far as that book goes: an event committed and not yet taken into it is
+/// past the mark, and given at the next ask. Before, the mark was the
+/// partition's head, and the event was in neither answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_event_not_yet_in_the_held_book_is_past_the_mark_it_answers_at() {
+    use super::crossed::events::booked;
+    use meridian_domain::v1::{ListLifecycleEventsReply, ListLifecycleEventsRequest};
+    let (url, first) = blocking(isolated);
+    let broker = broker();
+    let (bus, store, writer) = blocking(|| held_member(&url, None, &broker));
+    // Its commits are not taken into the book the member holds: what a read
+    // meets between a commit and its being taken.
+    let beside = blocking(|| held_member(&url, None, &self::broker()));
+    let account = unique("ACC-HELD-MARK");
+    open(&bus, &account, "INS-AAPL").await;
+    let listed = |since| {
+        let (bus, account) = (Arc::clone(&bus), account.clone());
+        async move {
+            let asked = ListLifecycleEventsRequest {
+                account_id: account,
+                since,
+                ..Default::default()
+            };
+            let kind = meridian_bor::service::LIST_LIFECYCLE_EVENTS;
+            let reply = send(&bus, kind, &asked, Some(PERSON))
+                .await
+                .expect("listed");
+            let reply = ListLifecycleEventsReply::decode(&reply[..]).unwrap();
+            let named = reply
+                .events
+                .into_iter()
+                .map(|event| event.external_event_id);
+            (named.collect::<Vec<_>>(), reply.watermark)
+        }
+    };
+    booked(&bus, &account, "C-1").await;
+    booked(&beside.0, &account, "C-2").await;
+    let (given, mark) = listed(None).await;
+    assert_eq!(given, ["C-1"], "from the book held");
+    booked(&bus, &account, "C-3").await;
+    let (given, mark) = listed(mark).await;
+    assert_eq!(given, ["C-2", "C-3"]);
+    assert_eq!(listed(mark).await.0, [""; 0], "given once");
+    blocking(move || drop((bus, store, writer, beside, first, url)));
+}
