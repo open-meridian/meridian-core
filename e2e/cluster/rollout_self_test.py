@@ -1211,6 +1211,10 @@ def self_test():
           "49121789549: relation \"street_schema_migration\" does not exist)")
     holds(migrations_sql("book").endswith(" from book_schema_migration"), True,
           "every other store's from its own <store>_schema_migration")
+    holds("= 'instrument_schema_version' then 'instrument'" in SCHEMAS_SQL and "or c.relname = "
+          "'instrument_schema_version'" in SCHEMAS_SQL, True, "the instrument store's version, which has no migration table")
+    holds(not_ruled(schemas_moved(schemas_read("instrument|19"), schemas_read("instrument|20"))) == ["instrument"], True,
+          "and an upgrade that moves it ends the arm by its name: no rollback across one is ruled")
     before = schemas_read("book|17\nconfig|35\ndashboard|17\nlake|32\nstreet|14")
     holds(before == {"book": 17, "config": 35, "dashboard": 17, "lake": 32, "street": 14}, True,
           "each store's version read")

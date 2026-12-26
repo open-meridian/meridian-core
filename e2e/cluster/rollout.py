@@ -81,10 +81,11 @@ def pod_ready(pod):
 # INTERIM(v33): rolled back to a release that has the ownership record and is from before contract 32, the broker holds the older release's permissions and refuses the copies left up six subscriptions: config's record-sign-in, record-external-accounts and record-venue-catalogue, the street store's record-sync-status and the lake's list-dataset-subjects, which answer UNIMPLEMENTED where they are heard, so a caller waits its limit in place of that answer; and access-changed, so an access change reaches the dashboard at its 30-second read, as its health says. A copy that starts to serve meanwhile is not ready until the upgrade is made again
 # The config store's ruling is the PO's (Q70, yes on 2026-12-12); off, the
 # map is without it. The lake's and the street store's are the PO's too
-# (Q78, 2026-12-13). The instrument store keeps no migration table, so
-# SCHEMAS_SQL reads no version for it and nothing here names it: its start
-# checks its newest table and column alone, and a release before serves on
-# a schema ahead of it.
+# (Q78, 2026-12-13). The instrument store is not ruled: its start and its
+# migrate refuse a schema ahead of them too, from the release that keeps its
+# version (INSTRUMENT_VERSION), so an upgrade that moves it ends its arm by
+# name until a ruling adds it here. The upgrade that first keeps the version
+# moves nothing read before it, and the release before that one checks none.
 CONFIG_RULED = True
 
 
@@ -134,15 +135,21 @@ WAITING = ("street", "bor", "lake")
 UNPREFIXED = {"street": "schema_migration"}
 assert len(UNPREFIXED) == 1, "SCHEMAS_SQL reads one table with no prefix"
 (_STORE, _TABLE), = UNPREFIXED.items()
+# The instrument store keeps no migration table, but its version, one row
+# (crates/instrument/src/postgres/schema_version.rs).
+INSTRUMENT_VERSION = "instrument_schema_version"
 # Each store's schema version, `store|version` a line: the newest row of
 # every <store>_schema_migration table in the database's public schema,
-# and of `schema_migration`, the street store's, which carries no prefix.
+# of `schema_migration`, the street store's, which carries no prefix, and
+# of INSTRUMENT_VERSION.
 SCHEMAS_SQL = (
     f"select case when c.relname = '{_TABLE}' then '{_STORE}' "
+    f"when c.relname = '{INSTRUMENT_VERSION}' then 'instrument' "
     "else replace(c.relname, '_schema_migration', '') end || '|' || (xpath('/row/v/text()', query_to_xml(format("
     "'select coalesce(max(version), 0) as v from public.%I', c.relname), false, true, '')))[1]::text "
     "from pg_class c where c.relnamespace = 'public'::regnamespace and c.relkind = 'r' "
-    f"and (c.relname like '%\\_schema\\_migration' or c.relname = '{_TABLE}') order by 1"
+    f"and (c.relname like '%\\_schema\\_migration' or c.relname = '{_TABLE}' "
+    f"or c.relname = '{INSTRUMENT_VERSION}') order by 1"
 )
 
 
