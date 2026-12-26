@@ -65,6 +65,37 @@ fn every_database_silent_is_the_first_ones_failure() {
     assert_eq!(failed, "0 is silent");
 }
 
+/// Each of the two silent says whether the other was asked before its own
+/// wait ran out: asked one after another, the first never hears of it.
+#[test]
+fn two_silent_databases_of_three_cost_one_wait() {
+    let asked = (Mutex::new(0), std::sync::Condvar::new());
+    let ask = |database| {
+        if database == 0 {
+            return Ok(heads(&[("A", 4)]));
+        }
+        *asked.0.lock().unwrap() += 1;
+        asked.1.notify_all();
+        let waited = std::time::Duration::from_secs(2);
+        let both = asked.0.lock().unwrap();
+        let (_both, waited) = (asked.1)
+            .wait_timeout_while(both, waited, |both| *both < 2)
+            .unwrap();
+        Err(match waited.timed_out() {
+            true => "asked alone".into(),
+            false => format!("{database} asked beside the other"),
+        })
+    };
+    let named = named(&[("B", Some(1)), ("C", Some(2))]);
+    let answered = heads_answering(&named, 3, ask).unwrap();
+    assert_eq!(answered.heads, heads(&[("A", 4)]));
+    let why = |item: &str| answered.silent[item].why.to_string();
+    assert_eq!(
+        [why("B"), why("C")],
+        ["1 asked beside the other", "2 asked beside the other"]
+    );
+}
+
 fn left(items: &[(&str, u32)]) -> NotBegun {
     let left = NotBegun::new("lake");
     for (item, database) in items {

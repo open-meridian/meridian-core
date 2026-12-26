@@ -32,8 +32,9 @@ pub struct Answered {
     pub silent: BTreeMap<String, Silent>,
 }
 
-/// Each of `databases` databases asked for its heads. One that fails is
-/// silent, and the items `named` in it are left to begin, by name; where
+/// Each of `databases` databases asked for its heads, all at the same time,
+/// so the answer waits for the slowest and not for the sum. One that fails
+/// is silent, and the items `named` in it are left to begin, by name; where
 /// every one is, the first failure is the answer.
 ///
 /// `named` is the record's word on each item ([`crate::reach::Reach::named`]),
@@ -45,12 +46,12 @@ pub struct Answered {
 pub fn heads_answering(
     named: &BTreeMap<String, Option<u32>>,
     databases: u32,
-    ask: impl Fn(u32) -> Result<HashMap<String, u64>, String>,
+    ask: impl Fn(u32) -> Asked + Sync,
 ) -> Result<Answered, String> {
     let mut heads: HashMap<String, u64> = HashMap::new();
     let mut quiet: Vec<Silent> = Vec::new();
-    for database in 0..databases {
-        match ask(database) {
+    for (database, asked) in (0..).zip(at_the_same_time(databases, ask)) {
+        match asked {
             Ok(held) => {
                 for (item, head) in held {
                     let at = heads.entry(item).or_insert(head);
@@ -82,6 +83,31 @@ pub fn heads_answering(
         .collect();
     heads.retain(|item, _| !silent.contains_key(item));
     Ok(Answered { heads, silent })
+}
+
+/// What one database said of its heads, or why it did not.
+type Asked = Result<HashMap<String, u64>, String>;
+
+/// Each database's answer, in their order. One no thread could be had to ask
+/// is one that did not answer.
+fn at_the_same_time(databases: u32, ask: impl Fn(u32) -> Asked + Sync) -> Vec<Asked> {
+    let ask = &ask;
+    std::thread::scope(|threads| {
+        let asking: Vec<_> = (0..databases)
+            .map(|database| {
+                std::thread::Builder::new()
+                    .name(format!("heads-{database}"))
+                    .spawn_scoped(threads, move || ask(database))
+            })
+            .collect();
+        let answers = asking.into_iter().map(|asking| match asking {
+            Ok(asked) => asked
+                .join()
+                .unwrap_or_else(|panicked| std::panic::resume_unwind(panicked)),
+            Err(failed) => Err(format!("it could not be asked: {failed}")),
+        });
+        answers.collect()
+    })
 }
 
 /// An item not begun: where the record names it, and the furthest page of it
@@ -167,9 +193,10 @@ impl NotBegun {
     }
 
     /// Each item whose database `answered`, begun: `position` takes it
-    /// while its pages are still let go and its reads refused. One with no head there and no page heard was never
-    /// written, and is followed from its first page, as at a start. The rest
-    /// wait on, for the database the record names now. How many are left.
+    /// while its pages are still let go and its reads refused. One with no
+    /// head there and no page heard was never written, and is followed from
+    /// its first page, as at a start. The rest wait on, for the database the
+    /// record names now. How many are left.
     pub fn begin(&self, answered: &Answered, mut position: impl FnMut(Begun)) -> usize {
         let mut items = self.items();
         items.retain(|item, waiting| {
