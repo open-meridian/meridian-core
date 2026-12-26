@@ -29,7 +29,7 @@ use crate::journal::{Body, ACCOUNT_MOVED};
 use crate::store::{Result, StoreError};
 
 pub use meridian_changes::moves::{
-    hold, hold_now, ANSWERED_BEFORE, HELD_RETRY_SECONDS, HOLD_SECONDS, HOLD_SECONDS_VAR,
+    held_until, hold, hold_now, ANSWERED_BEFORE, HELD_RETRY_SECONDS, HOLD_SECONDS, HOLD_SECONDS_VAR,
 };
 
 /// An act tried again while its account is held, for at most `limit`
@@ -40,7 +40,7 @@ pub fn holding<T>(limit: std::time::Duration, mut act: impl FnMut() -> Result<T>
     let mut wait = std::time::Duration::from_millis(5);
     loop {
         match act() {
-            Err(StoreError::Held(_)) if std::time::Instant::now() + wait < until => {
+            Err(StoreError::Held(_)) if std::time::Instant::now() + wait < held_until(until) => {
                 std::thread::sleep(wait);
                 wait = (wait * 2).min(std::time::Duration::from_millis(100));
             }
@@ -806,6 +806,20 @@ pub fn finish_opens(
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// The hold it began with is past the drain: its caller would be told
+    /// nothing (M5 5.5).
+    #[test]
+    fn an_act_held_as_a_drain_begins_is_answered_before_the_drain_ends() {
+        let ends = std::time::Instant::now() + Duration::from_secs(1);
+        let answered = holding(Duration::from_secs(5), || {
+            meridian_changes::moves::draining(Some(ends));
+            Err::<(), _>(StoreError::Held("its move is under way".into()))
+        });
+        meridian_changes::moves::draining(None);
+        assert!(matches!(answered, Err(StoreError::Held(_))), "{answered:?}");
+        assert!(std::time::Instant::now() < ends);
+    }
 
     /// An act held while its account moves is tried again until the open,
     /// never refused inside the hold; past it, refused OVERLOADED with a

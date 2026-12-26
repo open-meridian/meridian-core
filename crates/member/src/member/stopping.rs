@@ -11,6 +11,7 @@ use std::sync::{Arc, Once, OnceLock};
 use std::time::Duration;
 
 use meridian_bus::{read_after, routing, Bus};
+use meridian_changes::moves;
 
 use super::{Holding, ServingOn, SERVES_ON_AT_MOST, STEP_DOWN_RELEASE};
 
@@ -83,7 +84,9 @@ impl Drain {
             }
             let mut left = self.left.lock().await;
             let began = meridian_clock::moment();
+            moves::draining(Some(meridian_clock::steady_moment() + *left));
             let unanswered = bus.answered(*left).await;
+            moves::draining(None);
             *left = left.saturating_sub(began.elapsed());
             if unanswered > 0 {
                 tracing::warn!(

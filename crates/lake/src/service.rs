@@ -641,7 +641,7 @@ impl Hold {
     }
 
     fn lasts(&self) -> bool {
-        std::time::Instant::now() < self.0
+        std::time::Instant::now() < meridian_changes::moves::held_until(self.0)
     }
 
     /// The wait before what is held is tried again.
@@ -2609,7 +2609,9 @@ impl Lake {
             let handed_rows: usize = parts.iter().map(|(_, rows)| rows.len()).sum();
             // INTERIM(v32): the answer of a group handed rows is a count of its own rows of the whole write, by its own view of the ranges, compared with the count handed and never row by row, so where its view differs from this member's the two can match and the write is answered a success with a row recorded nowhere: two ranges moved in opposite directions, or one moved, the group handed it naming another whose own rows of the write are counted instead; ended by v32 item 3, which deletes the hand-off
             let taken = (reply.recorded + reply.restated + reply.unchanged) as usize;
-            if taken < handed_rows && std::time::Instant::now() < until {
+            if taken < handed_rows
+                && std::time::Instant::now() < meridian_changes::moves::held_until(until)
+            {
                 said.taken_short |= taken > 0;
                 if let Err(failed) = self.read_owners_again() {
                     tracing::debug!(%failed, "the ranges' owners were not read again");

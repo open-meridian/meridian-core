@@ -19,6 +19,8 @@ struct Told {
     /// How many delivered requests stay unanswered, for as long as it is
     /// waited.
     unanswered: std::sync::atomic::AtomicUsize,
+    /// How long a request held for a move is held, as its drain waits.
+    holds: Mutex<Vec<Duration>>,
     inner: MemoryBackend,
 }
 
@@ -67,6 +69,10 @@ impl Backend for Told {
         self.say(&format!("left {owner}"));
     }
     fn answered(&self, at_most: Duration) -> meridian_bus::Unanswered<'_> {
+        self.holds
+            .lock()
+            .unwrap()
+            .push(meridian_changes::moves::hold_now());
         Box::pin(async move {
             let mut unanswered = self.unanswered.load(Ordering::SeqCst);
             let _ = meridian_clock::within(at_most, async {
@@ -144,6 +150,11 @@ async fn a_drain_ends_at_its_bound_whatever_is_unanswered() {
     );
     serving_on.drain().await;
     assert_eq!(began.elapsed(), super::DRAINS_AT_MOST);
+    // What it held is held less than what each drain had left: all, none.
+    let holds = told.holds.lock().unwrap().clone();
+    assert!(holds[0] < super::DRAINS_AT_MOST, "{holds:?}");
+    assert!(holds[0] > super::DRAINS_AT_MOST / 2, "{holds:?}");
+    assert_eq!(holds[1], Duration::ZERO, "{holds:?}");
 }
 
 /// Serving on, told to stop, over a head `raised` from the epoch it holds

@@ -505,7 +505,7 @@ impl Store for Spread {
                     routed += 1;
                     false
                 }
-                Err(StoreError::Held(_)) if now < deadline => true,
+                Err(StoreError::Held(_)) if now < crate::moves::held_until(deadline) => true,
                 // It needs an item its member does not serve. One whose
                 // database did not answer the take's raise (E3): that
                 // database raised again, once, and the act goes on where it
