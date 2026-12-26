@@ -164,6 +164,72 @@ async fn proposals_for_accounts_of_two_groups_are_each_recorded_once() {
     blocking(move || drop((zero, one, h)));
 }
 
+/// The entry of `account`'s proposal as an upgrade finds one the release
+/// before kept: for the whole call's request, both accounts' events in it,
+/// and `sender` not taken yet. The journal's trigger is off for this session.
+fn kept_whole(url: &str, account: &str, call: &ProposeLifecycleEventsRequest) {
+    let mut client = postgres::Client::connect(url, postgres::NoTls).unwrap();
+    client
+        .batch_execute("SET session_replication_role = replica")
+        .unwrap();
+    let kept = client.execute(
+        "UPDATE book_entry SET request = $2, sender = ''
+          WHERE account_id = $1 AND kind = 'lifecycle-events-proposed'",
+        &[&account, &call.encode_to_vec()],
+    );
+    assert_eq!(kept.unwrap(), 1);
+}
+
+/// A call for two accounts, one's entry kept for the whole of it before
+/// entries had a sender, and that account's part sent again under the key by
+/// the same sender: refused as another request under a held key, before the
+/// sender's backfill as after it, and never recorded again. Another sender's
+/// under the key is its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_part_of_a_call_kept_whole_before_senders_is_never_recorded_twice() {
+    let (url, store) = blocking(isolated);
+    let (bus, store) = wired_with(store);
+    let theirs = Arc::new(Bus::single(
+        "operations-test-2",
+        Arc::new(MemoryBackend::new()),
+        Arc::new(meridian_clock::SystemClock),
+    ));
+    serve(theirs.clone(), store.clone(), theirs.clock());
+    for bus in [&bus, &theirs] {
+        resolving_futures(bus);
+    }
+    let entries = |account: &str| {
+        let journal = blocking(|| store.journal(account)).unwrap();
+        let kept = |kind: &str| kind == "lifecycle-events-proposed";
+        journal.iter().filter(|e| kept(&e.meta.kind)).count()
+    };
+    let mut seen = Vec::new();
+    for backfilled in [false, true] {
+        let [first, second] = ["ACC-T31-WHOLE", "ACC-T31-OTHER"].map(|tag| Placed {
+            partition: String::new(),
+            account: unique(tag),
+        });
+        open(&bus, &first.account, "INS-AAPL").await;
+        let part = proposing(&[&first]);
+        let sent = send(&bus, PROPOSE_LIFECYCLE_EVENTS, &part, None).await;
+        sent.expect("recorded");
+        blocking(|| kept_whole(&url, &first.account, &proposing(&[&first, &second])));
+        if backfilled {
+            let only = [first.account.clone()];
+            let filled = blocking(|| store.backfill_senders(Some(&only), 10, BOOK_MEMBER));
+            assert_eq!(filled.unwrap(), (1, 0, 0));
+        }
+        let again = send(&bus, PROPOSE_LIFECYCLE_EVENTS, &part, None).await;
+        let held = again.is_err_and(|said| said.contains("holds idempotency key"));
+        seen.push((backfilled, held, entries(&first.account)));
+        let other = send(&theirs, PROPOSE_LIFECYCLE_EVENTS, &part, None).await;
+        other.expect("another sender's own act");
+        assert_eq!(entries(&first.account), seen.last().unwrap().2 + 1);
+    }
+    assert_eq!(seen, [(false, true, 1), (true, true, 1)]);
+    blocking(move || drop((bus, theirs, store, url)));
+}
+
 /// One entry of the first account's in group 0's database, and one of the
 /// second's in group 1's.
 fn once_each() -> (Vec<usize>, Vec<usize>) {
