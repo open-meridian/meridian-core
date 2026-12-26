@@ -452,3 +452,71 @@ async fn an_account_the_read_dropped_is_looked_up_before_the_re_send() {
     let expected = ["g1 P1@4", "read 5", "read 2", "look up ACC-1", "g2 P1@1"];
     assert_eq!(asker.asked(), expected);
 }
+
+/// 5.4, "no responders": the owner the map holds for an account may be gone
+/// because the account moved, and no refusal can say so. It is looked up
+/// again at the first, by each request once; and the next goes there itself.
+#[tokio::test(start_paused = true)]
+async fn an_account_that_moved_is_found_while_nobody_serves_its_old_owner() {
+    let asker = having_read(
+        |request| at(request, 9, 1, &[entry("bor", "P2", "g0", 2)]),
+        |owner| (owner == "g0").then(answered).or(nobody()),
+    )
+    .await;
+    for expected in [
+        &["g1 P1@4", "look up ACC-1", "g0 P2@2"][..],
+        &["g0 P2@2"][..],
+    ] {
+        asker.order().await.expect("its owner serves");
+        assert_eq!(asker.asked(), expected);
+    }
+}
+
+/// A lookup nobody answers leaves the hold as it was: the same owner asked
+/// again, the account looked up once a request, and never past the deadline.
+#[tokio::test(start_paused = true)]
+async fn a_silent_lookup_leaves_the_hold_as_it_was() {
+    let asker = having_read(|_| None, |_| nobody()).await;
+    let start = meridian_clock::moment();
+    let out = asker.order_within(2 * SECOND).await.unwrap_err();
+    assert!(meridian_clock::moment() - start <= 2 * SECOND - SECOND / 4);
+    assert!(out.to_string().contains("was held for g1"), "{out}");
+    let asked = asker.asked();
+    assert_eq!(asked[..3], ["g1 P1@4", "look up ACC-1", "g1 P1@4"]);
+    let looked = asked.iter().filter(|said| said.starts_with("look up"));
+    assert_eq!(looked.count(), 1, "{asked:?}");
+}
+
+/// A partition's reader is woken instead: its read brings the owner the
+/// partition moved to well before the timer's next.
+#[tokio::test(start_paused = true)]
+async fn a_partition_that_moved_is_read_while_nobody_serves_its_old_owner() {
+    let moved = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let has_moved = Arc::clone(&moved);
+    let asker = Asker::new(
+        move |request| match has_moved.load(std::sync::atomic::Ordering::SeqCst) {
+            true => at(request, 9, 1, &[entry("lake", "control", "g0", 6)]),
+            false => at(request, 5, 1, &[entry("lake", "control", "g1", 4)]),
+        },
+        |owner| (owner == "g0").then(answered).or(nobody()),
+    );
+    let reader = Arc::clone(&asker.reader);
+    let following = tokio::spawn(async move { reader.follow().await });
+    // Past its first read, and far from the timer's next.
+    meridian_clock::wait(2 * SECOND).await;
+    assert_eq!(asker.asked(), ["read 0", "read 5"]);
+    moved.store(true, std::sync::atomic::Ordering::SeqCst);
+    let wants = asker
+        .bus
+        .call(WANTS, "t", Vec::new(), None, Some(SECOND))
+        .await;
+    following.abort();
+    wants.expect("its owner serves");
+    let expected = ["g1 control@4", "read 5", "read 9", "g0 control@6"];
+    assert_eq!(asker.asked(), expected);
+}
+
+/// Nobody serves the owner asked.
+fn nobody() -> Option<Result<Envelope, BusError>> {
+    Some(Err(BusError::NoHandler(ORDER.to_string())))
+}

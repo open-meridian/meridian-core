@@ -82,6 +82,38 @@ impl RoutedBy {
         }
         routing::address(map, row, item, account)
     }
+
+    /// Learn again who owns what `asked` names, once nobody serves the owner
+    /// the map holds: it may have moved, and nobody there can say so. Its
+    /// account is looked up, for no longer than a miss's is; of anything
+    /// else the reader's next read is made now, and not waited for.
+    async fn ask_again(&self, asked: &Asked<'_>, deadline: &Deadline) {
+        let (RoutedBy::Reader(reader), false) = (self, asked.item.is_empty()) else {
+            return;
+        };
+        let (store, item) = (asked.row.store, asked.item);
+        if !asked.account {
+            reader.read_soon();
+        } else if let Err(why) = reader.look_up(store, item, &looking_up(deadline)).await {
+            tracing::debug!("{item} of {store} is held for the owner it had: {why}");
+        }
+    }
+
+    /// Where the request that names `asked`, last sent to `sent`, goes now:
+    /// only where the map names a newer owner, or the account in another
+    /// partition. A re-route followed at an equal token (a reader naming its
+    /// writer) keeps asking where it went.
+    fn newer(&self, asked: &Asked<'_>, sent: &Address) -> Option<Address> {
+        let &Asked { row, item, account } = asked;
+        let (by, owner) = self.map().owner(row.store, item, account)?;
+        let newer = sent.routed.as_ref().is_none_or(|sent| {
+            sent.item != by || owner.token > routing::Token::new(sent.generation, sent.epoch)
+        });
+        newer.then(|| Address {
+            owner: routing::addressed(row.answerer, &owner),
+            routed: Some(owner.token.routed(&by)),
+        })
+    }
 }
 
 /// When a request's lookup must have ended: after
@@ -375,6 +407,8 @@ impl Bus {
         let &Asked { row, item, account } = asked;
         let map = by.map();
         let mut retry = Retry::default();
+        // Whether it was held once: its owner is asked after at the first.
+        let mut held = false;
         loop {
             let left = deadline.left();
             let answered = backend
@@ -402,7 +436,7 @@ impl Bus {
                 Next::Return => return answered,
                 Next::Send(to) => sent = to,
                 // Read or not, sent once more, inside the deadline.
-                Next::ReadFirst(held) => {
+                Next::ReadFirst(unread) => {
                     let ends = before_answering(deadline);
                     let read = match by {
                         RoutedBy::Reader(reader) => reader.read_first(&ends).await,
@@ -411,7 +445,7 @@ impl Bus {
                     sent = if read {
                         by.address(asked, deadline).await
                     } else {
-                        held
+                        unread
                     };
                 }
                 // The second ownership refusal, as it came: "not the owner"
@@ -423,34 +457,28 @@ impl Bus {
                     // Nothing was delivered: asked again at the interval or
                     // when the map changes, never past the deadline less
                     // ANSWER_BACK (5.4).
-                    if routing::HOLD_EVERY > routing::hold_budget(deadline.left()) {
-                        return Err(BusError::HandlerFailed {
-                            topic: topic.to_string(),
-                            detail: routing::held_out(topic, &sent.owner),
-                        });
+                    let spent = || routing::HOLD_EVERY > routing::hold_budget(deadline.left());
+                    let mut newer = None;
+                    if !held && !spent() {
+                        held = true;
+                        by.ask_again(asked, deadline).await;
+                        newer = by.newer(asked, &sent);
                     }
-                    tokio::select! {
-                        () = meridian_clock::wait(routing::HOLD_EVERY) => {}
-                        () = map.changed() => {}
+                    if newer.is_none() {
+                        if spent() {
+                            return Err(BusError::HandlerFailed {
+                                topic: topic.to_string(),
+                                detail: routing::held_out(topic, &sent.owner),
+                            });
+                        }
+                        tokio::select! {
+                            () = meridian_clock::wait(routing::HOLD_EVERY) => {}
+                            () = map.changed() => {}
+                        }
+                        newer = by.newer(asked, &sent);
                     }
-                    // Re-addressed only where the map now names a newer
-                    // owner, or the account in another partition: a
-                    // re-route followed at an equal token (a reader naming
-                    // its writer) keeps asking where it went.
-                    let newer = |by: &str, owner: &routing::Owner| {
-                        sent.routed.as_ref().is_none_or(|sent| {
-                            sent.item != by
-                                || owner.token > routing::Token::new(sent.generation, sent.epoch)
-                        })
-                    };
-                    if let Some((by, owner)) = map
-                        .owner(row.store, item, account)
-                        .filter(|(by, owner)| newer(by, owner))
-                    {
-                        sent = Address {
-                            owner: routing::addressed(row.answerer, &owner),
-                            routed: Some(owner.token.routed(&by)),
-                        };
+                    if let Some(to) = newer {
+                        sent = to;
                     }
                 }
             }

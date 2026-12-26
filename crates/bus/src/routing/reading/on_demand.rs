@@ -108,6 +108,13 @@ impl OwnerMapReader {
         }))
     }
 
+    /// Read what changed now rather than at the timer: a request's owner is
+    /// served by nobody, and may be another by now. Said by many at once, it
+    /// is one read.
+    pub(crate) fn read_soon(&self) {
+        self.wanted.notify_one();
+    }
+
     /// Read the map before a request is sent again (5.4 rows 3 and 4), whose
     /// deadline is `by`; whether it was read. A run under way is joined
     /// rather than followed by another, though some of it may have been read
