@@ -376,6 +376,8 @@ struct ServingOnSeen {
     /// with: a fence and a stop that land together are put in one order
     /// (review-c5n2 L1).
     held: std::sync::Mutex<Held>,
+    /// The bus its owner values are answered on ([`ServingOn::on`]).
+    bus: std::sync::OnceLock<Arc<Bus>>,
 }
 
 #[derive(Default)]
@@ -406,6 +408,7 @@ impl Default for ServingOn {
         Self(Arc::new(ServingOnSeen {
             at: tokio::sync::watch::channel(NOT_SERVING_ON).0,
             held: std::sync::Mutex::new(Held::default()),
+            bus: std::sync::OnceLock::new(),
         }))
     }
 }
@@ -461,8 +464,10 @@ impl ServingOn {
     /// commits through every database, the epoch refusing only those of
     /// partitions raised, were let run meanwhile. Not serving on, nothing
     /// but that, said for good: told to stop after, it serves on no more
-    /// (review-c5n2 L1).
+    /// (review-c5n2 L1). Its owner values are left first either way
+    /// ([`ServingOn::leave_owners`]).
     fn fence(&self, component: &str) {
+        self.leave_owners();
         let refuse = {
             let mut held = self.0.held.lock().expect("serving on poisoned");
             let serving = *held
@@ -571,7 +576,7 @@ async fn fenced_stepping_down<L: Leases>(
 ) {
     serving_on.fence(component);
     if let Some(elector) = elector {
-        let_go_stepping_down(elector, component).await;
+        let_go_stepping_down(serving_on, elector, component).await;
     }
     serving_on.fenced(component, elector).await;
 }
@@ -877,7 +882,7 @@ impl Member {
                 component: self.component,
                 seats: self.seats.clone(),
                 holder: self.holder.clone(),
-                ..Holding::sole_of(self.component)
+                ..Holding::sole_of(self.component).on(bus)
             }));
         };
         let api = KubeLeases::in_cluster(settings.renew)?;
@@ -901,7 +906,7 @@ impl Member {
             seats: self.seats.clone(),
             holder,
             standing_by: Some(standing_by),
-            ..Holding::sole_of(self.component)
+            ..Holding::sole_of(self.component).on(bus)
         };
         // Renewed from here, where the Lease is taken (M2 4.1 step 1):
         // whatever its binary does before it asks for its epoch, its Lease
@@ -1831,6 +1836,7 @@ async fn renew_while_writing<L, D>(
             // it ends at once, serving on or not (the coordinator's ruling
             // of 2026-11-18 on review-c5n2 H1), the successor serving.
             Ok(Standing::HeldBy(holder)) if holder != me => {
+                serving_on.leave_owners();
                 return down(
                     component,
                     &format!("another member ({holder}) holds the lease"),
@@ -1892,11 +1898,14 @@ async fn give_up_if_mine<L: Leases>(elector: &mut Elector<L>, component: &str) {
 /// next look rather than after the lease lapses -- a write gap of up to the
 /// lease's duration (CI 43788516279: group 0's lake writer, its epoch
 /// passed, stepped down holding its lease, and its standby waited it out).
-/// Only a lease still this member's is released (`release_if_mine`).
+/// Only a lease still this member's is released (`release_if_mine`). Its
+/// owner values are left before it ([`ServingOn::leave_owners`]).
 pub async fn let_go_stepping_down<L: Leases>(
+    serving_on: &ServingOn,
     elector: &tokio::sync::Mutex<Elector<L>>,
     component: &str,
 ) {
+    serving_on.leave_owners();
     let until = tokio::time::Instant::now() + STEP_DOWN_RELEASE;
     let released = tokio::time::timeout_at(until, async {
         elector
@@ -1947,7 +1956,7 @@ impl<L: Leases> SteppingDown<L> {
         if meridian_changes::fenced_seen() || self.serving_on.was_fenced() {
             fenced_stepping_down(&self.serving_on, self.elector.as_deref(), self.component).await;
         } else if let Some(elector) = &self.elector {
-            let_go_stepping_down(elector, self.component).await;
+            let_go_stepping_down(&self.serving_on, elector, self.component).await;
         }
     }
 }

@@ -2734,7 +2734,7 @@ async fn a_writer_stepping_down_gives_its_own_lease_up_and_never_one_another_too
         Ok(Standing::Held)
     );
     let elector = tokio::sync::Mutex::new(elector);
-    let_go_stepping_down(&elector, "bor").await;
+    let_go_stepping_down(&ServingOn::default(), &elector, "bor").await;
     let left = api.held.lock().unwrap().clone().unwrap();
     assert_eq!(
         left.holder, "",
@@ -2754,7 +2754,7 @@ async fn a_writer_stepping_down_gives_its_own_lease_up_and_never_one_another_too
         current.resource_version = "9".into();
     }
     let elector = tokio::sync::Mutex::new(elector);
-    let_go_stepping_down(&elector, "bor").await;
+    let_go_stepping_down(&ServingOn::default(), &elector, "bor").await;
     assert_eq!(
         api.held.lock().unwrap().as_ref().unwrap().holder,
         "bor-c_1",
@@ -2777,7 +2777,12 @@ async fn a_writer_stepping_down_gives_its_own_lease_up_and_never_one_another_too
         Ok(Standing::Held)
     );
     let began = tokio::time::Instant::now();
-    let_go_stepping_down(&tokio::sync::Mutex::new(slowly), "bor").await;
+    let_go_stepping_down(
+        &ServingOn::default(),
+        &tokio::sync::Mutex::new(slowly),
+        "bor",
+    )
+    .await;
     assert!(
         began.elapsed() <= STEP_DOWN_RELEASE,
         "it waited {:?} to give the lease up",
@@ -3687,7 +3692,12 @@ async fn a_writer_stepping_down_whose_first_read_failed_gives_its_lease_up_withi
     let elector = holding_on(&api).await;
     api.reads_failing.store(1, Ordering::SeqCst);
     let began = tokio::time::Instant::now();
-    let_go_stepping_down(&tokio::sync::Mutex::new(elector), "bor").await;
+    let_go_stepping_down(
+        &ServingOn::default(),
+        &tokio::sync::Mutex::new(elector),
+        "bor",
+    )
+    .await;
     assert!(began.elapsed() <= STEP_DOWN_RELEASE);
     assert_eq!(
         api.holder(),
