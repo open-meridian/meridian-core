@@ -259,7 +259,7 @@ fn once_each() -> (Vec<usize>, Vec<usize>) {
 }
 
 /// Each part asked of `any`, as the sidecar asks it today, and taken by the
-/// other group's member: handed on once to its account's owner, which records
+/// other group's member: asked once again of its account's owner, which records
 /// it once, in its own group's database. Again under the key it is answered
 /// as it was recorded, whichever member takes it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -271,7 +271,7 @@ async fn a_part_taken_by_the_other_groups_member_is_handed_on_and_recorded_once(
     let parts = [&first, &second];
     let (zero, one) = (&h.zero.0, &h.one.0);
     let mut recorded: Option<[String; 2]> = None;
-    // The members that take the parts, and the groups they are handed to.
+    // The members that take the parts, and the groups asked again.
     let other = ([one, zero], vec![0, 1]);
     for (taken_by, handed_to) in [other.clone(), other, ([zero, one], vec![])] {
         let mut events = Vec::new();

@@ -95,7 +95,7 @@ pub fn within_any<R>(answer: impl FnOnce() -> R) -> R {
 
 /// Run `answer` as an act of this process's own, though it is made while a
 /// request is answered: a booking's child entry inside its parent's, or a
-/// write on `any` whose member still hands on what it does not own.
+/// lake write of rows on `any`, handed on where another group owns it.
 pub fn within_own<R>(answer: impl FnOnce() -> R) -> R {
     as_delivered(None, answer)
 }

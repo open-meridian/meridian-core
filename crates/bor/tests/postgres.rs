@@ -3613,7 +3613,7 @@ async fn writer_groups_hand_a_command_to_its_partitions_owner_and_follow_a_move(
 /// partition". The account stayed closed and never opened, every order on
 /// it refused "found in another partition 4 times", and the sweep, which
 /// answers no request, had nothing to hand its open on). The open the sweep
-/// hands on names the person who moved the account as a person, with its
+/// asks for names the person who moved the account as a person, with its
 /// deadline beside its sending (contract 31, rows 74 and 1; review-p31b-2
 /// F6).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -5397,7 +5397,7 @@ fn the_pre_check_routes_by_the_record_and_leaves_an_unplaced_account_unrouted() 
 /// Step 3d (the resilience spec's section 6.4): the book on two databases,
 /// two writer groups and four partitions. An account is placed, journalled
 /// and read in its own group's database alone; a member of the other
-/// group finds it there and hands its acts on, never placing it again in
+/// group finds it there and names its owner, never placing it again in
 /// its own; a read of every account fans out over both; and database 1's
 /// takeover is owed to database 0's `~control`, keyed with its database.
 #[tokio::test(flavor = "multi_thread")]

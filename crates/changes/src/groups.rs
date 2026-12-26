@@ -10,8 +10,8 @@
 //! added or removed; `hash mod N` would move nearly all (Kafka's and NATS's
 //! warning). `control` is always group 0's, whatever the count.
 //!
-//! With one group, the default, group 0 owns every partition and nothing is
-//! handed on.
+//! With one group, the default, group 0 owns every partition and no act is
+//! another group's.
 
 pub use meridian_bus::routing::range::{dataset_of, parse};
 use sha2::{Digest, Sha256};
@@ -192,8 +192,8 @@ impl Groups {
         self.count
     }
 
-    /// Whether the store has more than one group: only then is anything
-    /// handed on.
+    /// Whether the store has more than one group: only then is any act
+    /// another group's.
     pub fn several(&self) -> bool {
         self.count > 1
     }

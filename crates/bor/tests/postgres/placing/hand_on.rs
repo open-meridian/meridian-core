@@ -1,7 +1,8 @@
 //! PR 257's hand-on, after its review (DL 2026-12-24, "PR 257's hand-on
 //! after its review"; M2 4.2, 4.5, 6.1): an act for another group's account
 //! while the record is silent, and an account between its close and its
-//! switch, with two groups sharing a database.
+//! switch, with two groups sharing a database. The book hands no act on
+//! since: a member names the act's owner, and its asker asks there (M5 5.3).
 
 use super::*;
 
@@ -80,11 +81,11 @@ fn book_row_made(url: &str, account: &str, partition: &str) {
 /// tokens members hold"; DL 2026-12-24, "PR 257's hand-on after its
 /// review"): with the control database silent, an act for an account of
 /// another group's whose partition is written in this member's own
-/// database -- two groups sharing one of several databases -- is handed to
-/// its owner by the member's own row, read where the record did not
+/// database -- two groups sharing one of several databases -- is said to be
+/// its owner's by the member's own row, read where the record did not
 /// answer. An account this database holds no row of is refused, to be
-/// asked again, naming the control database: the view alone hands nothing
-/// on. Before, the record's silence refused the first too, its row unread.
+/// asked again, naming the control database: the view alone names no
+/// owner. Before, the record's silence refused the first too, its row unread.
 #[test]
 fn an_act_for_an_account_of_a_group_sharing_this_members_database_is_handed_on_while_the_record_is_silent(
 ) {
@@ -105,7 +106,7 @@ fn an_act_for_an_account_of_a_group_sharing_this_members_database_is_handed_on_w
     match decided_in(&book, &held, "share-silent") {
         Err(refused) => assert!(
             refused.starts_with("NotOwned") && refused.contains("group: 0"),
-            "handed on to group 0 by the member's own row: {refused}"
+            "group 0's, by the member's own row: {refused}"
         ),
         Ok(partition) => panic!("decided in {partition}, another group's partition"),
     }
@@ -123,8 +124,8 @@ fn an_act_for_an_account_of_a_group_sharing_this_members_database_is_handed_on_w
 /// 4.5, "re-routes once"): an account closed in a partition of this
 /// group's toward one of a group sharing its database, the record not
 /// switched yet, is held for its switch by the member the record names --
-/// never handed to the group it goes to, which hands it back by the
-/// record's row until its caller's deadline. Before, the record naming
+/// never said to be the group's it goes to, which would name this one by
+/// the record's row. Before, the record naming
 /// this group's partition, the member's own row decided as a row of its
 /// own partition does: the other group's, at home in this database, was
 /// taken for where the account is, and the act handed on.
@@ -148,11 +149,11 @@ fn an_account_closed_toward_a_group_sharing_this_members_database_is_held_for_it
 }
 
 /// The same finding where the book has one database (DL 2026-12-24: there
-/// the hand-on reads as it did before the record was asked first, the
+/// an act's owner is read as before the record was asked first, the
 /// member's own row first): an account closed by group 0 toward a
 /// partition of group 1's, its switch not made, written through each
-/// group's member, is refused to be asked again and handed on at most
-/// once. Before, group 1's member handed it to group 0 by the record's
+/// group's member, is refused to be asked again, and asked of at most one
+/// other. Before, group 1's member handed it to group 0 by the record's
 /// row and group 0's handed it back by its own, until the caller's
 /// deadline.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -166,7 +167,7 @@ async fn an_account_between_its_close_and_its_switch_is_not_sent_back_and_forth_
     // Found by group 1's member where it starts: its view of it.
     write_within(&h.one.0, &account, "found", within)
         .await
-        .expect("handed to group 0 and answered");
+        .expect("asked of group 0 and answered");
     stopped_after_its_close(&h, 0, &account, &from, &to).await;
     for (group, bus) in [(1, &h.one.0), (0, &h.zero.0)] {
         let handed = h.broker.handed.load(Ordering::SeqCst);
@@ -174,7 +175,7 @@ async fn an_account_between_its_close_and_its_switch_is_not_sent_back_and_forth_
         let handed = h.broker.handed.load(Ordering::SeqCst) - handed;
         assert!(
             refused.is_err() && handed <= 1,
-            "through group {group}'s member, handed on {handed} times: {refused:?}"
+            "through group {group}'s member, asked {handed} times more: {refused:?}"
         );
     }
     blocking(move || drop(h));

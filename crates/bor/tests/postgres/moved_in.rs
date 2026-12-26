@@ -196,8 +196,8 @@ async fn the_targets_next_write_after_a_move_between_writer_groups_is_accepted_n
     assert!(matches!(ended, Ended::Moved(..)), "{ended:?}");
     let (ended, _) = blocking(|| moved_counting_opens(&h, &into_one, 1));
     assert!(matches!(ended, Ended::Moved(..)), "{ended:?}");
-    // Each written through its new group's member, then handed on from
-    // the other's.
+    // Each written through its new group's member, then asked at the
+    // other's, which names its owner.
     write_once(&h.zero.0, &zeros[0], 1).await.unwrap();
     write_once(&h.one.0, &ones[0], 2).await.unwrap();
     write_once(&h.one.0, &zeros[0], 3).await.unwrap();
@@ -1281,8 +1281,8 @@ pub(super) fn swept(h: &TwoDatabases) -> Vec<Ended> {
 /// R5 F3 (M2 4.2, Crashes after step 4: the target group's writer finishes
 /// step 5 from the record; 2.3): a partition of group 1's the record
 /// placed in database 0 -- the count of databases raised -- moved home to
-/// database 1 by group 0's mover, its group unchanged, and its open not
-/// handed on. Group 1's next write of it finds its head let go in
+/// database 1 by group 0's mover, its group unchanged, and its open asked
+/// of nobody. Group 1's next write of it finds its head let go in
 /// database 0 and the record naming database 1, and is written there: it
 /// opens the partition from the record. Before, it was held at database
 /// 0's head to its deadline, and every write after it, until a sweep
@@ -1392,7 +1392,7 @@ async fn a_write_of_an_account_closed_toward_a_partition_that_left_its_group_is_
     );
     assert_eq!(
         handed, 0,
-        "held at group 1, never handed on before its switch"
+        "held at group 1, no other asked before its switch"
     );
     assert_eq!(
         blocking(|| h.one.1.of(&to)),

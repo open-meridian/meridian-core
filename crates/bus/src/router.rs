@@ -1241,8 +1241,8 @@ impl Bus {
     }
 
     /// When a request this bus sends at `published_at_ns` with its default
-    /// wait stops being waited for (contract 31, row 1): for a request a
-    /// component builds itself and hands on, as the book's sweep does.
+    /// wait stops being waited for (contract 31, row 1): for one a component
+    /// says the deadline of itself, as the book asking for an account's open.
     pub fn deadline_from(&self, published_at_ns: i64) -> i64 {
         deadline_after(published_at_ns, self.default_timeout)
     }

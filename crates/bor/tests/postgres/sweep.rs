@@ -167,8 +167,8 @@ async fn a_deposed_movers_let_go_of_its_source_leaves_a_partition_moved_back_the
             if !then.swap(true, Ordering::SeqCst) {
                 let h = inner.upgrade().expect("the book");
                 let next = next_mover(&h);
-                // The target opened by its own writer first, as the sweep
-                // hands it on.
+                // The target opened by its own writer first, as its look
+                // opens it.
                 let opened = h.one.1.database(1).open_from_record(partition);
                 assert!(matches!(opened, Ok(Some(_))), "{opened:?}");
                 let back = next.run(partition, 0, &Asked::default());
