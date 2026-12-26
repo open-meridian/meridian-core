@@ -501,7 +501,7 @@ impl Store for Spread {
             // A move's open in this database, the account closed in another:
             // everything that one holds of it copied here first (step 3d;
             // section 6.4, "a move between databases copies the data").
-            // INTERIM(v32): an account copied where its partition is written and not opened there, the partition moved on from that database since, is given by book health, positions and attributes read of every account both there and by its source, until the control group's sweep opens and settles it: a minute past twice moves.switchSeconds, or as long as a database that open needs is silent (by reading; no test); ended by a ruling on what a read of every account gives meanwhile
+            // INTERIM(v33): for up to about a minute past twice moves.switchSeconds, longer while a database is silent, an account whose move was overtaken by a move of its target partition can appear twice in book health, positions and attributes read across every account, from its source and from the copy not opened, so totals over those reads count it twice; nothing is stored twice (by reading; no test); ended by a read of every account giving an account between its close and its open by its source alone (DL 2026-12-25)
             if crate::moves::is_book_open(idempotency_key, &caller.sender) {
                 self.bring_in(account_id, d, idempotency_key)?;
             }
@@ -668,7 +668,7 @@ impl Store for Spread {
             if d == at as usize {
                 continue;
             }
-            // INTERIM(v32): an account's row in a database it left is let go by no settle where a later move toward that database copied the account there and was given up, since the copy brings the open the row names: the row then stays until the account or that partition is opened there again, given by no read of every account (by reading; no test); ended by the proposal the let-go's one rule now needs before it is changed again (DL 2026-12-25 05:02)
+            // INTERIM(v33): an account's row in a database it left is let go by no settle where a later move toward that database copied the account there and was given up, since the copy brings the open the row names: the row then stays until the account or that partition is opened there again, given by no read of every account and deciding no act, which goes by the record (by reading; no test); ended by the proposal the let-go's one rule now needs before it is changed again (DL 2026-12-25 05:02)
             if let Some(partition) = store.account_row_asked(account_id)? {
                 let gone = store.forget_moved_out(account_id, &partition)?;
                 tracing::info!(
