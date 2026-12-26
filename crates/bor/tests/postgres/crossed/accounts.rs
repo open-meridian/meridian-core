@@ -287,6 +287,79 @@ async fn every_read_gives_an_account_copied_for_an_open_its_partition_moved_from
     blocking(move || drop(h));
 }
 
+/// A row a settle does not let go: database 0's of an account that moved to
+/// database 1, the copy of its open there beside it, as a move back that was
+/// given up leaves both. An act, asked of either member, is decided where
+/// the record says and nowhere else, and every read gives the account once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_row_left_beside_a_copy_of_its_open_decides_no_act_and_is_given_by_no_read() {
+    let h = blocking(two_databases);
+    let (from, to) = (partition_of(0, 3), partition_of(1, 1));
+    let account = accounts_in(
+        "ACC-CROSSED-GIVEN-UP",
+        &from,
+        1,
+        &h.zero.0,
+        h.zero.1.as_ref(),
+    )
+    .await
+    .remove(0);
+    let whole: Vec<usize> = blocking(|| {
+        let reads = every_read().into_iter();
+        reads
+            .map(|(_, read)| read(h.zero.1.as_ref()).unwrap())
+            .collect()
+    });
+    super::super::moved_in::left::moved_and_never_let_go(&h, &account, &to).await;
+    blocking(|| {
+        use std::io::{Read, Write};
+        let mut there = postgres::Client::connect(&h.urls[1], postgres::NoTls).unwrap();
+        let mut here = postgres::Client::connect(&h.urls[0], postgres::NoTls).unwrap();
+        let opened = format!(
+            "COPY (SELECT * FROM book_entry WHERE account_id = '{account}' AND partition = '{to}'
+                    ORDER BY first_sequence LIMIT 1) TO STDOUT"
+        );
+        let mut open = Vec::new();
+        there
+            .copy_out(&opened)
+            .unwrap()
+            .read_to_end(&mut open)
+            .unwrap();
+        let mut copied = here.copy_in("COPY book_entry FROM STDIN").unwrap();
+        copied.write_all(&open).unwrap();
+        assert_eq!(copied.finish().unwrap(), 1, "its open copied");
+        assert_eq!(
+            h.zero
+                .1
+                .database(0)
+                .forget_moved_out(&account, &to)
+                .unwrap(),
+            0
+        );
+    });
+    let held = |d: usize| blocking(|| h.zero.1.database(d as u32).journal(&account).unwrap().len());
+    let stale = blocking(|| held_whole(&h, 0, &account));
+    assert_eq!(stale.0.as_deref(), Some(to.as_str()), "a settle keeps it");
+    let (left, written) = (held(0), held(1));
+    let asked = write_once(&h.zero.0, &account, 3).await;
+    let more = usize::from(asked.is_ok());
+    write_once(&h.one.0, &account, 4).await.unwrap();
+    assert_eq!((held(0), held(1)), (left, written + 1 + more), "{asked:?}");
+    assert_eq!(blocking(|| held_whole(&h, 0, &account)), stale, "as it was");
+    for ((name, read), whole) in every_read().into_iter().zip(whole) {
+        for member in [&h.zero.1, &h.one.1] {
+            let given = blocking(|| read(member.as_ref()));
+            assert!(
+                matches!(given, Ok(given) if given == whole),
+                "{name}: {given:?}"
+            );
+        }
+    }
+    let accounts = blocking(|| Store::accounts(h.zero.1.as_ref())).unwrap();
+    assert_eq!(accounts.iter().filter(|held| **held == account).count(), 1);
+    blocking(move || drop(h));
+}
+
 /// An account first placed by a member whose map is from before its
 /// partition moved: refused by the head let go here, and placed where the
 /// partition is written once the member's map is read again. Before, its row

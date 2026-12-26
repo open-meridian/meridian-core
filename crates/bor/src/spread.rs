@@ -667,7 +667,7 @@ impl Store for Spread {
             if d == at as usize {
                 continue;
             }
-            // INTERIM(v33): an account's row in a database it left is let go by no settle where a later move toward that database copied the account there and was given up, since the copy brings the open the row names: the row then stays until the account or that partition is opened there again, given by no read of every account and deciding no act, which goes by the record (by reading; no test); ended by the proposal the let-go's one rule now needs before it is changed again (DL 2026-12-25 05:02)
+            // INTERIM(v33): an account's row in a database it left is let go by no settle where a later move toward that database copied the account there and was given up, since the copy brings the open the row names: the row then stays until the account or that partition is opened there again, given by no read of every account and deciding no act, which goes by the record (a row planted so: a_row_left_beside_a_copy_of_its_open_decides_no_act_and_is_given_by_no_read); ended by the proposal the let-go's one rule now needs before it is changed again (DL 2026-12-25 05:02)
             if let Some(partition) = store.account_row_asked(account_id)? {
                 let gone = store.forget_moved_out(account_id, &partition)?;
                 tracing::info!(
