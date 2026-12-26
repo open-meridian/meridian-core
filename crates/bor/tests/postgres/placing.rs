@@ -120,12 +120,22 @@ pub(super) fn seat_taken(
     group: u32,
     groups: u32,
 ) -> (Arc<Seated>, meridian_changes::TookOver) {
+    seat_taken_by(record, group, groups, &format!("bor-{group}"))
+}
+
+/// [`seat_taken`] by the member named `holder`.
+pub(super) fn seat_taken_by(
+    record: &Scratch,
+    group: u32,
+    groups: u32,
+    holder: &str,
+) -> (Arc<Seated>, meridian_changes::TookOver) {
+    let holder = holder.to_string();
     let seat = meridian_changes::seat::Seat {
         store: "bor".into(),
         writer_group: group,
         writer_groups: groups,
     };
-    let holder = format!("bor-{group}");
     let taken =
         meridian_changes::seat::take_items(&*opener(record), &seat, &holder, "a test's member")
             .unwrap();
@@ -140,6 +150,21 @@ pub(super) fn seat_taken(
         seat: taken.token,
     };
     (Arc::new(move || Some(held.clone())), by)
+}
+
+/// `member`'s row in the book's members, in its database 0, as bor-bin
+/// says it: a writer of `group` of two, running `databases` and
+/// `partitions`.
+pub(super) fn said(
+    zero: &PostgresStore,
+    member: &str,
+    group: u32,
+    databases: u32,
+    partitions: u32,
+) {
+    let revision = meridian_changes::members::revision("0.1.900", databases, 2, Some(partitions));
+    zero.member_says(member, &revision, 1, 1, group, "writer")
+        .expect("its row said");
 }
 
 /// Writer group `group`'s seat of `groups` in `record` as its holder holds

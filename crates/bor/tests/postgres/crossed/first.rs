@@ -5,14 +5,26 @@
 
 use super::*;
 
+/// A book of two databases whose record holds P0 where one partition's book
+/// has it before its rollout is complete: group 0's, in database 0.
+fn still_leaving_one_partition() -> TwoDatabases {
+    let h = two_databases();
+    let mut client = postgres::Client::connect(&h.record, postgres::NoTls).unwrap();
+    let moved = "UPDATE ownership_assignment SET writer_group = 0, database = 0
+                  WHERE store = 'bor' AND item = 'P0'";
+    assert_eq!(client.execute(moved, &[]).unwrap(), 1);
+    h
+}
+
 /// Group 0's seat taken by a writer of one partition, which reads one
 /// database and no record, on its own bus: the one a roll has not replaced
 /// yet.
 fn writer_of_one_partition(h: &TwoDatabases) -> Arc<Bus> {
     let store = PostgresStore::connect(&h.urls[0], 4).unwrap();
-    let (_, mut by) = placing::seat_taken(&h.record, 0, 2);
+    let (_, mut by) = placing::seat_taken_by(&h.record, 0, 2, "bor-old");
     by.items
         .retain(|item| ["P0", "control"].contains(&item.item.as_str()));
+    placing::said(&store, "bor-old", 0, 1, 1);
     let store = Arc::new(store);
     Store::take_over(store.as_ref(), &by).expect("its partition taken over");
     let bus = Arc::new(Bus::single(
@@ -52,7 +64,7 @@ fn of_group_one(tag: &str) -> String {
 /// its key, the writer opened it in P0, and two databases journalled it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn an_account_opened_while_the_writer_of_one_partition_writes_has_one_book() {
-    let h = blocking(two_databases);
+    let h = blocking(still_leaving_one_partition);
     let old = blocking(|| writer_of_one_partition(&h));
     let account = of_group_one("ONE-PARTITION");
     let there = first_act(&h.one, &account).await;
@@ -61,6 +73,21 @@ async fn an_account_opened_while_the_writer_of_one_partition_writes_has_one_book
     let placed = rows.iter().flatten().count();
     assert_eq!(placed, 1, "{rows:?}: {there:?}, {by_old:?}");
     blocking(move || drop((old, h)));
+}
+
+/// The ordinary state, no writer of one partition anywhere: a new account is
+/// placed at either group's member, whichever database P0 is written in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_new_account_is_placed_at_each_groups_member() {
+    let h = blocking(two_databases);
+    let owner = meridian_changes::groups::owner("P0", 2);
+    let zero = first_act(&h.zero, &unique("ACC-AT-ZERO")).await;
+    let one = first_act(&h.one, &unique("ACC-AT-ONE")).await;
+    assert!(
+        zero.is_ok() && one.is_ok(),
+        "P0 is group {owner}'s: {zero:?}, {one:?}"
+    );
+    blocking(move || drop(h));
 }
 
 /// `account`'s first act at `member`, placed by the account's own ID as

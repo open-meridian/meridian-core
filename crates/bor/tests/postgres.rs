@@ -9023,6 +9023,7 @@ fn databases_reached(
             store.places_through_record(Arc::clone(&looked_up), Arc::clone(seated));
         }
         PostgresStore::read_owners_from(&stores).unwrap();
+        placing::said(&stores[0], &format!("bor-{group}"), group, count as u32, 8);
         let spread = Arc::new(meridian_bor::spread::Spread::new(stores, groups));
         Store::take_over(spread.as_ref(), by).expect("its seat's items taken over");
         let bus = Arc::new(Bus::single(
