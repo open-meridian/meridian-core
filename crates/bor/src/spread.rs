@@ -522,6 +522,17 @@ impl Store for Spread {
                     if !meridian_changes::moves::is_opened_not_yet(&words) {
                         return Err(StoreError::Unavailable(words));
                     }
+                    // Switched since, this member not told (the switch's
+                    // answer lost, M2 2.3): a command addressed to an owner
+                    // value is refused as the record says now (M5 5.3),
+                    // never held for a group the item has left.
+                    if let Err(
+                        refused @ (StoreError::NotOwned { .. }
+                        | StoreError::RefusedWithFacts { .. }),
+                    ) = self.answers_as_routed(&partition)
+                    {
+                        return Err(refused);
+                    }
                     if now >= deadline {
                         // The hold run out: refused naming the item (DL
                         // 2026-12-19). Its caller's deadline first, or a
