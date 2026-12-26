@@ -4940,7 +4940,7 @@ impl Lake {
                     // layer -- the latest, a listing -- is not held for its
                     // next pages: the first of them is the record's, at the
                     // cursor's cut-off, and is held for those after it.
-                    from_memory = crate::hot::noted::peek().0;
+                    from_memory = crate::hot::noted::peek().0 && !built.unkept;
                     fresh = true;
                     let built = Arc::new(built);
                     placed = Some(Arc::clone(&built));
@@ -5180,7 +5180,7 @@ impl Lake {
             BTreeMap::new()
         };
         let _building = (!served.is_empty()).then(|| self.building.enter());
-        read::with_served(read, against, &mut answered, served);
+        let unkept = read::with_served(read, against, &mut answered, served);
         let mut rows: Vec<read::Place> = answered.rows.into_iter().map(|row| row.place).collect();
         // Held at what it holds, not at the room its vector grew to.
         rows.shrink_to_fit();
@@ -5189,6 +5189,7 @@ impl Lake {
             not_served: answered.not_served,
             choice,
             marks: Default::default(),
+            unkept,
         })
     }
 

@@ -99,6 +99,9 @@ pub struct Placed {
     pub choice: Option<i64>,
     /// Where each dataset it may be of stood before its rows were chosen.
     pub marks: Marks,
+    /// Whether a row of it was served and is not kept: no page made again
+    /// has that row, so the answer is held for its later pages.
+    pub unkept: bool,
 }
 
 /// The heads an answer is marked at, read before its rows are chosen: a row
@@ -666,6 +669,7 @@ mod tests {
         Arc::new(Placed {
             choice: None,
             marks: Marks::default(),
+            unkept: false,
             rows: (0..rows)
                 .map(|i| Place::Kept(crate::read::dataset_id(&dataset), 0, i as u64 + 1))
                 .collect(),
@@ -678,6 +682,7 @@ mod tests {
         Placed {
             choice: None,
             marks: Marks::default(),
+            unkept: false,
             rows: whole
                 .rows
                 .iter()
