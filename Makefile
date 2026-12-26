@@ -2183,7 +2183,8 @@ test-broker: network runtime-image tests-image
 		     tail -40 .test-broker-owners.log >&2; exit 1; }
 	@for ran in the_books_writer_answers_at_its_groups_owner_value_every_row_it_serves \
 			an_accounts_change_is_asked_of_its_owner_and_a_listing_at_r0_and_each_of_any_until_the_conductor_answers \
-			a_plugins_account_write_is_asked_of_its_owner_and_its_lake_read_at_r0_and_each_of_any_until_the_conductor_answers; do \
+			a_plugins_account_write_is_asked_of_its_owner_and_its_lake_read_at_r0_and_each_of_any_until_the_conductor_answers \
+			a_write_routed_by_the_map_from_before_a_lowering_is_answered_by_the_group_left; do \
 		grep -q "$$ran" .test-broker-owners.log \
 			|| { echo "test-broker FAILED: $$ran did not run (.test-broker-owners.log)" >&2; exit 1; }; \
 	done
