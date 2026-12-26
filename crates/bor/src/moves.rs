@@ -266,12 +266,10 @@ fn invalid(field: &str, words: String) -> StoreError {
 
 /// Whether the request this thread answers is another writer's of the
 /// book's own ([`ask_for_the_open`]), by its verified sender and never by
-/// what it says: asked on the act's own topic, not handed on for whoever
-/// first sent it, whose member's name the broker gives instead.
+/// what it says.
 fn asked_by_the_book() -> bool {
     use meridian_bus::sender::{verified, Verified};
-    let book = matches!(verified(), Verified::Sender(by) if by.name == "bor");
-    book && !meridian_bus::owners::handed()
+    matches!(verified(), Verified::Sender(by) if by.name == "bor")
 }
 
 /// A move finished and never begun: its close, which stands toward the
@@ -729,7 +727,7 @@ fn moved_by(
             closed
         }
     };
-    // The open, in the new partition: handed to its writer where another
+    // The open, in the new partition: its writer's to make where another
     // group writes it.
     let key = open_key(account, &closed.from_partition, closed.closing_sequence);
     // Its row switched in the ownership record first, by the source's
@@ -755,23 +753,9 @@ fn moved_by(
         message_id: String::new(),
         ..ctx.clone()
     };
-    let acted = store
-        .act(account, "", &key, key.as_bytes(), &mut |book, head| {
-            open(book, head, &opening, &closed)
-                .map(|made| crate::service::decided(made, Vec::new()))
-        })
-        .inspect_err(|failed| {
-            // Another group's partition: the request goes on to its writer
-            // whether or not it was handed here for its close -- the close
-            // names where the account goes, so this is the record's word,
-            // never a stale route (CI 43662032539, tolerant: asked of the
-            // other group's member, handed here, closed, and then refused
-            // "handed to this writer group, which does not own its
-            // partition"; the account stayed closed and never opened).
-            if matches!(failed, StoreError::NotOwned { .. }) {
-                meridian_bus::owners::named_by_the_record();
-            }
-        });
+    let acted = store.act(account, "", &key, key.as_bytes(), &mut |book, head| {
+        open(book, head, &opening, &closed).map(|made| crate::service::decided(made, Vec::new()))
+    });
     let acted = match acted {
         // Delivered to this writer, addressed or on `any`, which closed it:
         // nothing hands it on (M5 5.3), so its new partition's writer is asked for the open

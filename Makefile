@@ -984,7 +984,7 @@ bench: network
 		run-tests -p meridian-lake --test postgres -p meridian-config --test postgres -p meridian-bor --test postgres \
 		-- --ignored --exact --nocapture capacity_lake_as_a_dataset_grows capacity_lake_steady_hours \
 		capacity_chain_page_reads capacity_relaunch_read_mix capacity_store_at_two_thousand_versions \
-		capacity_book_proposals_at_wealth_scale capacity_book_hand_off capacity_book_partitions >.bench.log 2>&1 \
+		capacity_book_proposals_at_wealth_scale capacity_book_partitions >.bench.log 2>&1 \
 		|| { echo "bench FAILED. The last 40 lines, and the whole of it in .bench.log:" >&2; tail -40 .bench.log >&2; exit 1; }
 	@$(COMPOSE) run --rm -T tests run-tests -p meridian-config --lib \
 		-- --ignored --exact --nocapture plugins::catalogue::tests::capacity_catalogue_at_two_thousand_versions \

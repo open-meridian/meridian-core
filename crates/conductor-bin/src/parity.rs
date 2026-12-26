@@ -195,8 +195,7 @@ fn the_books_writer_follows_its_partitions_and_its_reader_opens_none() {
 
 /// Routing (spec 6.2, unit (operation, routing key)): for every request the
 /// bus's tables list, its routing key is what the store's own closure
-/// decides its owner by -- the book's `account_of_write`, read before its
-/// handler runs, and the lake's `is_record_write` and `owner_of_write`,
+/// decides its owner by -- the book's `account_of_write`, and the lake's `is_record_write` and `owner_of_write`,
 /// called with two writer groups, and the topics a group past the first
 /// serves -- both ways. Test-only: nothing routes by the table until v32.3.
 #[test]
@@ -205,21 +204,8 @@ fn each_requests_routing_key_is_its_stores_owner_closure() {
     let lake = include_str!("../../lake-bin/src/main.rs");
     // The closures the binaries install, as the tests below call them.
     assert!(
-        holds(
-            book,
-            "bus.hand_writes_on(meridian_bor::writer::INTERNAL_COMMAND, groups.mine(), \
-             meridian_bor::writer::is_command,);"
-        ),
-        "the book hands on its commands"
-    );
-    assert!(
-        holds(
-            book,
-            "if topic == meridian_bor::partition_moves::MOVE_PARTITION { return Some(0); } \
-             let account = meridian_bor::service::account_of_write(topic, &envelope.payload)?;"
-        ),
-        "the book's closure: a partition's move is the control group's, every other command \
-         its account's"
+        !book.contains("hand_writes_on") && !book.contains("route_writes_by"),
+        "the book hands nothing on"
     );
     assert!(
         holds(

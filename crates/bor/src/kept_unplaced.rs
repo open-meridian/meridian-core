@@ -40,13 +40,6 @@ pub(crate) fn judged_here(
             });
         (!held).then_some(unplaced)
     });
-    match unplaced {
-        Some(unplaced) => {
-            // Not handed on to the account's owner: it is kept here, or the
-            // book of no account names its own.
-            meridian_bus::owners::answered_here();
-            unplaced
-        }
-        None => refused,
-    }
+    // Kept here, or the book of no account names its own owner.
+    unplaced.unwrap_or(refused)
 }

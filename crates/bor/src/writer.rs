@@ -35,12 +35,8 @@ use crate::store::{
 /// The book's change log's domain in its component topics.
 pub const DOMAIN: &str = "book";
 
-/// The topic a command is handed to its partition's writer group on (step
-/// 3d; the resilience spec's section 6.7): the public command, unchanged.
-pub const INTERNAL_COMMAND: &str = "platform.book.internal.command";
-
-/// Whether `topic` is one of the book's commands, which a member hands to
-/// the writer group owning its account's partition.
+/// Whether `topic` is one of the book's commands, which the writer group
+/// owning its account's partition writes.
 pub fn is_command(topic: &str) -> bool {
     topic
         .strip_prefix("platform.book.")

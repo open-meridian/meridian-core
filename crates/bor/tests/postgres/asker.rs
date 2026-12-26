@@ -10,7 +10,6 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use meridian_bor::writer::{is_command, INTERNAL_COMMAND};
 use meridian_bus::routing::{self, items_of, OwnerMap};
 use meridian_bus::{Answer, Backend, Bus, BusError, Envelope, Handler, Stamp, Subscription};
 
@@ -45,10 +44,6 @@ impl Backend for Front {
         self.any.lock().unwrap().insert(topic.to_string(), handler);
     }
 
-    fn serve_group(&self, topic: &str, queue: &str, group: u32, handler: Handler) {
-        self.broker.serve_group(topic, queue, group, handler);
-    }
-
     fn serve_owner(&self, topic: &str, queue: &str, owner: &str, handler: Handler) {
         self.broker.serve_owner(topic, queue, owner, handler);
     }
@@ -62,22 +57,11 @@ impl Backend for Front {
     ) -> Answer<'a> {
         self.broker.request_to(topic, owner, envelope, timeout)
     }
-
-    fn request_to_group<'a>(
-        &'a self,
-        topic: &'a str,
-        envelope: Envelope,
-        timeout: Duration,
-        group: u32,
-    ) -> Answer<'a> {
-        self.broker
-            .request_to_group(topic, envelope, timeout, group)
-    }
 }
 
 /// The broker as an asker reaches it: `any` is the member in front, and an
-/// owner value its group's member, counted with the hand-ons as a request
-/// that went on from the member it reached first.
+/// owner value its group's member, counted as a request that went on from
+/// the member it reached first.
 struct Asking(Arc<Front>);
 
 impl Backend for Asking {
@@ -164,7 +148,6 @@ pub(super) fn member_bus(name: &str, broker: &Arc<GroupsBroker>, group: u32) -> 
         Arc::clone(&front) as Arc<dyn Backend>,
         Arc::new(meridian_clock::SystemClock),
     ));
-    bus.hand_writes_on(INTERNAL_COMMAND, group, is_command);
     bus.serve_as_writer_of(group).unwrap();
     let held = (Arc::downgrade(&bus), front);
     let at = Arc::as_ptr(&bus) as usize;

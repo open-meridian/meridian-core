@@ -255,6 +255,38 @@ async fn a_command_on_any_with_the_record_unread_is_told_to_ask_again() {
     blocking(move || drop(h));
 }
 
+/// A partition moved to the group of the member first reached, since that
+/// member last looked: the command is told its owner by the record's row,
+/// read again, never by the view, and recorded there in the one re-route.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_command_on_any_for_a_partition_moved_here_since_its_member_looked_reads_its_owner_again()
+{
+    let h = blocking(two_databases);
+    let partition = partition_of(0, 0);
+    let account = accounts_in("ACC-ANY-CAME", &partition, 1, &h.zero.0, h.zero.1.as_ref())
+        .await
+        .remove(0);
+    blocking(|| {
+        asked::within_any(|| acted(&h.one.1, &account)).unwrap_err();
+        let (ended, _) = super::moved_in::moved_counting_opens(&h, &partition, 1);
+        assert!(
+            matches!(ended, meridian_bor::partition_moves::Ended::Moved(..)),
+            "{ended:?}"
+        );
+        let viewed = Store::writer_group_of(h.one.1.as_ref(), &account);
+        assert_eq!(viewed, Some(0), "its view is from before the move");
+        let before = h.one.1.journal(&account).unwrap().len();
+        let (owners, served) = on_any(ORDER, (&account, true), "g1", |owner| {
+            acted(&addressed(&h, owner).1, &account)
+        });
+        served.expect("served by its owner");
+        assert_eq!(owners, ["g1", "g1"]);
+        let held = h.one.1.journal(&account).unwrap().len();
+        assert_eq!(held, before + 1, "recorded once");
+    });
+    blocking(move || drop(h));
+}
+
 /// Held by a move here past the hold: UNAVAILABLE with its retry-after, as
 /// a command addressed to its owner is (M5 5.5).
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]

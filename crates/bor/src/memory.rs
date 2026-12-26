@@ -454,7 +454,6 @@ impl Store for MemoryStore {
         if let Some((_, group)) = (self.elsewhere.lock().expect("unpoisoned").as_ref())
             .filter(|(account, _)| account == account_id)
         {
-            meridian_bus::owners::hand_to_named(*group);
             return Err(StoreError::NotOwned {
                 partition: self.partition_of(account_id).unwrap_or_default(),
                 group: *group,

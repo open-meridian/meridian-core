@@ -839,22 +839,25 @@ impl Bus {
     /// while it never commits beside its replacement. A write whose group
     /// has no writer serving is not answered there, and its caller is
     /// refused UNAVAILABLE at its deadline, to ask again: held, never lost.
-    /// False, and nothing done, where no hand-off is configured.
+    /// False where no hand-off is configured, as the book's: no write is
+    /// handed on, its handler refusing each, and `leaves` and the shared
+    /// subscriptions are left all the same.
     pub fn stop_writing_here(&self, leaves: impl Fn(&str) -> bool + Send + Sync + 'static) -> bool {
-        let Some(route) = self.routing.read().expect("routing poisoned").clone() else {
-            return false;
-        };
+        let route = self.routing.read().expect("routing poisoned").clone();
+        let hands = route.is_some();
         self.handing
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        let internal = route.internal.clone();
+            .store(hands, std::sync::atomic::Ordering::SeqCst);
+        let internal = route.map(|route| route.internal);
         let what = crate::backend::Withdrawn {
-            topics: Arc::new(move |topic: &str| topic == internal || leaves(topic)),
+            topics: Arc::new(move |topic: &str| {
+                internal.as_deref() == Some(topic) || leaves(topic)
+            }),
             shared_work: true,
         };
         for backend in self.backends.values() {
             backend.withdraw(what.clone());
         }
-        true
+        hands
     }
 
     /// Whether [`Bus::stop_writing_here`] was called.

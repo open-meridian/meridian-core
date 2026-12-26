@@ -3756,7 +3756,7 @@ async fn a_writer_told_to_stop_hands_every_write_on_and_its_handler_never_runs()
     );
     assert!(left - reads_before <= 1, "at most what had already arrived");
     assert!(members[1].writes_nothing_here());
-    // A member with no hand-off configured has nothing to stop.
+    // A member with no hand-off configured hands nothing on.
     assert!(!asking.stop_writing_here(|_| true));
 }
 

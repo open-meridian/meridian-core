@@ -2236,7 +2236,7 @@ impl PostgresStore {
             // 4.5; DL 2026-12-20, rows part 5 item 4, Q1 and Q3): another
             // group's partition is that group's to answer for -- it reads its own
             // rows, so a row the record has not moved yet costs one more
-            // hand-on, never a wrong answer -- and one of this group's by
+            // re-route, never a wrong answer -- and one of this group's by
             // the cause of its newest change.
             if let Some(found) = self.found_in_record(account_id)? {
                 return Ok(found);
@@ -3276,19 +3276,17 @@ impl PostgresStore {
         // account found elsewhere there is acted on in its partition.
         let mut partition = self.placed(account_id);
         for _ in 0..MOVES_FOLLOWED {
-            // Another writer group's partition: handed to its owner (step
-            // 3d; section 6.7), never committed here.
+            // Another writer group's partition: never committed here (step
+            // 3d; section 6.7), and answered "not the owner" (M5 5.3).
             //
             // With the record wired, the member's view is its cache of the
             // partitions' owners (M2 2.3; DL 2026-12-20, rows part 5 item
-            // 4, Q4): the record's row of the partition is read only where
-            // the view holds no entry of it, or the act was handed here and
-            // the view names another group. A stale view costs a refusal
-            // and one more read, never a wrong write (3.3): the group it is
-            // handed to decides under the partition's lock.
-            let asks = !self.looks_up_in_record()
-                || self.groups.assigned(&partition).is_none()
-                || meridian_bus::owners::handed();
+            // 4, Q4): the record's row of the partition is read here only
+            // where the view holds no entry of it. A stale view costs a
+            // refusal and one more read, never a wrong write (3.3): the
+            // refusal's facts are read from the record's row
+            // ([`Self::says_owner`]), and its asker follows them.
+            let asks = !self.looks_up_in_record() || self.groups.assigned(&partition).is_none();
             // Routed here by its asker's map: M5 5.3's table, before any
             // work. This member's view only says where to look: the
             // record's row decides whose the partition is, and one unread
@@ -3306,7 +3304,7 @@ impl PostgresStore {
             }
             if !self.groups.owns(&partition) {
                 // The guess read again from the record before the act is
-                // handed on: the account may have moved to this group's.
+                // refused: the account may have moved to this group's.
                 let found = match self.found_for(&mut command, true) {
                     Err(StoreError::RecordUnread(_)) if to_the_table => partition.clone(),
                     found => found?,
@@ -3318,13 +3316,6 @@ impl PostgresStore {
                 }
                 if !addressed {
                     let group = self.groups.owner(&partition);
-                    // The record's word where its head named the group just
-                    // now; else the rendezvous owner, a guess.
-                    if self.groups.assigned(&partition).is_some() {
-                        meridian_bus::owners::hand_to_named(group);
-                    } else {
-                        meridian_bus::owners::hand_to(group);
-                    }
                     return Err(StoreError::NotOwned { group, partition });
                 }
             }
@@ -3388,11 +3379,6 @@ impl PostgresStore {
                     command.nowhere_else = false;
                     if !self.groups.owns(&to) {
                         let group = self.groups.owner(&to);
-                        if self.groups.assigned(&to).is_some() {
-                            meridian_bus::owners::hand_to_named(group);
-                        } else {
-                            meridian_bus::owners::hand_to(group);
-                        }
                         return Err(StoreError::NotOwned {
                             group,
                             partition: to,
@@ -3409,13 +3395,6 @@ impl PostgresStore {
                             &crate::journal::closes(&decided.entry).unwrap_or(partition),
                         ),
                         Ok(_) => self.place(account_id, &partition),
-                        // Moved to another group under its lock (step 3d):
-                        // handed to it.
-                        // Its own group's, in another of its databases
-                        // (step 3d): routed again by its book, never handed.
-                        Err(StoreError::NotOwned { group, .. }) if *group != self.groups.mine() => {
-                            meridian_bus::owners::hand_to_named(*group);
-                        }
                         Err(_) => {}
                     }
                     return other;
@@ -3663,7 +3642,7 @@ impl Store for PostgresStore {
         // learnt (step 3d): a guess from the partition an account starts in
         // routes it wrong once the book has several partitions. An account
         // not placed yet is no group's to route to: the member it reaches
-        // places it, and hands it on where it landed.
+        // places it, and names its owner where it landed elsewhere.
         let cached = self
             .placed
             .lock()

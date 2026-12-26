@@ -120,7 +120,6 @@ impl Holding {
     /// database's ([`meridian_changes::Fence::stop`]). Said beside
     /// [`Holding::keep`], before it serves: its lease is never let go before
     /// it has run. `leaves_any`: its last drain leaves `any` too (M5 5.5).
-    // INTERIM(v32): the book leaves any subscribed after its drain, to pass on what comes there, so a request delivered to it between the drain and the process's end may go unanswered, its caller told nothing until its deadline; ended by B2 part 4's session 5, which deletes the book's hand-on and has it leave any as the lake does
     pub fn stops_by(&self, leaves_any: bool, stop_committing: impl Fn() + Send + Sync + 'static) {
         let drain = &self.serving_on.0.drain;
         let _ = drain.fence.set(Box::new(stop_committing));
@@ -128,8 +127,9 @@ impl Holding {
     }
 
     /// This writer, no lease fencing it, told to stop: drained, it commits
-    /// nothing more, and every write it receives is handed on
-    /// ([`Bus::stop_writing_here`]) while it serves on.
+    /// nothing more while it serves on, its reads and its shared work left
+    /// ([`Bus::stop_writing_here`]), and each write a store hands on handed
+    /// on: the lake's of rows. The book's is refused as a fenced one is.
     ///
     /// Its fence stops before the hand-on begins: a write of `any` between
     /// the two is refused as a fenced one is, to be asked again, and never

@@ -179,8 +179,8 @@ pub fn rebalance(bus: &meridian_bus::Bus, store: &dyn Store, mover: &Mover) -> V
     let mut ended = Vec::new();
     // Each head made since the start and not named yet -- a raised
     // `bor.partitions`, made by a member after this group's start -- named
-    // its rendezvous owner at the count now, so a write handed for it is
-    // handed on by the record's word, never refused as a guess (CI
+    // its rendezvous owner at the count now, so a write of it is
+    // told its owner by the record's word, never refused as a guess (CI
     // 43636763392: "handed to this writer group, which does not own its
     // partition").
     for database in &mover.stores {

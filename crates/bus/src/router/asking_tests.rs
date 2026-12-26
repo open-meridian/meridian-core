@@ -912,6 +912,12 @@ impl Backend for Offered {
     fn leave_owner(&self, owner: &str) {
         self.0.lock().unwrap().push(format!("-{owner}"));
     }
+    fn withdraw(&self, what: crate::backend::Withdrawn) {
+        let mut said = self.0.lock().unwrap();
+        let left = [PRICES, ORDER].into_iter().filter(|t| (what.topics)(t));
+        said.extend(left.map(|topic| format!("-{topic}")));
+        said.extend(what.shared_work.then(|| "-shared work".to_string()));
+    }
     fn dropped(&self) -> u64 {
         0
     }
@@ -949,4 +955,26 @@ fn a_topic_served_after_its_owner_value_is_offered_to_it_until_it_is_left() {
     bus.serve(SPLIT, answer);
     bus.leave_owners();
     assert_eq!(offered.taken(), Vec::<String>::new());
+}
+
+/// A writer that hands no write on, told to stop, leaves its reads and its
+/// shared work to the members that serve them (stage T's review, finding
+/// 3), and goes on answering each write itself.
+#[test]
+fn a_writer_that_hands_nothing_on_leaves_its_reads_and_shared_work_when_it_stops() {
+    let offered = Arc::new(Offered::default());
+    let bus = Bus::single(
+        "bor",
+        Arc::clone(&offered) as Arc<dyn Backend>,
+        Arc::new(ManualClock::at(0)),
+    );
+    bus.serve(ORDER, |_| Err("refused as fenced".into()));
+    assert!(!bus.stop_writing_here(|topic| topic == PRICES));
+    assert_eq!(
+        offered.taken(),
+        [format!("-{PRICES}"), "-shared work".to_string()]
+    );
+    assert!(!bus.writes_nothing_here(), "no write is handed on");
+    let write = Arc::clone(&bus.handlers.read().unwrap()[ORDER]);
+    assert_eq!(write(Envelope::default()).unwrap_err(), "refused as fenced");
 }

@@ -112,7 +112,7 @@ fn facts_in(refused: &str) -> OwnershipFacts {
 
 /// `refused` is a hold that ended first (M5 5.5): UNAVAILABLE, to be asked
 /// again in a second, never "not the owner" and never OVERLOADED.
-fn hold_ended(refused: &str) {
+pub(super) fn hold_ended(refused: &str) {
     assert!(!routing::is_ownership_refusal(refused), "{refused}");
     let status = meridian_bus::read_refusal_status(refused).map(|(status, _, _)| status);
     assert_eq!(
@@ -518,7 +518,7 @@ impl meridian_bus::Backend for Served {
 /// handed on (M5 5.3).
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_routed_partition_move_is_not_the_owner_at_a_member_without_control() {
-    use meridian_bor::partition_moves::{serve_opens, MOVE_PARTITION};
+    use meridian_bor::partition_moves::{refuse_moves, MOVE_PARTITION};
     let h = blocking(two_databases);
     let served = Arc::new(Served::default());
     let bus = Arc::new(Bus::single(
@@ -526,12 +526,7 @@ async fn a_routed_partition_move_is_not_the_owner_at_a_member_without_control() 
         served.clone(),
         Arc::new(meridian_clock::SystemClock),
     ));
-    serve_opens(
-        &bus,
-        (0..h.urls.len() as u32)
-            .map(|d| h.one.1.database(d).clone())
-            .collect(),
-    );
+    refuse_moves(&bus, h.one.1.database(0).clone());
     bus.serve_owner("g1", |_| true).unwrap();
     let handler = served.offered.lock().unwrap()[MOVE_PARTITION].clone();
     let envelope = Envelope {

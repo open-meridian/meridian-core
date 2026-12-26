@@ -15,7 +15,7 @@ use super::moves::{
 };
 use super::placing::moved_by_request;
 use super::*;
-use meridian_bor::partition_moves::{opens_handed_on, Asked, Ended, Mover};
+use meridian_bor::partition_moves::{Asked, Ended, Mover};
 use meridian_changes::moves::points;
 
 /// The next holder of the mover's seat, its mover over the same databases.
@@ -25,7 +25,7 @@ fn next_mover(h: &TwoDatabases) -> Mover {
         .collect();
     let groups = stores[0].groups();
     let seat = taken_by(&h.record, "bor-0-next");
-    mover_over(stores, groups, &h.record, seat).handing_opens(opens_handed_on(h.zero.0.clone()))
+    mover_over(stores, groups, &h.record, seat)
 }
 
 /// An account of a partition group 0 writes, written once, and what
@@ -71,7 +71,7 @@ fn refused_as_changed(gone: meridian_bor::store::Result<usize>) {
 /// there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_deposed_movers_sweep_leaves_what_a_new_movers_finished_move_placed() {
-    let h = Arc::new(blocking(two_databases_handing_opens));
+    let h = Arc::new(blocking(two_databases));
     let (partition, account, held) = written(&h, "ACC-SWEEP-OPENED").await;
     blocking(|| aborted_with_its_copies_left(&h.mover, &partition));
     let ran = Arc::new(AtomicBool::new(false));
@@ -100,7 +100,7 @@ async fn a_deposed_movers_sweep_leaves_what_a_new_movers_finished_move_placed() 
 /// let go all the while: by the aborted move, and by this one's copy.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_deposed_movers_sweep_leaves_what_a_new_mover_copied_and_has_not_switched() {
-    let h = Arc::new(blocking(two_databases_handing_opens));
+    let h = Arc::new(blocking(two_databases));
     let (partition, account, held) = written(&h, "ACC-SWEEP-COPIED").await;
     blocking(|| aborted_with_its_copies_left(&h.mover, &partition));
     let (read, has_read) = mpsc::channel::<()>();
@@ -156,7 +156,7 @@ async fn a_deposed_movers_sweep_leaves_what_a_new_mover_copied_and_has_not_switc
 /// there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_deposed_movers_let_go_of_its_source_leaves_a_partition_moved_back_there() {
-    let h = Arc::new(blocking(two_databases_handing_opens));
+    let h = Arc::new(blocking(two_databases));
     let (partition, account, held) = written(&h, "ACC-SWEEP-BACK").await;
     let ran = Arc::new(AtomicBool::new(false));
     let (inner, then) = (Arc::downgrade(&h), ran.clone());
@@ -191,7 +191,7 @@ async fn a_deposed_movers_let_go_of_its_source_leaves_a_partition_moved_back_the
 /// went by the account alone and took them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn an_account_moved_into_another_partition_here_since_it_was_listed_keeps_its_rows() {
-    let h = Arc::new(blocking(two_databases_handing_opens));
+    let h = Arc::new(blocking(two_databases));
     let (first, left, to) = (partition_of(0, 3), partition_of(1, 0), partition_of(0, 1));
     let account = accounts_in("ACC-SWEEP-LISTED", &first, 1, &h.zero.0, h.zero.1.as_ref())
         .await
@@ -447,7 +447,7 @@ fn a_takeover_in_the_target_does_not_end_a_copy_holding_its_lock() {
 async fn the_sweep_after_an_aborted_move_leaves_the_partition_with_its_owner() {
     let mut said = Vec::new();
     for copies_left in [false, true] {
-        let h = blocking(two_databases_handing_opens);
+        let h = blocking(two_databases);
         let (partition, account, _) = written(&h, "ACC-SWEEP-OWNER").await;
         blocking(|| match copies_left {
             true => aborted_with_its_copies_left(&h.mover, &partition),

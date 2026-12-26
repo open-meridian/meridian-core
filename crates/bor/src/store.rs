@@ -658,7 +658,7 @@ pub fn mark_of(watermark: Option<&Watermark>) -> Option<Mark> {
 /// The watermark a read of `account_id` is answered at (step 3d): its own
 /// partition's head alone where the book has several, since a record of the
 /// account is numbered in its partition and no other's number is comparable
-/// with it. A follower that read an account with nothing to hand on is had
+/// with it. A follower that read an account with nothing to pass its reader is had
 /// to its partition's head, never another partition's (found by e2e-orders
 /// at two partitions: a venue's SDK took P0's head for an account in P1, and
 /// passed over the account's first placement as had). No partition where
@@ -956,8 +956,7 @@ pub trait Store: Send + Sync {
 
     /// The writer group `account_id`'s commands are its owner's by, decided
     /// from its placement as this store last found it, never read from the
-    /// record (step 3d; the ownership pre-check decided 2026-11-13): none
-    /// with one writer group, where nothing is handed on.
+    /// record (step 3d): none with one writer group.
     fn writer_group_of(&self, account_id: &str) -> Option<u32> {
         let _ = account_id;
         None

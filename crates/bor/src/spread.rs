@@ -7,9 +7,9 @@
 //!   writer group's database: an act reads its account's partition again
 //!   under the partition's lock, in the same database (section 6.3).
 //! - **Acts** go to this member's own database's store, which commits only
-//!   its group's partitions and hands every other's on (section 6.7). An
+//!   its group's partitions and refuses every other's (section 6.7). An
 //!   account's placement is looked for in every database, so an act on an
-//!   account placed elsewhere is handed on, never placed again here.
+//!   account placed elsewhere is refused, never placed again here.
 //! - **Reads** naming an account go to its database; a read of every
 //!   account fans out, a page at a time from each database in turn, its
 //!   cursor naming the database it reached.

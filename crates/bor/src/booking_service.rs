@@ -516,8 +516,6 @@ fn said(
     correlation: Option<&str>,
     causation: Option<&str>,
 ) -> usize {
-    // Said of the child, never of the act it follows, committed here.
-    meridian_bus::owners::answered_here();
     match acted {
         Ok(Acted::Committed(decided)) => {
             crate::service::announce(bus, &decided, correlation, causation);

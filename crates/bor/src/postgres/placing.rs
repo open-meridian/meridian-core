@@ -250,13 +250,13 @@ impl PostgresStore {
     }
 
     /// [`Self::found`] for an act this member's view holds in another
-    /// group's partition, read before it is handed on (M2 4.5, "which
+    /// group's partition, read before its owner is named (M2 4.5, "which
     /// wins: the record's row"; 6.2; DL 2026-12-24, "an act that lands on a
     /// member of a silent database's group" and "PR 257's hand-on after
     /// its review"). The store asked is its own group's home, which may be
     /// silent while the account's is not.
     ///
-    /// - A key that is no account's never moves: handed on where it
+    /// - A key that is no account's never moves: its owner is where it
     ///   starts, nothing read. A pause, on `~control`, never waits on a
     ///   database that is not its own.
     /// - One partition, one database, or no record wired:
@@ -372,12 +372,12 @@ impl PostgresStore {
     /// held now: won only by the holder of the seat of the writer group
     /// `from` is in. Nothing where no record is wired. The record's row is
     /// read first (DL 2026-12-20, item 4 Q2), and is the target-side check
-    /// before an open handed on: a row in `to` is the switch made (by the
+    /// before an open: a row in `to` is the switch made (by the
     /// source's writer, or before an answer was lost), and the open goes
     /// ahead with nothing more written; a row in `from` is switched here
-    /// where this member writes `from`, and handed to the group that does
-    /// otherwise, as its close was -- never switched at another group's
-    /// seat; a row in neither, or none, is refused, named, and nothing
+    /// where this member writes `from`, and refused as not the owner's
+    /// otherwise, naming the group that does -- never switched at another
+    /// group's seat; a row in neither, or none, is refused, named, and nothing
     /// opened: it is left for a person. A record that does not answer
     /// refuses, naming the control database, and the move's open is not
     /// made by it.
@@ -412,7 +412,6 @@ impl PostgresStore {
         }
         if !self.groups.owns(from) {
             let group = self.groups.owner(from);
-            meridian_bus::owners::hand_to_named(group);
             return Err(StoreError::NotOwned {
                 group,
                 partition: from.to_string(),
@@ -1297,7 +1296,7 @@ impl PostgresStore {
     }
 
     /// `partition` opened by this writer from the record's row for it --
-    /// the handed-on open (M2 4.2 step 5; DL 2026-12-20, ruling A) -- where
+    /// the follower's open (M2 4.2 step 5; DL 2026-12-20, ruling A) -- where
     /// the row is open naming this writer's group and this database, and
     /// this member still holds its group's seat: the item's token learnt,
     /// and its head opened ([`Self::open_moved_in`]). Its epoch; none where
