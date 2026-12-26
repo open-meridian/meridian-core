@@ -280,7 +280,7 @@ async fn served_beside_a_silent_database() -> Result<(), String> {
 /// answers it; every other record stays an equity.
 const CALL: &str = "INS-SILENT-CALL";
 
-fn resolving_the_call(bus: &Bus) {
+pub(super) fn resolving_the_call(bus: &Bus) {
     bus.serve(RESOLVE_INSTRUMENT, |envelope| {
         let asked = ResolveInstrumentRequest::decode(&envelope.payload[..]).unwrap();
         let call = asked.instrument_id == CALL;
@@ -345,7 +345,11 @@ async fn order_within<M: Message, R: Message + Default>(
 }
 
 /// One call proposed and released in `account` through `bus`.
-async fn call_released(bus: &Bus, account: &str, within: Duration) -> Result<Order, String> {
+pub(super) async fn call_released(
+    bus: &Bus,
+    account: &str,
+    within: Duration,
+) -> Result<Order, String> {
     let order = call_proposed(bus, account, within).await?;
     call_let_go(bus, &order, within).await
 }
@@ -391,7 +395,11 @@ async fn call_let_go(bus: &Bus, order: &Order, within: Duration) -> Result<Order
     Ok(released.order.unwrap())
 }
 
-async fn call_placed(bus: &Bus, order: &Order, within: Duration) -> Result<Placement, String> {
+pub(super) async fn call_placed(
+    bus: &Bus,
+    order: &Order,
+    within: Duration,
+) -> Result<Placement, String> {
     let placed: PlacementReply = order_within(
         bus,
         CREATE_PLACEMENT,
@@ -808,7 +816,7 @@ async fn read_beside_a_silent_database() -> Result<(), String> {
 }
 
 /// A venue's fill of one call.
-fn venue_fill() -> ReportExecutionRequest {
+pub(super) fn venue_fill() -> ReportExecutionRequest {
     ReportExecutionRequest {
         venue_execution_id: unique("fill"),
         kind: ExecutionKind::VenueReported as i32,
@@ -821,7 +829,7 @@ fn venue_fill() -> ReportExecutionRequest {
 }
 
 /// One in `account` no order of the book's was sent for.
-fn unmatched_in(account: &str) -> ReportExecutionRequest {
+pub(super) fn unmatched_in(account: &str) -> ReportExecutionRequest {
     ReportExecutionRequest {
         account_id: account.into(),
         instrument_id: CALL.into(),
@@ -833,7 +841,7 @@ fn unmatched_in(account: &str) -> ReportExecutionRequest {
 }
 
 /// `fill` reported through `bus`: its execution's ID.
-async fn call_filled(bus: &Bus, fill: ReportExecutionRequest) -> Result<String, String> {
+pub(super) async fn call_filled(bus: &Bus, fill: ReportExecutionRequest) -> Result<String, String> {
     let reply: FactReply =
         order_within(bus, REPORT_EXECUTION, &fill, None, SERVED_WITHIN * 2).await?;
     Ok(reply.execution.unwrap().execution_id)

@@ -9,6 +9,8 @@ mod each_account;
 mod lost_switch;
 #[path = "routed/on_any.rs"]
 mod on_any;
+#[path = "routed/one_re_route.rs"]
+mod one_re_route;
 
 use super::*;
 use meridian_bor::spread::Spread;
