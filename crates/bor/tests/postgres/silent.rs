@@ -315,7 +315,7 @@ pub(super) fn resolving_the_call(bus: &Bus) {
 }
 
 /// An order-path message through `bus`, its caller waiting `within`.
-async fn order_within<M: Message, R: Message + Default>(
+pub(super) async fn order_within<M: Message, R: Message + Default>(
     bus: &Bus,
     topic: &str,
     message: &M,

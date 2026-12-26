@@ -71,6 +71,19 @@ pub const READ_BOOK_HEALTH: &str = "platform.book.query.read-book-health";
 /// How often the child entries every booking owes are looked for.
 pub const SWEEP_EVERY: Duration = Duration::from_secs(15 * 60);
 
+/// [`SWEEP_EVERY`] where `groups`, the book's writer groups, are one: a
+/// booking's children are then made as it is. With several, a child in
+/// another group's account is made by that group's sweep alone, and the
+/// booking posted by its own group's next: each at half the bound past which
+/// a booking still awaiting a child is held, its alert raised (CTO batch
+/// 1226a, point 1).
+pub fn sweep_every(groups: u32) -> Duration {
+    if groups > 1 {
+        return Duration::from_nanos(booking::PENDING_BOUND_NS.unsigned_abs() / 2);
+    }
+    SWEEP_EVERY
+}
+
 /// Each booking and alert an entry changed, whole (W11.30, W11.35).
 pub fn announce(say: &dyn Fn(&str, &str, Vec<u8>), decided: &Decided) {
     let entry = &decided.entry;

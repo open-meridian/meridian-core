@@ -1047,7 +1047,7 @@ fn run() -> Result<(), String> {
         meridian_member::background(meridian_bor::booking_service::sweep_forever(
             bus.clone(),
             Arc::clone(&store),
-            meridian_bor::booking_service::SWEEP_EVERY,
+            meridian_bor::booking_service::sweep_every(groups.count()),
         ));
 
         // Contract v26 (W11.34): the affirmation deadline and the
