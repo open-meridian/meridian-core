@@ -27,6 +27,7 @@ use std::cell::Cell;
 use std::future::Future;
 use std::io;
 use std::pin::{pin, Pin};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, Thread};
@@ -60,6 +61,8 @@ thread_local! {
     static UNTIL: Cell<Option<Deadline>> = const { Cell::new(None) };
     /// Whether what this thread asks is a session's check.
     static CHECKS: Cell<bool> = const { Cell::new(false) };
+    /// Whether the session this thread gives back is to be closed.
+    static CLOSES: Cell<bool> = const { Cell::new(false) };
 }
 
 /// `ask` made on this thread, each session it waits on ended at `end`: a
@@ -216,7 +219,27 @@ impl std::error::Error for NoSession {}
 /// then the next waiter's: in that order, as the fields are.
 pub struct Session {
     session: r2d2::PooledConnection<Opens>,
+    /// Whether its connection is closed then ([`Self::closed_where`]).
+    closes: Option<Arc<AtomicBool>>,
     _place: OwnedSemaphorePermit,
+}
+
+impl Session {
+    /// Its connection closed as it is given back, and the pool's next opened
+    /// in its place, where `closes` is set by then: a server's session keeps
+    /// what it learnt of each table it read for as long as it lives.
+    pub fn closed_where(&mut self, closes: Arc<AtomicBool>) {
+        self.closes = Some(closes);
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // The session is dropped next, on this thread, and its pool asks
+        // `has_broken` of it.
+        let closes = self.closes.as_ref();
+        CLOSES.set(closes.is_some_and(|closes| closes.load(Ordering::Relaxed)));
+    }
 }
 
 impl std::ops::Deref for Session {
@@ -313,6 +336,7 @@ impl Sessions {
                     Ok(session) => {
                         return Ok(Session {
                             session,
+                            closes: None,
                             _place: given,
                         })
                     }
@@ -463,7 +487,7 @@ impl r2d2::ManageConnection for Opens {
     }
 
     fn has_broken(&self, client: &mut postgres::Client) -> bool {
-        client.is_closed()
+        CLOSES.take() || client.is_closed()
     }
 }
 

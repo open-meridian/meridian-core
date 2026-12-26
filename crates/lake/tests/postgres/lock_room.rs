@@ -557,3 +557,39 @@ fn rows_after_a_watermark_lock_the_months_of_their_datasets_alone() {
         assert_eq!(found, keys);
     }
 }
+
+/// A session keeps in its own memory what it read of each table for as long
+/// as it lives: one that read past the member's share is not kept.
+#[test]
+fn a_session_is_closed_after_a_transaction_past_the_share_and_kept_after_another() {
+    let lake = Lake::of(3);
+    let [narrow, wide, grew] = &lake.datasets[..] else {
+        panic!("three")
+    };
+    lake.made(wide, MONTHS..3 * MONTHS);
+    let store = lake.member(1).with_lock_budget(A_WRITE);
+    let only = || match lake.sessions()[..] {
+        [one] => Some(one),
+        _ => None,
+    };
+    let row = |dataset: &str| vec![trade(dataset, "m1", "INS-2", FROM_NS)];
+    let first = only().expect("the member's one session");
+    assert_eq!(read(&store, narrow).unwrap(), ["m0"]);
+    assert_eq!(read(&store, grew).unwrap(), ["m0"]);
+    store.record(narrow, row(narrow), 2).unwrap();
+    assert_eq!(only(), Some(first), "kept within the share");
+
+    let another = |than: i32| soon(|| only().is_some_and(|now| now != than));
+    assert_eq!(read(&store, wide).unwrap(), ["m0"]);
+    assert!(another(first), "kept after a read past the share");
+    let second = only().unwrap();
+    store.record(wide, row(wide), 2).unwrap();
+    assert!(another(second), "kept after a write past the share");
+
+    // One found to pass it only as it was read.
+    let third = only().unwrap();
+    lake.made(grew, MONTHS..3 * MONTHS);
+    assert_eq!(read(&store, grew).unwrap(), ["m0"]);
+    assert!(another(third), "kept after a read that grew past the share");
+    assert_eq!(store.locks_in_flight().1, 0);
+}

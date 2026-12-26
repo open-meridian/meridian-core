@@ -176,6 +176,15 @@ impl PostgresStore {
             })
     }
 
+    /// A session for the transaction that holds `place`, closed after one
+    /// past the member's share: Postgres keeps some 4 KiB in it for each
+    /// table and index it read.
+    fn conn_at(&self, place: Place, end: Deadline) -> Result<(Place, Connection)> {
+        let mut conn = self.conn_by(end)?;
+        conn.closed_where(place.wide());
+        Ok((place, conn))
+    }
+
     /// The months of each of `datasets`' ranges, read where one is not known.
     fn months_known(
         &self,
@@ -220,7 +229,7 @@ impl PostgresStore {
             months = known.values().flat_map(BTreeMap::values).sum();
         }
         let place = self.room(Asks::Read, months * A_MONTH_READ, end)?;
-        Ok((place, self.conn_by(end)?))
+        self.conn_at(place, end)
     }
 
     /// A session for a statement that names no range, and its place: it
@@ -232,7 +241,7 @@ impl PostgresStore {
     pub(super) fn conn_to_read_every_month(&self) -> Result<(Place, Connection)> {
         let end = self.given_up_at();
         let Some(share) = self.gate.share() else {
-            return Ok((Place::uncounted(), self.conn_by(end)?));
+            return self.conn_at(Place::uncounted(), end);
         };
         let known = *self.months.every();
         let months = match known.filter(|(_, until)| !until.left().is_zero()) {
@@ -253,7 +262,7 @@ impl PostgresStore {
             true => self.room(Asks::Read, locks, end)?,
             false => Place::uncounted(),
         };
-        Ok((place, self.conn_by(end)?))
+        self.conn_at(place, end)
     }
 
     /// Every partition of `datasets` kept in this database, for a read to
@@ -314,7 +323,7 @@ impl PostgresStore {
             }
         }
         let place = self.room(Asks::Write, months * A_MONTH_WRITTEN + MADE_IN_IT, end)?;
-        Ok((place, self.conn_by(end)?))
+        self.conn_at(place, end)
     }
 
     /// Whether `lake_latest` was found to hold every key, so a write reads

@@ -20,6 +20,7 @@
 //! transaction that needs more than the whole share goes alone.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -200,6 +201,7 @@ impl Gate {
                     true => Ok(Place {
                         gate: Some(Arc::clone(self)),
                         locks,
+                        wide: Arc::new(AtomicBool::new(locks > share)),
                     }),
                     false => Err((in_flight, share)),
                 };
@@ -219,6 +221,8 @@ impl Gate {
 pub(crate) struct Place {
     gate: Option<Arc<Gate>>,
     locks: u64,
+    /// Whether it passed the member's share.
+    wide: Arc<AtomicBool>,
 }
 
 impl Place {
@@ -227,7 +231,14 @@ impl Place {
         Self {
             gate: None,
             locks: 0,
+            wide: Arc::default(),
         }
+    }
+
+    /// Whether its transaction passed the member's share, as known by the
+    /// time the session it ran on is given back: that one is not kept.
+    pub(crate) fn wide(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.wide)
     }
 
     /// Whether its transaction may take `locks` in all: the more of them
@@ -244,6 +255,7 @@ impl Place {
             counts.in_flight += more;
             drop(counts);
             self.locks = locks;
+            self.wide.fetch_or(locks > share, Ordering::Relaxed);
         }
         room
     }
