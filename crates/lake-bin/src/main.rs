@@ -226,7 +226,7 @@ fn run() -> Result<(), String> {
     // Every database's store, database 0 first: what the lake writes and
     // reads through, and what a move warms and switches (step 3d).
     let mut every_database: Vec<Arc<PostgresStore>> = Vec::new();
-    // INTERIM(v32): a writer's or a standby's start waits, not ready, until every lake database has connected and verified, so while one of several does not answer no member started again comes up, though its own group's database answers: the ranges of a group with no other member running wait for the silent database, their writes refused or unanswered and sent again by their writers; one already running goes on, and nothing is lost; until it is ruled which version ends it
+    // INTERIM(v33): a writer's or a standby's start waits, not ready, until every lake database has connected and verified, so while one of several does not answer no member started again comes up, though its own group's database answers: the ranges of a group with no other member running wait for the silent database, their writes refused or unanswered and sent again by their writers; one already running goes on, and nothing is lost; a member already running takes the seat meanwhile and serves what the others hold (seats.rs::a_lake_database_silent_at_the_raise_refuses_its_datasets_by_name_and_serves_the_rest), and a group left with no running member is not served until the silent one answers; ended by v33's first store item, a writer's start on the readers' second constructor (DL 2026-12-25)
     if databases.several() {
         for (d, url) in databases.urls().iter().enumerate() {
             every_database.push(Arc::new(connect(d as u32, url)?));
@@ -389,6 +389,7 @@ fn run() -> Result<(), String> {
             // raised). Read from the ownership record, by its replicas too,
             // which take no seat; a record that does not answer, or names no
             // raise yet, is waited for.
+            // INTERIM(v33): a reader whose login lacks a right on the ownership record says that the control database does not answer, the record's own words after it, and asks again each second, not ready, until it is granted (by reading; no test); ended by a reader's sessions on the record being refused by type, as a seat's are
             let through = meridian_member::record::reading_from_env()?;
             let (replica, replicas) = replica.clone().unzip();
             let mut reads = every_database.clone();

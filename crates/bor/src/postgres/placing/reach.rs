@@ -10,7 +10,8 @@ use meridian_changes::seat::silent;
 use super::*;
 
 /// `failed`, a read of the record over many items, named as its silence
-/// whatever it is.
+/// whatever it is, its own words after that.
+// INTERIM(v33): a listing of the record refused for any cause, a right the member's login lacks among them, is answered as the control database's silence, with the record's own words after it (by reading; no test); ended by the store's asks of the record failing by type, as a take of the seat does
 fn named_silent(failed: String) -> String {
     match failed.contains(meridian_changes::seat::CONTROL_SILENT) {
         true => failed,
