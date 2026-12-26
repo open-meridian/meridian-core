@@ -1627,8 +1627,25 @@ pub(crate) fn recorded_in_part(refused: Status) -> Status {
     )
 }
 
+/// Whether `topic` is a request to a store the owner map routes to.
+fn has_a_stores_row(topic: &str) -> bool {
+    let stores = meridian_bus::routed::routed_stores(|_| true);
+    meridian_bus::routing::row(topic).is_some_and(|row| stores.contains(row.store))
+}
+
 pub(crate) fn refused(failed: BusError) -> Status {
     match failed {
+        // Nothing was delivered, so nothing was recorded. A store the owner
+        // map routes to is there again once its writer has changed over: a
+        // writer let go leaves `any` before its replacement serves (M5 5.5).
+        BusError::NoHandler(topic) if has_a_stores_row(&topic) => refused_with(
+            Code::Unavailable,
+            format!("nothing serves {topic}"),
+            RefusalReason::Unspecified,
+            Vec::new(),
+            1,
+            None,
+        ),
         BusError::NoHandler(topic) => Status::unavailable(format!("nothing serves {topic}")),
         timeout @ BusError::Timeout { .. } => Status::deadline_exceeded(timeout.to_string()),
         // Held back by the sidecar's own gate (review c5a M1): its shard's

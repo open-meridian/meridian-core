@@ -4,7 +4,9 @@
 //! words, and one that may stand for something recorded carries none.
 
 use meridian_bus::routing::{self, asked};
-use meridian_bus::{refusal_retrying, refusal_status_retrying, refusal_with_status, RefusalStatus};
+use meridian_bus::{
+    refusal_retrying, refusal_status_retrying, refusal_with_status, BusError, RefusalStatus,
+};
 use meridian_pb::v1::RefusalReason;
 use tonic::{Code, Status};
 
@@ -137,4 +139,32 @@ async fn a_call_with_a_key_recorded_in_part_keeps_its_refusals_retry_after() {
         (said.code(), retry_after(&said)),
         (Code::DeadlineExceeded, 0)
     );
+}
+
+/// A topic a store of the owner map serves, with nobody there: its writer is
+/// changing over, and nothing was delivered. Any other topic's says no more
+/// than that nothing serves it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stores_topic_nobody_serves_is_marked_and_no_other_is() {
+    let nobody = |topic: &str| {
+        let said = super::super::refused(BusError::NoHandler(topic.to_string()));
+        assert_eq!(said.code(), Code::Unavailable);
+        assert_eq!(said.message(), format!("nothing serves {topic}"));
+        let reason = super::reason(&said).unwrap_or_default();
+        assert_eq!(reason, RefusalReason::Unspecified, "no reason code");
+        retry_after(&said)
+    };
+    for topic in [PROPOSE, "platform.lake.command.record-prices"] {
+        assert_eq!(nobody(topic), 1, "{topic}");
+    }
+    for topic in [
+        "platform.reference.query.resolve-identifier",
+        "platform.nobodys.query.anything",
+    ] {
+        assert_eq!(nobody(topic), 0, "{topic}");
+    }
+
+    // One part of a call with no key recorded, and nobody there for the next.
+    let said = super::super::refused(BusError::NoHandler(PROPOSE.to_string()));
+    assert_eq!(retry_after(&super::super::recorded_in_part(said)), 0);
 }
