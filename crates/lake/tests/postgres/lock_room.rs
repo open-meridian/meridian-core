@@ -13,6 +13,9 @@ use meridian_clock::Deadline;
 use meridian_lake::store::StoreError;
 use meridian_lake::LockTables;
 
+#[path = "lock_room/runs.rs"]
+mod runs;
+
 /// The months of a dataset here, and the locks a read of them and a write
 /// beside them are counted at.
 const MONTHS: u64 = 10;

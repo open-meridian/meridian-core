@@ -47,6 +47,10 @@ const EVERY_MONTH: &str = "SELECT count(*) FROM pg_inherits m
        JOIN pg_inherits r ON r.inhrelid = m.inhparent
       WHERE r.inhparent = 'lake_row'::regclass";
 
+/// The datasets ($1) once each, in the order the database keeps their rows in.
+const IN_ITS_ORDER: &str = "SELECT d.id FROM unnest($1::text[]) AS d(id)
+      GROUP BY d.id ORDER BY d.id";
+
 /// The locks every other session of the server holds, in whichever database.
 const HELD_BY_OTHERS: &str = "SELECT count(*) FROM pg_locks
       WHERE pid IS DISTINCT FROM pg_backend_pid()";
@@ -163,6 +167,14 @@ impl PostgresStore {
         self
     }
 
+    /// The store, its transactions waiting `waits` at most to begin, in place
+    /// of the pool's own time for a session: a test's.
+    #[doc(hidden)]
+    pub fn with_waits(self, waits: Duration) -> Self {
+        let waits = Some(waits);
+        Self { waits, ..self }
+    }
+
     /// The member's share of its server's locks, none where it holds
     /// nothing back; what its transactions in flight may take of it; and
     /// how many wait: a test's.
@@ -174,8 +186,8 @@ impl PostgresStore {
 
     /// When a transaction asked for now is given up on: the pool's own time
     /// for a session, the place's wait within it.
-    fn given_up_at(&self) -> Deadline {
-        Deadline::after(self.pool.wait())
+    pub(super) fn given_up_at(&self) -> Deadline {
+        Deadline::after(self.waits.unwrap_or_else(|| self.pool.wait()))
     }
 
     /// Room for `locks`, waited for until `end`, and no longer than this
@@ -259,22 +271,91 @@ impl PostgresStore {
     /// among its member's. One of them past the budget alone is refused
     /// before the read's session is taken.
     pub(super) fn conn_to_read(&self, datasets: &[String]) -> Result<(Place, Connection)> {
-        self.conn_for(datasets, too_wide)
+        self.conn_for(datasets, self.given_up_at(), too_wide)
+    }
+
+    /// `datasets` in the runs a read of them is made in, where one
+    /// transaction would pass the member's share: each of as many as the
+    /// share has room for, one past it going alone, and none in two. One
+    /// past the budget by itself is refused before any is read.
+    pub(super) fn runs_to_read(
+        &self,
+        datasets: &[String],
+        end: Deadline,
+    ) -> Result<Option<Vec<Vec<String>>>> {
+        let gate = self.joined.gate();
+        let (Some(budget), Some(share)) = (gate.budget(), gate.share()) else {
+            return Ok(None);
+        };
+        let known = self.months_known(datasets, end)?;
+        let locks_of = |dataset: &String| known[dataset].values().sum::<u64>() * A_MONTH_READ;
+        for dataset in datasets {
+            too_wide(dataset, locks_of(dataset), budget)?;
+        }
+        if known.len() == 1 || known.keys().map(locks_of).sum::<u64>() <= share {
+            return Ok(None);
+        }
+        let ordered = self
+            .conn_by(end)?
+            .query(IN_ITS_ORDER, &[&datasets])
+            .map_err(unavailable)?;
+        let mut runs: Vec<Vec<String>> = Vec::new();
+        let mut locks = 0;
+        for dataset in ordered.iter().map(|row| row.get::<_, String>(0)) {
+            let its = locks_of(&dataset);
+            match runs.last_mut().filter(|_| locks + its <= share) {
+                Some(run) => {
+                    locks += its;
+                    run.push(dataset);
+                }
+                None => {
+                    locks = its;
+                    runs.push(vec![dataset]);
+                }
+            }
+        }
+        Ok(Some(runs))
+    }
+
+    /// [`Self::conn_to_read`] for one run of a read whose waits all end at
+    /// `end`, and which begins none after it. One that grew past the budget since it was cut is refused to be
+    /// asked again, as any is once rows of the read were `handed` on.
+    pub(super) fn conn_to_read_run(
+        &self,
+        run: &[String],
+        end: Deadline,
+        handed: bool,
+    ) -> Result<(Place, Connection)> {
+        if end.left().is_zero() {
+            let why = "the rest of a read whose time to wait is spent";
+            return Err(no_room(Asks::Read, why));
+        }
+        let locks = std::cell::Cell::new(0);
+        self.conn_for(run, end, |dataset, its, budget| {
+            if !handed {
+                too_wide(dataset, its, budget)?;
+            }
+            locks.set(locks.get() + its);
+            match locks.get() <= budget {
+                true => Ok(()),
+                false => Err(no_room(Asks::Read, &grown(locks.get()))),
+            }
+        })
     }
 
     /// [`Self::conn_to_read`] for the member's own work and an act's look at
     /// the row it names: past the budget it goes alone, as a write does.
     pub(super) fn conn_to_read_its_own(&self, dataset: &str) -> Result<(Place, Connection)> {
-        self.conn_for(&[dataset.to_string()], |_, _, _| Ok(()))
+        self.conn_for(&[dataset.to_string()], self.given_up_at(), |_, _, _| Ok(()))
     }
 
     /// `holds` is asked of each dataset, with its locks and the budget.
     fn conn_for(
         &self,
         datasets: &[String],
+        end: Deadline,
         holds: impl Fn(&str, u64, u64) -> Result<()>,
     ) -> Result<(Place, Connection)> {
-        let end = self.given_up_at();
         let mut locks = 0;
         if let Some(budget) = self.joined.gate().budget() {
             for (dataset, months) in self.months_known(datasets, end)? {
