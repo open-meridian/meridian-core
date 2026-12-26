@@ -159,7 +159,7 @@ pub static TOPICS: [Topic; 305] = [
     Topic {
         topic: "platform.book.command.move-account",
         kind: "command",
-        publisher: &["dashboard"],
+        publisher: &["bor", "dashboard"],
         subscriber: &["bor"],
     },
     Topic {

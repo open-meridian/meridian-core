@@ -1125,6 +1125,7 @@
       "owner_form": "g<n>",
       "routing_key": "one-item:account_id",
       "sender": [
+        "bor",
         "dashboard"
       ],
       "topic": "platform.book.command.move-account"
