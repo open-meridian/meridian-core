@@ -71,6 +71,17 @@ fn run() -> Result<(), String> {
             if let Some(serving) = var("MERIDIAN_SERVING_DATABASE_URL") {
                 meridian_member::provision::provision_brought(&serving, &url)?;
             }
+            // From before the ownership record: refused before anything is
+            // applied to it.
+            meridian_member::before_the_record::refused(
+                "the lake's database",
+                &url,
+                meridian_member::before_the_record::Before::Version {
+                    history: "lake_schema_migration",
+                    last: meridian_lake::migrations::LAST_BEFORE_THE_RECORD,
+                    latest: meridian_lake::migrations::latest(),
+                },
+            )?;
             meridian_member::migrate_once_it_answers(
                 "the lake's database",
                 &url,
@@ -98,8 +109,9 @@ fn run() -> Result<(), String> {
             // database's heads and journals (M2 2.5): the conductor's
             // migrate, which made the record's functions, ran before.
             // Then its heads still at generation 0 stamped with the
-            // record's (M2 2.5, 3.1): no head sits at 0 with a live epoch.
-            let generation = meridian_member::record::seed_groups(
+            // record's (M2 2.5, 3.1), before the store's seed passes: no
+            // head sits at 0 with a live epoch once a take is let through.
+            meridian_member::record::seed_groups(
                 "lake",
                 &url,
                 // Read before the seed: every session made of it is the
@@ -131,23 +143,12 @@ fn run() -> Result<(), String> {
                         ..Default::default()
                     })
                 },
+                |generation| {
+                    PostgresStore::connect(&url, 1)
+                        .and_then(|store| store.stamp_generation(generation))
+                        .map_err(|failed| failed.to_string())
+                },
             )?;
-            if let Some(generation) = generation {
-                // Waited for and made again as the seed is: the stamp
-                // writes only heads still at generation 0.
-                meridian_member::seed_once_it_answers(
-                    "the lake's database",
-                    &[("the lake's database", url.as_str())],
-                    || {
-                        PostgresStore::connect(&url, 1)
-                            .and_then(|store| store.stamp_generation(generation))
-                            .map_err(|failed| failed.to_string())
-                    },
-                )
-                .map_err(|failed| {
-                    format!("the heads could not be stamped with generation {generation}: {failed}")
-                })?;
-            }
             return Ok(());
         }
         // One scrub at once, from inside the pod (step 3b): what it found,

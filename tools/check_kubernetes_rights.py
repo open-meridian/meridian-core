@@ -18,7 +18,8 @@ cell: a ClusterRole or ClusterRoleBinding, a Role no binding names, a binding
 to anything but a ServiceAccount, a rule in a shape it does not know.
 And every container that takes a seat (the control database's URL and a
 lease) is told the generation floor's ConfigMap and the deployment's ID, its
-account a subject of the floor's RoleBinding (FLOOR_VAR, below).
+account a subject of the floor's RoleBinding (FLOOR_VAR, below). The floor's
+ConfigMap, Role and RoleBinding are rendered together, each kept by Helm.
 
   default   the chart's defaults (the two values the runbook gives): the
             render equals the file;
@@ -103,6 +104,15 @@ DEPLOYMENT_VAR = "MERIDIAN_DEPLOYMENT_ID"
 POD_KINDS = ("Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob")
 CONTAINER = re.compile(r"^(\s+)- name: (\S+)\n\1  image:", re.M)
 ENV_ITEM = re.compile(r"^\s+- name: (\w+)\n\s+(value|valueFrom):[ \t]*(.*)$", re.M)
+
+# The floor and the right to it are kept together (the CTO, 2026-12-25): a
+# rollback to a chart from before the floor leaves the upgraded pods up, and
+# one that may no longer read the floor stops committing. So every object
+# the floor's template renders carries Helm's policy, an object added to it
+# included: found by its name, or by the template Helm says it is from.
+FLOOR_TEMPLATE = "/templates/generation-floor.yaml"
+FLOOR_KINDS = ("ConfigMap", "Role", "RoleBinding")
+KEPT = "    helm.sh/resource-policy: keep"
 
 RULE_KEYS = ("apiGroups", "resources", "resourceNames", "verbs")
 FLOW_LIST = re.compile(r"^\[.*\]$")
@@ -324,6 +334,42 @@ def floor_wiring(render: str, fullname: str, profile: str = "default") -> list[s
     return problems
 
 
+def floor_kept(render: str, fullname: str) -> list[str]:
+    """The floor's ConfigMap, Role and RoleBinding all rendered, and every object of its template kept."""
+    floor = f"{fullname}-generation-floor"
+    kinds, problems = set(), []
+    for doc in documents(render):
+        source = re.search(r"^# Source: (\S+)$", doc, re.M)
+        ours = source is not None and source.group(1).endswith(FLOOR_TEMPLATE)
+        kind = top(doc, "kind")
+        if kind is None or not (ours or name_of(doc) == floor):
+            continue
+        if name_of(doc) == floor:
+            kinds.add(kind)
+        metadata = block(doc, "metadata")
+        notes = metadata[metadata.index("  annotations:") + 1:] if "  annotations:" in metadata else []
+        notes = notes[:next((at for at, line in enumerate(notes) if not line.startswith("    ")), len(notes))]
+        if KEPT not in notes:
+            problems.append(f"{kind} {name_of(doc)}, of the generation floor, does not carry `{KEPT.strip()}`: a "
+                            f"rollback to a chart without it deletes it, and a copy left up can't use the floor")
+    problems += [f"no {kind} {floor} is rendered: the floor and the right to it are kept together"
+                 for kind in FLOOR_KINDS if kind not in kinds]
+    return problems
+
+
+def kept(fullname: str, *, without: str | None = None, unkept: str | None = None, other: str | None = None) -> str:
+    """The floor's template rendered: `without` left out, `unkept` lacking the policy, `other` a fourth, unkept."""
+    out = []
+    for kind in (*FLOOR_KINDS, *([other] if other else [])):
+        if kind == without:
+            continue
+        name = f"{fullname}-another" if kind == other else f"{fullname}-generation-floor"
+        policy = "" if kind in (unkept, other) else f"  annotations:\n{KEPT}\n"
+        out.append(f"---\n# Source: meridian-runtime{FLOOR_TEMPLATE}\napiVersion: v1\nkind: {kind}\nmetadata:\n"
+                   f"  name: {name}\n  labels:\n    app.kubernetes.io/name: x\n{policy}")
+    return "".join(out)
+
+
 def wired(fullname: str, *, floor: str | None = "{floor}", deployment: bool = True,
           account: str = "{fullname}-member", bound: tuple[str, ...] = ("{fullname}-member",),
           lease: bool = True, holders: tuple[str, ...] = ("bor", "conductor"), kind: str = "Deployment") -> str:
@@ -455,11 +501,21 @@ def self_test() -> int:
             problems.append(f"planted {what}, and it passed")
     if floor_wiring(tolerant(FULLNAME), FULLNAME, "default"):
         problems.append("the defaults, where no member holds a lease, were held to ha's seat holders")
+    if floor_kept(kept(FULLNAME), FULLNAME):
+        problems.append(f"the clean floor was not kept: {floor_kept(kept(FULLNAME), FULLNAME)}")
+    lost = {f"a floor whose {kind} is not kept": kept(FULLNAME, unkept=kind) for kind in FLOOR_KINDS}
+    lost |= {f"a floor rendered with no {kind}": kept(FULLNAME, without=kind) for kind in FLOOR_KINDS}
+    lost |= {"another object of the floor's template, not kept": kept(FULLNAME, other="Secret"),
+             "the policy as a label": kept(FULLNAME).replace("  annotations:\n", "")}
+    for what, render in lost.items():
+        if not floor_kept(render, FULLNAME):
+            problems.append(f"planted {what}, and it passed")
     if problems:
         print("check-kubernetes-rights self-test FAILED:\n  " + "\n  ".join(problems), file=sys.stderr)
         return 1
     print(f"check-kubernetes-rights self-test OK: the clean renders pass, {len(planted) + 2} planted "
-          f"renders each fail, the floor's wiring {len(wiring)}, ha's seat holders {len(held)} ({len(clean)} cells in the table, "
+          f"renders each fail, the floor's wiring {len(wiring)}, ha's seat holders {len(held)}, "
+          f"the floor kept {len(lost)} ({len(clean)} cells in the table, "
           f"{len(HA_CELLS)} pinned for ha)")
     return 0
 
@@ -480,6 +536,7 @@ def main() -> int:
     found = differences(render, table, args.profile, args.fullname)
     try:
         found += floor_wiring(render, args.fullname, args.profile)
+        found += floor_kept(render, args.fullname)
     except Unreadable as unreadable:
         found.append(f"the render's floor wiring is not read: {unreadable}")
     if found:

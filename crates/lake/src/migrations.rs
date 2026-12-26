@@ -18,6 +18,9 @@ CREATE TABLE IF NOT EXISTS lake_schema_migration (
     applied_at_ns bigint NOT NULL
 )";
 
+/// The last version a release before the ownership record left (v31).
+pub const LAST_BEFORE_THE_RECORD: i64 = 32;
+
 pub fn latest() -> i64 {
     MIGRATIONS.last().map(|m| m.version).unwrap_or(0)
 }

@@ -276,7 +276,8 @@ fn probed(probe: &postgres::Config, role: &str) -> Probe {
 
 /// Whether the role `config` names may not create in its schema and is no
 /// superuser, as first run's serving role: asked as that role. None where
-/// the database does not answer.
+/// the database does not answer, the question cut before its answer
+/// included: never "it may".
 fn may_not_create(config: &postgres::Config) -> Option<bool> {
     let tls = crate::tls::database_tls().ok()?;
     let mut asked = config.clone();
@@ -284,16 +285,15 @@ fn may_not_create(config: &postgres::Config) -> Option<bool> {
         asked.connect_timeout(Duration::from_secs(5));
     }
     match asked.connect(tls) {
-        Ok(mut client) => Some(
-            client
-                .query_one(
-                    "SELECT NOT r.rolsuper
-                            AND NOT coalesce(has_schema_privilege(current_schema(), 'CREATE'), true)
-                       FROM pg_roles r WHERE r.rolname = current_user",
-                    &[],
-                )
-                .is_ok_and(|row| row.get::<_, bool>(0)),
-        ),
+        Ok(mut client) => client
+            .query_one(
+                "SELECT NOT r.rolsuper
+                        AND NOT coalesce(has_schema_privilege(current_schema(), 'CREATE'), true)
+                   FROM pg_roles r WHERE r.rolname = current_user",
+                &[],
+            )
+            .ok()
+            .map(|row| row.get(0)),
         Err(failed) if refused(&failed) => Some(false),
         Err(_) => None,
     }
@@ -711,6 +711,31 @@ pub fn seat_holder_refused(client: &mut postgres::Client, component: &str) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A server that lets a session in and ends before it answers its first
+    /// question says nothing of the role: not that it may create, which
+    /// would make a component serve as the serving role for good.
+    #[test]
+    fn a_question_cut_before_its_answer_says_nothing_of_the_role() {
+        use std::io::{Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let served = std::thread::spawn(move || {
+            let (mut session, _) = server.accept().unwrap();
+            let mut said = [0; 1024];
+            assert!(session.read(&mut said).unwrap() > 0, "its startup message");
+            // AuthenticationOk, ReadyForQuery.
+            session
+                .write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")
+                .unwrap();
+            assert!(session.read(&mut said).unwrap() > 0, "its question");
+        });
+        let config = format!("postgres://served@127.0.0.1:{port}/d?sslmode=disable")
+            .parse()
+            .unwrap();
+        assert_eq!(may_not_create(&config), None);
+        served.join().unwrap();
+    }
 
     #[test]
     fn work_mem_is_a_sixty_fourth_of_the_budget_between_one_and_four_mib() {
