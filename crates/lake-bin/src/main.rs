@@ -482,7 +482,6 @@ fn run() -> Result<(), String> {
             );
             let lake = meridian_lake::service::serve(bus.clone(), reading, clock());
             lake.build_at_most(answers_at_once);
-            lake.hand_reads_on();
             // It reads every writer group's database, so it answers what is
             // addressed to the readers of each (M5 4.2).
             for group in 0..groups.count() {

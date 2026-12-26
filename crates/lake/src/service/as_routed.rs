@@ -3,8 +3,6 @@
 //! ([`Store::answers_as_routed`]), before any work; a range let go is held
 //! for its move's hold, and nothing is passed to another member.
 
-use std::sync::atomic::Ordering;
-
 use meridian_bus::routing::{self, asked};
 use meridian_changes::owning::facts;
 
@@ -214,17 +212,9 @@ impl Lake {
             .map_err(StoreError::on_the_bus)
     }
 
-    /// This reader member hands a read on `any` that needs the writer's own
-    /// acts to the writer ([`super::READ_FROM_WRITER`]), rather than name it.
-    pub fn hand_reads_on(&self) {
-        self.hands_reads_on.store(true, Ordering::Relaxed);
-    }
-
     /// What a reader answers a read that needs the writer's own acts or
     /// memory (M5 5.3): "not the owner", naming the control partition's
-    /// writer and handing nothing on. None for a read to hand on still: one
-    /// on `any` where this member does ([`Self::hand_reads_on`]), or one of
-    /// this process's own.
+    /// writer, which its asker asks next.
     ///
     /// One addressed to an owner value is named under the token it was
     /// routed by, which its asker follows to the segment beside it (5.4: "an
@@ -233,7 +223,7 @@ impl Lake {
     /// row's, since an asker follows no token below its map's; or the rule's
     /// group with no token where the record holds no row, and the read is to
     /// be asked again where the row is not read.
-    pub(super) fn writers_to_answer(&self, topic: &str) -> Option<String> {
+    pub(super) fn writers_to_answer(&self, topic: &str) -> String {
         let control = meridian_changes::CONTROL;
         let facts = match asked::now() {
             Some(asked) => {
@@ -244,21 +234,18 @@ impl Lake {
                     ..facts(control, None, None, Some(self.groups.mine()))
                 }
             }
-            None if !asked::delivered() || self.hands_reads_on.load(Ordering::Relaxed) => {
-                return None;
-            }
             None => match self.store.row_of_owner(control) {
                 Ok(row) => {
                     let rule = meridian_changes::groups::owner(control, self.groups.count());
                     facts(control, None, row.as_ref(), Some(rule))
                 }
-                Err(unread) => return Some(unread.on_the_bus()),
+                Err(unread) => return unread.on_the_bus(),
             },
         };
         asked::note(facts);
-        Some(asked::not_the_owner(format!(
+        asked::not_the_owner(format!(
             "{topic} needs the lake writer's own acts, and this member serves reads alone"
-        )))
+        ))
     }
 
     /// `act` on `ranges` tried until it is done, refused, or the hold is

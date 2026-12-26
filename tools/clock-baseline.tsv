@@ -62,7 +62,7 @@ crates/lake/src/pages.rs	2
 crates/lake/src/partition_moves.rs	4
 crates/lake/src/postgres.rs	4
 crates/lake/src/postgres/moves.rs	6
-crates/lake/src/service.rs	23
+crates/lake/src/service.rs	22
 crates/lake/src/write_ahead.rs	33
 crates/launcher-bin/src/launcher.rs	3
 crates/launcher-bin/src/launcher/turns.rs	1

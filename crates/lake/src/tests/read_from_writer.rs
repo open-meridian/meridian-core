@@ -1,7 +1,8 @@
 //! A lake reader member's reads that depend on the writer's own acts or
-//! memory, handed to the writer on `platform.lake.internal.read-from-writer`,
-//! so the answer never depends on which member takes the read (contract
-//! v30, stage B; the resilience spec's section 5, approved 2026-11-10).
+//! memory: answered "not the owner", naming the writer, which their asker
+//! then asks (M5 5.3, 5.4), so the answer never depends on which member
+//! takes the read (contract v30, stage B; the resilience spec's section 5,
+//! approved 2026-11-10).
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -9,7 +10,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use meridian_bus::routing::asked::{self, Asked};
-use meridian_bus::routing::Token;
+use meridian_bus::routing::{self, OwnerMap, Token};
 use meridian_bus::{Answer, Backend, BusError, Handler, Stamp, Subscription};
 use meridian_domain::v1::{
     DatasetLiveness, ListDatasetsReply, ListDatasetsRequest, ListPricesReply, ListPricesRequest,
@@ -25,11 +26,14 @@ mod on_any;
 /// The broker, stood in: its publishes and subscriptions the in-process
 /// backend's, every bus's handlers offered on it, and a request taken by
 /// one of its topic's offerers -- the member `to` names where two offer it,
-/// as a queue group gives each request to one.
+/// as a queue group gives each request to one, and the writer where it is
+/// addressed `g0`.
 struct Broker {
     inner: MemoryBackend,
     offered: Mutex<BTreeMap<String, Vec<Handler>>>,
     to: AtomicUsize,
+    /// Each request taken: its topic and the member that took it.
+    taken: Mutex<Vec<(String, usize)>>,
 }
 
 impl Backend for Broker {
@@ -59,17 +63,45 @@ impl Backend for Broker {
     }
 
     fn request<'a>(&'a self, topic: &'a str, envelope: Envelope, timeout: Duration) -> Answer<'a> {
+        self.request_to(topic, routing::ANY, envelope, timeout)
+    }
+
+    fn request_to<'a>(
+        &'a self,
+        topic: &'a str,
+        owner: &'a str,
+        envelope: Envelope,
+        timeout: Duration,
+    ) -> Answer<'a> {
+        let to = match owner {
+            routing::ANY => self.to.load(Ordering::SeqCst),
+            "g0" => WRITER,
+            other => panic!("{topic} asked of {other}"),
+        };
         let handler = self.offered.lock().unwrap().get(topic).map(|offered| {
-            let to = self.to.load(Ordering::SeqCst).min(offered.len() - 1);
+            let to = to.min(offered.len() - 1);
+            self.taken.lock().unwrap().push((topic.to_string(), to));
             Arc::clone(&offered[to])
         });
+        let routed = envelope
+            .meta
+            .as_ref()
+            .map(|meta| meta.routed_tokens.clone());
+        let addressed =
+            (owner != routing::ANY).then(|| Asked::new(owner, &routed.unwrap_or_default()));
         Box::pin(async move {
             let Some(handler) = handler else {
                 return Err(BusError::NoHandler(topic.to_string()));
             };
             let deadline = Instant::now() + timeout;
             let answered = tokio::task::spawn_blocking(move || {
-                meridian_bus::read_after::within_deadline(Some(deadline), || handler(envelope))
+                let answer = || {
+                    meridian_bus::read_after::within_deadline(Some(deadline), || handler(envelope))
+                };
+                match addressed {
+                    Some(asked) => asked::within(asked, answer),
+                    None => asked::within_any(answer),
+                }
             })
             .await
             .map_err(|failed| BusError::HandlerFailed {
@@ -97,27 +129,22 @@ const WRITER: usize = 0;
 const READER: usize = 1;
 
 /// The lake's writer and a reader member over the same record, as a
-/// deployment runs them, and a plugin asking through the broker.
+/// deployment runs them, asked through the broker.
 struct Members {
     broker: Arc<Broker>,
     writer: Arc<Lake>,
     writer_bus: Arc<Bus>,
-    client: Arc<Bus>,
     store: Arc<MemoryStore>,
     clock: Arc<ManualClock>,
 }
 
 fn members(configured: &EntitlementsChangedEvent) -> Members {
-    members_where(configured, true)
-}
-
-/// [`members`]; without `hands_on`, the reader hands no read to the writer.
-fn members_where(configured: &EntitlementsChangedEvent, hands_on: bool) -> Members {
     let clock = Arc::new(ManualClock::at(NOW));
     let broker = Arc::new(Broker {
         inner: MemoryBackend::new(),
         offered: Mutex::new(BTreeMap::new()),
         to: AtomicUsize::new(WRITER),
+        taken: Mutex::default(),
     });
     let writer_bus = Arc::new(Bus::single("lake-1", broker.clone(), clock.clone()));
     stand_ins(&writer_bus);
@@ -138,22 +165,19 @@ fn members_where(configured: &EntitlementsChangedEvent, hands_on: bool) -> Membe
     );
     let reader = service::serve(reader_bus, reading, clock.clone());
     reader.configured(configured);
-    if hands_on {
-        reader.hand_reads_on();
-    }
-    let client = Arc::new(Bus::single("reporting-1", broker.clone(), clock.clone()));
     Members {
         broker,
         writer,
         writer_bus,
-        client,
         store,
         clock,
     }
 }
 
-/// `request` asked on `topic` by reporting-1's sidecar, the broker taking
-/// it to `member`.
+/// `request` asked on `topic` by reporting-1's sidecar, its map not read
+/// yet, so on `any`: the broker takes it to `member`, whose refusal's facts
+/// the sidecar follows once (M5 5.4). Taken by the reader, it is the
+/// writer's to answer, and is asked there next, of nobody else.
 async fn ask<R: Message + Default>(
     m: &Members,
     member: usize,
@@ -162,12 +186,16 @@ async fn ask<R: Message + Default>(
     request: impl Message,
 ) -> R {
     m.broker.to.store(member, Ordering::SeqCst);
+    m.broker.taken.lock().unwrap().clear();
     let stamp = Stamp {
         account_scope: Some(Vec::new()),
         ..Default::default()
     };
-    let (_, reply) = m
-        .client
+    let client = Bus::single("reporting-1", m.broker.clone(), m.clock.clone());
+    client
+        .route_by(Arc::new(OwnerMap::new()), Arc::new(routing::items_of))
+        .unwrap();
+    let (_, reply) = client
         .call_stamped(
             topic,
             payload_type,
@@ -178,6 +206,19 @@ async fn ask<R: Message + Default>(
         )
         .await
         .unwrap();
+    let asked: &[usize] = match member {
+        READER => &[READER, WRITER],
+        _ => &[WRITER],
+    };
+    let lake = |(topic, _): &&(String, usize)| topic.starts_with("platform.lake.");
+    let taken = m.broker.taken.lock().unwrap().clone();
+    assert_eq!(
+        taken.iter().filter(lake).cloned().collect::<Vec<_>>(),
+        asked
+            .iter()
+            .map(|at| (topic.to_string(), *at))
+            .collect::<Vec<_>>(),
+    );
     R::decode(&reply[..]).unwrap()
 }
 
@@ -214,8 +255,8 @@ fn said(reply: &ListPricesReply) -> Said {
 
 /// A read of a dataset served, not kept, raises a want -- the writer's
 /// recorded act -- and waits for what is served: a reader member that takes
-/// it hands it to the writer, and the plugin hears the want and is answered
-/// the rows served, as it is when the writer takes it. A dataset's liveness,
+/// it names the writer, and the plugin hears the want and is answered the
+/// rows served, as it is when the writer takes it. A dataset's liveness,
 /// which only the writer's commands set, is the writer's to list too.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_read_that_depends_on_the_writer_is_answered_alike_whichever_member_takes_it() {
@@ -376,9 +417,9 @@ async fn a_read_that_asks_a_source_is_wanted_by_the_writer_whichever_member_take
 
 /// Never blind (the resilience spec's section 8): a default read of the
 /// latest now whose first source's rows are past its stale ceiling -- which
-/// only its liveness, the writer's, can say is alive -- is handed to the
-/// writer by a reader member, so a stalled source is passed over, and a live
-/// one kept, alike whichever member takes it.
+/// only its liveness, the writer's, can say is alive -- is the writer's
+/// where a reader member takes it, so a stalled source is passed over, and a
+/// live one kept, alike whichever member takes it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_read_only_liveness_can_settle_is_the_writers_whichever_member_takes_it() {
     let mut config = configuration(true, &[]);
@@ -536,20 +577,15 @@ async fn a_read_addressed_to_its_groups_readers_is_answered_by_a_reader_and_by_t
 #[tokio::test(flavor = "multi_thread")]
 async fn a_routed_read_that_depends_on_the_writer_names_it_at_a_reader_and_is_never_handed_on() {
     let m = members(&configuration(true, &[]));
-    let handed = Arc::new(AtomicUsize::new(0));
-    let counted = Arc::clone(&handed);
-    let on: Handler = Arc::new(move |_| {
-        counted.fetch_add(1, Ordering::SeqCst);
-        Err("handed on".into())
-    });
-    let handers = vec![on];
-    let topic = service::READ_FROM_WRITER.to_string();
-    m.broker.offered.lock().unwrap().insert(topic, handers);
     let routed = Token::new(1, 3);
     let refused = read_as(&m, READER, "r0", routed, "2026-10-07")
         .await
         .unwrap_err();
-    assert_eq!(handed.load(Ordering::SeqCst), 0, "handed on: {refused}");
+    let taken = m.broker.taken.lock().unwrap().clone();
+    let on = taken
+        .iter()
+        .find(|(topic, _)| topic.starts_with("platform.lake."));
+    assert_eq!(on, None, "handed on: {refused}");
     assert!(
         meridian_bus::routing::is_ownership_refusal(&refused),
         "{refused}"

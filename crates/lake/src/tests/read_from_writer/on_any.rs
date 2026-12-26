@@ -1,7 +1,7 @@
 //! What a reader member answers a read the broker delivers on `any` that
-//! needs the writer's own acts or memory, where no member hands a read on
-//! (M5 5.3): "not the owner", naming the control partition's writer as the
-//! ownership record's row says it, never as this member's own view does.
+//! needs the writer's own acts or memory (M5 5.3): "not the owner", naming
+//! the control partition's writer as the ownership record's row says it,
+//! never as this member's own view does.
 
 use meridian_bus::routing::{self, Heard, Next, OwnerMap, Retry};
 
@@ -72,7 +72,7 @@ fn facts_of(refused: &str) -> asked::OwnershipFacts {
 /// once and by the writer.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_read_on_any_that_needs_the_writer_reaches_it_in_one_re_route() {
-    let m = members_where(&configuration(true, &[]), false);
+    let m = members(&configuration(true, &[]));
     let mut wanted = m.writer_bus.subscribe_every(service::OBSERVATIONS_WANTED);
     for (topic, request) in [
         (service::LIST_DATASETS, datasets_listed()),
@@ -114,11 +114,10 @@ async fn a_read_on_any_that_needs_the_writer_reaches_it_in_one_re_route() {
 }
 
 /// The owner named is the record's row's, never this member's own view; and
-/// the row unread, the read is to be asked again and no owner is named. A
-/// member that hands reads on is answered by the writer, the record unasked.
+/// the row unread, the read is to be asked again and no owner is named.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_read_on_any_names_the_records_owner_or_is_to_be_asked_again() {
-    let m = members_where(&configuration(true, &[]), false);
+    let m = members(&configuration(true, &[]));
     let any = routing::Address::any();
     let list = |m, member| delivered(m, member, service::LIST_DATASETS, datasets_listed(), &any);
     m.store.answer_in_record(|item| {
@@ -137,11 +136,6 @@ async fn a_read_on_any_names_the_records_owner_or_is_to_be_asked_again() {
     let unavailable = Some(meridian_bus::RefusalStatus::Unavailable);
     assert_eq!(status, unavailable, "{refused}");
     assert_eq!(meridian_bus::refusal_retry_after(&refused), Some(1));
-
-    let m = members(&configuration(true, &[]));
-    m.store
-        .answer_in_record(|_| panic!("the record asked of a read handed on"));
-    list(&m, READER).await.expect("answered by the writer");
 }
 
 /// An asker whose map holds the control partition's token already follows
@@ -149,7 +143,7 @@ async fn a_read_on_any_names_the_records_owner_or_is_to_be_asked_again() {
 /// the map's. With none, it would ask the readers again.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_asker_that_knows_controls_token_follows_the_reader_to_its_writer() {
-    let m = members_where(&configuration(true, &[]), false);
+    let m = members(&configuration(true, &[]));
     m.store.answer_in_record(|_| Ok(Some(control_of(0))));
     let any = routing::Address::any();
     let refused = delivered(&m, READER, service::LIST_DATASETS, datasets_listed(), &any)

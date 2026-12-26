@@ -168,15 +168,6 @@ pub const LIST_DATASET_GAPS: &str = "platform.lake.query.list-dataset-gaps";
 /// reads the switches of the default reads' sources.
 pub const LIST_SOURCE_SWITCHES: &str = "platform.lake.query.list-source-switches";
 pub const OBSERVATIONS_WANTED: &str = "platform.lake.event.observations-wanted";
-/// A lake read handed on, unchanged, by a reader member to the writer, which
-/// alone serves it, and the writer's reply (contract v30, stage B; topics.md,
-/// "Component topics"; approved 2026-11-10): a read whose answer depends on
-/// the writer's own acts or memory -- one that raises a want, which is the
-/// writer's recorded act, or whose answer says what a source declined or a
-/// dataset's liveness, which only the writer's commands set. The answer
-/// never depends on which member takes the read.
-/// INTERIM(v32): removed by contract 31's row 24 (F-P7); v32 item 3 deletes the hand-on.
-pub const READ_FROM_WRITER: &str = "platform.lake.internal.read-from-writer";
 /// A write handed to the writer group owning its datasets (step 3d; the
 /// resilience spec's section 6.7): the public write, unchanged.
 /// INTERIM(v32): removed by contract 31's row 24 (F-P7); v32 item 3 deletes the hand-on.
@@ -514,7 +505,6 @@ pub struct Lake {
     /// does none of the writer's acts -- no want asked or kept, nothing heard
     /// kept, no sweep or retention -- holding what it hears in memory only.
     reads_only: bool,
-    hands_reads_on: std::sync::atomic::AtomicBool,
     store: Arc<dyn Store>,
     pub(crate) clock: Arc<dyn Clock>,
     config: RwLock<DataConfig>,
@@ -560,9 +550,6 @@ pub struct Lake {
     /// 3b): what an assessment, an amendment, a priority or an alias
     /// committed after it is published from.
     control_published: Mutex<u64>,
-    /// Each public read's handler by its topic: what a read handed on by a
-    /// reader member ([`READ_FROM_WRITER`]) is answered by on the writer.
-    read_handlers: RwLock<BTreeMap<&'static str, meridian_bus::Handler>>,
     /// Each gap asked again of its data plugin (W10.14), by its ID: the gap
     /// as recorded, the wants still open for it, and when it was asked.
     refetching: Mutex<BTreeMap<String, Refetching>>,
@@ -1142,7 +1129,6 @@ impl Lake {
         Arc::new(Lake {
             bus,
             reads_only,
-            hands_reads_on: Default::default(),
             clock,
             config: RwLock::new(config),
             wants: Mutex::new(Wants::default()),
@@ -1164,7 +1150,6 @@ impl Lake {
                     .read_changes(meridian_changes::CONTROL, i64::MAX as u64, 1)
                     .map_or(0, |at| at.head),
             ),
-            read_handlers: RwLock::new(BTreeMap::new()),
             refetching: Mutex::new(BTreeMap::new()),
             switches: Mutex::new(switches),
             lanes: Default::default(),
@@ -8113,7 +8098,6 @@ fn serve_on<Req, Rep, F>(
     F: Fn(&Lake, Req, &Envelope) -> Result<Rep, String> + Send + Sync + 'static,
 {
     let (request_type, reply_type) = types;
-    let registry = Arc::clone(lake);
     let lake = Arc::clone(lake);
     // A read's line (ruling 798): its topic and kind, the rows its whole
     // answer held and the rows its page carried, the bytes answered and its
@@ -8125,21 +8109,17 @@ fn serve_on<Req, Rep, F>(
             READ_NOTED.with(|noted| noted.set(None));
             crate::hot::noted::begin();
             crate::reader::begin();
-            HANDED_ON.with(|handed| handed.set(false));
+            THE_WRITERS.with(|its| its.set(false));
         }
         let request: Req = decode(&envelope, request_type)?;
         lake.control_as_routed(topic)?;
         let answered = handle(&lake, request, &envelope);
         // A reader's read whose answer depends on the writer's own acts or
-        // memory (contract v30, stage B): handed on, unchanged, and answered
-        // with the writer's reply; addressed to an owner value, or where no
-        // read is handed on, "not the owner", naming the writer (M5 5.3).
-        if read && HANDED_ON.with(|handed| handed.replace(false)) {
+        // memory (contract v30, stage B): "not the owner", naming the
+        // writer, which its asker asks next (M5 5.3, 5.4).
+        if read && THE_WRITERS.with(|its| its.replace(false)) {
             let _ = crate::hot::noted::take();
-            if let Some(refused) = lake.writers_to_answer(topic) {
-                return Err(refused);
-            }
-            return lake.hand_to_writer(topic, envelope, started);
+            return Err(lake.writers_to_answer(topic));
         }
         if read {
             let noted = READ_NOTED.with(std::cell::Cell::take);
@@ -8168,116 +8148,24 @@ fn serve_on<Req, Rep, F>(
         let reply = answered?;
         Ok((reply_type.to_string(), reply.encode_to_vec()))
     });
-    if read {
-        registry
-            .read_handlers
-            .write()
-            .expect("read handlers poisoned")
-            .insert(topic, Arc::clone(&handler));
-    }
     bus.serve(topic, move |envelope| handler(envelope));
 }
 
 thread_local! {
     /// Set by a reader member's read whose answer depends on the writer's
-    /// own acts or memory: the read is handed on to the writer.
-    static HANDED_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// own acts or memory: the read is the writer's to answer.
+    static THE_WRITERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// What a reader member's read answers where the writer must answer it
-/// ([`READ_FROM_WRITER`]): the read is marked as the writer's, and these
-/// words are never the caller's.
+/// What a reader member's read answers where the writer must answer it: the
+/// read is marked as the writer's, and these words are never the caller's.
 ///
 /// Every such read is the control partition's writer's, whatever datasets it
 /// names: a want is recorded there, and what is served for one, a source's
 /// decline and a dataset's liveness are in that writer's memory alone.
 fn to_the_writer() -> String {
-    HANDED_ON.with(|handed| handed.set(true));
-    "handed on to the lake's writer".to_string()
-}
-
-/// What a read handed to the writer leaves of its caller's deadline for its
-/// answer's way back from the writer through this member.
-const HANDED_BACK: Duration = Duration::from_millis(250);
-
-impl Lake {
-    /// A reader member's read of `topic` handed on, unchanged, to the writer
-    /// on [`READ_FROM_WRITER`], and the writer's reply answered with: its
-    /// rows, or its refusal word for word. A writer that does not answer --
-    /// none serving, mid-failover, or past the caller's deadline -- is
-    /// refused UNAVAILABLE, which the caller may ask again.
-    fn hand_to_writer(
-        &self,
-        topic: &'static str,
-        envelope: Envelope,
-        started: std::time::Instant,
-    ) -> meridian_bus::HandlerReply {
-        let unavailable = |why: String| {
-            refusal_with_status(
-                RefusalStatus::Unavailable,
-                &[],
-                format!("{topic} is the lake writer's to answer, and {why}; ask again"),
-            )
-        };
-        let handle = tokio::runtime::Handle::try_current()
-            .map_err(|_| unavailable("this member has no runtime to hand it on".into()))?;
-        // What the caller's deadline leaves, less the answer's way back.
-        let timeout = meridian_bus::read_after::deadline().map(|deadline| {
-            deadline
-                .saturating_duration_since(std::time::Instant::now())
-                .saturating_sub(HANDED_BACK)
-        });
-        if timeout.is_some_and(|left| left.is_zero()) {
-            return Err(unavailable(
-                "the caller's deadline left no time to ask it".into(),
-            ));
-        }
-        let answered = handle.block_on(self.bus.hand_on(READ_FROM_WRITER, envelope, timeout));
-        let ms = format!("{:.1}", started.elapsed().as_secs_f64() * 1e3);
-        match answered {
-            Ok(reply) => {
-                tracing::info!(topic, ms, "a read handed to the writer: answered by it");
-                Ok(reply)
-            }
-            Err(meridian_bus::BusError::HandlerFailed { detail, .. }) => {
-                tracing::info!(topic, ms, "a read handed to the writer: refused by it");
-                Err(detail)
-            }
-            Err(failed) => {
-                tracing::warn!(topic, ms, %failed, "a read handed to the writer: not answered");
-                Err(unavailable(format!("it did not answer ({failed})")))
-            }
-        }
-    }
-
-    /// A read a reader member handed on ([`READ_FROM_WRITER`]): answered by
-    /// the public read's own handler, its topic the one it was asked on,
-    /// held to its `read_after` as every read is. Served by the writer alone.
-    fn answer_handed_on(&self, envelope: Envelope) -> meridian_bus::HandlerReply {
-        let topic = envelope
-            .meta
-            .as_ref()
-            .map(|meta| meta.topic.clone())
-            .unwrap_or_default();
-        let handler = self
-            .read_handlers
-            .read()
-            .expect("read handlers poisoned")
-            .get(topic.as_str())
-            .cloned()
-            .ok_or_else(|| format!("{topic:?} is no lake read: only a lake read is handed on"))?;
-        match envelope
-            .meta
-            .as_ref()
-            .and_then(|meta| meta.read_after.clone())
-        {
-            Some(asked) => self
-                .bus
-                .reads_after()
-                .answer(&topic, &asked, || handler(envelope)),
-            None => handler(envelope),
-        }
-    }
+    THE_WRITERS.with(|its| its.set(true));
+    "the lake writer's to answer".to_string()
 }
 
 /// Register every handler, and subscribe to every event the lake hears,
@@ -9110,16 +8998,6 @@ pub fn serve_grouped(
     );
     for operation in NOT_SERVED {
         bus.serve_not_yet(operation);
-    }
-
-    // A reader member's reads that depend on this writer's acts or memory,
-    // handed on (contract v30, stage B). A reader serves reads alone, so it
-    // never serves this.
-    {
-        let lake = Arc::clone(&lake);
-        bus.serve(READ_FROM_WRITER, move |envelope| {
-            lake.answer_handed_on(envelope)
-        });
     }
 
     // Heard, subscribed before this returns.
