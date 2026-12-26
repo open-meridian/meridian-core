@@ -38,9 +38,9 @@
 //! where there is no room; a read by a window of over a year is counted as
 //! its ranges are. One of the *lake* class is counted where every month the
 //! lake keeps fits the share. KNOWN GAP: past that it is not, nor is
-//! anything here that no caller waits on, but retention, which waits its
-//! turn (v32): the backfills, the scrub, a page converted,
-//! and a move's statements.
+//! anything here that no caller waits on, but retention and the scrub, which wait
+//! their turn (v32): the backfills, a page converted, and a move's
+//! statements.
 //!
 //! | Statement of `lake_row` (`postgres.rs`) | Statements | Class | Locks |
 //! |---|---|---|---|
@@ -66,7 +66,7 @@
 //! | the change log's page (`read_changes`) | 1 | KNOWN GAP, range | one range; it cuts at a sequence |
 //! | retention (`remove_before`) | 5 | KNOWN GAP, range | 16 a month written, of its dataset's ranges: by recorded time, not valid time. Lake, while the release before's table is converted or where a range's table has no row of `lake_partition` |
 //! | the backfills at every start (`backfill_latest_keys`, `backfill_listing`, `backfill_published`) | 6 | KNOWN GAP, lake | |
-//! | the scrub (`scrub_rows`) | 4 | KNOWN GAP, lake | |
+//! | the scrub (`scrub_rows`) | 4 | KNOWN GAP, lake | 16 a month for the digests it fills in, 14 for each read; each statement its own transaction and turn |
 //!
 //! | Statement of `lake_row` (`postgres/moves.rs`) | Statements | Class | Locks |
 //! |---|---|---|---|

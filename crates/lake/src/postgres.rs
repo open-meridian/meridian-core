@@ -44,7 +44,7 @@ pub use moves::{Head, RangeTip, Standing, SwitchTimes, Switched, Switching};
 pub use seed::SeedHeld;
 
 use self::placing::Away;
-use crate::gate::Asks;
+use crate::gate::{Asks, A_MONTH_READ, A_MONTH_WRITTEN};
 use crate::memory::{as_of, number, number_parts, served_of};
 use crate::migrations;
 use crate::row::{DataType, Observation};
@@ -622,10 +622,14 @@ impl PostgresStore {
     /// against its body, a dataset whose rows no longer match named by its
     /// first bad sequence and when it was recorded. Postgres verifies each
     /// page's checksum as it reads it from disk.
+    ///
+    /// Each statement takes its own place at the gate this store shares
+    /// ([`Self::sharing`]) and gives it back as it ends. One refused room by
+    /// its time ends the scrub as not done, with no finding.
     pub fn scrub(&self) -> Result<meridian_changes::integrity::Scrubbed> {
-        let mut conn = self.conn()?;
-        match scrub_rows(&mut *conn) {
-            Err(failed) => match meridian_changes::integrity::page_finding(
+        match self.scrub_rows() {
+            Err(Unscrubbed::NotBegun(refused)) => Err(refused),
+            Err(Unscrubbed::Failed(failed)) => match meridian_changes::integrity::page_finding(
                 &failed,
                 "a page of lake_row failed its checksum",
             ) {
@@ -6357,53 +6361,74 @@ fn end_deposed_holders(
 pub const LOG_PREFIX: &str = "lake";
 pub const LOG_HEAD: &str = "lake_change_head";
 
-/// [`PostgresStore::scrub`]'s reading, its errors Postgres's own so a page
-/// failing its checksum is told apart.
-///
-/// INTERIM(v32): the lake's scrub reads lake_row whole and does not complete past a size; status
-/// says since when (batch k2, item 10) until M4 section 5.7 row 23 walks it leaf by leaf.
-fn scrub_rows(
-    conn: &mut impl postgres::GenericClient,
-) -> std::result::Result<meridian_changes::integrity::Scrubbed, postgres::Error> {
-    let mut filled = 0u64;
-    loop {
-        let done = conn.execute(
-            "UPDATE lake_row SET digest = sha256(body)
+/// Why a scrub ended before its last statement did: one of them was not
+/// begun, or failed, in Postgres's own words, so a page failing its checksum
+/// is told apart.
+enum Unscrubbed {
+    NotBegun(StoreError),
+    Failed(postgres::Error),
+}
+
+impl PostgresStore {
+    /// [`Self::scrub`]'s reading.
+    ///
+    /// INTERIM(v32): the lake's scrub reads lake_row whole and does not complete past a size; status
+    /// says since when (batch k2, item 10) until M4 section 5.7 row 23 walks it leaf by leaf.
+    fn scrub_rows(&self) -> std::result::Result<meridian_changes::integrity::Scrubbed, Unscrubbed> {
+        let every_month = |a_month| {
+            let begun = self.conn_for_every_month(a_month);
+            begun.map_err(Unscrubbed::NotBegun)
+        };
+        let mut filled = 0u64;
+        loop {
+            // Its place and session given back before the pause.
+            let done = {
+                let (_place, mut conn) = every_month(A_MONTH_WRITTEN)?;
+                conn.execute(
+                    "UPDATE lake_row SET digest = sha256(body)
                       WHERE (dataset, sequence, row_key) IN (
                           SELECT dataset, sequence, row_key FROM lake_row
                            WHERE digest IS NULL LIMIT 2000)",
-            &[],
-        )?;
-        filled += done;
-        if done == 0 {
-            break;
+                    &[],
+                )
+                .map_err(Unscrubbed::Failed)?
+            };
+            filled += done;
+            if done == 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    let checked = conn
-        .query_one("SELECT count(*) FROM lake_row", &[])?
-        .get::<_, i64>(0) as u64;
-    let findings = conn
-        .query(
-            "SELECT coalesce(partition, dataset) AS at, min(sequence), min(recorded_at_ns)
+        let checked = {
+            let (_place, mut conn) = every_month(A_MONTH_READ)?;
+            conn.query_one("SELECT count(*) FROM lake_row", &[])
+                .map_err(Unscrubbed::Failed)?
+                .get::<_, i64>(0) as u64
+        };
+        let (_place, mut conn) = every_month(A_MONTH_READ)?;
+        let findings = conn
+            .query(
+                "SELECT coalesce(partition, dataset) AS at, min(sequence), min(recorded_at_ns)
                    FROM lake_row
                   WHERE digest <> sha256(body) GROUP BY at ORDER BY at",
-            &[],
-        )?
-        .iter()
-        .map(|row| meridian_changes::integrity::Finding {
-            partition: row.get(0),
-            sequence: row.get::<_, i64>(1) as u64,
-            committed_at_ns: row.get(2),
-            what: "a row does not match its digest: the record changed beneath the lake"
-                .to_string(),
+                &[],
+            )
+            .map_err(Unscrubbed::Failed)?
+            .iter()
+            .map(|row| meridian_changes::integrity::Finding {
+                partition: row.get(0),
+                sequence: row.get::<_, i64>(1) as u64,
+                committed_at_ns: row.get(2),
+                what: "a row does not match its digest: the record changed beneath the lake"
+                    .to_string(),
+            })
+            .collect();
+        Ok(meridian_changes::integrity::Scrubbed {
+            checked,
+            filled,
+            findings,
         })
-        .collect();
-    Ok(meridian_changes::integrity::Scrubbed {
-        checked,
-        filled,
-        findings,
-    })
+    }
 }
 
 fn apply_migrations(conn: &mut Connection, clock: &dyn meridian_clock::Clock) -> Result<()> {

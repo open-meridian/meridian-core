@@ -731,17 +731,20 @@ fn run() -> Result<(), String> {
         }
         // The scrub, under the lease (step 3b, integrity at rest): the
         // control partition's group's, which reads every dataset, in every
-        // database (each database's findings in its own journal).
+        // database (each database's findings in its own journal). Its own
+        // store takes its turn among this member's others on the server.
         for scrubbing in databases.urls().to_vec() {
             if !groups.holds_control() {
                 break;
             }
+            let lock_tables = lock_tables.clone();
             meridian_member::scrub::forever("lake", move || {
                 meridian_member::scrub::run_once(
                     "lake",
                     || {
                         let store = PostgresStore::connect(&scrubbing, 1)
-                            .map_err(|failed| failed.to_string())?;
+                            .map_err(|failed| failed.to_string())?
+                            .sharing(&lock_tables);
                         store.scrub().map_err(|failed| failed.to_string())
                     },
                     |scrubbed, member, started, finished| {
