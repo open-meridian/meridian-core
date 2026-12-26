@@ -712,6 +712,28 @@ pub(crate) fn command_store(
     Ok((reply_type.to_string(), reply))
 }
 
+/// The one account a request's proposals are in (M5 11.3, P-d): the sidecar
+/// asks a call naming several as one request per account, since no one owner
+/// need serve them all.
+fn one_account(events: &[meridian_domain::v1::LifecycleEvent]) -> Result<String, String> {
+    if events.iter().any(|event| event.account_id.is_empty()) {
+        return Err("events[].account_id: each proposal names its account".into());
+    }
+    let account = events.first().map(|event| &event.account_id);
+    if events
+        .iter()
+        .any(|event| Some(&event.account_id) != account)
+    {
+        return Err(StoreError::Malformed {
+            fields: vec!["events[].account_id".into()],
+            words: "events[].account_id: a request names one account, and these name several"
+                .into(),
+        }
+        .on_the_bus());
+    }
+    Ok(account.cloned().unwrap_or_default())
+}
+
 /// W9.16 to W9.19 (contract v28): a lifecycle event reported, proposed,
 /// released and read.
 fn serve_lifecycle(bus: &Arc<Bus>, store: &Arc<dyn Store>, clock: &Arc<dyn Clock>) {
@@ -785,6 +807,7 @@ fn serve_lifecycle(bus: &Arc<Bus>, store: &Arc<dyn Store>, clock: &Arc<dyn Clock
             if !bounds::PROPOSE_LIFECYCLE_EVENTS_REQUEST_EVENTS_COUNT.admits(request.events.len()) {
                 return Err(format!("events names {}; 1 to 500", request.events.len()));
             }
+            let account = one_account(&request.events)?;
             crate::cash::ensure_blocking(
                 &bus2,
                 &store,
@@ -810,55 +833,26 @@ fn serve_lifecycle(bus: &Arc<Bus>, store: &Arc<dyn Store>, clock: &Arc<dyn Clock
             ctx.reference_versions = found.versions;
             ctx.records = found.records;
             ctx.reference_unavailable = found.unavailable;
-            // Each account's proposals one entry, in the order first named.
-            let mut accounts: Vec<String> = Vec::new();
-            for event in &request.events {
-                if event.account_id.is_empty() {
-                    return Err("events[].account_id: each proposal names its account".into());
-                }
-                if !accounts.contains(&event.account_id) {
-                    accounts.push(event.account_id.clone());
-                }
-            }
-            let mut proposed: Vec<(usize, LifecycleEvent)> = Vec::new();
-            for account in &accounts {
-                let mine: Vec<(usize, LifecycleEvent)> = request
-                    .events
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, event)| &event.account_id == account)
-                    .map(|(i, event)| (i, event.clone()))
-                    .collect();
-                let positions: Vec<usize> = mine.iter().map(|(i, _)| *i).collect();
-                let (_, bytes) = command(
-                    &bus2,
-                    store.as_ref(),
-                    &envelope,
-                    ctx.clone(),
-                    account,
-                    &request.idempotency_key,
-                    "meridian.v1.ProposeLifecycleEventsReply",
-                    &|book, head, ctx| {
-                        let made = crate::lifecycle::propose(book, head, ctx, &mine)?;
-                        let reply = ProposeLifecycleEventsReply {
-                            events: made.changes.lifecycle_events.clone(),
-                        }
-                        .encode_to_vec();
-                        Ok((made, reply))
-                    },
-                )?;
-                let answered = ProposeLifecycleEventsReply::decode(&bytes[..])
-                    .map_err(|failed| failed.to_string())?;
-                proposed.extend(positions.into_iter().zip(answered.events));
-            }
-            proposed.sort_by_key(|(i, _)| *i);
-            Ok((
-                "meridian.v1.ProposeLifecycleEventsReply".to_string(),
-                ProposeLifecycleEventsReply {
-                    events: proposed.into_iter().map(|(_, event)| event).collect(),
-                }
-                .encode_to_vec(),
-            ))
+            // Its proposals one entry.
+            let mine: Vec<(usize, LifecycleEvent)> =
+                request.events.iter().cloned().enumerate().collect();
+            command(
+                &bus2,
+                store.as_ref(),
+                &envelope,
+                ctx,
+                &account,
+                &request.idempotency_key,
+                "meridian.v1.ProposeLifecycleEventsReply",
+                &|book, head, ctx| {
+                    let made = crate::lifecycle::propose(book, head, ctx, &mine)?;
+                    let reply = ProposeLifecycleEventsReply {
+                        events: made.changes.lifecycle_events.clone(),
+                    }
+                    .encode_to_vec();
+                    Ok((made, reply))
+                },
+            )
         });
     }
     {
