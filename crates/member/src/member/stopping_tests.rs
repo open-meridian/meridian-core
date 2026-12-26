@@ -157,6 +157,41 @@ async fn a_drain_ends_at_its_bound_whatever_is_unanswered() {
     assert_eq!(holds[1], Duration::ZERO, "{holds:?}");
 }
 
+/// A handler that never returns, the next renewal due as the drain begins,
+/// and a standby beside it, all at the chart's default durations: the
+/// lease is renewed through the whole drain, and its standby takes nothing.
+#[tokio::test(start_paused = true)]
+async fn the_lease_is_still_its_own_as_a_drain_of_its_whole_bound_ends() {
+    let (told, api, elector, serving_on) = a_leased_writer().await;
+    told.unanswered.store(1, Ordering::SeqCst);
+    let settings = crate::lease::Settings {
+        holder: "bor-b".into(),
+        ..elector.lock().await.settings().clone()
+    };
+    let mut standby = crate::lease::Elector::new(api.clone(), settings);
+    let standing_by = tokio::spawn(async move {
+        loop {
+            let now = meridian_clock::moment().into_std();
+            let looked = standby.look(now, super::super::now_ns()).await;
+            assert_ne!(looked, Ok(crate::lease::Standing::Held), "taken");
+            meridian_clock::wait(Duration::from_millis(100)).await;
+        }
+    });
+    let renewals =
+        super::super::taking::Renewals::stepping_down_with("bor", serving_on.clone(), |_, why| {
+            panic!("{why}")
+        });
+    renewals.begin(&elector);
+    meridian_clock::wait(Duration::from_millis(1_900)).await;
+    let began = meridian_clock::moment();
+    serving_on.drain().await;
+    assert_eq!(began.elapsed(), super::DRAINS_AT_MOST);
+    assert!(!standing_by.is_finished(), "its standby took its lease");
+    assert!(renewals.running());
+    let holder = api.held.lock().unwrap().clone().unwrap().holder;
+    assert_eq!(holder, "bor-a");
+}
+
 /// Serving on, told to stop, over a head `raised` from the epoch it holds
 /// after three seconds, or never.
 async fn served_on(raised: bool) -> (Vec<String>, Vec<String>) {
