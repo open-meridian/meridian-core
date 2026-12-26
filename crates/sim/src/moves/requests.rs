@@ -29,7 +29,8 @@
 //!   without an answer from it;
 //! - `unavailable`: only at the end of a hold, and nothing recorded by it;
 //! - `recorded-twice` (R3), `rows-acknowledged` (T8): at the end the owner's
-//!   rows are the acts acknowledged, each once;
+//!   rows are the acts acknowledged, each once.
+//!   T8's 1,000 seeds run with the unit tests;
 //! - `settled`: one open head at the end, the record's, under its token.
 //!
 //! Left out: a lake write whose item changes database. Its place does not
@@ -952,6 +953,40 @@ fn planted_variants() {
         eprintln!("{said}");
         assert!(tally.broke(kind), "{kind} never broke\n{said}");
     }
+}
+
+/// T8's 1,000 seeds, in four parts that run beside each other: whatever the
+/// move and its crash did, the rows recorded equal the rows acknowledged,
+/// none twice.
+fn rows_equal_acknowledgements(part: u64) {
+    let seeds = part * 250..(part + 1) * 250;
+    let tally = Tally::of(seeds, |seed| run(Design::Record, seed));
+    let said = tally.say(&format!("moves T8, part {part}"));
+    eprintln!("{said}");
+    assert!(tally.red.is_empty(), "{said}");
+    for rows in ["rows recorded", "rows acknowledged"] {
+        assert_eq!(tally.counts[rows], 250 * ACTS, "{rows}\n{said}");
+    }
+}
+
+#[test]
+fn t8_rows_equal_acknowledgements_0() {
+    rows_equal_acknowledgements(0);
+}
+
+#[test]
+fn t8_rows_equal_acknowledgements_1() {
+    rows_equal_acknowledgements(1);
+}
+
+#[test]
+fn t8_rows_equal_acknowledgements_2() {
+    rows_equal_acknowledgements(2);
+}
+
+#[test]
+fn t8_rows_equal_acknowledgements_3() {
+    rows_equal_acknowledgements(3);
 }
 
 #[test]
