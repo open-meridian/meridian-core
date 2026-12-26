@@ -6,6 +6,7 @@ import asyncio
 import importlib.util
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -63,6 +64,40 @@ class EveryWriteOfAMoveEndsInOneOutcome(unittest.TestCase):
 
     def test_a_copy_left_is_not_counted_and_one_home_in_each_database_is_two(self):
         self.assertEqual(one.at_home(["p1|left\np2|home\n", "p1|home\np2|home\n|home"]), Counter(p1=1, p2=2, **{"": 1}))
+
+    def test_a_copy_left_that_is_not_the_row_at_home_is_named(self):
+        """The source committed it past its close, answered "not the owner",
+        and the destination recorded the re-send: one at home, two made."""
+        for home, left, wanted in ((["E1:5"], ["E1:5"], True), (["E1:5"], [], True), (["E2:1"], ["E1:5"], False),
+                                   ([], ["E1:5"], False)):
+            for table, key, name in (("entry", "drive-7", "order 7"), ("price", "p1", "price p1")):
+                kept = held(copies={})
+                kept["copies"] = {table: {key: {"home": home, "left": left}}}
+                faults = one.outcome_faults(SENT, ENDED, kept)
+                if wanted:
+                    self.assertEqual(faults, [])
+                else:
+                    self.named(faults, name, "E1:5")
+        refused = {**held(), "copies": {"price": {"p2": {"home": [], "left": ["9:1"]}}}}
+        self.named(one.outcome_faults(SENT, ENDED, refused), "price p2", "9:1")
+        self.assertIn("read 1", one.promise_faults({("price", "p2"): "UNAVAILABLE:retry-after=1"}, refused)[0])
+
+    def test_each_copys_own_identity_is_read_beside_its_key(self):
+        asked = []
+
+        def read_kept(store, d, sql):
+            asked.append(sql)
+            return {("lake", 0): "p1|9:1|left\n", ("lake", 1): "p1|9:1|home\np2|3:1|home\n"}.get(
+                (store, d), "ORD-7|home\n" if "book_order" in sql else "drive-7|ENT-1:5|home\n" if d else "")
+        now = one.held_now(types.SimpleNamespace(
+            read_kept=read_kept, store_databases=lambda store: [(0, ""), (1, "")] if store == "lake" else [(1, "")],
+            KEPT_SQL=run.KEPT_SQL, kept_book_sql=run.kept_book_sql, kept_price_sql=run.kept_price_sql))
+        self.assertEqual((now["price"], now["entry"]), (Counter(p1=1, p2=1), Counter({"drive-7": 1})))
+        self.assertEqual(now["copies"]["price"]["p1"], {"home": ["9:1"], "left": ["9:1"]})
+        self.assertTrue(any("select r.row_key || '|' || r.sequence || ':' || r.version || '|' || case" in sql
+                            for sql in asked), asked)
+        self.assertTrue(any("select r.idempotency_key || '|' || r.entry_id || ':' || r.first_sequence || '|' || case"
+                            in sql for sql in asked), asked)
 
     def test_a_write_is_of_the_window_it_was_sent_in(self):
         lines = [["SENT", "price", "p0", "99"], ["SENT", "price", "p1", "100"], ["SENT", "order", "7", "200"],
@@ -332,6 +367,37 @@ class ABrokersServerLost(unittest.TestCase):
             restart.before(s, h)
         self.assertFalse(s.said[0][0])
 
+    def test_the_book_and_the_lake_are_wanted_by_name_before_the_cut(self):
+        for holds, wanted in (([self.BOOK], False), ([self.BOOK, self.LAKE.replace(".g1", ".r1")], False),
+                              ([self.BOOK, self.LAKE], True)):
+            h, clock = self.harness([{"broker-0": dict(zip(("10.0.0.1", "10.0.0.3"), ([each] for each in holds)))}])
+            s = Checks()
+            with clock:
+                restart.before(s, h)
+            self.assertEqual(s.said[0][0], wanted, s.said)
+
+    def test_each_form_of_a_request_subject_is_wanted_back_and_nothing_else(self):
+        read, any_member = "platform.lake.query.list-bars.*.r1", "platform.book.command.accept-execution.*.any"
+        made_anew = ["_INBOX.x.*", "platform.book.event.order-changed", "platform.standing.internal.standing.bor-0"]
+        lost = {"broker-0": {"10.0.0.1": [self.BOOK, any_member, *made_anew], "10.0.0.3": [self.LAKE, read]}}
+        for gone, name in ((read, "lake"), (any_member, "bor")):
+            after = {"broker-0": {ip: [each for each in subjects if each != gone and each not in made_anew]
+                                  for ip, subjects in lost["broker-0"].items()}}
+            h, clock = self.harness([lost, after])
+            s = Checks()
+            with clock, mock.patch.object(restart, "ThreadPoolExecutor", InTurn):
+                restart.subscribed_again(s, h, restart.before(s, h), 100.0)
+            self.assertEqual([ok for ok, _ in s.said], [True, False], s.said)
+            self.assertIn(f"{name}: wanted {gone}, read it held by none", s.said[-1][1])
+
+    def test_every_request_the_contract_has_is_of_a_form_held(self):
+        table = os.path.join(os.path.dirname(os.path.abspath(run.__file__)), "../../crates/bus/src/bus_tables.rs")
+        with open(table, encoding="utf-8") as held_open:
+            forms = set(re.findall(r'^ +owner_form: "([^"]+)"', held_open.read(), re.M))
+        self.assertEqual(forms, {"g<n>", "r<n>", "any"})
+        for form in forms:
+            self.assertTrue(frozen.REQUEST.search("platform.a.query.b.*." + form.replace("<n>", "12")))
+
     def test_each_kind_not_known_is_asked_of_the_instance_that_sent_it(self):
         for rows, wanted in ((1, True), (2, False), (0, False)):
             asks, s = [], Checks()
@@ -414,8 +480,10 @@ class AFrozenHoldersShareEnds(unittest.TestCase):
     def test_a_connection_kept_or_dropped_late_or_not_found_is_named(self):
         at = frozen.seconds("2026-12-26T10:00:00Z")
 
-        def faults(stop):
-            return frozen.drop_faults({"connections": [{"cid": 7, "stop": stop, "reason": "Stale Connection"}]}, at)[0]
+        def faults(stop, reason="Stale Connection"):
+            return frozen.drop_faults({"connections": [{"cid": 7, "stop": stop, "reason": reason}]}, at)[0]
+        self.assertIn("read -1.0 s", faults("2026-12-26T09:59:59Z")[0])
+        self.assertIn("read Client Closed", faults("2026-12-26T10:00:07Z", "Client Closed")[0])
         self.assertEqual(faults("2026-12-26T10:00:07.912345678Z"), [])
         self.assertIn("read 8.5 s (Stale Connection)", faults("2026-12-26T10:00:08.5Z")[0])
         self.assertIn("read it open", faults(None)[0])
@@ -428,7 +496,8 @@ class AFrozenHoldersShareEnds(unittest.TestCase):
             def stamp(when, clock=clock):
                 return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(when + clock))
             answers = [{"now": stamp(at), "connections": [self.WROTE]},
-                       {"now": stamp(at), "connections": [{"cid": 7, "stop": stamp(at + stop)}]}]
+                       {"now": stamp(at), "connections": [
+                           {"cid": 7, "reason": "Stale Connection", "stop": stamp(at + stop)}]}]
             checks = []
             h = types.SimpleNamespace(
                 writer_pod=lambda _: "bor-0", driver_pod=lambda _: "drive-oms-0", node_of=lambda pod: pod,
@@ -467,7 +536,8 @@ class AFrozenHoldersShareEnds(unittest.TestCase):
         successor's answer, the frozen member still taking its share."""
         at = frozen.seconds("2026-12-26T10:00:00Z")
         lines = [["SENT", "order", "1", str(int(at * 1000) - 100)], ["SENT", "order", "2", str(int(at * 1000) + 5_000)],
-                 ["SENT", "order", "3", str(int(at * 1000) + 7_500)], ["SENT", "order", "0", str(int(at * 1000) - 11_000)]]
+                 ["SENT", "order", "3", str(int(at * 1000) + 7_500)],
+                 ["SENT", "order", "0", str(int(at * 1000) - 11_000)]]
         dropped = {"connections": [{"cid": 7, "stop": "2026-12-26T10:00:07Z", "reason": "Stale Connection"}]}
         for with_it, took_over, judged in ((False, 3, "12"), (True, 3, "123"), (False, 9, "123")):
             windows = []
@@ -500,6 +570,24 @@ class AFrozenHoldersShareEnds(unittest.TestCase):
             self.assertEqual(reads[0] == 1, figure != "-")
             if not wanted:
                 self.assertIn(f"order 7: refused {figure}, so wanted 0, read 1 of its entry", s.said[0][1])
+
+    def test_a_freeze_no_order_met_shows_nothing(self):
+        for ending, wanted in (("unknown -", True), ("recorded ORD-7", False),
+                               ("unknown UNAVAILABLE:retry-after=1", False)):
+            ended = [f"ENDED order 7 {ending}"]
+            h = types.SimpleNamespace(
+                out=lambda *_, **__: "{}", driver_pod=lambda _: "drive-oms-0",
+                driver_lines=lambda path, ended=ended: [line.split() for line in (
+                    ["SENT order 7 100500"] if path == "/tmp/sent" else ended)],
+                kubectl=lambda *_, ended=ended: ended.append("ENDED order 7 recorded ORD-7"),
+                happens=lambda ready, seconds, every: any(ready() for _ in range(3)))
+            s, asked = Checks(), types.SimpleNamespace(held=[], began_at=100.0, frozen_at=100.0, woken_at=114.0)
+            rows = {"price": Counter(), "order": Counter({"ORD-7": 1}), "entry": Counter({"drive-7": 1})}
+            with mock.patch.object(one, "held_now", lambda h, held=rows: held), \
+                    mock.patch.object(frozen.time, "sleep"), \
+                    mock.patch.object(one, "promise_faults", lambda *_: []):
+                frozen.after(s, h, asked, "bor-0", 103.0)
+            self.assertEqual([ok for ok, _ in s.said[-2:]], [True, wanted], s.said)
 
     def test_the_lakes_overload_promises_nothing_of_a_price(self):
         """write_ahead.rs, `unaccounted`: its row may be recorded yet."""

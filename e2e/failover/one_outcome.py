@@ -69,17 +69,40 @@ def at_home(reads):
                    if line.endswith("|home"))
 
 
+def copies(reads):
+    """Each key's rows, over every database's read of a `<key>|<the row's own
+    identity>|home` or `...|left` a line: the identities at home and left."""
+    found = {}
+    for said in reads:
+        for line in said.splitlines():
+            if line.count("|") >= 2:
+                key, identity, where = line.rsplit("|", 2)
+                found.setdefault(key, {"home": [], "left": []})[where].append(identity)
+    return found
+
+
+def copies_of(held, kind, ident):
+    """A write's own of `copies`: its price's row, or its order's entry."""
+    table, key = ("price", ident) if kind == "price" else ("entry", KEY.format(ident))
+    return held.get("copies", {}).get(table, {}).get(key, {"home": [], "left": []})
+
+
 def outcome_faults(sent, answers, held, kinds=("price", "order")):
     """The faults of a window's writes: each ends once, recorded or refused;
     a recorded one has one row (an order one entry too), a refused one none.
-    `held` is at_home's count by table: `price`, `order`, `entry`; `kinds`
-    those the window is of, each sent in it."""
+    `held` is held_now's; `kinds` those the window is of, each sent in it. A
+    copy a move left is the row at home as it was copied: one that is not
+    was recorded where the source no longer owned it."""
     faults = []
     for kind in kinds:
         if not any(k == kind for k, _ in sent):
             faults.append(f"no {kind} was sent in it: wanted one or more, read 0")
     for kind, ident in sorted(sent):
-        said = answers.get((kind, ident), [])
+        said, kept = answers.get((kind, ident), []), copies_of(held, kind, ident)
+        strays = [identity for identity in kept["left"] if identity not in kept["home"]]
+        if strays:
+            faults.append(f"{kind} {ident}: wanted what a move left to be what is at home, "
+                          f"{' '.join(kept['home']) or 'none'}; read {' '.join(strays)} left")
         if len(said) != 1:
             faults.append(f"{kind} {ident}: wanted one ending, read {len(said)}")
             continue
@@ -119,6 +142,7 @@ def promise_faults(promises, held):
     faults = []
     for (kind, ident), said in sorted(promises.items()):
         what, n = ("row", held["price"][ident]) if kind == "price" else ("entry", held["entry"][KEY.format(ident)])
+        n += len(copies_of(held, kind, ident)["left"])
         if n:
             faults.append(f"{kind} {ident}: refused {said}, so wanted 0, read {n} of its {what}")
     return faults
@@ -135,11 +159,17 @@ def counted(sent, answers, kinds=("price", "order")):
 
 
 def held_now(h):
-    """The rows at home of each table a write leaves, in every database."""
+    """The rows at home of each table a write leaves, in every database, by
+    count; and `copies`, of the two a move copies as they are: a price by its
+    sequence and version, an order's entry by its ID and sequence."""
     def read(store, sql):
-        return at_home([h.read_kept(store, d, sql) for d, _ in h.store_databases(store)])
-    return {"price": read("lake", h.KEPT_SQL["price"][1]), "order": read("book", h.KEPT_SQL["order"][1]),
-            "entry": read("book", h.kept_book_sql("book_entry", "idempotency_key"))}
+        return [h.read_kept(store, d, sql) for d, _ in h.store_databases(store)]
+    each = {"price": copies(read("lake", h.kept_price_sql("row_key || '|' || r.sequence || ':' || r.version"))),
+            "entry": copies(read("book", h.kept_book_sql(
+                "book_entry", "idempotency_key || '|' || r.entry_id || ':' || r.first_sequence")))}
+    return {**{table: Counter({key: len(kept["home"]) for key, kept in rows.items() if kept["home"]})
+               for table, rows in each.items()},
+            "order": at_home(read("book", h.KEPT_SQL["order"][1])), "copies": each}
 
 
 def window(s, h, what, began_ms, until_ms):

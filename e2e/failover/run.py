@@ -2368,15 +2368,20 @@ def kept_book_sql(table, key):
     return " ".join(said.split()).replace("{table}", table).replace("{key}", key)
 
 
+def kept_price_sql(key):
+    """The driver's prices of one database, each named by `key`. A row's
+    range: its `partition`, or its dataset's whole range where it names none
+    (kept before 3d)."""
+    return (f"select r.{key} || '|' || case when exists (select 1 from lake_partition p "
+            "where p.dataset = coalesce(nullif(r.partition, ''), r.dataset) and p.state = 'let-go') "
+            "then 'left' else 'home' end from lake_row r "
+            "where r.dataset in ('drive-data:drive', 'drive-data:unsplit')")
+
+
 KEPT_SQL = {
     "order": ("book", kept_book_sql("book_order", "order_id")),
     "placement": ("book", kept_book_sql("book_placement", "placement_id")),
-    # A row's range: its `partition`, or its dataset's whole range where
-    # it names none (kept before 3d).
-    "price": ("lake", "select r.row_key || '|' || case when exists (select 1 from lake_partition p "
-                      "where p.dataset = coalesce(nullif(r.partition, ''), r.dataset) and p.state = 'let-go') "
-                      "then 'left' else 'home' end from lake_row r "
-                      "where r.dataset in ('drive-data:drive', 'drive-data:unsplit')"),
+    "price": ("lake", kept_price_sql("row_key")),
 }
 KEPT_KINDS = {"book": ("order", "placement"), "lake": ("price",)}
 

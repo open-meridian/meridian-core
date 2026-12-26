@@ -40,18 +40,24 @@ PING_INTERVAL_S, PING_MAX = 2, 2
 PING_BOUND_S = PING_INTERVAL_S * (2 + PING_MAX)
 # An owner's subscription: the internal or routed subject's last token.
 OWNER = re.compile(r"\.g\d+$")
+# A request's subject of any form the contract has (crates/bus/src/bus_tables.rs,
+# `owner_form`): its owner's, its readers' or any member's. What a connection
+# makes anew ends in none of them: an inbox, an event's, a member's own.
+REQUEST = re.compile(r"\.(g\d+|r\d+|any)$")
+# The broker's reason for a client that answered no ping.
+STALE = "Stale Connection"
 OPEN = "/connz?subs=detail&limit=4096"
 # The driver's instance that sends each kind of write (run.py's DRIVERS).
 DRIVES = {"price": "drive-data", "order": "drive-oms"}
 
 
-def owner_connections(said, ip):
+def owner_connections(said, ip, form=OWNER):
     """The connections from `ip` in a /connz answer that hold an owner's
-    subscription: (its id, those subjects)."""
+    subscription, or one of `form`: (its id, those subjects)."""
     found = []
     for connection in said.get("connections") or []:
         subjects = sorted(sub.get("subject", "") for sub in connection.get("subscriptions_list_detail") or []
-                          if OWNER.search(sub.get("subject", "")))
+                          if form.search(sub.get("subject", "")))
         if connection.get("ip") == ip and subjects:
             found.append((connection["cid"], subjects))
     return found
@@ -80,9 +86,11 @@ def drop_faults(said, frozen_at):
         return [f"wanted the broker's record of the connection, read {len(found)}"], None
     if not found[0].get("stop"):
         return ["wanted the connection dropped, read it open"], None
-    after = seconds(found[0]["stop"]) - frozen_at
+    after, reason = seconds(found[0]["stop"]) - frozen_at, found[0].get("reason")
+    if after < 0 or reason != STALE:
+        return [f"wanted it dropped after the freeze as a {STALE}, read {reason} and read {after:.1f} s"], None
     if after > PING_BOUND_S:
-        return [f"wanted it dropped inside {PING_BOUND_S} s, read {after:.1f} s ({found[0].get('reason')})"], after
+        return [f"wanted it dropped inside {PING_BOUND_S} s, read {after:.1f} s ({reason})"], after
     return [], after
 
 
@@ -132,7 +140,10 @@ def after(s, h, asked, writer, took_over_at):
     said = [f"{seconds(end['finishedAt']) - asked.woken_at:.0f} s after it woke, exit {end.get('exitCode')}"
             for end in ends if end.get("finishedAt") and seconds(end["finishedAt"]) >= int(asked.woken_at)]
     s.check(bool(said), f"node-freeze: the frozen writer's own end, once awake ({'; '.join(said) or 'none seen'})")
-    orders_settled(s, h, int((asked.began_at - one.CALL_S) * 1000), int(max(took_over_at, dropped_at) * 1000))
+    unanswered = orders_settled(s, h, int((asked.began_at - one.CALL_S) * 1000),
+                                int(max(took_over_at, dropped_at) * 1000))
+    s.check(bool(unanswered), f"node-freeze: an order sent to the frozen writer's group ended not known, refused by "
+            f"no one, and was settled by its re-send ({unanswered} read, wanted 1 or more)")
 
 
 def dropped_in_time(s, h, asked):
@@ -158,9 +169,10 @@ def dropped_in_time(s, h, asked):
 
 
 def orders_settled(s, h, began_ms, until_ms):
-    """The orders sent to a frozen writer's group, each ended once."""
-    writes_settled(s, h, began_ms, until_ms, ("order",),
-                   "node-freeze: every order sent while the writer was frozen")
+    """The orders sent to a frozen writer's group, each ended once; how many
+    were not known, with no figure, before any was sent again."""
+    return writes_settled(s, h, began_ms, until_ms, ("order",),
+                          "node-freeze: every order sent while the writer was frozen")
 
 
 def writes_settled(s, h, began_ms, until_ms, kinds, what):
@@ -198,3 +210,4 @@ def writes_settled(s, h, began_ms, until_ms, kinds, what):
             f"are those acknowledged, none twice ({one.counted(sent, first, kinds=kinds)} before any was sent again, "
             f"{len(promises)} of them refused with a retry-after figure, so read to hold nothing first"
             f"{'; ' + str(len(faults)) + ' at fault: ' + '; '.join(faults[:5]) if faults else ''})")
+    return sum(1 for key in sent if first.get(key, [])[:1] == [(one.UNKNOWN, "-")])
