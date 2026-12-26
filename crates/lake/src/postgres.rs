@@ -7036,6 +7036,16 @@ impl PostgresStore {
             .collect())
     }
 
+    /// The alias this database keeps of each of `replaced`, as
+    /// [`Self::alias_rows`] answers it.
+    pub(crate) fn alias_rows_of(&self, replaced: &[&str]) -> Result<Vec<(String, String, i64)>> {
+        let sql = "SELECT replaced, stays, heard_at_ns FROM lake_alias WHERE replaced = ANY($1)";
+        let rows = self.conn()?.query(sql, &[&replaced]);
+        let rows = rows.map_err(unavailable)?;
+        let alias = |row: &postgres::Row| (row.get(0), row.get(1), row.get(2));
+        Ok(rows.iter().map(alias).collect())
+    }
+
     /// Aliases database 0 kept, copied here where missing: answers how many
     /// were missing. Idempotent; logs nothing, as database 0 logged each.
     pub fn copy_aliases(&self, aliases: &[(String, String, i64)]) -> Result<u64> {

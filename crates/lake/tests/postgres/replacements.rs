@@ -213,3 +213,23 @@ fn a_page_missed_is_kept_beside_a_silent_database_in_one_wait() {
         assert_eq!(kept(1), at_home);
     });
 }
+
+/// A replacement heard again by another record, one database without the
+/// first: `ON CONFLICT DO NOTHING` would keep there what was heard for good.
+#[test]
+fn one_heard_by_another_record_is_copied_as_database_0_holds_it() {
+    let urls = two_databases();
+    spread(&urls, 1).adopt().unwrap();
+    let zero = spread(&urls, 0);
+    zero.adopt().unwrap();
+    let old = unique("LCL-OLD");
+    zero.database(0)
+        .keep_alias(&old, "INS-FIRST", 1_000)
+        .unwrap();
+    let kept = |database| zero.database(database).alias_rows().unwrap();
+    assert_eq!(kept(1), []);
+    zero.keep_alias(&old, "INS-SECOND", 2_000).unwrap();
+    let first = [(old, "INS-FIRST".to_string(), 1_000)];
+    assert_eq!(kept(0), first);
+    assert_eq!(kept(1), first, "as database 0 holds it, not as heard");
+}
