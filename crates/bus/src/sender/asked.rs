@@ -11,6 +11,68 @@ thread_local! {
     static HANDED_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Who asked the request being answered on this thread.
     static VERIFIED: RefCell<Verified> = const { RefCell::new(Verified::Here) };
+    /// How a refusal its handler makes of its sender is counted.
+    static COUNTED: RefCell<Counted> = const { RefCell::new(Counted { bound: false, clock: None }) };
+}
+
+/// How the member that took a request counts a refusal of its sender
+/// ([`super::count`]): whether its connection names a credential, and the
+/// bus's clock, where it was given one.
+#[derive(Clone, Default)]
+pub(crate) struct Counted {
+    pub(crate) bound: bool,
+    pub(crate) clock: Option<std::sync::Arc<dyn meridian_clock::Clock>>,
+}
+
+impl Counted {
+    pub(crate) fn of(
+        bound: bool,
+        clock: Option<&std::sync::Arc<dyn meridian_clock::Clock>>,
+    ) -> Counted {
+        Counted {
+            bound,
+            clock: clock.cloned(),
+        }
+    }
+}
+
+/// [`within`], for a request a broker delivered: what its handler refuses of
+/// its sender is counted as `counted` says.
+pub(crate) fn answered_for<R>(asked: Verified, counted: Counted, answer: impl FnOnce() -> R) -> R {
+    // One request to a blocking thread's turn, and the next sets its own.
+    COUNTED.with(|held| *held.borrow_mut() = counted);
+    let answered = within(asked, answer);
+    COUNTED.with(|held| *held.borrow_mut() = Counted::default());
+    answered
+}
+
+/// Count this thread's request as refused for `why`, its sender `named`.
+pub(super) fn count_here(why: super::Dropped, named: &str, topic: &str) {
+    let counted = COUNTED.with(|held| held.borrow().clone());
+    let now = counted.clock.map(|clock| clock.now_ns());
+    super::count_of(why, named, topic, now, counted.bound);
+}
+
+/// The instance the request this thread answers is held to, given to
+/// `held`: its verified sender, or, where that is this process or a lake
+/// member handing it on, its envelope's publisher, as [`asked_by`] reads it;
+/// the empty name is nobody's. None for a component's, which may name
+/// another. And whether a broker delivered it.
+pub(super) fn held_to<R>(
+    meta: Option<&crate::MessageMeta>,
+    held: impl FnOnce(Option<&str>, bool) -> R,
+) -> R {
+    let published = || {
+        let name = meta.map_or("", |meta| meta.publisher_instance_id.as_str());
+        (super::class_of(name) == Class::Plugin).then_some(name)
+    };
+    VERIFIED.with(|verified| match &*verified.borrow() {
+        Verified::Here => held(published(), false),
+        Verified::Sender(_) if HANDED_HERE.get() => held(published(), true),
+        Verified::Sender(sender) if sender.class == Class::Component => held(None, true),
+        Verified::Sender(sender) => held(Some(&sender.name), true),
+        Verified::Unnamed => held(Some(""), true),
+    })
 }
 
 /// Run `answer` with `asked` as the request's verified sender, given back as

@@ -116,6 +116,7 @@ impl Table<'_> {
 
     fn placed(&mut self, order_id: &str, kind: PlacementType) -> String {
         let request = CreatePlacementRequest {
+            ems_instance_id: self.members[1].sender.clone(),
             order_id: order_id.into(),
             connectivity_instance_id: self.members[1].sender.clone(),
             quantity: d("1"),

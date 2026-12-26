@@ -430,7 +430,10 @@ async fn a_signals_assessment_is_its_own_record_raising_the_rows_effective_state
     let stranger = assess(
         &h,
         "reporting-2",
-        vec![assessment("BTC:2026-10-07", 1, QualityState::Invalid)],
+        vec![QualityAssessment {
+            assessed_by_instance_id: "reporting-2".into(),
+            ..assessment("BTC:2026-10-07", 1, QualityState::Invalid)
+        }],
     )
     .unwrap_err();
     assert_eq!(fields_of(&stranger), vec!["assessments[0].row_key"]);
@@ -558,4 +561,43 @@ async fn a_republish_whose_only_change_is_its_quality_state_is_a_restatement() {
     .unwrap();
     assert_eq!(tally(flagged), (0, 1, 0));
     assert_eq!(quality_counts(&h), (0, 1, 0));
+}
+
+/// M5 3.4, step 6: an assessment is its sender's own, and one naming
+/// another plugin is refused, its batch recorded in no part.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_assessment_naming_another_plugin_is_refused_and_none_of_its_batch_kept() {
+    let h = with_signal();
+    record(
+        &h,
+        "coinbase-1",
+        vec![close(
+            "coinbase-1",
+            "BTC:2026-10-07",
+            BTC,
+            "2026-10-07",
+            "1",
+        )],
+        "",
+    )
+    .unwrap();
+    let mine = assessment("BTC:2026-10-07", 1, QualityState::Suspicious);
+    for named in ["signal-9", ""] {
+        let forged = QualityAssessment {
+            assessed_by_instance_id: named.into(),
+            ..mine.clone()
+        };
+        let refused = assess(&h, SIGNAL, vec![mine.clone(), forged]).unwrap_err();
+        assert_eq!(
+            meridian_bus::read_refusal(&refused).map(|(reason, _)| reason),
+            Some(meridian_pb::v1::RefusalReason::SenderMismatch as i32),
+            "{refused}"
+        );
+        assert_eq!(
+            meridian_bus::refusal_fields(&refused),
+            ["assessments[1].assessed_by_instance_id"]
+        );
+    }
+    let kept = tokio::task::block_in_place(|| h.store.assessments().unwrap());
+    assert!(kept.is_empty(), "{kept:?}");
 }

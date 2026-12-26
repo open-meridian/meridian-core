@@ -1283,6 +1283,7 @@ impl NatsBackend {
                     .and_then(|said| said.to_string().parse::<u64>().ok())
                     .map(|ms| std::time::Instant::now() + Duration::from_millis(ms));
 
+                let counted = crate::sender::Counted::of(bound, clock.get());
                 let handler = Arc::clone(&handler);
                 let client = client.clone();
                 let topic = subject.clone();
@@ -1373,7 +1374,7 @@ impl NatsBackend {
                         }
                     }
                     let (answered, shed) = crate::router::admitted(
-                        &topic, asked, handler, deadline, asked_by,
+                        &topic, asked, handler, deadline, asked_by, counted,
                     )
                     .await;
 

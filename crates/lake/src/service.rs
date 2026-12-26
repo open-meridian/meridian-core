@@ -33,6 +33,7 @@ pub use meridian_bus::owners::{
     is_record_write, INTERNAL_RECORD, RECORD_LIVENESS, RECORD_QUALITY_ASSESSMENTS, SPLIT_PARTITION,
     TAKE_SHARD,
 };
+use meridian_bus::sender::{stamped, Field};
 use meridian_bus::{refusal_with_status, Bus, Envelope, RefusalStatus, ASK_AGAIN_NS};
 pub use meridian_bus::{REDELIVER_STANDING_NS, SWEEP_EVERY};
 use meridian_domain::date::Date;
@@ -1990,13 +1991,11 @@ impl Lake {
             let data_type = row.data_type();
             let meta = row.meta().clone();
             let source = meta.source.clone().unwrap_or_default();
-            if source.instance_id != instance {
-                return Err(meridian_bus::refusal_naming(
-                    meridian_pb::v1::RefusalReason::SenderMismatch as i32,
-                    &[format!("{at}.meta.source.instance_id")],
-                    format!("{at}.meta.source.instance_id is not the instance recording it"),
-                ));
-            }
+            stamped(
+                envelope.meta.as_ref(),
+                || format!("{at}.meta.source.instance_id"),
+                Field::Instance(&source.instance_id),
+            )?;
             if !(1..=128).contains(&meta.row_key.chars().count()) {
                 return Err(format!("{at}.meta.row_key is 1 to 128 characters"));
             }
@@ -6326,13 +6325,11 @@ impl Lake {
                  a sidecar takes its own instance's shards alone",
             ));
         }
-        if request.instance.is_empty() || request.instance != meta.publisher_instance_id {
-            return Err(meridian_bus::refusal_naming(
-                meridian_pb::v1::RefusalReason::SenderMismatch as i32,
-                &["instance".to_string()],
-                "instance: a sidecar takes its own instance's shards alone",
-            ));
-        }
+        stamped(
+            Some(&meta),
+            || "instance".to_string(),
+            Field::Instance(&request.instance),
+        )?;
         if request.holder.is_empty() {
             return Err(refusal_with_status(
                 RefusalStatus::InvalidArgument,
@@ -6369,7 +6366,8 @@ impl Lake {
             admit: self.stream_place()?,
         };
         let took = meridian_domain::v1::ShardTookOver {
-            instance: request.instance,
+            // The sender's, whoever it is: a component takes no other's.
+            instance: meta.publisher_instance_id,
             shard: request.shard,
             epoch: 0,
             holder: request.holder,
@@ -6845,6 +6843,13 @@ impl Lake {
                 ),
             ));
         }
+        for (i, assessment) in request.assessments.iter().enumerate() {
+            stamped(
+                envelope.meta.as_ref(),
+                || format!("assessments[{i}].assessed_by_instance_id"),
+                Field::Instance(&assessment.assessed_by_instance_id),
+            )?;
+        }
         let reader = assessor_of(envelope);
         let config = self.config();
         let instance = publisher(envelope);
@@ -6960,12 +6965,8 @@ impl Lake {
                     version: assessment.version,
                     state: assessment.state,
                     reasons: assessment.reasons.clone(),
-                    // Stamped by the sidecar; the publisher where it is not.
-                    by_instance: if assessment.assessed_by_instance_id.is_empty() {
-                        instance.clone()
-                    } else {
-                        assessment.assessed_by_instance_id.clone()
-                    },
+                    // Its sender's, as its own field was held to say.
+                    by_instance: instance.clone(),
                     at_ns: now,
                 });
             }

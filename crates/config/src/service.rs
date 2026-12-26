@@ -64,6 +64,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
+use meridian_bus::sender::{stamped, Field};
 use meridian_bus::{Bus, Envelope};
 use meridian_domain::setting_table;
 use meridian_domain::v1::{
@@ -2586,16 +2587,11 @@ pub fn serve_with(
                     words,
                 )
             })?;
-            if publisher(envelope) != request.plugin_instance_id {
-                return Err(meridian_bus::refusal_naming(
-                    meridian_pb::v1::RefusalReason::SenderMismatch as i32,
-                    &["plugin_instance_id".to_string()],
-                    format!(
-                        "a plugin links only its own external accounts, and this names {}",
-                        request.plugin_instance_id
-                    ),
-                ));
-            }
+            stamped(
+                envelope.meta.as_ref(),
+                || "plugin_instance_id".to_string(),
+                Field::Instance(&request.plugin_instance_id),
+            )?;
             let before = cx.snapshot()?;
             // INTERIM(v32): replaced by v32.8's conductor check, with
             // delegation (the second review of v31a-core-2, finding 7).
@@ -3141,6 +3137,11 @@ pub fn serve_with(
             "meridian.v1.VenueAccountMap",
         ),
         |cx, request: meridian_domain::v1::MapVenueAccountRequest, envelope| {
+            stamped(
+                envelope.meta.as_ref(),
+                || "ems_instance_id".to_string(),
+                Field::Instance(&request.ems_instance_id),
+            )?;
             let ems = publisher(envelope);
             let before = cx.snapshot()?;
             let author = author(envelope);

@@ -59,13 +59,9 @@ v32	crates/changes/src/owner_map.rs	a row whose writer group is at or past its s
 v32	crates/changes/src/owning.rs	the map position and the shape number are left unsaid (0) in an ownership refusal's facts: a position is good only beside the generation it was read in, which the facts have no field for, and no read of one item answers either, until the contract gives the facts that generation (M5 5.1, 5.3)
 v32	crates/changes/src/serving.rs	this Job write waits unbounded on a strict quorum with both standbys down
 v32	crates/conductor-bin/src/main.rs	the owner map's tail (meridian_config::owner_map::spawn_tail) is not started until bundle 32.1 carries its scoped subject; an asker reads the map on a timer
-v32	crates/conductor-bin/src/parity.rs	AnswerPriceBatchRequest.pricing_instance_id, security gap to v32.3
-v32	crates/conductor-bin/src/parity.rs	CreatePlacementRequest.ems_instance_id, security gap to v32.3
-v32	crates/conductor-bin/src/parity.rs	MissingInstrumentDetectedEvent.publisher_instance_id, security gap to v32.3
-v32	crates/conductor-bin/src/parity.rs	MissingVenueDetectedEvent.publisher_instance_id, security gap to v32.3
-v32	crates/conductor-bin/src/parity.rs	QualityAssessment.assessed_by_instance_id, security gap to v32.3
+v32	crates/conductor-bin/src/parity.rs	MissingInstrumentDetectedEvent.publisher_instance_id, security gap to the events' stage of v32.3
+v32	crates/conductor-bin/src/parity.rs	MissingVenueDetectedEvent.publisher_instance_id, security gap to the events' stage of v32.3
 v32	crates/conductor-bin/src/parity.rs	RecordRestoreResumed is the control group's, a closure the book gains at v32 item 11 (restore)
-v32	crates/conductor-bin/src/parity.rs	ReportEventGroupRequest.publisher_instance_id, security gap to v32.3
 v32	crates/conductor-bin/src/parity.rs	the kept-state requests route by the sender instance, a closure the lake gains at v32 item 7 (kept state)
 v32	crates/config/src/service.rs	replaced by v32.8's conductor check, with
 v32	crates/config/src/service.rs	v32.8's conductor check, with delegation, replaces it.

@@ -2332,6 +2332,7 @@ async fn a_query_reads_one_kind_within_bounds_and_says_where_it_was_cut() {
         tokio::task::block_in_place(|| h.lake.query_lake(request, &envelope(instance, plugin, "")))
     };
     let request = meridian_domain::v1::QueryLakeRequest {
+        instance_id: "reporting-1".into(),
         kind: "prices".into(),
         subjects: vec![SubjectRef {
             entity_id: BTC.into(),
@@ -2365,7 +2366,15 @@ async fn a_query_reads_one_kind_within_bounds_and_says_where_it_was_cut() {
     assert_eq!(whole.prices.len(), 3);
     assert!(!whole.truncated);
     // Not entitled: unanswered for the dataset, with its reason.
-    let stranger = asked("reporting-2", true, request.clone()).unwrap();
+    let stranger = asked(
+        "reporting-2",
+        true,
+        meridian_domain::v1::QueryLakeRequest {
+            instance_id: "reporting-2".into(),
+            ..request.clone()
+        },
+    )
+    .unwrap();
     assert!(stranger.prices.is_empty());
     assert!(stranger
         .unanswered
@@ -2396,7 +2405,11 @@ async fn a_query_reads_one_kind_within_bounds_and_says_where_it_was_cut() {
     })
     .contains("fields[0]"));
     // The dashboard's tool names the instance; a plugin asks as itself.
-    assert!(asked("dashboard-1", false, request.clone())
+    let unsaid = meridian_domain::v1::QueryLakeRequest {
+        instance_id: String::new(),
+        ..request.clone()
+    };
+    assert!(asked("dashboard-1", false, unsaid)
         .unwrap_err()
         .contains("instance_id"));
     let for_person = asked(
@@ -2434,6 +2447,7 @@ async fn a_query_asks_no_source_and_never_says_it_asked() {
         let answer = tokio::task::block_in_place(|| {
             h.lake.query_lake(
                 meridian_domain::v1::QueryLakeRequest {
+                    instance_id: "reporting-1".into(),
                     kind: "prices".into(),
                     subjects: vec![SubjectRef {
                         entity_id: AAPL.into(),
@@ -2521,7 +2535,7 @@ async fn a_row_another_instance_s_source_names_is_a_sender_mismatch() {
     )
     .unwrap_err();
     assert!(
-        refused.contains("not the instance recording it"),
+        refused.contains("not the instance whose credential sent this request"),
         "{refused}"
     );
     assert_eq!(

@@ -18,6 +18,7 @@ use meridian_analytics_engine::compile;
 use meridian_analytics_engine::definitions;
 use meridian_analytics_engine::graph::{self, Executor};
 use meridian_analytics_engine::pricing;
+use meridian_bus::sender::{stamped, Field};
 use meridian_bus::{refusal_with_status, Bus, RefusalStatus, Stamp};
 use meridian_clock::Clock;
 use meridian_domain::exact::Exact;
@@ -1030,6 +1031,13 @@ impl Coordinator {
         reply: AnswerPriceBatchRequest,
         envelope: &Envelope,
     ) -> Result<AnswerPriceBatchReply, String> {
+        stamped(
+            envelope.meta.as_ref(),
+            || "pricing_instance_id".to_string(),
+            Field::Instance(&reply.pricing_instance_id),
+        )?;
+        // Its sender's, as its own field was held to say; a component's
+        // names whose it answers.
         let (sender, _) = client_of(envelope);
         let answering = if reply.pricing_instance_id.is_empty() {
             sender

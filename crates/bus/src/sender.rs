@@ -26,12 +26,14 @@
 //!    unset by a plugin, and by every component but the one each is believed
 //!    from: a request setting one is refused `PERMISSION_DENIED`,
 //!    CORE_ONLY_FIELD, naming each by its path in the envelope.
+//! 6. **A field a sidecar stamps with its instance**, inside the request's
+//!    own message, names the sender: held by [`stamped`], which each store
+//!    calls once it has decoded the message.
 //! 7. **The verified sender** (name and class) is given to the handler
 //!    through one accessor, [`verified`]. A request that did not come by the
 //!    broker came from this process, and is its own component's.
 //!
-//! Step 6 (stamped fields), and step 5 of a request's own body, are the
-//! stores', after this.
+//! Step 5 of a request's own body is the stores', after this.
 //!
 //! **Never silent** (3.4's event list): every drop is counted by its reason
 //! and its sender, logged at most once a minute per (sender, reason), and
@@ -49,9 +51,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 mod asked;
+mod stamped;
 
-pub(crate) use asked::handed_here;
 pub use asked::{account_scope, asked_by, sent_by, verified, within};
+pub(crate) use asked::{answered_for, handed_here, Counted};
+pub use stamped::{stamped, Field};
 
 /// The deployment's own components, as the contract names them.
 pub use crate::bus_tables::COMPONENTS;
@@ -538,6 +542,11 @@ pub fn count(why: Dropped, delivered: &str, topic: &str, now_ns: Option<i64>, bo
             .filter(|segment| crate::routing::is_sender(segment))
             .unwrap_or("")
     };
+    count_of(why, named, topic, now_ns, bound)
+}
+
+/// [`count`], of the sender `named`, the empty name where there is none.
+fn count_of(why: Dropped, named: &str, topic: &str, now_ns: Option<i64>, bound: bool) -> bool {
     let (n, logged) = {
         let mut held = BY_SENDER
             .lock()
@@ -574,7 +583,7 @@ pub fn count(why: Dropped, delivered: &str, topic: &str, now_ns: Option<i64>, bo
             reason = why.reason(),
             dropped_from_sender = n,
             dropped = dropped(why),
-            "the sender check refused a request before its handler ran (M5 3.4)"
+            "the sender check refused a request (M5 3.4)"
         );
     }
     logged

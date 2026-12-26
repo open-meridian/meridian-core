@@ -7,6 +7,7 @@ use super::*;
 
 fn placement(order_id: &str, kind: PlacementType) -> CreatePlacementRequest {
     CreatePlacementRequest {
+        ems_instance_id: ME.into(),
         order_id: order_id.into(),
         connectivity_instance_id: ME.into(),
         venue_account_code: "SNAP-ACCT-9F2".into(),
@@ -134,6 +135,7 @@ async fn a_manual_placement_names_no_connection_and_keeps_its_trade_details() {
     let w = wired();
     let order = released(&w, "10").await;
     let by_phone = CreatePlacementRequest {
+        ems_instance_id: ME.into(),
         order_id: order.order_id.clone(),
         quantity: d("10"),
         limit_price: usd("227.50"),

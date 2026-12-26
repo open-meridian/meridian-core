@@ -19,6 +19,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use meridian_bus::sender::{stamped, Field};
 use meridian_bus::{Bus, Envelope};
 use meridian_domain::v1::{
     unplaced_fact, AcceptExecutionReply, AcceptExecutionRequest, AcknowledgeOrderConditionRequest,
@@ -798,6 +799,11 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
         bus.serve(CREATE_PLACEMENT, move |envelope| {
             let request: CreatePlacementRequest =
                 decode(&envelope, "meridian.v1.CreatePlacementRequest")?;
+            stamped(
+                envelope.meta.as_ref(),
+                || "ems_instance_id".to_string(),
+                Field::Instance(&request.ems_instance_id),
+            )?;
             crate::cash::ensure_blocking(
                 &bus2,
                 &store,

@@ -208,7 +208,8 @@ fn handed_on(handlers: Arc<RwLock<HashMap<String, Handler>>>, writes: Serves) ->
 /// with its retry-after, where it waited its while (section 10a).
 ///
 /// `asker` is who asked it, as the sender check read its subject (M5 3.4),
-/// given to its handler through [`crate::sender::verified`].
+/// given to its handler through [`crate::sender::verified`]; a refusal the
+/// handler makes of it is counted as `counted` says.
 ///
 /// Its answer, and whether the shed line cancelled it while it ran (section
 /// 10a's last line).
@@ -218,6 +219,7 @@ pub(crate) async fn admitted(
     handler: Handler,
     deadline: Option<std::time::Instant>,
     asker: crate::sender::Verified,
+    counted: crate::sender::Counted,
 ) -> (
     std::result::Result<HandlerReply, tokio::task::JoinError>,
     bool,
@@ -258,7 +260,7 @@ pub(crate) async fn admitted(
             let reservation = meridian_budget::Handle::clone(&admitted.reservation);
             let answered = tokio::task::spawn_blocking(move || {
                 admitted.within(|| {
-                    crate::sender::within(asker, || {
+                    crate::sender::answered_for(asker, counted, || {
                         crate::read_after::within_deadline(deadline, || handler(envelope))
                     })
                 })
@@ -1354,6 +1356,7 @@ mod expired_tests {
             handler,
             Some(gone),
             crate::sender::Verified::Here,
+            crate::sender::Counted::default(),
         )
         .await
         .0

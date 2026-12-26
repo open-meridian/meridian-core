@@ -359,6 +359,7 @@ async fn place(
         CREATE_PLACEMENT,
         "meridian.v1.CreatePlacementRequest",
         &CreatePlacementRequest {
+            ems_instance_id: ME.into(),
             order_id: order_id.into(),
             connectivity_instance_id: ME.into(),
             venue_account_code: "SNAP-ACCT-9F2".into(),
@@ -720,6 +721,7 @@ async fn a_placement_carries_its_own_change_requests_to_its_connectivity_plugin(
         CREATE_PLACEMENT,
         "meridian.v1.CreatePlacementRequest",
         &CreatePlacementRequest {
+            ems_instance_id: ME.into(),
             order_id: order.order_id.clone(),
             connectivity_instance_id: "fix-1".into(),
             venue_account_code: "SNAP-ACCT-9F2".into(),
@@ -3751,6 +3753,7 @@ async fn a_stale_reference_holds_the_order_typed_or_rides_its_placement() {
         CREATE_PLACEMENT,
         "meridian.v1.CreatePlacementRequest",
         &CreatePlacementRequest {
+            ems_instance_id: ME.into(),
             order_id: order.order_id.clone(),
             connectivity_instance_id: ME.into(),
             venue_account_code: "SNAP-ACCT-9F2".into(),
@@ -4493,4 +4496,37 @@ fn a_plugins_read_with_no_scope_stamped_reads_no_account() {
     let unplaced = crate::store::NO_ACCOUNT;
     assert_eq!(orders("kraken-1", unplaced), Scope::Everything);
     assert_eq!(orders("kraken-1", ""), nothing);
+}
+
+/// M5 3.4, step 6: a placement's `ems` is the instance that sends it, said
+/// by its sidecar; refused before anything is recorded.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_placement_naming_another_ems_is_refused() {
+    let w = wired();
+    let kept = format!("{:?}", w.store.heads().unwrap());
+    for named in ["oems-2", ""] {
+        let refused = send_from(
+            &w.bus,
+            CREATE_PLACEMENT,
+            "meridian.v1.CreatePlacementRequest",
+            &CreatePlacementRequest {
+                ems_instance_id: named.into(),
+                ..Default::default()
+            },
+            &person(TRADER),
+        )
+        .await
+        .unwrap_err();
+        let at = refused.find("[refusal-reason").expect("a reason");
+        assert_eq!(
+            meridian_bus::read_refusal(&refused[at..]).map(|(reason, _)| reason),
+            Some(meridian_pb::v1::RefusalReason::SenderMismatch as i32),
+            "{refused}"
+        );
+        assert_eq!(
+            meridian_bus::refusal_fields(&refused[at..]),
+            ["ems_instance_id"]
+        );
+    }
+    assert_eq!(format!("{:?}", w.store.heads().unwrap()), kept);
 }

@@ -1570,7 +1570,7 @@ async fn a_link_is_a_deployment_admins_act_on_the_plugins_own_accounts() {
     let other = link_for(&h, link_request("snaptrade-1", &growth.account_id, ""), ADA).await;
     assert!(other
         .unwrap_err()
-        .contains("only its own external accounts"));
+        .contains("plugin_instance_id: not the instance"));
     assert!(records(&h).await.links.is_empty());
 }
 

@@ -161,25 +161,21 @@ async fn a_take_a_writer_group_does_not_confirm_is_refused_and_another_s_shard_i
         .filter(|change| change.kind == crate::store::CONTROL_SHARD_TOOK_OVER)
         .count();
     assert_eq!(recorded, 0, "a take not confirmed was recorded as taken");
-    // Another instance's shard: refused, nothing raised.
-    let other = bus
-        .call(
-            service::TAKE_SHARD,
-            "meridian.v1.TakeShardRequest",
-            TakeShardRequest {
-                instance: "feed-2".into(),
-                shard: 0,
-                holder: "x".into(),
-                ..Default::default()
-            }
-            .encode_to_vec(),
-            None,
-            Some(Duration::from_secs(5)),
-        )
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(other.contains("its own instance's shards"), "{other}");
+    // Another instance's shard, asked by a sidecar: refused, nothing raised.
+    let request = TakeShardRequest {
+        instance: "feed-2".into(),
+        shard: 0,
+        holder: "x".into(),
+        ..Default::default()
+    };
+    let other = tokio::task::block_in_place(|| {
+        lake.take_shard(request, &super::envelope("feed-1", false, ""))
+    })
+    .unwrap_err();
+    assert!(
+        other.contains("not the instance whose credential"),
+        "{other}"
+    );
     assert_eq!(
         sender_mismatch(&other),
         vec!["instance".to_string()],

@@ -176,7 +176,7 @@ async fn map(
             connectivity_instance_id: instance.into(),
             venue_account_code: code.into(),
             account_id: account.into(),
-            ems_instance_id: String::new(),
+            ems_instance_id: ems.into(),
         },
         ADA,
     )
@@ -710,4 +710,28 @@ async fn a_link_made_over_another_conductors_unlink_tells_the_plugins_it_changes
         told.contains("fix-1") && told.contains("ems-1"),
         "the stored link changed, so the connectivity plugin and its ems are told: told {told:?}"
     );
+}
+
+/// M5 3.4, step 6: the map is the sending `ems`'s, and a request naming
+/// another's is refused, never taken as its sender's own.
+#[tokio::test]
+async fn a_venue_account_mapped_for_another_ems_is_refused() {
+    let h = harness();
+    for named in ["ems-2", ""] {
+        let refused = ask::<_, VenueAccountMap>(
+            h.as_instance("ems-1"),
+            MAP_VENUE_ACCOUNT,
+            "meridian.v1.MapVenueAccountRequest",
+            MapVenueAccountRequest {
+                connectivity_instance_id: "fix-1".into(),
+                venue_account_code: "ACCT-7".into(),
+                account_id: "ACC-1".into(),
+                ems_instance_id: named.into(),
+            },
+            ADA,
+        )
+        .await
+        .unwrap_err();
+        assert!(reason(&refused, RefusalReason::SenderMismatch), "{refused}");
+    }
 }

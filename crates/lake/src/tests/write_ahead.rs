@@ -384,7 +384,7 @@ async fn writes_from_the_stream_are_recorded_with_its_position_and_answered_as_t
         .1
         .as_ref()
         .unwrap_err()
-        .contains("not the instance recording it"));
+        .contains("not the instance whose credential sent this request"));
     let third = reply(&answers[2].1);
     assert_eq!((third.recorded, third.restated, third.unchanged), (1, 1, 0));
     assert_eq!(third.watermark.unwrap().partitions[0].sequence, 3);
