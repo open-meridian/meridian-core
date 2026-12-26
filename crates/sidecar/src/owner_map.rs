@@ -2,6 +2,9 @@
 //! instance's roles send a routed request to, asked of the conductor on a
 //! timer for as long as the sidecar serves.
 //!
+//! Each request the sidecar asks is routed by it, and is asked of `any` until
+//! the conductor has answered once.
+//!
 //! What the plugin may see of it changes with the datasets it reads or
 //! writes and with the accounts it reads. An entry it could not see before is
 //! older than the position it holds, so a change is told to the reader,
@@ -10,18 +13,19 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use meridian_bus::routing::{OwnerMap, OwnerMapReader};
+use meridian_bus::routing::{items_of, OwnerMap, OwnerMapReader};
 use meridian_domain::v1::EntitlementsChangedEvent;
 use prost::Message as _;
 
 use crate::lake::ENTITLEMENTS_CHANGED;
 use crate::service::Sidecar;
 
-/// The reader of the map of `sidecar`'s plugin, reading from now on. Inside a
-/// runtime, whose end ends the reading. The sidecar's bus is made for one
-/// serving, and is not held by it: that bus may route by this reader, and
-/// both are let go of once the serving has ended.
-pub fn follow(sidecar: &Arc<Sidecar>) -> Arc<OwnerMapReader> {
+/// The reader of the map of `sidecar`'s plugin, reading from now on, and each
+/// request its bus asks routed by it, once for a bus. Inside a runtime, whose
+/// end ends the reading. The sidecar's bus is made for one serving and routes
+/// by the reader, which doesn't hold it: both are let go of once the serving
+/// has ended.
+pub fn follow(sidecar: &Arc<Sidecar>) -> Result<Arc<OwnerMapReader>, String> {
     let needs: Vec<String> = meridian_grants::role_stores(&sidecar.identity.roles)
         .into_iter()
         .map(String::from)
@@ -32,6 +36,9 @@ pub fn follow(sidecar: &Arc<Sidecar>) -> Arc<OwnerMapReader> {
         map,
         Box::new(move || needs.clone()),
     ));
+    sidecar
+        .bus
+        .route_by(Arc::clone(&kept), Arc::new(items_of))?;
     let reader = Arc::clone(&kept);
     let mut entitled = sidecar.bus.subscribe_every(ENTITLEMENTS_CHANGED);
     let mut configured = sidecar.configuration.changes();
@@ -61,7 +68,7 @@ pub fn follow(sidecar: &Arc<Sidecar>) -> Arc<OwnerMapReader> {
         };
         tokio::join!(reader.follow(), hearing);
     });
-    kept
+    Ok(kept)
 }
 
 /// The datasets `instance` sees owners of: those it is entitled to, and

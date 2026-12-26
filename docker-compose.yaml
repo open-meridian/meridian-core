@@ -658,6 +658,8 @@ services:
       # The reference plugin's, holding no role: its sidecar's own traffic
       # and nothing else.
       MERIDIAN_TEST_BROKER_URL_REFERENCE: nats://reference-1:reference-1-dev-only@nats:4222
+      # An operations plugin's, which may write an account.
+      MERIDIAN_TEST_BROKER_URL_OPERATIONS: nats://operations-test-1:operations-test-1-dev-only@nats:4222
       # A data plugin's, which publishes on the lake's write-ahead subjects of
       # its own instance alone.
       MERIDIAN_TEST_BROKER_URL_DATA: nats://data-test-1:data-test-1-dev-only@nats:4222

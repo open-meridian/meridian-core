@@ -56,7 +56,7 @@ fn since(asked: &Mutex<Vec<u64>>) -> Vec<u64> {
 #[tokio::test(start_paused = true)]
 async fn a_plugins_map_is_read_whole_again_when_what_it_may_see_changes() {
     let (bus, sidecar, asked) = asked_by(&["oms"]);
-    let reader = follow(&sidecar);
+    let reader = follow(&sidecar).unwrap();
     let settle = || tokio::time::sleep(Duration::from_millis(100));
     assert!(reader.map().read_position().is_none());
     tokio::time::sleep(Duration::from_millis(1_100)).await;
@@ -135,7 +135,7 @@ fn a_servings_bus_and_the_reader_it_routes_by_are_gone_once_its_runtime_has_ende
     let serving = tokio::runtime::Runtime::new().unwrap();
     let (bus, reader) = serving.block_on(async {
         let (bus, sidecar, asked) = asked_by(&["oms"]);
-        let reader = follow(&sidecar);
+        let reader = follow(&sidecar).unwrap();
         meridian_clock::within(Duration::from_secs(10), async {
             while reader.map().read_position().is_none() {
                 meridian_clock::wait(Duration::from_millis(20)).await;
@@ -144,8 +144,6 @@ fn a_servings_bus_and_the_reader_it_routes_by_are_gone_once_its_runtime_has_ende
         .await
         .expect("the map was not read");
         assert!(!since(&asked).is_empty());
-        let items = Arc::new(meridian_bus::routing::items_of);
-        bus.route_by(Arc::clone(&reader), items).unwrap();
         (Arc::downgrade(&bus), Arc::downgrade(&reader))
     });
     assert!(reader.upgrade().is_some(), "its task reads on");

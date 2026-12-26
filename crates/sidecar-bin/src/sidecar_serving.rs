@@ -287,8 +287,9 @@ pub async fn serve<L: Leases + 'static>(
     }
 
     // The owners of what its plugin's requests are for (M5 5.1): read on a
-    // timer for as long as this serving runs. No request is routed by it yet.
-    let owners = meridian_sidecar::owner_map::follow(&sidecar);
+    // timer for as long as this serving runs, and each request asked of its
+    // item's owner by it.
+    let owners = meridian_sidecar::owner_map::follow(&sidecar)?;
     // Neither the surface nor the front door is bound before it is held
     // (M5 7.1): a plugin that connects is one whose requests can be routed.
     // A shard is taken by then and its Lease kept: given back, the pod that
