@@ -3128,3 +3128,24 @@ fn a_read_after_naming_a_split_range_is_met_by_its_children() {
     assert_eq!(met["d/8000-bfff"], 8);
     assert_eq!(met["e"], 3, "never split");
 }
+
+/// T3 (M5 3.5): a plugin's read that says no scope applies is its own, held
+/// to its entitlements and to no account, never the core's.
+#[test]
+fn a_plugins_read_with_no_scope_stamped_is_never_the_cores() {
+    use crate::config::Reader;
+    use meridian_bus::sender::{class_of, within, Sender, Verified};
+    let of = |name: &str| {
+        let class = class_of(name);
+        Verified::Sender(Sender {
+            name: name.into(),
+            class,
+        })
+    };
+    let read = |name: &str| {
+        let asked = envelope(name, false, "");
+        within(of(name), || crate::service::reader_of(&asked))
+    };
+    assert_eq!(read("reporting-1"), Reader::Plugin("reporting-1".into()));
+    assert_eq!(read("dashboard-1"), Reader::Core);
+}

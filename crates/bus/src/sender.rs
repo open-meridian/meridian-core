@@ -798,6 +798,21 @@ fn asked_in(release: Option<&str>, component: &str, meta: Option<&crate::Message
     }
 }
 
+/// The accounts the request this thread answers is held to, `meta` its
+/// envelope's; none where it reads every account, as a component asking as
+/// itself does. A plugin's that says no scope applies is held to no account
+/// at all, never to every one (M5 3.5), and so is nobody's.
+pub fn account_scope(meta: Option<&crate::MessageMeta>) -> Option<&[String]> {
+    match meta {
+        Some(meta) if meta.account_scope_applies => Some(&meta.account_scope),
+        _ => match verified() {
+            Verified::Here => None,
+            Verified::Sender(sender) if sender.class == Class::Component => None,
+            Verified::Sender(_) | Verified::Unnamed => Some(&[]),
+        },
+    }
+}
+
 /// Run `answer` as a write handed here by another lake member
 /// ([`crate::Bus::hand_writes_on`]), its verified sender that member's lake.
 pub(crate) fn handed_here<R>(answer: impl FnOnce() -> R) -> R {
@@ -1318,6 +1333,39 @@ mod tests {
         assert!(checked > 0, "the table names a core-only field");
         let unset = ask("custody-test-1", crate::MessageMeta::default());
         assert!(matches!(unset, Admitted::Asked(..)), "set by nobody");
+    }
+
+    /// T3: a plugin's request saying no scope applies is held to no account;
+    /// a component's, to none only where it says so.
+    #[test]
+    fn a_plugins_unset_account_scope_is_no_account_and_never_every_one() {
+        let scope = |asker: &Verified, applies: bool| {
+            let meta = crate::MessageMeta {
+                account_scope: vec!["ACC-1".to_string()],
+                account_scope_applies: applies,
+                ..Default::default()
+            };
+            within(asker.clone(), || {
+                account_scope(Some(&meta)).map(<[String]>::to_vec)
+            })
+        };
+        let of = |name: &str| {
+            Verified::Sender(Sender {
+                name: name.to_string(),
+                class: class_in(name, Some("rel")),
+            })
+        };
+        let said = Some(vec!["ACC-1".to_string()]);
+        for own in [Verified::Here, of("rel-bor"), of("dashboard-1")] {
+            assert_eq!(scope(&own, false), None, "{own:?}");
+            assert_eq!(scope(&own, true), said, "{own:?}");
+        }
+        for other in [of("reporting-1"), of("sample-bor"), Verified::Unnamed] {
+            assert_eq!(scope(&other, false), Some(Vec::new()), "{other:?}");
+            assert_eq!(scope(&other, true), said, "{other:?}");
+            let none = within(other, || account_scope(None).map(<[String]>::to_vec));
+            assert_eq!(none, Some(Vec::new()), "no envelope at all");
+        }
     }
 
     /// Q1: a store asks whether the verified sender is a component, under

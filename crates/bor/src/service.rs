@@ -237,12 +237,21 @@ pub const SWEEP_EVERY: Duration = Duration::from_secs(15 * 60);
 
 /// Whose read a query is (W4.11).
 pub fn scope_of(envelope: &Envelope) -> Scope {
-    match envelope.meta.as_ref() {
-        Some(meta) if meta.account_scope_applies => {
-            Scope::Within(meta.account_scope.iter().cloned().collect())
-        }
-        _ => Scope::Everything,
+    match meridian_bus::sender::account_scope(envelope.meta.as_ref()) {
+        Some(scope) => Scope::Within(scope.iter().cloned().collect()),
+        None => Scope::Everything,
     }
+}
+
+/// Whose read of the orders in `named` a query is: [`scope_of`]'s, but for
+/// the book of no account.
+pub(crate) fn orders_scope_of(envelope: &Envelope, named: &str) -> Scope {
+    let unscoped = |meta: &meridian_bus::MessageMeta| !meta.account_scope_applies;
+    // INTERIM(v32): a sidecar counts its plugin's facts kept unplaced by reading the book of no account with no scope stamped, so there alone a plugin's unscoped read is answered as a component's, every plugin's unplaced facts in it, until the read is given a scope of its own
+    if named == crate::store::NO_ACCOUNT && envelope.meta.as_ref().is_some_and(unscoped) {
+        return Scope::Everything;
+    }
+    scope_of(envelope)
 }
 
 /// What a command knows beside its body, from its envelope.
@@ -868,8 +877,9 @@ fn serve_lifecycle(bus: &Arc<Bus>, store: &Arc<dyn Store>, clock: &Arc<dyn Clock
             let mut ctx = context_of(&envelope, clock.as_ref());
             // The account holding the proposal: among the sender's scope, or
             // every account for a core component.
-            let accounts: Vec<String> = match &ctx.account_scope {
-                Some(scope) => scope.iter().cloned().collect(),
+            let scope = meridian_bus::sender::account_scope(envelope.meta.as_ref());
+            let accounts: Vec<String> = match scope {
+                Some(scope) => scope.to_vec(),
                 None => store.accounts().map_err(|failed| failed.on_the_bus())?,
             };
             let mut holder = None;

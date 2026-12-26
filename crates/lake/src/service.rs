@@ -657,23 +657,36 @@ fn analytics_asked(envelope: &Envelope) -> bool {
 }
 
 pub(crate) fn reader_of(envelope: &Envelope) -> Reader {
-    match envelope.meta.as_ref() {
+    let meta = envelope.meta.as_ref();
+    // A component's own, reading as itself: a plugin's read is a plugin's
+    // whether or not it says a scope applies (M5 3.5).
+    if meridian_bus::sender::account_scope(meta).is_none() {
+        return Reader::Core;
+    }
+    match meta {
         // A job's read (contract v26, W12.2): within the client's
         // entitlements and its role's kinds, never the component's own.
-        Some(meta)
-            if meta.account_scope_applies
-                && analytics_asked(envelope)
-                && !meta.on_behalf_of_instance_id.is_empty() =>
-        {
+        Some(meta) if !meta.on_behalf_of_instance_id.is_empty() && analytics_asked(envelope) => {
             Reader::Plugin(meta.on_behalf_of_instance_id.clone())
         }
         // A sidecar never sets the field, and from anyone else it is
         // ignored: the reader is the publisher.
-        Some(meta) if meta.account_scope_applies => {
-            Reader::Plugin(meta.publisher_instance_id.clone())
-        }
-        _ => Reader::Core,
+        _ => Reader::Plugin(publisher(envelope)),
     }
+}
+
+/// Whose assessments a batch of them is: [`reader_of`]'s, but for one that
+/// says no scope applies.
+fn assessor_of(envelope: &Envelope) -> Reader {
+    // INTERIM(v32): a sidecar sends a plugin's quality assessments with no scope stamped, so they are held to no entitlement: a plugin may assess a row of a dataset it may not read, until it is ruled whether one entitled to none may still assess its own
+    if envelope
+        .meta
+        .as_ref()
+        .is_some_and(|meta| !meta.account_scope_applies)
+    {
+        return Reader::Core;
+    }
+    reader_of(envelope)
 }
 
 /// The rows of one recorded batch that a later row of the same batch
@@ -3798,8 +3811,8 @@ impl Lake {
         if request.account_id.is_empty() {
             return Err(invalid("account_id", "a read names one account"));
         }
-        if let Some(meta) = envelope.meta.as_ref() {
-            if meta.account_scope_applies && !meta.account_scope.contains(&request.account_id) {
+        if let Some(scope) = meridian_bus::sender::account_scope(envelope.meta.as_ref()) {
+            if !scope.contains(&request.account_id) {
                 return Err(meridian_bus::refusal_with_status(
                     meridian_bus::RefusalStatus::PermissionDenied,
                     &["account_id".to_string()],
@@ -6832,7 +6845,7 @@ impl Lake {
                 ),
             ));
         }
-        let reader = reader_of(envelope);
+        let reader = assessor_of(envelope);
         let config = self.config();
         let instance = publisher(envelope);
         let now = self.clock.now_ns();

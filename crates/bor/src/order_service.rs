@@ -1464,7 +1464,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
         let request: ListOrdersRequest = decode(&envelope, "meridian.v1.ListOrdersRequest")?;
         let page = reading
             .orders(&OrdersRead {
-                scope: scope_of(&envelope),
+                scope: crate::service::orders_scope_of(&envelope, &request.account_id),
                 account_id: request.account_id.clone(),
                 since: mark_of(request.since.as_ref()),
                 limit: page_limit(

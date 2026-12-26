@@ -307,10 +307,11 @@ fn decode<M: Message + Default>(envelope: &Envelope, wanted: &str) -> Result<M, 
 }
 
 /// The client: the instance that asked, and the read scope its sidecar
-/// stamped, None for a core component reading as itself.
+/// stamped, None for a core component reading as itself; none of the accounts
+/// for a plugin's that says no scope applies.
 pub(crate) fn client_of(envelope: &Envelope) -> (String, Option<Vec<String>>) {
     let meta = envelope.meta.clone().unwrap_or_default();
-    let scope = meta.account_scope_applies.then_some(meta.account_scope);
+    let scope = meridian_bus::sender::account_scope(Some(&meta)).map(<[String]>::to_vec);
     (meta.publisher_instance_id, scope)
 }
 
