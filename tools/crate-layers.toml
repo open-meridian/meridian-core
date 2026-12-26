@@ -224,7 +224,7 @@ component = "conductor"
 deps = ["meridian-analytics-engine", "meridian-bor-migrations", "meridian-bus", "meridian-changes",
         "meridian-conductor", "meridian-config", "meridian-dashboard-migrations", "meridian-domain",
         "meridian-first-run", "meridian-lake-migrations", "meridian-member", "meridian-street-migrations"]
-dev = ["meridian-bor", "meridian-changes", "meridian-clock", "meridian-dashboard-admin",
+dev = ["meridian-analytics", "meridian-bor", "meridian-changes", "meridian-clock", "meridian-dashboard-admin",
        "meridian-dashboard-sign-in", "meridian-instrument",
        "meridian-lake", "meridian-member", "meridian-sidecar", "meridian-street"]
 

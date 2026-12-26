@@ -12,6 +12,9 @@ use super::Dropped;
 pub enum Field<'a> {
     /// The sending instance's name (`from = instance`).
     Instance(&'a str),
+    /// Nothing (`from = empty`): a field core alone says, `set` where the
+    /// request says it ([`super::emptied`]).
+    Empty { set: bool },
 }
 
 /// Whether a plugin's request carries `stamp` at `path` as its sidecar
@@ -34,6 +37,8 @@ pub fn stamped(
         let why = match stamp {
             Field::Instance(said) if !said.is_empty() && said == name => return Ok(()),
             Field::Instance(_) => Dropped::Publisher,
+            Field::Empty { set: false } => return Ok(()),
+            Field::Empty { set: true } => Dropped::CoreOnly,
         };
         if delivered {
             count_here(why, name, meta.map_or("", |meta| &meta.topic));
@@ -95,6 +100,28 @@ mod tests {
         // The dashboard queries the lake for an instance it names.
         assert_eq!(class_of("dashboard"), Class::Component);
         assert_eq!(asked(by("dashboard"), "dashboard", mine), Ok(()));
+    }
+
+    /// T3: a field core alone says is refused from a plugin's request that
+    /// sets one, and from nobody's; a component may set it.
+    #[test]
+    fn a_field_core_alone_says_is_refused_where_a_plugin_sets_it() {
+        let set = Field::Empty { set: true };
+        let before = dropped_from("stamp-test-5", Dropped::CoreOnly);
+        let words = asked(by("stamp-test-5"), "stamp-test-5", set).expect_err("set");
+        assert_eq!(
+            crate::read_refusal(&words).map(|(reason, _)| reason),
+            Some(meridian_pb::v1::RefusalReason::CoreOnlyField as i32)
+        );
+        assert_eq!(
+            crate::refusal_fields(&words),
+            ["prices[1].meta.source.instance_id"]
+        );
+        assert_eq!(dropped_from("stamp-test-5", Dropped::CoreOnly), before + 1);
+        assert!(asked(Verified::Unnamed, "", set).is_err());
+        assert_eq!(asked(by("dashboard"), "dashboard", set), Ok(()));
+        let unset = Field::Empty { set: false };
+        assert_eq!(asked(by("stamp-test-5"), "stamp-test-5", unset), Ok(()));
     }
 
     /// In the process, and in a write a lake member handed here, the

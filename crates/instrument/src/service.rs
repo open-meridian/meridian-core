@@ -193,6 +193,7 @@ pub fn serve_all_within(
             let started = std::time::Instant::now();
             let request: ResolveIdentifierRequest =
                 decode(&envelope, "meridian.v1.ResolveIdentifierRequest")?;
+            meridian_bus::sender::emptied(envelope.meta.as_ref(), &request)?;
             // Contract v30 (W3.1; ruling 1035): an event contract's terms as
             // stated, held to the record's rules but for a payout, which a
             // statement may leave unstated.
@@ -500,6 +501,7 @@ pub fn serve_all_within(
         bus.serve(REQUEST_SERIES_RECORDS, move |envelope| {
             let request: meridian_domain::v1::RequestSeriesRecordsRequest =
                 decode(&envelope, "meridian.v1.RequestSeriesRecordsRequest")?;
+            meridian_bus::sender::emptied(envelope.meta.as_ref(), &request)?;
             let reply = request_series_records(
                 request,
                 &envelope,
@@ -522,6 +524,7 @@ pub fn serve_all_within(
         bus.serve(RESOLVE_VENUE, move |envelope| {
             let request: meridian_domain::v1::ResolveVenueRequest =
                 decode(&envelope, "meridian.v1.ResolveVenueRequest")?;
+            meridian_bus::sender::emptied(envelope.meta.as_ref(), &request)?;
             // By its ID (contract v25, D9), set instead of identifiers.
             if !request.venue_id.is_empty() && !request.identifiers.is_empty() {
                 return Err(

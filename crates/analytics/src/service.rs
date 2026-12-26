@@ -1093,7 +1093,10 @@ pub fn serve(bus: &Arc<Bus>, coordinator: &Arc<Coordinator>) {
         coordinator,
         topics::RUN_JOB,
         ("meridian.v1.RunJobRequest", "meridian.v1.RunJobReply"),
-        |c, request: RunJobRequest, envelope| c.run_job(request, envelope),
+        |c, request: RunJobRequest, envelope| {
+            meridian_bus::sender::emptied(envelope.meta.as_ref(), &request)?;
+            c.run_job(request, envelope)
+        },
     );
     serve_on(
         bus,

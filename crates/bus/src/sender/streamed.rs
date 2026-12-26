@@ -42,7 +42,7 @@ impl Streamed {
 
     /// Whether `meta` names the write's own sender as its publisher; else
     /// its refusal, as a request's is ([`super::admit`], step 2).
-    // INTERIM(v32): of a write the lake takes from its write-ahead stream the envelope's topic is not compared with the stream's topic header, nor a core-only field a plugin set refused (none is believed: its handler reads the sender its subject names), so step 2's topic and step 5 of M5 3.4 hold for a request alone; until A2 (v32.2) takes the stream off the write path
+    // INTERIM(v32): of a write the lake takes from its write-ahead stream the envelope's topic is not compared with the stream's topic header, nor a core-only field of the envelope a plugin set refused (none is believed: its handler reads the sender its subject names; a field of its message core alone says is refused, by its handler), so step 2's topic and step 5 of M5 3.4 hold for a request alone; until A2 (v32.2) takes the stream off the write path
     pub fn agrees(&self, meta: Option<&crate::MessageMeta>) -> Result<(), String> {
         let said = meta.map_or("", |meta| meta.publisher_instance_id.as_str());
         let name = match &self.asked {

@@ -164,6 +164,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
 
         let request = RecordHoldingsStatementRequest::decode(&envelope.payload[..])
             .map_err(|failed| format!("undecodable statement: {failed}"))?;
+        meridian_bus::sender::emptied(envelope.meta.as_ref(), &request)?;
         // Each code it names resolved to its cash instrument (contract v18).
         crate::cash::ensure_blocking(
             &opening_bus,
@@ -207,6 +208,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
 
         let request = RecordHoldingRequest::decode(&envelope.payload[..])
             .map_err(|failed| format!("undecodable holding: {failed}"))?;
+        meridian_bus::sender::emptied(envelope.meta.as_ref(), &request)?;
         crate::cash::ensure_blocking(
             &announcing,
             &holdings,

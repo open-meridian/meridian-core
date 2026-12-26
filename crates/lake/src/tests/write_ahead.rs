@@ -460,6 +460,39 @@ async fn a_write_whose_envelope_names_another_than_its_subjects_instance_is_refu
     assert_eq!(dropped_from("forger-1", Dropped::Publisher), before + 1);
 }
 
+/// M5 3.4, step 5: a field core alone says is refused of a write of the
+/// stream as of a request, its batch whole: no row beside it is recorded,
+/// its place passed, and it is counted once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_streams_write_setting_a_field_core_alone_says_is_refused_whole() {
+    use meridian_bus::sender::{dropped_from, Dropped};
+    let h = harness();
+    let mut writer =
+        tokio::task::block_in_place(|| Writer::start(h.lake.clone(), STREAM, 0)).unwrap();
+    let own = close("coinbase-1", "BTC:07", BTC, "2026-10-07", "1");
+    let mut set = close("coinbase-1", "BTC:08", BTC, "2026-10-08", "2");
+    set.meta.as_mut().unwrap().sent_at_ns = NOW;
+    let before = dropped_from("coinbase-1", Dropped::CoreOnly);
+    let answers = tokio::task::block_in_place(|| {
+        writer.take(vec![
+            written(1, "coinbase-1", vec![own.clone(), set]),
+            written(2, "coinbase-1", vec![own]),
+        ])
+    })
+    .unwrap();
+    let words = answers[0].1.as_ref().unwrap_err();
+    assert_eq!(
+        meridian_bus::read_refusal(words).map(|(reason, _)| reason),
+        Some(meridian_pb::v1::RefusalReason::CoreOnlyField as i32)
+    );
+    assert_eq!(
+        meridian_bus::refusal_fields(words),
+        ["prices[1].meta.sent_at_ns"]
+    );
+    assert_eq!(reply(&answers[1].1).recorded, 1, "the first of its row key");
+    assert_eq!(dropped_from("coinbase-1", Dropped::CoreOnly), before + 1);
+}
+
 /// M5 3.4, step 6: a write's handler is given its subject's instance as its
 /// verified sender, so a row's `Source.instance_id` is held to it, and the
 /// refusal counted once.

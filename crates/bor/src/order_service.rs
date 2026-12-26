@@ -476,6 +476,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
         bus.serve(PROPOSE_ORDER, move |envelope| {
             let request: ProposeOrderRequest =
                 decode(&envelope, "meridian.v1.ProposeOrderRequest")?;
+            meridian_bus::sender::emptied(envelope.meta.as_ref(), &request)?;
             crate::cash::ensure_blocking(
                 &bus2,
                 &store,
@@ -933,6 +934,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
         bus.serve(REPORT_EXECUTION, move |envelope| {
             let request: ReportExecutionRequest =
                 decode(&envelope, "meridian.v1.ReportExecutionRequest")?;
+            meridian_bus::sender::emptied(envelope.meta.as_ref(), &request)?;
             crate::cash::ensure_blocking(
                 &bus2,
                 &store,

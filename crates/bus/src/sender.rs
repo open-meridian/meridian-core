@@ -26,6 +26,8 @@
 //!    unset by a plugin, and by every component but the one each is believed
 //!    from: a request setting one is refused `PERMISSION_DENIED`,
 //!    CORE_ONLY_FIELD, naming each by its path in the envelope.
+//!    Those of its own message, which a sidecar always clears, are held by
+//!    [`emptied`], which each store calls once it has decoded the message.
 //! 6. **A field a sidecar stamps with its instance**, inside the request's
 //!    own message, names the sender: held by [`stamped`], which each store
 //!    calls once it has decoded the message.
@@ -52,12 +54,14 @@ use std::sync::Mutex;
 
 mod asked;
 mod by_id_alone;
+mod emptied;
 mod stamped;
 mod streamed;
 
 pub use asked::{account_scope, asked_by, sent_by, verified, within};
 pub(crate) use asked::{answered_for, handed_here, Counted};
 pub use by_id_alone::{scoped, BY_ID_ALONE};
+pub use emptied::{emptied, first_in, Emptied};
 pub use stamped::{stamped, Field};
 pub use streamed::Streamed;
 

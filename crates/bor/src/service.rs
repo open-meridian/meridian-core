@@ -1108,6 +1108,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
         let (bus2, store, clock) = (bus.clone(), store.clone(), clock.clone());
         bus.serve(RECORD_BREAK, move |envelope| {
             let request: RecordBreakRequest = decode(&envelope, "meridian.v1.RecordBreakRequest")?;
+            meridian_bus::sender::emptied(envelope.meta.as_ref(), &request)?;
             crate::cash::ensure_blocking(
                 &bus2,
                 &store,
@@ -1136,6 +1137,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
         bus.serve(RECORD_ACCOUNT_FIGURES, move |envelope| {
             let request: RecordAccountFiguresRequest =
                 decode(&envelope, "meridian.v1.RecordAccountFiguresRequest")?;
+            meridian_bus::sender::emptied(envelope.meta.as_ref(), &request)?;
             crate::cash::ensure_blocking(
                 &bus2,
                 &store,

@@ -6,6 +6,8 @@
 //! against what `meridian_bus::bus_tables` gives, so the two stay in step.
 //! Each place pass 1 has a line is named in the test that covers it.
 
+mod core_only;
+
 use std::collections::BTreeSet;
 
 use meridian_bus::bus_tables::{REQUESTS, STAMPED};

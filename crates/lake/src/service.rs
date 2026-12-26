@@ -33,7 +33,7 @@ pub use meridian_bus::owners::{
     is_record_write, INTERNAL_RECORD, RECORD_LIVENESS, RECORD_QUALITY_ASSESSMENTS, SPLIT_PARTITION,
     TAKE_SHARD,
 };
-use meridian_bus::sender::{stamped, Field};
+use meridian_bus::sender::{emptied, stamped, Field};
 use meridian_bus::{refusal_with_status, Bus, Envelope, RefusalStatus, ASK_AGAIN_NS};
 pub use meridian_bus::{REDELIVER_STANDING_NS, SWEEP_EVERY};
 use meridian_domain::date::Date;
@@ -83,7 +83,7 @@ mod filings;
 
 use crate::config::{DataConfig, Reader};
 use crate::read::{self, Against, Read};
-use crate::row::{DataType, Observation};
+use crate::row::{DataType, Observation, Rows};
 use crate::store::{rank, Assessment, Query, Store, WantChange, WantChangeKind, When};
 
 pub const RECORD_PRICES: &str = "platform.lake.command.record-prices";
@@ -1967,6 +1967,8 @@ impl Lake {
         rows: Vec<Observation>,
         envelope: &Envelope,
     ) -> Result<BTreeMap<String, Vec<Observation>>, String> {
+        // The whole batch, before any row of it is read.
+        emptied(envelope.meta.as_ref(), &Rows { field, rows: &rows })?;
         let instance = publisher(envelope);
         let config = self.config();
         let sent_at = envelope.meta.as_ref().map_or(0, |m| m.published_at_ns);
@@ -8357,7 +8359,10 @@ pub fn serve_grouped(
             "meridian.v1.ListSeriesRequest",
             "meridian.v1.ListSeriesReply",
         ),
-        |lake, request: ListSeriesRequest, envelope| lake.list_series(request, envelope),
+        |lake, request: ListSeriesRequest, envelope| {
+            emptied(envelope.meta.as_ref(), &request)?;
+            lake.list_series(request, envelope)
+        },
     );
     serve_on(
         &bus,
@@ -8398,7 +8403,10 @@ pub fn serve_grouped(
             "meridian.v1.ListStatisticsRequest",
             "meridian.v1.ListStatisticsReply",
         ),
-        |lake, request: ListStatisticsRequest, envelope| lake.list_statistics(request, envelope),
+        |lake, request: ListStatisticsRequest, envelope| {
+            emptied(envelope.meta.as_ref(), &request)?;
+            lake.list_statistics(request, envelope)
+        },
     );
     // Contract v28, the filings slice (W10.4 to W10.6): declared corporate
     // actions, published unconflated and read by subject, kind and date.
@@ -8616,6 +8624,7 @@ pub fn serve_grouped(
             "meridian.v1.ListTradesReply",
         ),
         |lake, request: ListTradesRequest, envelope| {
+            emptied(envelope.meta.as_ref(), &request)?;
             // Contract v20 (W10.6): a data plugin's own last trades, for the
             // restart's backfill.
             if request.latest_recorded {
@@ -8683,6 +8692,7 @@ pub fn serve_grouped(
             "meridian.v1.ListQuotesReply",
         ),
         |lake, request: ListQuotesRequest, envelope| {
+            emptied(envelope.meta.as_ref(), &request)?;
             // Contract v28, amended 2026-10-28 (ruling 821): its window and
             // fields.
             let (window, fields) = targeted(
@@ -8978,7 +8988,10 @@ pub fn serve_grouped(
             "meridian.v1.RenewWantsRequest",
             "meridian.v1.RenewWantsReply",
         ),
-        |lake, request: RenewWantsRequest, envelope| lake.renew_wants(request, envelope),
+        |lake, request: RenewWantsRequest, envelope| {
+            emptied(envelope.meta.as_ref(), &request)?;
+            lake.renew_wants(request, envelope)
+        },
     );
     for operation in NOT_SERVED {
         bus.serve_not_yet(operation);
