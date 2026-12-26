@@ -271,18 +271,20 @@ fn of_now(query: &Query) -> bool {
 /// rows; every other, to the replica's `heads` as first looked at for the
 /// read. A read made of several asked of the store is held to the lowest
 /// snapshot any of them answered from: a row recorded between two of them
-/// is not in the first's. Nothing depends on Postgres 19's WAIT FOR LSN.
+/// is not in the first's. The first look is of all the replica's heads, so a
+/// partition it did not name appeared during the read, and is marked at
+/// nothing: an earlier part may have read its dataset without it. Nothing
+/// depends on Postgres 19's WAIT FOR LSN.
 fn stamp(heads: BTreeMap<String, u64>, snapshot: Option<BTreeMap<String, u64>>) {
     let snapshot = snapshot.unwrap_or_default();
     REPLICA_ANSWERED.with(|held| {
         let mut held = held.borrow_mut();
-        let Some(held) = held.as_mut() else {
-            *held = Some(heads.into_iter().chain(snapshot).collect());
-            return;
-        };
+        let first = held.is_none();
+        let held = held.get_or_insert(heads);
         for (partition, head) in snapshot {
-            let at = held.entry(partition).or_insert(head);
-            *at = (*at).min(head);
+            if let Some(at) = held.get_mut(&partition) {
+                *at = if first { head } else { head.min(*at) };
+            }
         }
     });
 }

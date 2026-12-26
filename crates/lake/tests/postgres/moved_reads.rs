@@ -641,33 +641,29 @@ fn a_replica_behind_the_takeover_the_record_names_leaves_the_past_to_the_primary
     record.drop_now();
 }
 
-/// A read made of several asked of a read replica is marked at the lowest
-/// snapshot any of them answered from. It was marked at the last one's, so a
-/// row replayed between two of them, in neither's rows, was counted, and no
-/// catch-up from the mark ever gave it.
-#[test]
-fn a_read_of_several_snapshots_is_marked_at_the_lowest() {
-    let replica: Arc<dyn Store> = Arc::new(store());
-    let (dataset, subject) = (unique("coinbase-1:daily"), unique("LCL-BTC"));
-    let recorded = |key: &str, at: i64| {
-        let row = close(&dataset, key, &subject, "2026-10-01", 1);
-        replica.record(&dataset, vec![row], at).unwrap();
-    };
-    recorded("a", 10);
+/// A reader whose primary and read replica are one database, so what is
+/// recorded between two of a read's parts is replayed between them.
+fn read_beside_its_writer() -> (Arc<dyn Store>, Arc<dyn Store>) {
+    let database: Arc<dyn Store> = Arc::new(store());
     let hot = meridian_lake::hot::HotStore::new(
-        Arc::clone(&replica),
+        Arc::clone(&database),
         meridian_lake::hot::Bounds::DEFAULT,
     );
-    let primary = Arc::clone(&replica);
     let reader = meridian_lake::reader::ReaderStore::new(
         hot,
-        primary,
-        Some(Arc::clone(&replica)),
+        Arc::clone(&database),
+        Some(Arc::clone(&database)),
         Arc::new(Default::default),
     );
-    let past = Query {
-        datasets: vec![dataset.clone()],
-        subjects: vec![subject.clone()],
+    (database, reader)
+}
+
+/// The closes of `subject` in `dataset` as of a time its caller named, so
+/// asked of the read replica.
+fn past_closes(dataset: &str, subject: &str) -> Query {
+    Query {
+        datasets: vec![dataset.to_string()],
+        subjects: vec![subject.to_string()],
         data_type: DataType::Price,
         kinds: Vec::new(),
         interval_ns: 0,
@@ -675,12 +671,50 @@ fn a_read_of_several_snapshots_is_marked_at_the_lowest() {
         as_of_ns: 5_000,
         published_as_of_ns: 0,
         latest_only: false,
+    }
+}
+
+/// The mark a read of `dataset` is answered at, its writer past it.
+fn marked(dataset: &str) -> u64 {
+    let mut mark = BTreeMap::from([(dataset.to_string(), 9)]);
+    meridian_lake::reader::answered(&mut mark);
+    mark[dataset]
+}
+
+/// A read made of several asked of a read replica is marked at the lowest
+/// snapshot any of them answered from. It was marked at the last one's, so a
+/// row replayed between two of them, in neither's rows, was counted, and no
+/// catch-up from the mark ever gave it.
+#[test]
+fn a_read_of_several_snapshots_is_marked_at_the_lowest() {
+    let (writer, reader) = read_beside_its_writer();
+    let (dataset, subject) = (unique("coinbase-1:daily"), unique("LCL-BTC"));
+    let recorded = |key: &str, at: i64| {
+        let row = close(&dataset, key, &subject, "2026-10-01", 1);
+        writer.record(&dataset, vec![row], at).unwrap();
     };
+    recorded("a", 10);
+    let past = past_closes(&dataset, &subject);
     meridian_lake::reader::begin();
     assert_eq!(keys_of(&reader.read(&past).unwrap()), ["a"]);
     recorded("b", 20);
     reader.read(&past).unwrap();
-    let mut mark = std::collections::BTreeMap::from([(dataset.clone(), 9)]);
-    meridian_lake::reader::answered(&mut mark);
-    assert_eq!(mark[&dataset], 1, "past the first read's snapshot");
+    assert_eq!(marked(&dataset), 1, "past the first read's snapshot");
+}
+
+/// A partition the read replica first shows between two parts of one answer
+/// is marked at nothing: the first part read its dataset without it. It was
+/// marked at the later part's snapshot, so its rows, in neither's answer,
+/// were never given again.
+#[test]
+fn a_partition_first_shown_during_a_read_is_marked_at_nothing() {
+    let (writer, reader) = read_beside_its_writer();
+    let (dataset, subject) = (unique("coinbase-1:daily"), unique("LCL-BTC"));
+    let past = past_closes(&dataset, &subject);
+    meridian_lake::reader::begin();
+    assert!(reader.read(&past).unwrap().is_empty());
+    let row = close(&dataset, "a", &subject, "2026-10-01", 1);
+    writer.record(&dataset, vec![row], 10).unwrap();
+    reader.read(&past).unwrap();
+    assert_eq!(marked(&dataset), 0, "the first part held no row of it");
 }
