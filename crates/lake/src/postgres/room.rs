@@ -14,7 +14,7 @@
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use meridian_clock::Deadline;
@@ -143,35 +143,37 @@ fn sooner(end: Deadline, other: Option<Deadline>) -> Deadline {
     }
 }
 
-/// When the request this thread answers has waited its whole time, where it
-/// answers one.
-fn request_waits_until() -> Option<Deadline> {
-    meridian_budget::waiting().map(|waiting| Deadline::at(waiting.until))
-}
-
-/// What a read made in runs may still wait, over all of them.
+/// What the reads of one request may still wait, over all of them: the runs
+/// of one, a page's choosing of its rows and its reading of them, a read of
+/// each of several databases.
 ///
-/// For room, the time its request may wait in all ([`meridian_budget::WAIT`]),
-/// its turn and its first room included: what it spends reading, and handing
-/// its rows on, is no wait and is not counted. For a session, the pool's own
-/// time at each run. Each wait ends as its caller has gone, less the answer's
-/// way back, and no run is begun after that; a thread that knows no caller's
-/// deadline adds no bound.
+/// For room, the time the request may wait in all
+/// ([`meridian_budget::Waits`]), its turn and its first room included: what
+/// it spends reading, handing its rows on, or on anything else between two
+/// waits, is no wait and is not counted. For a session, the pool's own time
+/// at each transaction. Each wait but the request's first ends as its caller
+/// has gone, less the answer's way back, and neither a run nor a later read
+/// is begun after that; a thread that knows no caller's deadline adds no
+/// bound, and one that answers no request none for room.
 pub(super) struct Waits {
     gone: Option<Deadline>,
-    /// What is left for room, once it was waited for a first time.
-    left: Cell<Option<Duration>>,
+    of: Option<Arc<meridian_budget::Waits>>,
 }
 
 impl Waits {
-    /// Of the read this thread begins.
-    pub(super) fn of_this_read() -> Self {
+    /// Of the request this thread answers, where it answers one.
+    pub(super) fn of_this_request() -> Self {
         let gone = meridian_bus::read_after::deadline().map(|deadline| {
             let back = crate::service::HANDED_BACK;
             Deadline::at(deadline.checked_sub(back).unwrap_or(deadline))
         });
-        let left = Cell::new(None);
-        Self { gone, left }
+        let of = meridian_budget::waiting().map(|waiting| waiting.waits);
+        Self { gone, of }
+    }
+
+    /// Whether the request read the store, or waited for room there, before.
+    fn again(&self) -> bool {
+        self.of.as_ref().is_some_and(|of| of.had_its_first())
     }
 
     /// When the next transaction's waits end, the pool giving it until `end`:
@@ -185,16 +187,29 @@ impl Waits {
         }
     }
 
+    /// When a read's waits end, the pool giving it until `end`: that, where
+    /// it is the request's first.
+    pub(super) fn begin(&self, end: Deadline) -> Result<Deadline> {
+        match self.again() {
+            true => self.end(end),
+            false => Ok(end),
+        }
+    }
+
     /// `wait` for room, given when it ends: the time it took is taken from
-    /// what is left.
+    /// what the request has left.
     fn for_room<T>(&self, wait: impl FnOnce(Option<Deadline>) -> T) -> T {
-        let until = match self.left.get() {
-            None => request_waits_until(),
-            Some(left) => Some(Deadline::after(left)),
-        };
-        let waited = wait(until);
-        self.left.set(until.map(|until| until.left()));
-        waited
+        let gone = self.gone.filter(|_| self.again());
+        match self.of.as_ref().map(|of| of.begin()) {
+            None => wait(None),
+            Some(counted) => wait(Some(sooner(counted.until, gone))),
+        }
+    }
+
+    /// The request reads the store with no room asked for: what it does from
+    /// here on is no wait either.
+    pub(super) fn none_for_room(&self) {
+        self.for_room(|_| ());
     }
 }
 
@@ -255,9 +270,9 @@ impl PostgresStore {
     }
 
     /// Room for `locks`, waited for until `end`, and no longer than the
-    /// request this thread answers waits.
+    /// request this thread answers may still wait.
     fn room(&self, asks: Asks, locks: u64, end: Deadline) -> Result<Place> {
-        self.room_by(asks, locks, end, request_waits_until())
+        Waits::of_this_request().for_room(|until| self.room_by(asks, locks, end, until))
     }
 
     /// [`Self::room`], its request waiting until `waits`.
@@ -341,7 +356,8 @@ impl PostgresStore {
     /// among its member's. One of them past the budget alone is refused
     /// before the read's session is taken.
     pub(super) fn conn_to_read(&self, datasets: &[String]) -> Result<(Place, Connection)> {
-        self.conn_for(datasets, self.given_up_at(), None, too_wide)
+        let end = Waits::of_this_request().begin(self.given_up_at())?;
+        self.conn_for(datasets, end, too_wide)
     }
 
     /// `datasets` in the runs a read of them is made in, where one
@@ -388,18 +404,16 @@ impl PostgresStore {
     }
 
     /// [`Self::conn_to_read`], a session waited for until `end`, for a read
-    /// that was cut: the whole of it, or one run of those `waits` counts. One
-    /// that grew past the budget since it was cut is refused to be asked
+    /// that was cut: the whole of it, or one run of it. One that grew past the budget since it was cut is refused to be asked
     /// again, as any is once rows of the read were `handed` on.
     pub(super) fn conn_to_read_run(
         &self,
         run: &[String],
         end: Deadline,
-        waits: Option<&Waits>,
         handed: bool,
     ) -> Result<(Place, Connection)> {
         let locks = Cell::new(0);
-        self.conn_for(run, end, waits, |dataset, its, budget| {
+        self.conn_for(run, end, |dataset, its, budget| {
             if !handed {
                 too_wide(dataset, its, budget)?;
             }
@@ -415,16 +429,14 @@ impl PostgresStore {
     /// the row it names: past the budget it goes alone, as a write does.
     pub(super) fn conn_to_read_its_own(&self, dataset: &str) -> Result<(Place, Connection)> {
         let dataset = [dataset.to_string()];
-        self.conn_for(&dataset, self.given_up_at(), None, |_, _, _| Ok(()))
+        self.conn_for(&dataset, self.given_up_at(), |_, _, _| Ok(()))
     }
 
-    /// `holds` is asked of each dataset, with its locks and the budget;
-    /// `waits` counts the wait for room, where the read is made in runs.
+    /// `holds` is asked of each dataset, with its locks and the budget.
     fn conn_for(
         &self,
         datasets: &[String],
         end: Deadline,
-        waits: Option<&Waits>,
         holds: impl Fn(&str, u64, u64) -> Result<()>,
     ) -> Result<(Place, Connection)> {
         let mut locks = 0;
@@ -435,11 +447,8 @@ impl PostgresStore {
                 locks += its;
             }
         }
-        let place = match waits {
-            None => self.room(Asks::Read, locks, end),
-            Some(waits) => waits.for_room(|until| self.room_by(Asks::Read, locks, end, until)),
-        };
-        self.conn_at(place?, end)
+        let place = self.room(Asks::Read, locks, end)?;
+        self.conn_at(place, end)
     }
 
     /// A session for a statement that names no range, and its place: it
