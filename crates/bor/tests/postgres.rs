@@ -13061,7 +13061,7 @@ async fn a_write_between_an_accounts_switch_in_the_record_and_its_open_is_handed
     {
         let (spread, account, from, to) =
             (h.one.1.clone(), account.clone(), from.clone(), to.clone());
-        blocking(move || spread.switch_account(&account, &from, &to))
+        blocking(move || spread.switch_account(&account, &from, &to).map(|_| ()))
             .expect("switched in the record by group 1, as its move does next");
     }
     HANDED_IN_ORDER.lock().unwrap().clear();

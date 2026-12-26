@@ -397,24 +397,25 @@ fn owed_after(account: &str, target: &str, failed: StoreError) -> StoreError {
     ))
 }
 
-/// The open of an account's move asked of the writer of the partition it
-/// goes to, by the book as itself (M5 3.6, row 2): by the source's writer
-/// for a request delivered to it, which nothing hands on (M5 5.3), and by
-/// the control group's sweep. `group` is whose this member was refused the
-/// open as; the ownership record is read for its token. `by` is the person
+/// The open of an account's move asked by the book as itself (M5 3.6, row
+/// 2) of the writer of `partition`, the one this member was refused as
+/// writer group `group`'s: by the source's writer, for a request delivered
+/// to it, which nothing hands on (M5 5.3), of the partition the account goes
+/// to; by the control group's sweep of that one or, its switch still owed,
+/// of the source's. The ownership record is read for its token. `by` is the person
 /// whose move it is. It stops being waited for after `within`, the bus's
 /// default wait where none. Called with no lane held: the open's act has
 /// ended, refused, before it.
 fn ask_for_the_open(
     bus: &meridian_bus::Bus,
     store: &dyn crate::store::Store,
-    group: u32,
+    (partition, group): (&str, u32),
     request: &meridian_domain::v1::MoveAccountRequest,
     by: &meridian_bus::Stamp,
     within: Option<std::time::Duration>,
 ) -> std::result::Result<meridian_domain::v1::AccountMoved, String> {
     use prost::Message;
-    let named = store.owner_named(&request.target_partition, group);
+    let named = store.owner_named(partition, group);
     let runtime = tokio::runtime::Handle::try_current()
         .map_err(|_| "this member has no runtime to ask with".to_string())?;
     let (_, reply) = runtime
@@ -434,15 +435,15 @@ fn ask_for_the_open(
         .ok_or_else(|| "its reply names no open".to_string())
 }
 
-/// The open of `closed`, which this request's own act closed, asked of
-/// `group` for a request delivered to this writer (CTO batch 1226c, Q1):
+/// The open of an account this request's own act closed, or switched, asked
+/// of the `refused` partition's group for a request delivered to this writer (CTO batch 1226c, Q1):
 /// until the deadline the request names less `ANSWER_BACK`, the bus's
 /// default wait where it names none. `None` where it was not made, said in the
 /// log: [`owed_after`]'s answer then stands, and the sweep finishes it.
 fn opened_by_its_writer(
     bus: &meridian_bus::Bus,
     store: &dyn crate::store::Store,
-    group: u32,
+    refused: (&str, u32),
     ctx: &Context,
     request: &meridian_domain::v1::MoveAccountRequest,
 ) -> Option<meridian_domain::v1::AccountMoved> {
@@ -463,14 +464,14 @@ fn opened_by_its_writer(
         0 => Err("the caller's deadline left no time to ask".into()),
         left => {
             let within = Some(std::time::Duration::from_nanos(left));
-            ask_for_the_open(bus, store, group, request, &by, within)
+            ask_for_the_open(bus, store, refused, request, &by, within)
         }
     };
     opened
         .inspect_err(|failed| {
             tracing::warn!(
                 account_id = request.account_id,
-                group,
+                group = refused.1,
                 %failed,
                 "an account's open asked of its new partition's writer is not made yet"
             )
@@ -735,9 +736,11 @@ fn moved_by(
     // paragraph): never for a close opened already -- a re-sent request
     // after the account moved on and back would move the record's row
     // again.
+    let mut switched_here = false;
     if !journal.iter().any(|entry| entry.idempotency_key == key) {
         // INTERIM(v32): the switch goes by the record's row and the source group's seat, and names no closing sequence: asked for by a request that read the journal before another opened the account and moved it back, it moves the account's row in the record away again, and a member that has not seen the account is sent to the partition it left and refused (by reading; no test), until PR 1c has it name the close it is of
-        store.switch_account(account, &closed.from_partition, &closed.to_partition)?;
+        switched_here =
+            store.switch_account(account, &closed.from_partition, &closed.to_partition)?;
     }
     // A member stopped between the switch and the open leaves the record
     // naming the target, not opened there (M2 4.2 step 5): a test stops it
@@ -757,13 +760,13 @@ fn moved_by(
         open(book, head, &opening, &closed).map(|made| crate::service::decided(made, Vec::new()))
     });
     let acted = match acted {
-        // Delivered to this writer, addressed or on `any`, which closed it:
-        // nothing hands it on (M5 5.3), so its new partition's writer is asked for the open
+        // Delivered to this writer, addressed or on `any`, which closed
+        // or switched it: nothing hands it on (M5 5.3), so its new partition's writer is asked for the open
         // here, the lane of the refused act let go.
         Err(StoreError::NotOwned { partition, group })
-            if *closed_here && meridian_bus::routing::asked::delivered() =>
+            if (*closed_here || switched_here) && meridian_bus::routing::asked::delivered() =>
         {
-            match opened_by_its_writer(bus, store, group, ctx, request) {
+            match opened_by_its_writer(bus, store, (&partition, group), ctx, request) {
                 Some(opened) => return Ok(opened),
                 None => return Err(StoreError::NotOwned { partition, group }),
             }
@@ -875,16 +878,17 @@ pub fn finish_opens(
                 idempotency_key: String::new(),
             };
             let asked = match finish_move(bus, store, &ctx, &request) {
-                // Its new partition another group's: asked of that group's
-                // writer. The sweep answers no request, so nothing hands it
+                // The partition it was refused for another group's, its new
+                // one or, not switched yet, the one it closed in: asked of
+                // that group's writer. The sweep answers no request, so nothing hands it
                 // on for it (CI 43662032539: such an open stayed owed, and
                 // the account unwritable).
-                Err(StoreError::NotOwned { group, .. }) => {
+                Err(StoreError::NotOwned { partition, group }) => {
                     let by = meridian_bus::Stamp {
                         acting_for_subject: moved.moved_by.clone(),
                         ..Default::default()
                     };
-                    ask_for_the_open(bus, store, group, &request, &by, None)
+                    ask_for_the_open(bus, store, (&partition, group), &request, &by, None)
                         .map(|_| ())
                         .map_err(StoreError::Unavailable)
                 }

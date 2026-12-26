@@ -398,9 +398,15 @@ impl PostgresStore {
     /// opened: it is left for a person. A record that does not answer
     /// refuses, naming the control database, and the move's open is not
     /// made by it.
-    pub(crate) fn switched_in_record(&self, account_id: &str, from: &str, to: &str) -> Result<()> {
+    /// Whether this call made the switch.
+    pub(crate) fn switched_in_record(
+        &self,
+        account_id: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<bool> {
         let Some(placing) = self.placing.get() else {
-            return Ok(());
+            return Ok(false);
         };
         let not_switched = |words: String| {
             StoreError::Unavailable(format!(
@@ -409,7 +415,7 @@ impl PostgresStore {
             ))
         };
         match self.recorded(account_id)? {
-            Some(Some(held)) if held == to => return Ok(()),
+            Some(Some(held)) if held == to => return Ok(false),
             Some(Some(held)) if held == from => {}
             held => {
                 let holds = match held.flatten() {
@@ -440,10 +446,10 @@ impl PostgresStore {
             ))
         })?;
         match meridian_changes::account::move_to(&*placing.open, account_id, from, to, &holder) {
-            Ok(_) => Ok(()),
+            Ok(_) => Ok(true),
             Err(meridian_changes::assignment::NotSet::Refused(words)) => {
                 match self.recorded(account_id)? {
-                    Some(Some(held)) if held == to => Ok(()),
+                    Some(Some(held)) if held == to => Ok(false),
                     _ => Err(not_switched(words)),
                 }
             }

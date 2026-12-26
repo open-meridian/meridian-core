@@ -992,10 +992,11 @@ pub trait Store: Send + Sync {
     /// An account's move switched in the ownership record (M2 4.2's last
     /// paragraph, 4.5; DL 2026-12-20, 4e option B): its row moved from
     /// `from` to `to` after its close and before its open, by the holder of
-    /// the seat of `from`'s writer group. Nothing where no record is wired.
-    fn switch_account(&self, account_id: &str, from: &str, to: &str) -> Result<()> {
+    /// the seat of `from`'s writer group: whether this call switched it.
+    /// Nothing where no record is wired.
+    fn switch_account(&self, account_id: &str, from: &str, to: &str) -> Result<bool> {
         let _ = (account_id, from, to);
-        Ok(())
+        Ok(false)
     }
 
     /// The writer group that owns `partition`, as this store last read it

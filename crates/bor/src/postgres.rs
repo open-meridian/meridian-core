@@ -3627,7 +3627,7 @@ impl Store for PostgresStore {
         found
     }
 
-    fn switch_account(&self, account_id: &str, from: &str, to: &str) -> Result<()> {
+    fn switch_account(&self, account_id: &str, from: &str, to: &str) -> Result<bool> {
         self.switched_in_record(account_id, from, to)
             .inspect_err(|failed| self.says_owner(account_id, failed))
     }

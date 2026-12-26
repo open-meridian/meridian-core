@@ -600,7 +600,7 @@ impl Store for Spread {
         to.warm_account_from(from, account_id).map(Some)
     }
 
-    fn switch_account(&self, account_id: &str, from: &str, to: &str) -> Result<()> {
+    fn switch_account(&self, account_id: &str, from: &str, to: &str) -> Result<bool> {
         // Through the record, with this member's seat: each database's
         // store holds the same handle.
         self.own().switch_account(account_id, from, to)

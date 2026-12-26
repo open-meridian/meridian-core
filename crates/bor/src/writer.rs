@@ -451,7 +451,7 @@ impl Store for Writer {
         self.inner.settle_move(account_id)
     }
 
-    fn switch_account(&self, account_id: &str, from: &str, to: &str) -> Result<()> {
+    fn switch_account(&self, account_id: &str, from: &str, to: &str) -> Result<bool> {
         self.inner.switch_account(account_id, from, to)
     }
 
