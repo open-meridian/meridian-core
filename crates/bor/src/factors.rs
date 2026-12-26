@@ -489,7 +489,8 @@ pub fn claim_settled(
 
 /// The due revisions of every account this member reaches, each account its
 /// own entry, the book's own act at the moment it ran. Says how many entries
-/// it made.
+/// it made. The pass ends early where the lake answers nobody
+/// ([`crate::factor_reads::Pass::ended`]), and the next starts again.
 pub fn sweep(bus: &Bus, store: &dyn Store) -> std::result::Result<usize, String> {
     let reach = store
         .accounts_in_reach()
@@ -503,22 +504,17 @@ fn sweep_over(
     accounts: Vec<String>,
 ) -> std::result::Result<usize, String> {
     let today = crate::dates::date_of(bus.clock().now_ns());
-    let mut rows: BTreeMap<String, Option<Vec<Factor>>> = BTreeMap::new();
+    let mut lake = crate::factor_reads::Pass::default();
     let mut made_entries = 0;
     for account in accounts {
         let book = store.book(&account).map_err(|failed| failed.to_string())?;
         let instruments = watched_instruments(&book, &today);
         drop(book);
         for instrument in instruments {
-            let held = rows
-                .entry(instrument.clone())
-                .or_insert_with(|| crate::service::factor_rows(bus, &instrument))
-                .clone();
-            let Some(held) = held else {
-                tracing::warn!(
-                    instrument,
-                    "the lake did not answer for the factors awaited"
-                );
+            let Some(held) = lake.rows(bus, &instrument) else {
+                if lake.ended() {
+                    return Ok(made_entries);
+                }
                 continue;
             };
             let now = bus.clock().now_ns();

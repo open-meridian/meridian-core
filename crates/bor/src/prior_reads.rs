@@ -83,7 +83,15 @@ pub(crate) fn factors_to_accept(
             Some(FactorRead::Taken(factor, row)) => {
                 ctx.accepted_factors.insert(id.clone(), (factor, row));
             }
-            Some(FactorRead::Unavailable) => ctx.factors_unavailable = true,
+            Some(FactorRead::Unavailable) => {
+                ctx.factors_unavailable = true;
+                // The accept prices its fills in the order it names them and
+                // is refused at this one, to be sent again, whatever the
+                // later ones' factors are: they are not asked for.
+                if crate::orders::moves_position(execution) {
+                    break;
+                }
+            }
             _ => {}
         }
     }

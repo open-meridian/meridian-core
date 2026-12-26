@@ -337,6 +337,10 @@ async fn nobody_serving_the_owner_is_held_until_somebody_does_and_never_past_the
         panic!("{refused:?}")
     };
     assert_eq!(crate::refusal_retry_after(&detail), Some(1), "{detail}");
+    // The words on the wire, and known again as nobody serving its owner.
+    let words = format!("{WANTS} was held for g1, whom nobody served before its deadline");
+    assert!(detail.ends_with(&words), "{detail}");
+    assert!(routing::is_held_out(WANTS, &detail), "{detail}");
     let heard = heard.lock().unwrap();
     assert!(heard.iter().all(|(_, owner, _)| owner == "g1"));
     // 1 s less ANSWER_BACK (250 ms) at 250 ms a re-ask: the first and three.

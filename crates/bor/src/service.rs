@@ -177,46 +177,6 @@ pub(crate) fn month_before(month: &str) -> String {
     format!("{year:04}{number:02}")
 }
 
-/// Every `Factor` row the lake holds for a pool or a tranche, each version
-/// as answered; `None` where the lake did not answer. The book reads as the
-/// deployment's own component, every dataset, the default source.
-pub(crate) fn factor_rows(bus: &Bus, instrument: &str) -> Option<Vec<meridian_domain::v1::Factor>> {
-    let handle = tokio::runtime::Handle::try_current().ok()?;
-    let mut rows = Vec::new();
-    let mut cursor = String::new();
-    loop {
-        let asked = handle.block_on(
-            bus.call(
-                LIST_FACTORS,
-                "meridian.v1.ListFactorsRequest",
-                meridian_domain::v1::ListFactorsRequest {
-                    subjects: vec![meridian_domain::v1::SubjectRef {
-                        entity_id: instrument.to_string(),
-                        ..Default::default()
-                    }],
-                    page_size: 500,
-                    cursor: cursor.clone(),
-                    ..Default::default()
-                }
-                .encode_to_vec(),
-                None,
-                Some(VERSION_WAIT),
-            ),
-        );
-        let (payload_type, payload) = asked.ok()?;
-        if payload_type != "meridian.v1.ListFactorsReply" {
-            return None;
-        }
-        let reply = meridian_domain::v1::ListFactorsReply::decode(&payload[..]).ok()?;
-        rows.extend(reply.factors);
-        if reply.next_cursor.is_empty() {
-            break;
-        }
-        cursor = reply.next_cursor;
-    }
-    Some(rows)
-}
-
 /// Of the rows held, the factor for a fill settling in `month` (rulings 991
 /// and 992): the latest version of the month before's row, final; else the
 /// latest row published before it, its awaited month that month before.
@@ -256,16 +216,19 @@ pub(crate) fn factor_for(rows: &[meridian_domain::v1::Factor], month: &str) -> F
 /// The factor for a pool's or a tranche's fill settling in `month`, as the
 /// lake answers it now (W11.11).
 pub(crate) fn latest_factor(bus: &Bus, instrument: &str, month: &str) -> FactorRead {
-    match factor_rows(bus, instrument) {
-        Some(rows) => factor_for(&rows, month),
-        None => FactorRead::Unavailable,
+    match crate::factor_reads::factor_rows(bus, instrument) {
+        Ok(rows) => factor_for(&rows, month),
+        Err(why) => {
+            tracing::warn!(instrument, %why, "the lake did not answer for a pool's factor");
+            FactorRead::Unavailable
+        }
     }
 }
 
 /// How long a command waits for the instrument store's records. Short: a
 /// store that does not answer in it is a command refused to be tried again
 /// (contract v10), never one admitted unchecked.
-const VERSION_WAIT: Duration = Duration::from_secs(2);
+pub(crate) const VERSION_WAIT: Duration = Duration::from_secs(2);
 
 /// How often the instruments held are asked about again: the recovery path
 /// for a merge this process did not hear, so slow and certain, as the street

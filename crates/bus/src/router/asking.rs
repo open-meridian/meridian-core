@@ -426,14 +426,7 @@ impl Bus {
                     if routing::HOLD_EVERY > routing::hold_budget(deadline.left()) {
                         return Err(BusError::HandlerFailed {
                             topic: topic.to_string(),
-                            detail: crate::backend::refusal_status_retrying(
-                                crate::backend::RefusalStatus::Unavailable,
-                                1,
-                                format!(
-                                    "{topic} was held for {}, whom nobody served before its deadline",
-                                    sent.owner
-                                ),
-                            ),
+                            detail: routing::held_out(topic, &sent.owner),
                         });
                     }
                     tokio::select! {

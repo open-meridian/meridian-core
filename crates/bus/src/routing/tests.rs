@@ -553,6 +553,32 @@ fn fenced_is_known_in_one_place_by_its_value_or_its_prefix_and_not_the_owner_by_
     assert!(is_ownership_refusal(&crate::refusal(59, "fenced")));
 }
 
+/// M5 5.4: a request nobody served its owner is told apart from a member's
+/// own UNAVAILABLE, and from one that tells of another request held out.
+#[test]
+fn a_request_held_out_is_known_by_its_own_words_and_no_members_refusal_is_one() {
+    let held = held_out("platform.lake.query.list-factors", "r0");
+    assert!(is_held_out("platform.lake.query.list-factors", &held));
+    assert!(!is_ownership_refusal(&held));
+    assert!(!is_held_out("platform.lake.query.list-datasets", &held));
+    let unavailable =
+        |words: &str| crate::refusal_status_retrying(crate::RefusalStatus::Unavailable, 1, words);
+    for other in [
+        unavailable("its database did not answer"),
+        unavailable(
+            "platform.lake.query.list-factors was not read: platform.instrument.command.resolve \
+             was held for g0, whom nobody served before its deadline",
+        ),
+        "platform.lake.query.list-factors was held for r0, whom nobody served before its deadline"
+            .to_string(),
+    ] {
+        assert!(
+            !is_held_out("platform.lake.query.list-factors", &other),
+            "{other}"
+        );
+    }
+}
+
 /// M5 5.3: a store reads the route of a request addressed to an owner value
 /// and of no other, and what it says of the owner reaches the asker, on
 /// "not the owner" and on "fenced" alike.

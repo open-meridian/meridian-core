@@ -733,6 +733,35 @@ pub fn is_ownership_refusal(detail: &str) -> bool {
     fenced(detail)
 }
 
+/// The words between a held request's topic and the owner it was held for,
+/// and those after it.
+const HELD: (&str, &str) = (" was held for ", ", whom nobody served before its deadline");
+
+/// The detail a request of `topic` is refused with once it was held for
+/// `owner` as long as its deadline let it be (5.4): UNAVAILABLE, retry-after
+/// 1. Known again by [`is_held_out`].
+pub fn held_out(topic: &str, owner: &str) -> String {
+    crate::backend::refusal_status_retrying(
+        crate::backend::RefusalStatus::Unavailable,
+        1,
+        format!("{topic}{}{owner}{}", HELD.0, HELD.1),
+    )
+}
+
+/// Whether `detail` is the asking bus's own word that nobody served
+/// `topic`'s owner ([`held_out`]): never a member's own UNAVAILABLE, nor one
+/// that tells of another request held out.
+pub fn is_held_out(topic: &str, detail: &str) -> bool {
+    let Some((status, _, words)) = crate::backend::read_refusal_status(detail) else {
+        return false;
+    };
+    let owner = words
+        .strip_prefix(topic)
+        .and_then(|words| words.strip_prefix(HELD.0))
+        .and_then(|words| words.strip_suffix(HELD.1));
+    status == crate::backend::RefusalStatus::Unavailable && owner.is_some_and(is_owner)
+}
+
 /// The words a fenced writer's refusal begins with (M2 3.4).
 pub const FENCED: &str = "fenced:";
 
