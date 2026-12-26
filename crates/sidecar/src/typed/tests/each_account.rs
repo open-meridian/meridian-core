@@ -22,30 +22,30 @@ use tonic::{Code, Request, Status};
 use super::super::each_account::AT_ONCE;
 use crate::service::{Identity, Sidecar};
 
-const PROPOSE: &str = "platform.book.command.propose-lifecycle-events";
+pub(super) const PROPOSE: &str = "platform.book.command.propose-lifecycle-events";
 
 /// What a member does with a request of one account's: its refusal, or, once
 /// the account's events are recorded, its silence or these bytes at once.
 #[derive(Clone)]
-enum Ends {
+pub(super) enum Ends {
     Refused(String),
     RecordedAndGone,
     RecordedAndAnswers(Vec<u8>),
 }
 
 #[derive(Default)]
-struct Book {
+pub(super) struct Book {
     /// Each request: its account, its events' instruments and its key.
     asked: Vec<(String, Vec<String>, String)>,
     recorded: BTreeMap<(String, String), Vec<LifecycleEvent>>,
-    ends: BTreeMap<String, Ends>,
+    pub(super) ends: BTreeMap<String, Ends>,
     now: usize,
     most: usize,
 }
 
 /// A servicing plugin's sidecar writing `scope`, its bus waiting `wait` for
 /// an answer, and the book its proposals reach.
-async fn served(scope: &[String], wait: Duration) -> (Sidecar, Arc<Mutex<Book>>) {
+pub(super) async fn served(scope: &[String], wait: Duration) -> (Sidecar, Arc<Mutex<Book>>) {
     let bus = Bus::single(
         "servicing-1",
         Arc::new(MemoryBackend::new()),
@@ -114,7 +114,7 @@ async fn served(scope: &[String], wait: Duration) -> (Sidecar, Arc<Mutex<Book>>)
 
 /// The plugin's call, an event for each `(account, instrument)`, and the
 /// answer's, or its refusal.
-async fn propose(
+pub(super) async fn propose(
     sidecar: &Sidecar,
     events: &[(&str, &str)],
 ) -> Result<Vec<(String, String)>, Status> {
@@ -143,26 +143,36 @@ async fn propose(
     Ok(events.into_iter().map(named).collect())
 }
 
-fn owned(events: &[(&str, &str)]) -> Vec<(String, String)> {
+pub(super) fn owned(events: &[(&str, &str)]) -> Vec<(String, String)> {
     let owned = |(a, i): &(&str, &str)| (a.to_string(), i.to_string());
     events.iter().map(owned).collect()
 }
 
 /// Every account's events the book holds, once each.
-fn recorded(book: &Mutex<Book>) -> Vec<(String, String)> {
+pub(super) fn recorded(book: &Mutex<Book>) -> Vec<(String, String)> {
     let book = book.lock().unwrap();
     let events = book.recorded.values().flatten();
     let named = |e: &LifecycleEvent| (e.account_id.clone(), e.instrument_id.clone());
     events.map(named).collect()
 }
 
-fn scope(accounts: &[&str]) -> Vec<String> {
+pub(super) fn scope(accounts: &[&str]) -> Vec<String> {
     accounts.iter().map(|a| a.to_string()).collect()
 }
 
-const FIVE_S: Duration = Duration::from_secs(5);
+/// How long the plugin is told to wait before it asks again: none where the
+/// answer carries no refusal's facts.
+pub(super) fn retry_after(said: &Status) -> u32 {
+    let carried = said.metadata().get_bin(super::super::REFUSAL_METADATA);
+    carried.map_or(0, |bytes| {
+        let refusal = meridian_pb::v1::Refusal::decode(bytes.to_bytes().unwrap());
+        refusal.unwrap().retry_after_seconds
+    })
+}
+
+pub(super) const FIVE_S: Duration = Duration::from_secs(5);
 /// Two accounts' events, one's between the other's.
-const CALL: [(&str, &str); 3] = [("B", "i-0"), ("A", "i-1"), ("B", "i-2")];
+pub(super) const CALL: [(&str, &str); 3] = [("B", "i-0"), ("A", "i-1"), ("B", "i-2")];
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_call_naming_two_accounts_is_a_request_for_each_and_answered_in_its_order() {
