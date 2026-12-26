@@ -539,7 +539,7 @@ impl Store for Spread {
                         // command addressed to an owner value (M5 5.5):
                         // answered as any write a move holds is, with a
                         // retry-after, naming the item.
-                        let routed = meridian_bus::routing::asked::now().is_some();
+                        let routed = meridian_bus::routing::asked::delivered();
                         return Err(if cut_short || routed {
                             StoreError::Held(words)
                         } else {

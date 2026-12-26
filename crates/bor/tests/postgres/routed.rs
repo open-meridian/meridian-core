@@ -7,6 +7,8 @@ mod deposed;
 mod each_account;
 #[path = "routed/lost_switch.rs"]
 mod lost_switch;
+#[path = "routed/on_any.rs"]
+mod on_any;
 
 use super::*;
 use meridian_bor::spread::Spread;

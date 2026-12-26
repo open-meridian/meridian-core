@@ -68,22 +68,30 @@ impl PostgresStore {
     /// partition its asker's map held the account in: tokens compare within
     /// one item (M2 2.3), and an account that moved is served where it is.
     pub(super) fn routed_here(&self, partition: &str) -> Result<()> {
-        self.answers_routed(partition, false)
+        match asked::now() {
+            Some(asked) => self.answers_routed(partition, &asked, false),
+            None => Ok(()),
+        }
     }
 
-    /// [`Self::routed_here`] for a routed account move's first look, which
-    /// does more than act: `partition`'s head is read too, and one let go
-    /// while the record's row still names this writer is held (M5 5.3, "it
-    /// holds the request"), so nothing is copied, gated or closed under a
-    /// move's let-go. The record not read, it is to be asked again.
-    pub(super) fn first_look(&self, partition: &str) -> Result<()> {
-        self.answers_routed(partition, true)
-    }
-
-    fn answers_routed(&self, partition: &str, looks: bool) -> Result<()> {
-        let Some(asked) = asked::now() else {
-            return Ok(());
+    /// [`Self::routed_here`] for a move's first look, before any work, on
+    /// `any` too: there it is asked as this writer, by no token, and the
+    /// record unread it is to be asked again. An account's move `looks` at
+    /// `partition`'s head too, and one let go while the record's row still
+    /// names this writer is held (M5 5.3, "it holds the request"), so
+    /// nothing is copied, gated or closed under a move's let-go.
+    pub(super) fn looked_at(&self, partition: &str, looks: bool) -> Result<()> {
+        let asked = match asked::now() {
+            Some(asked) => asked,
+            None if asked::delivered() => {
+                asked::Asked::new(&meridian_bus::routing::writer(self.groups.mine()), &[])
+            }
+            None => return Ok(()),
         };
+        self.answers_routed(partition, &asked, looks)
+    }
+
+    fn answers_routed(&self, partition: &str, asked: &asked::Asked, looks: bool) -> Result<()> {
         // Its epoch adopted before it says what it holds: no request is
         // refused for want of one (T18).
         if self.fence.epoch() == 0 {
@@ -94,7 +102,7 @@ impl PostgresStore {
             .groups
             .owns(partition)
             .then(|| self.fence.token_of(partition));
-        let holds = finds(&asked, self.groups.mine(), held, routed) == Finds::Holds;
+        let holds = finds(asked, self.groups.mine(), held, routed) == Finds::Holds;
         let let_go = looks
             && self.looks_up_in_record()
             && self.tip(partition)?.is_some_and(|head| head.let_go);
@@ -105,7 +113,7 @@ impl PostgresStore {
             // No row of it: the head decides, as before.
             Ok(None) if holds => return Ok(()),
             Ok(row) => row,
-            Err(unread) if holds => return Err(unread),
+            Err(unread) if holds || asked::now().is_none() => return Err(unread),
             Err(unread) => {
                 let words = format!(
                     "partition {partition} is not held here under the token asked by, and its \
@@ -152,7 +160,7 @@ impl PostgresStore {
             );
             return Err(not_the_owner(said, words));
         }
-        if group != self.groups.mine() {
+        if group != self.groups.mine() && (row.is_some() || asked::now().is_some()) {
             asked::note(said);
         }
         Err(StoreError::NotOwned {
@@ -201,9 +209,9 @@ impl PostgresStore {
     /// The facts of `failed`, a routed command's refusal about ownership,
     /// said beside it (M5 5.3): the owner of the partition it was refused
     /// for, read once from the record's row, where [`Self::routed_here`] has
-    /// not said them already.
+    /// not said them already. On `any`, none where that row was not read.
     pub(super) fn says_owner(&self, account_id: &str, failed: &StoreError) {
-        if asked::now().is_none() || asked::noted().is_some() {
+        if !asked::delivered() || asked::noted().is_some() {
             return;
         }
         let partition = match failed {
@@ -216,6 +224,9 @@ impl PostgresStore {
             .owns(&partition)
             .then(|| self.fence.token_of(&partition));
         let row = self.row_in_record(&partition).ok().flatten();
+        if row.is_none() && asked::now().is_none() {
+            return;
+        }
         let viewed = self.groups.owner(&partition);
         asked::note(facts(&partition, held, row.as_ref(), Some(viewed)));
     }

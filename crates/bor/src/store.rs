@@ -411,18 +411,18 @@ impl StoreError {
                 &[field.to_string()],
                 words,
             ),
-            // A command addressed to an owner value, its hold ended first (M5
-            // 5.5): UNAVAILABLE, its retry-after.
-            StoreError::Held(words) if meridian_bus::routing::asked::now().is_some() => {
+            // A command the broker delivered, its hold ended first (M5 5.5):
+            // UNAVAILABLE, its retry-after.
+            StoreError::Held(words) if meridian_bus::routing::asked::delivered() => {
                 meridian_bus::refusal_status_retrying(
                     meridian_bus::RefusalStatus::Unavailable,
                     crate::moves::HELD_RETRY_SECONDS,
                     words,
                 )
             }
-            // Addressed to an owner value, and the ownership record unread
-            // (M2 6.1): UNAVAILABLE, its retry-after.
-            StoreError::RecordUnread(_) if meridian_bus::routing::asked::now().is_some() => {
+            // Delivered by the broker, and the ownership record unread (M2
+            // 6.1): UNAVAILABLE, its retry-after.
+            StoreError::RecordUnread(_) if meridian_bus::routing::asked::delivered() => {
                 meridian_bus::refusal_status_retrying(
                     meridian_bus::RefusalStatus::Unavailable,
                     crate::moves::HELD_RETRY_SECONDS,
@@ -446,9 +446,19 @@ impl StoreError {
             // Its writer fenced, by a newer epoch or told to stop: asked
             // again of the writer that serves (items 110 and 120).
             StoreError::Fenced(fenced) => fenced.on_the_bus(),
-            // Routed here and another group's (M5 5.3): never handed on.
-            StoreError::NotOwned { .. } if meridian_bus::routing::asked::now().is_some() => {
-                meridian_bus::routing::asked::not_the_owner(self)
+            // Delivered here and another group's (M5 5.3): never handed on.
+            // On `any`, its owner not read from the record: to be asked
+            // again, never named from this member's own view.
+            StoreError::NotOwned { .. } if meridian_bus::routing::asked::delivered() => {
+                use meridian_bus::routing::asked;
+                match asked::now().is_some() || asked::noted().is_some() {
+                    true => asked::not_the_owner(self),
+                    false => meridian_bus::refusal_status_retrying(
+                        meridian_bus::RefusalStatus::Unavailable,
+                        crate::moves::HELD_RETRY_SECONDS,
+                        self,
+                    ),
+                }
             }
             other => other.to_string(),
         }

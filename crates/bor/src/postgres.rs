@@ -3256,7 +3256,7 @@ impl PostgresStore {
             caller: caller.clone(),
             shard: shard.cloned(),
             nowhere_else: false,
-            routed: meridian_bus::routing::asked::now().is_some(),
+            routed: meridian_bus::routing::asked::delivered(),
         };
         // An account never placed, with several partitions: placed by its
         // owner label first, never by its ID instead (step 3d; ruled
@@ -3427,8 +3427,8 @@ impl Store for PostgresStore {
     /// move's, held where its head is let go.
     fn answers_as_routed(&self, partition: &str) -> Result<()> {
         match partition == crate::store::CONTROL_PARTITION {
-            true => self.routed_here(partition),
-            false => self.first_look(partition),
+            true => self.looked_at(partition, false),
+            false => self.looked_at(partition, true),
         }
     }
 

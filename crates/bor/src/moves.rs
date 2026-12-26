@@ -356,10 +356,10 @@ fn aborted(
 /// is final and says nothing was recorded (M5 5.3), nor in words that leave
 /// the close unsaid (M2 6.1). The close is made and the rest owed, so it is
 /// to be asked again: the owner then names the partition the account went
-/// to, and its writer opens it. A request not addressed to an owner is
-/// answered as before.
+/// to, and its writer opens it. An act of this process's own is answered as
+/// before.
 fn owed_after(account: &str, target: &str, failed: StoreError) -> StoreError {
-    if meridian_bus::routing::asked::now().is_none() {
+    if !meridian_bus::routing::asked::delivered() {
         return failed;
     }
     StoreError::Held(format!(
@@ -510,7 +510,7 @@ fn moved_by(
             // close. An act since is copied and compared again; its
             // partition held past the bound aborts the move, nothing closed.
             let key = close_key(account, &placed, target, &ctx.message_id);
-            let routed = meridian_bus::routing::asked::now().is_some();
+            let routed = meridian_bus::routing::asked::delivered();
             let switch = std::time::Instant::now();
             let timed_out = || {
                 aborted(
