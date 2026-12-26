@@ -552,6 +552,64 @@ def self_test() -> int:
         change({"tests/test_x.py": "class TestFill:\n    def test_kept(self): ...\n"},
                "fix\n\nFailing-First: tests/test_x.py::TestFill::test_kept[case-1]")
         expect("S7: a pytest id with its class and case holds", check_failing_first(root, "trunk", "fix-x") == [])
+
+        # A named file gone from the head: only a test this change made, and
+        # moved since, holds.
+        gone, line = "src/bin_a/broker.rs", "Failing-First: src/bin_a/broker.rs::keeps_the_fill"
+        a_test = "#[tokio::test(flavor = \"multi_thread\")]\nasync fn keeps_the_fill() {}\n"
+
+        def after_moving(to: dict[str, str], line: str = line, first: str = a_test,
+                         path: str = gone) -> tuple[list[str], list[str]]:
+            change({path: first}, f"the test\n\n{line}")
+            subprocess.run(["git", "-C", str(root), "rm", "-q", "--ignore-unmatch", path], check=True)
+            for at, text in to.items():
+                write(at, text)
+            subprocess.run(["git", *env, "-C", str(root), "commit", "-qm", "moved"], check=True)
+            notes: list[str] = []
+            return check_failing_first(root, "trunk", "the-fill", notes), notes
+
+        found, notes = after_moving({"src/one.rs": a_test})
+        expect("S7: a test this change made and moved, defined once, holds and is said",
+               found == [] and notes == [f"S7: `{line}`: {gone} moved to src/one.rs"])
+        found, notes = after_moving({"src/one.rs": "fn other() {}\n"})
+        expect("S7: a gone file whose test no touched file defines fails",
+               any("no file this change touches defines the test keeps_the_fill" in f for f in found) and notes == [])
+        found, _ = after_moving({"src/one.rs": a_test, "src/two.rs": a_test})
+        expect("S7: a gone file whose test two files define fails, naming both",
+               any("is defined 2 times, in src/one.rs, src/two.rs" in f for f in found))
+        for said, text in [
+            ("a comment", f"// {a_test.replace(chr(10), ' ')}\n/* {a_test} */\nfn other() {{}}\n"),
+            ("a string", f'const T: &str = r#"\n{a_test}"#;\n'),
+            ("a helper", "async fn keeps_the_fill() {}\n"),
+            ("a longer name", a_test.replace("keeps_the_fill", "keeps_the_fill_twice")),
+        ]:
+            found, _ = after_moving({"src/one.rs": text})
+            expect(f"S7: a gone file's test named only in {said} fails",
+                   any("defines the test keeps_the_fill" in f for f in found))
+        found, _ = after_moving({"src/one.rs": "// keeps_the_fill\n"})
+        expect("S7: the file that only names a gone file's test is said",
+               any("named, but not as that test, in src/one.rs" in f for f in found))
+        found, _ = after_moving({"src/one.rs": a_test}, first="fn other() {}\n")
+        expect("S7: a line whose commit never had the test fails",
+               any("which carries the line, has no src/bin_a/broker.rs with keeps_the_fill in it" in f for f in found))
+        found, _ = after_moving({"src/one.rs": a_test}, line="Failing-First: src/a_tests.rs::keeps_the_fill",
+                                path=test_file)
+        expect("S7: a gone file older than the change fails",
+               any("src/a_tests.rs is older than this change" in f for f in found))
+        in_module = "mod fills {\n    #[test]\n    fn keeps_the_fill() {}\n}\nmod others {}\n"
+        for held_there, at, text in [(True, "src/one.rs", in_module), (True, "src/fills.rs", a_test),
+                                     (False, "src/one.rs", a_test),
+                                     (False, "src/one.rs", "mod fills {}\n" + a_test)]:
+            found, _ = after_moving({at: text}, line=f"Failing-First: {gone}::fills::keeps_the_fill", first=in_module)
+            expect(f"S7: a moved test named by its module, in {at}, {'holds' if held_there else 'fails'} by it",
+                   (found == []) is held_there)
+        cased = "class TestFill:\n    @pytest.mark.parametrize('n', [1])\n    def test_kept(self, n): ...\n"
+        for held_there, text in [(True, cased), (False, cased.replace("    @pytest.mark.parametrize('n', [1])\n", "")),
+                                 (False, cased.replace("TestFill", "TestOther")),
+                                 (False, f"T = {cased!r}\n")]:
+            found, _ = after_moving({"tests/test_y.py": text}, path="tests/test_x.py", first=cased,
+                                    line="Failing-First: tests/test_x.py::TestFill::test_kept[1]")
+            expect("S7: a moved pytest id resolves by its class and its cases, or fails", (found == []) is held_there)
         expect("S7: a base that is not there fails rather than passing unread",
                any("not a commit here" in f for f in check_failing_first(root, "origin/nowhere", "fix-x")))
 
