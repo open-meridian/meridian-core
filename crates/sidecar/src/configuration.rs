@@ -13,18 +13,26 @@
 //! announcement can be lost; used as last read for up to 10 minutes when the
 //! conductor cannot answer, and refused past that. Requirement 17's bounds,
 //! as the dashboard keeps them.
+//!
+//! One read is under way at a time, and every call that needs one shares its
+//! outcome, so a silent conductor holds up each call for one read's bound at
+//! most, however many wait. A read that failed isn't made again for
+//! [`FAILED_FOR`] while there is a configuration to answer from. A change
+//! announced while a read is under way begins it again: what was asked before
+//! the change is neither kept nor answered.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use meridian_bus::Bus;
+use meridian_bus::{Bus, BusError};
+use meridian_clock::Deadline;
 use meridian_domain::v1::{
     PluginConfiguration, PluginConfigurationChangedEvent, ReadPluginConfigurationRequest,
 };
 use meridian_pb::v1::RefusalReason;
 use prost::Message;
-use tokio::sync::{watch, Mutex};
+use tokio::sync::watch;
 use tonic::Status;
 
 use crate::service::Sidecar;
@@ -49,8 +57,46 @@ const SECOND_NS: i64 = 1_000_000_000;
 pub(crate) const REFRESH_NS: i64 = 30 * SECOND_NS;
 const CEILING_NS: i64 = 10 * 60 * SECOND_NS;
 
+/// How long the conductor has to answer one read, and how long a call waits
+/// for one.
+const READ_BOUND: Duration = Duration::from_secs(5);
+/// How long after a read that failed the calls are answered from the
+/// configuration held, before one of them has it read again.
+const FAILED_FOR: Duration = Duration::from_secs(5);
+
 /// The configuration, and when it was read.
 type Read = (PluginConfiguration, i64);
+
+/// What one read brought back, for every call that waited on it; none yet
+/// while it is under way.
+type Outcome = Option<Result<PluginConfiguration, Status>>;
+
+/// What is known of the configuration. Its lock is never held across a wait.
+#[derive(Default)]
+struct Known {
+    held: Option<Read>,
+    /// The read under way, if one is.
+    reading: Option<watch::Receiver<Outcome>>,
+    /// Since the last read failed, when the next may be made.
+    failed: Option<Deadline>,
+}
+
+impl Known {
+    /// The configuration held, read at most `within_ns` before `now_ns`.
+    fn held_within(&self, now_ns: i64, within_ns: i64) -> Option<PluginConfiguration> {
+        self.held
+            .as_ref()
+            .filter(|(_, read_at)| now_ns - read_at <= within_ns)
+            .map(|(configuration, _)| configuration.clone())
+    }
+
+    /// What a call is answered with no read: the configuration held, where it
+    /// is fresh, or usable and the last read failed a moment ago.
+    fn unasked(&self, now_ns: i64) -> Option<PluginConfiguration> {
+        let failed = self.failed.is_some_and(|until| !until.left().is_zero());
+        self.held_within(now_ns, if failed { CEILING_NS } else { REFRESH_NS })
+    }
+}
 
 /// Cheap to clone: every clone is the same cache, so a stream holds one.
 #[derive(Clone)]
@@ -59,7 +105,7 @@ pub struct Configuration {
     /// The bus's clock, which is the deployment's.
     clock: Arc<dyn meridian_clock::Clock>,
     instance: String,
-    held: Arc<Mutex<Option<Read>>>,
+    known: Arc<Mutex<Known>>,
     watching: Arc<AtomicBool>,
     /// Bumped whenever the conductor says the configuration changed, so a
     /// stream waiting on it reads again at once.
@@ -81,7 +127,7 @@ impl Configuration {
             clock: bus.clock(),
             bus,
             instance,
-            held: Arc::default(),
+            known: Arc::default(),
             watching: Arc::default(),
             changed: Arc::new(watch::channel(0).0),
         }
@@ -106,30 +152,92 @@ impl Configuration {
         }
     }
 
+    fn known(&self) -> MutexGuard<'_, Known> {
+        self.known.lock().expect("configuration lock poisoned")
+    }
+
     /// This plugin's configuration, as of at most 30 seconds ago, or since
     /// the conductor last announced a change.
     pub(crate) async fn current(&self, now_ns: i64) -> Result<PluginConfiguration, Status> {
         self.watch();
-        // INTERIM(v32): the lock is held across the read, and a failed read isn't remembered, so while the conductor is silent and the configuration held is over 30 seconds old, a plugin's concurrent calls wait up to 5 seconds each, one behind another, until part 3c of v32 item 2
-        let mut held = self.held.lock().await;
-        if let Some((configuration, read_at)) = held.as_ref() {
-            if now_ns - read_at <= REFRESH_NS {
-                return Ok(configuration.clone());
+        let mut reading = {
+            let mut known = self.known();
+            if let Some(configuration) = known.unasked(now_ns) {
+                return Ok(configuration);
             }
-        }
-        match self.read().await {
-            Ok(configuration) => {
-                *held = Some((configuration.clone(), now_ns));
-                Ok(configuration)
-            }
-            Err(failed) => match held.as_ref() {
-                Some((configuration, read_at)) if now_ns - read_at <= CEILING_NS => {
-                    tracing::warn!("the plugin's configuration could not be read again: {failed}");
-                    Ok(configuration.clone())
-                }
-                _ => Err(failed),
+            self.reading(&mut known, now_ns)
+        };
+        // Its own bound beside the read's: one begun again by a change may
+        // take longer than this call waits.
+        let outcome = meridian_clock::within(READ_BOUND, reading.wait_for(Option::is_some)).await;
+        let failed = match outcome {
+            Ok(Ok(read)) => match read.clone().expect("waited for") {
+                Ok(configuration) => return Ok(configuration),
+                Err(failed) => failed,
             },
+            // The bound passed, or the read ended with no outcome.
+            Ok(Err(_)) | Err(_) => crate::typed::refused(BusError::Timeout {
+                topic: PLUGIN_CONFIGURATION.into(),
+                timeout_ms: READ_BOUND.as_millis() as u64,
+            }),
+        };
+        self.known().held_within(now_ns, CEILING_NS).ok_or(failed)
+    }
+
+    /// The read under way, begun by this call where none is.
+    fn reading(&self, known: &mut Known, now_ns: i64) -> watch::Receiver<Outcome> {
+        // One whose task ended with no outcome is not under way.
+        if let Some(reading) = known.reading.as_ref().filter(|r| r.has_changed().is_ok()) {
+            return reading.clone();
         }
+        let (outcome, reading) = watch::channel(None);
+        known.reading = Some(reading.clone());
+        // Heard from here on: under the lock a change is announced under.
+        let mut changes = self.changed.subscribe();
+        let configuration = self.clone();
+        // Its own task, so it ends whichever of its calls gives up.
+        tokio::spawn(async move {
+            loop {
+                let read = tokio::select! {
+                    biased;
+                    Ok(()) = changes.changed() => continue,
+                    read = configuration.read() => read,
+                };
+                if configuration.keep(&changes, &read, now_ns) {
+                    outcome.send_replace(Some(read));
+                    return;
+                }
+            }
+        });
+        reading
+    }
+
+    /// Keep what a read brought back, or that it failed, and say so; or, a
+    /// change having been announced since it was asked, do neither.
+    fn keep(
+        &self,
+        changes: &watch::Receiver<u64>,
+        read: &Result<PluginConfiguration, Status>,
+        now_ns: i64,
+    ) -> bool {
+        let mut known = self.known();
+        if changes.has_changed().unwrap_or(false) {
+            return false;
+        }
+        known.reading = None;
+        match read {
+            Ok(configuration) => {
+                known.held = Some((configuration.clone(), now_ns));
+                known.failed = None;
+            }
+            Err(failed) => {
+                if known.held.is_some() {
+                    tracing::warn!("the plugin's configuration could not be read again: {failed}");
+                }
+                known.failed = Some(Deadline::after(FAILED_FOR));
+            }
+        }
+        true
     }
 
     async fn read(&self) -> Result<PluginConfiguration, Status> {
@@ -140,7 +248,7 @@ impl Configuration {
                 "meridian.v1.ReadPluginConfigurationRequest",
                 ReadPluginConfigurationRequest {}.encode_to_vec(),
                 None,
-                Some(Duration::from_secs(5)),
+                Some(READ_BOUND),
             )
             .await
             .map_err(crate::typed::refused)?;
@@ -168,7 +276,9 @@ impl Configuration {
                 let changed =
                     PluginConfigurationChangedEvent::decode(&delivery.envelope.payload[..]);
                 if matches!(changed, Ok(event) if event.plugin_instance_id == instance) {
-                    *configuration.held.lock().await = None;
+                    let mut known = configuration.known();
+                    known.held = None;
+                    known.failed = None;
                     configuration.changed.send_modify(|seen| *seen += 1);
                 }
             }
@@ -260,3 +370,6 @@ impl Sidecar {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

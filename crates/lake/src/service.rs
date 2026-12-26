@@ -614,6 +614,9 @@ struct Said {
     /// ([`crate::store::Recorded::left_at`]).
     datasets: BTreeMap<String, Option<u64>>,
     subjects: Vec<String>,
+    /// Whether a group took some rows of a part handed to it and not all:
+    /// recorded, and counted nowhere above, since the part is routed again.
+    taken_short: bool,
 }
 
 impl Said {
@@ -2344,17 +2347,23 @@ impl Lake {
         envelope: &Envelope,
     ) -> Result<RecordObservationsReply, String> {
         let keys = row_keys(&rows);
+        // Addressed to this member's owner value (M5 5.3): written here
+        // whole, never split between the groups nor handed on.
+        let addressed = meridian_bus::routing::asked::now().is_some();
+        let first = addressed.then(|| as_routed::first_rows(&rows));
         let mut pending = self.prepared(field, rows, envelope)?;
         let now = self.clock.now_ns();
         let shard = shard_of(envelope);
         let mut said = Said::default();
-        // Addressed to this member's owner value (M5 5.3): written here
-        // whole, never split between the groups nor handed on.
-        let addressed = meridian_bus::routing::asked::now().is_some();
-        if addressed {
-            let whole = std::mem::take(&mut pending);
-            self.record_as_routed(whole, want_id, shard.as_ref(), now, &mut said)
-                .map_err(|failed| refusal_of(failed, field, &keys))?;
+        if let Some(first) = first {
+            let (whole, keys) = (std::mem::take(&mut pending), &keys[..]);
+            let sent = as_routed::AsSent {
+                field,
+                keys,
+                first,
+                envelope,
+            };
+            self.record_as_routed(whole, want_id, shard.as_ref(), now, &mut said, &sent)?;
         }
         // A range a move is switching holds its rows -- its siblings'
         // commit -- until the switch ends, at most `moves.holdSeconds`;
@@ -2368,7 +2377,8 @@ impl Lake {
             let mine = if addressed {
                 BTreeMap::new()
             } else if self.groups.several() {
-                match self.routed(pending, want_id, envelope, &mut said, again)? {
+                let routed = self.routed(pending, want_id, envelope, &mut said, again);
+                match routed.map_err(|refused| as_routed::in_part(refused, &said))? {
                     Some(mine) => mine,
                     None => return Err("handed to the lake's writer group 0".into()),
                 }
@@ -2420,7 +2430,9 @@ impl Lake {
                             failed,
                         ));
                     }
-                    Err(failed) => return Err(refusal_of(failed, field, &keys)),
+                    Err(failed) => {
+                        return Err(as_routed::in_part(refusal_of(failed, field, &keys), &said))
+                    }
                 }
             }
             if held.is_empty() {
@@ -2598,6 +2610,7 @@ impl Lake {
             // INTERIM(v32): the answer of a group handed rows is a count of its own rows of the whole write, by its own view of the ranges, compared with the count handed and never row by row, so where its view differs from this member's the two can match and the write is answered a success with a row recorded nowhere: two ranges moved in opposite directions, or one moved, the group handed it naming another whose own rows of the write are counted instead; ended by v32 item 3, which deletes the hand-off
             let taken = (reply.recorded + reply.restated + reply.unchanged) as usize;
             if taken < handed_rows && std::time::Instant::now() < until {
+                said.taken_short |= taken > 0;
                 if let Err(failed) = self.read_owners_again() {
                     tracing::debug!(%failed, "the ranges' owners were not read again");
                 }
@@ -2888,6 +2901,7 @@ impl Lake {
             mut reply,
             datasets,
             subjects,
+            ..
         } = said;
         reply.watermark = Some(self.places(&datasets)?);
         // What the `lake_record_to_delivery_ms` band reads: from the batch

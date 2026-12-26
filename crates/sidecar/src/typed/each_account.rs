@@ -6,9 +6,9 @@
 //!
 //! How a call ends whose parts end apart (M5 5.4): one part whose outcome is
 //! not known makes the call not known, since a refusal would say that nothing
-//! was recorded; else the refusal of the account named first answers it. The
-//! same key sent again completes either: a part recorded before is answered
-//! as it was.
+//! was recorded; else the refusal of the account named first answers it, with
+//! no retry-after where another part was recorded. The same key sent again
+//! completes either: a part recorded before is answered as it was.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -24,7 +24,7 @@ use prost::Message;
 use tokio::task::JoinSet;
 use tonic::{Code, Status};
 
-use super::{refused, refused_with};
+use super::{recorded_in_part, refused, refused_with};
 use crate::service::Sidecar;
 
 /// The one request a call of several accounts is asked as.
@@ -169,7 +169,10 @@ async fn each(
         }
     }
     if let Some((_, _, answer)) = ended.into_iter().min_by_key(|(how, n, _)| (*how, *n)) {
-        return Err(answer);
+        return Err(match answered.is_empty() {
+            true => answer,
+            false => recorded_in_part(answer),
+        });
     }
     answered.sort_by_key(|(position, _)| *position);
     let events = answered.into_iter().map(|(_, event)| event).collect();

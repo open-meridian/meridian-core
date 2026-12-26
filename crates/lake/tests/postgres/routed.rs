@@ -435,6 +435,60 @@ fn a_head_above_the_writers_token_with_the_record_unread_is_told_to_ask_again() 
     assert!(refused.contains("control database"), "{refused}");
 }
 
+/// A routed write of a dataset not begun yet, the record unread: nothing is
+/// recorded, and it is to be asked again in a second, in the words it was
+/// refused with before.
+#[test]
+fn a_dataset_begun_with_the_record_unread_is_told_to_ask_again() {
+    let (_url, zero, _one) = two_groups("lake-routed-begun");
+    let first = written_by(&zero, 0, "routedbegun");
+    let record = record_of("lake_routed_begun_record", &first, 2, (0, 0));
+    seated(&zero, &record, 0, "lake-0");
+    let new = super::placing::owned_by(0, "routedbegin");
+    let write = || {
+        let rows = vec![trade(&new, "b1", "BTC-USD", 10)];
+        asked::within(Asked::new("g0", &[]), || {
+            zero.record(&new, rows, 5_000)
+                .map_err(StoreError::on_the_bus)
+        })
+    };
+    for reads in [&READS[..1], &READS[1..], &READS[..]] {
+        let refused = unread(&record, reads, write).unwrap_err();
+        assert!(
+            refused.contains(&format!("dataset {new} cannot be begun")),
+            "{refused}"
+        );
+        hold_ended(&refused);
+    }
+    assert_eq!(write().unwrap().recorded, 1);
+}
+
+/// A routed write to a head below its writer's token, which the record is
+/// asked of under the row's lock, the record unread: the same.
+#[test]
+fn a_head_below_the_writers_token_with_the_record_unread_is_told_to_ask_again() {
+    let (url, zero, _one) = two_groups("lake-routed-below");
+    let dataset = written_by(&zero, 0, "routedbelow");
+    let record = record_of("lake_routed_below_record", &dataset, 2, (0, 0));
+    seated(&zero, &record, 0, "lake-0");
+    // As a head its writer's raise did not reach is (M2 3.3, N1).
+    let mut db = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    db.execute(
+        "UPDATE lake_partition SET epoch = epoch - 1 WHERE dataset = $1",
+        &[&dataset],
+    )
+    .unwrap();
+    let write = || {
+        let rows = vec![trade(&dataset, "b1", "BTC-USD", 10)];
+        asked::within(Asked::new("g0", &[]), || {
+            zero.record(&dataset, rows, 5_000)
+                .map_err(StoreError::on_the_bus)
+        })
+    };
+    hold_ended(&unread(&record, &READS, write).unwrap_err());
+    assert_eq!(write().unwrap().recorded, 1);
+}
+
 /// The writer whose seat another took: routed at the new token, "not the
 /// owner"; routed at its own, refused at the head as fenced. The facts of
 /// both name its token and the owner's.

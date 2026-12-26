@@ -487,7 +487,7 @@ impl Store for Spread {
             // Waited for within the hold: a switch's lock, or an item a
             // move let go and has not opened yet (M2 4.2 step 5 and Abort;
             // DL 2026-12-19) -- then asked again where it is now.
-            let now = std::time::Instant::now();
+            let hold_over = || std::time::Instant::now() >= deadline;
             let waits = match acted {
                 // Its own group's partition headed elsewhere: moved home, or
                 // not yet, or the account found in another of the group's
@@ -505,7 +505,7 @@ impl Store for Spread {
                     routed += 1;
                     false
                 }
-                Err(StoreError::Held(_)) if now < deadline => true,
+                Err(StoreError::Held(_)) if !hold_over() => true,
                 // It needs an item its member does not serve. One whose
                 // database did not answer the take's raise (E3): that
                 // database raised again, once, and the act goes on where it
@@ -522,7 +522,17 @@ impl Store for Spread {
                     if !meridian_changes::moves::is_opened_not_yet(&words) {
                         return Err(StoreError::Unavailable(words));
                     }
-                    if now >= deadline {
+                    // Switched since, this member not told (the switch's
+                    // answer lost, M2 2.3): a command addressed to an owner
+                    // value is refused as the record says now (M5 5.3),
+                    // never held for a group the item has left. A record
+                    // not read names no owner: the command stays held.
+                    match self.answers_as_routed(&partition) {
+                        Err(refused) if refused.names_an_owner() => return Err(refused),
+                        _ => {}
+                    }
+                    // As of now: that read's time is the hold's too.
+                    if hold_over() {
                         // The hold run out: refused naming the item (DL
                         // 2026-12-19). Its caller's deadline first, or a
                         // command addressed to an owner value (M5 5.5):

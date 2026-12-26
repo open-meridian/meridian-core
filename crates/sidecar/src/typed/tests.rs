@@ -2615,6 +2615,7 @@ async fn a_service_account_administers_nothing_whatever_it_holds() {
 }
 
 /// Contract v22's admission (W4.9, W4.11, W11.20 to W11.22).
+mod asked_again;
 mod each_account;
 mod order_path;
 
@@ -3096,14 +3097,10 @@ fn every_refusal_reason_with_a_fixed_retry_after_carries_the_tables_figure() {
 
 /// A component's refusal with a status and a retry-after
 /// (`meridian_bus::refusal_status_retrying`) reaches the plugin with that
-/// retry-after only where the contract's row gives it one (review G3, ruled
-/// 2026-12-12): a commit refused by a fenced writer (refusals.tsv's
-/// UNSPECIFIED note) and the agent token's catalogue unread (the agent-token
-/// spec's 1.4). bor's placement not yet made and a member that no longer
-/// writes keep theirs on the bus and carry 0, as sidecar.proto says; so does
-/// a status refusal with none.
+/// retry-after, whatever its topic and words: the mark alone says it. A
+/// status refusal with none carries 0.
 #[test]
-fn only_the_fenced_commit_and_the_catalogue_unread_carry_their_retry_after_to_the_plugin() {
+fn a_status_refusal_carries_the_retry_after_it_is_marked_with_to_the_plugin() {
     const RECORD_ENTRY: &str = "platform.book.command.record-entry";
     let carried = |topic: &str, detail: String| {
         let status = super::refused(meridian_bus::BusError::HandlerFailed {
@@ -3161,7 +3158,7 @@ fn only_the_fenced_commit_and_the_catalogue_unread_carry_their_retry_after_to_th
         ),
         (Code::Unavailable, 0, 1)
     );
-    // bor's placement not yet made, and a member that no longer writes: 0.
+    // bor's placement not yet made, and a member that no longer writes: theirs.
     assert_eq!(
         carried(
             RECORD_ENTRY,
@@ -3170,7 +3167,7 @@ fn only_the_fenced_commit_and_the_catalogue_unread_carry_their_retry_after_to_th
                 "account ACC-1 is not placed in a partition yet: its owner label was not read"
             )
         ),
-        (Code::Unavailable, 0, 0)
+        (Code::Unavailable, 0, 5)
     );
     assert_eq!(
         carried(
@@ -3181,7 +3178,7 @@ fn only_the_fenced_commit_and_the_catalogue_unread_carry_their_retry_after_to_th
                  writes, another taking its place; ask again"
             )
         ),
-        (Code::Unavailable, 0, 0)
+        (Code::Unavailable, 0, 1)
     );
     // A status refusal with none carries none.
     assert_eq!(

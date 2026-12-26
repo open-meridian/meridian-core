@@ -5,6 +5,8 @@
 mod deposed;
 #[path = "routed/each_account.rs"]
 mod each_account;
+#[path = "routed/lost_switch.rs"]
+mod lost_switch;
 #[path = "routed/open_asked.rs"]
 mod open_asked;
 
@@ -224,10 +226,8 @@ fn moved_at(
 /// closes nothing. The owner closes it and asks the new partition's writer
 /// for the open (CTO batch 1226c, Q1): one call, answered with the open,
 /// the account written where it went. The router hands nothing on for an
-/// addressed request, so before this the owner answered that its open was
-/// owed and nobody asked again (CI 51900842543: the account stayed closed
-/// until the sweep, its partition moved meanwhile). Asked again, it is
-/// answered as it opened, and nothing more is entered.
+/// addressed request: before this nobody asked again (CI 51900842543).
+/// Asked again, it is answered as it opened, and nothing more is entered.
 fn closed_by_its_owner_and_opened_by_the_next(
     h: &TwoDatabases,
     account: &str,

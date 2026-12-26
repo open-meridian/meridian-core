@@ -20,6 +20,11 @@ use crate::service::Identity;
 
 fn sidecar(bus: Arc<Bus>) -> Arc<Sidecar> {
     crate::configuration::answer_unlaunched(&bus);
+    under(bus)
+}
+
+/// One beside no conductor yet.
+fn under(bus: Arc<Bus>) -> Arc<Sidecar> {
     let contract = Contract::parse(
         "topic\tkind\tpublisher\tsubscriber\n\
          platform.deployment.event.plugin-reported\tevent\tsidecar\tconductor\n",
@@ -368,4 +373,61 @@ async fn a_report_goes_out_at_once_when_the_figures_change_and_not_for_a_repeat(
             .is_err(),
         "a heartbeat repeating the last sends no report of its own"
     );
+}
+
+/// A conductor started after the sidecar: the first report went to nobody.
+#[tokio::test(start_paused = true)]
+async fn a_report_goes_out_again_within_seconds_of_a_late_conductor_answering() {
+    let bus = memory();
+    let mut reports = bus.subscribe_every(PLUGIN_REPORT);
+    let sidecar = under(Arc::clone(&bus));
+    tokio::spawn(report_forever(Arc::clone(&sidecar)));
+    next(&mut reports).await;
+
+    let nothing = tokio::time::timeout(Duration::from_secs(9), reports.recv()).await;
+    assert!(nothing.is_err(), "no more often while nothing answers");
+    crate::configuration::answer_unlaunched(&bus);
+    tokio::time::timeout(Duration::from_secs(3), reports.recv())
+        .await
+        .expect("sent again once the conductor answers, not 30 seconds later")
+        .expect("the bus is open");
+
+    let began = tokio::time::Instant::now();
+    reports.recv().await.expect("the bus is open");
+    assert!(began.elapsed() >= EVERY, "and once: {:?}", began.elapsed());
+}
+
+/// One the sidecar's own bus refused to send goes out soon after, and is not
+/// tried in a tight loop while it still refuses.
+#[tokio::test(start_paused = true)]
+async fn a_report_not_sent_is_tried_again_within_seconds_a_few_times() {
+    let bus = memory();
+    let mut reports = bus.subscribe_every(PLUGIN_REPORT);
+    let tried = Arc::new(std::sync::Mutex::new(0));
+    let counting = Arc::clone(&tried);
+    let opens = tokio::time::Instant::now() + Duration::from_secs(65);
+    bus.gate_sends(Arc::new(move |topic: &str| {
+        if topic != PLUGIN_REPORT {
+            return Ok(());
+        }
+        *counting.lock().unwrap() += 1;
+        if tokio::time::Instant::now() < opens {
+            return Err("the Lease is past its renew deadline".into());
+        }
+        Ok(())
+    }))
+    .unwrap();
+    let sidecar = sidecar(Arc::clone(&bus));
+    tokio::spawn(report_forever(Arc::clone(&sidecar)));
+
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let soon = *tried.lock().unwrap();
+    assert!((3..=6).contains(&soon), "tried {soon} times in 10 seconds");
+    tokio::time::sleep(Duration::from_secs(50)).await;
+    let by_then = *tried.lock().unwrap();
+    assert!(by_then <= 8, "tried {by_then} times in a minute");
+    tokio::time::timeout(EVERY + Duration::from_secs(5), reports.recv())
+        .await
+        .expect("sent once the bus sends")
+        .expect("the bus is open");
 }

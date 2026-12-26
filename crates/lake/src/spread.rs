@@ -424,6 +424,8 @@ impl Spread {
     ) -> Vec<Result<Recorded>> {
         let mine = self.groups.mine();
         let mut answers: Vec<Option<Result<Recorded>>> = (0..parts.len()).map(|_| None).collect();
+        // Whether a database recorded, or served, any row of each part.
+        let mut some = vec![false; parts.len()];
         let mut pending: Vec<(usize, Vec<Observation>)> = parts.into_iter().enumerate().collect();
         // Whether the take's silent databases were raised again for this
         // write, and whether one answered (E3): once per write.
@@ -470,6 +472,7 @@ impl Spread {
                     }
                 }
                 for ((at, result), rows) in places.into_iter().zip(done).zip(kept) {
+                    some[at] |= result.is_ok();
                     match result {
                         Err(StoreError::NotOwned { partition, group })
                             if group == mine && round < ROUTED_AGAIN =>
@@ -512,12 +515,16 @@ impl Spread {
         }
         answers
             .into_iter()
-            .map(
-                |answer| match answer.unwrap_or_else(|| Ok(Recorded::default())) {
-                    Err(failed) => Err(self.refused(dataset, failed)),
-                    answer => answer,
-                },
-            )
+            .zip(some)
+            .map(|(answer, some)| {
+                let refused = |failed| match (self.refused(dataset, failed), some) {
+                    (failed, true) => failed.in_part(),
+                    (failed, false) => failed,
+                };
+                answer
+                    .unwrap_or_else(|| Ok(Recorded::default()))
+                    .map_err(refused)
+            })
             .collect()
     }
 

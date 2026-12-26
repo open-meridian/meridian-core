@@ -127,7 +127,28 @@ pub enum StoreError {
 /// ([`crate::service::ranges_of_rows`]).
 const RANGE_UNREAD: &str = "the ranges its rows go to could not be read";
 
+/// What a write is refused with where another database recorded a part of
+/// its dataset's rows ([`StoreError::in_part`]).
+const IN_PART: &str = "some rows of its dataset are recorded, or served where nothing is kept, \
+                       and others not";
+
 impl StoreError {
+    /// This refusal of a part of a dataset's rows, another database having
+    /// recorded the rest: one that would say nothing was recorded, by a
+    /// retry-after with no reason, says that some are and carries none. One
+    /// held stays so, since it is tried again within the hold.
+    pub(crate) fn in_part(self) -> Self {
+        match self {
+            StoreError::Held(words) => StoreError::Held(format!("{IN_PART}: {words}")),
+            StoreError::Unavailable(words) if !words.contains(RANGE_UNREAD) => {
+                StoreError::Unavailable(words)
+            }
+            StoreError::Unavailable(_) | StoreError::RecordUnread(_) | StoreError::Fenced(_) => {
+                StoreError::Unavailable(format!("{IN_PART}: {self}"))
+            }
+            other => other,
+        }
+    }
     /// A write of `dataset` whose rows' ranges were not read, to be asked
     /// again. Why is said in the log, not here: the bus reads a cancelled
     /// query's words as a write refused for load.
@@ -159,7 +180,20 @@ impl StoreError {
     /// F1); a precondition, FAILED_PRECONDITION naming its field; every
     /// other failure as the store said it.
     pub fn on_the_bus(self) -> String {
+        let asked = meridian_bus::routing::asked::now().is_some();
         match self {
+            // Recorded in part: never marked to be asked again whole. Not
+            // addressed to an owner value, one held is OVERLOADED as ever.
+            StoreError::Unavailable(words) if words.contains(IN_PART) => {
+                meridian_bus::refusal_with_status(
+                    meridian_bus::RefusalStatus::Unavailable,
+                    &[],
+                    words,
+                )
+            }
+            StoreError::Held(words) if asked && words.contains(IN_PART) => {
+                StoreError::Unavailable(words).on_the_bus()
+            }
             // A request addressed to an owner value, its hold ended first
             // (M5 5.5).
             StoreError::Held(words) if meridian_bus::routing::asked::now().is_some() => {
@@ -193,7 +227,18 @@ impl StoreError {
             }
             StoreError::Fenced(fenced) => fenced.on_the_bus(),
             // A row's range not read: refused naming the dataset, to be
-            // asked again (M2 section 5 rule 8).
+            // asked again (M2 section 5 rule 8), after its retry-after where
+            // it was addressed to an owner value.
+            StoreError::Unavailable(words)
+                if words.contains(RANGE_UNREAD)
+                    && meridian_bus::routing::asked::now().is_some() =>
+            {
+                meridian_bus::refusal_status_retrying(
+                    meridian_bus::RefusalStatus::Unavailable,
+                    meridian_changes::moves::HELD_RETRY_SECONDS,
+                    words,
+                )
+            }
             StoreError::Unavailable(words) if words.contains(RANGE_UNREAD) => {
                 meridian_bus::refusal_with_status(
                     meridian_bus::RefusalStatus::Unavailable,

@@ -65,6 +65,11 @@ pub struct MemoryStore {
     /// refuses a range a move is switching.
     #[cfg(test)]
     held_until: Mutex<Option<(String, std::time::Instant)>>,
+    /// What each write does first, told its dataset, which fails where it
+    /// does.
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    written: Mutex<Option<std::sync::Arc<dyn Fn(&str) -> Result<()> + Send + Sync>>>,
     /// What reading the ranges' owners again does, as a store's record
     /// corrects a member's view.
     #[cfg(test)]
@@ -123,6 +128,13 @@ impl MemoryStore {
     pub(crate) fn hold_for(&self, dataset: &str, long: std::time::Duration) {
         *self.held_until.lock().unwrap() =
             Some((dataset.to_string(), std::time::Instant::now() + long));
+    }
+
+    /// `write` run first by each write, told its dataset, which fails where
+    /// it does: a store that refuses a write, or is slow to.
+    #[cfg(test)]
+    pub(crate) fn on_write(&self, write: impl Fn(&str) -> Result<()> + Send + Sync + 'static) {
+        *self.written.lock().unwrap() = Some(std::sync::Arc::new(write));
     }
 
     /// `read` run whenever the ranges' owners are read again: the record
@@ -460,6 +472,8 @@ impl Store for MemoryStore {
     fn record(&self, dataset: &str, rows: Vec<Observation>, now_ns: i64) -> Result<Recorded> {
         #[cfg(test)]
         {
+            let written = self.written.lock().unwrap().clone();
+            written.map_or(Ok(()), |write| write(dataset))?;
             let mut said = self.said_moved.lock().unwrap();
             if said.as_ref().is_some_and(|(moved, ..)| moved == dataset) {
                 let (partition, group, marked) = said.take().unwrap();
