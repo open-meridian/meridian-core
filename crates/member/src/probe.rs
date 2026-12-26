@@ -536,12 +536,14 @@ async fn answers(domain: &str, component: &str) -> Value {
 
 /// The bus the probe asks on, over `backend`: sending as `component`, as
 /// the component's own bus does. The URL's user is the runtime's shared
-/// one for four of them, and holds no request grant under its own name.
+/// one for four of them, and holds no request grant under its own name. Its
+/// envelope names the component's own instance too: a store refuses one
+/// naming any other (M5 3.4, step 2).
 fn asking_bus(
     backend: std::sync::Arc<dyn meridian_bus::Backend>,
     component: &str,
 ) -> Result<meridian_bus::Bus, String> {
-    let probing = format!("{}-probe", var("MERIDIAN_INSTANCE_ID").unwrap_or_default());
+    let probing = var("MERIDIAN_INSTANCE_ID").unwrap_or_else(|| component.to_string());
     let bus = meridian_bus::Bus::single(&probing, backend, crate::clock());
     bus.send_as(component)?;
     Ok(bus)
@@ -738,7 +740,8 @@ mod tests {
     fn the_probe_asks_as_its_component() {
         for component in ["lake", "bor", "street", "conductor", "instrument"] {
             let backend = std::sync::Arc::new(SentAs::default());
-            asking_bus(backend.clone(), component).unwrap();
+            let bus = asking_bus(backend.clone(), component).unwrap();
+            assert_eq!(bus.instance_id(), component);
             assert_eq!(*backend.0.lock().unwrap(), vec![component.to_string()]);
         }
     }
