@@ -6,9 +6,11 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use meridian_changes::{ReadChangesReply, ReadError};
+
 use super::{Filled, Reached, Spread};
 use crate::postgres::{answering_for, Answered, PostgresStore, Routed, Share};
-use crate::store::{Expiring, Mark, Result, Store, StoreError};
+use crate::store::{Expiring, Mark, Result, Store, StoreError, CONTROL_PARTITION};
 
 /// Partitions a read found by the heads after its map sent it wrong, each
 /// with the database it was found in.
@@ -467,6 +469,43 @@ impl Spread {
             )));
         }
         Ok(crossed.iter().map(|named| (named.clone(), 0)).collect())
+    }
+
+    /// `partition`'s change log, `read` in the database this member's map
+    /// names for it and held to its head there in the answer's own snapshot
+    /// (M2 section 5, rules 3 and 4): one that has moved, or was taken over,
+    /// is read again once where the map read again names it, then refused.
+    /// Never a let-go copy's head: a follower past it would take what it
+    /// applied for lost, and drop it.
+    pub(super) fn changes_where_placed(
+        &self,
+        partition: &str,
+        read: impl Fn(&PostgresStore) -> std::result::Result<ReadChangesReply, ReadError>,
+    ) -> std::result::Result<ReadChangesReply, ReadError> {
+        if self.count() == 1 || partition == CONTROL_PARTITION {
+            return read(self.database(self.of(partition)));
+        }
+        let unavailable = |failed: StoreError| ReadError::Unavailable(failed.to_string());
+        let mut found = Found::new();
+        for last in [false, true] {
+            let share = Share {
+                partitions: vec![partition.to_string()],
+                also: Vec::new(),
+                not: Vec::new(),
+                routed: [(partition.to_string(), self.routed(partition, &found))].into(),
+            };
+            let store = self.database(self.sent(partition, &found));
+            match answering_for(&share, || Ok(read(store))).map_err(unavailable)? {
+                Answered::Whole(answer) => return answer,
+                Answered::Crossed(_) if last => break,
+                Answered::Crossed(crossed) => {
+                    found = self.found_again(&crossed).map_err(unavailable)?;
+                }
+            }
+        }
+        Err(ReadError::Unavailable(format!(
+            "partition {partition} moved, or was taken over, while its changes were read: ask again"
+        )))
     }
 
     /// A read naming an account from its database; one of every account

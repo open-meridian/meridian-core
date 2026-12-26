@@ -3739,6 +3739,7 @@ impl Store for PostgresStore {
                         break;
                     }
                 }
+                shares::look(tx).map_err(failed)?;
                 Ok((page, head, lowest_kept, epoch))
             },
             // What the snapshot read stands whatever its end answers.

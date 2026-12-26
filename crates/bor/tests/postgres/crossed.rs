@@ -12,6 +12,8 @@ use meridian_changes::moves::points;
 
 #[path = "crossed/accounts.rs"]
 mod accounts;
+#[path = "crossed/changes.rs"]
+mod changes;
 #[path = "crossed/events.rs"]
 pub(super) mod events;
 #[path = "crossed/first.rs"]

@@ -960,8 +960,9 @@ impl Store for Spread {
         after: u64,
         most_bytes: usize,
     ) -> std::result::Result<meridian_changes::ReadChangesReply, meridian_changes::ReadError> {
-        self.database(self.of(partition))
-            .read_changes(partition, after, most_bytes)
+        self.changes_where_placed(partition, |store| {
+            store.read_changes(partition, after, most_bytes)
+        })
     }
 
     fn bodies(
