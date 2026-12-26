@@ -8,8 +8,8 @@
 //!   integrity findings and the lake's source switches, read from each
 //!   store's `control` partition over its own
 //!   `platform.{domain}.internal.read-changes` ([`meridian_changes::records`]).
-//!   The book's account moves and its own takeovers and findings join it as
-//!   a [`Source`] when its journal carries them.
+//!   Not the instrument store's, whose log the conductor may not read
+//!   ([`sources`]).
 //! - **`ReadResilienceProfile`** on
 //!   `platform.deployment.query.read-resilience-profile`: per failure class
 //!   (section 10) and per tier (1048), met, met by restart or not met, each
@@ -38,6 +38,8 @@ use meridian_domain::v1::{
 };
 use prost::Message;
 use serde_json::Value;
+
+pub mod sources;
 
 /// The Resilience page's read (W6.39; step 3c's question 4).
 pub const READ_RESILIENCE_TOPIC: &str = "platform.config.query.read-resilience";
@@ -1222,43 +1224,6 @@ fn group_of_member(store: &str, member: &str) -> u32 {
 
 // ── The history ─────────────────────────────────────────────────────────────
 
-/// A store whose `control` partition the history reads: its change log's
-/// domain and the component its records name.
-#[derive(Debug, Clone, Copy)]
-pub struct Source {
-    pub domain: &'static str,
-    pub component: &'static str,
-}
-
-/// The stores whose control partitions carry their takeovers and findings
-/// (contract v30, stage D): the lake (and its source switches), the
-/// instrument store, the street store and the configuration store. The
-/// book's joins when its journal carries them, and its account moves.
-pub const SOURCES: &[Source] = &[
-    Source {
-        domain: "lake",
-        component: "lake",
-    },
-    Source {
-        domain: "reference",
-        component: "instrument",
-    },
-    Source {
-        domain: "street",
-        component: "street",
-    },
-    Source {
-        domain: "config",
-        component: "conductor",
-    },
-    // The book's control journal (step 3d; section 6.3, option (c)): its
-    // takeovers and findings as `~control` entries.
-    Source {
-        domain: "book",
-        component: "bor",
-    },
-];
-
 /// The history the conductor holds: the newest items of every source, each
 /// source read from where it was read to.
 #[derive(Debug, Default)]
@@ -1401,10 +1366,11 @@ impl History {
 
     /// Read each source's control partition on from where it was read to:
     /// a page at a time, its interest in each log held only while it reads.
-    /// A source that does not answer is read again at the next ask.
+    /// A source that does not answer is read again at the next ask, and one
+    /// the conductor may not ask is not asked ([`sources::asked`]).
     pub async fn catch_up(&self, bus: &Bus) {
         let _alone = self.catching_up.lock().await;
-        for source in SOURCES {
+        for source in sources::asked() {
             let mut after = self
                 .held
                 .lock()
