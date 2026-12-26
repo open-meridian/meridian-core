@@ -3,6 +3,7 @@
 //! owner is, so that its asker reaches it in one re-route, or that it is to
 //! be asked again.
 
+use super::super::moves;
 use super::*;
 use meridian_bus::routing::{self, Heard, Next, OwnerMap, Retry};
 use meridian_changes::groups::{owner as rendezvous, Groups};
@@ -14,7 +15,7 @@ use meridian_lake::spread::Spread;
 /// while they are asked.
 struct Members {
     _urls: Vec<Scratch>,
-    members: Vec<Spread>,
+    members: Vec<Arc<Spread>>,
     dataset: String,
     record: Scratch,
 }
@@ -31,9 +32,9 @@ fn members(tag: &str) -> Members {
             urls.iter().enumerate().map(of).collect()
         })
         .collect();
-    let members: Vec<Spread> = stores
+    let members: Vec<_> = stores
         .iter()
-        .map(|each| Spread::new(each.clone(), each[0].groups()))
+        .map(|each| Arc::new(Spread::new(each.clone(), each[0].groups())))
         .collect();
     for member in &members {
         member.adopt().unwrap();
@@ -48,7 +49,7 @@ fn members(tag: &str) -> Members {
     let record = record_of(&format!("{tag}_record"), &dataset, 2, (1, 1));
     for (group, each) in stores.iter().enumerate() {
         let holder = format!("lake-{group}");
-        let seat = taken_over(&members[group], &record, group as u32, &holder);
+        let seat = taken_over(members[group].as_ref(), &record, group as u32, &holder);
         for store in each {
             store.places_through_record(opener(&record), Arc::clone(&seat));
         }
@@ -151,4 +152,130 @@ fn a_control_command_on_any_names_the_rules_group_and_no_token() {
     let refused = missed(&asks(&m.members[1]).unwrap_err());
     assert_eq!(owner_of(&refused), ("g0", Token::new(0, 0)));
     asks(&m.members[0]).expect("its writer's");
+}
+
+/// The broker's offers of one member, by topic.
+#[derive(Default)]
+struct Offers {
+    inner: meridian_bus::MemoryBackend,
+    offered: std::sync::Mutex<std::collections::BTreeMap<String, meridian_bus::Handler>>,
+}
+
+impl meridian_bus::Backend for Offers {
+    fn publish(
+        &self,
+        topic: &str,
+        envelope: meridian_bus::Envelope,
+    ) -> Result<u64, meridian_bus::BusError> {
+        self.inner.publish(topic, envelope)
+    }
+
+    fn subscribe(&self, pattern: &str) -> meridian_bus::Subscription {
+        self.inner.subscribe(pattern)
+    }
+
+    fn subscribe_shared(&self, pattern: &str, group: &str) -> meridian_bus::Subscription {
+        self.inner.subscribe_shared(pattern, group)
+    }
+
+    fn dropped(&self) -> u64 {
+        self.inner.dropped()
+    }
+
+    fn serve(&self, topic: &str, _: &str, handler: meridian_bus::Handler) {
+        let mut offered = self.offered.lock().unwrap();
+        offered.insert(topic.to_string(), handler);
+    }
+}
+
+/// The lake's datasets listed, which needs its writer's memory, asked on
+/// `any` of a reader of two groups' databases that hands no read on: "not
+/// the owner" with the control partition's row in the record, its token
+/// beside it; and answered by that writer in the one re-route its asker
+/// makes, its map holding that token already. The record unread, the read is
+/// to be asked again.
+#[test]
+fn a_read_on_any_reaches_the_control_partitions_writer_in_one_re_route() {
+    use meridian_lake::{hot, reader::ReaderStore, service};
+    use prost::Message;
+    let m = members("lakeanyread");
+    let control = meridian_changes::CONTROL;
+    let mut client = postgres::Client::connect(&m.record, postgres::NoTls).unwrap();
+    let item = moves::item(control);
+    meridian_changes::assignment::seed(&mut client, &item, 0, 0, 1).unwrap();
+    drop(client);
+    let token = token_in(&m.record, control);
+
+    let groups = Groups::new(0, 2).unwrap();
+    let of = |(d, url): (usize, &Scratch)| {
+        let store = PostgresStore::connect(url, 4).unwrap();
+        let store = store.with_groups(groups).with_databases(2);
+        Arc::new(store.in_database(d as u32))
+    };
+    let stores: Vec<_> = m._urls.iter().enumerate().map(of).collect();
+    let unseated: Arc<meridian_changes::assignment::Seated> = Arc::new(|| None);
+    PostgresStore::all_through_record(&stores, Some((opener(&m.record), unseated)));
+    let primary: Arc<dyn Store> = Arc::new(Spread::new(stores, groups));
+    let reading = ReaderStore::new(
+        hot::HotStore::new(Arc::clone(&primary), hot::Bounds::DEFAULT),
+        primary,
+        None,
+        Arc::new(Default::default),
+    );
+    let Members {
+        members, record, ..
+    } = &m;
+    let writing: Arc<dyn Store> = members[0].clone();
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let serving = |store: Arc<dyn Store>, reads_only: bool| {
+        let offers = Arc::new(Offers::default());
+        let clock = Arc::new(SystemClock);
+        let bus = meridian_bus::Bus::single("lake-1", offers.clone(), clock.clone());
+        let lake = runtime.block_on(async {
+            if reads_only {
+                bus.serve_only(meridian_bus::read_after::is_read);
+                return service::serve(Arc::new(bus), store, clock);
+            }
+            service::serve_grouped(Arc::new(bus), store, clock, groups)
+        });
+        lake.configured(&kept(&[&m.dataset]));
+        let handler = offers.offered.lock().unwrap()[service::LIST_DATASETS].clone();
+        (handler, lake)
+    };
+    let (reader, _reads) = serving(reading, true);
+    let (writer, _writes) = serving(writing, false);
+    let envelope = meridian_bus::Envelope {
+        meta: Some(meridian_bus::MessageMeta {
+            topic: service::LIST_DATASETS.into(),
+            publisher_instance_id: "reporting-1".into(),
+            ..Default::default()
+        }),
+        payload_type: "meridian.v1.ListDatasetsRequest".into(),
+        payload: Vec::new(),
+    };
+
+    let refused = reader(envelope.clone()).unwrap_err();
+    let facts = missed(&refused);
+    assert_eq!(
+        (facts.item.as_str(), owner_of(&facts)),
+        (control, ("g0", token))
+    );
+    let row = routing::row(service::LIST_DATASETS).unwrap();
+    let map = OwnerMap::new();
+    map.correct(row.store, control, "g0", token, 0);
+    let (heard, any) = (Heard::Ownership(Some(facts)), routing::Address::any());
+    let next = Retry::default().after(&heard, &map, &row, control, false, &any);
+    let Next::Send(to) = next else {
+        panic!("not sent to the writer: {next:?}");
+    };
+    let routed: Vec<_> = to.routed.iter().cloned().collect();
+    let asked = Asked::new(&to.owner, &routed);
+    let (_, reply) = asked::within(asked, || writer(envelope.clone())).expect("answered there");
+    let listed = meridian_domain::v1::ListDatasetsReply::decode(&reply[..]).unwrap();
+    assert_eq!(listed.datasets.len(), 1);
+
+    hold_ended(&unread(record, &READS[..1], || {
+        reader(envelope.clone()).unwrap_err()
+    }));
 }

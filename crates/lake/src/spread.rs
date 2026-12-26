@@ -31,6 +31,7 @@ mod taking;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use meridian_changes::assignment::Assigned;
 use meridian_changes::groups::Groups;
 use meridian_changes::{ReadChangesReply, ReadError};
 use meridian_domain::v1::{EntitlementsChangedEvent, SourcePriority};
@@ -1330,6 +1331,11 @@ impl Store for Spread {
             Some(Err(failed)) => Err(failed),
             Some(Ok(AsRouted::In(_))) | None => Err(store.moving_between(range, there)),
         }
+    }
+
+    /// The record is one, whichever store asks it.
+    fn row_of_owner(&self, item: &str) -> Result<Option<Assigned>> {
+        self.own().row_of_owner(item)
     }
 
     fn says_owner(&self, ranges: &[String]) {

@@ -3,7 +3,10 @@
 //! ([`Store::answers_as_routed`]), before any work; a range let go is held
 //! for its move's hold, and nothing is passed to another member.
 
+use std::sync::atomic::Ordering;
+
 use meridian_bus::routing::{self, asked};
+use meridian_changes::owning::facts;
 
 use super::*;
 use crate::store::{Result as StoreResult, ShardStamp, StoreError};
@@ -192,21 +195,48 @@ impl Lake {
             .map_err(StoreError::on_the_bus)
     }
 
-    /// What a reader answers a routed read that needs the writer's own acts
-    /// or memory (M5 5.3): "not the owner", naming its group's writer and
-    /// handing nothing on. The token named is the one the read was routed
-    /// by, which its asker follows to the segment beside it (5.4: "an equal
-    /// token with another segment is the reader's answer"). None for a read
-    /// addressed to no owner value.
+    /// This reader member hands a read on `any` that needs the writer's own
+    /// acts to the writer ([`super::READ_FROM_WRITER`]), rather than name it.
+    pub fn hand_reads_on(&self) {
+        self.hands_reads_on.store(true, Ordering::Relaxed);
+    }
+
+    /// What a reader answers a read that needs the writer's own acts or
+    /// memory (M5 5.3): "not the owner", naming the control partition's
+    /// writer and handing nothing on. None for a read to hand on still: one
+    /// on `any` where this member does ([`Self::hand_reads_on`]), or one of
+    /// this process's own.
+    ///
+    /// One addressed to an owner value is named under the token it was
+    /// routed by, which its asker follows to the segment beside it (5.4: "an
+    /// equal token with another segment is the reader's answer"). One on
+    /// `any` was routed by none: the writer and its token are the record's
+    /// row's, since an asker follows no token below its map's; or the rule's
+    /// group with no token where the record holds no row, and the read is to
+    /// be asked again where the row is not read.
     pub(super) fn writers_to_answer(&self, topic: &str) -> Option<String> {
         let control = meridian_changes::CONTROL;
-        let routed = asked::now()?.routed(control).unwrap_or_default();
-        let named = meridian_changes::owning::facts(control, None, None, Some(self.groups.mine()));
-        asked::note(asked::OwnershipFacts {
-            owner_generation: routed.generation,
-            owner_epoch: routed.epoch,
-            ..named
-        });
+        let facts = match asked::now() {
+            Some(asked) => {
+                let routed = asked.routed(control).unwrap_or_default();
+                asked::OwnershipFacts {
+                    owner_generation: routed.generation,
+                    owner_epoch: routed.epoch,
+                    ..facts(control, None, None, Some(self.groups.mine()))
+                }
+            }
+            None if !asked::delivered() || self.hands_reads_on.load(Ordering::Relaxed) => {
+                return None;
+            }
+            None => match self.store.row_of_owner(control) {
+                Ok(row) => {
+                    let rule = meridian_changes::groups::owner(control, self.groups.count());
+                    facts(control, None, row.as_ref(), Some(rule))
+                }
+                Err(unread) => return Some(unread.on_the_bus()),
+            },
+        };
+        asked::note(facts);
         Some(asked::not_the_owner(format!(
             "{topic} needs the lake writer's own acts, and this member serves reads alone"
         )))

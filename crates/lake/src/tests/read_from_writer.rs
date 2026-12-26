@@ -20,6 +20,8 @@ use super::*;
 use crate::hot::{Bounds, HotStore};
 use crate::reader::ReaderStore;
 
+mod on_any;
+
 /// The broker, stood in: its publishes and subscriptions the in-process
 /// backend's, every bus's handlers offered on it, and a request taken by
 /// one of its topic's offerers -- the member `to` names where two offer it,
@@ -106,6 +108,11 @@ struct Members {
 }
 
 fn members(configured: &EntitlementsChangedEvent) -> Members {
+    members_where(configured, true)
+}
+
+/// [`members`]; without `hands_on`, the reader hands no read to the writer.
+fn members_where(configured: &EntitlementsChangedEvent, hands_on: bool) -> Members {
     let clock = Arc::new(ManualClock::at(NOW));
     let broker = Arc::new(Broker {
         inner: MemoryBackend::new(),
@@ -131,6 +138,9 @@ fn members(configured: &EntitlementsChangedEvent) -> Members {
     );
     let reader = service::serve(reader_bus, reading, clock.clone());
     reader.configured(configured);
+    if hands_on {
+        reader.hand_reads_on();
+    }
     let client = Arc::new(Bus::single("reporting-1", broker.clone(), clock.clone()));
     Members {
         broker,

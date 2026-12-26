@@ -17,6 +17,7 @@ use postgres::{GenericClient, IsolationLevel, Transaction};
 use prost::Message;
 use r2d2_postgres::PostgresConnectionManager;
 
+use meridian_changes::assignment::Assigned;
 use meridian_changes::timeline::IDENTITY;
 use meridian_changes::transaction;
 use meridian_domain::date::Date;
@@ -3936,6 +3937,10 @@ impl Store for PostgresStore {
             Routed::Served => Ok(()),
             Routed::In(there) => Err(self.moving_between(range, there)),
         }
+    }
+
+    fn row_of_owner(&self, item: &str) -> Result<Option<Assigned>> {
+        Ok(self.row_in_record(item)?.map(|(row, _)| row))
     }
 
     fn says_owner(&self, ranges: &[String]) {

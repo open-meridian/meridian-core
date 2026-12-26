@@ -1436,6 +1436,11 @@ pub trait Store: Send + Sync {
     /// store says its own, as [`Store::read_owners_again`].
     fn answers_as_routed(&self, range: &str, tried: Option<u32>) -> Result<()>;
 
+    /// The ownership record's row of `item`, read now: none where the record
+    /// holds none, or none is wired. [`StoreError::RecordUnread`] where it
+    /// was not read, never this member's own view. Every store says its own.
+    fn row_of_owner(&self, item: &str) -> Result<Option<meridian_changes::assignment::Assigned>>;
+
     /// The facts of a routed write of `ranges` this store refused as
     /// fenced, said for its refusal (M5 5.3).
     fn says_owner(&self, ranges: &[String]);
