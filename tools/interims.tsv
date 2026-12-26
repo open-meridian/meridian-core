@@ -208,6 +208,7 @@ v33	crates/street/src/postgres.rs	an older release's migrate, run on a schema a 
 v33	deploy/chart/templates/_plugin.tpl	its sidecar asks on inboxes named for its credential,
 v33	deploy/chart/templates/backup.yaml	with backup.path, a directory on the node that takes no group, the backup and its archive run as root, their images' user, the pod naming none, the backup reading the key by DAC_READ_SEARCH; gone with backup.path's survivor (items 9, 10) */}}
 v33	deploy/chart/templates/database.yaml	the WAL archive kept on backup.path, a directory on the node that takes no group, so the archive writing there runs as root, its image's user, switching to the database's; gone with backup.path's survivor (items 9, 10) */}}
+v33	deploy/chart/templates/generation-floor.yaml	the policy is Helm's alone: a GitOps sync back to a chart from before this template, with pruning on, deletes the floor's ConfigMap, Role and RoleBinding, and a member that may not read the floor stops committing; v33 rules how such a sync keeps them
 v33	deploy/chart/templates/preflight-job.yaml	the launched plugins' sidecars (review-core-2c, finding
 v33	e2e/cluster/rollout.py	the rollback arms excuse the book's workload (bor, and its readers') when the checkout carries a book migration
 v33	e2e/cluster/rollout.py	the rollback arms excuse the conductor's workload, and the dashboard waiting on it, when the checkout carries a config migration
