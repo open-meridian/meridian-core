@@ -393,3 +393,46 @@ async fn an_open_its_targets_failover_lost_is_made_again_once() {
 async fn a_settled_open_its_targets_failover_lost_is_made_again_once() {
     an_open_lost_is_made_again_once(true).await;
 }
+
+/// A first placement that stalls after the record's answer, while its
+/// account is placed, moved to another database and settled: its row isn't
+/// made in the database the account left. The act is refused, to be asked
+/// again, and is answered then where the account is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_first_placement_later_than_its_accounts_move_makes_no_row() {
+    let h = Arc::new(blocking(two_databases));
+    let (bus, spread) = member_of(&h, 0);
+    let there = partition_of(1, 1);
+    let account = (0..)
+        .map(|n| unique(&format!("ACC-LATE-PLACED-{n}")))
+        .find(|account| meridian_bor::store::placement_of(account, 8) == partition_of(0, 1))
+        .unwrap();
+    let point = "book.place.recorded";
+    let runtime = tokio::runtime::Handle::current();
+    let meanwhile = {
+        let (h, bus, there) = (Arc::clone(&h), Arc::clone(&bus), there.clone());
+        move |account: &str| {
+            points::disarm(point, account);
+            runtime.block_on(async {
+                open(&bus, account, "INS-AAPL").await;
+                super::super::placing::moved_by_request(&h, 0, account, &there).await
+            })
+        }
+    };
+    points::arm(point, &account, Arc::new(meanwhile));
+    let placed = blocking(|| spread.place_first(&account, &account));
+    let row = |d| spread.database(d).account_row(&account).unwrap();
+    assert_eq!(blocking(|| [0, 1].map(row)), [None, Some(there.clone())]);
+    let refused = placed.expect_err("not placed").to_string();
+    assert!(refused.contains("ask again"), "{refused}");
+    let (at_one, _) = member_of(&h, 1);
+    write_once(&at_one, &account, 1).await.expect("written");
+    let read = blocking(|| spread.book(&account)).unwrap();
+    assert_eq!(read.partition, there, "asked again");
+    assert!(!blocking(|| spread.placement_needed(&account)).unwrap());
+    write_once(&bus, &account, 2)
+        .await
+        .expect("asked again where it was refused");
+    drop((spread, bus, at_one));
+    blocking(move || drop(h));
+}
