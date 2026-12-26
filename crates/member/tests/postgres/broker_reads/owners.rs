@@ -325,10 +325,31 @@ async fn writes_addressed_to_a_stopping_writers_group_are_its_replacements_and_n
 /// Write `at` asked of g1: one re-send where it is refused as fenced, as an
 /// asker re-sends it, or not known at its deadline, as its caller does (M5
 /// 5.5: the client drops what the broker sends it as it leaves). A second
-/// refusal or silence fails.
+/// refusal or silence fails. A writer with no room for it has not taken it:
+/// its retry-after waited and asked again, inside the ask's own deadline
+/// (5.4).
 async fn ask_until_taken(asker: &NatsBackend, at: usize) {
     for attempt in 0..2 {
-        match write(asker, at).await {
+        let by = tokio::time::Instant::now() + ASKED_WITHIN;
+        let answered = loop {
+            let left = by.saturating_duration_since(tokio::time::Instant::now());
+            let answered = write_within(asker, at, left).await;
+            let wait = match &answered {
+                Err(BusError::HandlerFailed { detail, .. }) => {
+                    meridian_bus::refusal_retry_after(detail)
+                        .filter(|_| no_room(detail))
+                        .map(|seconds| Duration::from_secs(seconds.into()))
+                }
+                _ => None,
+            };
+            match wait {
+                Some(wait) if tokio::time::Instant::now() + wait < by => {
+                    tokio::time::sleep(wait).await;
+                }
+                _ => break answered,
+            }
+        };
+        match answered {
             Ok(_) => return,
             Err(BusError::Timeout { .. }) if attempt == 0 => {}
             Err(BusError::HandlerFailed { detail, .. })
@@ -338,8 +359,24 @@ async fn ask_until_taken(asker: &NatsBackend, at: usize) {
     }
 }
 
+fn no_room(detail: &str) -> bool {
+    let overloaded = meridian_pb::v1::RefusalReason::Overloaded as i32;
+    meridian_bus::read_refusal(detail).is_some_and(|(reason, _)| reason == overloaded)
+}
+
+/// An asker's deadline.
+const ASKED_WITHIN: Duration = Duration::from_secs(2);
+
 /// Write `at`, asked of g1 once.
 async fn write(asker: &NatsBackend, at: usize) -> Result<Envelope, BusError> {
+    write_within(asker, at, ASKED_WITHIN).await
+}
+
+async fn write_within(
+    asker: &NatsBackend,
+    at: usize,
+    within: Duration,
+) -> Result<Envelope, BusError> {
     let envelope = Envelope {
         meta: Some(MessageMeta {
             message_id: format!("{at}-{:?}", std::time::Instant::now()),
@@ -349,7 +386,5 @@ async fn write(asker: &NatsBackend, at: usize) -> Result<Envelope, BusError> {
         payload_type: "write".to_string(),
         payload: format!("{at:04}").into_bytes(),
     };
-    asker
-        .request_to(WRITE, "g1", envelope, Duration::from_secs(2))
-        .await
+    asker.request_to(WRITE, "g1", envelope, within).await
 }
