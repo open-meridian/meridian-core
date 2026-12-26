@@ -4744,6 +4744,12 @@ chart-check:
 		echo "$$said" | grep -q "maxLocksPerTransaction is $$low" && echo "$$said" | grep -q "Leave it empty for 512, or set it to more" \
 			|| { echo "chart-check FAILED: maxLocksPerTransaction=$$low was refused without saying what to do: $$said" >&2; exit 1; }; \
 	done; true
+	@# And the migration told it beside the connections, which it waits for
+	@# the restarted server by. Read in the chart's text: a render has no
+	@# database running, so it gives the migration neither.
+	@env="$$(sed -n '/define "meridian-runtime.broughtDatabaseEnv"/,/^{{- end -}}$$/p' deploy/chart/templates/_helpers.tpl)"; \
+	echo "$$env" | grep -A1 "name: MERIDIAN_BROUGHT_DATABASE_MAX_LOCKS$$" | grep -q "databaseMaxLocks" \
+		|| { echo "chart-check FAILED: the migration is not told the brought database's max_locks_per_transaction (MERIDIAN_BROUGHT_DATABASE_MAX_LOCKS)" >&2; exit 1; }
 	@# The lake told how many connections its members hold in all, as
 	@# max_connections counts them: 20 alone, 72 under ha, twice that at
 	@# twice the writer groups.

@@ -1706,14 +1706,17 @@ shared ones), its memory limit as databaseMemoryLimit says. Takes the chart.
 
 {{/*
 The brought database as this release runs it, for the migration
-(MERIDIAN_BROUGHT_DATABASE; meridian_member::migrate_once_it_answers): its
-Service's name and the connections this release gives it, where it runs.
-The migration waits for a server allowing that count, so it migrates on the
+(MERIDIAN_BROUGHT_DATABASE and MERIDIAN_BROUGHT_DATABASE_MAX_LOCKS;
+meridian_member::migrate_once_it_answers): its Service's name and the
+connections this release gives it, and its max_locks_per_transaction, where
+it runs. The migration waits for a server at both, so it migrates on the
 server this release starts and not on one an upgrade is about to replace:
 moving from ha back to tolerant, the primary is replaced only after its
 standbys have gone, and a migration that reached it there was cut (step 3b
 part 6); its replacement starts on the count it last ran with, and restarts
-once on a lower one (files/database.sh). Nothing where the database is not brought or not running (an
+once on a lower one (files/database.sh). And a migration that reached one
+whose lock setting alone is to be raised is refused for want of room in its
+lock table, which is not tried again. Nothing where the database is not brought or not running (an
 install, before first run chooses it): the migration's database is then
 another's, or none yet.
 */}}
@@ -1724,6 +1727,8 @@ another's, or none yet.
 {{- if gt (int (dig "spec" "replicas" 0 (default (dict) $live))) 0 }}
 - name: MERIDIAN_BROUGHT_DATABASE
   value: {{ printf "%s=%s" $name (include "meridian-runtime.databaseMaxConnections" .) | quote }}
+- name: MERIDIAN_BROUGHT_DATABASE_MAX_LOCKS
+  value: {{ include "meridian-runtime.databaseMaxLocks" . | quote }}
 {{- end }}
 {{- end }}
 {{- end -}}
