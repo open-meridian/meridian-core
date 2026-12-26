@@ -13,6 +13,8 @@ use meridian_clock::Deadline;
 use meridian_lake::store::StoreError;
 use meridian_lake::LockTables;
 
+#[path = "lock_room/named.rs"]
+mod named;
 #[path = "lock_room/runs.rs"]
 mod runs;
 

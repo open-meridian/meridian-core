@@ -33,8 +33,10 @@ pub enum StoreError {
 
     /// A read of one dataset that no wait makes room for in its database's
     /// lock table: refused TOO_WIDE with its facts, in the bus's own words.
-    #[error("{0}")]
-    TooWide(String),
+    /// Its service names the dataset's place in the request
+    /// ([`StoreError::of_a_read`]).
+    #[error("{words}")]
+    TooWide { dataset: String, words: String },
 
     #[error("{0}")]
     SchemaAhead(String),
@@ -112,6 +114,20 @@ impl StoreError {
             "dataset {dataset}: {RANGE_UNREAD}, so nothing says which writer group records them: \
              ask again"
         ))
+    }
+
+    /// As the bus carries it to the caller of a read of `sources`: one too
+    /// wide names the dataset's own place in the request, where the request
+    /// named it, and no field where it did not. Every read's request keeps
+    /// its choice in the same field.
+    pub(crate) fn of_a_read(&self, sources: &meridian_domain::v1::SourceChoice) -> String {
+        let words = self.to_string();
+        let StoreError::TooWide { dataset, .. } = self else {
+            return words;
+        };
+        let at = sources.named_datasets.iter().position(|of| of == dataset);
+        let at = at.map(|n| format!("sources.named_datasets[{n}]"));
+        meridian_bus::refusal_also_naming(&words, at.as_slice())
     }
 
     /// As the bus carries it to the writer's caller: held past the hold,

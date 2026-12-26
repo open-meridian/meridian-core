@@ -534,7 +534,7 @@ fn too_wide(dataset: &str, asked: u64, budget: u64) -> Result<()> {
         budget,
         rule: "max_locks_per_transaction".into(),
     };
-    Err(StoreError::TooWide(meridian_bus::refusal_with_facts(
+    let words = meridian_bus::refusal_with_facts(
         RefusalReason::TooWide as i32,
         &RefusalFacts {
             kind: Some(Kind::TooWide(facts)),
@@ -544,7 +544,11 @@ fn too_wide(dataset: &str, asked: u64, budget: u64) -> Result<()> {
              database's lock table has room for {budget}: raise max_locks_per_transaction \
              (database.brought.maxLocksPerTransaction where the chart brings the database)"
         ),
-    )))
+    );
+    Err(StoreError::TooWide {
+        dataset: dataset.to_string(),
+        words,
+    })
 }
 
 fn grown(locks: u64) -> String {

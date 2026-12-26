@@ -107,6 +107,19 @@ pub fn refusal_with_facts(
     format!("{REFUSAL_REASON_PREFIX}{reason} {REFUSAL_FACTS}{hex}] {words}")
 }
 
+/// `refused` with `fields` named beside what it carries already, its facts
+/// with them: for a store's refusal, whose request its service knows. As it
+/// was where it carries no reason, names fields of its own or `fields` is
+/// empty. They come last, as a path may end in `]`, which before a space
+/// ends the code.
+pub fn refusal_also_naming(refused: &str, fields: &[String]) -> String {
+    let coded = refusal_parts(refused).filter(|(_, own, ..)| own.is_empty() && !fields.is_empty());
+    match coded.and_then(|_| refused.split_once("] ")) {
+        Some((head, words)) => format!("{head} {REFUSAL_FIELDS}{}] {words}", fields.join(";")),
+        None => refused.to_string(),
+    }
+}
+
 /// The facts a refusal carries, where it carries any that read.
 pub fn refusal_facts(detail: &str) -> Option<meridian_pb::v1::RefusalFacts> {
     use prost::Message as _;
@@ -671,6 +684,19 @@ mod refusal_status_tests {
         assert_eq!(refusal_facts(&said), Some(facts));
         assert!(refusal_fields(&said).is_empty());
         assert_eq!(refusal_facts(&refusal(47, "none")), None);
+        // And beside the fields its service names, once.
+        let named = refusal_also_naming(&said, &["agents[1]".into()]);
+        assert_eq!(read_refusal(&named), read_refusal(&said));
+        assert_eq!(refusal_facts(&named), refusal_facts(&said));
+        assert_eq!(refusal_fields(&named), ["agents[1]"]);
+        assert_eq!(refusal_also_naming(&named, &["other".into()]), named);
+        assert_eq!(refusal_also_naming(&said, &[]), said);
+        assert_eq!(
+            refusal_also_naming("no code] of", &["a".into()]),
+            "no code] of"
+        );
+        let bare = refusal_also_naming(&refusal(47, "x"), &["a".into()]);
+        assert_eq!(bare, refusal_naming(47, &["a".into()], "x"));
     }
 
     #[test]

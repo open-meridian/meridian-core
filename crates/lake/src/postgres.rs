@@ -2364,7 +2364,10 @@ fn again(failed: &StoreError) -> StoreError {
     match failed {
         StoreError::Fenced(fenced) => StoreError::Fenced(*fenced),
         StoreError::PositionMoved(words) => StoreError::PositionMoved(words.clone()),
-        StoreError::TooWide(words) => StoreError::TooWide(words.clone()),
+        StoreError::TooWide { dataset, words } => StoreError::TooWide {
+            dataset: dataset.clone(),
+            words: words.clone(),
+        },
         StoreError::SchemaAhead(words) => StoreError::SchemaAhead(words.clone()),
         StoreError::Unavailable(words) => StoreError::Unavailable(words.clone()),
         StoreError::Unserved(words) => StoreError::Unserved(words.clone()),
