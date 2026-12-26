@@ -3190,13 +3190,15 @@ impl PostgresStore {
     /// first, or the one the record placed it first in (DL 2026-12-20,
     /// rows part 5 item 4, Q1).
     ///
-    /// `handing` where this member's view holds the account in another
+    /// `record_first` where this member's view holds the account in another
     /// group's partition: the record is asked before this database
-    /// ([`Self::found_to_hand_on`]).
-    fn found_for(&self, command: &mut Command, handing: bool) -> Result<String> {
+    /// ([`Self::found_by_record_first`]). Placed there in another of this
+    /// group's databases, the act is that one's: answered so, as a batch
+    /// here would, with no batch here first.
+    fn found_for(&self, command: &mut Command, record_first: bool) -> Result<String> {
         command.nowhere_else = false;
-        let found = if handing {
-            self.found_to_hand_on(&command.account_id)?
+        let found = if record_first {
+            self.found_by_record_first(&command.account_id)?
         } else {
             self.found(&command.account_id)?
         };
@@ -3227,6 +3229,14 @@ impl PostgresStore {
             Found::Nowhere(first) => {
                 command.nowhere_else = true;
                 Ok(first)
+            }
+            Found::Elsewhere(partition) if record_first && self.groups.owns(&partition) => {
+                // In every database's view, so it is read once.
+                self.learn_recorded_everywhere(&command.account_id, &partition);
+                Err(StoreError::NotOwned {
+                    group: self.groups.mine(),
+                    partition,
+                })
             }
             Found::Here(now)
             | Found::Elsewhere(now)
@@ -3366,10 +3376,7 @@ impl PostgresStore {
                             )));
                         }
                         // In every database's view, so it is read once.
-                        self.learn_recorded(account_id, &found);
-                        for other in self.other_databases() {
-                            other.learn_recorded(account_id, &found);
-                        }
+                        self.learn_recorded_everywhere(account_id, &found);
                         if found != to {
                             partition = found;
                             continue;
@@ -7658,6 +7665,14 @@ impl PostgresStore {
             .lock()
             .expect("placements poisoned")
             .insert(account_id.to_string(), partition.to_string());
+    }
+
+    /// [`Self::learn_recorded`], in the view of each of the book's databases.
+    fn learn_recorded_everywhere(&self, account_id: &str, partition: &str) {
+        self.learn_recorded(account_id, partition);
+        for other in self.other_databases() {
+            other.learn_recorded(account_id, partition);
+        }
     }
 
     /// Whether this member's view holds `account_id` in `partition` by the
