@@ -74,6 +74,40 @@ async fn an_open_handed_on_naming_another_writer_group_is_refused_and_opens_noth
     blocking(move || drop(h));
 }
 
+/// A member never opens another writer group's partition: moved to group 1
+/// and let go still, it is not opened by group 0's member, asked for its
+/// open in either database or by a pass of its follower; group 1's member's
+/// follower opens it, under the token the record holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_moved_partition_is_never_opened_by_another_writer_groups_member() {
+    let h = blocking(two_databases);
+    let partition = partition_of(0, 0);
+    let accounts = accounts_in("ACC-S5D-OTHER", &partition, 1, &h.zero.0, h.zero.1.as_ref()).await;
+    write_once(&h.zero.0, &accounts[0], 1).await.unwrap();
+    blocking(|| {
+        let (ended, opens) = moved_counting_opens(&h, &partition, 1);
+        assert!(matches!(ended, Ended::Moved(..)), "{ended:?}");
+        assert_eq!(opens, 0, "the mover opened group 1's partition");
+        for d in 0..2 {
+            let opened = h.zero.1.database(d).open_from_record(&partition);
+            assert!(matches!(opened, Ok(None)), "database {d}: {opened:?}");
+        }
+        followed_once(&h.zero.1, true);
+        let tips = heads_of(&h.urls, &partition);
+        assert!(tips.iter().all(|tip| tip.let_go), "opened: {tips:?}");
+        followed_once(&h.one.1, true);
+        let tips = heads_of(&h.urls, &partition);
+        assert!(!tips[1].let_go, "opened by its writer: {tips:?}");
+        let row = assignment::now(
+            &mut postgres::Client::connect(&h.record, postgres::NoTls).unwrap(),
+            &item(&partition),
+        );
+        let row = row.unwrap().expect("the record holds a row of it");
+        assert_eq!(tips[1].epoch, row.token.epoch, "{tips:?}");
+    });
+    blocking(move || drop(h));
+}
+
 /// B, condition 2: a deployment admin's move of a partition asked of a
 /// member that does not run the moves -- one that serves the handed-on
 /// open on the same topic -- is the control group's: handed on to it once,
