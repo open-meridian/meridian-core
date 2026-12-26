@@ -193,7 +193,7 @@ fn two_groups_where(pre_check: bool, hot: bool, hands_on: bool) -> Groups2 {
         let bus = Arc::new(Bus::single("lake-1", broker.clone(), clock.clone()));
         stand_ins(&bus);
         if hands_on {
-            bus.hand_writes_on(service::INTERNAL_RECORD, group, service::is_record_write);
+            bus.hand_writes_on(group, service::is_record_write);
         }
         if group > 0 {
             bus.serve_only(service::is_record_write);

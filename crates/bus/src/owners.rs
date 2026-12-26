@@ -1,14 +1,14 @@
-//! A write handed to its partition's owner (step 3d; spec/a-deployment-
+//! A lake write handed to its partition's owner (step 3d; spec/a-deployment-
 //! scales-out-and-fails-over-by-configuration section 6.7): every member of
-//! a store serves its public write topics in the component's queue group,
+//! the lake serves its public write topics in the component's queue group,
 //! and one that does not own a write's partition hands the request on, on
-//! the store's internal topic (`platform.lake.internal.record`,
-//! `platform.book.internal.command`), addressed to the owning writer group
-//! by [`WRITER_GROUP_HEADER`]. Each group's writer offers the internal topic
-//! in a queue group of its own, and leaves a request addressed to another
-//! group unanswered.
+//! [`INTERNAL_RECORD`] alone, addressed to the owning writer group by
+//! [`WRITER_GROUP_HEADER`]. Each group's writer offers that topic in a queue
+//! group of its own, and leaves a request addressed to another group
+//! unanswered. No other store hands anything on: its asker asks the owner
+//! (M5 5.3, 5.4).
 //!
-//! A store's code says a request is another group's with [`hand_to`]; the
+//! The lake's code says a request is another group's with [`hand_to`]; the
 //! bus then hands the request on, unchanged, and answers with the owner's
 //! reply. A request handed here is answered here or refused: never handed
 //! on again ([`handed`]) on a guess, only to the group the record names now
@@ -17,6 +17,12 @@
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+/// The one topic a write is handed on: a lake write, handed to the writer
+/// group owning its datasets, the public write unchanged (step 3d; the
+/// resilience spec's section 6.7).
+// INTERIM(v32): a lake member hands a write of rows another group owns on to it over this topic, the one hand-on left, until A2 (v32.2) has each write's asker address its owners
+pub const INTERNAL_RECORD: &str = "platform.lake.internal.record";
 
 /// The target writer group's number on a hand-off (approved 2026-11-12),
 /// beside `Meridian-Timeout-Ms`.
@@ -65,17 +71,6 @@ pub fn hand_to_named(group: u32) {
 pub fn answered_here() {
     HAND_TO.with(|to| to.set(None));
     NAMED.with(|named| named.set(false));
-}
-
-/// The group this thread's request was said to be is the one the record
-/// names (step 3d; section 6.8): an account's move, closed here, whose open
-/// is its new partition's writer's -- the close names the partition. Handed
-/// on even where the request was handed here, as [`hand_to_named`]; nothing
-/// where no group was said.
-pub fn named_by_the_record() {
-    if HAND_TO.with(Cell::get).is_some() {
-        NAMED.with(|named| named.set(true));
-    }
 }
 
 /// Whether the group said is the one the record names now, cleared.

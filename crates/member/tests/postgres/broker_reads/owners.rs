@@ -128,10 +128,7 @@ async fn writer_taking(each: Duration) -> Writer {
         had: Arc::default(),
         took: Arc::default(),
     };
-    let internal = "platform.stopping-test.internal.command";
-    writer
-        .bus
-        .hand_writes_on(internal, 1, |topic| topic == WRITE);
+    writer.bus.hand_writes_on(1, |topic| topic == WRITE);
     let (stopped, had, took) = (
         Arc::clone(&writer.stopped),
         Arc::clone(&writer.had),

@@ -30,7 +30,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 pub use meridian_bus::owners::{
-    is_record_write, RECORD_LIVENESS, RECORD_QUALITY_ASSESSMENTS, SPLIT_PARTITION, TAKE_SHARD,
+    is_record_write, INTERNAL_RECORD, RECORD_LIVENESS, RECORD_QUALITY_ASSESSMENTS, SPLIT_PARTITION,
+    TAKE_SHARD,
 };
 use meridian_bus::{refusal_with_status, Bus, Envelope, RefusalStatus, ASK_AGAIN_NS};
 pub use meridian_bus::{REDELIVER_STANDING_NS, SWEEP_EVERY};
@@ -168,10 +169,6 @@ pub const LIST_DATASET_GAPS: &str = "platform.lake.query.list-dataset-gaps";
 /// reads the switches of the default reads' sources.
 pub const LIST_SOURCE_SWITCHES: &str = "platform.lake.query.list-source-switches";
 pub const OBSERVATIONS_WANTED: &str = "platform.lake.event.observations-wanted";
-/// A write handed to the writer group owning its datasets (step 3d; the
-/// resilience spec's section 6.7): the public write, unchanged.
-/// INTERIM(v32): removed by contract 31's row 24 (F-P7); v32 item 3 deletes the hand-on.
-pub const INTERNAL_RECORD: &str = "platform.lake.internal.record";
 
 /// The writer group a lake write is its owner's by, read from its request
 /// before its handler checks any row (step 3d; the ownership pre-check

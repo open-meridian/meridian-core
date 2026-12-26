@@ -3168,12 +3168,11 @@ mod heartbeat {
 async fn a_write_another_group_owns_is_passed_to_it_and_answered_by_it() {
     let instance = format!("store-{}", mark("pass"));
     let write = topic("command.record");
-    let internal = topic("internal.command");
     let ran = std::sync::Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
     let mut members = Vec::new();
     for group in 0..2u32 {
         let member = bus(&instance).await;
-        member.hand_writes_on(&internal, group, {
+        member.hand_writes_on(group, {
             let write = write.clone();
             move |topic| topic == write
         });
@@ -3224,14 +3223,13 @@ async fn a_write_another_group_owns_is_passed_to_it_and_answered_by_it() {
 async fn a_passed_write_keeps_its_callers_identity_and_wait() {
     let instance = format!("store-{}", mark("keep"));
     let write = topic("command.record");
-    let internal = topic("internal.command");
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let passed = std::sync::Arc::new(AtomicU64::new(0));
     let slow = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut members = Vec::new();
     for group in 0..2u32 {
         let member = bus(&instance).await;
-        member.hand_writes_on(&internal, group, {
+        member.hand_writes_on(group, {
             let write = write.clone();
             move |topic| topic == write
         });
@@ -3672,14 +3670,13 @@ async fn a_writer_told_to_stop_hands_every_write_on_and_its_handler_never_runs()
     let instance = format!("store-{}", mark("stop"));
     let write = topic("command.record");
     let read = topic("query.read");
-    let internal = topic("internal.command");
     // The first group's member, the second's old writer, and its replacement.
     let ran = Arc::new([AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)]);
     let read_by = Arc::new([AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)]);
     let mut members = Vec::new();
     for (member, group) in [(0usize, 0u32), (1, 1), (2, 1)] {
         let bus = bus(&instance).await;
-        bus.hand_writes_on(&internal, group, {
+        bus.hand_writes_on(group, {
             let write = write.clone();
             move |topic| topic == write
         });
@@ -3773,12 +3770,11 @@ async fn a_writer_fenced_while_it_serves_on_refuses_every_request_to_be_asked_ag
     let instance = format!("store-{}", mark("fenced"));
     let write = topic("command.record");
     let read = topic("query.read");
-    let internal = topic("internal.command");
     // The second group's old writer: every write is the first group's, by
     // the owners it last read.
     let ran = Arc::new(AtomicU64::new(0));
     let old = bus(&instance).await;
-    old.hand_writes_on(&internal, 1, {
+    old.hand_writes_on(1, {
         let write = write.clone();
         move |topic| topic == write
     });
@@ -3863,11 +3859,10 @@ async fn a_writer_fenced_while_it_serves_on_refuses_every_request_to_be_asked_ag
 async fn a_writer_handing_every_write_on_fenced_while_it_serves_on_refuses_at_once() {
     let instance = format!("store-{}", mark("handing-fenced"));
     let write = topic("command.record");
-    let internal = topic("internal.command");
     // The second group's old writer: the write is the second group's, by
     // the owners it last read (stale once the count is lowered).
     let old = bus(&instance).await;
-    old.hand_writes_on(&internal, 1, {
+    old.hand_writes_on(1, {
         let write = write.clone();
         move |topic| topic == write
     });
@@ -3878,7 +3873,7 @@ async fn a_writer_handing_every_write_on_fenced_while_it_serves_on_refuses_at_on
     // The one group's writer: offers the internal topic to group 0, and does
     // not serve the public topic yet.
     let new = bus(&instance).await;
-    new.hand_writes_on(&internal, 0, {
+    new.hand_writes_on(0, {
         let write = write.clone();
         move |topic| topic == write
     });
@@ -3932,14 +3927,13 @@ async fn a_writer_handing_every_write_on_fenced_while_it_serves_on_refuses_at_on
 async fn a_write_whose_owner_was_being_decided_at_the_fence_is_refused_not_passed_on() {
     let instance = format!("store-{}", mark("deciding-fenced"));
     let write = topic("command.record");
-    let internal = topic("internal.command");
     // The second group's old writer, whose owners say the write is the
     // first group's: its decision held until the test lets it go.
     let (entered, mut deciding) = tokio::sync::mpsc::unbounded_channel::<()>();
     let (release, released) = std::sync::mpsc::channel::<()>();
     let released = std::sync::Mutex::new(released);
     let old = bus(&instance).await;
-    old.hand_writes_on(&internal, 1, {
+    old.hand_writes_on(1, {
         let write = write.clone();
         move |topic| topic == write
     });
@@ -3956,7 +3950,7 @@ async fn a_write_whose_owner_was_being_decided_at_the_fence_is_refused_not_passe
     });
     // The first group's writer: offers the internal topic to group 0.
     let new = bus(&instance).await;
-    new.hand_writes_on(&internal, 0, {
+    new.hand_writes_on(0, {
         let write = write.clone();
         move |topic| topic == write
     });

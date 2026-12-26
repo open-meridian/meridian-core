@@ -87,6 +87,27 @@ threads-required = 'num-test-threads'
 filter = 'package(meridian-conductor-bin) & binary(it) & test(/^broker::/)'
 threads-required = 'num-test-threads'
 
+# The lake's hand-on has one topic, and every writer group's members of a test
+# offer it (crates/bus/tests/nats.rs; crates/member/tests/postgres/
+# broker_reads/owners.rs): on the one broker, another test's member of the
+# same group would answer what a test's own hands on. Each runs alone.
+[[profile.default.overrides]]
+filter = '''
+package(meridian-bus) & binary(nats) & (
+  test(=a_passed_write_keeps_its_callers_identity_and_wait)
+  | test(=a_write_another_group_owns_is_passed_to_it_and_answered_by_it)
+  | test(=a_write_whose_owner_was_being_decided_at_the_fence_is_refused_not_passed_on)
+  | test(=a_writer_fenced_while_it_serves_on_refuses_every_request_to_be_asked_again)
+  | test(=a_writer_handing_every_write_on_fenced_while_it_serves_on_refuses_at_once)
+  | test(=a_writer_told_to_stop_hands_every_write_on_and_its_handler_never_runs)
+)
+'''
+threads-required = 'num-test-threads'
+
+[[profile.default.overrides]]
+filter = 'package(meridian-member) & binary(postgres) & test(/^broker_reads::owners::/)'
+threads-required = 'num-test-threads'
+
 # The ownership model's heavy searches (crates/sim/src/ownership/tests.rs,
 # each `#[ignore]` naming make test-sim-ownership; decisions log 2026-12-19,
 # "RULING (A): the ownership model's heavy PR searches get their own named

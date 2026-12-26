@@ -195,19 +195,11 @@ fn answered_to_its_own(sender: &str, reply: &str) -> bool {
     RUNTIME_COMPONENTS.contains(&sender) && crate::inbox::owner(reply) == Some("runtime")
 }
 
-/// Whether `topic` is a row a store's member hands a request on by, to its
+/// Whether `topic` is the row a lake member hands a write on by, to its
 /// owner, keeping its first asker's reply subject (`nats.rs`'s pass).
 fn handed_on(topic: &str) -> bool {
-    // INTERIM(v32): a request a store's member hands on to its owner keeps its first asker's reply subject, so on the three hand-on rows (granted to the stores' own components alone) step 3 is not applied; and the owner's handler is given the forwarding store as the verified sender, not the plugin that first asked, whose name its envelope still carries, so steps 2, 5 and 6 cannot be checked there; until B2 part 4 deletes the hand-on, before B3 part 2 places them (M5 3.4 step 7, 3.6, section 9)
-    matches!(
-        topic.split('.').collect::<Vec<_>>().as_slice(),
-        [
-            "platform",
-            _,
-            "internal",
-            "record" | "command" | "read-from-writer"
-        ]
-    )
+    // INTERIM(v32): a write a lake member hands on to its owner keeps its first asker's reply subject, so on the one hand-on row (granted to the lake alone) step 3 is not applied; and the owner's handler is given the lake as the verified sender, not the plugin that first asked, whose name its envelope still carries, so steps 2, 5 and 6 cannot be checked there; until A2 (v32.2) deletes the hand-on (M5 3.4 step 7, 3.6, section 9)
+    topic == crate::owners::INTERNAL_RECORD
 }
 
 static DROPPED_SUBJECT: AtomicU64 = AtomicU64::new(0);
@@ -688,10 +680,27 @@ mod tests {
     }
 
     /// The hand-on's pass keeps its first asker's reply subject, on the
-    /// stores' own internal rows alone, until B2 part 4.
+    /// lake's record row alone, until A2: the book hands nothing on, nor
+    /// does a reader, so a reply subject of another's is dropped there.
     #[test]
     fn a_request_handed_on_keeps_its_first_askers_reply() {
-        let record = "platform.lake.internal.record";
+        let record = crate::owners::INTERNAL_RECORD;
+        for (row, by) in [
+            ("platform.book.internal.command", "bor"),
+            ("platform.lake.internal.read-from-writer", "lake"),
+        ] {
+            assert_eq!(
+                check(
+                    &format!("{row}.{by}.any"),
+                    row,
+                    "any",
+                    "_INBOX.custody-test-1.x",
+                    true
+                ),
+                Err(Dropped::Reply),
+                "{row}"
+            );
+        }
         assert!(check(
             &format!("{record}.lake.any"),
             record,

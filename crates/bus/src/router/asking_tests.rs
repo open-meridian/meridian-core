@@ -814,9 +814,7 @@ fn a_write_addressed_to_an_owner_value_is_never_handed_on() {
         answer: Box::new(|_, _, _| None),
     });
     let write = "platform.lake.command.record-prices";
-    bus.hand_writes_on("platform.lake.internal.record", 0, move |topic| {
-        topic == write
-    });
+    bus.hand_writes_on(0, move |topic| topic == write);
     bus.route_writes_by(|_, _| Some(1));
     bus.serve(write, |_| {
         assert_eq!(routing::asked::now().unwrap().owner, "g0");
@@ -876,9 +874,7 @@ async fn a_request_the_broker_delivers_on_any_is_no_act_of_this_process() {
     assert_eq!(on_any(), "true");
     let own = bus.call(topic, "Q", vec![], None, None).await.unwrap();
     assert_eq!(own.0, "false", "an act of this process's own");
-    bus.hand_writes_on("platform.book.internal.command", 0, move |asked| {
-        asked == topic
-    });
+    bus.hand_writes_on(0, move |asked| asked == topic);
     assert_eq!(on_any(), "false", "the hand-on still answers it");
 }
 

@@ -100,7 +100,7 @@ fn a_writer() -> (Arc<Told>, Arc<Bus>) {
         Arc::new(meridian_clock::SystemClock),
     ));
     told.bus.set(Arc::downgrade(&bus)).unwrap();
-    bus.hand_writes_on("platform.book.internal.command", 1, |topic| topic == WRITE);
+    bus.hand_writes_on(1, |topic| topic == WRITE);
     bus.serve(WRITE, |_| Ok(("R".into(), vec![])));
     bus.serve_as_writer_of(1).unwrap();
     (told, bus)

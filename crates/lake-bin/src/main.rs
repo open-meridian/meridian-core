@@ -745,11 +745,7 @@ fn run() -> Result<(), String> {
         // work. Before the lake's handlers.
         if groups.several() {
             hot.for_group(groups);
-            bus.hand_writes_on(
-                meridian_lake::service::INTERNAL_RECORD,
-                groups.mine(),
-                meridian_lake::service::is_record_write,
-            );
+            bus.hand_writes_on(groups.mine(), meridian_lake::service::is_record_write);
             // Its owner decided from the request first (the ownership
             // pre-check decided 2026-11-13): a write wholly another group's
             // handed to it before any of its rows is checked.

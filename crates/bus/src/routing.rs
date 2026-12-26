@@ -83,8 +83,10 @@ pub fn is_sender(segment: &str) -> bool {
 }
 
 /// The internal request rows that take both tail tokens (4.3): a store's
-/// change-log read, a store's shard raise, and until part 4 deletes them
-/// the hand-on rows.
+/// change-log read, a store's shard raise, the lake's hand-on
+/// ([`crate::owners::INTERNAL_RECORD`], until A2), a booking's child entries
+/// (`command`, which nothing sends in v32), and the readers' row, which
+/// nothing sends or serves and contract 32.1 takes away with its grant.
 const INTERNAL_REQUESTS: [&str; 5] = [
     "read-changes",
     "raise-shard",

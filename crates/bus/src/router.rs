@@ -389,8 +389,6 @@ pub type SendGate = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 /// A member's hand-off of writes to their owners.
 #[derive(Clone)]
 struct Routing {
-    /// The store's internal topic a write is handed on.
-    internal: String,
     /// Which of its topics are writes.
     writes: Serves,
     /// The group a write is its owner's by, read from the request before
@@ -719,7 +717,7 @@ impl Bus {
                     return None;
                 }
                 let group = (route.owner_of.as_ref()?)(&asked, envelope)?;
-                (group != route.group).then(|| (route.internal.clone(), group))
+                (group != route.group).then(|| (crate::owners::INTERNAL_RECORD.to_string(), group))
             },
             refusing,
         );
@@ -738,17 +736,17 @@ impl Bus {
     /// its owner (step 3d; the resilience spec's section 6.7): every topic
     /// `writes` says is a write is answered as ever, but where its store
     /// says, by [`crate::owners::hand_to`], that the write is another
-    /// group's, the request is handed on `internal`, unchanged and
-    /// addressed to that group, and answered with the owner's reply. And
-    /// `internal` offered to this group alone: a write handed here is
+    /// group's, the request is handed on [`crate::owners::INTERNAL_RECORD`],
+    /// unchanged and addressed to that group, and answered with the owner's
+    /// reply. And that topic offered to this group alone: a write handed here is
     /// answered by its public topic's own handler, never handed on again.
     /// With one writer group nothing calls this, and nothing is handed on.
     pub fn hand_writes_on(
         &self,
-        internal: &str,
         group: u32,
         writes: impl Fn(&str) -> bool + Send + Sync + 'static,
     ) {
+        let internal = crate::owners::INTERNAL_RECORD;
         let writes: Serves = Arc::new(writes);
         let owner_of = self
             .routing
@@ -757,7 +755,6 @@ impl Bus {
             .as_ref()
             .and_then(|routing| routing.owner_of.clone());
         *self.routing.write().expect("routing poisoned") = Some(Routing {
-            internal: internal.to_string(),
             writes: Arc::clone(&writes),
             owner_of,
             group,
@@ -794,7 +791,7 @@ impl Bus {
     }
 
     /// `envelope`, a write of `topic`, handed to writer group `group` on the
-    /// internal topic [`Bus::hand_writes_on`] named, and answered with the
+    /// internal topic [`Bus::hand_writes_on`] offers, and answered with the
     /// owner's reply (step 3d): what a member does with each other group's
     /// part of a write spanning several. Called from a handler, off the
     /// runtime's own threads. Refused where no hand-off is configured.
@@ -847,10 +844,9 @@ impl Bus {
         let hands = route.is_some();
         self.handing
             .store(hands, std::sync::atomic::Ordering::SeqCst);
-        let internal = route.map(|route| route.internal);
         let what = crate::backend::Withdrawn {
             topics: Arc::new(move |topic: &str| {
-                internal.as_deref() == Some(topic) || leaves(topic)
+                (hands && topic == crate::owners::INTERNAL_RECORD) || leaves(topic)
             }),
             shared_work: true,
         };
@@ -1792,9 +1788,7 @@ mod tests {
         for spanning in [true, false] {
             let bus = Arc::new(bus());
             let write = "platform.lake.command.record-prices";
-            bus.hand_writes_on("platform.lake.internal.command", 1, move |topic| {
-                topic == write
-            });
+            bus.hand_writes_on(1, move |topic| topic == write);
             let (entered, running) = std::sync::mpsc::channel::<()>();
             let (release, released) = std::sync::mpsc::channel::<()>();
             let (entered, released) = (
@@ -2188,7 +2182,7 @@ fn hand(route: &Routing, group: u32, topic: &str, envelope: Envelope) -> Handler
     }
     let started = std::time::Instant::now();
     let answered = handle.block_on(route.backend.request_to_group(
-        &route.internal,
+        crate::owners::INTERNAL_RECORD,
         envelope,
         timeout,
         group,
