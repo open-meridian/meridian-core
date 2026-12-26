@@ -10426,8 +10426,11 @@ def write_scale(s):
 # ── Two writer groups (step 3d, stage G) ──────────────────────────────────
 
 # The internal topics a write is handed to its owning group on (the
-# resilience spec's section 6.7).
-WRITES_HANDED_ON = ("platform.lake.internal.record", "platform.book.internal.command")
+# resilience spec's section 6.7): the lake's writes of rows alone.
+WRITES_HANDED_ON = ("platform.lake.internal.record",)
+# The book's, which no member serves: its grant and its row stay in the
+# contract until 32.1.
+BOOK_INTERNAL = "platform.book.internal.command"
 
 
 def handed_on_counts():
@@ -10446,10 +10449,16 @@ def handed_on_counts():
             for sub in connection.get("subscriptions_list_detail", []) or []:
                 topic, _, tail = (sub.get("subject") or "").rpartition(".")
                 topic = topic.rpartition(".")[0]
-                if topic in WRITES_HANDED_ON and tail:
+                if topic in (*WRITES_HANDED_ON, BOOK_INTERNAL) and tail:
                     key = (topic, sub.get("qgroup", ""))
                     counts[key] = counts.get(key, 0) + int(sub.get("msgs", 0))
     return counts
+
+
+def book_acts_handed_on(counts):
+    """Each queue group of the book that serves its internal topic, with the
+    messages it took: none, since a book act is asked of its owner (M5 5.3)."""
+    return {group: n for (topic, group), n in counts.items() if topic == BOOK_INTERNAL}
 
 
 # The lake's control group's sweep, as lake-bin runs it (main.rs, "At start
@@ -10690,7 +10699,8 @@ def writer_groups(s):
     s.check(acted.isdigit() and int(acted) > 0,
             f"writer groups: the driver's orders committed in P0 by the book's group 1 since ({acted} entries)")
     # Each internal topic's messages to its group-1 queue group. Only a lake
-    # write of rows is handed on; a book act is asked of its owner (M5 5.3).
+    # write of rows is handed on. The book's group 1 was asked its own acts
+    # by their askers: its entries above, and none on the internal topic.
     # In `ha` a data plugin's lake writes reach every group by the lake's
     # write-ahead stream, never by a hand-off (section 6.1): there, group
     # 1's own place in the stream, moved since, says it took them.
@@ -10705,6 +10715,9 @@ def writer_groups(s):
             continue
         to_one = sum(n for (subject, group), n in counts.items() if subject == topic and group.endswith(".group-1"))
         s.check(to_one > 0, f"writer groups: writes handed to group 1 on {topic} ({to_one} as the broker counts)")
+    by_hand = book_acts_handed_on(counts)
+    s.check(not by_hand, f"writer groups: no member of the book serves {BOOK_INTERNAL}, so none took a message on it "
+            f"({by_hand or 'none'}, as the broker counts)")
     s.note(f"writer groups: the hand-offs by topic and queue group: {counts}")
     driver_rpo_held(s, "writer groups")
     print("G: two writer groups held", flush=True)

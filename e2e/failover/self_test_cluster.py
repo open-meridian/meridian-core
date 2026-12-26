@@ -927,6 +927,16 @@ class HandedOnCounts(unittest.TestCase):
                                ("platform.book.internal.read-changes.*.any", "bor.group-1", 3)])
         self.assertEqual(counts, {})
 
+    def test_the_lakes_writes_of_rows_alone_are_asked_to_be_handed_on(self):
+        self.assertEqual(run.WRITES_HANDED_ON, ("platform.lake.internal.record",))
+
+    def test_a_member_of_the_book_that_serves_its_internal_topic_is_told_by_its_group(self):
+        lake = ("platform.lake.internal.record.*.any", "lake.group-1", 5)
+        self.assertEqual(run.book_acts_handed_on(self.counted([lake])), {})
+        self.assertEqual(run.book_acts_handed_on(self.counted(
+            [lake, ("platform.book.internal.command.*.any", "bor.group-1", 7),
+             ("platform.book.internal.command.*.any", "bor.group-0", 0)])), {"bor.group-1": 7, "bor.group-0": 0})
+
 
 class Heads:
     """Each store's heads over two databases as the moves-home checks read
