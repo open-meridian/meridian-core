@@ -253,3 +253,77 @@ async fn a_row_opened_since_an_old_one_was_read_is_kept_by_the_open_that_read_it
     wrote.expect("written where it is open");
     blocking(move || drop(m));
 }
+
+/// Every row of the schema at `url` as it is now, kept beside it.
+fn kept_as_it_is(url: &str) -> Vec<String> {
+    let mut client = postgres::Client::connect(url, postgres::NoTls).unwrap();
+    let tables = "SELECT relname::text FROM pg_class
+                   WHERE relnamespace = current_schema()::regnamespace
+                     AND relkind IN ('r', 'p') AND NOT relispartition";
+    let tables = client.query(tables, &[]).unwrap();
+    let tables: Vec<String> = tables.iter().map(|row| row.get(0)).collect();
+    for table in &tables {
+        let keep = format!("CREATE TABLE \"kept_{table}\" AS SELECT * FROM \"{table}\"");
+        client.batch_execute(&keep).unwrap();
+    }
+    tables
+}
+
+/// The database at `url` back as [`kept_as_it_is`] left it: failed over to a
+/// replica that had none of its commits since.
+fn failed_over_to(url: &str, tables: &[String]) {
+    let mut client = postgres::Client::connect(url, postgres::NoTls).unwrap();
+    let mut back = "BEGIN; SET LOCAL session_replication_role = replica;".to_string();
+    for table in tables {
+        back += &format!(
+            "DELETE FROM \"{table}\"; INSERT INTO \"{table}\" SELECT * FROM \"kept_{table}\";"
+        );
+    }
+    client.batch_execute(&(back + "COMMIT;")).unwrap();
+}
+
+/// A move's target failed over to before the open, the database the account
+/// left not let go yet: the open is made again, by the control group's sweep
+/// or by the same request sent again, and once; the other of the two then
+/// opens nothing more, and the account is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_open_its_targets_failover_lost_is_made_again_once() {
+    for (tag, by_sweep) in [("SWEPT", true), ("ASKED", false)] {
+        let m = Moving::begun(&format!("ACC-OPEN-LOST-{tag}")).await;
+        let (account, to) = (m.asked.account_id.clone(), m.asked.target_partition.clone());
+        let (point, url) = ("book.account.switched", m.h.urls[1].to_string());
+        let kept = Arc::new(std::sync::OnceLock::new());
+        let keep = kept.clone();
+        let keeps = move |_: &str| -> Result<(), String> {
+            let as_it_is = || kept_as_it_is(&url);
+            keep.get_or_init(|| std::thread::scope(|on| on.spawn(as_it_is).join().unwrap()));
+            Ok(())
+        };
+        points::arm(point, &account, Arc::new(keeps));
+        m.ask_not_let_go().await;
+        points::disarm(point, &account);
+        assert_eq!(m.rows(), [m.there(), m.there()], "not let go");
+        let opens = || {
+            let opens = |d| {
+                let journal = m.spread.database(d).journal(&account).unwrap();
+                let opens = journal.iter().filter(|e| meridian_bor::journal::opens(e));
+                opens.count()
+            };
+            blocking(|| [0, 1].map(opens))
+        };
+        assert_eq!(opens(), [0, 1]);
+        blocking(|| failed_over_to(&m.h.urls[1], kept.get().expect("kept")));
+        assert_eq!(opens(), [0, 0], "its open lost");
+        if by_sweep {
+            let swept = || super::super::placing::swept_until_opened(&m.h, &account, &to);
+            assert!(blocking(swept), "opened by the sweep");
+        }
+        m.ask().await.expect("open there");
+        assert_eq!((m.swept(), opens()), (0, [0, 1]), "once");
+        assert_eq!(m.rows(), [None, m.there()]);
+        let (bus, _one) = member_of(&m.h, 1);
+        let wrote = write_once(&bus, &account, 1).await;
+        wrote.expect("written where it is open");
+        blocking(move || drop(m));
+    }
+}
