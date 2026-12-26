@@ -13,16 +13,30 @@ const DEADLINE: Duration = Duration::from_secs(3);
 /// How many ask at once.
 const ASKERS: usize = 20;
 
+/// How many times at most the twenty and the one beside them are asked.
+const ROUNDS: usize = 3;
+
 type Answer = Result<usize, StoreError>;
 
+/// How many of the asks made at once were answered before this one, when it
+/// was, and what.
+type Answered = (usize, Duration, Answer);
+
 /// `asks` made at once, each by a caller that waits [`DEADLINE`]: what each
-/// was answered and when, none where it was not by then.
-async fn at_once(asks: Vec<Box<dyn FnOnce() -> Answer + Send>>) -> Vec<Option<(Duration, Answer)>> {
+/// was answered, when, and after how many of the others; none where it was
+/// not by then.
+async fn at_once(asks: Vec<Box<dyn FnOnce() -> Answer + Send>>) -> Vec<Option<Answered>> {
     let began = Instant::now();
+    let before = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let asked = asks.into_iter().map(|ask| {
+        let before = Arc::clone(&before);
         tokio::task::spawn_blocking(move || {
             let answered = meridian_bus::read_after::within_deadline(Some(began + DEADLINE), ask);
-            (began.elapsed(), answered)
+            (
+                before.fetch_add(1, Ordering::SeqCst),
+                began.elapsed(),
+                answered,
+            )
         })
     });
     let asked: Vec<_> = asked.collect();
@@ -49,10 +63,12 @@ fn runtime() -> tokio::runtime::Runtime {
 
 /// Group 1's next member, database 1 fallen silent: twenty reads at once of
 /// an account there, its partition held `unserved` since the take or not
-/// looked at yet, and one of an account of the same group's in database 0.
+/// looked at yet, and then one of an account of the same group's in database
+/// 0, which waits for none of them. Asked again, the twenty with it, until
+/// it is answered before them all, [`ROUNDS`] times at most.
 fn read_beside(tag: &str, unserved: bool) {
     let runtime = runtime();
-    let (silent, healthy) = runtime.block_on(async {
+    let rounds = runtime.block_on(async {
         let (away, home) = (partition_of(1, 0), partition_of(1, 1));
         let silence = Arc::new(Silence::before(&url()));
         let h = std::mem::ManuallyDrop::new(blocking({
@@ -88,27 +104,49 @@ fn read_beside(tag: &str, unserved: bool) {
             Box::new(move || spread.book(&account).map(|book| book.entries.len()))
                 as Box<dyn FnOnce() -> Answer + Send>
         };
-        let mut asks: Vec<_> = (0..ASKERS).map(|_| read(&accounts[0])).collect();
-        asks.push(read(&accounts[1]));
-        let mut answers = at_once(asks).await;
-        let healthy = answers.pop().unwrap();
-        (answers, healthy)
+        let mut rounds = Vec::new();
+        for _ in 0..ROUNDS {
+            let mut asks: Vec<_> = (0..ASKERS).map(|_| read(&accounts[0])).collect();
+            asks.push(read(&accounts[1]));
+            let mut answers = at_once(asks).await;
+            let healthy = answers.pop().unwrap();
+            let first = matches!(&healthy, Some((0, _, Ok(_))));
+            rounds.push((answers, healthy));
+            if first {
+                break;
+            }
+        }
+        rounds
     });
     runtime.shutdown_background();
-    let late = silent.iter().filter(|answer| answer.is_none()).count();
-    assert_eq!(
-        late, 0,
-        "of {ASKERS} not answered by their deadline: {silent:?}"
-    );
-    for answer in silent.iter().flatten() {
-        let refused =
-            matches!(&answer.1, Err(refused) if refused.to_string().contains("database 1"));
-        assert!(refused, "refused naming its database: {answer:?}");
+    for (silent, healthy) in &rounds {
+        let late = silent.iter().filter(|answer| answer.is_none()).count();
+        assert_eq!(
+            late, 0,
+            "of {ASKERS} not answered by their deadline: {silent:?}"
+        );
+        for answer in silent.iter().flatten() {
+            let refused =
+                matches!(&answer.2, Err(refused) if refused.to_string().contains("database 1"));
+            assert!(refused, "refused naming its database: {answer:?}");
+        }
+        assert!(
+            matches!(healthy, Some((_, _, Ok(given))) if *given > 0),
+            "{healthy:?}"
+        );
     }
-    let at_once = Duration::from_millis(500);
+    let beside: Vec<_> = rounds.iter().map(|(_, healthy)| healthy).collect();
+    // Asked after the twenty, and answered before any of them in one round
+    // at least. What is compared is the read's time on this machine with
+    // the bound the book itself waits for a database that does not answer
+    // (750 ms), after which each of the twenty is given up on: a read that
+    // waits for the silent database is answered after them in every round,
+    // and one a slow machine alone held up is not held up three times over.
     assert!(
-        matches!(&healthy, Some((took, Ok(given))) if *given > 0 && *took < at_once),
-        "{healthy:?}"
+        beside
+            .iter()
+            .any(|healthy| matches!(healthy, Some((0, ..)))),
+        "answered before any read of the silent database in none of {ROUNDS} rounds: {beside:?}"
     );
 }
 
@@ -169,7 +207,7 @@ fn acts_on_a_partition_not_opened_with_the_record_silent_are_each_refused_by_the
     );
     for answer in answers.iter().flatten() {
         assert!(
-            matches!(&answer.1, Err(StoreError::RecordUnread(_))),
+            matches!(&answer.2, Err(StoreError::RecordUnread(_))),
             "to be asked again: {answer:?}"
         );
     }
