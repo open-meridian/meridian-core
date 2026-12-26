@@ -2549,6 +2549,26 @@ fn a_jobs_read_is_the_clients_and_the_field_is_the_analytics_components_alone() 
         crate::service::reader_of(&on_behalf(crate::service::ANALYTICS, "reporting-1")),
         crate::config::Reader::Plugin("reporting-1".into())
     );
+    // Analytics by its verified sender, never by what an envelope says of
+    // a plugin's credential (M5 3.4; Q1).
+    let sent_by = |name: &str, publisher: &str| {
+        use meridian_bus::sender::{class_of, within, Sender, Verified};
+        let sender = Sender {
+            name: name.into(),
+            class: class_of(name),
+        };
+        within(Verified::Sender(sender), || {
+            crate::service::reader_of(&on_behalf(publisher, "reporting-1"))
+        })
+    };
+    assert_eq!(
+        sent_by("analytics-2", "analytics-2"),
+        crate::config::Reader::Plugin("reporting-1".into())
+    );
+    assert_eq!(
+        sent_by("reporting-2", crate::service::ANALYTICS),
+        crate::config::Reader::Plugin(crate::service::ANALYTICS.into())
+    );
     // From a plugin's sidecar the field is ignored: the reader is itself.
     assert_eq!(
         crate::service::reader_of(&on_behalf("reporting-2", "reporting-1")),

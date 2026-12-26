@@ -640,7 +640,7 @@ impl meridian_changes::ChangeLog for LakeLog {
     }
 }
 
-/// The analytics component's instance where nothing names another (W12.2).
+/// The analytics component, as the contract names it (W12.2).
 pub const ANALYTICS: &str = "analytics";
 
 /// Ruling 957 (b): glibc's free memory handed back to the system, as every
@@ -649,21 +649,11 @@ fn release_to_system() {
     meridian_budget::sweep::release_to_system();
 }
 
-static ANALYTICS_INSTANCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-
-/// Name the analytics component's instance, every copy of it: the one
-/// publisher whose `on_behalf_of_instance_id` the lake reads. Set once, by
-/// the lake's process at start, from what the chart says; [`ANALYTICS`]
-/// otherwise.
-pub fn reads_for_analytics(instance: &str) {
-    let _ = ANALYTICS_INSTANCE.set(instance.to_string());
-}
-
-fn analytics_instance() -> &'static str {
-    ANALYTICS_INSTANCE
-        .get()
-        .map(String::as_str)
-        .unwrap_or(ANALYTICS)
+/// Whether the analytics component itself asked: the one whose
+/// `on_behalf_of_instance_id` the lake reads, and whose execution costs it
+/// records.
+fn analytics_asked(envelope: &Envelope) -> bool {
+    meridian_bus::sender::asked_by(ANALYTICS, envelope.meta.as_ref())
 }
 
 pub(crate) fn reader_of(envelope: &Envelope) -> Reader {
@@ -672,7 +662,7 @@ pub(crate) fn reader_of(envelope: &Envelope) -> Reader {
         // entitlements and its role's kinds, never the component's own.
         Some(meta)
             if meta.account_scope_applies
-                && meta.publisher_instance_id == analytics_instance()
+                && analytics_asked(envelope)
                 && !meta.on_behalf_of_instance_id.is_empty() =>
         {
             Reader::Plugin(meta.on_behalf_of_instance_id.clone())
@@ -3708,7 +3698,7 @@ impl Lake {
                 words,
             )
         };
-        if publisher(envelope) != analytics_instance() {
+        if !analytics_asked(envelope) {
             return Err(meridian_bus::refusal_with_status(
                 meridian_bus::RefusalStatus::PermissionDenied,
                 &[],

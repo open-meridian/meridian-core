@@ -680,6 +680,8 @@ pub fn refusals_said(detail: &str) -> Vec<Refusal> {
 }
 
 thread_local! {
+    /// Whether the write this thread answers was handed here ([`handed_here`]).
+    static HANDED_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Who asked the request being answered on this thread.
     static VERIFIED: RefCell<Verified> = const { RefCell::new(Verified::Here) };
 }
@@ -717,6 +719,46 @@ pub fn sent_by(claimed: &str) -> bool {
         Verified::Here => true,
         Verified::Sender(sender) => !claimed.is_empty() && sender.name == claimed,
         Verified::Unnamed => false,
+    }
+}
+
+/// Whether `component` itself asked the request this thread answers,
+/// `meta` its envelope's: the verified sender's name is one reserved to it
+/// ([`component_of`]), whatever the envelope says. A request answered in
+/// the process is its own component's, and its envelope says which.
+///
+/// Of a write a lake member handed here the verified sender is the lake and
+/// never who first asked ([`handed_on`]'s interim, until A2): there, and
+/// there alone, the envelope is read, held to its sender where it first
+/// arrived.
+pub fn asked_by(component: &str, meta: Option<&crate::MessageMeta>) -> bool {
+    asked_in(release(), component, meta)
+}
+
+fn asked_in(release: Option<&str>, component: &str, meta: Option<&crate::MessageMeta>) -> bool {
+    let named = |name: &str| component_of(name, release) == Some(component);
+    let published = || meta.is_some_and(|meta| named(&meta.publisher_instance_id));
+    match verified() {
+        Verified::Here => published(),
+        Verified::Sender(_) if HANDED_HERE.get() => published(),
+        Verified::Sender(sender) => named(&sender.name),
+        Verified::Unnamed => false,
+    }
+}
+
+/// Run `answer` as a write handed here by another lake member
+/// ([`crate::Bus::hand_writes_on`]), its verified sender that member's lake.
+pub(crate) fn handed_here<R>(answer: impl FnOnce() -> R) -> R {
+    let _before = NotHanded(HANDED_HERE.replace(true));
+    answer()
+}
+
+/// Gives the thread back what it was before a handed write's answer.
+struct NotHanded(bool);
+
+impl Drop for NotHanded {
+    fn drop(&mut self) {
+        let _ = HANDED_HERE.try_with(|held| held.set(self.0));
     }
 }
 
@@ -1157,6 +1199,35 @@ mod tests {
     }
 
     /// Counted by its reason, and by its sender and reason.
+    /// Q1: a store asks whether the verified sender is a component, under
+    /// any name reserved to it; an envelope alone never makes it one.
+    #[test]
+    fn a_component_asked_where_the_verified_sender_is_reserved_to_it() {
+        let of = |name: &str| {
+            Verified::Sender(Sender {
+                name: name.to_string(),
+                class: class_in(name, Some("rel")),
+            })
+        };
+        let analytics = |asker: Verified, publisher: &str| {
+            let meta = crate::MessageMeta {
+                publisher_instance_id: publisher.to_string(),
+                ..Default::default()
+            };
+            within(asker, || asked_in(Some("rel"), "analytics", Some(&meta)))
+        };
+        for name in ["analytics", "analytics-2", "rel-analytics"] {
+            assert!(analytics(of(name), name), "{name}");
+            // In the process, the envelope is its own component's word.
+            assert!(analytics(Verified::Here, name), "{name}");
+        }
+        for name in ["reporting-1", "sample-analytics", "rel-lake"] {
+            assert!(!analytics(of(name), "analytics"), "{name}");
+            assert!(!analytics(Verified::Here, name), "{name}");
+        }
+        assert!(!analytics(Verified::Unnamed, "analytics"));
+    }
+
     #[test]
     fn a_dropped_request_is_counted() {
         let before = dropped(Dropped::Reply);

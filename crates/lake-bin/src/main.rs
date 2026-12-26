@@ -329,11 +329,6 @@ fn run() -> Result<(), String> {
     let answers_at_once = meridian_lake::pages::answers_at_once(
         var("MERIDIAN_LAKE_MAX_CONCURRENT_ANSWERS").as_deref(),
     )?;
-    // The analytics component, whose reads for a job are its client's (W12.2).
-    if let Some(analytics) = var("MERIDIAN_ANALYTICS_INSTANCE_ID") {
-        meridian_lake::service::reads_for_analytics(&analytics);
-    }
-
     meridian_member::serve_metrics();
     on_runtime(async {
         // Its working budget (stage M): the limit's share, less the hot

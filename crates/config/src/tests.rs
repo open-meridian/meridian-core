@@ -1658,21 +1658,13 @@ async fn the_deployments_accounts_are_read_for_a_deployment_admin_with_what_desc
 
 /// The book reads every account's record as itself, to place a new one by
 /// its owner label (step 3d; ListAccounts, ruled 2026-11-13):
-/// told by the bus identity it arrived on. The same unscoped read from any
+/// told by its verified sender. The same unscoped read from any
 /// other instance is refused PERMISSION_DENIED.
 #[tokio::test]
 async fn the_book_reads_every_account_as_itself_and_no_one_else_reads_them_for_nobody() {
-    assert_eq!(
-        crate::service::book_beside("meridian-runtime-conductor").as_deref(),
-        Some("meridian-runtime-bor")
-    );
-    assert_eq!(
-        crate::service::book_beside("conductor-1").as_deref(),
-        Some("bor-1")
-    );
-    assert_eq!(crate::service::book_beside("dashboard-1"), None);
     for (instance, answered) in [
         (crate::service::BOOK, true),
+        ("bor-2", true),
         ("oms-1", false),
         ("snaptrade-1", false),
     ] {

@@ -3282,8 +3282,7 @@ chart-check:
 	@# Contract v26 (W12): the analytics component, its coordinator and its
 	@# workers each a Deployment on its own image, the runtime's commit and
 	@# repository named meridian-analytics; its own credential on the broker
-	@# this chart brings; and the lake told its instance, whose reads for a
-	@# job are its client's.
+	@# this chart brings.
 	@rendered="$$($(HELM_TEMPLATE) check deploy/chart --set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check \
 		--set image.repository=example/meridian-runtime --set image.tag=t1 2>/dev/null)"; \
 	for part in coordinator worker; do \
@@ -3293,9 +3292,7 @@ chart-check:
 	[ "$$(echo "$$rendered" | grep -c 'image: "example/meridian-analytics:t1"')" = 2 ] \
 		|| { echo "chart-check FAILED: the analytics Deployments do not run the analytics image of the runtime's commit" >&2; exit 1; }; \
 	echo "$$rendered" | grep -q '^  analytics: ' \
-		|| { echo "chart-check FAILED: the bundled broker makes no credential for the analytics component" >&2; exit 1; }; \
-	echo "$$rendered" | grep -A1 'name: MERIDIAN_ANALYTICS_INSTANCE_ID' | grep -q 'value: check-meridian-runtime-analytics$$' \
-		|| { echo "chart-check FAILED: the lake is not told the analytics component's instance" >&2; exit 1; }
+		|| { echo "chart-check FAILED: the bundled broker makes no credential for the analytics component" >&2; exit 1; }
 	@# decisions/028. A configured plugin holding an edge role gets a claim of
 	@# its own, kept when the plugin is removed, mounted in its plugin's
 	@# container alone and named in MERIDIAN_STORAGE_DIR; one holding none gets

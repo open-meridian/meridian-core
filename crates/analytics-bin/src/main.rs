@@ -64,8 +64,8 @@ fn run() -> Result<(), String> {
     };
     // Every copy of the component -- coordinators and workers alike -- one
     // instance on the bus: the queue group each topic's copies share, and
-    // the publisher the lake reads a job's client from (W12.2), which the
-    // chart tells the lake as MERIDIAN_ANALYTICS_INSTANCE_ID.
+    // the sender the lake reads a job's client from (W12.2), a name reserved
+    // to analytics.
     let instance_id = var("MERIDIAN_INSTANCE_ID").unwrap_or_else(|| INSTANCE.into());
     let config = Config {
         engine_version: engine_version(VERSION),

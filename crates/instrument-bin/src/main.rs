@@ -189,17 +189,6 @@ fn run() -> Result<(), String> {
     let store: Arc<dyn meridian_instrument::Store> = hot.clone();
 
     let instance_id = var("MERIDIAN_INSTANCE_ID").unwrap_or_else(|| "instrument-1".into());
-    // The analytics component, whose resolves are read-only (contract v28's
-    // fourth amendment, W3.1).
-    if let Some(analytics) = var("MERIDIAN_ANALYTICS_INSTANCE_ID") {
-        meridian_instrument::service::reads_for_analytics(&analytics);
-    }
-    // The dashboard, whose resolve for a person is the instrument picker's
-    // (contract v28's amendment, W3.1; ruling 781).
-    if let Some(dashboard) = var("MERIDIAN_DASHBOARD_INSTANCE_ID") {
-        meridian_instrument::service::picks_for_dashboard(&dashboard);
-    }
-
     // The store is borrowed, never moved in, so it outlives the runtime
     // (meridian_member::on_runtime).
     meridian_member::serve_metrics();

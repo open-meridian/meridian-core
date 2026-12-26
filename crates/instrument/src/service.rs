@@ -39,42 +39,14 @@ use crate::replace::replaced;
 use crate::resolve::{conflict_reported, resolve_instrument};
 use crate::store::{Instrument, Store};
 
-/// The analytics component's own name on the bus, as the lake knows it
-/// (contract v28's fourth amendment, W3.1): whose resolves are read-only.
+/// The analytics component, as the contract names it (contract v28's fourth
+/// amendment, W3.1): whose resolves are read-only.
 pub const ANALYTICS: &str = "analytics";
-static ANALYTICS_INSTANCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-/// Name the analytics component's instance, as the chart tells the store.
-/// Set once, at start; [`ANALYTICS`] otherwise.
-pub fn reads_for_analytics(instance: &str) {
-    let _ = ANALYTICS_INSTANCE.set(instance.to_string());
-}
-
-fn analytics_instance() -> &'static str {
-    ANALYTICS_INSTANCE
-        .get()
-        .map(String::as_str)
-        .unwrap_or(ANALYTICS)
-}
-
-/// The dashboard's own name on the bus, as the chart's default and the
-/// compose files name it (contract v28's amendment, W3.1, ruling 781): the
-/// one instance whose resolve for a person is the instrument picker's.
-pub const DASHBOARD: &str = "dashboard-1";
-static DASHBOARD_INSTANCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-
-/// Name the dashboard's instance, as the chart tells the store. Set once,
-/// at start; [`DASHBOARD`] otherwise.
-pub fn picks_for_dashboard(instance: &str) {
-    let _ = DASHBOARD_INSTANCE.set(instance.to_string());
-}
-
-fn dashboard_instance() -> &'static str {
-    DASHBOARD_INSTANCE
-        .get()
-        .map(String::as_str)
-        .unwrap_or(DASHBOARD)
-}
+/// The dashboard, as the contract names it (contract v28's amendment, W3.1,
+/// ruling 781): the one component whose resolve for a person is the
+/// instrument picker's.
+pub const DASHBOARD: &str = "dashboard";
 
 /// W3.1. A connector asking what a set of identifiers meant.
 pub const RESOLVE_IDENTIFIER: &str = "platform.reference.query.resolve-identifier";
@@ -247,7 +219,7 @@ pub fn serve_all_within(
             // resolve, the instrument picker bringing a chosen candidate in --
             // a person's act, never a launched plugin's -- its stated values
             // and its record's sources naming the picker and the person.
-            // Only the dashboard's own instance acting for a person is the
+            // Only the dashboard itself (its verified sender) acting for a person is the
             // picker: a plugin's request stamped with one, whatever the
             // launch records say or fail to say, and the dashboard's for a
             // service account, resolve as their instance does.
@@ -263,7 +235,7 @@ pub fn serve_all_within(
                 .unwrap_or_default();
             let picking = !person.is_empty()
                 && for_a_person
-                && instance == dashboard_instance()
+                && meridian_bus::sender::asked_by(DASHBOARD, envelope.meta.as_ref())
                 && asking.launched_roles(&instance, now_ns).is_none();
             let instance = if picking {
                 picker_for(&person)
@@ -323,7 +295,7 @@ pub fn serve_all_within(
             // (contract v28's fourth amendment, W3.1; rulings 608 and 611):
             // read-only, a job being a read that changes no record.
             if asking.reads_only(&instance, now_ns)
-                || instance == analytics_instance()
+                || meridian_bus::sender::asked_by(ANALYTICS, envelope.meta.as_ref())
                 || (pulled_by_id.is_none()
                     && series_key_only(&request)
                     && asking.launched_roles(&instance, now_ns).is_none())
@@ -3335,6 +3307,7 @@ mod tests {
             // the analytics component, a component the launch records never
             // name, resolves read-only by its name alone.
             (ANALYTICS, &[][..], false),
+            ("analytics-2", &[][..], false),
         ] {
             let (store_bus, plugin_bus) = two(instance);
             let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
