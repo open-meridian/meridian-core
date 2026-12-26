@@ -272,3 +272,46 @@ async fn a_command_on_any_whose_hold_ran_out_is_told_to_ask_again() {
     });
     blocking(move || drop(h));
 }
+
+/// One database with both groups' items in it, and the record unread: a
+/// command for an account its member found before, whose row it reads in
+/// its own database, is "not the owner" naming the owner its view holds
+/// from the record's row read then (M5 5.3, "the owner where known"), and
+/// writes nothing; the owner records it in the one re-route. What the
+/// member handed on by before, by its own row with the record not read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_command_on_any_for_an_account_read_here_names_the_owner_last_read_with_the_record_unread(
+) {
+    let h = blocking(|| databases(1, None));
+    let partition = partition_of(0, 0);
+    let account = accounts_in(
+        "ACC-ANY-OWN-ROW",
+        &partition,
+        1,
+        &h.zero.0,
+        h.zero.1.as_ref(),
+    )
+    .await
+    .remove(0);
+    blocking(|| {
+        let entries = || h.zero.1.journal(&account).unwrap().len();
+        let ask = || asked::within_any(|| acted(&h.one.1, &account)).unwrap_err();
+        assert!(routing::is_ownership_refusal(&ask()), "found, not owned");
+        let before = entries();
+        let said = facts_of(&unread(&h.record, &READS, ask));
+        assert_eq!(
+            (said.item.as_str(), said.owner_segment.as_str()),
+            (partition.as_str(), "g0")
+        );
+        assert_eq!(entries(), before, "refused, nothing written");
+        let (owners, served) = unread(&h.record, &READS, || {
+            on_any(ORDER, (&account, true), "g1", |owner| {
+                acted(&addressed(&h, owner).1, &account)
+            })
+        });
+        served.expect("served by its owner");
+        assert_eq!(owners, ["g1", "g0"]);
+        assert_eq!(entries(), before + 1, "recorded once");
+    });
+    blocking(move || drop(h));
+}

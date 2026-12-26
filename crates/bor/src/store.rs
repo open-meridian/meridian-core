@@ -447,8 +447,8 @@ impl StoreError {
             // again of the writer that serves (items 110 and 120).
             StoreError::Fenced(fenced) => fenced.on_the_bus(),
             // Delivered here and another group's (M5 5.3): never handed on.
-            // On `any`, its owner not read from the record: to be asked
-            // again, never named from this member's own view.
+            // On `any`, its owner not read from the record, now or before:
+            // to be asked again, never named from the rule alone.
             StoreError::NotOwned { .. } if meridian_bus::routing::asked::delivered() => {
                 use meridian_bus::routing::asked;
                 match asked::now().is_some() || asked::noted().is_some() {

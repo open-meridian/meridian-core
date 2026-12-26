@@ -226,7 +226,9 @@ impl PostgresStore {
     /// said beside it (M5 5.3): the owner of the partition it was refused
     /// for, read once from the record's row, where [`Self::routed_here`] has
     /// not said them already; one with no row there is the group's the rule
-    /// places it with. On `any`, none where the record was not read.
+    /// places it with. On `any`, the record not read, none but the owner
+    /// this member's view holds from the record's row, read before, of a
+    /// partition the account's own row named just now: never the rule's.
     pub(super) fn says_owner(&self, account_id: &str, failed: &StoreError) {
         if !asked::delivered() || asked::noted().is_some() {
             return;
@@ -241,7 +243,13 @@ impl PostgresStore {
             .owns(&partition)
             .then(|| self.fence.token_of(&partition));
         let row = match self.row_in_record(&partition) {
-            Err(_) if asked::now().is_none() => return,
+            Err(_) if asked::now().is_none() => {
+                let read_before = self.groups.assigned(&partition).is_some();
+                if !(read_before && matches!(failed, StoreError::NotOwned { .. })) {
+                    return;
+                }
+                None
+            }
             read => read.ok().flatten(),
         };
         let viewed = self.groups.owner(&partition);
