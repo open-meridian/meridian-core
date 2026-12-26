@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 
 #[path = "silent/expiry.rs"]
 mod expiry;
+#[path = "silent/opens.rs"]
+mod opens;
 #[path = "silent/owners.rs"]
 mod owners;
 #[path = "silent/places.rs"]

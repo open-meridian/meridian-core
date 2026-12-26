@@ -159,7 +159,8 @@ pub enum StoreError {
     Held(String),
 
     /// Refused since the ownership record did not answer for the act's item,
-    /// its seat or its account: nothing said of whose it is, and
+    /// its seat or its account, or its partition's head, not found open here
+    /// yet, was not read: nothing said of whose it is, and
     /// nothing recorded (M2 6.1). In words, and UNAVAILABLE with a
     /// retry-after where it was addressed to an owner value (M5 5.3).
     #[error("the book is unavailable: {0}")]

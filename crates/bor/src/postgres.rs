@@ -51,6 +51,7 @@ mod conservation;
 mod heads;
 mod look;
 mod opens_first;
+pub(crate) use opens_first::NotOpened;
 mod owning;
 mod placing;
 pub(crate) use placing::ACCOUNTS_LET_GO;

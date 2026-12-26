@@ -668,15 +668,25 @@ pub(super) struct Next {
 }
 
 pub(super) fn next_member(h: &TwoDatabases, group: u32) -> Next {
+    next_member_reaching(h, group, &|_, url| url.to_string())
+}
+
+/// [`next_member`], its database `d` reached at `at(d, its URL)`.
+pub(super) fn next_member_reaching(
+    h: &TwoDatabases,
+    group: u32,
+    at: &dyn Fn(usize, &str) -> String,
+) -> Next {
     let groups = Groups::new(group, 2).unwrap();
     let held: Arc<std::sync::Mutex<Option<assignment::Mover>>> = Default::default();
     let open = opener(&h.record);
     let stores: Vec<Arc<PostgresStore>> = h
         .urls
         .iter()
-        .map(|url| {
+        .enumerate()
+        .map(|(d, url)| {
             let store = Arc::new(
-                PostgresStore::connect(url, 2)
+                PostgresStore::connect(&at(d, url), 2)
                     .unwrap()
                     .with_groups(groups)
                     .with_partitions(8),
