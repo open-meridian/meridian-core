@@ -5027,19 +5027,20 @@ impl Lake {
             }
         }
         let (total, choice) = (placed.rows.len(), placed.choice);
+        // For its next pages' cursors, the answer's own marks, not this
+        // page's: a replica that read its rows by their places may be behind
+        // what they were chosen at.
+        let chosen_at = placed.marks.heads.clone();
         let start = offset.min(total);
         let end = start.saturating_add(page).min(total);
         let next = (end < total).then(|| {
-            // The answer's own, not this page's: a replica that read its
-            // rows by their places may be behind what they were chosen at.
-            let heads = placed.marks.heads.clone();
             let (as_of_ns, offset) = (as_of, end);
             Cursor {
                 as_of_ns,
                 offset,
                 count: total,
                 choice,
-                heads,
+                heads: chosen_at.clone(),
             }
             .text()
         });
@@ -5091,7 +5092,7 @@ impl Lake {
             as_of_ns: as_of,
             count: total,
             choice,
-            heads: marks.heads.clone(),
+            heads: chosen_at,
         }))
     }
 
@@ -8022,7 +8023,7 @@ pub struct ReadAnswer {
     pub count: usize,
     /// The sources it was chosen from, for its next page's cursor.
     pub choice: Option<i64>,
-    /// The heads its first page was marked at, for its next page's cursor.
+    /// The heads its whole answer was chosen at, for its next page's cursor.
     pub heads: BTreeMap<String, u64>,
 }
 

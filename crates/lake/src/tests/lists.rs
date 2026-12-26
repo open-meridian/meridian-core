@@ -2,6 +2,7 @@
 //! held by (the change-record spec's section 5, rules 3 and 5).
 
 use super::cut_offs::over_memory;
+use super::reader::reading_of;
 use super::*;
 use crate::chain_tests::{self, CHAIN};
 use crate::hot::HotStore;
@@ -173,4 +174,67 @@ async fn a_read_with_a_row_not_kept_is_read_to_its_last_page() {
     }
     given.sort();
     assert_eq!(given, [COINBASE, KRAKEN]);
+}
+
+/// A list of series cut by its bytes goes on from the marks its answer was
+/// chosen at, not from where the replica that read its rows stood: a member
+/// behind those marks answers no later page of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_series_page_cut_by_its_bytes_goes_on_at_its_answers_marks() {
+    let (primary, late) = (Arc::new(MemoryStore::new()), Arc::new(MemoryStore::new()));
+    let of = |key: &str, date: &str| {
+        let mut series = chain_tests::series(key, "call", "230", date);
+        // One is a page's bytes, and three past what an answer holds of its
+        // rows themselves: each is read again at its page.
+        series.fields[7].value = "x".repeat(crate::read::HELD_INLINE_MOST / 2);
+        Observation::Series(series)
+    };
+    for store in [&primary, &late] {
+        let three = vec![
+            of("AAPL  261120C00230000", "2026-11-20"),
+            of("AAPL  261218C00230000", "2026-12-18"),
+            of("AAPL  270115C00230000", "2027-01-15"),
+        ];
+        store.record(CHAIN, three, NOW).unwrap();
+    }
+    // Of another underlying, and in none of the pages.
+    let mut other = chain_tests::series("ES", "call", "230", "2026-12-18");
+    other.meta.as_mut().unwrap().subjects[0].entity_id = "INS-ES".into();
+    let other = vec![Observation::Series(other)];
+    primary.record(CHAIN, other, NOW).unwrap();
+
+    let page = |h: &Harness, cursor: &str| {
+        crate::reader::begin();
+        let asked = meridian_domain::v1::ListSeriesRequest {
+            subjects: vec![SubjectRef {
+                entity_id: chain_tests::AAPL.into(),
+                ..Default::default()
+            }],
+            // Fewer than the answer's, which is held for its later pages.
+            page_size: 2,
+            cursor: cursor.into(),
+            ..Default::default()
+        };
+        let by = envelope("signal-1", true, "");
+        tokio::task::block_in_place(|| h.lake.list_series(asked, &by))
+    };
+    let member = |applied| {
+        let h = reading_of(CHAIN, &primary, Some(late.clone()), applied);
+        h.lake.configured(&chain_tests::configuration());
+        h.bus
+            .reads_after()
+            .set_bound(std::time::Duration::from_millis(20));
+        h
+    };
+    let ahead = member(4);
+    let first = page(&ahead, "").unwrap();
+    assert_eq!(stands(&first.watermark, CHAIN), 4, "the primary's");
+    let second = page(&ahead, &first.next_cursor).unwrap();
+    assert_eq!(stands(&second.watermark, CHAIN), 3, "the late replica's");
+    assert_eq!((first.series.len(), second.series.len()), (1, 1));
+    let refused = page(&member(3), &second.next_cursor).map(|page| page.series.len());
+    let refused = refused.expect_err("made behind the first");
+    assert!(refused.contains("behind read_after"), "{refused}");
+    let last = page(&ahead, &second.next_cursor).unwrap();
+    assert_eq!((last.series.len(), last.next_cursor.as_str()), (1, ""));
 }

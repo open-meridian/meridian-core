@@ -593,6 +593,16 @@ fn sold(store: &dyn Store, keys: &[&str], now_ns: i64) {
 /// A lake reading trades through a reader of `primary` and `replica` that
 /// has applied the writer's change log to `applied`.
 fn reading(primary: &Arc<MemoryStore>, replica: Option<Arc<dyn Store>>, applied: u64) -> Harness {
+    reading_of(LIVE, primary, replica, applied)
+}
+
+/// The same, what it has applied being of `partition`.
+pub(super) fn reading_of(
+    partition: &'static str,
+    primary: &Arc<MemoryStore>,
+    replica: Option<Arc<dyn Store>>,
+    applied: u64,
+) -> Harness {
     let clock = Arc::new(ManualClock::at(NOW));
     let bus = Arc::new(Bus::single(
         "lake-1",
@@ -606,7 +616,7 @@ fn reading(primary: &Arc<MemoryStore>, replica: Option<Arc<dyn Store>>, applied:
         HotStore::new(Arc::clone(&store), Bounds::DEFAULT),
         store,
         replica,
-        Arc::new(move || BTreeMap::from([(LIVE.to_string(), applied)])),
+        Arc::new(move || BTreeMap::from([(partition.to_string(), applied)])),
     );
     let lake = service::serve(bus.clone(), reading, clock.clone());
     lake.configured(&live_configuration());
