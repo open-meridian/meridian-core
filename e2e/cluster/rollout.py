@@ -78,6 +78,7 @@ def pod_ready(pod):
 # INTERIM(v33): the rollback arms excuse the conductor's workload, and the dashboard waiting on it, when the checkout carries a config migration
 # INTERIM(v33): the rollback arms excuse the lake's workload (and its readers') when the checkout carries a lake migration
 # INTERIM(v33): the rollback arms excuse the street store's workload when the checkout carries a street migration
+# INTERIM(v33): rolled back to a release that has the ownership record and is from before contract 32, the broker holds the older release's permissions and refuses the copies left up six subscriptions: config's record-sign-in, record-external-accounts and record-venue-catalogue, the street store's record-sync-status and the lake's list-dataset-subjects, which answer UNIMPLEMENTED where they are heard, so a caller waits its limit in place of that answer; and access-changed, so an access change reaches the dashboard at its 30-second read, as its health says. A copy that starts to serve meanwhile is not ready until the upgrade is made again
 # The config store's ruling is the PO's (Q70, yes on 2026-12-12); off, the
 # map is without it. The lake's and the street store's are the PO's too
 # (Q78, 2026-12-13). The instrument store keeps no migration table, so
