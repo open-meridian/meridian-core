@@ -2,8 +2,10 @@
 //! account's in one of them is refused by name, never answered as one the
 //! book does not hold.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use meridian_changes::not_begun::NotBegun;
 use meridian_changes::reach::{out_of_reach, Out};
 use meridian_changes::seat::silent;
 
@@ -34,6 +36,20 @@ impl PostgresStore {
         })
     }
 
+    /// The database the record names for each partition, as last followed by
+    /// [`Self::look_out_of_reach`]; none where it never was.
+    pub fn named_in_record(&self) -> Option<BTreeMap<String, Option<u32>>> {
+        self.placing.get()?.reach.named()
+    }
+
+    /// Refuse what `not_begun` holds too, by name: a reader's of several
+    /// databases, handed once its record is wired and before its first read.
+    pub fn refuse_not_begun(&self, not_begun: &Arc<NotBegun>) {
+        if let Some(placing) = self.placing.get() {
+            placing.reach.refuse_not_begun(Arc::clone(not_begun));
+        }
+    }
+
     /// The partitions in a database this member does not run, by the record
     /// as last followed; none where every one is in reach, or no record is
     /// wired.
@@ -58,7 +74,7 @@ impl PostgresStore {
     /// Refused where `account_id` is in a partition out of this member's
     /// reach: never answered as an account the book does not hold, nor from
     /// a row of it here.
-    pub(in crate::postgres) fn reaches(&self, account_id: &str) -> Result<()> {
+    pub(crate) fn reaches(&self, account_id: &str) -> Result<()> {
         // The book's own keys have no row in the record, and are read with
         // it silent.
         if !crate::store::is_account(account_id) {
@@ -99,7 +115,7 @@ impl PostgresStore {
     }
 
     /// Refused where `partition` is out of this member's reach.
-    pub(in crate::postgres) fn reaches_partition(&self, partition: &str) -> Result<()> {
+    pub(crate) fn reaches_partition(&self, partition: &str) -> Result<()> {
         match self.out_of_reach()?.and_then(|out| out.refuses(partition)) {
             Some(why) => Err(StoreError::Unavailable(why)),
             None => Ok(()),
