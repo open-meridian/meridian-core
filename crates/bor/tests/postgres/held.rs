@@ -18,7 +18,6 @@ fn held_member(
     groups: Option<Groups>,
     broker: &Arc<GroupsBroker>,
 ) -> (Arc<Bus>, Arc<PostgresStore>, Arc<Writer>) {
-    use meridian_bor::writer::{is_command, INTERNAL_COMMAND};
     let store = PostgresStore::connect(url, 4).unwrap();
     let store = match groups {
         Some(groups) => {
@@ -29,15 +28,14 @@ fn held_member(
         None => store,
     };
     let store = Arc::new(store);
-    let bus = Arc::new(Bus::single(
-        "bor-held-test",
-        Arc::clone(broker) as Arc<dyn meridian_bus::Backend>,
-        Arc::new(meridian_clock::SystemClock),
-    ));
-    if let Some(groups) = groups {
-        bus.hand_writes_on(INTERNAL_COMMAND, groups.mine(), is_command);
-        bus.serve_as_writer_of(groups.mine()).unwrap();
-    }
+    let bus = match groups {
+        Some(groups) => asker::member_bus("bor-held-test", broker, groups.mine()),
+        None => Arc::new(Bus::single(
+            "bor-held-test",
+            Arc::clone(broker) as Arc<dyn meridian_bus::Backend>,
+            Arc::new(meridian_clock::SystemClock),
+        )),
+    };
     let writer = Arc::new(Writer::new(
         Arc::clone(&store) as Arc<dyn Store>,
         Arc::clone(&bus),

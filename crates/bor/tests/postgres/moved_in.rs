@@ -602,6 +602,7 @@ async fn a_move_stopped_after_its_switch_is_finished_by_the_target_groups_next_w
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_read_of_a_partition_moved_into_a_group_is_served_before_any_write_of_it() {
     let h = blocking(two_databases_handing_opens);
+    follows(&h.one.1);
     let partition = partition_of(0, 1);
     let accounts = accounts_in("ACC-5F-READ", &partition, 1, &h.zero.0, h.zero.1.as_ref()).await;
     write_once(&h.zero.0, &accounts[0], 1).await.unwrap();
@@ -616,8 +617,9 @@ async fn a_read_of_a_partition_moved_into_a_group_is_served_before_any_write_of_
         h.mover.run(&partition, 1, &Asked::default())
     });
     assert!(matches!(ended, Ok(Ended::Moved(..))), "{ended:?}");
-    // No write since the move: opened by group 1's writer, handed on.
+    // No write since the move: opened by group 1's writer, following it.
     blocking(|| {
+        opened_by_the_follower(&h.urls, &partition);
         let row = row_of(&h, &partition);
         assert_eq!((row.writer_group, row.database), (1, Some(1)), "{row:?}");
         let tips = heads_of(&h.urls, &partition);
@@ -1136,7 +1138,7 @@ async fn an_account_moved_back_and_not_opened_yet_is_held_for_its_open_never_sen
         &back,
         Arc::new(|_| Err("its member stopped after the switch".into())),
     );
-    let stopped = super::placing::moved_by_request(&h, 0, &back, &from).await;
+    let stopped = asker::once(super::placing::moved_by_request(&h, 0, &back, &from)).await;
     points::disarm("book.account.switched", &back);
     assert!(stopped.is_err(), "stopped after its switch: {stopped:?}");
     assert_eq!(

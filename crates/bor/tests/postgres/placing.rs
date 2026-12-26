@@ -741,7 +741,7 @@ pub(super) async fn stopped_after_its_close(
         account,
         Arc::new(|_| Err("its member stopped".to_string())),
     );
-    let stopped = moved_by_request(h, group, account, to).await;
+    let stopped = asker::once(moved_by_request(h, group, account, to)).await;
     meridian_changes::moves::points::disarm(point, account);
     assert!(stopped.is_err(), "stopped after its close");
     assert_eq!(
@@ -772,18 +772,25 @@ async fn an_accounts_move_between_writer_groups_by_request_is_switched_by_the_so
     HANDED_IN_ORDER.lock().unwrap().clear();
     let answered = moved_by_request(&h, 0, &account, &to).await;
     assert!(answered.is_ok(), "answered: {answered:?}");
-    let way: Vec<u32> = HANDED_IN_ORDER
+    let mut way: Vec<u32> = HANDED_IN_ORDER
         .lock()
         .unwrap()
         .iter()
         .filter(|(topic, _, _)| topic == meridian_bor::moves::MOVE_ACCOUNT)
         .map(|(_, _, group)| *group)
         .collect();
+    // Its open, asked by the source's member as one of the book's writers.
+    let opens = ADDRESSED.lock().unwrap();
+    way.extend(opens.iter().filter_map(|(owner, meta)| {
+        let open = meta.topic == meridian_bor::moves::MOVE_ACCOUNT;
+        open.then(|| owner[1..].parse::<u32>().unwrap())
+    }));
+    drop(opens);
     assert_eq!(
         way,
         [1, 0],
-        "asked of the target's member: handed to the source's group, which closes and switches, \
-         and back for its open"
+        "asked of the target's member: then of the source's group's, which closes and switches, \
+         and of the target's for its open"
     );
     assert!(blocking(|| opened_in(&h, &account, &to)), "opened in {to}");
     assert_eq!(

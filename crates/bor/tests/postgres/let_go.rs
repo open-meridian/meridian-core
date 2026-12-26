@@ -173,7 +173,7 @@ async fn an_account_back_toward_its_partition_while_the_others_are_let_go_is_kep
                     account,
                     Arc::new(|_| Err("its member stopped".into())),
                 );
-                let stopped = moved_by_request(h, 0, account, to).await;
+                let stopped = asker::once(moved_by_request(h, 0, account, to)).await;
                 points::disarm(switched, account);
                 stopped.expect_err("stopped before its open");
                 Ok(())

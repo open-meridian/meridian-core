@@ -333,11 +333,11 @@ pub(super) async fn order_within<M: Message, R: Message + Default>(
         connectivity_allowed: true,
         ..Default::default()
     };
-    bus.call_stamped(
+    asker::ask(
+        bus,
         topic,
         &payload_type,
         message.encode_to_vec(),
-        None,
         Some(within),
         &stamp,
     )
@@ -465,8 +465,9 @@ async fn priced_beside_a_silent_database() -> Result<(), String> {
     let placement = call_placed(&h.one.0, &order, SERVED_WITHIN).await?;
     silence.breaks();
     let mut faults = Vec::new();
-    // The fill: refused to be sent again, or booked at its multiplier.
-    let filled: Result<FactReply, String> = order_within(
+    // The fill: refused to be sent again, or booked at its multiplier. Asked
+    // of the member itself, as [`call_filled`]'s.
+    let filled: Result<FactReply, String> = asker::of_the_member(order_within(
         &h.one.0,
         REPORT_EXECUTION,
         &ReportExecutionRequest {
@@ -482,7 +483,7 @@ async fn priced_beside_a_silent_database() -> Result<(), String> {
         },
         None,
         Duration::from_secs(120),
-    )
+    ))
     .await;
     match filled {
         Err(refused) if refused.contains("unavailable") => {}
@@ -844,8 +845,10 @@ pub(super) fn unmatched_in(account: &str) -> ReportExecutionRequest {
 
 /// `fill` reported through `bus`: its execution's ID.
 pub(super) async fn call_filled(bus: &Bus, fill: ReportExecutionRequest) -> Result<String, String> {
-    let reply: FactReply =
-        order_within(bus, REPORT_EXECUTION, &fill, None, SERVED_WITHIN * 2).await?;
+    // Of the member itself: delivered on `any`, a fill whose order's group's
+    // database is silent is answered as kept with no order it names.
+    let asked = order_within(bus, REPORT_EXECUTION, &fill, None, SERVED_WITHIN * 2);
+    let reply: FactReply = asker::of_the_member(asked).await?;
     Ok(reply.execution.unwrap().execution_id)
 }
 

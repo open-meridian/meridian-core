@@ -158,11 +158,11 @@ async fn send<M: Message>(
         account_scope: None,
         ..Default::default()
     };
-    bus.call_stamped(
+    asker::ask(
+        bus,
         topic,
         &payload_type,
         message.encode_to_vec(),
-        None,
         None,
         &stamp,
     )
@@ -929,11 +929,11 @@ async fn send_order<M: Message>(
         connectivity_allowed: true,
         ..Default::default()
     };
-    bus.call_stamped(
+    asker::ask(
+        bus,
         topic,
         &payload_type,
         message.encode_to_vec(),
-        None,
         None,
         &stamp,
     )
@@ -3542,7 +3542,7 @@ impl meridian_bus::Backend for GroupsBroker {
 /// that group and numbered there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn writer_groups_hand_a_command_to_its_partitions_owner_and_follow_a_move() {
-    use meridian_bor::writer::{is_command, Writer, INTERNAL_COMMAND};
+    use meridian_bor::writer::Writer;
     use meridian_changes::groups::{owner, Groups};
     // At two groups: control and P3 group 0's, P0 group 1's.
     assert_eq!((owner("P0", 2), owner("P3", 2)), (1, 0));
@@ -3569,13 +3569,7 @@ async fn writer_groups_hand_a_command_to_its_partitions_owner_and_follow_a_move(
                     .with_groups(Groups::new(group, 2).unwrap()),
             )
         });
-        let bus = Arc::new(Bus::single(
-            "bor-groups-test",
-            Arc::clone(&broker) as Arc<dyn meridian_bus::Backend>,
-            Arc::new(meridian_clock::SystemClock),
-        ));
-        bus.hand_writes_on(INTERNAL_COMMAND, group, is_command);
-        bus.serve_as_writer_of(group).unwrap();
+        let bus = asker::member_bus("bor-groups-test", &broker, group);
         let writer: Arc<dyn Store> = Arc::new(Writer::new(
             Arc::clone(&store) as Arc<dyn Store>,
             Arc::clone(&bus),
@@ -3630,8 +3624,8 @@ async fn writer_groups_hand_a_command_to_its_partitions_owner_and_follow_a_move(
         ["P0", "P3"],
         "the second numbered in P3, by group 0"
     );
-    // A command handed to a group whose partition it is not -- a stale
-    // route -- is refused, never handed on again.
+    // A command addressed to a group whose partition it is not -- a stale
+    // route -- is refused as not that owner's, and goes on to no other.
     let refused = blocking(|| {
         let handed = Envelope {
             meta: Some(meridian_bus::MessageMeta {
@@ -3647,13 +3641,17 @@ async fn writer_groups_hand_a_command_to_its_partitions_owner_and_follow_a_move(
             .groups
             .lock()
             .unwrap()
-            .get(&(INTERNAL_COMMAND.to_string(), 1))
+            .get(&(SET_ACCOUNT_ATTRIBUTE.to_string(), 1))
             .cloned()
             .unwrap();
         handler(handed)
     });
     let refused = refused.unwrap_err();
-    assert!(refused.contains("does not own its partition"), "{refused}");
+    assert!(
+        meridian_bus::routing::is_ownership_refusal(&refused),
+        "{refused}"
+    );
+    assert_eq!(broker.handed.load(Ordering::SeqCst), 2, "went on to nobody");
     blocking(move || {
         drop(admin);
         drop((zero_store, one_store, migrated));
@@ -3676,7 +3674,7 @@ async fn writer_groups_hand_a_command_to_its_partitions_owner_and_follow_a_move(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn m11_a_move_between_groups_is_opened_whichever_member_was_asked_and_the_sweeps_open_names_a_person_and_a_deadline(
 ) {
-    use meridian_bor::writer::{is_command, Writer, INTERNAL_COMMAND};
+    use meridian_bor::writer::Writer;
     use meridian_changes::groups::{owner, Groups};
     use meridian_domain::v1::{MoveAccountReply, MoveAccountRequest};
     // At two groups: control and P3 group 0's, P0 group 1's.
@@ -3704,13 +3702,7 @@ async fn m11_a_move_between_groups_is_opened_whichever_member_was_asked_and_the_
                     .with_groups(Groups::new(group, 2).unwrap()),
             )
         });
-        let bus = Arc::new(Bus::single(
-            "bor-m11-test",
-            Arc::clone(&broker) as Arc<dyn meridian_bus::Backend>,
-            Arc::new(meridian_clock::SystemClock),
-        ));
-        bus.hand_writes_on(INTERNAL_COMMAND, group, is_command);
-        bus.serve_as_writer_of(group).unwrap();
+        let bus = asker::member_bus("bor-m11-test", &broker, group);
         let writer: Arc<dyn Store> = Arc::new(Writer::new(
             Arc::clone(&store) as Arc<dyn Store>,
             Arc::clone(&bus),
@@ -3762,7 +3754,7 @@ async fn m11_a_move_between_groups_is_opened_whichever_member_was_asked_and_the_
         &account,
         Arc::new(|_| Err("stopped after the close".to_string())),
     );
-    let stopped = send(
+    let stopped = asker::once(send(
         &zero,
         meridian_bor::moves::MOVE_ACCOUNT,
         &MoveAccountRequest {
@@ -3772,7 +3764,7 @@ async fn m11_a_move_between_groups_is_opened_whichever_member_was_asked_and_the_
             idempotency_key: String::new(),
         },
         Some(PERSON),
-    )
+    ))
     .await;
     meridian_changes::moves::points::disarm("book.account.closed", &account);
     assert!(stopped.is_err(), "stopped between its close and its open");
@@ -4770,6 +4762,7 @@ async fn capacity_book_hand_off() {
             Arc::new(meridian_bus::NatsBackend::connect(&broker).await.unwrap()),
             Arc::new(meridian_clock::SystemClock),
         ));
+        asker::routed(&client);
         // The broker learns every member's subscriptions before the first ask.
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         let accounts: Vec<String> = (0..50).map(|n| format!("ACC-{run}-{n}")).collect();
@@ -5063,6 +5056,7 @@ async fn capacity_book_partitions() {
             Arc::new(meridian_bus::NatsBackend::connect(&broker).await.unwrap()),
             Arc::new(meridian_clock::SystemClock),
         ));
+        asker::routed(&client);
         known.lock().unwrap().extend(accounts.iter().cloned());
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         for account in &accounts {
@@ -6201,14 +6195,8 @@ fn group_member(
 /// `store`, writer group `group`'s, served on a bus of its own through
 /// `broker`, over the book's heads as they are: [`group_member`]'s bus.
 fn serving_member(broker: &Arc<GroupsBroker>, group: u32, store: &Arc<PostgresStore>) -> Arc<Bus> {
-    use meridian_bor::writer::{is_command, Writer, INTERNAL_COMMAND};
-    let bus = Arc::new(Bus::single(
-        "bor-moves-test",
-        Arc::clone(broker) as Arc<dyn meridian_bus::Backend>,
-        Arc::new(meridian_clock::SystemClock),
-    ));
-    bus.hand_writes_on(INTERNAL_COMMAND, group, is_command);
-    bus.serve_as_writer_of(group).unwrap();
+    use meridian_bor::writer::Writer;
+    let bus = asker::member_bus("bor-moves-test", broker, group);
     let writer: Arc<dyn Store> = Arc::new(Writer::new(
         Arc::clone(store) as Arc<dyn Store>,
         Arc::clone(&bus),
@@ -7112,7 +7100,6 @@ async fn a_book_partition_move_aborts_for_lag_timeout_and_digest_and_the_source_
 async fn a_book_partition_moved_between_databases_under_load_is_copied_and_switched() {
     let record = std::sync::OnceLock::new();
     use meridian_bor::partition_moves::{Asked, Ended, Mover, Settings};
-    use meridian_bor::writer::{is_command, INTERNAL_COMMAND};
     use meridian_changes::groups::Groups;
     use meridian_pb::v1::{PartitionSequence, Watermark};
     let urls: Vec<Scratch> = blocking(|| {
@@ -7144,13 +7131,7 @@ async fn a_book_partition_moved_between_databases_under_load_is_copied_and_switc
             })
             .collect();
         let spread = Arc::new(placing::recorded_book(&record, stores, groups));
-        let bus = Arc::new(Bus::single(
-            "bor-cross-moves-test",
-            Arc::clone(&broker) as Arc<dyn meridian_bus::Backend>,
-            Arc::new(meridian_clock::SystemClock),
-        ));
-        bus.hand_writes_on(INTERNAL_COMMAND, group, is_command);
-        bus.serve_as_writer_of(group).unwrap();
+        let bus = asker::member_bus("bor-cross-moves-test", &broker, group);
         serve(bus.clone(), spread.clone(), bus.clock());
         resolving_equities(&bus);
         (bus, spread)
@@ -8726,7 +8707,6 @@ async fn a_deployment_installed_at_two_writer_groups_moves_nothing() {
 async fn a_raised_database_count_writes_where_each_head_is_and_moves_each_partition_home_once() {
     let record = std::sync::OnceLock::new();
     use meridian_bor::partition_moves::{rebalance, Ended, Mover, Settings};
-    use meridian_bor::writer::{is_command, INTERNAL_COMMAND};
     use meridian_changes::groups::{owner, Groups};
     use meridian_pb::v1::{PartitionSequence, Watermark};
     let urls: Vec<Scratch> = blocking(|| {
@@ -8760,13 +8740,7 @@ async fn a_raised_database_count_writes_where_each_head_is_and_moves_each_partit
             .collect();
         let spread = Arc::new(placing::recorded_book(&record, stores.clone(), groups));
         PostgresStore::read_owners_from(&stores).unwrap();
-        let bus = Arc::new(Bus::single(
-            "bor-raised-databases-test",
-            Arc::clone(&broker) as Arc<dyn meridian_bus::Backend>,
-            Arc::new(meridian_clock::SystemClock),
-        ));
-        bus.hand_writes_on(INTERNAL_COMMAND, group, is_command);
-        bus.serve_as_writer_of(group).unwrap();
+        let bus = asker::member_bus("bor-raised-databases-test", &broker, group);
         serve(bus.clone(), spread.clone(), bus.clock());
         resolving_equities(&bus);
         (bus, spread)
@@ -8861,6 +8835,7 @@ async fn a_raised_database_count_writes_where_each_head_is_and_moves_each_partit
         &bus_one,
         vec![one.database(0).clone(), one.database(1).clone()],
     );
+    follows(&one);
     let mover = blocking(|| {
         Mover::new(
             vec![zero.database(0).clone(), zero.database(1).clone()],
@@ -9029,6 +9004,22 @@ fn two_databases_handing_opens() -> TwoDatabases {
     h
 }
 
+/// Group 1's member's follower has opened `partition` in its own database:
+/// within a move's hold of its switch, as a read held for it waits.
+fn opened_by_the_follower(urls: &[Scratch], partition: &str) {
+    let until = std::time::Instant::now() + meridian_changes::moves::hold();
+    while heads_of(urls, partition)[1].let_go && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// `member`'s follower running, as bor-bin runs it: each partition the
+/// record gives its group is opened from the record, whoever moved it.
+fn follows(member: &meridian_bor::spread::Spread) {
+    let stores = (0..2).map(|d| member.database(d).clone()).collect();
+    tokio::spawn(meridian_bor::partition_moves::follow_owners(stores));
+}
+
 /// [`two_databases_snapshotting`] over `count` databases: the two groups'
 /// own, and past them databases neither group's home is in.
 fn databases(count: usize, interval: Option<u64>) -> TwoDatabases {
@@ -9056,7 +9047,6 @@ fn databases_reached(
     placed: &[(String, u32)],
     at: &dyn Fn(usize, &str) -> String,
 ) -> TwoDatabases {
-    use meridian_bor::writer::{is_command, INTERNAL_COMMAND};
     use meridian_changes::groups::Groups;
     let urls: Vec<Scratch> = (0..count)
         .map(|_| {
@@ -9110,13 +9100,7 @@ fn databases_reached(
         PostgresStore::read_owners_from(&stores).unwrap();
         let spread = Arc::new(meridian_bor::spread::Spread::new(stores, groups));
         Store::take_over(spread.as_ref(), by).expect("its seat's items taken over");
-        let bus = Arc::new(Bus::single(
-            "bor-review-test",
-            Arc::clone(&broker) as Arc<dyn meridian_bus::Backend>,
-            Arc::new(meridian_clock::SystemClock),
-        ));
-        bus.hand_writes_on(INTERNAL_COMMAND, group, is_command);
-        bus.serve_as_writer_of(group).unwrap();
+        let bus = asker::member_bus("bor-review-test", &broker, group);
         serve(bus.clone(), spread.clone(), bus.clock());
         resolving_equities(&bus);
         (bus, spread)
@@ -12551,29 +12535,27 @@ async fn m12_a_write_held_between_two_databases_is_answered_before_its_callers_d
     }
     // A caller that waits a second and a half.
     let began = std::time::Instant::now();
-    let said = zero
-        .0
-        .call_stamped(
-            SET_ACCOUNT_ATTRIBUTE,
-            "meridian.v1.SetAccountAttributeRequest",
-            SetAccountAttributeRequest {
-                account_id: accounts[0].clone(),
-                attribute: Some(set_account_attribute_request::Attribute::WaitsForCompliance(true)),
-                reason: "held between two databases".into(),
-                idempotency_key: String::new(),
-            }
-            .encode_to_vec(),
-            None,
-            Some(std::time::Duration::from_millis(1_500)),
-            &Stamp {
-                acting_for_subject: PERSON.to_string(),
-                account_scope: None,
-                ..Default::default()
-            },
-        )
-        .await
-        .map(|_| ())
-        .map_err(|failed| failed.to_string());
+    let said = asker::ask(
+        &zero.0,
+        SET_ACCOUNT_ATTRIBUTE,
+        "meridian.v1.SetAccountAttributeRequest",
+        SetAccountAttributeRequest {
+            account_id: accounts[0].clone(),
+            attribute: Some(set_account_attribute_request::Attribute::WaitsForCompliance(true)),
+            reason: "held between two databases".into(),
+            idempotency_key: String::new(),
+        }
+        .encode_to_vec(),
+        Some(std::time::Duration::from_millis(1_500)),
+        &Stamp {
+            acting_for_subject: PERSON.to_string(),
+            account_scope: None,
+            ..Default::default()
+        },
+    )
+    .await
+    .map(|_| ())
+    .map_err(|failed| failed.to_string());
     let took = began.elapsed();
     let refused = said.expect_err("held past its caller's wait: refused");
     let overloaded = format!(
@@ -13023,11 +13005,11 @@ async fn write_within(
         account_scope: None,
         ..Default::default()
     };
-    bus.call_stamped(
+    asker::ask(
+        bus,
         SET_ACCOUNT_ATTRIBUTE,
         "meridian.v1.SetAccountAttributeRequest",
         request.encode_to_vec(),
-        None,
         Some(within),
         &stamp,
     )
@@ -13226,12 +13208,12 @@ async fn a_write_between_a_cross_database_close_and_open_is_answered_and_never_h
         &account,
         Arc::new(|_| Err("stopped after the close".to_string())),
     );
-    let stopped = send(
+    let stopped = asker::once(send(
         &h.one.0,
         meridian_bor::moves::MOVE_ACCOUNT,
         &request,
         Some(PERSON),
-    )
+    ))
     .await;
     meridian_changes::moves::points::disarm("book.account.closed", &account);
     assert!(stopped.is_err(), "stopped between its close and its open");
@@ -13313,12 +13295,12 @@ async fn a_write_between_an_accounts_switch_in_the_record_and_its_open_is_handed
         &account,
         Arc::new(|_| Err("stopped after the close".to_string())),
     );
-    let stopped = send(
+    let stopped = asker::once(send(
         &h.one.0,
         meridian_bor::moves::MOVE_ACCOUNT,
         &request,
         Some(PERSON),
-    )
+    ))
     .await;
     meridian_changes::moves::points::disarm("book.account.closed", &account);
     assert!(stopped.is_err(), "stopped between its close and its open");
@@ -13395,12 +13377,12 @@ async fn a_write_between_an_accounts_close_and_its_switch_in_the_record_is_held_
         &account,
         Arc::new(|_| Err("stopped after the close".to_string())),
     );
-    let stopped = send(
+    let stopped = asker::once(send(
         &h.one.0,
         meridian_bor::moves::MOVE_ACCOUNT,
         &request,
         Some(PERSON),
-    )
+    ))
     .await;
     meridian_changes::moves::points::disarm("book.account.closed", &account);
     assert!(stopped.is_err(), "stopped between its close and its switch");
@@ -13441,30 +13423,27 @@ async fn a_write_between_an_accounts_close_and_its_switch_in_the_record_is_held_
     let before = blocking(|| (heads_of(&h.urls, &from), heads_of(&h.urls, &to)));
     HANDED_IN_ORDER.lock().unwrap().clear();
     let began = std::time::Instant::now();
-    let said = h
-        .zero
-        .0
-        .call_stamped(
-            SET_ACCOUNT_ATTRIBUTE,
-            "meridian.v1.SetAccountAttributeRequest",
-            SetAccountAttributeRequest {
-                account_id: account.clone(),
-                attribute: Some(set_account_attribute_request::Attribute::WaitsForCompliance(true)),
-                reason: "asked while it has no writer".into(),
-                idempotency_key: String::new(),
-            }
-            .encode_to_vec(),
-            None,
-            Some(meridian_changes::moves::hold() + std::time::Duration::from_secs(3)),
-            &Stamp {
-                acting_for_subject: PERSON.to_string(),
-                account_scope: None,
-                ..Default::default()
-            },
-        )
-        .await
-        .map(|_| ())
-        .map_err(|failed| failed.to_string());
+    let said = asker::ask(
+        &h.zero.0,
+        SET_ACCOUNT_ATTRIBUTE,
+        "meridian.v1.SetAccountAttributeRequest",
+        SetAccountAttributeRequest {
+            account_id: account.clone(),
+            attribute: Some(set_account_attribute_request::Attribute::WaitsForCompliance(true)),
+            reason: "asked while it has no writer".into(),
+            idempotency_key: String::new(),
+        }
+        .encode_to_vec(),
+        Some(meridian_changes::moves::hold() + std::time::Duration::from_secs(3)),
+        &Stamp {
+            acting_for_subject: PERSON.to_string(),
+            account_scope: None,
+            ..Default::default()
+        },
+    )
+    .await
+    .map(|_| ())
+    .map_err(|failed| failed.to_string());
     let took = began.elapsed();
     let refused = said.expect_err("held for the hold, then refused");
     assert!(
@@ -13563,12 +13542,12 @@ async fn a_write_toward_the_first_partition_is_never_decided_before_its_open_whi
         &account,
         Arc::new(|_| Err("stopped after the close".to_string())),
     );
-    let stopped = send(
+    let stopped = asker::once(send(
         &from_bus,
         meridian_bor::moves::MOVE_ACCOUNT,
         &request,
         Some(PERSON),
-    )
+    ))
     .await;
     meridian_changes::moves::points::disarm("book.account.closed", &account);
     assert!(stopped.is_err(), "stopped between its close and its open");
@@ -13693,12 +13672,12 @@ async fn a_write_after_a_move_back_over_a_row_not_let_go_is_held_and_never_hande
         &account,
         Arc::new(|_| Err("stopped after the close".to_string())),
     );
-    let stopped = send(
+    let stopped = asker::once(send(
         &one_bus,
         meridian_bor::moves::MOVE_ACCOUNT,
         &back,
         Some(PERSON),
-    )
+    ))
     .await;
     meridian_changes::moves::points::disarm("book.account.closed", &account);
     assert!(
@@ -13753,12 +13732,12 @@ async fn a_database_that_does_not_answer_holds_no_other_accounts_write_of_the_pa
         &account,
         Arc::new(|_| Err("stopped after the close".to_string())),
     );
-    let stopped = send(
+    let stopped = asker::once(send(
         &from_bus,
         meridian_bor::moves::MOVE_ACCOUNT,
         &request,
         Some(PERSON),
-    )
+    ))
     .await;
     meridian_changes::moves::points::disarm("book.account.closed", &account);
     assert!(stopped.is_err(), "stopped between its close and its open");
@@ -13909,12 +13888,12 @@ async fn r149b_a_callers_key_shaped_as_a_close_does_not_steer_a_held_write() {
         &account,
         Arc::new(|_| Err("stopped after the close".to_string())),
     );
-    let stopped = send(
+    let stopped = asker::once(send(
         &one_bus,
         meridian_bor::moves::MOVE_ACCOUNT,
         &back,
         Some(PERSON),
-    )
+    ))
     .await;
     meridian_changes::moves::points::disarm("book.account.closed", &account);
     assert!(
@@ -14295,6 +14274,8 @@ async fn the_scheduled_check_finds_a_missing_child_across_two_databases() {
 #[path = "postgres/seats.rs"]
 mod seats;
 
+#[path = "postgres/asker.rs"]
+mod asker;
 #[path = "postgres/attempts.rs"]
 mod attempts;
 
