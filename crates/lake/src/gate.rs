@@ -293,6 +293,14 @@ impl Gate {
             if asks == Asks::Write && locks > budget {
                 return Err(NoRoom::Never(budget));
             } else if came && locks > budget {
+                // INTERIM(v33): A published write is never refused for the lock budget; the refusal belongs at publication, once a write names its months.
+                //
+                // KNOWN GAP: no test runs the stream's loop with such a
+                // write (it needs a broker). By reading, one the server
+                // itself refuses ("out of shared memory") is tried again as
+                // the same transaction from the position the lake holds, so
+                // nothing of it is lost, and what is said once here names
+                // the setting to raise.
                 counts.says_too_wide(locks, budget);
             } else if came && locks > share && !end.left().is_zero() {
                 // The counts let go as it asks: a write that comes goes ahead.
