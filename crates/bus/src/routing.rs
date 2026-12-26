@@ -388,7 +388,8 @@ pub enum Key {
     SenderInstance,
     /// One item: the store's control partition.
     Control,
-    /// One item: the account the request names, else the control partition.
+    /// One item: the book's control account, `~control`, so its control
+    /// partition. Its rows name no other account, and none is read of them.
     AccountElseControl,
     /// Several items: a lake write, split by the asker, one request per
     /// owner.
@@ -678,9 +679,20 @@ impl Retry {
                     .routed_item(row.store, item, account)
                     .filter(|routed| !routed.is_empty());
                 let mapped = map.owner(row.store, item, account);
+                // The item the facts name, else the one asked: tokens
+                // compare, and are filed, within that one alone (M2 2.3).
+                let of = facts
+                    .as_ref()
+                    .map(|facts| facts.item.clone())
+                    .filter(|item| !item.is_empty())
+                    .or(routed.clone());
+                let known = of
+                    .as_ref()
+                    .filter(|_| routed.is_some())
+                    .and_then(|of| map.item(row.store, of));
                 let mut behind = false;
                 if let Some((segment, token, position)) = named {
-                    let lower = mapped.as_ref().is_some_and(|(_, held)| token < held.token);
+                    let lower = known.is_some_and(|held| token < held.token);
                     // A reader names its writer under the token the read
                     // was routed by, which the map may be above by now.
                     self.referred = !lower
@@ -694,11 +706,9 @@ impl Retry {
                         // naming another segment is a reader naming its
                         // writer, followed the same; and no token is lower
                         // than none, where the map holds no entry.
-                        if let Some(routed) = &routed {
-                            map.correct(row.store, routed, &segment, token, position);
+                        if let Some(of) = of.as_ref().filter(|_| routed.is_some()) {
+                            map.correct(row.store, of, &segment, token, position);
                         }
-                        let refused = facts.as_ref().map(|facts| facts.item.clone());
-                        let of = routed.or(refused.filter(|item| !item.is_empty()));
                         return Next::Send(Address {
                             owner: segment,
                             routed: of.map(|item| token.routed(&item)),

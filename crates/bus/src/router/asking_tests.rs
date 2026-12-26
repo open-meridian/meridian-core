@@ -515,6 +515,35 @@ async fn a_readers_referral_is_followed_though_the_map_rose_meanwhile() {
     assert_eq!(owners_heard(&heard), vec!["r2", "g2"]);
 }
 
+/// A refusal's facts are of the item they name, and its token is that
+/// item's: the one asked keeps its owner, though its token is lower, since
+/// tokens compare within one item alone (M2 2.3).
+#[tokio::test]
+async fn a_correction_is_filed_under_the_item_the_facts_name() {
+    let heard = Heard::default();
+    let map = Arc::new(OwnerMap::new());
+    map.seed(&[entry("lake", "control", "g0", 4)], 3);
+    let bus = bus_over(Owners {
+        heard: Arc::clone(&heard),
+        answer: Box::new(|_, owner, _| match owner {
+            "g0" => Some(not_the_owner_of("P7", "g1", 9)),
+            _ => Some(answered()),
+        }),
+    });
+    bus.route_by(Arc::clone(&map), items(&[])).unwrap();
+    let held = map.item("lake", "control");
+    bus.call(WANTS, "t", Vec::new(), None, None).await.unwrap();
+    assert_eq!(map.item("lake", "control"), held);
+    let named = map.item("lake", "P7").expect("filed");
+    assert_eq!((named.segment.as_str(), named.token.epoch), ("g1", 9));
+    let asked = |owner: &str, item: &str, epoch| {
+        let routed = vec![(item.to_string(), epoch)];
+        (WANTS.to_string(), owner.to_string(), routed)
+    };
+    let expected = [asked("g0", "control", 4), asked("g1", "P7", 9)];
+    assert_eq!(*heard.lock().unwrap(), expected);
+}
+
 /// The owners as a fake broker over time: each attempt's owner and the
 /// time it was given, and an attempt that takes time before it answers.
 struct Timed {
