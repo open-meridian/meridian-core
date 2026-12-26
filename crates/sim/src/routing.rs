@@ -905,16 +905,13 @@ impl World {
         }
         // The member's check (M5 5.3), before any work.
         if !matches!(design, Design::UncheckedOwn | Design::BorrowedToken) {
-            if held.is_none() {
-                if matches!(design, Design::Forward | Design::SenderEpoch) && !relayed {
-                    if let Some((group, _)) = facts.owner {
-                        let mine = usize::from(name == "a1");
-                        let mut on = ask;
-                        on.epoch = Some((mine, seat_epochs[mine]));
-                        self.publish(name, on, group);
-                        return None;
-                    }
-                }
+            let forwards = matches!(design, Design::Forward | Design::SenderEpoch);
+            if let (None, true, Some((group, _))) = (held, forwards && !relayed, facts.owner) {
+                let mine = usize::from(name == "a1");
+                let mut on = ask;
+                on.epoch = Some((mine, seat_epochs[mine]));
+                self.publish(name, on, group);
+                return None;
             }
             if ask.routed > held.unwrap_or(view_token) && design != Design::NoRoutedCompare {
                 self.count("a routed token above its own");
