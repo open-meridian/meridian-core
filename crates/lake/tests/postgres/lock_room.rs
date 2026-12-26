@@ -19,6 +19,8 @@ mod named;
 mod pages;
 #[path = "lock_room/runs.rs"]
 mod runs;
+#[path = "lock_room/timers.rs"]
+mod timers;
 #[path = "lock_room/waits.rs"]
 mod waits;
 

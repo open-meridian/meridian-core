@@ -32,7 +32,7 @@
 //! KNOWN GAP: any other that needs more than the whole budget goes alone
 //! without that look, and is said once: a write taken from the write-ahead
 //! stream, which was published already and refused would stop every write
-//! behind it, the counts of every month, a member's own read (its change
+//! behind it, the counts of every month, retention, a member's own read (its change
 //! log, a calendar's re-check), and an assessment's look at its row. Any other read of several datasets, a
 //! page's rows and a listing too, is made in runs, each held to the share
 //! by itself (`postgres/reads.rs`).

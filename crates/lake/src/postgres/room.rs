@@ -464,6 +464,17 @@ impl PostgresStore {
     /// A session for a statement that names no range, and its place: it
     /// locks every month the lake keeps.
     pub(super) fn conn_to_read_every_month(&self) -> Result<(Place, Connection)> {
+        self.conn_for_every_month(A_MONTH_READ)
+    }
+
+    /// [`Self::conn_to_read_every_month`] for the lake's own timer, its
+    /// statement writing: no caller waits on it, so it takes a read's turn,
+    /// behind every write, and what it is refused its next round does.
+    pub(super) fn conn_for_a_timer(&self) -> Result<(Place, Connection)> {
+        self.conn_for_every_month(A_MONTH_WRITTEN)
+    }
+
+    fn conn_for_every_month(&self, a_month: u64) -> Result<(Place, Connection)> {
         let end = self.given_up_at();
         if self.joined.gate().share().is_none() {
             return self.conn_at(Place::uncounted(), end);
@@ -482,7 +493,7 @@ impl PostgresStore {
                 months as u64
             }
         };
-        let place = self.room(Asks::Read, months * A_MONTH_READ, end)?;
+        let place = self.room(Asks::Read, months * a_month, end)?;
         self.conn_at(place, end)
     }
 

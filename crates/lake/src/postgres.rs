@@ -4856,7 +4856,10 @@ impl Store for PostgresStore {
                 self.ask_held(&range)?;
             }
         }
-        let mut conn = self.conn()?;
+        // Its rows are found by when they were recorded, which names no range:
+        // every month the lake keeps is locked, so it waits here, holding none
+        // of the heads it takes below.
+        let (_place, mut conn) = self.conn_for_a_timer()?;
         transaction::write(&mut conn, unavailable, |tx| {
             // A dataset's rows before a time, however many: without the
             // serving session's statement_timeout (section 10a).
