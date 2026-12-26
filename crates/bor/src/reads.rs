@@ -231,12 +231,13 @@ fn accounts_from(mut accounts: Vec<String>, from: Option<&str>) -> Vec<String> {
 /// Whole books read one after another, marked so that what is written
 /// meanwhile is past the mark: a caller that asks again since it is given
 /// that again, and never misses it (M2 section 5, rule 3; DL 2026-12-25
-/// 03:47, 4). One account's is marked as far as its own book goes, and no
-/// head is read: a book held can be behind its partition's (rule 5).
-/// Every account's are marked by the heads as they were before the books.
+/// 03:47, 4). One account's is marked by its writer as far as its own book
+/// goes, and no head is read: a book held can be behind its partition's
+/// (rule 5). Any other is marked by the heads as they were before the books:
+/// a reader's are what it applied.
 pub struct MarkedBefore<'a> {
     store: &'a dyn Store,
-    /// One account's: marked by its book, never by a head.
+    /// One account's, at its writer: marked by its book, never by a head.
     by_book: bool,
     asked: std::collections::BTreeSet<String>,
     heads: Mark,
@@ -250,14 +251,18 @@ impl<'a> MarkedBefore<'a> {
     pub fn reading(store: &'a dyn Store, named: &str) -> Result<Self> {
         let mut read = MarkedBefore {
             store,
-            by_book: !named.is_empty(),
+            by_book: !named.is_empty() && store.writes(named),
             heads: Mark::new(),
             asked: Default::default(),
             mark: Mark::new(),
         };
-        if named.is_empty() {
-            let all = (0..store.partition_count()).map(crate::store::partition_named);
-            let partitions: Vec<String> = all.collect();
+        if !read.by_book {
+            let partitions: Vec<String> = if named.is_empty() {
+                let all = 0..store.partition_count();
+                all.map(crate::store::partition_named).collect()
+            } else {
+                store.partition_of(named).into_iter().collect()
+            };
             read.heads = store.heads_of(&partitions)?;
             read.asked = partitions.into_iter().collect();
         }
@@ -286,8 +291,8 @@ impl<'a> MarkedBefore<'a> {
         }
         // An event stays numbered in the partition it was written in, its
         // account moved on since. A listing of every account read that one's
-        // head too. One naming this account read none, and is marked there
-        // by the account's own last event.
+        // head too. One naming this account did not, and is marked there by
+        // the account's own last event: its database may be silent.
         for event in book.lifecycle_events.values() {
             let Some(change) = &event.last_change else {
                 continue;

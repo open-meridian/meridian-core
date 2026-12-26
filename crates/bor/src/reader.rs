@@ -242,6 +242,11 @@ impl Store for ReaderStore {
         self.past(None, |store| store.bodies(account_id, entry_ids))
     }
 
+    /// None: its books are its writer's, as far as it applied them.
+    fn writes(&self, _account_id: &str) -> bool {
+        false
+    }
+
     fn book(&self, account_id: &str) -> Result<crate::book::Book> {
         if answering_from_primary() {
             return self.primary.book(account_id);
