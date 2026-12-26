@@ -490,29 +490,49 @@ pub fn claim_settled(
 /// The due revisions of every account this member reaches, each account its
 /// own entry, the book's own act at the moment it ran. Says how many entries
 /// it made. The pass ends early where the lake answers nobody
-/// ([`crate::factor_reads::Pass::ended`]), and the next starts again.
+/// ([`crate::factor_reads::Pass::ended`]); [`sweep_forever`]'s next starts
+/// past there.
 pub fn sweep(bus: &Bus, store: &dyn Store) -> std::result::Result<usize, String> {
     let reach = store
         .accounts_in_reach()
         .map_err(|failed| failed.to_string())?;
-    sweep_over(bus, store, reach.accounts)
+    sweep_over(bus, store, reach.accounts, &mut None)
 }
 
-fn sweep_over(
+/// The account and the instrument a pass ended early at.
+pub(crate) type EndedAt = Option<(String, String)>;
+
+/// One pass, starting past where the last one `ended` and coming round to
+/// what stands up to there, so two instruments always slow keep nothing
+/// after them from being looked at.
+pub(crate) fn sweep_over(
     bus: &Bus,
     store: &dyn Store,
-    accounts: Vec<String>,
+    mut accounts: Vec<String>,
+    ended: &mut EndedAt,
 ) -> std::result::Result<usize, String> {
+    let last = ended.take();
+    let last =
+        last.and_then(|(account, i)| Some((accounts.iter().position(|a| *a == account)?, i)));
+    if let Some((at, _)) = &last {
+        accounts.rotate_left(*at);
+        accounts.push(accounts[0].clone());
+    }
+    let round = accounts.len().saturating_sub(1);
     let today = crate::dates::date_of(bus.clock().now_ns());
     let mut lake = crate::factor_reads::Pass::default();
     let mut made_entries = 0;
-    for account in accounts {
+    for (n, account) in accounts.into_iter().enumerate() {
         let book = store.book(&account).map_err(|failed| failed.to_string())?;
-        let instruments = watched_instruments(&book, &today);
+        let mut instruments = watched_instruments(&book, &today);
+        if let Some((_, last)) = &last {
+            instruments.retain(|i| (n > 0 || i > last) && (n < round || i <= last));
+        }
         drop(book);
         for instrument in instruments {
             let Some(held) = lake.rows(bus, &instrument) else {
                 if lake.ended() {
+                    *ended = Some((account, instrument));
                     return Ok(made_entries);
                 }
                 continue;
@@ -553,8 +573,10 @@ fn sweep_over(
 /// it leaves for being out of reach is said when that changes, not at each.
 pub async fn sweep_forever(bus: Arc<Bus>, store: Arc<dyn Store>, every: Duration) {
     let left = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ended = Arc::new(std::sync::Mutex::new(EndedAt::None));
     loop {
         let (sweeping, holding, left) = (bus.clone(), store.clone(), left.clone());
+        let ended = ended.clone();
         let swept = move || {
             let reach = holding
                 .accounts_in_reach()
@@ -562,7 +584,8 @@ pub async fn sweep_forever(bus: Arc<Bus>, store: Arc<dyn Store>, every: Duration
             if left.swap(reach.left, std::sync::atomic::Ordering::Relaxed) != reach.left {
                 reach.say("the sweep for factor revisions");
             }
-            sweep_over(&sweeping, holding.as_ref(), reach.accounts)
+            let mut ended = ended.lock().unwrap_or_else(|broken| broken.into_inner());
+            sweep_over(&sweeping, holding.as_ref(), reach.accounts, &mut ended)
         };
         match tokio::task::spawn_blocking(swept).await {
             Ok(Ok(made)) if made > 0 => tracing::info!(made, "factor revisions were written"),

@@ -108,6 +108,32 @@ async fn a_pass_ends_at_the_second_ask_in_a_row_that_times_out() {
     assert_eq!(asked.lock().unwrap().len(), 4);
 }
 
+/// Two pools next to each other always slow, in an account between two of no
+/// fill: the next pass starts past them and comes round to them last.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_after_one_that_ended_early_starts_past_where_it_ended() {
+    let w = wired();
+    let (_, asked) = pools_awaiting(&w, 4, |before| {
+        if matches!(before, 0 | 1 | 4 | 5) {
+            too_long();
+        }
+        Ok(())
+    })
+    .await;
+    let mut ended = None;
+    let mut passed = || {
+        let accounts = ["ACC-0", ACC, "ACC-Z"].map(String::from).to_vec();
+        let store = w.store.as_ref();
+        let pass = || crate::factors::sweep_over(&w.bus, store, accounts, &mut ended);
+        assert_eq!(tokio::task::block_in_place(pass), Ok(0));
+        asked.lock().unwrap().clone()
+    };
+    let pools =
+        |of: &[usize]| -> Vec<String> { of.iter().map(|n| format!("{POOL}-{n}")).collect() };
+    assert_eq!(passed(), pools(&[0, 1]));
+    assert_eq!(passed(), pools(&[0, 1, 2, 3, 0, 1]));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_accept_asks_no_further_once_one_of_its_fills_has_no_factor_for_want_of_an_answer() {
     // Two fills of one pool, reported while the lake was away. The first's
