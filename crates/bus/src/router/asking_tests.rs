@@ -13,6 +13,8 @@ use crate::routing::{Token, ANY};
 
 #[path = "asking_named_tests.rs"]
 mod named;
+#[path = "asking_owner_twice_tests.rs"]
+mod owner_twice;
 #[path = "asking_reading_tests.rs"]
 mod reading;
 
