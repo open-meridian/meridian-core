@@ -72,12 +72,19 @@ impl RoutedBy {
     async fn address(&self, asked: &Asked<'_>, deadline: &Deadline) -> Address {
         let &Asked { row, item, account } = asked;
         let map = self.map();
-        if let RoutedBy::Reader(reader) = self {
+        let unowned = || {
             let owned = row.answerer != routing::Answerer::Any;
-            if account && owned && map.owner(row.store, item, true).is_none() {
-                if let Err(why) = reader.look_up(row.store, item, &looking_up(deadline)).await {
-                    tracing::debug!("{item} of {} is asked of any: {why}", row.store);
-                }
+            account && owned && map.owner(row.store, item, true).is_none()
+        };
+        if let (RoutedBy::Reader(reader), true) = (self, unowned()) {
+            let read = reader.look_up(row.store, item, &looking_up(deadline)).await;
+            // A member that passes it on names no asker, so which way it
+            // went shows in no other line.
+            if unowned() {
+                let why = read
+                    .err()
+                    .map_or("placed nowhere".into(), |why| why.to_string());
+                tracing::info!("{item} of {} is asked of any: {why}", row.store);
             }
         }
         routing::address(map, row, item, account)
