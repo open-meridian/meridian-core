@@ -31,6 +31,11 @@ pub(crate) fn same_record(aliases: &BTreeMap<String, String>, was: &str, is: &st
     of_is.iter().any(|at| of_was.contains(at))
 }
 
+/// Whether a read by `stays` answers what was recorded under `replaced`.
+pub(crate) fn leads_to(aliases: &BTreeMap<String, String>, replaced: &str, stays: &str) -> bool {
+    followed(aliases, replaced).contains(&stays)
+}
+
 /// The records a read asks for, with every one that became one of them
 /// (W10.8), and the one each row is answered under.
 #[derive(Debug, Default)]

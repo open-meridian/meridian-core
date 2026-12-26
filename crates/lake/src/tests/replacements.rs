@@ -323,6 +323,94 @@ async fn a_ring_of_replacements_is_read_once_round() {
     }
 }
 
+/// What `run` warns of on this thread, each its message and its fields.
+fn warned(run: impl FnOnce()) -> Vec<String> {
+    #[derive(Clone, Default)]
+    struct Said(Arc<Mutex<Vec<String>>>);
+    struct Line(String);
+    impl tracing::field::Visit for Line {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0 += &format!("{field}={value:?} ");
+        }
+    }
+    impl tracing::Subscriber for Said {
+        fn enabled(&self, at: &tracing::Metadata<'_>) -> bool {
+            *at.level() <= tracing::Level::WARN
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut line = Line(String::new());
+            event.record(&mut line);
+            self.0.lock().unwrap().push(line.0);
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+    let said = Said::default();
+    tracing::subscriber::with_default(said.clone(), run);
+    let lines = std::mem::take(&mut *said.0.lock().unwrap());
+    lines
+}
+
+/// The replaced record of each warning a sweep makes of one listed.
+fn warned_of(h: &Harness) -> Vec<String> {
+    let lines = warned(|| swept(h));
+    let named = lines.iter().filter_map(|line| {
+        let (_, rest) = line.split_once("replaced=")?;
+        rest.split(' ').next().map(str::to_string)
+    });
+    named.collect()
+}
+
+/// The instrument store restored to before a replacement, and the record then
+/// replaced by another: the first alias stands, and it is said.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_listed_that_the_aliases_kept_do_not_reach_is_warned_of_once() {
+    let store = Arc::new(MemoryStore::new());
+    let listing = Listing::of(Vec::new());
+    let h = begun(&store, &listing);
+    became(&h, &[LOCAL, BTC]);
+    let another = event(LOCAL, AAPL, 1);
+    *listing.all.lock().unwrap() = vec![another, event("LCL-2", "LCL-2", 2)];
+    assert_eq!(warned_of(&h), ["LCL-2", LOCAL]);
+    assert_eq!(
+        warned_of(&h),
+        Vec::<String>::new(),
+        "once, not once a sweep"
+    );
+    let kept = store.aliases().unwrap();
+    assert_eq!(kept.len(), 1, "no alias is changed, nor one of itself kept");
+    assert_eq!(kept[LOCAL], BTC);
+}
+
+/// The list names the record that stays now: one that a later page, or a
+/// later round, completes the way to is no fault.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_listed_is_judged_by_the_aliases_kept_as_the_list_ends() {
+    let store = Arc::new(MemoryStore::new());
+    let listing = Listing::of(Vec::new());
+    let h = begun(&store, &listing);
+    became(&h, &["LCL-1", "LCL-2"]);
+    became(&h, &[LOCAL, BTC]);
+    *listing.all.lock().unwrap() = vec![
+        event("LCL-1", "LCL-3", 1),
+        event(LOCAL, AAPL, 2),
+        event("LCL-5", BTC, 3),
+        event("LCL-2", "LCL-3", 4),
+    ];
+    store.refuse_alias(Some("LCL-2"));
+    assert_eq!(warned_of(&h), Vec::<String>::new(), "a round cut short");
+    store.refuse_alias(None);
+    listing.asked();
+    assert_eq!(warned_of(&h), [LOCAL], "carried from the round before");
+    assert_eq!(listing.asked(), [3, 4]);
+    assert_eq!(warned_of(&h), Vec::<String>::new());
+}
+
 /// The option chain of an underlying replaced twice: its expirations, its
 /// series, and a quote read by the window its series expire in.
 #[tokio::test(flavor = "multi_thread")]
