@@ -31,7 +31,7 @@ fn served_again(made: &Beside) {
 }
 
 /// The record's read of the last switch made `body`.
-fn last_switch_reads(made: &Beside, body: &str) {
+pub(super) fn last_switch_reads(made: &Beside, body: &str) {
     session(&made.record)
         .batch_execute(&format!(
             "ALTER FUNCTION ownership_item_last_switch(text, text) RENAME TO as_it_was;

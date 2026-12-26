@@ -12,6 +12,8 @@ use meridian_clock::Deadline;
 use super::*;
 use crate::postgres::RangeTip;
 
+mod let_go_here;
+
 /// What a range is owed, as its row, the record and the other databases'
 /// rows say together.
 enum Owed<'a> {
@@ -604,23 +606,24 @@ impl Mover {
         }
         let group = row.writer_group;
         let mut rows = self.rows_held(partition, by);
-        if tip.writer_group == Some(group) && row.closed_sequence == Some(tip.head) {
+        let mut source = None;
+        if tip.writer_group == Some(group) {
             match last_switch::reached(from, self.stores.len(), "lake") {
-                Ok(source) => {
-                    let at = self.number_of(here);
-                    let held = self.as_held(&rows);
-                    for (d, held) in held.iter().enumerate() {
-                        let (closed, held) = (tip.head, held.as_ref());
-                        if !back_open::counts_for_the_open(d, at, source, closed, held) {
-                            rows[d] = Row(Ok(None));
-                        }
-                    }
-                }
+                Ok(named) => source = named,
                 Err(why) => {
                     let why = format!("the database its last move left is not known: {why}");
                     let words = meridian_changes::not_served(partition, &why);
                     let stores = self.beside(here, Vec::new());
                     return Ok(Owed::Hold(words, stores, Found::Waits));
+                }
+            }
+            if row.closed_sequence == Some(tip.head) {
+                let at = self.number_of(here);
+                let held = self.as_held(&rows);
+                for (d, held) in held.iter().enumerate() {
+                    if !back_open::counts_for_the_open(d, at, source, tip.head, held.as_ref()) {
+                        rows[d] = Row(Ok(None));
+                    }
                 }
             }
         }
@@ -667,22 +670,10 @@ impl Mover {
                 Found::Mismatch,
             ));
         }
-        let mut at_home = None;
-        for (other, its) in self.stores.iter().zip(rows) {
-            let Some(its) = its.tip().filter(|_| !Arc::ptr_eq(other, here)) else {
-                continue;
-            };
-            if at_home.is_none()
-                && its.let_go
-                && its.writer_group == Some(group)
-                && its.head == tip.head
-                && its.held == its.head
-            {
-                at_home = Some(Owed::Switch(other, group));
-            }
-        }
         let source = match tip.writer_group {
-            Some(named) if named == group => at_home,
+            Some(named) if named == group => {
+                return Ok(self.let_go_here(partition, row, here, tip, &rows, source))
+            }
             Some(named) => named_here(named),
             None => None,
         };
