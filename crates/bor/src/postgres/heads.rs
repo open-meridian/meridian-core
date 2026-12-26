@@ -634,17 +634,29 @@ impl PostgresStore {
     /// only where the account's last move in that partition, by the entries
     /// here, is not its open there: one that is came back since, by itself
     /// or with its partition, and its row is the open one (DL 2026-12-25
-    /// 05:02, 3). Entries are committed with the row or before it, so none
-    /// is missed under its lock. Its row goes too, so no read of every
+    /// 05:02, 3). Nor where a close made here toward `partition` has no open
+    /// in `written`, the database that holds the account, as a partition's
+    /// let-go asks ([`Self::waits_for_its_open`]): its row is the one that
+    /// open copies. No answer there is an error, nothing let go. Entries are
+    /// committed with the row or before it, so none is missed under its
+    /// lock. Its row goes too, so no read of every
     /// account here finds it; an act sent here finds its close and goes on
     /// there. Says how many rows went.
-    pub fn forget_moved_out(&self, account_id: &str, partition: &str) -> Result<u64> {
+    pub fn forget_moved_out(
+        &self,
+        account_id: &str,
+        partition: &str,
+        written: &PostgresStore,
+    ) -> Result<u64> {
         meridian_changes::moves::points::reached("book.account.left", account_id)
             .map_err(StoreError::Unavailable)?;
         let mut conn = self.conn()?;
         let gone = transaction::write(&mut conn, unavailable, |tx| {
             bounded(tx)?;
-            if !named_by(tx, account_id, partition)? || opened_last(tx, account_id, partition)? {
+            if !named_by(tx, account_id, partition)?
+                || opened_last(tx, account_id, partition)?
+                || Self::waits_for_its_open(tx, account_id, partition, written)?
+            {
                 return Ok(None);
             }
             Self::forget_account(tx, account_id).map(Some)

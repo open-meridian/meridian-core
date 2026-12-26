@@ -149,7 +149,8 @@ fn an_account_moved_back_since_its_move_was_settled_is_kept() {
     let (_, opened) = moved.open_asked();
     assert!(matches!(opened, Ok(Some(_))), "{opened:?}");
     // As a settle that read the row there a moment ago asks it.
-    let let_go = || moved.stores[0].forget_moved_out(&moved.account, &moved.partition);
+    let let_go =
+        || moved.stores[0].forget_moved_out(&moved.account, &moved.partition, &moved.stores[1]);
     let back = group_zeros(&moved.record, 1);
     let named = || -> Vec<String> {
         losing(&moved.urls[0])
