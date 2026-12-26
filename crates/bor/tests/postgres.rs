@@ -8765,6 +8765,16 @@ async fn a_raised_database_count_writes_where_each_head_is_and_moves_each_partit
     // One database: both groups write it.
     {
         let ((bus_zero, zero), (bus_one, one)) = blocking(|| (member(0, 1), member(1, 1)));
+        // Each writer started, as the runtime starts it: its seat the
+        // record's, so the token it holds for an item and the one the
+        // record's row names are of one kind.
+        blocking(|| {
+            Store::adopt(zero.as_ref()).unwrap();
+            Store::adopt(one.as_ref()).unwrap();
+            let recorded = record.get().unwrap();
+            let seat = placing::held_now(recorded, 1, 2)().expect("group 1's seat");
+            moves::movers::take_raised(&[one.database(0).clone()], recorded, &seat);
+        });
         for account in &accounts {
             blocking(|| one.place_first(account, account)).unwrap();
             open(&bus_one, account, "INS-AAPL").await;
