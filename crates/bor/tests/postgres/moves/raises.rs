@@ -7,8 +7,12 @@
 use super::*;
 use meridian_changes::timeline::Timeline;
 
+#[path = "raises/owed.rs"]
+mod owed;
 #[path = "raises/own.rs"]
 mod own;
+#[path = "raises/timed.rs"]
+mod timed;
 
 /// What a test does between the record's answer to a re-take and the look
 /// that asked holding it.

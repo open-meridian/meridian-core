@@ -6,9 +6,11 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use super::{split_cursor, Filled, Spread};
+use meridian_changes::{ReadChangesReply, ReadError};
+
+use super::{Filled, Reached, Spread};
 use crate::postgres::{answering_for, Answered, PostgresStore, Routed, Share};
-use crate::store::{Expiring, Mark, Result, Store, StoreError};
+use crate::store::{Expiring, Mark, Result, Store, StoreError, CONTROL_PARTITION};
 
 /// Partitions a read found by the heads after its map sent it wrong, each
 /// with the database it was found in.
@@ -103,6 +105,9 @@ impl Spread {
         for share in &mut shares {
             share.routed = self.routed_of(&share.partitions, found);
         }
+        // The one database each account between its close and its open is
+        // given by.
+        let mut given: BTreeMap<String, usize> = BTreeMap::new();
         for (d, store) in self.stores.iter().enumerate() {
             // By the database that writes each named partition.
             let mut toward = vec![BTreeMap::new(); self.stores.len()];
@@ -117,11 +122,22 @@ impl Spread {
                 if accounts.is_empty() {
                     continue;
                 }
-                for account in store.not_opened(&accounts, &self.stores[e])? {
+                for (account, made_in) in store.not_opened(&accounts, &self.stores[e])? {
                     shares[e].not.push(account.clone());
-                    shares[d].also.push(account);
+                    // A database it was copied into and not opened in holds
+                    // the same close, and says so too once the partition the
+                    // close names moved on to a third: its source's word
+                    // goes first, and where that partition moved as well,
+                    // either's, so it is given once and never by none.
+                    let first = *given.entry(account.clone()).or_insert(d);
+                    if first != d && made_in.iter().any(|p| written[d].contains(p)) {
+                        given.insert(account, d);
+                    }
                 }
             }
+        }
+        for (account, d) in given {
+            shares[d].also.push(account);
         }
         // A test moves a partition here: each database's share decided, and
         // none of them read yet.
@@ -349,7 +365,7 @@ impl Spread {
     /// 1). By the moves' own entries, past the heads the look began with:
     /// the accounts' rows say nothing of a move opened and let go meanwhile.
     fn moved_since(&self, look: &Look) -> Result<Vec<String>> {
-        // INTERIM(v32): over replicas, one that lags can hold an account another holds too, or neither hold it, with no move during the read, and this look does not see it (by reading; no test), until PR 1c has a read of every account say how far each replica is (M2 section 5 rule 4)
+        // INTERIM(v33): over replicas, a read of every account can count one twice or leave one out, silently, where one of them lags: no move was made during the read, so this look does not see it (by reading; no test); ended by a read of every account saying how far each replica is (M2 section 5 rule 4)
         let written = |partition: &String| {
             let holds = |share: &Share| share.partitions.contains(partition);
             look.shares.iter().position(holds)
@@ -455,9 +471,47 @@ impl Spread {
         Ok(crossed.iter().map(|named| (named.clone(), 0)).collect())
     }
 
+    /// `partition`'s change log, `read` in the database this member's map
+    /// names for it and held to its head there in the answer's own snapshot
+    /// (M2 section 5, rules 3 and 4): one that has moved, or was taken over,
+    /// is read again once where the map read again names it, then refused.
+    /// Never a let-go copy's head: a follower past it would take what it
+    /// applied for lost, and drop it.
+    pub(super) fn changes_where_placed(
+        &self,
+        partition: &str,
+        read: impl Fn(&PostgresStore) -> std::result::Result<ReadChangesReply, ReadError>,
+    ) -> std::result::Result<ReadChangesReply, ReadError> {
+        if self.count() == 1 || partition == CONTROL_PARTITION {
+            return read(self.database(self.of(partition)));
+        }
+        let unavailable = |failed: StoreError| ReadError::Unavailable(failed.to_string());
+        let mut found = Found::new();
+        for last in [false, true] {
+            let share = Share {
+                partitions: vec![partition.to_string()],
+                also: Vec::new(),
+                not: Vec::new(),
+                routed: [(partition.to_string(), self.routed(partition, &found))].into(),
+            };
+            let store = self.database(self.sent(partition, &found));
+            match answering_for(&share, || Ok(read(store))).map_err(unavailable)? {
+                Answered::Whole(answer) => return answer,
+                Answered::Crossed(_) if last => break,
+                Answered::Crossed(crossed) => {
+                    found = self.found_again(&crossed).map_err(unavailable)?;
+                }
+            }
+        }
+        Err(ReadError::Unavailable(format!(
+            "partition {partition} moved, or was taken over, while its changes were read: ask again"
+        )))
+    }
+
     /// A read naming an account from its database; one of every account
-    /// from each database in turn, `limit` at most, its cursor naming the
-    /// database it reached.
+    /// from each database in turn, `limit` at most, its cursor ([`Reached`])
+    /// naming the database it reached. A later page is refused where the
+    /// record has changed the book since the first was read.
     pub(super) fn fan<P: Filled>(
         &self,
         account_id: &str,
@@ -468,13 +522,25 @@ impl Spread {
         if !account_id.is_empty() {
             return self.read_held(account_id, |store| read(store, cursor, limit));
         }
-        // INTERIM(v32): a listing of every account over several databases is whole a page at a time: a partition, or an account, that moves between two pages to a database already paged is left out of the rest of the listing, and one that moves the other way is listed twice, and nothing says so; a listing asked for again whole is right, until PR 1c has the cursor carry the placement it was cut under and the next page refused where that changed (M2 section 5 rule 4; the review of PR 1b's reads, finding 2)
-        let (from, within) = split_cursor(cursor)?;
+        // The first page's is the held map's, before anything is read by it:
+        // no page but a later one asks the record. A later page asks once it
+        // is read, so no move it was cut by is after the look.
+        let recorded = &self.stores[0];
+        let later = Reached::read(cursor)?;
+        let reached = match &later {
+            Some(reached) => reached.clone(),
+            None if self.count() > 1 => Reached {
+                first_read_at: recorded.listed_as_of()?,
+                ..Reached::default()
+            },
+            None => Reached::default(),
+        };
+        let at = reached.first_read_at;
         // Each database answering its share of the accounts (the review's
         // C5; m9): never one read twice, nor one between its close and its
         // open missed.
-        self.whole(|shares| {
-            let (mut d, mut inner) = (from, within.clone());
+        let page = self.whole(|shares| {
+            let (mut d, mut inner) = (reached.database, reached.within.clone());
             let mut page = P::default();
             while d < self.stores.len() {
                 let room = limit.saturating_sub(page.len()).max(1);
@@ -486,18 +552,29 @@ impl Spread {
                 let next = part.cursor().to_string();
                 page.take(part);
                 if !next.is_empty() {
-                    page.set_cursor(format!("{d}:{next}"));
+                    page.set_cursor(Reached::cursor(d, at, &next));
                     return Ok(Answered::Whole(page));
                 }
                 d += 1;
                 inner = String::new();
                 if page.len() >= limit && d < self.stores.len() {
-                    page.set_cursor(format!("{d}:"));
+                    page.set_cursor(Reached::cursor(d, at, ""));
                     return Ok(Answered::Whole(page));
                 }
             }
             page.set_cursor(String::new());
             Ok(Answered::Whole(page))
-        })
+        })?;
+        if later.is_some() && self.count() > 1 && recorded.changed_since(at)? {
+            // The next first page is read by the map as it is now; where it
+            // cannot be read here, the member's own look at it does.
+            let _ = PostgresStore::read_owners_from(&self.stores);
+            return Err(StoreError::Invalid(
+                "the book moved between databases, or was taken over, since this listing's first \
+                 page was read: ask again from the first page"
+                    .into(),
+            ));
+        }
+        Ok(page)
     }
 }

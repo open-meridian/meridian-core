@@ -1,0 +1,94 @@
+//! M2 2.3, 4.2, 6.1: the record silent on a change's session, as a control
+//! database that took the call and answers nothing. The change is given up
+//! on in time as not known, whether it landed or not, and the next move is
+//! not held.
+
+use super::not_known::{intent, not_known, said_by};
+use super::*;
+use meridian_changes::scratch::unanswered::Frozen;
+use meridian_changes::seat::CONTROL_SILENT;
+
+/// A change's time and its read-back's, 5.75 s, with room for a few reads
+/// of the record after it, 750 ms each.
+const IN_TIME: std::time::Duration = std::time::Duration::from_secs(12);
+
+/// What `act` says, in time.
+fn in_time(act: impl FnOnce() -> String + Send + 'static) -> String {
+    let (say, said) = std::sync::mpsc::channel();
+    std::thread::spawn(move || say.send(said_by(act)));
+    said.recv_timeout(IN_TIME).expect("held by a silent record")
+}
+
+/// `partition` moved by `mover`, `frozen` from the change of it on: refused
+/// in time as not known, and the next move in time as the record is silent.
+fn frozen_under(mover: Mover, partition: &str, frozen: &Frozen) {
+    let mover = Arc::new(mover);
+    let run = || {
+        let (mover, partition) = (Arc::clone(&mover), partition.to_string());
+        in_time(move || format!("{:?}", mover.run(&partition, 1, &Asked::default())))
+    };
+    not_known(&run());
+    // The lock every move takes is let go of.
+    assert!(run().contains(CONTROL_SILENT));
+    frozen.answers();
+}
+
+#[test]
+fn a_moves_intent_on_a_frozen_record_is_not_known_and_holds_no_move() {
+    let (a, record, partition) = across_recorded("lake_frozen_intent");
+    let frozen = Frozen::at(&record, "ownership_move_intent");
+    let mover = a.mover().through_record(frozen.open(), mover_of(&record));
+    frozen_under(mover, &partition, &frozen);
+    sweep(&a, &record);
+    let row = now(&record, &partition);
+    assert_eq!((row.writer_group, row.moving_to), (0, None));
+    assert_eq!(range_row(&a.urls[0], &partition).3, "open");
+}
+
+#[test]
+fn a_moves_switch_on_a_frozen_record_is_not_known_and_holds_no_move() {
+    let (a, record, partition) = across_recorded("lake_frozen_switch");
+    let frozen = Frozen::at(&record, "ownership_move_switch");
+    let mover = a.mover().through_record(frozen.open(), mover_of(&record));
+    frozen_under(mover, &partition, &frozen);
+    assert_eq!(range_row(&a.urls[0], &partition).3, "let-go");
+    sweep(&a, &record);
+    let row = now(&record, &partition);
+    assert_eq!((row.writer_group, row.moving_to), (1, None));
+}
+
+#[test]
+fn a_moves_abort_on_a_frozen_record_is_not_known_and_holds_no_move() {
+    let (url, zero, partition, record) = seated_lake("lake_frozen_abort");
+    let frozen = Frozen::at(&record, "ownership_move_abort");
+    let differ = std::env::temp_dir().join(unique("lake-frozen-digest"));
+    std::fs::write(&differ, "differ").unwrap();
+    let settings = Settings {
+        digest_file: Some(differ.clone()),
+        ..Default::default()
+    };
+    let moves = mover(&zero, settings).through_record(frozen.open(), mover_of(&record));
+    frozen_under(moves, &partition, &frozen);
+    let _ = std::fs::remove_file(&differ);
+    mover(&zero, Settings::default())
+        .through_record(opener(&record), taken_by(&record, "lake-0-last"))
+        .finish_or_undo();
+    let row = now(&record, &partition);
+    assert_eq!((row.writer_group, row.moving_to), (0, None));
+    assert_eq!(range_row(&url, &partition).3, "open");
+}
+
+/// The sweep's own abort holds the lock every move takes, no longer.
+#[test]
+fn a_sweeps_abort_on_a_frozen_record_is_not_known_and_holds_no_move() {
+    let (a, record, partition) = across_recorded("lake_frozen_undo");
+    let seat = mover_of(&record);
+    intent(&record, &partition, (1, 1), &seat().expect("seated"));
+    let frozen = Frozen::at(&record, "ownership_move_abort");
+    let mover = a.mover().through_record(frozen.open(), seat);
+    not_known(&in_time(move || format!("{:?}", mover.finish_or_undo())));
+    frozen.answers();
+    sweep(&a, &record);
+    let row = now(&record, &partition);
+    assert_eq!((row.writer_group, row.moving_to), (0, None));
+}

@@ -1689,13 +1689,13 @@ pub fn choose(store: &dyn Store, read: &Read, against: &Against<'_>) -> Result<C
 /// another dataset answered is never mixed with it but on a side-by-side
 /// read. Every dataset served, not kept, that did not answer a subject is
 /// named NOT_KEPT, never ASKED_SOURCE: nothing asked is kept to be read
-/// again.
+/// again. Whether a row was added.
 pub fn with_served(
     read: &Read,
     against: &Against<'_>,
     answered: &mut Chosen,
     served: BTreeMap<String, Vec<Observation>>,
-) {
+) -> bool {
     let config = against.config;
     let alias_of = |subject: &str| -> String { alias_of(read, against, subject) };
     let mut held: BTreeSet<(String, i32)> = answered
@@ -1755,4 +1755,5 @@ pub fn with_served(
     if added {
         answered.rows.sort_by(|a, b| a.order().cmp(&b.order()));
     }
+    added
 }

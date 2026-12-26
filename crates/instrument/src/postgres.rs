@@ -64,6 +64,9 @@ fn stamping() -> bool {
     STAMPING.with(std::cell::Cell::get)
 }
 
+mod schema_version;
+pub use schema_version::VERSION as SCHEMA_VERSION;
+
 type Pool = r2d2::Pool<PostgresConnectionManager<meridian_changes::tls::DatabaseTls>>;
 type Connection =
     r2d2::PooledConnection<PostgresConnectionManager<meridian_changes::tls::DatabaseTls>>;
@@ -88,6 +91,7 @@ const SCHEMA: &[&str] = &[
     include_str!("../migrations/0016_change_log.sql"),
     include_str!("../migrations/0017_writer_took_over.sql"),
     include_str!("../migrations/0018_takeover_token.sql"),
+    include_str!("../migrations/0019_schema_version.sql"),
 ];
 
 /// Each of `files` in order. A table one makes is captured before anything
@@ -108,15 +112,6 @@ pub fn apply_schema(client: &mut impl postgres::GenericClient, files: &[&str]) -
 pub fn schema_files() -> &'static [&'static str] {
     SCHEMA
 }
-
-/// A table the newest file makes. A database that has it has them all, so a
-/// start can check for this one and refuse a database an older release
-/// migrated, rather than failing later on the first record.
-const NEWEST_TABLE: &str = "instrument_writer_took_over";
-
-/// And the column the newest file adding one adds (0018: each takeover a
-/// token's, M2 3.1), with its table, which a table check cannot see.
-const NEWEST_COLUMN: (&str, &str) = ("instrument_writer_took_over", "generation");
 
 /// Names the schema lock. An arbitrary constant, and it only has to be the same
 /// one in every process that creates this schema.
@@ -176,6 +171,10 @@ pub const CHANGES: meridian_changes::captured::Spec = meridian_changes::captured
         (
             "instrument_writer_took_over",
             "the store's takeovers, written as the epoch is raised, beside its control partition",
+        ),
+        (
+            "instrument_schema_version",
+            "the schema's version, set by the store's migration",
         ),
     ],
     announce: None,
@@ -297,40 +296,15 @@ impl PostgresStore {
         .map_err(unavailable)
     }
 
-    /// What a start does instead of migrating: check the schema is there.
+    /// What a start does instead of migrating: check the schema is there, at
+    /// this binary's version.
     ///
     /// A deployment gives the runtime no right to create a table, so a start
     /// that tried would fail with `permission denied for schema public` and
-    /// nothing saying which command fixes it. One read, no lock, and a
+    /// nothing saying which command fixes it. One look, no lock, and a
     /// sentence naming the fix.
     pub fn verify(&self) -> Result<()> {
-        let mut conn = self.conn()?;
-        let present = conn
-            .query_opt(
-                "SELECT 1 FROM information_schema.tables
-                  WHERE table_schema = current_schema() AND table_name = $1",
-                &[&NEWEST_TABLE],
-            )
-            .map_err(unavailable)?
-            .is_some()
-            && conn
-                .query_opt(
-                    "SELECT 1 FROM information_schema.columns
-                      WHERE table_schema = current_schema() AND table_name = $1
-                        AND column_name = $2",
-                    &[&NEWEST_COLUMN.0, &NEWEST_COLUMN.1],
-                )
-                .map_err(unavailable)?
-                .is_some();
-
-        if present {
-            return Ok(());
-        }
-        Err(StoreError::Unavailable(
-            "the instrument store's database has no schema, or only what an older release \
-             made. Run `meridian-instrument migrate` before starting."
-                .into(),
-        ))
+        schema_version::verify(&mut *self.conn()?)
     }
 
     /// Create the schema if it is not there, and source what an older release
@@ -339,7 +313,8 @@ impl PostgresStore {
     /// Idempotent, and safe to run from every instance on every start: every
     /// file is additions under `IF NOT EXISTS`, and what is sourced is sourced
     /// once, for a record with no history yet. Under an advisory lock, because
-    /// `IF NOT EXISTS` is not the concurrency answer it reads as.
+    /// `IF NOT EXISTS` is not the concurrency answer it reads as. A schema a
+    /// newer release migrated is refused with nothing applied.
     pub fn migrate(&self, clock: &dyn meridian_clock::Clock) -> Result<()> {
         self.migrate_within(clock, meridian_changes::SCHEMA_LOCK_WAITS_AT_MOST)
     }
@@ -360,7 +335,9 @@ impl PostgresStore {
         // What the migration rewrites is dated by the deployment's clock,
         // read in each of its transactions, and names no writer
         // (decisions/031 rule 3; re-review R2; review A1c N6).
-        let created = apply_schema(&mut *conn, SCHEMA)
+        let created = schema_version::refuse_ahead(&mut *conn)
+            .and_then(|_| schema_version::begin(&mut *conn))
+            .and_then(|()| apply_schema(&mut *conn, SCHEMA))
             .and_then(|()| CHANGES.install(&mut *conn).map_err(unavailable))
             .and_then(|()| Self::classes_to_the_enum(&mut conn, clock))
             .and_then(|()| Self::sources_from_before_v10(&mut conn, clock));
@@ -384,7 +361,9 @@ impl PostgresStore {
                  security from the start; each says so in its history"
             );
         }
-        Ok(())
+        // Last: a start serves on it, so what is left undone is not served.
+        // Outside the lock too, since it is never lowered.
+        schema_version::set(&mut *self.conn()?)
     }
 
     /// The asset class was free text until the enum

@@ -73,16 +73,16 @@ impl Reach {
         client: &mut impl postgres::GenericClient,
         databases: u32,
     ) -> Result<Arc<Out>, String> {
-        let mut followed = self.followed.lock().unwrap_or_else(PoisonError::into_inner);
-        match followed.as_mut() {
-            Some(follower) => {
-                follower.follow(client)?;
-            }
-            None => *followed = Some(Follower::list(client, self.store, None)?),
-        }
-        let items: BTreeMap<String, u32> = followed
+        // Not held while the record is asked: one that never answers would
+        // hold every look behind this one.
+        let followed = || self.followed.lock().unwrap_or_else(PoisonError::into_inner);
+        let held = followed().clone();
+        let now = Follower::now(held, client, self.store)?;
+        let mut followed = followed();
+        let items: BTreeMap<String, u32> = now
+            .kept(&mut followed)
+            .items()
             .iter()
-            .flat_map(Follower::items)
             .filter_map(|held| {
                 let database = held.assigned.database.filter(|d| *d >= databases)?;
                 Some((held.item.clone(), database))

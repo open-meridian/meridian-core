@@ -228,6 +228,7 @@ impl PostgresStore {
 
         meridian_changes::take_schema_lock(&mut *conn, SCHEMA_LOCK, lock_waits)
             .map_err(unavailable)?;
+        // INTERIM(v33): an older release's migrate, run on a schema a newer one migrated, applies no migration and puts its own capture function back over the newer one's, so until the newer release migrates again the street store's commits are compared by the older rules; until its migrate refuses a schema ahead of its own before it applies anything, as the instrument store's does
         let outcome = apply_migrations(&mut conn, clock)
             .and_then(|()| CHANGES.install(&mut *conn).map_err(unavailable));
         let _ = conn.execute("SELECT pg_advisory_unlock($1)", &[&SCHEMA_LOCK]);
@@ -2760,6 +2761,10 @@ pub fn apply_each(
                 .map_err(unavailable)?;
             tx.batch_execute(migration.sql).map_err(unavailable)?;
             CHANGES.capture_new_tables(&mut **tx).map_err(unavailable)?;
+            if meridian_changes::begun::begins(applied, migration.version) {
+                meridian_changes::begun::say(&mut **tx, "schema_migration", at_ns)
+                    .map_err(unavailable)?;
+            }
             migrations::record(tx, migration, at_ns)?;
             Ok(())
         })?;

@@ -578,6 +578,7 @@ impl Lake {
                 concepts: request.concepts.into_iter().collect(),
                 reports: None,
             },
+            None,
         )?;
         Ok(ListReportedFactsReply {
             facts: answer
@@ -698,24 +699,38 @@ impl Lake {
                 return Err(format!("kinds[{i}] is unspecified"));
             }
         }
+        let reader = reader_of(envelope);
+        // A later page's reports, as its holdings, at or past its first's.
+        match Cursor::of(&request.cursor)? {
+            Some(at) => self.held_to(&at, || self.holdings_page(reader, request, Some(&at))),
+            None => self.holdings_page(reader, request, None),
+        }
+    }
+
+    fn holdings_page(
+        &self,
+        reader: Reader,
+        request: ListHoldingsRequest,
+        cursor: Option<&Cursor>,
+    ) -> Result<ListHoldingsReply, String> {
         let dates = dates_of(&request.from_date, &request.to_date)?;
+        // The heads first, then the cut-off (M2 section 5 rule 3).
+        let sources = request.sources.as_ref();
+        let marks = cursor
+            .is_none()
+            .then(|| self.marks_before(&reader, DataType::Holding, sources, true));
         // One recorded-time cut for the holdings and their reports, carried
         // by the cursor so every page reads as one.
-        let as_of = match cursor_of(&request.cursor)? {
-            Some((as_of, _)) => as_of,
+        let as_of = match cursor {
+            Some(at) => at.as_of_ns,
             None if request.as_of_ns != 0 => request.as_of_ns,
             None => self.clock.now_ns(),
         };
-        let reader = reader_of(envelope);
-        let include_quarantined = request
-            .sources
-            .as_ref()
-            .is_some_and(|sources| sources.include_quarantined);
         let reports = self.reports_of(
             &reader,
             as_of,
             request.published_as_of_ns.max(0),
-            include_quarantined,
+            sources.is_some_and(|sources| sources.include_quarantined),
         )?;
         let narrowed = read::Narrowed {
             concepts: BTreeSet::new(),
@@ -750,7 +765,7 @@ impl Lake {
             cursor: request.cursor,
             after: None,
         };
-        let answer = self.read_within(reader, asked.request()?, true, narrowed)?;
+        let answer = self.read_within(reader, asked.request()?, true, narrowed, marks)?;
         let mut holdings = Vec::new();
         let mut answered: Vec<HoldingsReport> = Vec::new();
         let mut once: BTreeSet<(String, String)> = BTreeSet::new();

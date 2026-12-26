@@ -12,6 +12,19 @@
   kept when the release is uninstalled. It is coordination state,
   overwritten in place, not a record.
 
+  The Role and the RoleBinding are kept with it: the floor and the right to
+  read and write it stand or go together.
+  - A rollback to a chart from before this template would delete them, while
+    the upgraded pods it leaves up still need them: a member that may not
+    read the floor stops committing.
+  - An uninstall leaves all three, and RBAC binds by name: a ServiceAccount
+    made again under one of the names below holds `get` and `update` on this
+    one ConfigMap, and nothing else. Once the deployment is gone for good:
+    kubectl delete configmap,role,rolebinding <fullname>-generation-floor
+  - The policy only stops a deletion. A release that renders the three
+    patches them; one that drops or renames any deletes the old name itself.
+  - INTERIM(v33): the policy is Helm's alone: a GitOps sync back to a chart from before this template, with pruning on, deletes the floor's ConfigMap, Role and RoleBinding, and a member that may not read the floor stops committing; v33 rules how such a sync keeps them
+
   `get` and `update` on that one name go to the seat holders: the
   conductor, the stores' members where any runs a standby (their account;
   alone, a store runs under none of its own), and the launcher.
@@ -44,6 +57,8 @@ metadata:
   name: {{ $name }}
   labels:
     {{- include "meridian-runtime.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
 rules:
   - apiGroups: [""]
     resources: ["configmaps"]
@@ -56,6 +71,8 @@ metadata:
   name: {{ $name }}
   labels:
     {{- include "meridian-runtime.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
 subjects:
   - kind: ServiceAccount
     name: {{ printf "%s-conductor" $full }}

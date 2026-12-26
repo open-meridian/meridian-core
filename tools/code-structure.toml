@@ -183,7 +183,7 @@ why = "INTERIM(v32): the lake's count of a plugin's misses loses a dropped one, 
 [[write_path_exceptions]]
 topic = "platform.reference.event.instrument-replaced"
 subscriber = "crates/lake/src/service.rs"
-why = "INTERIM(v32): the lake keeps the replaced ID's alias from the event alone, with no sweep as the street and the book have; until a re-sender a test shows"
+why = "INTERIM(v32): the lake keeps the replaced ID's alias from the event alone, with no sweep as the street and the book have: one it could not write is held in memory and kept by the wants' sweep, a write of the replaced record's key under the other in between going by its new subject's hash, and is lost if the writer ends first; until a re-sender a test shows"
 
 [[write_path_exceptions]]
 topic = "platform.reference.event.instrument-pulled"

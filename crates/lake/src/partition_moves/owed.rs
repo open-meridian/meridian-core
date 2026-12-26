@@ -5,11 +5,14 @@
 //! is read after that: never on rows read before.
 
 use meridian_changes::back_open::{self, Held};
+use meridian_changes::last_switch;
 use meridian_changes::token::Token;
 use meridian_clock::Deadline;
 
 use super::*;
 use crate::postgres::RangeTip;
+
+mod let_go_here;
 
 /// What a range is owed, as its row, the record and the other databases'
 /// rows say together.
@@ -50,6 +53,10 @@ enum Found {
     /// raised again.
     Waits,
 }
+
+/// The database a range's last move left, none where the record does not say,
+/// or why it did not answer ([`AsRead::moved_from`]).
+type From = std::result::Result<Option<u32>, String>;
 
 /// One database's row of a range and the token it is held at, none where it
 /// has none, or why it did not answer.
@@ -144,8 +151,8 @@ impl Mover {
     /// the range held unserved there and here, named.
     ///
     /// Behind the sequence its last move closed at, or gone: a failover
-    /// lost the end of its copy, and it is copied again from the one other
-    /// database that holds it whole there ([`Self::whole_at`]; 4.2 step 5).
+    /// lost the end of its copy, and it is copied again from the database
+    /// that move left, whole there ([`Self::whole_at`]; 4.2 step 5).
     /// Open exactly at that close under an older token, its let-go alone
     /// lost: let go again and opened, as its move would have.
     ///
@@ -169,10 +176,11 @@ impl Mover {
         let read = self.reading(partition, row)?;
         meridian_changes::moves::points::reached("lake.owed.asked", partition)
             .map_err(StoreError::Unavailable)?;
+        let from = read.moved_from();
         let owed = here.under_its_lock(
             partition,
             &read,
-            |tip, by| self.owed_now(partition, row, here, tip.as_ref(), by),
+            |tip, by| self.owed_now(partition, row, here, tip.as_ref(), by, &from),
             |owed| {
                 if let Owed::Hold(words, stores, found) = owed {
                     for store in stores {
@@ -217,6 +225,7 @@ impl Mover {
                     here,
                     Some(tip),
                     by,
+                    &from,
                 )? {
                     Owed::Reopen => Ok(()),
                     Owed::Hold(words, ..) => Err(StoreError::Unavailable(words)),
@@ -267,8 +276,9 @@ impl Mover {
         here: &Arc<PostgresStore>,
         tip: Option<&RangeTip>,
         by: Deadline,
+        from: &From,
     ) -> Result<Owed<'_>> {
-        let owed = self.owed(partition, row, here, tip, by)?;
+        let owed = self.owed(partition, row, here, tip, by, from)?;
         if row.writer_group < self.groups.count() {
             return Ok(owed);
         }
@@ -554,9 +564,11 @@ impl Mover {
     /// names, where its row, under its lock, is as `tip`
     /// ([`Self::open_owed`]). What it reads of the others is answered by
     /// `by`. One that is not is named in the hold, where the act rests on
-    /// it: every one for a finish or a copy again, whose source has to be
-    /// found; for a reopen, the one the row let go points to, or every one
-    /// where it points nowhere; none for a switch within this database.
+    /// it: for its last move's copy, the database that move left, `from`, as
+    /// the record says it ([`back_open::counts_for_the_open`]); every one for
+    /// a copy again, or where the record doesn't say; for a reopen, the one
+    /// the row let go points to, or every one where it points nowhere; none
+    /// for a switch within this database.
     fn owed(
         &self,
         partition: &str,
@@ -564,6 +576,7 @@ impl Mover {
         here: &Arc<PostgresStore>,
         tip: Option<&RangeTip>,
         by: Deadline,
+        from: &From,
     ) -> Result<Owed<'_>> {
         if tip.is_some_and(|tip| tip.closed) {
             return Ok(Owed::Nothing);
@@ -573,7 +586,7 @@ impl Mover {
             .closed_sequence
             .filter(|closed| tip.is_none() || holds < *closed)
         {
-            return self.whole_at(partition, row, here, closed, by);
+            return self.whole_at(partition, row, here, closed, by, from);
         }
         let Some(tip) = tip else {
             return Ok(Owed::Nothing);
@@ -592,7 +605,28 @@ impl Mover {
                 .unwrap_or(Owed::Nothing));
         }
         let group = row.writer_group;
-        let rows = self.rows_held(partition, by);
+        let mut rows = self.rows_held(partition, by);
+        let mut source = None;
+        if tip.writer_group == Some(group) {
+            match last_switch::reached(from, self.stores.len(), "lake") {
+                Ok(named) => source = named,
+                Err(why) => {
+                    let why = format!("the database its last move left is not known: {why}");
+                    let words = meridian_changes::not_served(partition, &why);
+                    let stores = self.beside(here, Vec::new());
+                    return Ok(Owed::Hold(words, stores, Found::Waits));
+                }
+            }
+            if row.closed_sequence == Some(tip.head) {
+                let at = self.number_of(here);
+                let held = self.as_held(&rows);
+                for (d, held) in held.iter().enumerate() {
+                    if !back_open::counts_for_the_open(d, at, source, tip.head, held.as_ref()) {
+                        rows[d] = Row(Ok(None));
+                    }
+                }
+            }
+        }
         let points_to = tip
             .writer_group
             .filter(|named| *named != group)
@@ -622,11 +656,12 @@ impl Mover {
         {
             let why = format!(
                 "{} let it go at sequence {}, and {} holds it through {}: opened nowhere until it \
-                 is reconciled",
+                 is reconciled ({})",
                 here.named_here(),
                 tip.head,
                 past.place,
-                past.head.max(past.rows)
+                past.head.max(past.rows),
+                back_open::NO_COMMAND_YET
             );
             let words = meridian_changes::not_served(partition, &why);
             return Ok(Owed::Hold(
@@ -635,22 +670,10 @@ impl Mover {
                 Found::Mismatch,
             ));
         }
-        let mut at_home = None;
-        for (other, its) in self.stores.iter().zip(rows) {
-            let Some(its) = its.tip().filter(|_| !Arc::ptr_eq(other, here)) else {
-                continue;
-            };
-            if at_home.is_none()
-                && its.let_go
-                && its.writer_group == Some(group)
-                && its.head == tip.head
-                && its.held == its.head
-            {
-                at_home = Some(Owed::Switch(other, group));
-            }
-        }
         let source = match tip.writer_group {
-            Some(named) if named == group => at_home,
+            Some(named) if named == group => {
+                return Ok(self.let_go_here(partition, row, here, tip, &rows, source))
+            }
             Some(named) => named_here(named),
             None => None,
         };
@@ -760,13 +783,17 @@ impl Mover {
             .collect()
     }
 
-    /// The copy of `partition` again, owed from the one database other than
-    /// `here` that holds it whole at `closed`, its last move's close, and
-    /// the group its row there names: its row let go there, or back open
-    /// there under a token below the `row`'s of its generation, its let-go
-    /// lost too. None such, or more than one, or a database that holds it
-    /// past that close: the range held unserved, named with each database
-    /// read (M2 4.2 step 5; 10.16); so too with one that does not answer.
+    /// The copy of `partition` again, owed from the database its last move
+    /// came from, as the record names it, `from` (6.2), where it holds it
+    /// whole at `closed`, that move's close, and the group its row there
+    /// names: its row let go there, or back open there under a token below
+    /// the `row`'s of its generation, its let-go lost too. Not whole there,
+    /// though another is, which an earlier move left, or a database that
+    /// holds it past that close: the range held unserved, named with each
+    /// database read (M2 4.2 step 5; 10.16). Where no switch names the
+    /// source, the one database whole; none such, or more than one, is held
+    /// so. A database that does not answer, or the record: held, and asked
+    /// again.
     fn whole_at(
         &self,
         partition: &str,
@@ -774,25 +801,34 @@ impl Mover {
         here: &Arc<PostgresStore>,
         closed: u64,
         by: Deadline,
+        from: &From,
     ) -> Result<Owed<'_>> {
-        let mut whole = Vec::new();
-        let mut read = Vec::new();
+        let hold = |words, found| Ok(Owed::Hold(words, self.beside(here, Vec::new()), found));
+        let named = match last_switch::reached(from, self.stores.len(), "lake") {
+            Ok(named) => named,
+            Err(unsaid) => {
+                let why = format!("it is not copied again at its last move's close {closed}: ");
+                let words = meridian_changes::not_served(partition, &(why + &unsaid));
+                return hold(words, Found::Waits);
+            }
+        };
+        let (mut whole, mut others, mut read) = (Vec::new(), 0, Vec::new());
         let rows = self.rows_held(partition, by);
         if let Some(words) = self.silent(partition, here, &rows, |_| true) {
-            return Ok(Owed::Hold(
-                words,
-                self.beside(here, Vec::new()),
-                Found::Waits,
-            ));
+            return hold(words, Found::Waits);
         }
         let mut why = back_open::none_past(closed, &self.as_held(&rows)).err();
-        for (store, row_there) in self.stores.iter().zip(rows) {
+        for (d, (store, row_there)) in self.stores.iter().zip(rows).enumerate() {
             let held = row_there.token();
             let tip = row_there.tip().cloned().unwrap_or_default();
             read.push((store.named_here(), tip.head));
             // No row, no copy: absent, it reads the same as a close at 0.
             let left = tip.let_go || held.is_some_and(|held| held < row.token);
             if !Arc::ptr_eq(store, here) && left && (tip.head, tip.held) == (closed, closed) {
+                if named.is_some_and(|named| named != d) {
+                    others += 1;
+                    continue;
+                }
                 if let Some(held) = held.filter(|_| !tip.let_go) {
                     let of = back_open::of_this_generation(row, &store.named_here(), held);
                     why = why.or(of.err());
@@ -803,12 +839,14 @@ impl Mover {
         if let ([(source, from)], None) = (&whole[..], &why) {
             return Ok(Owed::From(back_open::Owed::CopyAgain, source, *from));
         }
+        let mut next = String::new();
+        if let (Some(named), [], None) = (named, &whole[..], &why) {
+            let source = self.stores[named].named_here();
+            why = Some(last_switch::source_not_whole(&source, others));
+            next = last_switch::next_restore(&source, &here.named_here(), closed);
+        }
         let words = assignment::close_held_by(partition, closed, whole.len(), &read, why);
-        Ok(Owed::Hold(
-            words,
-            self.beside(here, Vec::new()),
-            Found::Mismatch,
-        ))
+        hold(words + &next, Found::Mismatch)
     }
 
     /// `partition`'s row in each of the lake's databases, asked of all at

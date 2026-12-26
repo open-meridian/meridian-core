@@ -477,3 +477,22 @@ async fn the_sweep_after_an_aborted_move_leaves_the_partition_with_its_owner() {
          {wrong:?} of {said:?}"
     );
 }
+
+/// A mark dropped before its move began leaves the partition free, and one a
+/// move takes over is freed as it ends, a later one's mark left alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_mark_is_free_dropped_before_its_move_and_as_its_move_ends() {
+    let h = Arc::new(blocking(two_databases_handing_opens));
+    let (partition, _, _) = written(&h, "ACC-MARK").await;
+    blocking(|| {
+        let marked = h.mover.mark(&partition).expect("free");
+        assert!(h.mover.mark(&partition).is_none(), "a move is under way");
+        drop(marked);
+        let marked = (h.mover.mark(&partition)).expect("free: its move never began");
+        let ran = (h.mover).run_marked(&partition, 1, &Asked::default(), marked);
+        assert!(matches!(ran, Ok(Ended::Moved(_))), "{ran:?}");
+        let _later = h.mover.mark(&partition).expect("free: its move ended");
+        assert!(h.mover.mark(&partition).is_none(), "the later one's stands");
+    });
+    blocking(move || drop(h));
+}

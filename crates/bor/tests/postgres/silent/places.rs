@@ -142,3 +142,52 @@ async fn an_act_follows_a_partition_moved_between_its_groups_databases_before_th
     assert_eq!(map, Some(1), "its map after the act");
     blocking(move || drop(h));
 }
+
+/// This member's group's account in a partition of its own in database 1,
+/// its home, database 0, silent, and its view still naming the other
+/// group's partition the account left: its act is decided in database 1,
+/// where the record places the account, and nothing waits on the silent
+/// home. Now the act looks for the account's own row at home before the
+/// record is asked again, and is refused for the outage.
+#[test]
+#[ignore = "a known gap until B2 part 4 ends the hand-on: a view naming another group's partition asks this member's home for its own row"]
+fn an_act_on_an_old_view_is_decided_where_the_record_says_with_its_home_silent() {
+    run(async {
+        let (mine, theirs) = (partition_of(0, 0), partition_of(1, 0));
+        let placed = [(mine.clone(), 1)];
+        let silence = Arc::new(Silence::before(&url()));
+        // Never dropped: its pools would wait for their silent sessions.
+        let h = std::mem::ManuallyDrop::new(blocking({
+            let silence = Arc::clone(&silence);
+            move || {
+                databases_reached(2, None, &placed, &|d, url| match d {
+                    0 => silence.through(url),
+                    _ => url.to_string(),
+                })
+            }
+        }));
+        let _swept = Swept::after(&h);
+        let account = accounts_in("ACC-OLD-VIEW", &mine, 1, &h.zero.0, h.zero.1.as_ref())
+            .await
+            .remove(0);
+        for d in 0..2 {
+            h.zero.1.database(d).learn_placement(&account, &theirs);
+        }
+        silence.falls();
+        let decided = blocking(|| {
+            let mut reached = None;
+            let acted = h
+                .zero
+                .1
+                .act(&account, "", "old-view", b"old-view", &mut |book, _| {
+                    reached = Some(book.partition.clone());
+                    Err(meridian_bor::store::StoreError::Invalid("decided".into()))
+                });
+            reached.ok_or_else(|| format!("not decided: {:?}", acted.map(|_| ())))
+        });
+        match decided {
+            Ok(there) if there == mine => Ok(()),
+            other => Err(format!("with its home silent: {other:?}, not in {mine}")),
+        }
+    });
+}

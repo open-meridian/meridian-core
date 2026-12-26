@@ -215,7 +215,9 @@ pub(crate) fn session(
     config: &postgres::Config,
     tls: meridian_changes::tls::DatabaseTls,
 ) -> Result<postgres::Client, String> {
-    let mut client = config.connect(tls).map_err(|failed| {
+    // Ended with its ask, where one is given up on (`answering::until`).
+    let opens = meridian_changes::answering::Opens::new(config.clone(), tls, None);
+    let mut client = opens.open().map_err(|failed| {
         format!(
             "the connect to {on}: {}",
             meridian_changes::serving::described(&failed)

@@ -3004,7 +3004,19 @@ fn a_raise_on_a_new_timeline_is_the_books_epoch_before_its_commit_can_be_read() 
         "the raise's commit failed"
     );
     assert_eq!(store.epoch(), epoch + 1);
-    assert_eq!(store.head_epoch().unwrap(), epoch + 1);
+    // The next connection taken looks again: refused as long as its raise
+    // fails too, and the epoch raised once it does not.
+    let refused = store.head_epoch().expect_err("the raise did not commit");
+    assert!(
+        refused.to_string().contains("the raise's commit fails"),
+        "{refused}"
+    );
+    assert_eq!(store.epoch(), epoch + 1);
+    admin
+        .execute("UPDATE raise_fails SET fails = false", &[])
+        .unwrap();
+    assert_eq!(store.head_epoch().unwrap(), epoch + 2);
+    assert_eq!(store.epoch(), epoch + 2);
 }
 
 /// A record read on a read replica is stamped from its own snapshot
@@ -9011,6 +9023,7 @@ fn databases_reached(
             store.places_through_record(Arc::clone(&looked_up), Arc::clone(seated));
         }
         PostgresStore::read_owners_from(&stores).unwrap();
+        placing::said(&stores[0], &format!("bor-{group}"), group, count as u32, 8);
         let spread = Arc::new(meridian_bor::spread::Spread::new(stores, groups));
         Store::take_over(spread.as_ref(), by).expect("its seat's items taken over");
         let bus = Arc::new(Bus::single(
@@ -11637,8 +11650,17 @@ async fn a_read_naming_an_account_follows_its_partition_past_a_stale_view_of_its
 /// A member's stores over `urls`, one per database, sharing `groups`'s
 /// view of the writer groups: a reader's, which acts on nothing.
 fn reading(h: &TwoDatabases, groups: meridian_changes::groups::Groups) -> Vec<Arc<PostgresStore>> {
-    let stores: Vec<Arc<PostgresStore>> = h
-        .urls
+    reading_recorded(&h.urls, &h.record, groups)
+}
+
+/// Group `groups`' stores over `urls`, looking their accounts up in
+/// `record` (M2 4.5), at the group's seat as held.
+fn reading_recorded(
+    urls: &[Scratch],
+    record: &Scratch,
+    groups: meridian_changes::groups::Groups,
+) -> Vec<Arc<PostgresStore>> {
+    let stores: Vec<Arc<PostgresStore>> = urls
         .iter()
         .map(|url| {
             Arc::new(
@@ -11649,10 +11671,8 @@ fn reading(h: &TwoDatabases, groups: meridian_changes::groups::Groups) -> Vec<Ar
             )
         })
         .collect();
-    // Looking its accounts up in the book's record (M2 4.5), at its
-    // group's seat as held.
-    let seated = placing::held_now(&h.record, groups.mine(), 2);
-    placing::through_record(&stores, &h.record, &seated);
+    let seated = placing::held_now(record, groups.mine(), 2);
+    placing::through_record(&stores, record, &seated);
     stores
 }
 
@@ -11729,12 +11749,13 @@ fn followed_in_record(h: &TwoDatabases, partition: &str) {
 /// holds the heads as they were before it. Following a partition there by
 /// reading its owner again wrote the owner before the move into the view
 /// every read of the member's goes by. A read is routed by the heads it
-/// just read, for itself alone: the replica's answer is its own state, and
+/// just read, for itself alone: the replica refuses what the ownership record
+/// places in a database it has not caught up with, the primary answers, and
 /// the view still names the owner the record does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_read_from_a_replica_behind_a_move_never_writes_the_members_view_of_the_owner() {
     use meridian_changes::groups::Groups;
-    // The record, and what its replicas hold: the state before the move.
+    // The book, and what its replicas hold: the state before the move.
     let (h, behind) = blocking(|| (two_databases(), two_databases()));
     let partition = partition_of(0, 2);
     let account = accounts_in("ACC-BEHIND", &partition, 1, &h.zero.0, h.zero.1.as_ref())
@@ -11750,17 +11771,33 @@ async fn a_read_from_a_replica_behind_a_move_never_writes_the_members_view_of_th
         h.one.1.as_ref(),
     )
     .await;
-    blocking(|| switched_to_one(&h, &partition));
+    blocking(|| {
+        switched_to_one(&h, &partition);
+        // The close a move through the record leaves on the row.
+        let head = h.one.1.database(1).head_at(&partition, true).unwrap();
+        let closed = head.expect("opened there").0 as i64;
+        let mut record = postgres::Client::connect(&h.record, postgres::NoTls).unwrap();
+        let set = "UPDATE ownership_assignment SET closed_sequence = $2 WHERE store = 'bor' AND item = $1";
+        assert_eq!(record.execute(set, &[&partition, &closed]).unwrap(), 1);
+    });
     write_once(&h.one.0, &account, 1).await.unwrap();
     let (reader, groups, record) = blocking(|| {
         let groups = Groups::new(0, 2).unwrap();
         let primary = reading(&h, groups);
         PostgresStore::read_owners_from(&primary).unwrap();
         let record = Arc::new(meridian_bor::spread::Spread::new(primary, groups));
+        // One record to the primaries and to the replicas, as bor-bin
+        // wires it.
         let replica = Arc::new(meridian_bor::spread::Spread::new(
-            reading(&behind, groups),
+            reading_recorded(&behind.urls, &h.record, groups),
             groups,
         ));
+        let alone = Store::journal(replica.as_ref(), &account);
+        assert!(
+            matches!(&alone, Err(meridian_bor::StoreError::Unavailable(why))
+                if why.contains(&partition) && why.contains("ask again")),
+            "a replica behind the move answered: {alone:?}"
+        );
         let reader = meridian_bor::reader::ReaderStore::new(
             record.clone(),
             Some(replica as Arc<dyn Store>),
@@ -11771,32 +11808,27 @@ async fn a_read_from_a_replica_behind_a_move_never_writes_the_members_view_of_th
     });
     blocking(|| {
         assert_eq!(groups.owner(&partition), 1, "the member's view, read after");
-        // The record's past, from the replicas.
+        // Whole, from the primary: its replica refuses.
         meridian_bus::read_after::begin_read();
-        let past = Store::journal(&reader, &account).unwrap();
+        let whole = Store::journal(&reader, &account).unwrap();
         assert_eq!(
             groups.owner(&partition),
             1,
             "a read from a replica behind the move wrote the owner before it into the member's view"
         );
         assert_eq!(record.of(&partition), 1);
-        assert_eq!(
-            past.len(),
-            1,
-            "the replica's own state, the account as it was before the move: {past:?}"
-        );
+        assert_eq!(whole.len(), 2, "with what was written since: {whole:?}");
         // And the record's, where the partition is written now.
         assert_eq!(Store::journal(record.as_ref(), &account).unwrap().len(), 2);
     });
     blocking(move || drop((reader, record, h, behind)));
 }
 
-/// A read naming an account asks one head: its partition's, in the database
-/// the member's view sends it to, and no other's where that one writes it
-/// (the review of 2026-11-23, findings 4 and 7: every database was asked
-/// before every such read).
+/// A read naming an account asks no partition's head one by one before it
+/// reads (the review of 2026-11-23, findings 4 and 7: every database was
+/// asked before every such read).
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn a_read_naming_an_account_asks_one_head_where_its_partition_is_written() {
+async fn a_read_naming_an_account_asks_no_head_one_by_one() {
     use meridian_changes::groups::Groups;
     let h = blocking(two_databases);
     let partition = partition_of(0, 0);
@@ -11818,7 +11850,9 @@ async fn a_read_naming_an_account_asks_one_head_where_its_partition_is_written()
         assert_eq!(asked() - before, 0, "the heads a read of its book asked");
         let before = asked();
         assert_eq!(Store::journal(&view, &account).unwrap().len(), 1);
-        assert_eq!(asked() - before, 1, "the heads a read of its journal asked");
+        // Nor here: the heads of the partitions a move closed are asked in one
+        // statement a database, in bounded time, which this doesn't count.
+        assert_eq!(asked() - before, 0, "the heads a read of its journal asked");
     });
     blocking(move || drop(h));
 }
@@ -13230,8 +13264,11 @@ async fn a_write_between_an_accounts_switch_in_the_record_and_its_open_is_handed
     {
         let (spread, account, from, to) =
             (h.one.1.clone(), account.clone(), from.clone(), to.clone());
-        blocking(move || spread.switch_account(&account, &from, &to))
-            .expect("switched in the record by group 1, as its move does next");
+        blocking(move || {
+            let read = spread.last_change(&account)?;
+            spread.switch_account(&account, &from, &to, read)
+        })
+        .expect("switched in the record by group 1, as its move does next");
     }
     HANDED_IN_ORDER.lock().unwrap().clear();
     let write = |bus: &Arc<Bus>, reason: &'static str| {

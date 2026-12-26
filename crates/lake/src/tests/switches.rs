@@ -360,3 +360,164 @@ async fn a_plugin_reads_the_priorities_its_entitlements_allow() {
         .iter()
         .any(|(_, datasets)| datasets == &vec![COINBASE.to_string(), KRAKEN.to_string()]));
 }
+
+/// Closes of BTC now, all of one source, each of a venue of its own.
+pub(super) fn closes_now(h: &Harness, instance: &str, round: &str, venues: usize) {
+    let rows = (0..venues).map(|i| {
+        let mut price = close(instance, &format!("{round}-{i}"), BTC, "", "61000");
+        let meta = price.meta.as_mut().unwrap();
+        meta.business_date = String::new();
+        meta.valid_from_ns = h.clock.now_ns() - SECOND;
+        meta.valid_until_ns = 0;
+        meta.source.as_mut().unwrap().venue_id = format!("VEN-01JA00000000000000000{i:05}");
+        price
+    });
+    record(h, instance, rows.collect(), "").unwrap();
+}
+
+/// A page of two of a default read of the latest closes now: the
+/// sources its rows came from, and its next page's cursor.
+fn page_of_two(h: &Harness, cursor: &str) -> Result<(Vec<String>, String), String> {
+    page_as_of(h, 0, cursor)
+}
+
+/// The same, as of `as_of_ns`.
+fn page_as_of(h: &Harness, as_of_ns: i64, cursor: &str) -> Result<(Vec<String>, String), String> {
+    let asked = ReadRequest {
+        data_type: DataType::Price,
+        subjects: vec![SubjectRef {
+            entity_id: BTC.into(),
+            ..Default::default()
+        }],
+        kinds: vec![PriceKind::Close as i32],
+        interval_ns: 0,
+        sources: None,
+        at_ns: 0,
+        business_date: String::new(),
+        valid_from_ns: 0,
+        valid_until_ns: 0,
+        as_of_ns,
+        page_size: 2,
+        cursor: cursor.into(),
+        after: None,
+        tenors: Vec::new(),
+        published_as_of_ns: 0,
+        series_keys: Vec::new(),
+        all_series: false,
+        dates: None,
+        window: Default::default(),
+        fields: Vec::new(),
+    };
+    let answer =
+        tokio::task::block_in_place(|| h.lake.read(asked, &envelope("reporting-1", false, "")))?;
+    let from = answer.rows.iter().map(|row| row.dataset().to_string());
+    Ok((from.collect(), answer.next_cursor))
+}
+
+/// The later pages of a read whose first gave `cursor`, each made again: an
+/// answer held is one of another configuration's.
+fn pages_made_again(h: &Harness, mut cursor: String) -> Vec<String> {
+    let mut from = Vec::new();
+    while !cursor.is_empty() {
+        configured(h);
+        let (rows, next) = page_of_two(h, &cursor).unwrap();
+        from.extend(rows);
+        cursor = next;
+    }
+    from
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_page_made_again_passes_over_the_source_its_first_page_did() {
+    let h = harness();
+    prioritised(&h);
+    closes_now(&h, "coinbase-1", "c", 3);
+    h.clock.advance(CEILING + SECOND);
+    closes_now(&h, "kraken-1", "k", 5);
+    let (mut rows, cursor) = page_of_two(&h, "").unwrap();
+    rows.extend(pages_made_again(&h, cursor));
+    assert_eq!(rows, vec![KRAKEN.to_string(); 5]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_source_stalled_since_the_first_page_answers_the_later_ones() {
+    let h = harness();
+    prioritised(&h);
+    closes_now(&h, "coinbase-1", "c", 3);
+    closes_now(&h, "kraken-1", "k", 5);
+    let (mut rows, cursor) = page_of_two(&h, "").unwrap();
+    h.clock.advance(CEILING + SECOND);
+    rows.extend(pages_made_again(&h, cursor));
+    assert_eq!(rows, vec![COINBASE.to_string(); 3]);
+    assert!(switches(&h).is_empty(), "{:?}", switches(&h));
+}
+
+/// Two sources of three rows each: coinbase stalled at the read's cut-off and
+/// alive before its second page, which, made again, would be coinbase's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_page_that_would_choose_another_source_is_refused() {
+    let h = harness();
+    prioritised(&h);
+    closes_now(&h, "coinbase-1", "c", 3);
+    h.clock.advance(CEILING + SECOND);
+    closes_now(&h, "kraken-1", "k", 3);
+    let (rows, cursor) = page_of_two(&h, "").unwrap();
+    assert_eq!(rows, vec![KRAKEN.to_string(); 2]);
+    h.clock.advance(SECOND);
+    alive(&h, h.clock.now_ns());
+    // From the first page's answer, held: its own.
+    let held = page_of_two(&h, &cursor).unwrap();
+    assert_eq!(held, (vec![KRAKEN.to_string()], String::new()));
+    configured(&h);
+    let refused = page_of_two(&h, &cursor).unwrap_err();
+    assert!(
+        refused.ends_with("ask again from the first page"),
+        "{refused}"
+    );
+    let (mut rows, cursor) = page_of_two(&h, "").unwrap();
+    rows.extend(pages_made_again(&h, cursor));
+    assert_eq!(rows, vec![COINBASE.to_string(); 3]);
+}
+
+/// A read whose caller names its time passes over no stalled source, at its
+/// later pages neither, asked by their cursor alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_page_of_a_named_time_is_asked_by_its_cursor_alone() {
+    let h = harness();
+    prioritised(&h);
+    closes_now(&h, "coinbase-1", "c", 3);
+    h.clock.advance(CEILING + SECOND);
+    closes_now(&h, "kraken-1", "k", 3);
+    let (mut rows, cursor) = page_as_of(&h, h.clock.now_ns(), "").unwrap();
+    rows.extend(pages_made_again(&h, cursor));
+    assert_eq!(rows, vec![COINBASE.to_string(); 3]);
+}
+
+/// Judged at the read's cut-off, a later page names a source passed over
+/// then and serving again since: no switch is recorded of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_page_records_no_switch() {
+    let h = harness();
+    prioritised(&h);
+    let mut config = configuration(true, &[]);
+    config.datasets[0].declaration.as_mut().unwrap().cadence = 60;
+    let cadenced = || h.lake.configured(&config);
+    cadenced();
+    closes_now(&h, "coinbase-1", "c", 3);
+    h.clock.advance(61 * SECOND);
+    closes_now(&h, "kraken-1", "k", 5);
+    let (mut rows, mut cursor) = page_of_two(&h, "").unwrap();
+    assert_eq!(switches(&h).len(), 1, "coinbase was silent");
+    h.clock.advance(SECOND);
+    closes_now(&h, "coinbase-1", "d", 3);
+    assert_eq!(served_from(&h).0, vec![COINBASE.to_string(); 3]);
+    assert_eq!(switches(&h).len(), 2, "and is served again");
+    while !cursor.is_empty() {
+        cadenced();
+        let (next, after) = page_of_two(&h, &cursor).unwrap();
+        rows.extend(next);
+        cursor = after;
+    }
+    assert_eq!(rows, vec![KRAKEN.to_string(); 5]);
+    assert_eq!(switches(&h).len(), 2, "{:?}", switches(&h));
+}

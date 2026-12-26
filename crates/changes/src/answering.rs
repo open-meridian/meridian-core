@@ -1,0 +1,664 @@
+//! Whether a store's database answers, and the sessions that say so (M2
+//! 6.2; DL 2026-12-25, "A silent database is marked by a check").
+//!
+//! **A database is not answering** while a check of it has gone unanswered
+//! for [`ANSWERS_WITHIN`] and nothing has been heard from it since: worked
+//! out at each ask, never a flag a loop clears. A check is an ask no lock or
+//! statement delays: the empty query a session is given at checkout, a
+//! connection being opened, or one look by a waiter that finds no free
+//! session and has heard nothing for the bound ([`Sessions::get`]). A
+//! statement marks nothing. Heard is the server's: its bytes, its reset or
+//! its close, not a wait this member or its kernel ends. While it is not
+//! answering, asks are refused at once by its name, one at a time let
+//! through as the check.
+//!
+//! **A session is ended only by its caller's own time** ([`until`]). The
+//! driver's blocking client has no way to end a statement whose server keeps
+//! its end and answers nothing, and waits for that answer again as it is
+//! dropped. So each session runs over a stream of this module's
+//! ([`Listening`]), which fails the read it waits in as that time ends. A
+//! COMMIT ended so would have no known outcome: no write runs under a
+//! caller's time but one whose lost answer is ruled safe to ask again.
+//!
+//! A known limit: a server that answers checks and no statement is not
+//! marked. Its pool's sessions are held, and waiters refused as busy.
+
+use std::cell::Cell;
+use std::future::Future;
+use std::io;
+use std::pin::{pin, Pin};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll, Wake, Waker};
+use std::thread::{self, Thread};
+use std::time::Duration;
+
+use meridian_clock::Deadline;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio_postgres::config::{Host, SslMode, SslNegotiation};
+use tokio_postgres::tls::{ChannelBinding, MakeTlsConnect, TlsConnect, TlsStream};
+
+use crate::as_read::ANSWERS_WITHIN;
+use crate::tls::DatabaseTls;
+use crate::DATABASE_GIVE_UP;
+
+/// How often a waiter looks at whether its database still answers.
+const LOOKS_EVERY: Duration = Duration::from_millis(100);
+
+/// When a check is ended: just past its bound, its database known by then as
+/// not answering.
+const CHECKED_WITHIN: Duration = ANSWERS_WITHIN.saturating_add(LOOKS_EVERY);
+
+/// What a refusal says of a database that is not answering.
+pub const NOT_ANSWERING: &str = "does not answer";
+
+/// What a read ended by its caller's own time says ([`until`]).
+pub const NO_ANSWER_IN_TIME: &str = "no answer came in the time the ask is given";
+
+thread_local! {
+    /// The end of the time this thread's asks are given ([`until`]).
+    static UNTIL: Cell<Option<Deadline>> = const { Cell::new(None) };
+    /// Whether what this thread asks is a session's check.
+    static CHECKS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// `ask` made on this thread, each session it waits on ended at `end`: a
+/// blocking client's connection is read on the thread that asks.
+pub fn until<T>(end: Deadline, ask: impl FnOnce() -> T) -> T {
+    let sooner = UNTIL.get().filter(|before| before.left() < end.left());
+    ended_at(sooner.unwrap_or(end), ask)
+}
+
+/// Whether this thread's asks are given an end ([`until`]).
+pub fn ends() -> bool {
+    UNTIL.get().is_some()
+}
+
+/// `bound` from now and its end, or what is left of this thread's asks where
+/// that is sooner, for what is asked for it on another.
+pub(crate) fn within(bound: Duration) -> (Duration, Deadline) {
+    match UNTIL.get().map(|end| (end.left(), end)) {
+        Some(sooner) if sooner.0 < bound => sooner,
+        _ => (bound, Deadline::after(bound)),
+    }
+}
+
+/// A check, ended `within` whatever is left of its caller's time: ended
+/// sooner, it would leave a database that answers marked.
+fn check<T>(within: Duration, ask: impl FnOnce() -> T) -> T {
+    ended_at(Deadline::after(within), ask)
+}
+
+fn ended_at<T>(end: Deadline, ask: impl FnOnce() -> T) -> T {
+    struct Before(Option<Deadline>);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            UNTIL.set(self.0);
+        }
+    }
+    let _before = Before(UNTIL.replace(Some(end)));
+    ask()
+}
+
+/// This thread's asks, for one waited for elsewhere until `given_up`, ended
+/// just after it: whoever waits has given up by then, in its own words.
+pub(crate) fn given_up_at(given_up: Deadline) {
+    UNTIL.set(Some(Deadline::after(given_up.left() + LOOKS_EVERY)));
+}
+
+/// What the checks of a database asked and what was heard from it, by every
+/// session a store has on it.
+pub struct Answers {
+    name: Mutex<String>,
+    said: Mutex<Said>,
+}
+
+struct Said {
+    /// The end of the bound of the first check since anything was heard.
+    unanswered: Option<Deadline>,
+    /// The end of the bound since it was last heard from.
+    quiet: Deadline,
+    /// Whether one ask looks.
+    looking: bool,
+}
+
+impl Answers {
+    /// Of the database `name` says, as a refusal names it.
+    pub fn of(name: impl Into<String>) -> Arc<Self> {
+        Arc::new(Self {
+            name: Mutex::new(name.into()),
+            said: Mutex::new(Said {
+                unanswered: None,
+                quiet: Deadline::after(ANSWERS_WITHIN),
+                looking: false,
+            }),
+        })
+    }
+
+    /// Named `name` from here on.
+    pub fn named(&self, name: impl Into<String>) {
+        *self.name.lock().unwrap_or_else(PoisonError::into_inner) = name.into();
+    }
+
+    fn said(&self) -> std::sync::MutexGuard<'_, Said> {
+        self.said.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A check was sent.
+    fn checked(&self) {
+        self.said()
+            .unanswered
+            .get_or_insert_with(|| Deadline::after(ANSWERS_WITHIN));
+    }
+
+    /// The server was heard.
+    fn heard(&self) {
+        let mut said = self.said();
+        said.unanswered = None;
+        said.quiet = Deadline::after(ANSWERS_WITHIN);
+    }
+
+    /// Whether nothing was heard from it for the bound, asked or not.
+    fn quiet(&self) -> bool {
+        self.said().quiet.left().is_zero()
+    }
+
+    /// Why an ask of it is refused, where it is not answering by what was
+    /// checked and heard until now.
+    pub fn refusal(&self) -> Option<String> {
+        let unanswered = self.said().unanswered;
+        let silent = unanswered.is_some_and(|end| end.left().is_zero());
+        silent.then(|| {
+            let name = self.name.lock().unwrap_or_else(PoisonError::into_inner);
+            format!("{name} {NOT_ANSWERING}: ask again")
+        })
+    }
+
+    /// Why an ask of it that was given up on, for `why`, is refused: by its
+    /// name, whether it is not answering or its sessions are all held.
+    pub fn given_up_on(&self, why: &str) -> String {
+        self.refusal().unwrap_or_else(|| {
+            let name = self.name.lock().unwrap_or_else(PoisonError::into_inner);
+            format!("{name}: {why}")
+        })
+    }
+}
+
+/// The one ask that looks; the next may once it is dropped.
+struct Looking<'a>(&'a Answers);
+
+impl Drop for Looking<'_> {
+    fn drop(&mut self) {
+        self.0.said().looking = false;
+    }
+}
+
+/// Why no session was given.
+#[derive(Debug)]
+pub enum NoSession {
+    /// The database is not answering: refused by its name.
+    NotAnswering(String),
+    /// None was free for as long as the ask waits for one: nothing is said
+    /// of the database.
+    Busy(String),
+}
+
+impl std::fmt::Display for NoSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (NoSession::NotAnswering(why) | NoSession::Busy(why)) = self;
+        f.write_str(why)
+    }
+}
+
+impl std::error::Error for NoSession {}
+
+/// A session from a store's pool, back in it once dropped and its place
+/// then the next waiter's: in that order, as the fields are.
+pub struct Session {
+    session: r2d2::PooledConnection<Opens>,
+    _place: OwnedSemaphorePermit,
+}
+
+impl std::ops::Deref for Session {
+    type Target = postgres::Client;
+    fn deref(&self) -> &postgres::Client {
+        &self.session
+    }
+}
+
+impl std::ops::DerefMut for Session {
+    fn deref_mut(&mut self) -> &mut postgres::Client {
+        &mut self.session
+    }
+}
+
+/// Wakes the thread that waits for its place.
+struct Wakes(Thread);
+
+impl Wake for Wakes {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+/// A store's pool of sessions on one database, and whether it answers.
+#[derive(Clone)]
+pub struct Sessions {
+    pool: r2d2::Pool<Opens>,
+    /// A place for each session the pool may have, given in the order they
+    /// were asked for: the pool's own queue is left to look at the database,
+    /// and joined again at its end.
+    places: Arc<Semaphore>,
+    opens: Opens,
+    answers: Arc<Answers>,
+}
+
+impl Sessions {
+    /// `pool`'s, on the database `config` names, `answers` told of each.
+    pub fn new(
+        pool: r2d2::Builder<Opens>,
+        config: postgres::Config,
+        tls: DatabaseTls,
+        answers: Arc<Answers>,
+    ) -> Result<Self, r2d2::Error> {
+        let opens = Opens::new(config, tls, Some(Arc::clone(&answers)));
+        let pool = pool.test_on_check_out(true).build(opens.clone())?;
+        let places = Arc::new(Semaphore::new(pool.max_size() as usize));
+        Ok(Self {
+            pool,
+            places,
+            opens,
+            answers,
+        })
+    }
+
+    pub fn answers(&self) -> &Arc<Answers> {
+        &self.answers
+    }
+
+    /// A session, waited for as long as the pool's own time.
+    pub fn get(&self) -> Result<Session, NoSession> {
+        self.get_timeout(self.pool.connection_timeout())
+    }
+
+    /// A session that has answered its check, waited for `wait` at most, in
+    /// the order asked, and no longer than its caller's own time ([`until`]).
+    /// Its database not answering, then or meanwhile, it is refused by name;
+    /// held up by the pool alone, by itself.
+    pub fn get_timeout(&self, wait: Duration) -> Result<Session, NoSession> {
+        let caller = UNTIL.get().filter(|end| end.left() < wait);
+        let end = caller.unwrap_or_else(|| Deadline::after(wait));
+        if self.answers.refusal().is_some() {
+            self.look()?;
+        }
+        let waker = Waker::from(Arc::new(Wakes(thread::current())));
+        let mut waits = Context::from_waker(&waker);
+        let mut turn = pin!(Arc::clone(&self.places).acquire_owned());
+        let mut place = None;
+        let mut busy = "timed out waiting for connection: every session is held".to_string();
+        while !end.left().is_zero() {
+            let next = end.left().min(LOOKS_EVERY);
+            if place.is_none() {
+                if let Poll::Ready(given) = turn.as_mut().poll(&mut waits) {
+                    place = Some(given.expect("the places are never closed"));
+                }
+            }
+            match place.take() {
+                Some(given) => match self.pool.get_timeout(next) {
+                    Ok(session) => {
+                        return Ok(Session {
+                            session,
+                            _place: given,
+                        })
+                    }
+                    Err(none) => (place, busy) = (Some(given), none.to_string()),
+                },
+                None => thread::park_timeout(next),
+            }
+            if let Some(why) = self.answers.refusal() {
+                return Err(NoSession::NotAnswering(why));
+            }
+            if self.answers.quiet() {
+                self.look()?;
+            }
+        }
+        Err(NoSession::Busy(busy))
+    }
+
+    /// One look at the database outside the pool, by one ask at a time:
+    /// refused by its name where it is not answering after it, or while
+    /// another looks.
+    fn look(&self) -> Result<(), NoSession> {
+        if !std::mem::replace(&mut self.answers.said().looking, true) {
+            let _looking = Looking(&self.answers);
+            self.opens.look();
+        }
+        match self.answers.refusal() {
+            Some(why) => Err(NoSession::NotAnswering(why)),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Opens a database's sessions, each over a [`Listening`] stream.
+#[derive(Clone)]
+pub struct Opens {
+    config: postgres::Config,
+    watched: Watched,
+}
+
+impl Opens {
+    /// `config`'s sessions, over TLS as it asks; `answers` told of each.
+    pub fn new(
+        mut config: postgres::Config,
+        tls: DatabaseTls,
+        answers: Option<Arc<Answers>>,
+    ) -> Self {
+        // The stream is given to the connector only where the driver leaves
+        // the server's answer about TLS to it, so all three modes do. A
+        // socket's file has no name to hand it: such a session is the
+        // driver's own.
+        let asks = config.get_ssl_negotiation() == SslNegotiation::Postgres;
+        let mode = config.get_ssl_mode();
+        let named = |host: &Host| matches!(host, Host::Tcp(_));
+        if config.get_hosts().iter().all(named) {
+            config.ssl_mode(SslMode::Require);
+            config.ssl_negotiation(SslNegotiation::Direct);
+        }
+        Self {
+            config,
+            watched: Watched {
+                tls,
+                mode,
+                asks,
+                looks: false,
+                answers,
+            },
+        }
+    }
+
+    /// A session, given up on where the server takes the connection and has
+    /// not answered within [`DATABASE_GIVE_UP`].
+    pub fn open(&self) -> Result<postgres::Client, postgres::Error> {
+        let end = Deadline::after(DATABASE_GIVE_UP);
+        until(end, || self.connects(&self.config, self.watched.clone()))
+    }
+
+    /// A connection closed at the server's first byte, whatever it says, or
+    /// as a check ends.
+    fn look(&self) {
+        let mut config = self.config.clone();
+        config.connect_timeout(ANSWERS_WITHIN);
+        let mut watched = self.watched.clone();
+        watched.looks = true;
+        let _ = check(CHECKED_WITHIN, || self.connects(&config, watched));
+    }
+
+    fn connects(
+        &self,
+        config: &postgres::Config,
+        watched: Watched,
+    ) -> Result<postgres::Client, postgres::Error> {
+        let answers = watched.answers.clone();
+        if let Some(answers) = &answers {
+            answers.checked();
+        }
+        let opened = config.connect(watched);
+        if let Some(answers) = answers {
+            if opened.as_ref().err().is_none_or(|why| refused(why)) {
+                answers.heard();
+            }
+        }
+        opened
+    }
+}
+
+/// Whether `failed` is the server's word, not a wait that ended here.
+fn refused(failed: &(dyn std::error::Error + 'static)) -> bool {
+    std::iter::successors(Some(failed), |failed| failed.source())
+        .find_map(|cause| cause.downcast_ref::<io::Error>())
+        .is_none_or(by_the_server)
+}
+
+/// Whether `failed` is the server's reset or close: a wait this member's
+/// kernel gave up on, or a network it can't reach, is not.
+fn by_the_server(failed: &io::Error) -> bool {
+    use io::ErrorKind::{BrokenPipe, ConnectionRefused, ConnectionReset, UnexpectedEof};
+    matches!(
+        failed.kind(),
+        BrokenPipe | ConnectionRefused | ConnectionReset | UnexpectedEof
+    )
+}
+
+impl r2d2::ManageConnection for Opens {
+    type Connection = postgres::Client;
+    type Error = postgres::Error;
+
+    fn connect(&self) -> Result<postgres::Client, postgres::Error> {
+        self.open()
+    }
+
+    /// The check each session taken from the pool is given. The pool drops
+    /// one that failed and offers another, not waited for where its database
+    /// is known by then as not answering.
+    fn is_valid(&self, client: &mut postgres::Client) -> Result<(), postgres::Error> {
+        let answers = self.watched.answers.as_ref();
+        let within = match answers.and_then(|answers| answers.refusal()) {
+            Some(_) => Duration::ZERO,
+            None => CHECKED_WITHIN,
+        };
+        #[cfg(not(feature = "scratch"))]
+        let asks = "";
+        #[cfg(feature = "scratch")]
+        let asks = crate::scratch::read_only::checked_out();
+        CHECKS.set(true);
+        let checked = check(within, || client.simple_query(asks));
+        CHECKS.set(false);
+        checked.map(|_| ())
+    }
+
+    fn has_broken(&self, client: &mut postgres::Client) -> bool {
+        client.is_closed()
+    }
+}
+
+/// The connector that hands the driver a session's stream, TLS or in the
+/// clear as its configuration asked, over a [`Listening`] one.
+#[derive(Clone)]
+pub struct Watched {
+    tls: DatabaseTls,
+    mode: SslMode,
+    /// Whether the server is asked for TLS first, as the driver asks it.
+    asks: bool,
+    /// Whether it ends at the server's first byte.
+    looks: bool,
+    answers: Option<Arc<Answers>>,
+}
+
+type Failed = Box<dyn std::error::Error + Send + Sync>;
+
+/// A [`Watched`] stream being opened to the host named.
+pub struct Opening {
+    watched: Watched,
+    host: String,
+}
+
+impl<S> MakeTlsConnect<S> for Watched
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    type Stream = Stream;
+    type TlsConnect = Opening;
+    type Error = Failed;
+
+    fn make_tls_connect(&mut self, host: &str) -> Result<Opening, Failed> {
+        Ok(Opening {
+            watched: self.clone(),
+            host: host.to_string(),
+        })
+    }
+}
+
+impl<S> TlsConnect<S> for Opening
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    type Stream = Stream;
+    type Error = Failed;
+    type Future = Pin<Box<dyn Future<Output = Result<Stream, Failed>> + Send>>;
+
+    fn connect(self, socket: S) -> Self::Future {
+        let Opening { mut watched, host } = self;
+        Box::pin(async move {
+            let mut socket = Listening {
+                socket,
+                answers: watched.answers.clone(),
+                ends: None,
+                ended: false,
+            };
+            let inner: Box<dyn TlsStream + Send + Unpin> = if secures(&watched, &mut socket).await?
+            {
+                let tls = &mut watched.tls;
+                let tls = MakeTlsConnect::<Listening<S>>::make_tls_connect(tls, &host)?;
+                Box::new(tls.connect(socket).await?)
+            } else {
+                Box::new(socket)
+            };
+            let answers = watched.answers;
+            Ok(Stream { inner, answers })
+        })
+    }
+}
+
+/// Whether `socket` goes on over TLS: as the driver settles it for each
+/// `sslmode`, the server asked first (the protocol's SSLRequest).
+async fn secures<S>(watched: &Watched, socket: &mut S) -> Result<bool, Failed>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if !watched.looks && (watched.mode == SslMode::Disable || !watched.asks) {
+        return Ok(watched.mode != SslMode::Disable);
+    }
+    const SSL_REQUEST: [u8; 8] = [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f];
+    socket.write_all(&SSL_REQUEST).await?;
+    match socket.read_u8().await? {
+        _ if watched.looks => Err("the server answers".into()),
+        b'S' => Ok(true),
+        _ if watched.mode == SslMode::Prefer => Ok(false),
+        _ => Err("server does not support TLS".into()),
+    }
+}
+
+/// A session's socket: tells its database's [`Answers`] what is heard, and
+/// ends the read its caller's time ends in.
+pub struct Listening<S> {
+    socket: S,
+    answers: Option<Arc<Answers>>,
+    ends: Option<Pin<Box<tokio::time::Sleep>>>,
+    ended: bool,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Listening<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        into: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.ended {
+            return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
+        }
+        if let Poll::Ready(read) = Pin::new(&mut self.socket).poll_read(cx, into) {
+            if let Some(answers) = &self.answers {
+                if read.as_ref().err().is_none_or(by_the_server) {
+                    answers.heard();
+                }
+            }
+            return Poll::Ready(read);
+        }
+        self.ends = UNTIL.get().map(|end| Box::pin(end.passed()));
+        let ends = self.ends.as_mut().map(|ends| ends.as_mut().poll(cx));
+        if !ends.is_some_and(|ends| ends.is_ready()) {
+            return Poll::Pending;
+        }
+        self.ended = true;
+        Poll::Ready(Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            NO_ANSWER_IN_TIME,
+        )))
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Listening<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        from: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.ended {
+            return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
+        }
+        Pin::new(&mut self.socket).poll_write(cx, from)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.socket).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.socket).poll_shutdown(cx)
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> TlsStream for Listening<S> {
+    fn channel_binding(&self) -> ChannelBinding {
+        ChannelBinding::none()
+    }
+}
+
+/// A session's stream, over TLS or the socket itself: tells its database's
+/// [`Answers`] of each check sent.
+pub struct Stream {
+    inner: Box<dyn TlsStream + Send + Unpin>,
+    answers: Option<Arc<Answers>>,
+}
+
+impl AsyncRead for Stream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        into: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, into)
+    }
+}
+
+impl AsyncWrite for Stream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        from: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let wrote = Pin::new(&mut self.inner).poll_write(cx, from);
+        if let (true, Poll::Ready(Ok(_)), Some(answers)) = (CHECKS.get(), &wrote, &self.answers) {
+            answers.checked();
+        }
+        wrote
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+impl TlsStream for Stream {
+    fn channel_binding(&self) -> ChannelBinding {
+        self.inner.channel_binding()
+    }
+}
+
+#[cfg(test)]
+mod tests;

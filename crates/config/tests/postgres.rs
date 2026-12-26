@@ -4099,6 +4099,14 @@ mod answered;
 mod assignment;
 #[path = "postgres/conformance.rs"]
 mod conformance;
+#[path = "postgres/lost_account_move.rs"]
+mod lost_account_move;
+#[path = "postgres/lost_change.rs"]
+mod lost_change;
+#[path = "postgres/read_only.rs"]
+mod read_only;
+#[path = "postgres/timed_change.rs"]
+mod timed_change;
 
 #[path = "postgres/install_jobs.rs"]
 mod install_jobs;
@@ -4110,6 +4118,8 @@ mod identity;
 mod closed_sequence;
 #[path = "postgres/item_tokens.rs"]
 mod item_tokens;
+#[path = "postgres/last_switch.rs"]
+mod last_switch;
 #[path = "postgres/ownership.rs"]
 mod ownership;
 #[path = "postgres/raise.rs"]

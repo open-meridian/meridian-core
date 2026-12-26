@@ -20,6 +20,8 @@
 //! the record's refusal of the seat apart from everything else, so what a
 //! member does next never reads the words (review-b1-pr2-r2-b L1).
 
+#[cfg(feature = "scratch")]
+use crate::scratch::read_only;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::generation::{end, said, session, Session};
@@ -177,12 +179,16 @@ impl std::fmt::Display for NotTaken {
 pub fn now(client: &mut postgres::Client, seat: &Seat) -> Result<Now, String> {
     const READ: &str = "the read of the seat (SELECT ownership_seat_now)";
     let group = i32::try_from(seat.writer_group).unwrap_or(i32::MAX);
+    #[cfg(feature = "scratch")]
+    read_only::left_out(client, read_only::LeftOut::SeatNow);
     let row = client
         .query_one(
             "SELECT holder, epoch, generation, writer_groups FROM ownership_seat_now($1, $2)",
             &[&seat.store, &group],
         )
         .map_err(|failed| format!("{READ}: {}", said(&failed)))?;
+    #[cfg(feature = "scratch")]
+    read_only::opened(client);
     let read = || -> Result<Now, postgres::Error> {
         let epoch: i64 = row.try_get(1)?;
         let generation: i32 = row.try_get(2)?;
@@ -667,6 +673,17 @@ pub const SHARD_SEED_REFUSED: &str = "shard seed refused:";
 /// raised, valid from `valid_from_ns` where the store keeps a time (none
 /// is a gap). Re-runnable. Answers the row's epoch after. One at the
 /// ceiling (M2 3.1) is refused by name, nothing written.
+///
+/// Its limit: the row is a floor, true as of the migrate that raised it. A
+/// shard's takes are numbered in the store ([`crate::shard_fence::take`]),
+/// so one after that migrate's read, by this release or the one before, is
+/// not in the row until the next migrate, and the seed's stamp compares no
+/// shard fence. Nothing reads the row in this release.
+///
+/// The follow-up, "the shard seed before a take the record numbers": the
+/// release that numbers takes from the record must seed the fences after
+/// the last writer that numbers from a store has stopped, and before its
+/// own first take.
 pub fn seed_shard(
     client: &mut postgres::Client,
     instance: &str,

@@ -474,7 +474,8 @@ fn an_abort_found_after_the_source_let_go_reopens_it_from_its_own_chain() {
     let moving = now(&record, &partition);
     assert_eq!(moving.moving_to, Some((1, 0)), "{moving:?}");
     assignment::set(
-        &*opener(&record),
+        &Default::default(),
+        &opener(&record),
         &item(&partition),
         &Change::Abort { read: moving },
         &seat,
@@ -1425,6 +1426,14 @@ fn a_target_left_let_go_after_its_switch_is_opened_by_the_sweep_at_the_sources_c
 #[test]
 fn a_copy_left_in_the_other_database_after_an_undo_is_neither_served_nor_written() {
     let (urls, stores, record) = seated_two_databases("bor_move_left_copy");
+    // Every partition's row, as a migrate seeds them.
+    {
+        let mut client = postgres::Client::connect(&record, postgres::NoTls).unwrap();
+        for partition in (0..8).map(meridian_bor::store::partition_named) {
+            let owner = meridian_changes::groups::owner(&partition, 2);
+            assignment::seed(&mut client, &item(&partition), owner, owner, 1).unwrap();
+        }
+    }
     let partition = group_zeros(&record, 0);
     let account = placed_in(stores[0].as_ref(), &partition, 8);
     super::seats::act_once(stores[0].as_ref(), &account).expect("written before the move");

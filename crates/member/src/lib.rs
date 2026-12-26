@@ -10,6 +10,7 @@
 //! Each binary has a crate of its own, and each is small enough to read in one
 //! sitting, which is the point of them being separate.
 
+pub mod before_the_record;
 pub mod broker;
 pub mod floor;
 pub mod launched;
@@ -580,11 +581,15 @@ fn migrate_once_connected<S>(
             // waits for its schema (ruled 2026-11-18). A migration's
             // statements commit together with its version, so one cut off
             // left nothing applied to apply twice.
-            Err(failed) if cut_off(&failed) && started.elapsed() < at_most => {
+            // So is one whose store opened no session, or whose database was
+            // not answering at its checkout: nothing was sent.
+            Err(failed)
+                if (cut_off(&failed) || not_connected(&failed)) && started.elapsed() < at_most =>
+            {
                 tracing::warn!(
                     %failed,
-                    "{what}: the migration was cut off by its database restarting; applied again \
-                     once it answers"
+                    "{what}: the migration was cut off or not connected; applied again once it \
+                     answers"
                 );
                 std::thread::sleep(every);
             }
@@ -787,24 +792,29 @@ fn seed_once_connected<T>(
 /// logins. A login the server refused is its answer, a `db error`, and is
 /// not one of these.
 fn not_connected(failed: &str) -> bool {
-    const SAID: [&str; 4] = [
+    const SAID: [&str; 5] = [
         "error connecting to server",
         "no connection within",
         "not yet accepting connections",
         // A store's pool that opened no connection within its own bound,
         // whatever each attempt met: a seed's read of its store.
         "timed out waiting for connection",
+        // Refused by that pool, its database silent.
+        meridian_changes::answering::NOT_ANSWERING,
     ];
     SAID.iter().any(|said| failed.contains(said)) || handshake_cut(failed)
 }
 
 /// Whether a failure is a TLS handshake its peer cut -- the connection
 /// reset or closed under it, as a primary stopped while the handshake ran
-/// does -- and so a connection not made. A handshake the server answered
+/// does -- or one it never answered, given up on here or by the kernel: a
+/// connection not made. A handshake the server answered
 /// and the client refused, its certificate or its name, is not one: that
 /// is the server's answer, and waiting changes nothing.
 fn handshake_cut(failed: &str) -> bool {
-    const CUT: [&str; 4] = [
+    const CUT: [&str; 6] = [
+        meridian_changes::answering::NO_ANSWER_IN_TIME,
+        "timed out",
         "Connection reset by peer",
         "tls handshake eof",
         "unexpected end of file",
@@ -2390,6 +2400,32 @@ mod tests {
         );
     }
 
+    /// And one whose database went silent between its connect and its first
+    /// statement: refused by the store's pool, nothing sent.
+    #[test]
+    fn a_migration_whose_database_went_silent_is_applied_once_it_answers_again() {
+        let migrated = Cell::new(0);
+        let done = migrate_once_connected(
+            "the database",
+            Instant::now(),
+            AT_MOST,
+            EVERY,
+            || Ok(()),
+            |(), _| {
+                migrated.set(migrated.get() + 1);
+                match migrated.get() {
+                    1 => Err(
+                        "the book is unavailable: the book's database does not answer: ask \
+                              again"
+                            .into(),
+                    ),
+                    _ => Ok(()),
+                }
+            },
+        );
+        assert_eq!((done, migrated.get()), (Ok(()), 2));
+    }
+
     #[test]
     fn a_migration_cut_off_again_and_again_is_given_up_on_within_its_bound() {
         let migrated = Cell::new(0);
@@ -2466,6 +2502,14 @@ mod tests {
             "the seed of bor's writer group 1 (SELECT ownership_seed_seat): db error: ERROR: \
              cannot execute INSERT in a read-only transaction",
             "the book is unavailable: timed out waiting for connection: db error",
+            // A store's pool whose database went silent, by its own words.
+            "the book is unavailable: the book's database does not answer: ask again",
+            // A session on the record whose handshake was never answered:
+            // ended here, and by the kernel.
+            "the connect to the record: error performing TLS handshake: no answer came in the \
+             time the ask is given",
+            "the connect to the record: error performing TLS handshake: Connection timed out (os \
+             error 110)",
         ] {
             let (asked, seeded) = (Cell::new(0), Cell::new(0));
             let done = again_once_connected(

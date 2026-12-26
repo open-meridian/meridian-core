@@ -176,7 +176,10 @@ fn a_take_raised_again_waits_for_the_look_at_its_database() {
 }
 
 /// The seat taken again through the record from here on, each take counted.
-fn counted_retakes(component: &'static str, record: &Scratch) -> Arc<std::sync::atomic::AtomicU64> {
+pub(super) fn counted_retakes(
+    component: &'static str,
+    record: &Scratch,
+) -> Arc<std::sync::atomic::AtomicU64> {
     let takes = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let (counted, record) = (Arc::clone(&takes), record.to_string());
     meridian_changes::seat::retake_through(
@@ -194,7 +197,7 @@ fn counted_retakes(component: &'static str, record: &Scratch) -> Arc<std::sync::
 }
 
 /// The epoch of each take raised in `url` above `was`, once for each time.
-fn raised_above(url: &str, was: u64) -> Vec<u64> {
+pub(super) fn raised_above(url: &str, was: u64) -> Vec<u64> {
     postgres::Client::connect(url, postgres::NoTls)
         .unwrap()
         .query(

@@ -38,11 +38,14 @@ pub use meridian_domain::v1::{Change, ReadChangesReply, ReadChangesRequest};
 use prost::Message;
 
 pub mod account;
+pub mod answering;
 pub mod as_read;
 pub mod assignment;
 pub mod back_open;
+pub mod begun;
 pub mod busy;
 pub mod captured;
+mod changed;
 #[cfg(feature = "scratch")]
 pub mod conformance;
 pub mod databases;
@@ -53,6 +56,7 @@ pub mod groups;
 #[cfg(test)]
 mod heads_written;
 pub mod integrity;
+pub mod last_switch;
 pub mod members;
 pub mod moves;
 pub mod reach;
@@ -66,6 +70,7 @@ pub mod timeline;
 pub mod tls;
 pub mod token;
 pub mod transaction;
+pub mod under_way;
 #[cfg(feature = "scratch")]
 pub mod unheard;
 mod unserved;
@@ -643,7 +648,9 @@ struct Held {
     /// present there (3.3).
     good_on: Option<String>,
     /// That take, while its raise here is still to commit: what a look
-    /// raises, under the member and the reason it was taken with.
+    /// raises, under the member and the reason it was taken with. Once it
+    /// has, the take whose holds here are still to be made
+    /// ([`Fence::owe_holds`]).
     awaiting: Option<TookOver>,
     /// The identity a raise of it was sent on whose answer was lost: it may
     /// stand there ([`Fence::raise_sent`]).
@@ -806,6 +813,32 @@ impl Fence {
         if by.token.is_some() {
             self.unserved().clear();
             self.name_items(by);
+        }
+    }
+
+    /// The raise of `by` has committed here, and what it passed by is still
+    /// to be held (M2 4.2 step 5): kept until it is ([`Fence::holds_made`]),
+    /// whatever ends the raise's session. Nothing where a later take is held
+    /// here since, whose own raise holds anew.
+    pub fn owe_holds(&self, token: token::Token, by: TookOver) {
+        let mut held = self.held();
+        if held.token == token && held.good_on.is_some() {
+            held.awaiting = Some(by);
+        }
+    }
+
+    /// The take raised here whose holds are still to be made
+    /// ([`Fence::owe_holds`]).
+    pub fn holds_owed(&self) -> Option<TookOver> {
+        let held = self.held().clone();
+        held.awaiting.filter(|_| held.good_on.is_some())
+    }
+
+    /// Those holds are made. A later take held here since stays to be raised.
+    pub fn holds_made(&self) {
+        let mut held = self.held();
+        if held.good_on.is_some() {
+            held.awaiting = None;
         }
     }
 

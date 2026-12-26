@@ -73,7 +73,7 @@ crates/launcher-bin/src/launcher/tests.rs	2581
 crates/member/src/lib.rs	2306
 crates/member/src/member.rs	3078
 crates/member/src/member/tests.rs	4209
-crates/member/src/resilience.rs	1716
+crates/member/src/resilience.rs	1683
 crates/member/src/shards.rs	2259
 crates/sidecar/src/service.rs	1635
 crates/sidecar/src/typed.rs	1681

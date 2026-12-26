@@ -24,6 +24,7 @@ use meridian_domain::v1::{
 };
 
 use crate::config::Reader;
+use crate::read::Narrowed;
 use crate::row::{DataType, Observation};
 use crate::service::{reader_of, Lake, ReadRequest};
 
@@ -283,14 +284,23 @@ impl Lake {
             n => n,
         } as usize;
         let named = fields_named(kind, &request.fields)?;
+        // The heads first, then the cut-off every read below is made at (M2
+        // section 5 rule 3), each marked at them. A query of the latest naming
+        // no time is a latest read, as a list read is: memory's to answer.
+        let latest = request.as_of_ns == 0
+            && request.subjects.iter().all(|subject| subject.role == 0)
+            && span_of(&request, kind, 0) == Ok(Span::Latest);
+        let marks = self.marks_before(&reader, kind, request.sources.as_ref(), !latest);
         let now = self.clock.now_ns();
-        // INTERIM(v32): QueryLake here, and ListHoldings, fix their cut-off before the reads they make ask the heads they are marked at, so a row recorded between is left out and counted by the reply's watermark, and a catch-up from that watermark never gives it; ended by rows PR 1c, whose cut-off is the mark's
         let as_of = if request.as_of_ns == 0 {
             now
         } else {
             request.as_of_ns
         };
         let span = span_of(&request, kind, now)?;
+        if latest {
+            crate::reader::cut_off_its_own(as_of);
+        }
 
         let mut rows: Vec<Observation> = Vec::new();
         let mut unanswered: BTreeMap<(String, String, String, i32), Unanswered> = BTreeMap::new();
@@ -313,20 +323,33 @@ impl Lake {
             for dataset in answer.datasets {
                 datasets.entry(dataset.dataset.clone()).or_insert(dataset);
             }
-            watermark = answer.watermark;
+            crate::pages::held_to(&mut watermark, answer.watermark);
             rows.extend(answer.rows);
             rows.len() > limit
         };
 
         if kind == DataType::Outcome {
-            let answered = self.list_outcomes_as(
+            let sources = request.sources.clone().unwrap_or_default();
+            let (answered, barred) = self.list_outcomes_as(
                 reader.clone(),
                 ListOutcomesRequest {
                     subjects: request.subjects.clone(),
                     as_of_ns: as_of,
                     ..Default::default()
                 },
+                Some(marks),
+                &sources,
             )?;
+            for said in barred {
+                let (dataset, reason) = (said.dataset, said.reason as i32);
+                let key = (String::new(), dataset.clone(), String::new(), reason);
+                let missing = Unanswered {
+                    dataset,
+                    reason,
+                    ..Default::default()
+                };
+                unanswered.insert(key, missing);
+            }
             rows.extend(
                 answered
                     .outcomes
@@ -366,7 +389,10 @@ impl Lake {
              -> Result<bool, String> {
                 let mut cursor = String::new();
                 loop {
-                    let answer = self.read_as(reader.clone(), make(cursor), false)?;
+                    let narrowed = Narrowed::default();
+                    let marks = Some(marks.clone());
+                    let answer =
+                        self.read_within(reader.clone(), make(cursor), false, narrowed, marks)?;
                     let next = answer.next_cursor.clone();
                     if keep(answer, rows) {
                         return Ok(true);

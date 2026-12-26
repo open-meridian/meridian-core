@@ -193,6 +193,8 @@ impl Seats {
     }
 
     /// Take the seat for `holder`, saying `why` (4.1 step 1). Blocking.
+    ///
+    /// INTERIM(v33): a take has no bound of its own, so a writer whose take gets no answer from a control database that still holds the connection waits for as long as it does, and no standby takes over meanwhile (by reading; no test); ended by the proposal for M2 4.1.1(d), since giving up on a write needs its own read-back
     pub fn take(&self, holder: &str, why: &str) -> Result<meridian_changes::seat::Taken, NotTaken> {
         let mut first = self.first.lock().unwrap_or_else(|held| held.into_inner());
         meridian_changes::seat::take_items_since(
@@ -317,40 +319,18 @@ pub fn raises(component: &str, floor: bool) -> Result<bool, String> {
     Ok(floor)
 }
 
-/// Seed `component`'s seats in the record at [`URL_VAR`] from `epochs`,
-/// each writer group's greatest head epoch its migrate found, at
-/// `writer_groups` (M2 2.5; `ownership_seed_seat`): what a store's `migrate`
-/// does last, after its own schema and grants, as the component's own
-/// login. A seat a take has set is left at the epoch its last holder took
-/// it at, whatever is found ([`meridian_changes::seat::seed`]): its line
-/// here then says a `seat_epoch` below its `from`. Nothing where the URL is
-/// unset, said once. A seed refused -- a
-/// group past the count, an epoch at the ceiling, a session holding no
-/// seat because the component's own login is not made ([`named`]) --
-/// stops the migration, by name; and so does a pointer head with no open
-/// head anywhere, decided by
-/// the store's last container once every database has seeded. Its seats
-/// seeded, the store's seed has passed: this is its one container, with no
-/// database to check across ([`meridian_changes::seat::pass_seed`]; M2 2.5
-/// rule 2). Answers the record's generation after, which the store then stamps on its heads
-/// still at 0 (M2 2.5, 3.1); none where the URL is unset.
-pub fn seed_from_env(
-    component: &str,
-    writer_groups: u32,
-    epochs: &[(u32, i64)],
-) -> Result<Option<u32>, String> {
-    seed_store_from_env(
+/// Said by a store's `migrate` once, where no record is named to it: its
+/// schema and grants are applied, nothing is seeded and nothing stamped.
+fn no_record_named(component: &str) {
+    tracing::info!(
         component,
-        writer_groups,
-        epochs,
-        &Found::default(),
-        Last::Passes,
-    )
+        "no ownership record named ({URL_VAR} unset): no seat seeded"
+    );
 }
 
-/// What a store's migrate container does once its seed is written (M2 2.5
-/// rule 2: no seat is taken, and no account placed, until the store's seed
-/// has passed).
+/// What a store's migrate container does once its seed is written and its
+/// database's heads are stamped (M2 2.5 rule 2: no seat is taken, and no
+/// account placed, until the store's seed has passed).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Last {
     /// The store's one container, with nothing across databases to check:
@@ -383,50 +363,64 @@ pub const ACCOUNTS_A_CALL: usize = 10_000;
 /// a migrate names one by one; the rest it counts.
 const DIFFERENCES_NAMED: usize = 100;
 
-/// [`seed_from_env`], and after the seats each item's head in
-/// `found.database` (`ownership_seed_assignment`), its shard fences
-/// (`ownership_seed_shard`), then the accounts, a
-/// batch of [`ACCOUNTS_A_CALL`] a call (`ownership_seed_accounts`); every
-/// change row marked backfilled with the store's valid time (M2 2.4). The
-/// last container's check follows them all.
-fn seed_store_from_env(
-    component: &str,
-    writer_groups: u32,
-    epochs: &[(u32, i64)],
-    found: &Found,
-    last: Last,
-) -> Result<Option<u32>, String> {
-    let Some(url) = crate::var(URL_VAR) else {
-        tracing::info!(
-            component,
-            "no ownership record named ({URL_VAR} unset): no seat seeded"
+/// What a stamp that `failed` is refused by: ended by a deadlock, in words
+/// that name its database and say what to do, for Postgres names no row; any
+/// other as it is. It is not tried again by itself
+/// ([`crate::seed_once_it_answers`]): the seed is run again by a person.
+fn stamp_refused(component: &str, database: u32, generation: u32, failed: &str) -> String {
+    if failed.ends_with(" [sqlstate 40P01]") {
+        return format!(
+            "the stamp of {component}'s database {database} was ended by a deadlock with \
+             another writer's transaction. Nothing was stamped. Run migrate again."
         );
-        return Ok(None);
-    };
-    // Waited for and made again as the migration and its grant are
-    // ([`crate::seed_once_it_answers`]): the record's database restarts
-    // beside this Job in an upgrade that rolls it. Its caller read no
-    // store for it: `epochs` and `found` are as they were given.
-    crate::seed_once_it_answers(
-        "the ownership record's database",
-        &[("the ownership record's database", url.as_str())],
-        || seed_store_once(component, &url, writer_groups, epochs, found, last),
+    }
+    format!(
+        "{component}'s heads could not be stamped with the record's generation \
+         {generation}: {failed}"
     )
-    .map(Some)
 }
 
-/// [`seed_store_from_env`]'s one attempt, on a session of its own on the
-/// record at `url`: every call of it takes the greatest again and keeps
-/// what the record holds (M2 2.5, "Re-runnable"), so an attempt cut off
-/// part-way is made again from its first call.
+/// Seed `component`'s seats in the record at `url` from `epochs`, each
+/// writer group's greatest head epoch its migrate found, at `writer_groups`
+/// (M2 2.5; `ownership_seed_seat`): what a store's `migrate` does last,
+/// after its own schema and grants, as the component's own login. After the
+/// seats each item's head in `found.database` (`ownership_seed_assignment`),
+/// its shard fences (`ownership_seed_shard`), then the accounts, a batch of
+/// [`ACCOUNTS_A_CALL`] a call (`ownership_seed_accounts`); every change row
+/// marked backfilled with the store's valid time (M2 2.4). A seat a take
+/// has set is left at the epoch its last holder took it at, whatever is
+/// found ([`meridian_changes::seat::seed`]): its line here then says a
+/// `seat_epoch` below its `from`.
+///
+/// Then `stamp`, given the record's generation, stamps it on the heads of
+/// the database this container applied that are still at generation 0, and
+/// only then does the store's seed pass, or its last container check it
+/// (M2 2.5 rule 2; DL 2026-12-23, item A): the pass is the one state a take
+/// reads, so it says the stamp is made too. Each of a store's containers
+/// stamps its own database before it ends, and they run in order, so the
+/// last one's check follows every stamp. Passed before it, a take would
+/// raise over heads still at generation 0.
+///
+/// A seed refused -- a group past the count, an epoch at the ceiling, a
+/// session holding no seat because the component's own login is not made
+/// ([`named`]) -- stops the migration, by name; so does a stamp refused,
+/// nothing passed; and so does a pointer head with no open head anywhere,
+/// decided by the store's last container once every database has seeded.
+/// Answers the record's generation, and the heads stamped with it.
+///
+/// One attempt, on a session of its own on the record: every call of it
+/// takes the greatest again and keeps what the record holds (M2 2.5,
+/// "Re-runnable"), and the stamp writes only heads still at 0, so an
+/// attempt cut off part-way is made again from its first call.
 fn seed_store_once(
     component: &str,
     url: &str,
     writer_groups: u32,
     epochs: &[(u32, i64)],
     found: &Found,
+    stamp: impl FnOnce(u32) -> Result<u64, String>,
     last: Last,
-) -> Result<u32, String> {
+) -> Result<(u32, u64), String> {
     crate::serve_database_as(component);
     let config = meridian_changes::database_config(url)
         .map_err(|failed| format!("the record's database URL: {failed}"))?;
@@ -523,8 +517,27 @@ fn seed_store_once(
             "the items and accounts are seeded in the ownership record"
         );
     }
+    // The heads stamped before the pass, which says they are (above).
+    let generation = meridian_changes::seat::now(
+        &mut client,
+        &Seat {
+            store: component.to_string(),
+            writer_group: 0,
+            writer_groups,
+        },
+    )?
+    .generation;
+    let stamped = stamp(generation)
+        .map_err(|failed| stamp_refused(component, found.database, generation, &failed))?;
+    tracing::info!(
+        component,
+        database = found.database,
+        generation,
+        stamped,
+        "the heads at no generation are stamped with the record's"
+    );
     // The store's last migrate container checks its seed once every
-    // database has seeded (the chart tells it, [`SEED_CHECK_VAR`]): a
+    // database has seeded and been stamped (the chart tells it, [`SEED_CHECK_VAR`]): a
     // pointer head with no open head anywhere stops the migration (M2 2.5).
     if crate::var(SEED_CHECK_VAR).is_some() {
         meridian_changes::seat::check_seed(&mut client, component)?;
@@ -538,16 +551,7 @@ fn seed_store_once(
             .map_err(|failed| named(&mut client, component, failed))?;
         tracing::info!(component, "the store's seed has passed");
     }
-    let generation = meridian_changes::seat::now(
-        &mut client,
-        &Seat {
-            store: component.to_string(),
-            writer_group: 0,
-            writer_groups,
-        },
-    )?
-    .generation;
-    Ok(generation)
+    Ok((generation, stamped))
 }
 
 /// Refuses a start of `component` whose own configured counts cannot be
@@ -589,8 +593,9 @@ pub const SEED_DATABASE_VAR: &str = "MERIDIAN_SEED_DATABASE";
 /// applied, given the count, that database's number ([`SEED_DATABASE_VAR`])
 /// and the store's count of databases (`MERIDIAN_<STORE>_DATABASES`, 1
 /// unset). Each of the store's databases seeds what it holds; the record
-/// keeps the greatest. Nothing read where the URL is unset. Answers the
-/// record's generation, as [`seed_from_env`] does.
+/// keeps the greatest. Then `stamp` stamps that database's heads still at
+/// generation 0 with the record's, before the store's seed passes
+/// ([`seed_store_once`]). Nothing read where the URL is unset.
 ///
 /// `open` reads the store's URL at `store_url` once, before the seed: this
 /// process serves as the component from its seed on ([`seed_store_once`]),
@@ -599,7 +604,7 @@ pub const SEED_DATABASE_VAR: &str = "MERIDIAN_SEED_DATABASE";
 /// reads the store on a session it makes for the attempt,
 /// and the read and the seed are waited for and made again together
 /// ([`crate::seed_once_it_answers`]): every attempt seeds what it read
-/// itself. A database handed on cuts the seed and lets a writer of the
+/// itself, and stamps after it. A database handed on cuts the seed and lets a writer of the
 /// release before raise its heads in the same moment, and a seed made
 /// again from the read before it would stand below them (M2 2.5, "The
 /// seed", "Re-runnable").
@@ -608,9 +613,11 @@ pub fn seed_groups<S>(
     store_url: &str,
     open: impl Fn(&str) -> Result<S, String>,
     mut read: impl FnMut(&S, u32, u32, u32) -> Result<Found, String>,
-) -> Result<Option<u32>, String> {
+    stamp: impl Fn(u32) -> Result<u64, String>,
+) -> Result<(), String> {
     let Some(record_url) = crate::var(URL_VAR) else {
-        return seed_from_env(component, 1, &[]);
+        no_record_named(component);
+        return Ok(());
     };
     let count = meridian_changes::groups::Groups::from_env()?.count();
     let databases = databases_of(component);
@@ -651,24 +658,27 @@ pub fn seed_groups<S>(
                 count,
                 &epochs,
                 &found,
+                &stamp,
                 Last::ChecksWhereTold,
             )
         },
     )
-    .map(Some)
+    .map(|_| ())
 }
 
 /// Seed a captured store's one seat (writer group 0 of 1) from the greatest
-/// epoch its heads hold at `store_url` ([`seed_from_env`]): the
-/// configuration, instrument and street stores' migrate, last. Then the
-/// heads still at generation 0 stamped with the record's (M2 2.5; the
-/// CTO's check of 2026-12-13): no head sits at 0 with a live epoch.
+/// epoch its heads hold at `store_url` ([`seed_store_once`]): the
+/// configuration, instrument and street stores' migrate, last. The heads
+/// still at generation 0 are stamped with the record's (M2 2.5; the CTO's
+/// check of 2026-12-13) before its seed passes: no head sits at 0 with a
+/// live epoch once a take is let through.
 pub fn seed_captured(
     spec: &meridian_changes::captured::Spec,
     store_url: &str,
 ) -> Result<(), String> {
     let Some(record_url) = crate::var(URL_VAR) else {
-        return seed_from_env(spec.component, 1, &[]).map(|_| ());
+        no_record_named(spec.component);
+        return Ok(());
     };
     // The store's sessions as the migration's, read before this process
     // serves as the component for its seed ([`seed_store_once`]).
@@ -680,7 +690,7 @@ pub fn seed_captured(
     // ([`crate::seed_once_it_answers`]): each connects, and the database
     // restarts beside this Job in an upgrade that rolls it. The read is
     // one statement, so made again it reads the heads afresh.
-    let (generation, stamped) = crate::seed_once_it_answers(
+    crate::seed_once_it_answers(
         &format!("the database of {}'s seed", spec.component),
         &[
             (format!("{}'s database", spec.component).as_str(), store_url),
@@ -695,32 +705,19 @@ pub fn seed_captured(
                     meridian_changes::serving::described(&failed)
                 )
             })?;
-            let generation = seed_store_once(
+            seed_store_once(
                 spec.component,
                 &record_url,
                 1,
                 &[(0, epoch)],
                 &Found::default(),
+                |generation| {
+                    spec.stamp_generation(&mut store, generation)
+                        .map_err(|failed| meridian_changes::serving::described(&failed))
+                },
                 Last::Passes,
-            )?;
-            let stamped = spec
-                .stamp_generation(&mut store, generation)
-                .map_err(|failed| {
-                    format!(
-                        "{}'s heads could not be stamped with the record's generation \
-                         {generation}: {}",
-                        spec.component,
-                        meridian_changes::serving::described(&failed)
-                    )
-                })?;
-            Ok((generation, stamped))
+            )
         },
-    )?;
-    tracing::info!(
-        component = spec.component,
-        generation,
-        stamped,
-        "the heads at no generation are stamped with the record's"
-    );
-    Ok(())
+    )
+    .map(|_| ())
 }

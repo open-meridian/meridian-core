@@ -66,15 +66,15 @@ impl PostgresStore {
     /// Whether this database holds a latest version of `partition`'s own
     /// that [`Self::let_latest_go`] would take.
     pub(crate) fn holds_latest(&self, partition: &str) -> Result<bool> {
-        Ok(self
-            .conn()?
-            .query_one(
+        self.listed(|conn| {
+            conn.query_one(
                 "SELECT EXISTS (SELECT 1 FROM lake_latest
                                  WHERE dataset = $1 AND partition = $2 AND force_partition = $2)",
                 &[&crate::range::dataset_of(partition), &partition],
             )
-            .map_err(unavailable)?
-            .get(0))
+            .map(|row| row.get(0))
+            .map_err(unavailable)
+        })
     }
 
     /// Whether this database holds a row of `partition`'s, and whether it
@@ -143,15 +143,13 @@ impl PostgresStore {
     /// The ranges whose row this database holds let go by a move (M2 3.3),
     /// read at once.
     pub fn let_go_ranges(&self) -> Result<std::collections::BTreeSet<String>> {
-        Ok(self
-            .conn()?
-            .query(
+        let let_go = self.listed(|conn| {
+            conn.query(
                 "SELECT dataset FROM lake_partition WHERE state = 'let-go'",
                 &[],
             )
-            .map_err(unavailable)?
-            .iter()
-            .map(|row| row.get(0))
-            .collect())
+            .map_err(unavailable)
+        })?;
+        Ok(let_go.iter().map(|row| row.get(0)).collect())
     }
 }

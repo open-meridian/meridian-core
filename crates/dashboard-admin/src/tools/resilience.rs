@@ -115,7 +115,8 @@ stopping or not said -- and its detail, the words it said that health with), eac
 the lake and the book with its writer and epoch, and a page of the history, newest first: each \
 takeover of a writer, integrity finding and switch of a default read's source (cursor: \
 next_cursor from the page before), the book's own among them, and each plugin shard's take with \
-its epoch. Answers `unchanged`.",
+its epoch. The instrument store's takeovers and integrity findings are not in this history. \
+Answers `unchanged`.",
         history_schema,
     ),
     spec(
@@ -789,6 +790,13 @@ mod tests {
         });
         assert_eq!(moved["closing_sequence"], 81_240);
         assert_eq!(moved["to_partition"], "P1");
+    }
+
+    /// The tool says what the history leaves out in the page's own words.
+    #[test]
+    fn the_tool_says_what_the_history_leaves_out() {
+        let read = SPECS.iter().find(|spec| spec.name == "read_resilience");
+        assert!(read.unwrap().description.contains(page::HISTORY_LACKS));
     }
 
     /// A plugin shard's take carries its epoch as a field, the record's own

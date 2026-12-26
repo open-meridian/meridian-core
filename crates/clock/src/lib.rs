@@ -35,6 +35,11 @@ impl Deadline {
         self.0
             .saturating_duration_since(tokio::time::Instant::now())
     }
+
+    /// Over once it has passed: the end of a wait, on the runtime polling it.
+    pub fn passed(&self) -> tokio::time::Sleep {
+        tokio::time::sleep_until(self.0)
+    }
 }
 
 /// Where the time comes from: nanoseconds since the Unix epoch.

@@ -8,6 +8,10 @@
 
 use std::sync::Arc;
 
+pub(crate) mod read_only;
+pub mod silence;
+pub mod unanswered;
+
 /// A schema or a database a test made, by the URL that reaches it.
 #[derive(Clone)]
 pub struct Scratch(Arc<Made>);
@@ -139,6 +143,10 @@ pub const OWNERSHIP_RECORD: &[(i64, &str)] = &[
     (
         47,
         include_str!("../../config/migrations/0047_ownership_split.sql"),
+    ),
+    (
+        48,
+        include_str!("../../config/migrations/0048_ownership_last_switch.sql"),
     ),
 ];
 

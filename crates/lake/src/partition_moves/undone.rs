@@ -38,11 +38,11 @@ impl Mover {
         item: &Item,
         why: &str,
     ) -> Result<bool> {
-        let (open, seated) = self.record.as_ref().expect("moves through the record");
+        let (_, seated) = self.record.as_ref().expect("moves through the record");
         let mover = Self::seated(seated).map_err(StoreError::Unavailable)?;
         let read = reading.row();
         let abort = Change::Abort { read: read.clone() };
-        assignment::set(&**open, item, &abort, &mover).map_err(not_set)?;
+        self.set(item, &abort, &mover).map_err(not_set)?;
         tracing::info!(
             partition,
             from = read.writer_group,

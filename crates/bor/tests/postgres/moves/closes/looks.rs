@@ -61,10 +61,7 @@ const LINES: [Line; 15] = [
         next_serves: false,
         ..line("book.look.owed", open_in_another_database)
     },
-    Line {
-        next_serves: false,
-        ..line("book.look.copy-again", lost_with_two_sources)
-    },
+    line("book.look.copy-again", lost_after_two_moves),
     Line {
         next_serves: false,
         ..line("book.look.hold-open", open_under_another_groups_name)
@@ -171,7 +168,9 @@ fn open_in_another_database() -> Ready {
     by_a_sweep(moved)
 }
 
-fn lost_with_two_sources() -> Ready {
+/// Its copy lost, and whole in two others: its last move's source, which the
+/// record names, and what an earlier move left.
+fn lost_after_two_moves() -> Ready {
     let moved = moved_across("bor_look_again", 3);
     moved.also_let_go_in(2);
     moved.accounts_lost();

@@ -15,7 +15,9 @@
 //! the licences or the priorities is a new generation, and an answer held
 //! from before it is read again, never served. A cursor whose answer is not
 //! held (expired, evicted, another replica's, a restart) is answered as
-//! before, by the whole read again, and that answer is held in turn.
+//! before, by the whole read again, and that answer is held in turn. An
+//! answer of another count of rows than the cursor's first page had answers
+//! none of its pages: the cursor's place counts rows.
 //!
 //! A whole answer is built a few at a time ([`Building`]; rulings 957, 958):
 //! building one copies its rows through several vectors on the way, about
@@ -30,6 +32,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use meridian_domain::v1::SourceChoice;
+use meridian_pb::v1::Watermark;
 
 use crate::config::{DataConfig, Reader};
 use crate::read::{NotServed, Place};
@@ -92,14 +95,19 @@ pub struct Whole {
 pub struct Placed {
     pub rows: Vec<Place>,
     pub not_served: Vec<NotServed>,
+    /// The sources it was chosen from, for its later pages' cursors.
+    pub choice: Option<i64>,
     /// Where each dataset it may be of stood before its rows were chosen.
     pub marks: Marks,
+    /// Whether a row of it was served and is not kept: no page made again
+    /// has that row, so the answer is held for its later pages.
+    pub unkept: bool,
 }
 
 /// The heads an answer is marked at, read before its rows are chosen: a row
 /// written meanwhile is past the mark, and a catch-up from it is given that
 /// row, never misses it (M2 section 5 rule 3; DL 2026-12-25 03:56, 2).
-// INTERIM(v32): a read whose caller names no time is cut off at its member's clock and its rows are stamped by their writer's, so where the writer's is ahead by more than the time from a row's stamp to the cut-off, a row the mark counts is left out and no catch-up from that mark gives it: at a reader, with a read replica or none, at a writer for rows another member stamped, and at one whose clock was set back; ended by rows PR 1c, whose cursors carry the mark: such a read is then cut off by it, by sequence, and not by the clock
+// INTERIM(v32): a read whose caller names no time is cut off at its member's clock and its rows are stamped by their writer's, so where the writer's is ahead by more than the time from a row's stamp to the cut-off, a row the mark counts is left out and no catch-up from that mark gives it: at a reader, with a read replica or none, at a writer for rows another member stamped, and at one whose clock was set back; ended by a PR of its own after rows PR 1c, whose cursors carry the mark: such a read is then cut off by it, by sequence, and not by the clock
 #[derive(Debug, Clone, Default)]
 pub struct Marks {
     pub heads: BTreeMap<String, u64>,
@@ -177,8 +185,21 @@ impl Marks {
         Marks { heads, of, unread }
     }
 
+    /// Those a cursor carries, of a read of `of`. One of them it says nothing
+    /// of is marked at 0, from where a catch-up is given every row.
+    pub fn carried(heads: BTreeMap<String, u64>, of: Vec<String>) -> Marks {
+        Marks {
+            heads,
+            of: of.into_iter().collect(),
+            unread: BTreeMap::new(),
+        }
+    }
+
     /// The heads, once each of `datasets` was read.
-    // INTERIM(v32): while the control database does not answer, a read answered from memory is refused where its answer names a dataset the ownership record's map lacks, one declared and never written, and so is a list of outcomes, of expirations or of an instance's latest trades to a reader of such a dataset: its place is not known, and a reply says a place not known as 0, as if nothing was written; ended by rows PR 1c, a reply that can say a dataset's place is not known
+    // A stated limit: while the control database does not answer, a list of
+    // outcomes, of expirations or of an instance's latest trades is refused to
+    // a reader of a dataset declared and never written, which the ownership
+    // record's map lacks. Its place is not known, and a reply says that as 0.
     pub fn of<'a>(
         &self,
         datasets: impl IntoIterator<Item = &'a String>,
@@ -204,6 +225,18 @@ impl Marks {
             .chain(&self.of)
             .chain(self.unread.values());
         named.map(|name| name.len() + 48).sum()
+    }
+}
+
+/// `mark` held to `next` as well, the mark of another part of one answer:
+/// each partition at the lower of the two, and at the one that says it.
+pub fn held_to(mark: &mut Watermark, next: Watermark) {
+    for at in next.partitions {
+        let held = mark.partitions.iter_mut();
+        match held.into_iter().find(|held| held.partition == at.partition) {
+            Some(held) => held.sequence = held.sequence.min(at.sequence),
+            None => mark.partitions.push(at),
+        }
     }
 }
 
@@ -588,6 +621,24 @@ impl Held {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mark_of_two_answers_is_the_lower_of_each_partition() {
+        let mark = |at: &[(&str, u64)]| Watermark {
+            partitions: at
+                .iter()
+                .map(|(partition, sequence)| meridian_pb::v1::PartitionSequence {
+                    partition: partition.to_string(),
+                    sequence: *sequence,
+                    epoch: 0,
+                    generation: 0,
+                })
+                .collect(),
+        };
+        let mut both = mark(&[("a", 5), ("b", 3)]);
+        held_to(&mut both, mark(&[("b", 4), ("a", 2), ("c", 9)]));
+        assert_eq!(both, mark(&[("a", 2), ("b", 3), ("c", 9)]));
+    }
     use meridian_domain::v1::{ObservationMeta, Quote};
 
     fn whole(rows: usize) -> Whole {
@@ -616,7 +667,9 @@ mod tests {
     fn placed(rows: usize) -> Arc<Placed> {
         let dataset: Arc<str> = Arc::from("tradier:options");
         Arc::new(Placed {
+            choice: None,
             marks: Marks::default(),
+            unkept: false,
             rows: (0..rows)
                 .map(|i| Place::Kept(crate::read::dataset_id(&dataset), 0, i as u64 + 1))
                 .collect(),
@@ -627,7 +680,9 @@ mod tests {
     /// The same rows held as they are.
     fn held(whole: &Whole) -> Placed {
         Placed {
+            choice: None,
             marks: Marks::default(),
+            unkept: false,
             rows: whole
                 .rows
                 .iter()

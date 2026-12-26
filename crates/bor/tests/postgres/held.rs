@@ -292,3 +292,360 @@ async fn a_command_sent_again_after_its_account_moved_between_databases_finds_it
     assert_eq!(after.len(), before.len(), "nothing written again");
     blocking(move || drop((zero_bus, zero_spread, one_bus, one_spread, h)));
 }
+
+/// An account's lifecycle events are answered from the book held, marked as
+/// far as that book goes: an event committed and not yet taken into it is
+/// past the mark, and given at the next ask. Before, the mark was the
+/// partition's head, and the event was in neither answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_event_not_yet_in_the_held_book_is_past_the_mark_it_answers_at() {
+    use super::crossed::events::booked;
+    use meridian_domain::v1::{ListLifecycleEventsReply, ListLifecycleEventsRequest};
+    let (url, first) = blocking(isolated);
+    let broker = broker();
+    let (bus, store, writer) = blocking(|| held_member(&url, None, &broker));
+    // Its commits are not taken into the book the member holds: what a read
+    // meets between a commit and its being taken.
+    let beside = blocking(|| held_member(&url, None, &self::broker()));
+    let account = unique("ACC-HELD-MARK");
+    open(&bus, &account, "INS-AAPL").await;
+    let listed = |since| {
+        let (bus, account) = (Arc::clone(&bus), account.clone());
+        async move {
+            let asked = ListLifecycleEventsRequest {
+                account_id: account,
+                since,
+                ..Default::default()
+            };
+            let kind = meridian_bor::service::LIST_LIFECYCLE_EVENTS;
+            let reply = send(&bus, kind, &asked, Some(PERSON))
+                .await
+                .expect("listed");
+            let reply = ListLifecycleEventsReply::decode(&reply[..]).unwrap();
+            let named = reply
+                .events
+                .into_iter()
+                .map(|event| event.external_event_id);
+            (named.collect::<Vec<_>>(), reply.watermark)
+        }
+    };
+    booked(&bus, &account, "C-1").await;
+    booked(&beside.0, &account, "C-2").await;
+    let (given, mark) = listed(None).await;
+    assert_eq!(given, ["C-1"], "from the book held");
+    booked(&bus, &account, "C-3").await;
+    let (given, mark) = listed(mark).await;
+    assert_eq!(given, ["C-2", "C-3"]);
+    assert_eq!(listed(mark).await.0, [""; 0], "given once");
+    blocking(move || drop((bus, store, writer, beside, first, url)));
+}
+
+/// The same of a listing of every account: marked by the heads read first,
+/// it is answered from the record, so an event a held book has not taken is
+/// given at once. Before, it was answered from the books held and marked at
+/// the heads past them, and the event was in no answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_event_not_yet_in_a_held_book_is_in_the_listing_of_every_account() {
+    use super::crossed::events::booked;
+    use meridian_domain::v1::{ListLifecycleEventsReply, ListLifecycleEventsRequest};
+    let (url, first) = blocking(isolated);
+    let broker = broker();
+    let (bus, store, writer) = blocking(|| held_member(&url, None, &broker));
+    let beside = blocking(|| held_member(&url, None, &self::broker()));
+    let account = unique("ACC-HELD-EVERY");
+    open(&bus, &account, "INS-AAPL").await;
+    let listed = |since| {
+        let bus = Arc::clone(&bus);
+        async move {
+            let asked = ListLifecycleEventsRequest {
+                since,
+                ..Default::default()
+            };
+            let kind = meridian_bor::service::LIST_LIFECYCLE_EVENTS;
+            let reply = send(&bus, kind, &asked, Some(PERSON))
+                .await
+                .expect("listed");
+            let reply = ListLifecycleEventsReply::decode(&reply[..]).unwrap();
+            let events = reply.events.into_iter();
+            let named: Vec<String> = events.map(|event| event.external_event_id).collect();
+            (named, reply.watermark)
+        }
+    };
+    booked(&bus, &account, "E-1").await;
+    booked(&beside.0, &account, "E-2").await;
+    let held = blocking(|| writer.book(&account)).unwrap();
+    assert_eq!(held.lifecycle_events.len(), 1, "E-2 is not taken");
+    let (mut given, mark) = listed(None).await;
+    let (since, _) = listed(mark).await;
+    given.extend(since);
+    assert_eq!(given, ["E-1", "E-2"], "each in one of the two answers");
+    blocking(move || drop((bus, store, writer, beside, first, url)));
+}
+
+/// A read that names a sequence is never answered from before it: the
+/// change is told at its commit, and the book held had not taken it.
+/// Before, the held book answered without it. Another account's sequence
+/// has the book read once more, and then held to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_after_an_entry_the_held_book_has_not_taken_is_the_stores() {
+    use meridian_pb::v1::{PartitionSequence, Watermark};
+    let (url, first) = blocking(isolated);
+    let broker = broker();
+    let (bus, store, writer) = blocking(|| held_member(&url, None, &broker));
+    let beside = blocking(|| held_member(&url, None, &self::broker()));
+    let account = unique("ACC-HELD-AFTER");
+    open(&bus, &account, "INS-AAPL").await;
+    write_once(&bus, &account, 1).await.unwrap();
+    let read = |sequence: Option<i64>| {
+        let partition = blocking(|| store.partition_now(&account)).unwrap().unwrap();
+        let at = sequence.map(|sequence| PartitionSequence {
+            partition,
+            sequence: sequence as u64,
+            ..Default::default()
+        });
+        let asked = Watermark {
+            partitions: at.into_iter().collect(),
+        };
+        let topic = meridian_bor::service::LIST_LIFECYCLE_EVENTS;
+        let book = blocking(|| {
+            (bus.reads_after()).answer(topic, &asked, || {
+                writer.book(&account).map_err(|failed| failed.to_string())
+            })
+        });
+        ids(&book.unwrap())
+    };
+    let written = || {
+        let entries = blocking(|| entries_of(&url, &account));
+        let last = entries.last().unwrap().2;
+        let ids: Vec<String> = entries.into_iter().map(|entry| entry.0).collect();
+        (ids, last)
+    };
+    let (held, _) = written();
+    write_once(&beside.0, &account, 2).await.unwrap();
+    let (all, at) = written();
+    assert_eq!((read(None), all.len()), (held.clone(), held.len() + 1));
+    assert_eq!(read(Some(at)), all);
+
+    let other = unique("ACC-HELD-AFTER-OTHER");
+    blocking(|| store.place_first(&other, &account)).unwrap();
+    open(&beside.0, &other, "INS-AAPL").await;
+    let past = blocking(|| entries_of(&url, &other)).last().unwrap().2;
+    assert!(past > at, "in the account's own partition");
+    assert_eq!(read(Some(past)), all);
+    write_once(&beside.0, &account, 3).await.unwrap();
+    assert_eq!(read(Some(past)), all, "the book held has reached it");
+    blocking(move || drop((bus, store, writer, beside, first, url)));
+}
+
+/// An act answered by a failure may have landed: the book held is dropped,
+/// and the next read is the store's. Before, it went on answering without
+/// the entry. Another member's entry stands for the one that landed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_book_is_dropped_where_an_acts_answer_is_lost() {
+    let (url, first) = blocking(isolated);
+    let broker = broker();
+    let (bus, store, writer) = blocking(|| held_member(&url, None, &broker));
+    let beside = blocking(|| held_member(&url, None, &self::broker()));
+    let account = unique("ACC-HELD-LOST");
+    open(&bus, &account, "INS-AAPL").await;
+    write_once(&bus, &account, 1).await.unwrap();
+    write_once(&beside.0, &account, 2).await.unwrap();
+    let renamed = |from: &str, to: &str| {
+        blocking(|| {
+            let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+            (admin.batch_execute(&format!("ALTER TABLE {from} RENAME TO {to}"))).unwrap();
+        });
+    };
+    renamed("book_entry", "book_entry_away");
+    let failed = write_once(&bus, &account, 3).await;
+    renamed("book_entry_away", "book_entry");
+    failed.expect_err("its database failed");
+    let written: Vec<String> = blocking(|| entries_of(&url, &account))
+        .into_iter()
+        .map(|entry| entry.0)
+        .collect();
+    assert_eq!(ids(&blocking(|| writer.book(&account)).unwrap()), written);
+    blocking(move || drop((bus, store, writer, beside, first, url)));
+}
+
+/// What `writer` reads of `account` for a read that names `after`, a
+/// partition and its sequence; for one that names none, what it holds.
+fn read_after(
+    bus: &Bus,
+    writer: &Writer,
+    account: &str,
+    after: Option<(&str, i64)>,
+) -> Vec<String> {
+    use meridian_pb::v1::{PartitionSequence, Watermark};
+    let named = after.map(|(partition, sequence)| PartitionSequence {
+        partition: partition.to_string(),
+        sequence: sequence as u64,
+        ..Default::default()
+    });
+    let asked = Watermark {
+        partitions: named.into_iter().collect(),
+    };
+    let topic = meridian_bor::service::LIST_LIFECYCLE_EVENTS;
+    let book = blocking(|| {
+        (bus.reads_after()).answer(topic, &asked, || {
+            writer.book(account).map_err(|failed| failed.to_string())
+        })
+    });
+    ids(&book.unwrap())
+}
+
+/// `account`'s entries as the store's own book has them, in order, and the
+/// last sequence of those in `partition`.
+fn in_store(
+    url: &str,
+    store: &PostgresStore,
+    account: &str,
+    partition: &str,
+) -> (Vec<String>, i64) {
+    let written = blocking(|| entries_of(url, account)).into_iter();
+    let there = written.filter(|entry| entry.1 == partition);
+    let last = there.map(|entry| entry.2).max().unwrap();
+    (ids(&blocking(|| store.book(account)).unwrap()), last)
+}
+
+/// A read of `account` through `writer`, which holds nothing of it, stopped
+/// once the store has answered: let go by what is sent, and joined.
+fn parked_read(
+    writer: &Arc<Writer>,
+    account: &str,
+) -> (
+    std::sync::mpsc::Sender<()>,
+    std::thread::JoinHandle<Vec<String>>,
+) {
+    use std::{sync::mpsc, time::Duration};
+    let wait = Duration::from_secs(60);
+    blocking(|| writer.rebuild()).unwrap();
+    let (reached, is_reached) = mpsc::channel();
+    let (go, let_go) = mpsc::channel();
+    let parks = std::sync::Mutex::new(Some((reached, let_go)));
+    let point = "book.held.read";
+    let park = move |_: &str| {
+        let first = parks.lock().unwrap().take();
+        if let Some((reached, let_go)) = first {
+            reached.send(()).unwrap();
+            let_go.recv_timeout(wait).expect("let go in time");
+        }
+        Ok(())
+    };
+    meridian_changes::moves::points::arm(point, account, Arc::new(park));
+    let (writer, parked) = (Arc::clone(writer), account.to_string());
+    let account = parked.clone();
+    let read = std::thread::spawn(move || ids(&writer.book(&account).unwrap()));
+    blocking(|| is_reached.recv_timeout(wait)).expect("the read reached the store");
+    meridian_changes::moves::points::disarm(point, &parked);
+    (go, read)
+}
+
+/// One member that writes every partition of a database of eight, another
+/// beside it that does too, and an account in the first partition with its
+/// entries, whose sequences are past any of the second's.
+async fn two_partitions(tag: &str) -> (Scratch, [HeldMember; 2], String, String) {
+    let url = blocking(|| {
+        let (url, migrated) = isolated();
+        migrated.make_partitions(8).unwrap();
+        url
+    });
+    let every = Some(Groups::new(0, 1).unwrap());
+    let [member, beside] = [(), ()].map(|()| blocking(|| held_member(&url, every, &broker())));
+    let account = accounts_in(tag, &partition_of(0, 0), 1, &member.0, member.1.as_ref())
+        .await
+        .remove(0);
+    for n in 1..=4 {
+        write_once(&member.0, &account, n).await.unwrap();
+    }
+    (url, [member, beside], account, partition_of(1, 0))
+}
+
+type HeldMember = (Arc<Bus>, Arc<PostgresStore>, Arc<Writer>);
+
+async fn moved(bus: &Bus, account: &str, to: &str) {
+    let request = MoveAccountRequest {
+        account_id: account.to_string(),
+        target_partition: to.to_string(),
+        reason: "to another partition".into(),
+        idempotency_key: String::new(),
+    };
+    send(
+        bus,
+        meridian_bor::moves::MOVE_ACCOUNT,
+        &request,
+        Some(PERSON),
+    )
+    .await
+    .expect("moved");
+}
+
+/// A book read from the store before its account moved to another partition
+/// of the same member, and held after, isn't held: the sequences of two
+/// partitions say nothing of which is newer. Before, the old partition's
+/// higher sequence put it over the new book, and a read naming the move's
+/// own entry was answered without it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_book_read_before_its_account_moved_is_not_held_after_it() {
+    let (url, members, account, away) = two_partitions("ACC-HELD-SLOW").await;
+    let (bus, store, writer) = &members[0];
+    let (go, read) = parked_read(writer, &account);
+    let before = blocking(|| entries_of(&url, &account));
+    moved(bus, &account, &away).await;
+    go.send(()).unwrap();
+    let answered = blocking(|| read.join()).unwrap();
+    assert_eq!(answered.len(), before.len(), "it answers with what it read");
+    let (all, at) = in_store(&url, store, &account, &away);
+    assert!(
+        at < before.last().unwrap().2,
+        "the old partition is further"
+    );
+    assert_eq!(read_after(bus, writer, &account, Some((&away, at))), all);
+    assert_eq!(read_after(bus, writer, &account, None), all);
+    blocking(move || drop((members, url)));
+}
+
+/// A book read from the store before an act whose answer was lost isn't
+/// held after it: the act may have landed, and nothing is held to compare
+/// it with. Before, reads that name no sequence missed the act until the
+/// account's next one. Another member's entry stands for the one landed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_book_read_before_an_act_whose_answer_was_lost_is_not_held_after_it() {
+    let (url, members, account, _) = two_partitions("ACC-HELD-LOST-SLOW").await;
+    let (bus, _, writer) = &members[0];
+    let (go, read) = parked_read(writer, &account);
+    write_once(&members[1].0, &account, 5).await.unwrap();
+    let renamed = |from: &str, to: &str| {
+        blocking(|| {
+            let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+            (admin.batch_execute(&format!("ALTER TABLE {from} RENAME TO {to}"))).unwrap();
+        });
+    };
+    renamed("book_entry", "book_entry_away");
+    let failed = write_once(bus, &account, 6).await;
+    renamed("book_entry_away", "book_entry");
+    failed.expect_err("its database failed");
+    go.send(()).unwrap();
+    blocking(|| read.join()).unwrap();
+    let written = blocking(|| entries_of(&url, &account));
+    let all: Vec<String> = written.into_iter().map(|entry| entry.0).collect();
+    assert_eq!(read_after(bus, writer, &account, None), all);
+    blocking(move || drop((members, url)));
+}
+
+/// A book held of one partition is passed over by a read that names
+/// another, and the store's is held in its place, whichever sequence is
+/// higher; and so is the book of the account's next act. The move is
+/// another member's, which this one isn't told of. Before, the held book
+/// was asked for its own partition's sequence, of which nothing was named.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_naming_another_partition_than_the_held_books_is_the_stores() {
+    let (url, members, account, away) = two_partitions("ACC-HELD-ELSEWHERE").await;
+    let (bus, store, writer) = &members[0];
+    read_after(bus, writer, &account, None);
+    moved(&members[1].0, &account, &away).await;
+    let (all, at) = in_store(&url, store, &account, &away);
+    assert_eq!(read_after(bus, writer, &account, Some((&away, at))), all);
+    assert_eq!(read_after(bus, writer, &account, None), all, "and held");
+    blocking(move || drop((members, url)));
+}

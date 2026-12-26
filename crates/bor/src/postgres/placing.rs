@@ -12,7 +12,7 @@
 
 use std::sync::Arc;
 
-use meridian_changes::as_read::{in_time, AsRead, Asks};
+use meridian_changes::as_read::{in_time, opened, AsRead, Asks, Kept};
 use meridian_changes::assignment::{Assigned, Seated};
 use meridian_changes::reach::Reach;
 use meridian_changes::seat::{silent, silent_where_cancelled};
@@ -20,6 +20,9 @@ use meridian_changes::seat::{silent, silent_where_cancelled};
 use super::*;
 use crate::partition_moves::OpenRecord;
 
+mod adopted;
+mod entries;
+mod listed;
 mod reach;
 
 /// The space of the locks on a partition's copied accounts
@@ -81,7 +84,7 @@ pub(super) struct Placing {
     /// The asks of the record made for an account or a partition, none of
     /// them under a lock: counted apart from [`in_time`]'s, which many
     /// first reads at once would refuse the acts made under one.
-    // INTERIM(v32): an ask given up on counts until it ends, and one whose server keeps its end and answers nothing may never end: past 32 of them each first placement, and each first look for an account, is refused unasked by this member though the record answers again (by reading; no test), until PR 1c ends an ask it gives up on
+    /// One given up on is ended, its session with it.
     asks: Asks,
 }
 
@@ -96,7 +99,7 @@ impl Placing {
         let open = Arc::clone(&self.open);
         self.asks
             .in_time(move || {
-                let client = open().map_err(|failed| silent(&failed))?;
+                let client = opened(&*open)?;
                 ask(client).map_err(silent_where_cancelled)
             })
             .unwrap_or_else(|why| Err(silent(&why)))
@@ -144,11 +147,11 @@ impl PostgresStore {
             StoreError::Unavailable(format!("account {account_id} cannot be placed: {words}"))
         };
         let account = account_id.to_string();
-        let (held, mut client) = placing
+        let (held, client) = placing
             .asked(move |mut client| {
                 Ok((
                     meridian_changes::account::recorded(&mut client, &account)?,
-                    client,
+                    Kept::new(client),
                 ))
             })
             .map_err(placed_not)?;
@@ -167,7 +170,7 @@ impl PostgresStore {
         placing
             .asks
             .within(PLACES_WITHIN, move || {
-                meridian_changes::account::place(&mut client, &account, &partition)
+                meridian_changes::account::place(&mut client.taken(), &account, &partition)
             })
             .unwrap_or_else(|why| Err(silent(&why)))
             .map_err(placed_not)
@@ -274,7 +277,7 @@ impl PostgresStore {
             Ok(Some(Some(held))) if !self.groups.owns(&held.partition) => {
                 Ok(Found::Elsewhere(held.partition))
             }
-            // INTERIM(v32): this database's own row is asked where the record's item row places this group's partition in another database, so with this member's home silent and its view naming another group's partition, an act on its own group's item in a healthy database is refused for the outage, until rows PR 1c answers it as elsewhere and hands it to this group's database before any batch here; and where that own row is a stale one, left by let-gos that failed, naming another group's partition while the record places the account in this group's other database, the act is held as between its close and its switch for as long as the row stays, ended by the same answer (the review of PR 257's hand-on, finding 6; its second review, finding 4)
+            // INTERIM(v32): this database's own row is asked where the record's item row places this group's partition in another database, so with this member's home silent and its view naming another group's partition, an act on its own group's item in a healthy database is refused for the outage, until B2 part 4 ends the hand-on (its test ignored until then: silent/places.rs, `an_act_on_an_old_view_...`); and where that own row is a stale one, left by let-gos that failed, naming another group's partition while the record places the account in this group's other database, the act is held as between its close and its switch for as long as the row stays, ended with it (the review of PR 257's hand-on, finding 6; its second review, finding 4)
             Ok(Some(held)) => match self.account_row_asked(account_id)? {
                 Some(here) if held.is_some() && !self.groups.owns(&here) => {
                     Ok(Found::Switching(here))
@@ -302,12 +305,7 @@ impl PostgresStore {
         if self.partitions < 2 || self.placement_cached(account_id).is_some() {
             return Ok(false);
         }
-        let row = if self.other_databases().is_empty() {
-            self.account_row(account_id)?
-        } else {
-            self.account_row_asked(account_id)?
-        };
-        match row {
+        match self.own_row(account_id)? {
             Some(partition) => {
                 self.place(account_id, &partition);
                 Ok(false)
@@ -352,7 +350,17 @@ impl PostgresStore {
     /// opened: it is left for a person. A record that does not answer
     /// refuses, naming the control database, and the move's open is not
     /// made by it.
-    pub(crate) fn switched_in_record(&self, account_id: &str, from: &str, to: &str) -> Result<()> {
+    ///
+    /// `read` is the account's newest change as the move read it before the
+    /// account's journal ([`Self::last_change_in_record`]): refused, to be
+    /// asked again, where the account was changed since.
+    pub(crate) fn switched_in_record(
+        &self,
+        account_id: &str,
+        from: &str,
+        to: &str,
+        read: Option<i64>,
+    ) -> Result<()> {
         let Some(placing) = self.placing.get() else {
             return Ok(());
         };
@@ -394,7 +402,16 @@ impl PostgresStore {
                 "this member holds no seat of {from}'s writer group in it"
             ))
         })?;
-        match meridian_changes::account::move_to(&*placing.open, account_id, from, to, &holder) {
+        let moved = meridian_changes::account::move_to(
+            &placing.asks,
+            &placing.open,
+            account_id,
+            from,
+            to,
+            &holder,
+            read,
+        );
+        match moved {
             Ok(_) => Ok(()),
             Err(meridian_changes::assignment::NotSet::Refused(words)) => {
                 match self.recorded(account_id)? {
@@ -402,7 +419,13 @@ impl PostgresStore {
                     _ => Err(not_switched(words)),
                 }
             }
-            Err(failed) => Err(not_switched(failed.to_string())),
+            // It may have landed: asked again, the row read first says.
+            Err(meridian_changes::assignment::NotSet::Failed(words)) => {
+                Err(StoreError::Unavailable(format!(
+                    "account {account_id}'s move from {from} to {to} is not known to be switched \
+                     in the record: {words}: ask again"
+                )))
+            }
         }
     }
 
@@ -445,11 +468,17 @@ impl PostgresStore {
             return Ok(());
         };
         let toward = source.close_at(account_id, from, closing)?;
+        // Another group's member brings it where that group writes it: a
+        // copy here would be given beside its source's until the open.
+        if toward.as_ref().is_some_and(|to| !self.groups.owns(to)) {
+            return Ok(());
+        }
         let closed = |row: Option<String>| toward.is_some() && row == toward;
         if std::ptr::eq(self, source) || !closed(source.account_row(account_id)?) {
             if closed(self.account_row(account_id)?) {
                 return Ok(());
             }
+            // INTERIM(v33): an account closed whose open finds no row of it to copy, in the database the partition it left is in, is not opened: every retry is refused here and it stays closed, opened nowhere, its entries kept in the database it left; it takes either its open lost once that database has let go of it, by a failover that lost a commit its standby never had or by one database restored alone (a_settled_open_its_targets_failover_lost_is_made_again_once, ignored), ended by the admin's act for a close no database holds; or, with no failover, the partition it left moved to another database between its close and its open, where no row of it is, ended by B2 part 4
             return Err(StoreError::Unavailable(format!(
                 "account {account_id} is not opened: the database {from} is in now holds no row \
                  of it as it closed there: ask again"
@@ -758,31 +787,86 @@ impl PostgresStore {
             .map_err(unread)
     }
 
+    /// The sequence of `account_id`'s newest change in the record; none
+    /// where it keeps none, and where no record is wired. One that does not
+    /// answer refuses, to be asked again.
+    pub(crate) fn last_change_in_record(&self, account_id: &str) -> Result<Option<i64>> {
+        let Some(placing) = self.placing.get() else {
+            return Ok(None);
+        };
+        let account = account_id.to_string();
+        placing
+            .asked(move |mut client| meridian_changes::account::last_change(&mut client, &account))
+            .map_err(|words| {
+                StoreError::Unavailable(format!(
+                    "account {account_id}'s newest change in the record cannot be read: {words}: \
+                     ask again"
+                ))
+            })
+    }
+
     /// `account_id`'s row in this database's book, in `partition` (`key`
     /// its placement key): fixed at its creation, so an account placed
-    /// already keeps its own. Answers its partition.
+    /// already keeps its own. Answers its partition. Under the partition's
+    /// head here: one let go is written elsewhere, whatever this member's
+    /// map says, and its hold is asked past any look the connection made.
+    /// A row made of an account that has moved is undone and refused, to be
+    /// asked again: its placement was read before the move.
     pub(crate) fn place_first_at(
         &self,
         account_id: &str,
         key: &str,
         partition: &str,
     ) -> Result<String> {
+        meridian_changes::moves::points::reached("book.place.recorded", account_id)
+            .map_err(StoreError::Unavailable)?;
         let mut conn = self.conn()?;
-        conn.execute(
-            "INSERT INTO book_account (account_id, partition, placement_key) VALUES ($1, $2, $3)
-             ON CONFLICT (account_id) DO NOTHING",
-            &[&account_id, &partition, &key],
-        )
-        .map_err(unavailable)?;
-        let placed: String = conn
-            .query_one(
-                "SELECT partition FROM book_account WHERE account_id = $1",
-                &[&account_id],
-            )
-            .map_err(unavailable)?
-            .get(0);
+        let placed = transaction::write(&mut conn, unavailable, |tx| {
+            let held = heads::lock_head(tx, partition)?;
+            self.serves(partition).map_err(StoreError::Unavailable)?;
+            if held.is_some_and(|held| held.let_go) {
+                return Err(StoreError::NotPlaced(format!(
+                    "account {account_id} cannot be placed now: {partition} is let go in {}, and \
+                     where it is written is not read here yet; ask again",
+                    self.named_here()
+                )));
+            }
+            let made = tx
+                .execute(
+                    "INSERT INTO book_account (account_id, partition, placement_key)
+                 VALUES ($1, $2, $3) ON CONFLICT (account_id) DO NOTHING",
+                    &[&account_id, &partition, &key],
+                )
+                .map_err(unavailable)?;
+            // Asked after the insert, which waits for a settle letting go of
+            // the row: the entries committed with it are seen here.
+            if made > 0 && Self::ever_moved(tx, account_id)? {
+                return Err(StoreError::NotPlaced(format!(
+                    "account {account_id} cannot be placed first in {partition}: it has moved \
+                     since its placement was read; ask again"
+                )));
+            }
+            let row = tx
+                .query_one(
+                    "SELECT partition FROM book_account WHERE account_id = $1",
+                    &[&account_id],
+                )
+                .map_err(unavailable)?;
+            Ok(row.get::<_, String>(0))
+        })?;
         self.place(account_id, &placed);
         Ok(placed)
+    }
+
+    /// Whether `tx`'s database holds an entry of a move of `account`: one
+    /// that ever moved is never placed first.
+    fn ever_moved(tx: &mut Transaction<'_>, account: &str) -> Result<bool> {
+        tx.query_one(
+            "SELECT EXISTS (SELECT FROM book_entry WHERE account_id = $1 AND kind = $2)",
+            &[&account, &crate::journal::ACCOUNT_MOVED],
+        )
+        .map(|row| row.get(0))
+        .map_err(unavailable)
     }
 
     /// `partition`'s writer group as the record's row holds it (M2 2.3,
@@ -865,26 +949,23 @@ impl PostgresStore {
                 "the book's writer groups cannot be read from the record: {words}: ask again"
             ))
         };
-        let mut client = (placing.open)().map_err(|failed| unread(silent(&failed)))?;
-        let mut feed = placing.feed.lock().expect("the feed poisoned");
+        // The feed is not held while the record is asked, and is followed to
+        // its end within the bound a listing has.
+        let held = || placing.feed.lock().expect("the feed poisoned");
+        let followed = held().clone();
+        let now = placing
+            .asks
+            .list_in_time(&placing.open, move |client| {
+                meridian_changes::feed::Follower::now(followed, client, BOOK)
+            })
+            .map_err(unread)?;
+        let mut feed = held();
         let before: std::collections::BTreeMap<String, _> = feed
             .iter()
             .flat_map(|follower| follower.items())
             .map(|held| (held.item.clone(), held.assigned.token))
             .collect();
-        match feed.as_mut() {
-            Some(follower) => {
-                follower
-                    .follow(&mut client)
-                    .map_err(|failed| unread(silent_where_cancelled(failed)))?;
-            }
-            None => {
-                *feed = Some(
-                    meridian_changes::feed::Follower::list(&mut client, "bor", None)
-                        .map_err(|failed| unread(silent_where_cancelled(failed)))?,
-                );
-            }
-        }
+        now.kept(&mut feed);
         Ok(feed.as_ref().map(|follower| {
             follower
                 .items()
@@ -936,10 +1017,10 @@ impl PostgresStore {
             item: partition.into(),
         };
         in_time(move || {
-            let mut client = open().map_err(|failed| silent(&failed))?;
+            let mut client = opened(&*open)?;
             meridian_changes::assignment::now(&mut client, &item)
         })
-        .map_err(|failed| unlearnt(partition, failed))
+        .map_err(|failed| token_not_read(partition, failed))
     }
 
     /// Each open head here naming this writer's group that the take `by`
@@ -1006,7 +1087,7 @@ impl PostgresStore {
     /// successor's token. A seat that cannot be read refuses as
     /// [`Self::row_in_record`] does.
     pub(crate) fn mine_to_learn(&self, partition: &str, row: &Assigned) -> Result<bool> {
-        Ok(row.database == Some(self.database_number()) && self.my_seats(partition, row)?)
+        Ok(row.database == Some(self.database_number()) && self.open_at_my_seat(partition, row)?)
     }
 
     /// Whether `partition`, its head let go here, is this writer's in
@@ -1021,7 +1102,7 @@ impl PostgresStore {
     pub(super) fn learnt_elsewhere(&self, partition: &str, row: &Assigned) -> Result<bool> {
         let others = self.other_databases();
         let elsewhere = |d: u32| others.iter().any(|other| other.database_number() == d);
-        if !row.database.is_some_and(elsewhere) || !self.my_seats(partition, row)? {
+        if !row.database.is_some_and(elsewhere) || !self.open_at_my_seat(partition, row)? {
             return Ok(false);
         }
         self.fence.learn(partition, row.token, row.database);
@@ -1039,7 +1120,7 @@ impl PostgresStore {
     /// made for another of its databases, deposes nobody (M2 4.1 step 4).
     /// Never compared, and the look comes forward and takes the seat again
     /// (4.6).
-    fn my_seats(&self, partition: &str, row: &Assigned) -> Result<bool> {
+    fn open_at_my_seat(&self, partition: &str, row: &Assigned) -> Result<bool> {
         Ok(row.moving_to.is_none() && self.seat_still_held(partition, row)?)
     }
 
@@ -1072,10 +1153,10 @@ impl PostgresStore {
         };
         let (open, asked) = (Arc::clone(&placing.open), seat.clone());
         let now = in_time(move || {
-            let mut client = open().map_err(|failed| silent(&failed))?;
+            let mut client = opened(&*open)?;
             meridian_changes::seat::now(&mut client, &asked).map_err(silent_where_cancelled)
         })
-        .map_err(|failed| unlearnt(partition, failed))?;
+        .map_err(|failed| token_not_read(partition, failed))?;
         if now.holder.as_deref() != Some(held.holder.as_str()) {
             return Ok(false);
         }
@@ -1236,8 +1317,9 @@ impl PostgresStore {
         let Some(placing) = self.placing.get() else {
             return Ok(None);
         };
-        let actor = (placing.seated)()
-            .ok_or_else(|| unlearnt(partition, "this member holds no seat of its group".into()))?;
+        let actor = (placing.seated)().ok_or_else(|| {
+            token_not_read(partition, "this member holds no seat of its group".into())
+        })?;
         Ok(Some(AsRead::new(
             Arc::clone(&placing.open),
             meridian_changes::assignment::Item {
@@ -1360,7 +1442,7 @@ pub(super) fn not_its_last_entrys(
 /// `partition`'s token not learnt, its row or its seat in the record not
 /// read (`words`): refused to be asked again, naming the control database
 /// and the partition (M2 6.1; section 5 rule 8).
-fn unlearnt(partition: &str, words: String) -> StoreError {
+fn token_not_read(partition: &str, words: String) -> StoreError {
     StoreError::Unavailable(format!(
         "partition {partition}'s token is not learnt: the control database's row of it cannot \
          be read ({words}): ask again"
