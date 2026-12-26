@@ -115,9 +115,13 @@ fn as_delivered<R>(delivered: Option<Delivered>, answer: impl FnOnce() -> R) -> 
     answer()
 }
 
-/// `handler` as it answers the requests the broker delivers on `any`.
+/// `handler` as it answers the requests the broker delivers on `any`. One
+/// already delivered to an owner value keeps its route.
 pub(crate) fn on_any(handler: Handler) -> Handler {
-    Arc::new(move |envelope: Envelope| within_any(|| handler(envelope)))
+    Arc::new(move |envelope: Envelope| match delivered() {
+        true => handler(envelope),
+        false => within_any(|| handler(envelope)),
+    })
 }
 
 /// `handler` as it answers the requests addressed `owner`.
