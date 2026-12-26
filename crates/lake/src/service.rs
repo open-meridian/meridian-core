@@ -514,6 +514,7 @@ pub struct Lake {
     /// does none of the writer's acts -- no want asked or kept, nothing heard
     /// kept, no sweep or retention -- holding what it hears in memory only.
     reads_only: bool,
+    hands_reads_on: std::sync::atomic::AtomicBool,
     store: Arc<dyn Store>,
     pub(crate) clock: Arc<dyn Clock>,
     config: RwLock<DataConfig>,
@@ -1141,6 +1142,7 @@ impl Lake {
         Arc::new(Lake {
             bus,
             reads_only,
+            hands_reads_on: Default::default(),
             clock,
             config: RwLock::new(config),
             wants: Mutex::new(Wants::default()),
@@ -8123,8 +8125,8 @@ fn serve_on<Req, Rep, F>(
         let answered = handle(&lake, request, &envelope);
         // A reader's read whose answer depends on the writer's own acts or
         // memory (contract v30, stage B): handed on, unchanged, and answered
-        // with the writer's reply; addressed to an owner value, "not the
-        // owner", naming the writer (M5 5.3).
+        // with the writer's reply; addressed to an owner value, or where no
+        // read is handed on, "not the owner", naming the writer (M5 5.3).
         if read && HANDED_ON.with(|handed| handed.replace(false)) {
             let _ = crate::hot::noted::take();
             if let Some(refused) = lake.writers_to_answer(topic) {
@@ -8176,8 +8178,12 @@ thread_local! {
 }
 
 /// What a reader member's read answers where the writer must answer it
-/// ([`READ_FROM_WRITER`]): the read is marked to be handed on, and these
+/// ([`READ_FROM_WRITER`]): the read is marked as the writer's, and these
 /// words are never the caller's.
+///
+/// Every such read is the control partition's writer's, whatever datasets it
+/// names: a want is recorded there, and what is served for one, a source's
+/// decline and a dataset's liveness are in that writer's memory alone.
 fn to_the_writer() -> String {
     HANDED_ON.with(|handed| handed.set(true));
     "handed on to the lake's writer".to_string()

@@ -32,6 +32,7 @@ use std::sync::Arc;
 use meridian_bus::read_after::{
     answered_by_primary, answering_after, answering_from_primary, behind, primary_answered_part,
 };
+use meridian_changes::assignment::Assigned;
 use meridian_changes::{ReadChangesReply, ReadError};
 use meridian_domain::v1::{EntitlementsChangedEvent, SourcePriority};
 
@@ -295,6 +296,10 @@ impl Store for ReaderStore {
     /// A reader writes no range, whatever a write was addressed.
     fn answers_as_routed(&self, _: &str, _: Option<u32>) -> Result<()> {
         Err(written())
+    }
+
+    fn row_of_owner(&self, item: &str) -> Result<Option<Assigned>> {
+        self.primary.row_of_owner(item)
     }
 
     fn says_owner(&self, _: &[String]) {}

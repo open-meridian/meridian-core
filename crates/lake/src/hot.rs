@@ -52,6 +52,7 @@ use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::Duration;
 use std::time::Instant;
 
+use meridian_changes::assignment::Assigned;
 use meridian_changes::{ReadChangesReply, ReadError};
 use meridian_domain::v1::{EntitlementsChangedEvent, SourcePriority};
 
@@ -990,6 +991,10 @@ impl Store for HotStore {
 
     fn answers_as_routed(&self, range: &str, tried: Option<u32>) -> Result<()> {
         self.inner.answers_as_routed(range, tried)
+    }
+
+    fn row_of_owner(&self, item: &str) -> Result<Option<Assigned>> {
+        self.inner.row_of_owner(item)
     }
 
     fn says_owner(&self, ranges: &[String]) {
