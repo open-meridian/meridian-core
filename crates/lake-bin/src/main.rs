@@ -47,6 +47,10 @@ impl meridian_member::member::Apply for LakeFollows {
     fn reset(&self, partition: &str) {
         self.0.forget_dataset(partition);
     }
+
+    fn let_go(&self, partition: &str, changes: &[meridian_changes::Change]) {
+        self.0.let_go(partition, changes);
+    }
 }
 
 fn run() -> Result<(), String> {

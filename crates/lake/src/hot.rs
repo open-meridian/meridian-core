@@ -892,6 +892,17 @@ impl HotStore {
         self.evict_dataset(crate::range::dataset_of(partition));
     }
 
+    /// Changes a reader lets go, their range's database not having answered
+    /// it yet: those of `control` change what is held as [`Self::follow`]
+    /// has them, and a range's drop its dataset's, which another of its
+    /// ranges may have been read for.
+    pub fn let_go(&self, partition: &str, changes: &[meridian_changes::Change]) {
+        if partition == meridian_changes::CONTROL {
+            return self.follow(partition, changes);
+        }
+        self.forget_dataset(partition);
+    }
+
     fn evict_all(&self) {
         let mut layer = self.layer();
         layer.taken.drop_all();

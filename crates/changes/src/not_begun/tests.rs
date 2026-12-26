@@ -83,8 +83,12 @@ fn left(items: &[(&str, u32)]) -> NotBegun {
 #[test]
 fn an_item_is_begun_at_the_head_read_with_the_furthest_page_let_go_before() {
     let waiting = left(&[("A", 1), ("B", 1), ("C", 1), ("D", 2), ("E", 1)]);
-    assert!(waiting.let_go("A", 6) && waiting.let_go("A", 5) && waiting.let_go("E", 2));
-    assert!(!waiting.let_go("Z", 1), "an item begun is followed");
+    assert!(
+        waiting.let_go("A", 6, || {})
+            && waiting.let_go("A", 5, || {})
+            && waiting.let_go("E", 2, || {})
+    );
+    assert!(!waiting.let_go("Z", 1, || {}), "an item begun is followed");
     // Read before 6 of A was committed; C and E had no head there, and E's
     // first page was let go.
     let still = Silent {
@@ -107,7 +111,7 @@ fn an_item_is_begun_at_the_head_read_with_the_furthest_page_let_go_before() {
         [at("A", 4, Some(6)), at("B", 3, None), at("E", 0, Some(2))]
     );
     assert_eq!(waiting.names(), ["D".to_string()].into());
-    assert!(!waiting.let_go("A", 7) && !waiting.let_go("C", 1));
+    assert!(!waiting.let_go("A", 7, || {}) && !waiting.let_go("C", 1, || {}));
     assert!(waiting.refuses("A").is_none());
     let why = waiting.refuses("D").unwrap();
     assert!(why.starts_with("D is in database 2") && why.contains("still silent"));

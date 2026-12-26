@@ -2250,6 +2250,11 @@ pub trait Apply: Send + Sync {
     /// Everything held of `partition` dropped: changes of it were not
     /// followed, so nothing held of it is known to be current.
     fn reset(&self, partition: &str);
+
+    /// `changes` of `partition` let go, its database not having answered this
+    /// reader yet (M2 6.2): what they change of what is held already is
+    /// dropped. Nothing of them is recorded, and no position moves.
+    fn let_go(&self, partition: &str, changes: &[meridian_changes::Change]);
 }
 
 /// A store's position read from its change log, partition by partition: a
@@ -2421,7 +2426,8 @@ async fn follow(
                 // what was begun meanwhile is taken before the page is
                 // handled, never its position from the page.
                 if let Some(following) = &following {
-                    if following.followed.let_go(&partition, page.head) {
+                    let held = || following.apply.let_go(&partition, &page.changes);
+                    if following.followed.let_go(&partition, page.head, held) {
                         continue;
                     }
                     following.take_begun(&mut at, &mut gaps);

@@ -130,6 +130,46 @@ fn a_reader_whose_control_was_not_followed_holds_no_datasets_rows() {
     assert_eq!(hot.held().0 .0, 0);
 }
 
+/// A page of a range whose database has not answered this reader yet drops
+/// what is held of its dataset, for another range of it, and of no other;
+/// one of `control` drops everything where it can change any dataset's rows.
+#[test]
+fn a_page_let_go_drops_what_it_changes_of_what_is_held() {
+    const OTHER: &str = "kraken-1:live";
+    let primary: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let hot = HotStore::new(Arc::clone(&primary), Bounds::DEFAULT);
+    let mut query = latest_query(0);
+    query.datasets.push(OTHER.into());
+    for dataset in [LIVE, OTHER] {
+        let quote = quote_at("q1", NOW, "100");
+        primary.record(dataset, vec![quote], NOW).unwrap();
+    }
+    let held = || {
+        hot.read(&query).unwrap();
+        hot.load_wanted();
+        hot.held().0 .0
+    };
+    let mut changes = primary
+        .read_changes(LIVE, 0, meridian_changes::PAGE_MOST)
+        .unwrap()
+        .changes;
+    assert_eq!(held(), 2);
+    let range = crate::range::id(LIVE, 0, 0x7fff);
+    hot.let_go(&range, &changes);
+    assert_eq!(hot.held().0 .0, 1, "its dataset's dropped, not the other's");
+
+    assert_eq!(held(), 2);
+    hot.let_go(meridian_changes::CONTROL, &changes);
+    assert_eq!(
+        hot.held().0 .0,
+        2,
+        "a change of control that changes no rows"
+    );
+    changes[0].kind = crate::store::CONTROL_ASSESSMENT.into();
+    hot.let_go(meridian_changes::CONTROL, &changes);
+    assert_eq!(hot.held().0 .0, 0);
+}
+
 #[test]
 fn a_reader_writes_nothing() {
     let primary: Arc<dyn Store> = Arc::new(MemoryStore::new());

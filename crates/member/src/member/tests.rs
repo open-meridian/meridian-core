@@ -161,6 +161,7 @@ async fn a_catch_up_that_found_the_head_below_and_a_read_back_that_found_it_whol
 struct Applied {
     changes: Mutex<Vec<u64>>,
     resets: Mutex<Vec<String>>,
+    let_go: Mutex<Vec<u64>>,
 }
 
 impl Apply for Applied {
@@ -172,6 +173,10 @@ impl Apply for Applied {
     }
     fn reset(&self, partition: &str) {
         self.resets.lock().unwrap().push(partition.to_string());
+    }
+    fn let_go(&self, _: &str, changes: &[Change]) {
+        let sequences = changes.iter().map(|c| c.sequence);
+        self.let_go.lock().unwrap().extend(sequences);
     }
 }
 

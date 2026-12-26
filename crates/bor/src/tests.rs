@@ -2515,6 +2515,10 @@ async fn a_readers_books_follow_the_change_log_and_it_acts_on_nothing() {
     reader.follow(&changes);
     assert_eq!(reader.held().0, 0, "the account's book forgotten");
     let after = reader.book(ACC).unwrap();
+    // One let go forgets it too, though it is not followed.
+    assert_eq!(reader.held().0, 1);
+    reader.let_go(&changes);
+    assert_eq!(reader.held().0, 0, "the account's book forgotten");
     assert!(after.entries.len() > before.entries.len());
     assert_eq!(after.breaks.len(), before.breaks.len() + 1);
     // Every act the writer's.

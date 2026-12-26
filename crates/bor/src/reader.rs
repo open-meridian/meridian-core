@@ -102,6 +102,13 @@ impl ReaderStore {
         self.forgotten.fetch_add(1, Ordering::SeqCst);
     }
 
+    /// Changes a reader lets go, their partition's database not having
+    /// answered it yet: an account moved there since its book was held is
+    /// forgotten, and its next read refused by name.
+    pub fn let_go(&self, changes: &[meridian_changes::Change]) {
+        self.follow(changes);
+    }
+
     /// Every book dropped: a partition whose changes it did not follow.
     pub fn forget_all(&self) {
         *self.books() = Books::default();

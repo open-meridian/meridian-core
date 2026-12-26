@@ -106,7 +106,8 @@ async fn a_reader_started_beside_a_silent_database_serves_the_rest_and_names_wha
 
 /// 16 is committed after the look read P1's head, 15, and its page is heard,
 /// and let go, before the look begins P1 there. No page after it comes to
-/// show the reader it lacks it.
+/// show the reader it lacks it. Let go, it still changes what is held of
+/// another partition; and it is applied once read.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_page_let_go_while_the_look_begins_its_partition_is_read_from_the_writer() {
     let record = Record::of(&[("P0", 2), ("P1", 15)]);
@@ -136,6 +137,7 @@ async fn a_page_let_go_while_the_look_begins_its_partition_is_read_from_the_writ
         .unwrap();
 
     until("16 read", || followed.heads().get("P1") == Some(&16)).await;
+    assert_eq!(*applied.let_go.lock().unwrap(), vec![16]);
     assert_eq!(*applied.changes.lock().unwrap(), vec![3, 16]);
     assert_eq!(
         *applied.resets.lock().unwrap(),
@@ -206,7 +208,7 @@ async fn a_partition_placed_in_a_silent_database_since_is_left_to_begin_too() {
 #[test]
 fn a_reader_started_from_every_databases_heads_begins_nothing_later() {
     let followed = Followed::from_heads([("P0".to_string(), 2)]);
-    assert!(!followed.let_go("P1", 9));
+    assert!(!followed.let_go("P1", 9, || panic!("let go")));
     let asked = ["P0".to_string(), "P1".to_string()];
     let heads = Position::heads(&*followed, &asked).unwrap();
     assert_eq!(heads, [("P0".to_string(), 2)].into());

@@ -152,11 +152,14 @@ impl NotBegun {
     }
 
     /// A page of `item` heard, its head `head`: let go, and said so, where
-    /// the item is not begun.
-    pub fn let_go(&self, item: &str, head: u64) -> bool {
+    /// the item is not begun. `held` does what the page changes of what is
+    /// held already, under the lock the item is begun under: nothing held
+    /// from before the page answers for the item once it is.
+    pub fn let_go(&self, item: &str, head: u64, held: impl FnOnce()) -> bool {
         match self.items().get_mut(item) {
             Some(waiting) => {
                 waiting.heard = waiting.heard.max(Some(head));
+                held();
                 true
             }
             None => false,

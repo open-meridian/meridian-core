@@ -90,11 +90,12 @@ impl Followed {
     }
 
     /// Whether a page of `partition`, its head `head`, is let go: not begun.
+    /// `held` is what it still changes ([`super::Apply::let_go`]).
     /// Asked before [`Following::take_begun`]: the other way round, one begun
     /// between the two would take its position from the page.
-    pub(super) fn let_go(&self, partition: &str, head: u64) -> bool {
+    pub(super) fn let_go(&self, partition: &str, head: u64, held: impl FnOnce()) -> bool {
         let beginning = self.beginning.as_ref();
-        beginning.is_some_and(|beginning| beginning.left.let_go(partition, head))
+        beginning.is_some_and(|beginning| beginning.left.let_go(partition, head, held))
     }
 
     pub(super) fn set(&self, partition: &str, head: u64) {

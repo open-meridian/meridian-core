@@ -49,6 +49,10 @@ impl meridian_member::member::Apply for BookFollows {
     fn reset(&self, _: &str) {
         self.0.forget_all();
     }
+
+    fn let_go(&self, _: &str, changes: &[meridian_changes::Change]) {
+        self.0.let_go(changes);
+    }
 }
 
 fn run() -> Result<(), String> {
