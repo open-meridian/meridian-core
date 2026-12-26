@@ -663,7 +663,7 @@ fn account_causes(h: &TwoDatabases, account: &str) -> Vec<String> {
 }
 
 /// Whether `account`'s journal in `h` holds its open in `partition`.
-fn opened_in(h: &TwoDatabases, account: &str, partition: &str) -> bool {
+pub(super) fn opened_in(h: &TwoDatabases, account: &str, partition: &str) -> bool {
     h.zero
         .1
         .journal(account)

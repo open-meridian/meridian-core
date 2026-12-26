@@ -5,6 +5,8 @@
 mod deposed;
 #[path = "routed/each_account.rs"]
 mod each_account;
+#[path = "routed/open_asked.rs"]
+mod open_asked;
 
 use super::*;
 use meridian_bor::spread::Spread;
@@ -219,11 +221,13 @@ fn moved_at(
 /// M5 5.2 and 5.3: an account's move into the other group's partition,
 /// `to`, from `from`, group 0's, each asked as an asker's bus asks it. The
 /// member that is not its account's owner answers "not the owner" and
-/// closes nothing. The owner closes it and answers that its open is owed,
-/// asked again in a moment: never an ownership refusal once its close has
-/// committed (review b2-part2b F3), which says nothing was recorded. Asked
-/// again, the account having left, the owner names the new partition, whose
-/// writer opens it in the one re-route. Nothing is handed on.
+/// closes nothing. The owner closes it and asks the new partition's writer
+/// for the open (CTO batch 1226c, Q1): one call, answered with the open,
+/// the account written where it went. The router hands nothing on for an
+/// addressed request, so before this the owner answered that its open was
+/// owed and nobody asked again (CI 51900842543: the account stayed closed
+/// until the sweep, its partition moved meanwhile). Asked again, it is
+/// answered as it opened, and nothing more is entered.
 fn closed_by_its_owner_and_opened_by_the_next(
     h: &TwoDatabases,
     account: &str,
@@ -244,19 +248,23 @@ fn closed_by_its_owner_and_opened_by_the_next(
     );
     assert_eq!(entries(), before);
 
-    let (owners, closed) = asked_by(&map, account, |owner| moved_at(h, owner, account, to));
-    let closed = closed.unwrap_err();
-    assert_eq!(entries(), before + 1, "closed: {closed}");
-    hold_ended(&closed);
-    assert!(closed.contains(to), "names where it goes: {closed}");
-    assert_eq!(owners, ["g0"]);
-
     let (owners, opened) = asked_by(&map, account, |owner| moved_at(h, owner, account, to));
-    let opened = opened.expect("opened by its new owner");
-    assert_eq!(owners, ["g0", "g1"], "in one re-route");
+    let opened = opened.expect("closed by its owner and opened by the next, in the one call");
+    assert_eq!(owners, ["g0"], "one call");
     assert!(opened.opening_sequence > 0, "{opened:?}");
-    assert_eq!(map.account("bor", account).as_deref(), Some(to));
-    assert_eq!(h.broker.handed.load(Ordering::SeqCst), handed);
+    assert!(placing::opened_in(h, account, to), "open at its answer");
+    assert_eq!(
+        h.broker.handed.load(Ordering::SeqCst),
+        handed + 1,
+        "the open, asked of the new partition's writer once"
+    );
+    acted(&h.one.1, account).expect("written where it went");
+
+    let held = h.one.1.journal(account).unwrap().len();
+    let (_, again) = asked_by(&map, account, |owner| moved_at(h, owner, account, to));
+    let again = again.expect("asked again, answered as it opened");
+    assert_eq!(again.opening_sequence, opened.opening_sequence);
+    assert_eq!(h.one.1.journal(account).unwrap().len(), held, "opened once");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
