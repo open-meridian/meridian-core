@@ -31,6 +31,11 @@ pub enum StoreError {
     #[error("the lake's store is unavailable: {0}")]
     Unserved(String),
 
+    /// A read of one dataset that no wait makes room for in its database's
+    /// lock table: refused TOO_WIDE with its facts, in the bus's own words.
+    #[error("{0}")]
+    TooWide(String),
+
     #[error("{0}")]
     SchemaAhead(String),
 

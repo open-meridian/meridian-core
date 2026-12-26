@@ -571,7 +571,8 @@ fn a_session_is_closed_after_a_transaction_past_the_share_and_kept_after_another
         panic!("three")
     };
     lake.made(wide, MONTHS..3 * MONTHS);
-    let store = lake.member(1).with_lock_budget(A_WRITE);
+    // A share of one write, of a budget with room for each read here.
+    let store = lake.member(1).among(4).with_lock_budget(4 * A_WRITE);
     let only = || match lake.sessions()[..] {
         [one] => Some(one),
         _ => None,
@@ -743,4 +744,65 @@ fn the_listings_counts_past_the_share_wait_for_room_too() {
     member.refuses(|| store.quality_counts().map(drop));
     let _beside = member.widened(&lake);
     assert_eq!(store.quality_counts().unwrap().len(), 3);
+}
+
+/// One dataset past the whole budget alone is refused for good, with what it
+/// asked and the server's setting that says so, before a row is handed on or
+/// a transaction begun: beside another it is refused as it is alone. The
+/// member's own reads of it go.
+#[test]
+fn a_dataset_past_the_budget_alone_is_refused_too_wide_before_anything_is_sent() {
+    let lake = Lake::of(2);
+    let [narrow, wide] = &lake.datasets[..] else {
+        panic!("two")
+    };
+    lake.made(wide, MONTHS..5 * MONTHS);
+    let store = lake.member(1).with_lock_budget(4 * A_READ);
+    let mut both = latest_query(narrow, "INS-1", true);
+    both.datasets.push(wide.clone());
+    for query in [latest_query(wide, "INS-1", true), both.clone()] {
+        let mut handed = 0;
+        let refused = store.read_each(&query, &mut |_| {
+            handed += 1;
+            Ok(())
+        });
+        let said = refused.unwrap_err().to_string();
+        let (reason, _) = meridian_bus::read_refusal(&said).expect("a reason");
+        assert_eq!(
+            reason,
+            meridian_pb::v1::RefusalReason::TooWide as i32,
+            "{said}"
+        );
+        let facts = meridian_bus::refusal_facts(&said).and_then(|facts| facts.kind);
+        let Some(meridian_pb::v1::refusal_facts::Kind::TooWide(facts)) = facts else {
+            panic!("{said}")
+        };
+        assert_eq!((facts.asked, facts.budget), (5 * A_READ, 4 * A_READ));
+        assert_eq!(facts.rule, "max_locks_per_transaction");
+        assert_eq!((handed, store.locks_in_flight().1), (0, 0));
+    }
+    assert!(store.listing(&both.datasets, &both.subjects, 0).is_err());
+    assert_eq!(read(&store, narrow).unwrap(), ["m0"]);
+    store.dated_range(wide).expect("a member's own read");
+    let named = store.row_version(wide, "m0", 1).expect("an act's look");
+    assert_eq!(named.len(), 1);
+
+    // A server with nothing to share out holds nothing back.
+    let store = store.with_lock_budget(0);
+    assert_eq!(store.read(&both).unwrap().len(), 2);
+}
+
+/// One that grew past the budget since it was counted is asked again, and is
+/// told so then.
+#[test]
+fn a_read_that_grew_past_the_budget_is_refused_and_then_too_wide() {
+    let lake = Lake::of(1);
+    let dataset = &lake.datasets[0];
+    let store = lake.member(1).with_lock_budget(4 * A_READ);
+    assert_eq!(read(&store, dataset).unwrap(), ["m0"]);
+    lake.made(dataset, MONTHS..5 * MONTHS);
+    let said = read(&store, dataset).unwrap_err().to_string();
+    assert!(said.contains(meridian_bus::OUT_OF_LOCKS), "{said}");
+    let said = read(&store, dataset).unwrap_err().to_string();
+    assert!(meridian_bus::refusal_facts(&said).is_some(), "{said}");
 }

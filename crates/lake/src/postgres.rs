@@ -2345,6 +2345,7 @@ fn again(failed: &StoreError) -> StoreError {
     match failed {
         StoreError::Fenced(fenced) => StoreError::Fenced(*fenced),
         StoreError::PositionMoved(words) => StoreError::PositionMoved(words.clone()),
+        StoreError::TooWide(words) => StoreError::TooWide(words.clone()),
         StoreError::SchemaAhead(words) => StoreError::SchemaAhead(words.clone()),
         StoreError::Unavailable(words) => StoreError::Unavailable(words.clone()),
         StoreError::Unserved(words) => StoreError::Unserved(words.clone()),
@@ -5429,7 +5430,7 @@ impl Store for PostgresStore {
 
     fn dated_range(&self, dataset: &str) -> Result<Option<(String, String)>> {
         let datasets = [dataset.to_string()];
-        let (mut place, mut conn) = self.conn_to_read(&datasets)?;
+        let (mut place, mut conn) = self.conn_to_read_its_own(dataset)?;
         let partitions = self.served_partitions(&mut *conn, &datasets, &mut place)?;
         let row = conn
             .query_one(
@@ -5608,7 +5609,7 @@ impl Store for PostgresStore {
         most: usize,
     ) -> Result<Vec<Observation>> {
         let datasets = [dataset.to_string()];
-        let (mut place, mut conn) = self.conn_to_read(&datasets)?;
+        let (mut place, mut conn) = self.conn_to_read_its_own(dataset)?;
         let mut tx = conn
             .build_transaction()
             .isolation_level(IsolationLevel::RepeatableRead)
@@ -5814,7 +5815,7 @@ impl Store for PostgresStore {
 
     fn row_version(&self, dataset: &str, row_key: &str, version: u64) -> Result<Vec<Observation>> {
         let datasets = [dataset.to_string()];
-        let (mut place, mut conn) = self.conn_to_read(&datasets)?;
+        let (mut place, mut conn) = self.conn_to_read_its_own(dataset)?;
         let mut tx = read_only(&mut conn)?;
         let partitions = self.served_partitions(&mut tx, &datasets, &mut place)?;
         let rows = tx
@@ -5947,8 +5948,8 @@ impl Store for PostgresStore {
                 self.conn().map_err(failed)?,
             )
         } else {
-            let dataset = crate::range::dataset_of(partition).to_string();
-            self.conn_to_read(&[dataset]).map_err(failed)?
+            let dataset = crate::range::dataset_of(partition);
+            self.conn_to_read_its_own(dataset).map_err(failed)?
         };
         let mut tx = conn
             .build_transaction()

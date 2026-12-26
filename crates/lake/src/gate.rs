@@ -24,8 +24,13 @@
 //! see each other's gates. It keeps its turn as it asks and waits, holding
 //! nothing, so a write asked meanwhile goes ahead of it.
 //!
-//! KNOWN GAP: one that needs more than the whole budget goes alone without
-//! that look, since no room can come, and is said once.
+//! One dataset's read past the whole budget is refused before anything of it
+//! is sent (`room.rs`): no wait makes it room.
+//!
+//! KNOWN GAP: any other that needs more than the whole budget goes alone
+//! without that look, and is said once: a write, the counts of every month,
+//! a member's own read (its change log, a calendar's re-check), an
+//! assessment's look at its row, and a read of several datasets.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -197,6 +202,12 @@ impl Gate {
                  (database.brought.maxLocksPerTransaction where the chart brings the database)"
             );
         }
+    }
+
+    /// What its server's lock table lets every member's wide statements
+    /// take, where anything is held back.
+    pub(crate) fn budget(&self) -> Option<u64> {
+        self.counts().limits().map(|(budget, _)| budget)
     }
 
     /// The member's share, where it holds anything back.
@@ -415,9 +426,11 @@ impl Place {
     /// Whether its transaction may take `locks` in all: the more of them
     /// taken now where there is room, and never waited for, as it is begun.
     /// Past the member's share, where it is alone and `held` leaves it room
-    /// on the server, asked once.
+    /// on the server, asked once. A read that grew past the whole budget may
+    /// not: asked again, it is told so before it begins.
     pub(crate) fn grows_to<E>(
         &mut self,
+        asks: Asks,
         locks: u64,
         held: impl FnOnce() -> Result<u64, E>,
     ) -> Result<bool, E> {
@@ -432,6 +445,9 @@ impl Place {
             return Ok(false);
         }
         if locks > budget {
+            if asks == Asks::Read {
+                return Ok(false);
+            }
             counts.says_too_wide(locks, budget);
         }
         // Its own from here on, so that none comes beside it as it asks: a
@@ -632,19 +648,23 @@ mod tests {
     fn one_past_the_budget_asks_nothing() {
         let (gate, _) = beside(0);
         let asks = || -> Result<u64, &str> { panic!("asked") };
-        let mut place = gate.enter(Asks::Read, 401, soon(), asks).unwrap();
-        assert!(place.grows_to(500, asks).unwrap());
+        let mut place = gate.enter(Asks::Write, 401, soon(), asks).unwrap();
+        assert!(place.grows_to(Asks::Write, 500, asks).unwrap());
     }
 
     #[test]
     fn a_place_that_grows_past_the_share_asks_once_and_never_waits() {
         let (gate, _) = beside(0);
         let mut place = gate.enter(Asks::Read, 50, soon(), nobody).unwrap();
-        assert!(place.grows_to(200, || Ok::<_, &str>(200)).unwrap());
+        assert!(place
+            .grows_to(Asks::Read, 200, || Ok::<_, &str>(200))
+            .unwrap());
         assert!(place.wide().load(Ordering::Relaxed));
         drop(place);
         let mut place = gate.enter(Asks::Read, 50, soon(), nobody).unwrap();
-        assert!(!place.grows_to(200, || Ok::<_, &str>(201)).unwrap());
+        assert!(!place
+            .grows_to(Asks::Read, 200, || Ok::<_, &str>(201))
+            .unwrap());
         assert!(!place.wide().load(Ordering::Relaxed), "nothing was read");
         drop(place);
         assert_eq!(gate.in_flight(), (0, 0));
@@ -681,13 +701,20 @@ mod tests {
     fn a_place_grows_where_there_is_room_and_never_waits() {
         let gate = gate(100);
         let mut place = gate.enter(Asks::Read, 40, soon(), nobody).unwrap();
-        assert!(place.grows_to(60, nobody).unwrap());
-        assert!(place.grows_to(10, nobody).unwrap(), "less is no more");
+        assert!(place.grows_to(Asks::Read, 60, nobody).unwrap());
+        assert!(
+            place.grows_to(Asks::Read, 10, nobody).unwrap(),
+            "less is no more"
+        );
         let beside = gate.enter(Asks::Read, 40, soon(), nobody).unwrap();
-        assert!(!place.grows_to(61, nobody).unwrap());
+        assert!(!place.grows_to(Asks::Read, 61, nobody).unwrap());
         assert_eq!(gate.in_flight(), (100, 0));
         drop(beside);
-        assert!(place.grows_to(500, nobody).unwrap(), "alone");
+        assert!(
+            !place.grows_to(Asks::Read, 500, nobody).unwrap(),
+            "past it all"
+        );
+        assert!(place.grows_to(Asks::Write, 500, nobody).unwrap(), "alone");
         drop(place);
         assert_eq!(gate.in_flight(), (0, 0));
     }

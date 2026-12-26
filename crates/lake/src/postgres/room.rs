@@ -256,15 +256,34 @@ impl PostgresStore {
     }
 
     /// A session to read every month of `datasets`' ranges on, and its place
-    /// among its member's: the session goes back first.
+    /// among its member's. One of them past the budget alone is refused
+    /// before the read's session is taken.
     pub(super) fn conn_to_read(&self, datasets: &[String]) -> Result<(Place, Connection)> {
+        self.conn_for(datasets, too_wide)
+    }
+
+    /// [`Self::conn_to_read`] for the member's own work and an act's look at
+    /// the row it names: past the budget it goes alone, as a write does.
+    pub(super) fn conn_to_read_its_own(&self, dataset: &str) -> Result<(Place, Connection)> {
+        self.conn_for(&[dataset.to_string()], |_, _, _| Ok(()))
+    }
+
+    /// `holds` is asked of each dataset, with its locks and the budget.
+    fn conn_for(
+        &self,
+        datasets: &[String],
+        holds: impl Fn(&str, u64, u64) -> Result<()>,
+    ) -> Result<(Place, Connection)> {
         let end = self.given_up_at();
-        let mut months = 0;
-        if self.joined.gate().share().is_some() {
-            let known = self.months_known(datasets, end)?;
-            months = known.values().flat_map(BTreeMap::values).sum();
+        let mut locks = 0;
+        if let Some(budget) = self.joined.gate().budget() {
+            for (dataset, months) in self.months_known(datasets, end)? {
+                let its = months.values().sum::<u64>() * A_MONTH_READ;
+                holds(&dataset, its, budget)?;
+                locks += its;
+            }
         }
-        let place = self.room(Asks::Read, months * A_MONTH_READ, end)?;
+        let place = self.room(Asks::Read, locks, end)?;
         self.conn_at(place, end)
     }
 
@@ -318,7 +337,7 @@ impl PostgresStore {
     ) -> Result<()> {
         self.know(datasets, found);
         let locks = found.values().sum::<u64>() * A_MONTH_READ;
-        match place.grows_to(locks, || held_by_others(client))? {
+        match place.grows_to(Asks::Read, locks, || held_by_others(client))? {
             true => Ok(()),
             false => Err(no_room(Asks::Read, &grown(locks))),
         }
@@ -392,7 +411,10 @@ impl PostgresStore {
             false => known.values().sum(),
         };
         room.locks += months * A_MONTH_WRITTEN;
-        match room.place.grows_to(room.locks, || held_by_others(tx))? {
+        match room
+            .place
+            .grows_to(Asks::Write, room.locks, || held_by_others(tx))?
+        {
             true => Ok(()),
             false => Err(no_room(Asks::Write, &grown(room.locks))),
         }
@@ -417,6 +439,31 @@ impl PostgresStore {
         });
         Ok(fit.unwrap_or(datasets.len()).max(1))
     }
+}
+
+/// Refused for good where `dataset`'s own read passes the budget: the same
+/// read asked again is refused again until the server's setting is raised.
+fn too_wide(dataset: &str, asked: u64, budget: u64) -> Result<()> {
+    use meridian_pb::v1::{refusal_facts::Kind, RefusalFacts, RefusalReason, TooWideFacts};
+    if asked <= budget {
+        return Ok(());
+    }
+    let facts = TooWideFacts {
+        asked,
+        budget,
+        rule: "max_locks_per_transaction".into(),
+    };
+    Err(StoreError::TooWide(meridian_bus::refusal_with_facts(
+        RefusalReason::TooWide as i32,
+        &RefusalFacts {
+            kind: Some(Kind::TooWide(facts)),
+        },
+        format!(
+            "dataset {dataset}: a read of its whole history may take {asked} locks, and the \
+             database's lock table has room for {budget}: raise max_locks_per_transaction \
+             (database.brought.maxLocksPerTransaction where the chart brings the database)"
+        ),
+    )))
 }
 
 fn grown(locks: u64) -> String {
