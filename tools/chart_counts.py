@@ -5,7 +5,8 @@ as values through a scratch chart whose one template calls it, since `helm
 template` reads no cluster. What the chart reads in a cluster is held by the
 cluster's failover run. A database added to a book that still runs one
 partition is refused the same way: `databaseNotAddedOnOnePartition`, handed
-the Deployment and the pods as a lookup would answer them.
+the Deployment and the pods as a lookup would answer them; and several
+databases asked with one partition, `databasesNeedPartitions`.
 
     python3 tools/chart_counts.py <scratch directory> <helm template command...>
 """
@@ -77,6 +78,16 @@ ADDED = [
     ("no database is added", 1, 1, book(1), [pod(1)], None),
     ("two databases already", 2, 2, book(1), [pod(1)], None),
 ]
+# The book's databases and partitions asked, at any render, and what the
+# refusal names; None where it is taken.
+TOGETHER = [
+    (2, 1, "bor.databases is 2 and bor.partitions 1"),
+    (3, 1, "bor.databases is 3 and bor.partitions 1"),
+    (2, 2, None),
+    (2, 8, None),
+    (1, 1, None),
+    (1, 4, None),
+]
 
 
 def render(template, scratch, helper, values):
@@ -105,6 +116,19 @@ def database_added(template, scratch):
     return failed
 
 
+def databases_need_partitions(template, scratch):
+    failed = 0
+    for databases, partitions, says in TOGETHER:
+        done = render(template, scratch, "databasesNeedPartitions",
+                      ["--set", f"databases={databases},partitions={partitions}"])
+        if not right(done, says):
+            failed += 1
+            print(f"chart-check FAILED: a book asked for {databases} databases and {partitions} partitions: "
+                  f"{'taken' if says is None else 'refused'} was expected, and Helm answered {done.returncode}: "
+                  f"{(done.stderr or done.stdout).strip()}", file=sys.stderr)
+    return failed
+
+
 def main():
     scratch, template = pathlib.Path(sys.argv[1]), sys.argv[2:]
     (scratch / "templates").mkdir(parents=True, exist_ok=True)
@@ -126,6 +150,7 @@ def main():
             print(f"chart-check FAILED: {what}: {'taken' if says is None else 'refused'} was expected, and Helm "
                   f"answered {done.returncode}: {(done.stderr or done.stdout).strip()}", file=sys.stderr)
     failed += database_added(template, scratch)
+    failed += databases_need_partitions(template, scratch)
     return 1 if failed else 0
 
 

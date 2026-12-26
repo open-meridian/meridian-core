@@ -4185,7 +4185,7 @@ chart-check:
 	[ "$$(echo "$$two" | awk '/^# Source: /{job = ($$0 ~ /templates\/migrate-job\.yaml$$/)} !job' \
 		| grep -A1 'name: MERIDIAN_WRITER_GROUPS$$' | grep -c 'value: "2"')" = 4 ] \
 		|| { echo "chart-check FAILED: each writer group's member of the lake and the book is not told the count, 2 (MERIDIAN_WRITER_GROUPS)" >&2; exit 1; }; \
-	migrate="$$($(HELM_TEMPLATE) check deploy/chart $$base --set lake.writerGroups=2 --set lake.databases=2 --set bor.writerGroups=2 --set bor.databases=2 --show-only templates/migrate-job.yaml 2>/dev/null)" \
+	migrate="$$($(HELM_TEMPLATE) check deploy/chart $$base --set lake.writerGroups=2 --set lake.databases=2 --set bor.partitions=2 --set bor.writerGroups=2 --set bor.databases=2 --show-only templates/migrate-job.yaml 2>/dev/null)" \
 		|| { echo "chart-check FAILED: the migrate Job did not render at two writer groups and two databases for the lake and the book" >&2; exit 1; }; \
 	for container in bor lake bor-database-1 lake-database-1; do \
 		echo "$$migrate" | awk -v c="$$container" '/^        - name: /{mine = ($$3 == c)} mine && /name: MERIDIAN_WRITER_GROUPS$$/{getline; if ($$0 ~ /value: "2"$$/) told = 1} END{exit !told}' \
@@ -4252,7 +4252,7 @@ chart-check:
 	one="$$($(HELM_TEMPLATE) check deploy/chart $$base 2>/dev/null)"; \
 	echo "$$one" | grep -Eq "database-[1-9][0-9]*$$|_DATABASES$$|DATABASE_URL_[0-9]" \
 		&& { echo "chart-check FAILED: one database, the default, renders a database past the first or its environment (step 3d: nothing changes)" >&2; exit 1; }; \
-	two="$$($(HELM_TEMPLATE) check deploy/chart $$base --set lake.writerGroups=2 --set lake.databases=2 --set bor.writerGroups=2 --set bor.databases=2 2>/dev/null)" \
+	two="$$($(HELM_TEMPLATE) check deploy/chart $$base --set lake.writerGroups=2 --set lake.databases=2 --set bor.partitions=2 --set bor.writerGroups=2 --set bor.databases=2 2>/dev/null)" \
 		|| { echo "chart-check FAILED: the chart did not render two databases for the lake and the book" >&2; exit 1; }; \
 	for store in lake bor; do \
 		name="check-meridian-runtime-$$store-database-1"; \
@@ -4286,7 +4286,7 @@ chart-check:
 		|| { echo "chart-check FAILED: a database somebody else runs is not read from the Secret lake.database.groupSecrets names, or one is brought" >&2; exit 1; }; \
 	$(HELM_TEMPLATE) check deploy/chart $$base --set lake.databases=2 >/dev/null 2>&1 \
 		&& { echo "chart-check FAILED: lake.databases=2 rendered with one writer group; at most one database for each" >&2; exit 1; }; \
-	$(HELM_TEMPLATE) check deploy/chart $$base --set database.brought.enabled=false --set database.existingSecret=d --set bor.writerGroups=2 --set bor.databases=2 >/dev/null 2>&1 \
+	$(HELM_TEMPLATE) check deploy/chart $$base --set database.brought.enabled=false --set database.existingSecret=d --set bor.partitions=2 --set bor.writerGroups=2 --set bor.databases=2 >/dev/null 2>&1 \
 		&& { echo "chart-check FAILED: bor.databases=2 rendered on a database somebody else runs with no group Secret named" >&2; exit 1; }; \
 	$(HELM_TEMPLATE) check deploy/chart $$base --set bor.databases=0 >/dev/null 2>&1 \
 		&& { echo "chart-check FAILED: bor.databases=0 rendered; one database at least" >&2; exit 1; }; true

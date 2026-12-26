@@ -722,7 +722,7 @@ database places it by its key, and the account has two books. Takes a dict:
 running and asked, the book's databases; instance, deployment and pods
 (bookOnOnePartition).
 */}}
-{{- /* INTERIM(v32): a book leaving one partition while a database is added can open one account in two partitions where the chart's refusal read no cluster, or the old writer's node was frozen; ended by PR 2's shape change (rows part 7) */}}
+{{- /* INTERIM(v32): a book leaving one partition while a database is added can open one account in two partitions where the chart's refusal read no cluster, or the old writer's node was frozen, and several databases on one partition are refused at every render, since raising the partitions there later could do the same; both ended by PR 2's shape change (rows part 7) */}}
 {{- define "meridian-runtime.databaseNotAddedOnOnePartition" -}}
 {{- if gt (int .asked) (int .running) -}}
 {{- with (include "meridian-runtime.bookOnOnePartition" . | fromJsonArray) -}}
@@ -732,13 +732,27 @@ running and asked, the book's databases; instance, deployment and pods
 {{- end -}}
 
 {{/*
-databaseNotAddedOnOnePartition of what the book runs now and what this
-render asks, its pods listed only where a database is added. Read with the
-login that installs, as every lookup here. Takes the chart's top.
+Refuses several databases for a book of one partition, at every render, an
+install's too: the databases past the first would hold nothing, and raising
+the partitions there later could open one account in two. Takes a dict:
+databases, partitions.
+*/}}
+{{- define "meridian-runtime.databasesNeedPartitions" -}}
+{{- if and (gt (int .databases) 1) (eq (int .partitions) 1) -}}
+{{- fail (printf "bor.databases is %d and bor.partitions 1: with one partition, a second database would hold nothing, and raising the partitions later could open one account in two. Set bor.partitions to 2 or more; on a book that runs one partition, raise it first with bor.databases at 1, wait for that roll to end, then add the database. Nothing was changed." (int .databases)) -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+databasesNeedPartitions of what this render asks, and
+databaseNotAddedOnOnePartition of that and what the book runs now, its pods
+listed only where a database is added. Read with the login that installs, as
+every lookup here. Takes the chart's top.
 */}}
 {{- define "meridian-runtime.bookDatabaseNotAddedEarly" -}}
 {{- $running := (include "meridian-runtime.runningCounts" (dict "top" . "component" "bor") | fromJson).databases | int -}}
 {{- $asked := int (include "meridian-runtime.storeDatabases" (dict "top" . "component" "bor" "values" .Values.bor)) -}}
+{{- include "meridian-runtime.databasesNeedPartitions" (dict "databases" $asked "partitions" (include "meridian-runtime.borPartitions" .)) -}}
 {{- if gt $asked $running -}}
 {{- $deployment := lookup "apps/v1" "Deployment" .Release.Namespace (printf "%s-bor" (include "meridian-runtime.fullname" .)) -}}
 {{- $pods := lookup "v1" "Pod" .Release.Namespace "" -}}
