@@ -26,7 +26,7 @@ pub const INTERNAL_RECORD: &str = "platform.lake.internal.record";
 
 /// The target writer group's number on a hand-off (approved 2026-11-12),
 /// beside `Meridian-Timeout-Ms`.
-/// INTERIM(v32): removed by contract 31's row 24; v32 item 3 deletes the hand-off.
+/// INTERIM(v32): removed by contract 31's row 24; v32's A2 deletes the hand-off, the lake's of a write of rows.
 pub const WRITER_GROUP_HEADER: &str = "Meridian-Writer-Group";
 
 thread_local! {

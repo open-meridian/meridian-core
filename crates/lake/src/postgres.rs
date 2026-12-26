@@ -841,6 +841,7 @@ impl PostgresStore {
         if group == self.groups.mine() {
             return Ok(());
         }
+        // INTERIM(v32): the lake's hand-on of a write of rows is marked here for the bus to pass, until A2 (v32.2) has each write's asker address its owners.
         meridian_bus::owners::hand_to(group);
         Err(StoreError::NotOwned {
             partition: partition.to_string(),

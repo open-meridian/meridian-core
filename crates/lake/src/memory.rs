@@ -502,6 +502,7 @@ impl Store for MemoryStore {
             if said.as_ref().is_some_and(|(moved, ..)| moved == dataset) {
                 let (partition, group, marked) = said.take().unwrap();
                 if marked {
+                    // INTERIM(v32): a write of rows is marked to be handed on, as the lake's Postgres store marks one, until A2 (v32.2).
                     meridian_bus::owners::hand_to(group);
                 }
                 return Err(StoreError::NotOwned { partition, group });

@@ -732,6 +732,7 @@ impl Bus {
         &self.reads
     }
 
+    // INTERIM(v32): the lake's hand-on of a write of rows: the topic, the pre-route, the pass, and a stopped or fenced writer's, until A2 (v32.2) has each write's asker address its owners; a store's drain of its owner values takes their place.
     /// Hand each write this member's writer group `group` does not own to
     /// its owner (step 3d; the resilience spec's section 6.7): every topic
     /// `writes` says is a write is answered as ever, but where its store

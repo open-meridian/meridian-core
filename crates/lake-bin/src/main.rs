@@ -745,6 +745,7 @@ fn run() -> Result<(), String> {
         // none of the lake's own work. Before the lake's handlers.
         if groups.several() {
             hot.for_group(groups);
+            // INTERIM(v32): the lake's hand-on of a write of rows, and the pre-route before it, are set up here, until A2 (v32.2) has each write's asker address its owners.
             bus.hand_writes_on(groups.mine(), meridian_lake::service::is_record_write);
             // Its owner decided from the request first (the ownership
             // pre-check decided 2026-11-13): a write wholly another group's

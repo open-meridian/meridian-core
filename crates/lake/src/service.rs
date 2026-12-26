@@ -2401,7 +2401,7 @@ impl Lake {
                     // Past the hold, and handed to nobody: OVERLOADED with a
                     // retry-after, as every write whose rows are not all
                     // accounted for (ruled 2026-11-15), so it is sent again.
-                    // INTERIM(v32): removed by contract 31's row 24; v32 item 3 deletes the hand-off.
+                    // INTERIM(v32): removed by contract 31's row 24; v32's A2 deletes the hand-off.
                     Err(failed @ crate::store::StoreError::NotOwned { .. }) => {
                         return Err(meridian_bus::refusal_retrying(
                             meridian_pb::v1::RefusalReason::Overloaded as i32,
@@ -2445,7 +2445,7 @@ impl Lake {
                 datasets = ?said.datasets,
                 "a write is refused: its answer does not account for every row it sent"
             );
-            // INTERIM(v32): removed by contract 31's row 24 where a part handed to another group came back short; v32 item 3 deletes the hand-off.
+            // INTERIM(v32): removed by contract 31's row 24 where a part handed to another group came back short; v32's A2 deletes the hand-off.
             // With no hand-off (one group, or nothing handed) the short count
             // is the scale-out spec's 6.7, "an answer accounts for every row",
             // not row 24's.
@@ -2621,7 +2621,7 @@ impl Lake {
             // Past the hold: OVERLOADED with a retry-after, as every
             // write whose rows are not all accounted for (ruled
             // 2026-11-15), so its plugin sends it again.
-            // INTERIM(v32): removed by contract 31's row 24; v32 item 3 deletes the hand-off.
+            // INTERIM(v32): removed by contract 31's row 24; v32's A2 deletes the hand-off.
             if taken < handed_rows {
                 return Err(meridian_bus::refusal_retrying(
                     meridian_pb::v1::RefusalReason::Overloaded as i32,

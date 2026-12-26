@@ -616,6 +616,7 @@ impl Backend for NatsBackend {
         self.ask(topic, envelope, timeout, None, owner)
     }
 
+    // INTERIM(v32): the lake's hand-on of a write of rows says its writer group in a header, until A2 (v32.2) has each write's asker address its owners.
     /// The same, addressed to writer group `group` (step 3d, approved
     /// 2026-11-12): [`crate::owners::WRITER_GROUP_HEADER`] beside the
     /// timeout, so every other group's member leaves it unanswered.

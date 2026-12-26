@@ -1,0 +1,89 @@
+"""The hand-on stays out (M5 section 9; its test T5): no member of a store
+passes a request on to its owner. It answers "not the owner", and the asker
+asks there. What passed one on may not come back into shipped code. What the
+lake's write of rows still uses is held to the files that hold it today, each
+with an `INTERIM(vNN)` marker saying what ends it, and a file that no longer
+holds a name leaves its row here.
+
+A name another thing also has is matched by its call or its path: the group
+commits' and the sidecar's own `hand_on` are not the bus's. `crates/sim` ships
+nothing and models designs not taken, so it is not read. Neither is the grants
+table, generated from the contract: a retired topic's row leaves it with the
+contract's."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import NamedTuple
+
+from .common import MARKER, text_of
+from .rust import shipped_files
+
+NOT_READ = ("crates/sim/", "crates/grants/src/broker_tables.rs")
+BUS, LAKE = "crates/bus/src/", "crates/lake/src/"
+
+
+class Name(NamedTuple):
+    """A name or a group of them, the files that may hold it, and the words
+    a marker in each says it ends by."""
+    said: str
+    found: re.Pattern
+    held: tuple[str, ...] = ()
+    ends: str = ""
+    under: str = "crates/"
+
+
+NAMES = (
+    Name("the bus's `hand_on`", re.compile(r"\bbus(?:\(\))?\s*(?:\.|::)\s*hand_on\b", re.I)),
+    Name("the bus's `hand_on`", re.compile(r"\bfn\s+hand_on\b"), under=BUS),
+    Name("`named_by_the_record`", re.compile(r"\bnamed_by_the_record\b")),
+    Name("a mover's open handed on", re.compile(r"\b(?:opens_handed_on|handing_opens|serve_opens)\b")),
+    Name("the lake's `read-from-writer` topic", re.compile(r"\bread-from-writer\b"),
+         (BUS + "routing.rs",), "contract 32.1"),
+    Name("a store's hand-on mark (`owners::hand_to`, `hand_to_named`, `answered_here`, `handed`)",
+         re.compile(r"\bhand_to(?:_named)?\b|\bNOT_THIS_GROUPS\b"
+                    r"|\bowners::(?:\{[^}]*\b)?(?:answered_here|handed)\b"),
+         (BUS + "owners.rs", BUS + "router.rs", LAKE + "memory.rs", LAKE + "postgres.rs",
+          LAKE + "postgres/placing.rs", LAKE + "service.rs"), "A2"),
+    Name("the writer group's header (`request_to_group`, `serve_group`)",
+         re.compile(r"\bWRITER_GROUP_HEADER\b|\bMeridian-Writer-Group\b|\brequest_to_group\b|\bserve_group\b"),
+         (BUS + "owners.rs", BUS + "backend.rs", BUS + "nats.rs", BUS + "router.rs"), "A2"),
+    Name("the pre-route and the pass (`hand_writes_on`, `route_writes_by`, `hand_to_owner`)",
+         re.compile(r"\bhand_writes_on\b|\broute_writes_by\b|\bhand_to_owner\b|\bhand_unless_refusing\b"),
+         (BUS + "router.rs", "crates/lake-bin/src/main.rs", LAKE + "service.rs"), "A2"),
+    Name("a stopped writer's hand-on (`stop_writing_here`, `refuse_from_here`, `refused_once_fenced`)",
+         re.compile(r"\bstop_writing_here\b|\brefuse_from_here\b|\brefused_once_fenced\b|\bNO_LONGER_WRITES\b"),
+         (BUS + "router.rs", BUS + "router/asking.rs", "crates/member/src/member/stopping.rs"), "A2"),
+    Name("the lake's `platform.lake.internal.record` topic",
+         re.compile(r"\bINTERNAL_RECORD\b|\bplatform\.lake\.internal\.record\b"),
+         (BUS + "owners.rs", BUS + "router.rs", BUS + "sender.rs", LAKE + "service.rs"), "A2"),
+)
+
+
+def ends_said(text: str, ends: str) -> bool:
+    """Whether a marker of the file speaks of a hand-on, and of what ends it."""
+    reasons = [m.group(2) or "" for m in MARKER.finditer(text)]
+    return any(re.search(rf"\b{re.escape(ends)}\b", said) and "hand" in said for said in reasons)
+
+
+def check_hand_on(root: Path, names: tuple[Name, ...] = NAMES) -> list[str]:
+    failures, unmarked = [], {}
+    files = {path: code for path, code in shipped_files(root, ["crates"]).items()
+             if not path.startswith(NOT_READ)}
+    for name in names:
+        for path, code in sorted(files.items()):
+            at = name.found.search(code) if path.startswith(name.under) else None
+            if at and path not in name.held:
+                line = code.count("\n", 0, at.start()) + 1
+                failures.append(f"hand-on: {path}:{line}: {name.said}: no member hands a request on; it answers "
+                                "\"not the owner\", and the asker asks there (M5 5.3)")
+            elif at and not ends_said(text_of(root, path) or "", name.ends):
+                unmarked[(path, name.ends)] = name.said
+        for path in name.held:
+            if path not in files or not name.found.search(files[path]):
+                failures.append(f"hand-on: {path} no longer holds {name.said}: take it out of its row in "
+                                "tools/structure/hand_on.py")
+    for (path, ends), said in sorted(unmarked.items()):
+        failures.append(f"hand-on: {path} holds {said}, with no `INTERIM(vNN): <the hand-on, until {ends}>` in it")
+    return failures

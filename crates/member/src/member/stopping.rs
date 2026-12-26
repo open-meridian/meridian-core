@@ -105,6 +105,7 @@ impl Drain {
 /// answered "ask again" as a refused one is (review-c5n5 F1).
 pub(super) fn stop_fenced(bus: &Bus, stop_committing: impl FnOnce()) {
     bus.leave_owners();
+    // INTERIM(v32): refused here, and its writes of rows handed on where no lease fences it (`Holding::stop_writing`), until A2 (v32.2) leaves the drain alone.
     bus.refuse_from_here();
     stop_committing();
 }

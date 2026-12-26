@@ -87,6 +87,7 @@ pub fn is_sender(segment: &str) -> bool {
 /// ([`crate::owners::INTERNAL_RECORD`], until A2), a booking's child entries
 /// (`command`, which nothing sends in v32), and the readers' row, which
 /// nothing sends or serves and contract 32.1 takes away with its grant.
+// INTERIM(v32): the row of the reads a lake reader handed on, `read-from-writer`, is listed though nothing sends or serves it, until contract 32.1 takes it away with its grant.
 const INTERNAL_REQUESTS: [&str; 5] = [
     "read-changes",
     "raise-shard",

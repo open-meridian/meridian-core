@@ -19,6 +19,7 @@ by hand. Standard library only.
     python3 tools/code_structure.py queue-branch <queue ref>
     python3 tools/code_structure.py quarantine
     python3 tools/code_structure.py write-paths
+    python3 tools/code_structure.py hand-on
     python3 tools/code_structure.py --self-test
 
 Each reads its settings from tools/code-structure.toml:
@@ -135,6 +136,10 @@ S11 In a module write_paths lists, a non-blocking send or acquire in shipped
     write_path_exceptions entry whose `why` is an INTERIM(vNN): reason. A
     module leaves write_paths, and an exception is added or changed, only
     with a `Baseline-Change:` line naming it.
+T5  No member of a store hands a request on (M5 section 9): the names that
+    did are absent from shipped code, and those the lake's write of rows
+    still uses are in the files structure/hand_on.py lists alone, each with
+    an INTERIM(vNN): reason saying what ends it.
     Baselines and allowlists change only in a commit with a
     `Baseline-Change:` trailer saying why, and a ratchet's baseline only goes
     down.
@@ -152,6 +157,7 @@ from structure.baselines import check_baselines
 from structure.conformance import check_conformance
 from structure.blocking import check_blocking
 from structure.failing_first import branch_of, check_failing_first, queue_branch
+from structure.hand_on import check_hand_on
 from structure.interims import check_interims
 from structure.licences import check_licences
 from structure.pins import check_pins
@@ -222,6 +228,8 @@ def main(argv: list[str]) -> int:
         found = check_quarantine(root, cfg)
     elif command == "write-paths":
         found = check_write_paths(root, cfg)
+    elif command == "hand-on":
+        found = check_hand_on(root)
     elif command == "baselines":
         if "--base" not in argv:
             return 2

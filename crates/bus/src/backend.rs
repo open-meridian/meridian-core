@@ -1070,6 +1070,7 @@ pub trait Backend: Send + Sync {
         let _ = clock;
     }
 
+    // INTERIM(v32): the lake's hand-on of a write of rows asks one writer group by its header, and serves one, until A2 (v32.2) has each write's asker address its owners.
     /// Ask writer group `group` of whoever serves `topic` (step 3d; the
     /// resilience spec's section 6.7): a write handed to its partition's
     /// owner. Defaulted to an unaddressed ask: a backend with one member of

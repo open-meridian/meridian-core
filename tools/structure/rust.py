@@ -21,6 +21,8 @@ TEST_MODULE = re.compile(r"#\[cfg\(test\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]
 DECLARED_MODULE = re.compile(r"((?:#\[[^\]]*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?\bmod\s+(\w+)\s*;")
 PATH_ATTRIBUTE = re.compile(r'#\[path\s*=\s*"([^"]+)"\s*\]')
 LINE_COMMENT = re.compile(r"//[^\n]*")
+# What a brace is read past in, to find a module's end: comments and literals.
+BRACE = re.compile(r"""//[^\n]*|/\*.*?\*/|\bb?r(#*)".*?"\1|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])'|[{}]""", re.S)
 USE = re.compile(r"\b(?:pub(?:\([^)]*\))?\s+)?use\s+([^;]+);")
 PATH = re.compile(r"(?<![\w:.])(?:::\s*)?([A-Za-z_]\w*(?:\s*::\s*[A-Za-z_]\w*)*)")
 
@@ -45,17 +47,16 @@ def is_test_file(relative: pathlib.PurePosixPath) -> bool:
 def shipped(text: str) -> str:
     """The text with comments and every inline test module blanked, line
     numbers kept."""
+    said = text
     text = LINE_COMMENT.sub(lambda m: " " * len(m.group(0)), text)
     out = list(text)
     for match in TEST_MODULE.finditer(text):
-        depth = 1
-        at = match.end()
-        while at < len(text) and depth:
-            if text[at] == "{":
-                depth += 1
-            elif text[at] == "}":
-                depth -= 1
-            at += 1
+        depth, at = 1, len(text)
+        for brace in BRACE.finditer(said, match.end()):
+            depth += {"{": 1, "}": -1}.get(brace.group(0), 0)
+            if not depth:
+                at = brace.end()
+                break
         for i in range(match.start(), at):
             if out[i] != "\n":
                 out[i] = " "

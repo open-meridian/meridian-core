@@ -275,6 +275,7 @@ impl Bus {
         }
         let handler = self.held_to_read_after(topic, Arc::new(handler));
         let handler = self.routed(topic, handler);
+        // INTERIM(v32): a fenced writer refuses here what the lake's hand-on or `any` still brings it, until A2 (v32.2); its drain of its owner values takes this place.
         let handler = self.refused_once_fenced(topic, handler);
         self.handlers
             .write()
