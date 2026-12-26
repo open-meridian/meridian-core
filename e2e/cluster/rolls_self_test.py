@@ -67,9 +67,9 @@ def database(*made_again):
     return pods
 
 
-def pod(name, image=OURS, ready=True, going=False, restarts=0, ended=None, component=None):
-    component = component or name.split("-")[0]
-    last = {"lastState": {"terminated": {"exitCode": ended}}} if ended is not None else {}
+def pod(name, image=OURS, ready=True, going=False, restarts=0, ended=None, component=None, ran=()):
+    component = component or name.split("-")[0]  # `ran`: when the container that last ended started and finished
+    last = {"lastState": {"terminated": {"exitCode": ended, **dict(zip(("startedAt", "finishedAt"), ran))}}} if ended is not None else {}
     return {"metadata": {"name": name, "labels": {"meridian.dev/component": component},
                          **({"deletionTimestamp": "2026-12-23T00:00:00Z"} if going else {})},
             "spec": {"containers": [{"name": component, "image": image}]},
@@ -1224,11 +1224,11 @@ def the_second_upgrade_allows_a_moved_stores_published_copy_its_crash_loop_and_n
              f"46, which is {rolls.SCHEMA_AHEAD} (44)."]
 
     def again(said=ahead, name="conductor-old-x", before=3, after=4, ended=1, named=("conductor",), at_first=True,
-              image=THEIRS, twice=False, component=None, kept=()):
+              image=THEIRS, twice=False, component=None, kept=(), ran=("2026-12-25T07:10:40Z",) * 2):
         new = [pod("conductor-new-a", ready=False), pod("conductor-new-b", ready=False)]
-        was = [pod(name, image, ready=False, restarts=before, ended=1 if before else None, component=component)]
-        now = [pod(name, image, ready=False, restarts=after, ended=ended, component=component)]
-        more = [pod(name, image, ready=False, restarts=after + 1, ended=ended, component=component)]
+        was = [pod(name, image, ready=False, restarts=before, ended=1 if before else None, component=component, ran=ran)]
+        now = [pod(name, image, ready=False, restarts=after, ended=ended, component=component, ran=ran)]
+        more = [pod(name, image, ready=False, restarts=after + 1, ended=ended, component=component, ran=ran)]
         hold = {"bor": "bor-old-1", "conductor": ""}
         return driven([([pod("bor-old-1", THEIRS), *new, *(was if at_first else []), *upgraded(0)], hold),
                        ([pod("bor-old-1", THEIRS), *new, *now, *upgraded(3)], hold),
@@ -1266,29 +1266,46 @@ def the_second_upgrade_allows_a_moved_stores_published_copy_its_crash_loop_and_n
               "read" in what for what in restarted(s)), True,
           f"and the fault ends on the condition not shown ({s.failed()})")
     # The kubelet no longer has the ended container's words (5 of 7gjkm's 7
-    # restarts): shown then by what the watch read of that pod at the count
-    # before, and by nothing else.
+    # restarts): shown then by what the watch read of that pod within that
+    # container's times, as its status gives them, and by nothing else.
     s = again(said=[rolls.UNRETRIEVABLE + " for containerd://be16"], kept=ahead)
     holds(restarted(s) == [] and any("0 by its last words, 1 by words the watch read" in note for note in s.noted), True,
           f"its last words not retrievable, the watch's own of that container saying the schema: allowed ({s.failed()} {s.noted})")
     who = "conductor-old-x"
 
-    def shown(said, words, uid="u1", count=4):
+    def shown(said, words, uid="u1", ran=("2026-12-25T07:10:40Z", "2026-12-25T07:10:40Z")):
         roll = {"first": {"pods": {who: {"uid": "u1", "runs": {"conductor": (3, 1)}}}}, "words": {who: words}}
-        return rolls.ended_ahead(roll, {"who": who, "container": "conductor", "by": 1, "exit": 1, "count": count,
+        return rolls.ended_ahead(roll, {"who": who, "container": "conductor", "by": 1, "exit": 1, "ran": ran,
                                         "said": said}, {"component": "conductor", "uid": uid}, ["conductor"])[0]
-    gone, other = [rolls.UNRETRIEVABLE + " for containerd://be16"], ["ERROR the key could not be read"]
-    holds(shown(ahead, []) == "last" and shown(gone, [("u1", 3, [*other, *ahead, ""])]) == "kept", True,
-          "the two ways a published copy's end on the schema is shown")
-    for what, said, words in (("unretrievable and nothing kept", gone, []),
-                              ("kept words of an earlier count", gone, [("u1", 2, ahead)]),
-                              ("kept words of the count judged, not the one before", gone, [("u1", 4, ahead)]),
-                              ("kept words of another pod under its name", gone, [("u0", 3, ahead)]),
-                              ("kept words whose last say something else", gone, [("u1", 3, [*ahead, *other])]),
-                              ("last words read and saying something else, whatever is kept", other, [("u1", 3, ahead)]),
-                              ("no last words at all, whatever is kept", [], [("u1", 3, ahead)]),
-                              ("the sentence among other words", [*other, *gone], [("u1", 3, ahead)])):
-        holds(shown(said, words), False, f"planted: {what} is not shown")
+    gone, other = [rolls.UNRETRIEVABLE + " for containerd://be16"], "2026-12-25T07:10:40.5Z ERROR the key could not be read"
+
+    def at(second, line=ahead[0], container="conductor", uid="u1"):
+        return (uid, container, line.replace(line.split(" ")[0], f"2026-12-25T07:10:{second}Z"))
+    mine = [at("40.6")]
+    holds(shown(ahead, []) == "last" and shown(gone, mine) == "kept"
+          and shown(gone, [*mine, at("42.0", other), ("u1", "conductor", other[23:])]) == "kept"
+          and shown(gone, [at("41.99")]) == "kept" and shown(gone, [("u1", "conductor", gone[0] + mine[0][2])]) == "kept", True,
+          "the two ways a published copy's end on the schema is shown: the kept by the lines within its container's times, "
+          "to a second past the one it finished in, a line glued behind the kubelet's answer by its own time")
+    holds(shown(gone, [*mine, at("40.1", other)]) == "kept", True,
+          "a container ended at count 2, the one before it saying a line in the second it started in, read later: the "
+          "latest by its time decides, not the last read")
+    holds(shown(gone, [at("40.9", other), *mine]), False, "planted: the other line the later by its time, read first, is not shown")
+    for what, said, words, how in (("unretrievable and nothing kept", gone, [], {}),
+                                   ("the schema said by an earlier container only", gone, [at("20.9")], {}),
+                                   ("the schema said two seconds after the one it finished in", gone, [at("42.0")], {}),
+                                   ("the schema said by another container of the pod", gone, [at("40.6", container="proxy")], {}),
+                                   ("kept words of another pod under its name", gone, [at("40.6", uid="u0")], {}),
+                                   ("the judged pod another than the one at the first look", gone, mine, {"uid": "u2"}),
+                                   ("the ended container saying something else last", gone, [*mine, at("40.7", other)], {}),
+                                   ("no times in the pod's status", gone, mine, {"ran": [None, None]}),
+                                   ("no status of an ended container at all", gone, mine, {"ran": None}),
+                                   ("its start alone in the status", gone, mine, {"ran": ["2026-12-25T07:10:40Z", None]}),
+                                   ("a time in the status that is no time", gone, mine, {"ran": ("2026-12-25T07:10:40Z", "soon")}),
+                                   ("last words read and saying something else, whatever is kept", [other], mine, {}),
+                                   ("no last words at all, whatever is kept", [], mine, {}),
+                                   ("the sentence among other words", [other, *gone], mine, {})):
+        holds(shown(said, words, **how), False, f"planted: {what} is not shown")
 
 
 def a_standing_copys_wait_starts_at_its_last_stretch_not_ready_before_the_first_look(holds):

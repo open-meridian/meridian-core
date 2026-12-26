@@ -73,6 +73,7 @@ import subprocess
 import threading
 import time
 
+from ended_ahead import SCHEMA_AHEAD, UNRETRIEVABLE, ended_ahead  # noqa: F401 (rollout.py reads SCHEMA_AHEAD here)
 from rolls_published import Published
 
 DELETION_COST = "controller.kubernetes.io/pod-deletion-cost"
@@ -215,11 +216,6 @@ RECOVERS_WITHIN = MOVES_WITHIN + SETTLES_WITHIN + TURNS_WITHIN
 # refused for a lease duration, and a refused writer of its second
 # connection (crates/bus/src/nats/refused.rs; member/asked.rs, refused.rs).
 BROKER = "broker"
-# What the kubelet answers for a container's words before its restart once
-# it no longer has them (CI run 51541545223; PR CI 51739735267).
-UNRETRIEVABLE = "unable to retrieve container logs"
-# What a component says as it refuses a schema ahead of it.
-SCHEMA_AHEAD = "newer than this binary understands"
 BUS_REFUSED = ("the broker refused a subscription", "the broker refused a publish")
 CONNECTING_AGAIN = "making its connection again"
 # How many of a restarted container's last lines are read.
@@ -260,7 +256,10 @@ def seen(pod):
             "job": meta.get("labels", {}).get(JOB, ""), "done": status.get("phase") == "Succeeded",
             "runs": {c["name"]: (c.get("restartCount", 0),
                                  ((c.get("lastState") or {}).get("terminated") or {}).get("exitCode"))
-                     for c in statuses}}
+                     for c in statuses},
+            # When the container that last ended started and finished, as the status words them (ended_ahead.py).
+            "ended": {c["name"]: [((c.get("lastState") or {}).get("terminated") or {}).get(at) for at in ("startedAt", "finishedAt")]
+                      for c in statuses}}
 
 
 def look(pods, leases, at):
@@ -310,7 +309,8 @@ def changed(before, now):
             by = count - (was or {"runs": {}})["runs"].get(container, (0, None))[0]
             if by > 0:
                 events.append({"at": at, "what": "restarted", "who": name, "container": container, "by": by, "count": count,
-                               "exit": ended, "runtime": container in pod["runtime"], "said": [], "after": before["at"]})
+                               "exit": ended, "runtime": container in pod["runtime"], "said": [], "after": before["at"],
+                               "ran": pod.get("ended", {}).get(container)})
     events += [{"at": at, "what": "gone", "who": name, "after": before["at"]}
                for name in sorted(set(before["pods"]) - set(now["pods"]))]
     for lease in sorted(set(before["holders"]) | set(now["holders"])):
@@ -620,37 +620,6 @@ def refused_twice(said):
     return False if whole or len(again) > 1 else None
 
 
-def ended_ahead(roll, event, pod, ahead):
-    """`(way, unshown)`: how a published pod's restart in a second upgrade is
-    shown to be its store's crash loop on a schema ahead of it, going on from
-    the rollback; or "" and the first condition not shown, to end its fault.
-    All of: its store one of `ahead` (the moved stores' workloads the rollback
-    held, by name) or that store's reader; the pod there at the roll's first
-    look, not made in it, and restarted at least once by then; one exit in the
-    event, with 1, as the pod's status says; and its words saying SCHEMA_AHEAD,
-    one of two ways. "last": the ended container's last words, read at the
-    restart. "kept": where the kubelet answered those with UNRETRIEVABLE and
-    nothing else, the words the watch itself read of this pod (its uid) at the
-    restart count just before, the last of them saying it. Words of another
-    count or pod, or last words read that say something else, show nothing."""
-    first, before = roll["first"]["pods"].get(event["who"]), event.get("count", 0) - 1
-    said = [line for line in event["said"] if line.strip()]
-    read = [(count, [line for line in lines if line.strip()])
-            for uid, count, lines in roll.get("words", {}).get(event["who"], ()) if uid == pod.get("uid")]
-    kept, last = [w for count, lines in read if count == before for w in lines], any(SCHEMA_AHEAD in line for line in said)
-    unshown = next((why for shown, why in (
-        (pod.get("component", "").removesuffix("-reader") in ahead, "its store is not one the rollback held as moved"),
-        (first and first["uid"] == pod.get("uid"), "the pod was not there at the roll's first look"),
-        (first and first["runs"].get(event["container"], (0, None))[0] >= 1, "it had not restarted by the roll's first look"),
-        (event["by"] == 1 and event["exit"] == 1, "one exit with 1 is wanted"),
-        (last or said and all(UNRETRIEVABLE in w for w in said), f"its last words {'say something else' if said else 'were not read'}"),
-        (last or SCHEMA_AHEAD in (kept or [""])[-1], "the kubelet no longer had its last words, and those the watch read "
-         f"of this pod at restart count {before} " + (f"end \"{kept[-1][-160:]}\"" if kept else "are none (it read at count: "
-         f"{', '.join(str(count) for count, lines in read if lines) or 'none'})"))) if not shown), "")
-    return (("" if unshown else "last" if last else "kept"),
-            unshown and f"; nor shown to be its store's crash loop on a schema ahead of it since the rollback: {unshown}")
-
-
 def restarts_as_ruled(roll, leased, ours, full, across=False, refusing=(), published=None, ahead=()):
     """`(faults, allowed)`: why the runtime's containers that restarted in
     a watched roll are not as ruled, and the restarts allowed, a line each.
@@ -699,7 +668,7 @@ def restarts_as_ruled(roll, leased, ours, full, across=False, refusing=(), publi
             allowed.append(f"{who}/{event['container']} restarted, exit 1, saying its schema is \"{SCHEMA_AHEAD}\": "
                            f"the {component}'s published copy, on a schema ahead of it since the rollback, "
                            f"{shown['last'] + shown['kept']} so far in this roll ({shown['last']} by its last words, "
-                           f"{shown['kept']} by words the watch read of that container before it saw the restart)")
+                           f"{shown['kept']} by words the watch read of that container, its by the kubelet's times)")
             continue
         if published and ours not in pod.get("images", []):
             why = published.restart(component, event)
@@ -1215,13 +1184,13 @@ class Watch:
             elif pod["runtime"] and not pod["ready"] and not pod["done"] and (
                     at - self.read.get(name, 0) >= PROBE_EVERY or self.counts.get(name) != (pod["uid"], pod["runs"])):
                 # Not ready: its words so far, a probe apart, and once at
-                # each new restart count; kept with the count they were read
-                # at, the newest of each that gave any (`ended_ahead`).
+                # each new restart count, read by container; every line kept
+                # by its pod and container, once, none replaced (`ended_ahead`).
                 self.read[name], self.counts[name] = at, (pod["uid"], pod["runs"])
-                lines, kept = self.said(name, "--all-containers", "--tail=400"), roll["words"].setdefault(name, [])
-                count = sum(pod["runs"][c][0] for c in pod["runtime"] if c in pod["runs"])
-                new = [(pod["uid"], count, lines)] if any(map(str.strip, lines)) else []  # a read that gave nothing replaces none
-                kept[:] = [w for w in kept if not new or w[:2] != new[0][:2]] + new
+                kept = roll["words"].setdefault(name, [])
+                read = [(pod["uid"], c, line) for c in pod["runtime"] for line in self.said(name, "-c", c, "--tail=400")]
+                held = set(kept)
+                kept += [w for w in dict.fromkeys(read) if w[2].strip() and w not in held]
         roll["last"] = now
         return True
 
