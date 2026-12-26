@@ -239,6 +239,18 @@ async fn a_silent_lookup_is_given_up_and_leaves_its_request_most_of_its_deadline
     assert_eq!(routing::LOOK_UP_WITHIN, Duration::from_millis(750));
 }
 
+/// However short the deadline, a silent lookup and a silent `any` together end
+/// by it.
+#[tokio::test(start_paused = true)]
+async fn a_silent_lookup_never_takes_a_request_past_its_deadline() {
+    for deadline in [10 * SECOND, SECOND, SECOND / 100] {
+        let asker = Asker::new(|_| None, |_| None);
+        let start = meridian_clock::moment();
+        asker.order_within(deadline).await.unwrap_err();
+        assert!(meridian_clock::moment() - start <= deadline);
+    }
+}
+
 /// Nobody serving the conductor's read ends the lookup at once: nothing of
 /// the request's time is spent on it.
 #[tokio::test]
