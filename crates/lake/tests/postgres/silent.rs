@@ -1108,6 +1108,46 @@ fn one_group_in_two_databases(tag: &str) -> (Across, String, Spread) {
     (a, high, member)
 }
 
+/// Review b2-part3c F2: one dataset's rows written in two of the group's
+/// databases, one of which refuses its part as a writer fenced there. The
+/// rows of the other are recorded, or served, so the refusal carries no
+/// retry-after, which says that nothing was. Refused by both, it does.
+#[test]
+fn a_dataset_recorded_in_one_database_and_refused_in_another_is_never_said_unrecorded() {
+    use meridian_bus::routing::asked::{self, Asked};
+    let (a, high, member) = one_group_in_two_databases("part-in-two");
+    let fence = |at: usize| {
+        postgres::Client::connect(&a.urls[at], postgres::NoTls)
+            .unwrap()
+            .batch_execute("UPDATE lake_partition SET epoch = epoch + 1")
+            .unwrap()
+    };
+    // Key p1 is of the half in the second database, the others of the first.
+    let rows = |own: &str| {
+        [own, "p1"]
+            .map(|key| trade(&a.dataset, key, &high, 7_001))
+            .to_vec()
+    };
+    let refused = |answer: Result<meridian_lake::store::Recorded, StoreError>| {
+        answer.expect_err("fenced in one").on_the_bus()
+    };
+    fence(1);
+    let kept = refused(member.record(&a.dataset, rows("q1"), 5_000));
+    assert_eq!(versions(&a.urls[0], &a.dataset, "q1"), 1, "{kept}");
+    let served = asked::within(Asked::new("g0", &[]), || {
+        refused(member.serve_unkept(&a.dataset, rows("q2"), &[], None, 5_100))
+    });
+    for said in [kept, served] {
+        let (status, _, words) = meridian_bus::read_refusal_status(&said).expect(&said);
+        assert_eq!(status, meridian_bus::RefusalStatus::Unavailable);
+        assert!(words.contains("rows of its dataset are recorded"), "{said}");
+        assert_eq!(meridian_bus::refusal_retry_after(&said), None, "{said}");
+    }
+    fence(0);
+    let neither = refused(member.record(&a.dataset, rows("q3"), 5_200));
+    assert_eq!(meridian_bus::refusal_retry_after(&neither), Some(1));
+}
+
 /// A dataset one group writes in two databases, a key of it restated after a
 /// merge: the aliases, read when the batch is split between its databases
 /// and again as its rows are routed, failing at the second read alone. The
