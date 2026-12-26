@@ -111,7 +111,7 @@ fn an_act_for_an_account_of_a_group_sharing_this_members_database_is_handed_on_w
     }
     match decided_in(&book, &absent, "share-silent-absent") {
         Err(refused) => assert!(
-            refused.starts_with("Unavailable(") && refused.contains(CONTROL_SILENT),
+            refused.starts_with("RecordUnread(") && refused.contains(CONTROL_SILENT),
             "refused, naming the control database: {refused}"
         ),
         Ok(partition) => panic!("decided in {partition} with the record silent"),

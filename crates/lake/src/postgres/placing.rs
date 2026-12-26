@@ -50,6 +50,15 @@ pub type OpenByType = dyn Fn() -> std::result::Result<postgres::Client, Unread> 
 /// for.
 pub(super) type Away = BTreeMap<String, std::result::Result<String, String>>;
 
+/// What refuses `item`'s write alone where the record does not answer for
+/// it: to be asked again, naming the control database and the item.
+fn unlearnt(item: &str, words: String) -> StoreError {
+    StoreError::RecordUnread(format!(
+        "{item}'s token is not learnt: the control database's row of it cannot be read \
+         ({words}): ask again"
+    ))
+}
+
 /// The record's store name for the lake's items.
 pub(super) const LAKE: &str = "lake";
 
@@ -446,41 +455,53 @@ impl PostgresStore {
     ///
     /// The book's writer learns the same way.
     pub(super) fn learn_from_record(&self, item: &str) -> Result<()> {
-        let Some(placing) = self.placing.get() else {
-            return Ok(());
-        };
-        let unread = |words: String| {
-            StoreError::Unavailable(format!(
-                "{item}'s token is not learnt: the control database's row of it cannot be read \
-                 ({words}): ask again"
-            ))
-        };
-        let mine = self.groups.mine();
-        let (row, seat) = self.placed_now(placing, &lakes(item)).map_err(unread)?;
-        let Some(row) = row else {
-            return Ok(());
-        };
-        if row.writer_group != mine || row.database != Some(self.database) {
-            return Ok(());
+        if let Some((row, seat)) = self.row_in_record(item)? {
+            self.learnt(item, &row, seat)?;
         }
-        let Some(seated) = (placing.seated)() else {
-            return Ok(());
-        };
-        if !self.still_seated(&seat.map_err(unread)?, item, &seated)? {
-            return Ok(());
-        }
-        self.fence.learn(item, row.token, row.database);
-        self.groups.assign(item, Some(mine));
         Ok(())
     }
 
+    /// The record's row for `item` or the nearest range it was split from,
+    /// and this group's seat read after it ([`Self::placed_now`]); none where
+    /// no record is wired or it holds none.
+    pub(super) fn row_in_record(&self, item: &str) -> Result<Option<(Assigned, SeatRead)>> {
+        let Some(placing) = self.placing.get() else {
+            return Ok(None);
+        };
+        let (row, seat) = self
+            .placed_now(placing, &lakes(item))
+            .map_err(|failed| unlearnt(item, failed))?;
+        Ok(row.map(|row| (row, seat)))
+    }
+
+    /// Whether `row`, with `seat` read after it, is this writer's to learn
+    /// ([`Self::learn_from_record`]), and then learnt.
+    pub(super) fn learnt(&self, item: &str, row: &Assigned, seat: SeatRead) -> Result<bool> {
+        let mine = self.groups.mine();
+        if row.writer_group != mine || row.database != Some(self.database) {
+            return Ok(false);
+        }
+        let Some(seated) = self.placing.get().and_then(|placing| (placing.seated)()) else {
+            return Ok(false);
+        };
+        let seat = seat.map_err(|failed| unlearnt(item, failed))?;
+        if !self.still_seated(&seat, item, &seated)? {
+            return Ok(false);
+        }
+        self.fence.learn(item, row.token, row.database);
+        self.groups.assign(item, Some(mine));
+        Ok(true)
+    }
+
     /// Whether this member still holds its group's seat at the token it took
-    /// it under, as `seated` says it. Refused, to be asked again, where the
+    /// it under, as `seated` says it. One that reads the seat is another
+    /// member's steps down, as one refused at the head does (M2 3.4).
+    /// Refused, to be asked again, where the
     /// record holds it as this same member's at another: its own later take,
     /// its answer lost. The next look takes the seat again (M2 4.6).
     fn still_seated(&self, now: &Now, item: &str, seated: &assignment::Mover) -> Result<bool> {
         if now.holder.as_deref() != Some(seated.holder.as_str()) {
-            return Ok(false);
+            return Ok(meridian_changes::owning::still_seated(seated, now));
         }
         if (now.generation, now.epoch) != (seated.seat.generation, seated.seat.epoch) {
             self.fence.seat_found_at(Token {
@@ -488,13 +509,21 @@ impl PostgresStore {
                 epoch: now.epoch,
             });
             self.watch.unsettled();
-            return Err(StoreError::Unavailable(meridian_changes::seat::held_since(
-                item,
-                &self.its_seat(),
-                now,
-            )));
+            return Err(StoreError::RecordUnread(
+                meridian_changes::seat::held_since(item, &self.its_seat(), now),
+            ));
         }
         Ok(true)
+    }
+
+    /// Whether `now`, this group's seat as read, is another member's
+    /// ([`Self::still_seated`]): never where this member knows none of its
+    /// own.
+    pub(super) fn seat_lost(&self, item: &str, now: &Now) -> Result<bool> {
+        match self.placing.get().and_then(|placing| (placing.seated)()) {
+            Some(seated) => Ok(!self.still_seated(now, item, &seated)?),
+            None => Ok(false),
+        }
     }
 
     /// Before the transaction of a write to `dataset` of rows with `anchors`:
@@ -1012,7 +1041,11 @@ impl PostgresStore {
 }
 
 /// A row of the record, and a seat read after it.
-type Read = (Option<Assigned>, std::result::Result<Now, String>);
+type Read = (Option<Assigned>, SeatRead);
+
+/// This writer's group's seat as the record held it, or the words of the
+/// record's silence.
+pub(super) type SeatRead = std::result::Result<Now, String>;
 
 /// The record's row of each of the lake's items, in one statement. An error
 /// in the words of its silence.

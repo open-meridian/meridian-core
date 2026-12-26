@@ -75,6 +75,7 @@ impl Bus {
             .map(|(topic, handler)| (topic.clone(), Arc::clone(handler)))
             .collect();
         for (topic, handler) in handlers {
+            let handler = routing::asked::addressed(owner, handler);
             self.backend_for(&topic)
                 .serve_owner(&topic, &self.instance_id, owner, handler);
         }
@@ -182,8 +183,8 @@ impl Bus {
             return backend.request(topic, envelope, timeout).await;
         };
         let items = (asking.items_of)(topic, &envelope);
-        // The item, and whether it is an account: its entry read and
-        // corrected among the map's accounts everywhere after (5.1).
+        // The item, and whether it is an account: routed by the partition
+        // the map holds it in everywhere after (5.1).
         let (item, account) = match (row.key, items.first()) {
             (routing::Key::Control, _) | (routing::Key::AccountElseControl, None) => {
                 ("control".to_string(), false)
@@ -288,19 +289,22 @@ impl Bus {
                         () = map.changed() => {}
                     }
                     // Re-addressed only where the map now names a newer
-                    // owner: a re-route followed at an equal token (a
-                    // reader naming its writer) keeps asking where it went.
-                    let sent_token = sent
-                        .routed
-                        .as_ref()
-                        .map(|routed| routing::Token::new(routed.generation, routed.epoch));
-                    if let Some(owner) = map
+                    // owner, or the account in another partition: a
+                    // re-route followed at an equal token (a reader naming
+                    // its writer) keeps asking where it went.
+                    let newer = |by: &str, owner: &routing::Owner| {
+                        sent.routed.as_ref().is_none_or(|sent| {
+                            sent.item != by
+                                || owner.token > routing::Token::new(sent.generation, sent.epoch)
+                        })
+                    };
+                    if let Some((by, owner)) = map
                         .owner(row.store, item, account)
-                        .filter(|owner| sent_token.is_none_or(|sent| owner.token > sent))
+                        .filter(|(by, owner)| newer(by, owner))
                     {
                         sent = Address {
                             owner: routing::addressed(row.answerer, &owner),
-                            routed: Some(owner.token.routed(item)),
+                            routed: Some(owner.token.routed(&by)),
                         };
                     }
                 }

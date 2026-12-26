@@ -910,6 +910,14 @@ impl Bus {
             let Some(route) = route else {
                 return handler(envelope);
             };
+            // Addressed to this member's own owner value (M5 5.3): answered
+            // here by the tokens it holds, never passed to another.
+            if crate::routing::asked::now().is_some() {
+                crate::owners::begin(false);
+                let answered = handler(envelope);
+                crate::owners::begin(false);
+                return answered;
+            }
             let handed = crate::owners::take_arriving();
             // Told to stop: nothing is written here. Its owner's where the
             // request says it, else this member's own group's -- its

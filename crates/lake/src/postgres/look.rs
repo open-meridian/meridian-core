@@ -470,7 +470,8 @@ impl PostgresStore {
             let range: String = head.get(0);
             let held = meridian_changes::captured::stored(head.get(2), head.get(3));
             if held > self.fence.token_of(&range) {
-                self.learn_from_record(&range)?;
+                self.learn_from_record(&range)
+                    .map_err(StoreError::at_a_raise)?;
             }
         }
         Ok(())

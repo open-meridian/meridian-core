@@ -374,8 +374,10 @@ impl PostgresStore {
             if held <= self.fence.token_of(&partition) {
                 continue;
             }
-            if let Some(row) = self.row_in_record(&partition)? {
-                if self.mine_to_learn(&partition, &row)? {
+            let row = self.row_in_record(&partition);
+            if let Some(row) = row.map_err(StoreError::at_a_raise)? {
+                let mine = self.mine_to_learn(&partition, &row);
+                if mine.map_err(StoreError::at_a_raise)? {
                     self.fence.learn(&partition, row.token, row.database);
                 }
             }

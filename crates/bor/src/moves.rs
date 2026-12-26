@@ -347,8 +347,25 @@ fn aborted(
             field: "account_id",
             words,
         },
-        _ => StoreError::Held(words),
+        _ => StoreError::Overloaded(words),
     }
+}
+
+/// What a move's request is refused once its own act has closed the
+/// account, whatever `failed` after it: never as one about ownership, which
+/// is final and says nothing was recorded (M5 5.3), nor in words that leave
+/// the close unsaid (M2 6.1). The close is made and the rest owed, so it is
+/// to be asked again: the owner then names the partition the account went
+/// to, and its writer opens it. A request not addressed to an owner is
+/// answered as before.
+fn owed_after(account: &str, target: &str, failed: StoreError) -> StoreError {
+    if meridian_bus::routing::asked::now().is_none() {
+        return failed;
+    }
+    StoreError::Held(format!(
+        "account {account} is closed for its move to {target}, and what follows its close, its \
+         open there first, is not finished ({failed}): ask again in a moment"
+    ))
 }
 
 /// [`move_account`] under `settings` (`moves.switchSeconds`, readyLagMs,
@@ -359,6 +376,24 @@ pub fn move_account_with(
     ctx: &Context,
     request: &meridian_domain::v1::MoveAccountRequest,
     settings: &meridian_changes::moves::Settings,
+) -> Result<meridian_domain::v1::AccountMoved> {
+    let mut closed_here = false;
+    let moved = moved_by(bus, store, ctx, request, settings, &mut closed_here);
+    moved.map_err(|failed| match closed_here {
+        true => owed_after(&request.account_id, &request.target_partition, failed),
+        false => failed,
+    })
+}
+
+/// [`move_account_with`]'s work, `closed_here` set the moment this request's
+/// own act has closed the account.
+fn moved_by(
+    bus: &meridian_bus::Bus,
+    store: &dyn crate::store::Store,
+    ctx: &Context,
+    request: &meridian_domain::v1::MoveAccountRequest,
+    settings: &meridian_changes::moves::Settings,
+    closed_here: &mut bool,
 ) -> Result<meridian_domain::v1::AccountMoved> {
     use meridian_domain::v1::MoveAbortCause;
     let account = request.account_id.as_str();
@@ -397,7 +432,16 @@ pub fn move_account_with(
     let placed = store
         .partition_of(account)
         .unwrap_or_else(|| crate::store::FIRST_PARTITION.to_string());
-    let closed = match standing(&journal, &placed) {
+    let standing = standing(&journal, &placed);
+    // Addressed to the owner of the account it names (M5 5.2): checked
+    // before its copy, its gate or an abort, and held where its partition is
+    // let go and not switched, up to the hold or its caller's deadline, then
+    // refused as held, nothing recorded (5.5). One closed and not opened is its new
+    // partition's writer's, which its open's act checks.
+    if let Standing::In(partition) = &standing {
+        holding(hold_now(), || store.answers_as_routed(partition))?;
+    }
+    let closed = match standing {
         Standing::Between(moved) if moved.to_partition != target => {
             return Err(StoreError::Precondition {
                 field: "account_id",
@@ -433,7 +477,7 @@ pub fn move_account_with(
             // and it is answered OVERLOADED with a retry-after, as a move
             // aborted for lag is.
             if let Some(behind) = store.rollout_holds(account, target)? {
-                return Err(StoreError::Held(format!(
+                return Err(StoreError::Overloaded(format!(
                     "the move of account {account} to {target} waits for a rollout in \
                      progress: {behind}; the account stays in {placed}; ask again"
                 )));
@@ -466,6 +510,7 @@ pub fn move_account_with(
             // close. An act since is copied and compared again; its
             // partition held past the bound aborts the move, nothing closed.
             let key = close_key(account, &placed, target, &ctx.message_id);
+            let routed = meridian_bus::routing::asked::now().is_some();
             let switch = std::time::Instant::now();
             let timed_out = || {
                 aborted(
@@ -499,7 +544,13 @@ pub fn move_account_with(
                     ));
                 }
                 let changed = std::cell::Cell::new(false);
-                let left = settings.switch.saturating_sub(switch.elapsed());
+                // A routed request's close is held as any routed act is
+                // (M5 5.5), never for the switch's bound, which its caller
+                // may not wait for.
+                let left = match routed {
+                    true => hold_now(),
+                    false => settings.switch.saturating_sub(switch.elapsed()),
+                };
                 let acted = holding(left, || {
                     store.act(account, "", &key, key.as_bytes(), &mut |book, head| {
                         if let Some(warmed) = &warmed {
@@ -521,10 +572,11 @@ pub fn move_account_with(
                 match acted {
                     Err(_) if changed.get() && switch.elapsed() < settings.switch => continue,
                     Err(_) if changed.get() => return Err(timed_out()),
-                    Err(StoreError::Held(_)) => return Err(timed_out()),
+                    Err(StoreError::Held(_)) if !routed => return Err(timed_out()),
                     other => break other?,
                 }
             };
+            *closed_here = true;
             let entry = match acted {
                 crate::store::Acted::Committed(decided) => {
                     crate::service::announce(bus, &decided, None, None);
@@ -786,6 +838,24 @@ mod tests {
             said.contains(&(meridian_pb::v1::RefusalReason::Overloaded as i32).to_string()),
             "{said}"
         );
+        // Addressed to an owner value, UNAVAILABLE (M5 5.5); a move
+        // refused for load stays OVERLOADED.
+        let routed = meridian_bus::routing::asked::Asked::new("g0", &[]);
+        meridian_bus::routing::asked::within(routed, || {
+            let said = held.on_the_bus();
+            let status = meridian_bus::read_refusal_status(&said).map(|(status, _, _)| status);
+            assert_eq!(status, Some(meridian_bus::RefusalStatus::Unavailable));
+            assert_eq!(
+                meridian_bus::refusal_retry_after(&said),
+                Some(HELD_RETRY_SECONDS)
+            );
+            let load = StoreError::Overloaded("its target's lag".into()).on_the_bus();
+            assert_eq!(
+                meridian_bus::read_refusal(&load).map(|(reason, _)| reason),
+                Some(meridian_pb::v1::RefusalReason::Overloaded as i32),
+                "{load}"
+            );
+        });
         // Anything else is answered at once.
         let mut once = 0;
         let refused = holding(Duration::from_secs(5), || -> Result<()> {

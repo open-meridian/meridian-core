@@ -49,6 +49,7 @@ use crate::store::{
 mod conservation;
 mod heads;
 mod look;
+mod owning;
 mod placing;
 pub(crate) use placing::ACCOUNTS_LET_GO;
 mod seed;
@@ -2121,10 +2122,20 @@ fn again(failed: &StoreError) -> StoreError {
         StoreError::Fenced(fenced) => StoreError::Fenced(*fenced),
         StoreError::Unavailable(words) => StoreError::Unavailable(words.clone()),
         StoreError::Held(words) => StoreError::Held(words.clone()),
+        StoreError::RecordUnread(words) => StoreError::RecordUnread(words.clone()),
         StoreError::ShardFenced(fenced) => StoreError::ShardFenced(fenced.clone()),
         StoreError::NotOwned { partition, group } => StoreError::NotOwned {
             partition: partition.clone(),
             group: *group,
+        },
+        StoreError::RefusedWithFacts {
+            reason,
+            facts,
+            words,
+        } => StoreError::RefusedWithFacts {
+            reason: *reason,
+            facts: facts.clone(),
+            words: words.clone(),
         },
         other => StoreError::Unavailable(other.to_string()),
     }
@@ -2479,7 +2490,8 @@ impl PostgresStore {
     ) -> std::result::Result<(u64, Vec<Result<Acted>>), Unbatched> {
         let whole = |failed: postgres::Error| Unbatched::Whole(unavailable(failed));
         let mut conn = self.conn().map_err(Unbatched::Whole)?;
-        transaction::write_ending(
+        let mut routed_held = None;
+        let tried = transaction::write_ending(
             &mut conn,
             whole,
             |tx| {
@@ -2606,6 +2618,9 @@ impl PostgresStore {
                                 .map_err(Unbatched::Whole)?
                         {
                             self.fence.learn(partition, row.token, row.database);
+                            if let_go {
+                                routed_held = self.holds_routed(partition, &row, batch)?;
+                            }
                         } else if (let_go || below)
                             && self
                                 .learnt_elsewhere(partition, &row)
@@ -2625,6 +2640,10 @@ impl PostgresStore {
                                 partition: partition.to_string(),
                                 group: row.writer_group,
                             }));
+                        } else if let_go {
+                            // What its routed commands are answered; the
+                            // rest are left to the head, as before.
+                            routed_held = self.holds_routed(partition, &row, batch)?;
                         }
                     }
                 }
@@ -2839,7 +2858,8 @@ impl PostgresStore {
                 commit.commit().map_err(whole)?;
                 Ok(outcomes)
             },
-        )
+        );
+        owning::each_by_its_route(batch, routed_held, tried)
     }
 
     /// One command of a batch, in its transaction: its outcome, or the
@@ -3236,6 +3256,7 @@ impl PostgresStore {
             caller: caller.clone(),
             shard: shard.cloned(),
             nowhere_else: false,
+            routed: meridian_bus::routing::asked::now().is_some(),
         };
         // An account never placed, with several partitions: placed by its
         // owner label first, never by its ID instead (step 3d; ruled
@@ -3263,31 +3284,46 @@ impl PostgresStore {
             let asks = !self.looks_up_in_record()
                 || self.groups.assigned(&partition).is_none()
                 || meridian_bus::owners::handed();
+            // Routed here by its asker's map: M5 5.3's table, before any
+            // work. This member's view only says where to look: the
+            // record's row decides whose the partition is, and one unread
+            // leaves an account found there before to the table's answer.
+            let addressed = meridian_bus::routing::asked::now().is_some();
+            let to_the_table = addressed && self.placement_cached(account_id).is_some();
             if asks && !self.groups.owns(&partition) {
                 // Its owner read again (step 3d; ruled 2026-11-14): a move
                 // may have brought it to this group since this member last
                 // looked.
-                self.read_owner(&partition)?;
+                match self.read_owner(&partition) {
+                    Err(StoreError::RecordUnread(_)) if to_the_table => {}
+                    read => drop(read?),
+                }
             }
             if !self.groups.owns(&partition) {
                 // The guess read again from the record before the act is
                 // handed on: the account may have moved to this group's.
-                let found = self.found_for(&mut command, true)?;
+                let found = match self.found_for(&mut command, true) {
+                    Err(StoreError::RecordUnread(_)) if to_the_table => partition.clone(),
+                    found => found?,
+                };
                 if found != partition {
                     self.place(account_id, &found);
                     partition = found;
                     continue;
                 }
-                let group = self.groups.owner(&partition);
-                // The record's word where its head named the group just
-                // now; else the rendezvous owner, a guess.
-                if self.groups.assigned(&partition).is_some() {
-                    meridian_bus::owners::hand_to_named(group);
-                } else {
-                    meridian_bus::owners::hand_to(group);
+                if !addressed {
+                    let group = self.groups.owner(&partition);
+                    // The record's word where its head named the group just
+                    // now; else the rendezvous owner, a guess.
+                    if self.groups.assigned(&partition).is_some() {
+                        meridian_bus::owners::hand_to_named(group);
+                    } else {
+                        meridian_bus::owners::hand_to(group);
+                    }
+                    return Err(StoreError::NotOwned { group, partition });
                 }
-                return Err(StoreError::NotOwned { group, partition });
             }
+            self.routed_here(&partition)?;
             let lane = self.lane(&partition);
             let acted =
                 crate::group_commit::act(&lane, command.clone(), decide, |batch, decider| {
@@ -3387,6 +3423,15 @@ impl PostgresStore {
 }
 
 impl Store for PostgresStore {
+    /// Of `~control`, a partition move's look; of any other, an account
+    /// move's, held where its head is let go.
+    fn answers_as_routed(&self, partition: &str) -> Result<()> {
+        match partition == crate::store::CONTROL_PARTITION {
+            true => self.routed_here(partition),
+            false => self.first_look(partition),
+        }
+    }
+
     fn act_stamped(
         &self,
         account_id: &str,
@@ -3400,6 +3445,8 @@ impl Store for PostgresStore {
         // Held while its move is between its close and its open (step 3d;
         // section 6.8): tried again for at most the hold.
         crate::moves::holding(crate::moves::hold_now(), || {
+            // What an earlier attempt was refused for is not this one's.
+            meridian_bus::routing::asked::forget();
             self.act_once(
                 account_id,
                 message_id,
@@ -3410,6 +3457,7 @@ impl Store for PostgresStore {
                 decide,
             )
         })
+        .inspect_err(|failed| self.says_owner(account_id, failed))
     }
 
     fn raise_shard(&self, instance: &str, shard: u32, epoch: u64) -> Result<u64> {
@@ -3583,6 +3631,7 @@ impl Store for PostgresStore {
 
     fn switch_account(&self, account_id: &str, from: &str, to: &str) -> Result<()> {
         self.switched_in_record(account_id, from, to)
+            .inspect_err(|failed| self.says_owner(account_id, failed))
     }
 
     fn place_first(&self, account_id: &str, key: &str) -> Result<String> {

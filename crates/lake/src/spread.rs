@@ -40,7 +40,7 @@ mod named;
 mod owners;
 
 use crate::partition_moves::held;
-use crate::postgres::{PostgresStore, Standing};
+use crate::postgres::{PostgresStore, Routed as AsRouted, Standing};
 use crate::row::{DataType, Observation};
 use crate::store::{force_order, shard_at, ShardStamp};
 use crate::store::{
@@ -349,6 +349,18 @@ impl Spread {
             .retain(|(held, _)| held != partition);
     }
 
+    /// This member's store in the database `range` is written in, its own
+    /// database's for another group's, as [`Self::write_dbs`] sends its rows.
+    /// Refused where [`Self::of`] is.
+    fn store_of(&self, range: &str) -> Result<&Arc<PostgresStore>> {
+        let dataset = crate::range::dataset_of(range);
+        if self.groups.owner_by(range, dataset) == self.groups.mine() {
+            Ok(self.database(self.of(range)?))
+        } else {
+            Ok(self.own())
+        }
+    }
+
     /// The database each of `rows` of `dataset` is written in: its range's
     /// head's, for a range this member's group writes; this member's own
     /// for another group's, which its store hands on. One for every row
@@ -502,17 +514,20 @@ impl Spread {
             .into_iter()
             .map(
                 |answer| match answer.unwrap_or_else(|| Ok(Recorded::default())) {
-                    Err(StoreError::Unavailable(failed)) => Err(self.refused(dataset, failed)),
+                    Err(failed) => Err(self.refused(dataset, failed)),
                     answer => answer,
                 },
             )
             .collect()
     }
 
-    /// A write of `dataset` not taken, `failed` its store's words: with why
-    /// and the way back where a range of it stands away from this member's
+    /// A write of `dataset` not taken, `failed` as its store says it: where no
+    /// database or no ownership record answered it, with why and the way back where a range of it stands away from this member's
     /// database under a writer group past the count.
-    fn refused(&self, dataset: &str, failed: String) -> StoreError {
+    fn refused(&self, dataset: &str, failed: StoreError) -> StoreError {
+        let (StoreError::Unavailable(said) | StoreError::RecordUnread(said)) = &failed else {
+            return failed;
+        };
         let mine = self.groups.mine();
         let own = meridian_changes::databases::of_group(mine, self.count());
         for (range, _) in crate::range::leaves(&self.groups.ranges_of(dataset)) {
@@ -525,10 +540,10 @@ impl Spread {
             let tip = self.database(d).range_tip(&range.partition);
             let named = tip.ok().flatten().and_then(|tip| tip.writer_group);
             if let Some(words) = self.past_the_count(&range.partition, (named, d)) {
-                return StoreError::Unavailable(format!("{words} ({failed})"));
+                return StoreError::Unavailable(format!("{words} ({said})"));
             }
         }
-        StoreError::Unavailable(failed)
+        failed
     }
 
     /// Why `partition`, a split dataset's range that `group` holds in
@@ -1291,6 +1306,30 @@ impl Store for Spread {
             }
         }
         Ok(())
+    }
+
+    /// Asked of the store its database is by the ranges' heads, and once of
+    /// the one the record names where that is another: a range of this
+    /// member's group between two of its databases is held.
+    fn answers_as_routed(&self, range: &str, tried: Option<u32>) -> Result<()> {
+        let store = self.store_of(range)?;
+        let AsRouted::In(there) = store.routed_here(range, tried)? else {
+            return Ok(());
+        };
+        self.route_again(range);
+        let named = usize::try_from(there).ok().and_then(|d| self.stores.get(d));
+        match named.map(|named| named.routed_here(range, tried)) {
+            Some(Ok(AsRouted::Served)) => Ok(()),
+            Some(Err(failed)) => Err(failed),
+            Some(Ok(AsRouted::In(_))) | None => Err(store.moving_between(range, there)),
+        }
+    }
+
+    fn says_owner(&self, ranges: &[String]) {
+        if let Some(first) = ranges.first() {
+            let store = self.store_of(first).unwrap_or_else(|_| self.own());
+            store.says_owner(ranges)
+        }
     }
 
     fn group_position(&self, key: &str, group: u32) -> Result<Option<WriteAheadPosition>> {

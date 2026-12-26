@@ -55,7 +55,10 @@ fn refused_in<T: std::fmt::Debug + Send + 'static>(
     let answer = answer.unwrap_or_else(|_| panic!("{what}: held by a record that never answers"));
     let refused = answer.expect_err(what);
     assert!(
-        matches!(refused, StoreError::Unavailable(_)),
+        matches!(
+            refused,
+            StoreError::Unavailable(_) | StoreError::RecordUnread(_)
+        ),
         "{what}: {refused:?}"
     );
     assert!(

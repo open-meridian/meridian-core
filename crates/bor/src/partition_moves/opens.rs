@@ -9,7 +9,7 @@ use prost::Message;
 
 use super::{HandOpen, MOVE_PARTITION};
 use crate::postgres::PostgresStore;
-use crate::store::StoreError;
+use crate::store::{Store, StoreError, CONTROL_PARTITION};
 
 /// The mover's hand-on of a partition's open over `bus` ([`Mover::
 /// handing_opens`]): a [`MOVE_PARTITION`] naming the partition and the
@@ -60,10 +60,17 @@ pub fn serve_opens(bus: &Arc<meridian_bus::Bus>, stores: Vec<Arc<PostgresStore>>
         let request: MoveBookPartitionRequest =
             crate::service::decode(&envelope, "meridian.v1.MoveBookPartitionRequest")?;
         if !meridian_bus::owners::handed() {
+            // Addressed to this group's owner value: "not the owner" with
+            // the facts, and never handed on (M5 5.3).
+            if let Some(store) = stores.first() {
+                store
+                    .answers_as_routed(CONTROL_PARTITION)
+                    .map_err(|refused| refused.on_the_bus())?;
+            }
             meridian_bus::owners::hand_to(0);
             return Err(StoreError::NotOwned {
                 group: 0,
-                partition: crate::store::CONTROL_PARTITION.to_string(),
+                partition: CONTROL_PARTITION.to_string(),
             }
             .on_the_bus());
         }

@@ -95,8 +95,10 @@ fn seat_of(writer_group: u32) -> Seat {
     }
 }
 
+/// Sessions on `record`, by its text: a store held past its test never
+/// holds the Scratch.
 fn opener(record: &Scratch) -> Arc<OpenRecord> {
-    let record = record.clone();
+    let record = record.to_string();
     Arc::new(move || {
         postgres::Client::connect(&record, postgres::NoTls).map_err(|failed| failed.to_string())
     })
@@ -451,7 +453,7 @@ fn a_one_group_lake_raises_a_dataset_the_record_holds_no_row_of_once_it_answers(
     );
     let was = head_row(&url, &dataset);
     let refused = |key: &str| match write(&store, &dataset, key) {
-        Err(StoreError::Unavailable(words)) => words,
+        Err(StoreError::Unavailable(words) | StoreError::RecordUnread(words)) => words,
         other => panic!("refused, to be asked again: {other:?}"),
     };
 

@@ -23,6 +23,8 @@ use meridian_pb::v1::{OwnershipFacts, RoutedToken};
 
 use crate::bus_tables::REQUESTS;
 
+pub mod asked;
+
 /// The owner value every member of a component serves: a request about no
 /// owned item (4.2).
 pub const ANY: &str = "any";
@@ -177,7 +179,8 @@ pub enum Corrected {
 }
 
 /// The owner map an asker holds (5.1): seats, assignments, ranges and
-/// accounts, by store. Corrected only upward by token; overwritten in
+/// accounts, by store. Corrected only upward by token, within one item
+/// alone; an account is the name of its partition. Overwritten in
 /// place, no record.
 #[derive(Default)]
 pub struct OwnerMap {
@@ -191,8 +194,9 @@ pub struct OwnerMap {
 struct Held {
     /// By (store, item): a partition, `control`, a lake range.
     items: HashMap<(String, String), Owner>,
-    /// By (store, account): looked up on a miss, never listed (5.1).
-    accounts: HashMap<(String, String), Owner>,
+    /// By (store, account): the partition holding it, whose entry among the
+    /// items names its owner. Looked up on a miss, never listed (5.1).
+    accounts: HashMap<(String, String), String>,
     /// The highest map position read.
     position: u64,
 }
@@ -210,7 +214,6 @@ impl OwnerMap {
             self.correct(
                 &entry.store,
                 &entry.item,
-                false,
                 &entry.owner_segment,
                 Token::new(entry.generation, entry.epoch),
                 entry.map_position.max(position),
@@ -220,16 +223,24 @@ impl OwnerMap {
         held.position = held.position.max(position);
     }
 
-    /// An account's owner, looked up or seeded, corrected as an item is.
-    pub fn seed_account(&self, store: &str, account: &str, owner: Owner) {
+    /// `account` held in `partition`, looked up or seeded: the name alone,
+    /// whatever was held before. Its owner and token are the partition's
+    /// entry, never compared with another partition's (5.1).
+    pub fn seed_account(&self, store: &str, account: &str, partition: &str) {
         let mut held = self.held.write().expect("owner map poisoned");
         let key = (store.to_string(), account.to_string());
-        if raised(held.accounts.get(&key), owner.token) {
-            held.position = held.position.max(owner.map_position);
-            held.accounts.insert(key, owner);
-            drop(held);
+        let before = held.accounts.insert(key, partition.to_string());
+        drop(held);
+        if before.as_deref() != Some(partition) {
             self.changed.notify_waiters();
         }
+    }
+
+    /// `account`'s entry dropped: its next request looks it up (5.1).
+    pub fn drop_account(&self, store: &str, account: &str) {
+        let mut held = self.held.write().expect("owner map poisoned");
+        held.accounts
+            .remove(&(store.to_string(), account.to_string()));
     }
 
     /// `item`'s owner in `store`, where the map holds one.
@@ -240,23 +251,32 @@ impl OwnerMap {
             .cloned()
     }
 
-    /// `account`'s owner in `store`, where the map holds one.
-    pub fn account(&self, store: &str, account: &str) -> Option<Owner> {
+    /// The partition `account` is held in in `store`, where the map holds
+    /// one.
+    pub fn account(&self, store: &str, account: &str) -> Option<String> {
         let held = self.held.read().expect("owner map poisoned");
         held.accounts
             .get(&(store.to_string(), account.to_string()))
             .cloned()
     }
 
-    /// `item`'s owner in `store`: among the accounts where `account`, else
-    /// among the items. The one lookup the address, the retry rule and the
-    /// hold each make (5.1).
-    pub fn owner(&self, store: &str, item: &str, account: bool) -> Option<Owner> {
+    /// The item a request for `item` is routed by: itself, or where it is
+    /// an `account` the partition the map holds it in, if any.
+    pub fn routed_item(&self, store: &str, item: &str, account: bool) -> Option<String> {
         if account {
             self.account(store, item)
         } else {
-            self.item(store, item)
+            Some(item.to_string())
         }
+    }
+
+    /// The item a request for `item` is routed by ([`Self::routed_item`])
+    /// and its owner in `store`. The one lookup the address, the retry rule
+    /// and the hold each make (5.1).
+    pub fn owner(&self, store: &str, item: &str, account: bool) -> Option<(String, Owner)> {
+        let routed = self.routed_item(store, item, account)?;
+        let owner = self.item(store, &routed)?;
+        Some((routed, owner))
     }
 
     /// The owner segments of `store`'s items: every group a read over all
@@ -277,13 +297,11 @@ impl OwnerMap {
 
     /// Correct `item`'s entry from a refusal's facts or the feed: taken only
     /// where it names a token above the entry's, or the map holds none
-    /// (5.1). A lower or equal token changes nothing. Filed among the
-    /// accounts where `account`, else among the items.
+    /// (5.1). A lower or equal token changes nothing.
     pub fn correct(
         &self,
         store: &str,
         item: &str,
-        account: bool,
         segment: &str,
         token: Token,
         map_position: u64,
@@ -293,15 +311,10 @@ impl OwnerMap {
         }
         let mut held = self.held.write().expect("owner map poisoned");
         let key = (store.to_string(), item.to_string());
-        let target = if account {
-            &mut held.accounts
-        } else {
-            &mut held.items
-        };
-        if !raised(target.get(&key), token) {
+        if !raised(held.items.get(&key), token) {
             return Corrected::Unchanged;
         }
-        target.insert(
+        held.items.insert(
             key,
             Owner {
                 segment: segment.to_string(),
@@ -459,16 +472,17 @@ impl Address {
 }
 
 /// The address of a one-item request for `item` of `row`'s store: its
-/// owner from the map and its token; `any` where the map holds none.
+/// owner from the map and its token, an account's its partition's; `any`
+/// where the map holds none.
 // INTERIM(v32): an item the map holds no entry for is addressed `any`, served with the hand-on, until part 3 serves the map and an account is looked up on a miss (M5 5.1)
 pub fn address(map: &OwnerMap, row: &Row, item: &str, account: bool) -> Address {
     if row.answerer == Answerer::Any {
         return Address::any();
     }
     match map.owner(row.store, item, account) {
-        Some(owner) => Address {
+        Some((routed, owner)) => Address {
             owner: addressed(row.answerer, &owner),
-            routed: Some(owner.token.routed(item)),
+            routed: Some(owner.token.routed(&routed)),
         },
         None => Address::any(),
     }
@@ -568,8 +582,9 @@ impl Retry {
     /// What to do after `heard`, for an attempt on `item` of `store` sent
     /// to `sent`, the map corrected from the facts upward by token. `row`
     /// says which segment a named owner is addressed by; `account`, whether
-    /// `item` is an account (its entry read and corrected among the
-    /// accounts, 5.1).
+    /// `item` is an account: the partition the facts name replaces the one
+    /// the map holds it in, a second ownership refusal drops it, and tokens
+    /// compare within one partition alone (5.1).
     // INTERIM(v32): an ownership refusal is followed on what the map already holds, without first reading the map where the answer's map position is above the map's own (M5 5.4 rows 3 and 4), until part 3 serves the map
     pub fn after(
         &mut self,
@@ -585,9 +600,21 @@ impl Retry {
             // Nothing was delivered, so nothing can double: not counted.
             Heard::NoResponders if sent.owner != ANY => Next::Hold,
             Heard::NoResponders => Next::Return,
-            Heard::Ownership(_) if self.rerouted => Next::Unavailable,
+            Heard::Ownership(_) if self.rerouted => {
+                if account {
+                    map.drop_account(row.store, item);
+                }
+                Next::Unavailable
+            }
             Heard::Ownership(facts) => {
                 self.rerouted = true;
+                if let Some(moved) = facts
+                    .as_ref()
+                    .map(|facts| facts.item.as_str())
+                    .filter(|partition| account && !partition.is_empty())
+                {
+                    map.seed_account(row.store, item, moved);
+                }
                 let named = facts
                     .as_ref()
                     .filter(|facts| is_owner(&facts.owner_segment))
@@ -598,32 +625,28 @@ impl Retry {
                             facts.map_position,
                         )
                     });
+                let routed = map.routed_item(row.store, item, account);
                 let mapped = map.owner(row.store, item, account);
-                if let Some((segment, token, position)) = named {
-                    let lower = mapped.as_ref().is_some_and(|held| token < held.token);
+                if let Some(((segment, token, position), routed)) = named.zip(routed) {
+                    let lower = mapped.as_ref().is_some_and(|(_, held)| token < held.token);
                     if !lower {
                         // Not lower: the map corrected where it is above,
                         // and the named owner asked once. An equal token
                         // naming another segment is a reader naming its
                         // writer, followed the same.
-                        map.correct(row.store, item, account, &segment, token, position);
-                        let owner = Owner {
-                            segment,
-                            token,
-                            map_position: position,
-                        };
+                        map.correct(row.store, &routed, &segment, token, position);
                         return Next::Send(Address {
-                            owner: owner.segment.clone(),
-                            routed: Some(owner.token.routed(item)),
+                            owner: segment,
+                            routed: Some(token.routed(&routed)),
                         });
                     }
                 }
                 // A lower token, or no owner named: the map unchanged, and
                 // the owner it names asked once.
                 Next::Send(match mapped {
-                    Some(owner) => Address {
+                    Some((routed, owner)) => Address {
                         owner: addressed(row.answerer, &owner),
-                        routed: Some(owner.token.routed(item)),
+                        routed: Some(owner.token.routed(&routed)),
                     },
                     None => sent.clone(),
                 })
