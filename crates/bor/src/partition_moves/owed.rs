@@ -855,6 +855,9 @@ impl Mover {
                 && (tip.head, tip.held) == (closed, closed)
                 && tip.head_digest == tip.held_digest
             {
+                // Not asked for its mark, which every source lacks: a let-go
+                // toward another database clears it, and one that was not
+                // whole was never let go (`let_go_as_read`).
                 if source.is_some_and(|source| source != d) {
                     others += 1;
                 } else {
