@@ -116,17 +116,12 @@ impl RoutedBy {
     }
 }
 
-/// When a request's lookup must have ended: after
+/// When a request's lookup, or the map's read before its re-send, must have
+/// ended: after
 /// [`routing::LOOK_UP_WITHIN`], or half of what its `deadline` leaves where
 /// that is less, the rest being the request's own.
 fn looking_up(deadline: &Deadline) -> Deadline {
     Deadline::after(routing::LOOK_UP_WITHIN.min(deadline.left() / 2))
-}
-
-/// When the map's read before a re-send must have ended: the request's
-/// `deadline` less the time its answer needs to get back.
-fn before_answering(deadline: &Deadline) -> Deadline {
-    Deadline::after(routing::hold_budget(deadline.left()))
 }
 
 impl Bus {
@@ -438,13 +433,17 @@ impl Bus {
             match next {
                 Next::Return => return answered,
                 Next::Send(to) => sent = to,
-                // Read or not, sent once more, inside the deadline.
+                // Read or not, sent once more. With no more left than an
+                // answer needs to get back, an attempt could only end "not
+                // known": the refusal is answered as it was heard.
                 Next::ReadFirst(unread) => {
-                    let ends = before_answering(deadline);
                     let read = match by {
-                        RoutedBy::Reader(reader) => reader.read_first(&ends).await,
+                        RoutedBy::Reader(reader) => reader.read_first(&looking_up(deadline)).await,
                         RoutedBy::Map(_) => false,
                     };
+                    if routing::hold_budget(deadline.left()).is_zero() {
+                        return answered;
+                    }
                     sent = if read {
                         by.address(asked, deadline).await
                     } else {

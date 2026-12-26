@@ -9,6 +9,10 @@ use crate::routing::READ_OWNER_MAP;
 
 const SECOND: Duration = Duration::from_secs(1);
 
+/// How long an answer takes here: long enough for others to miss the same
+/// meanwhile.
+const ANSWERED_IN: Duration = Duration::from_millis(10);
+
 /// The conductor's answer to a read of the map; none where it is silent.
 type Reading = Box<dyn Fn(&ReadOwnerMapRequest) -> Option<ReadOwnerMapReply> + Send + Sync>;
 
@@ -74,8 +78,7 @@ impl Backend for Broker {
         self.asked.lock().unwrap().push(said);
         Box::pin(async move {
             if let Some(answered) = answered {
-                // Long enough for others to miss the same meanwhile.
-                meridian_clock::wait(Duration::from_millis(10)).await;
+                meridian_clock::wait(ANSWERED_IN).await;
                 return answered;
             }
             meridian_clock::wait(timeout).await;
@@ -405,17 +408,43 @@ async fn a_refusal_naming_a_lower_token_reads_the_map_unless_its_answer_is_behin
     }
 }
 
-/// The read is inside the request's deadline, and one nobody answers leaves
-/// the one re-send, as it was, the time an answer needs to get back.
+/// The read is bounded as a lookup is, and one nobody answers leaves the one
+/// re-send, as it was, the rest of the deadline: a fenced writer's successor
+/// under the same owner value answers it.
 #[tokio::test(start_paused = true)]
 async fn a_silent_read_first_leaves_one_re_send_inside_the_deadline() {
-    let asker = having_read(|_| None, |_| refused_at(0, "", 0)).await;
-    let start = meridian_clock::moment();
-    asker.order().await.expect_err("refused twice");
-    assert!(meridian_clock::moment() - start <= SECOND);
+    let refused = std::sync::atomic::AtomicBool::new(false);
+    let asker = having_read(
+        |_| None,
+        move |_| match refused.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            true => Some(answered()),
+            false => refused_at(0, "", 0),
+        },
+    )
+    .await;
+    let served = asker.order_within(5 * SECOND).await;
+    served.expect("answered by the seat's next holder");
     assert_eq!(asker.asked(), ["g1 P1@4", "read 5", "g1 P1@4"]);
     let given = asker.broker.given.lock().unwrap().clone();
-    assert_eq!(given, [SECOND, SECOND / 4], "ANSWER_BACK");
+    let rest = 5 * SECOND - ANSWERED_IN - routing::LOOK_UP_WITHIN;
+    assert_eq!(given, [5 * SECOND, rest]);
+}
+
+/// Of a short deadline the read takes half of what is left. What is left
+/// then is no longer than an answer needs to get back, so nothing is sent
+/// that could only end "not known": the refusal is answered as it was heard.
+#[tokio::test(start_paused = true)]
+async fn a_read_first_that_leaves_no_time_for_an_answer_ends_in_the_refusal() {
+    let asker = having_read(|_| None, |_| refused_at(0, "", 0)).await;
+    let start = meridian_clock::moment();
+    let left = SECOND * 2 / 5;
+    let refused = asker.order_within(ANSWERED_IN + left).await.unwrap_err();
+    assert_eq!(meridian_clock::moment() - start, ANSWERED_IN + left / 2);
+    let BusError::HandlerFailed { detail, .. } = refused else {
+        panic!("{refused:?}")
+    };
+    assert!(routing::is_ownership_refusal(&detail), "{detail}");
+    assert_eq!(asker.asked(), ["g1 P1@4", "read 5"]);
 }
 
 /// A request that names no item goes to `any` whatever the map says, so
