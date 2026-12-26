@@ -6040,6 +6040,9 @@ impl Lake {
         }
         let heads = self.store.heads_of(&own);
         let mut heads = heads.map_err(|failed| failed.to_string())?;
+        // One with no head was never written: no read of it, each of which
+        // looks at the ownership record again.
+        let written = |of: &&String| heads.keys().any(|at| crate::range::dataset_of(at) == **of);
         let now = self.clock.now_ns();
         let subjects: Vec<String> = request
             .subjects
@@ -6049,7 +6052,7 @@ impl Lake {
         let mut latest: BTreeMap<(String, String, String), meridian_domain::v1::Trade> =
             BTreeMap::new();
         for subject in &subjects {
-            for dataset in &own {
+            for dataset in own.iter().filter(written) {
                 // The last day first, then wider, so a quiet subject's last
                 // trade is found without reading all its history.
                 for days in [1_i64, 7, 30, 365] {

@@ -814,3 +814,29 @@ async fn a_cursor_without_marks_is_refused() {
     let refused = page_at(&reading(&primary, None, 2), 0, (0, 1, &old)).unwrap_err();
     assert_eq!(refused, "cursor: not a cursor this lake gave");
 }
+
+/// A plugin's last trades in a dataset never written read no rows: its heads
+/// say it has none. Each read of it, one a subject and window, looked at the
+/// ownership record again for where it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_last_trades_of_a_dataset_never_written_are_read_nowhere() {
+    let h = harness();
+    h.lake.configured(&live_configuration());
+    let read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&read);
+    h.store.on_rows_read(move || {
+        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    });
+    let asked = meridian_domain::v1::ListTradesRequest {
+        subjects: vec![SubjectRef {
+            entity_id: BTC.into(),
+            ..Default::default()
+        }],
+        latest_recorded: true,
+        ..Default::default()
+    };
+    let plugin = envelope("coinbase-1", true, "");
+    let own = tokio::task::block_in_place(|| h.lake.latest_recorded(&asked, &plugin)).unwrap();
+    assert_eq!((own.trades.len(), own.datasets.len()), (0, 1));
+    assert_eq!(read.load(std::sync::atomic::Ordering::SeqCst), 0, "reads");
+}
