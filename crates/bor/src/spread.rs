@@ -501,7 +501,6 @@ impl Store for Spread {
             // A move's open in this database, the account closed in another:
             // everything that one holds of it copied here first (step 3d;
             // section 6.4, "a move between databases copies the data").
-            // INTERIM(v33): for up to about a minute past twice moves.switchSeconds, longer while a database is silent, an account whose move was overtaken by a move of its target partition can appear twice in book health, positions and attributes read across every account, from its source and from the copy not opened, so totals over those reads count it twice; nothing is stored twice (by reading; no test); ended by a read of every account giving an account between its close and its open by its source alone (DL 2026-12-25)
             if crate::moves::is_book_open(idempotency_key, &caller.sender) {
                 self.bring_in(account_id, d, idempotency_key)?;
             }

@@ -229,6 +229,64 @@ async fn every_read_gives_an_account_moved_on_from_a_partition_not_let_go_once()
     blocking(move || drop(h));
 }
 
+/// Closed in database 2 toward a partition of database 1, copied there by an
+/// open that got no further, and that partition then moved to database 0,
+/// database 1 letting nothing go: given once by every read, from where it
+/// closed. Before, databases 1 and 2 both gave it, by the one close each
+/// holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn every_read_gives_an_account_copied_for_an_open_its_partition_moved_from_once() {
+    let (from, to) = (partition_of(1, 0), partition_of(1, 1));
+    let placed = [(from.clone(), 2)];
+    let h = blocking(|| databases_placing(3, None, &placed));
+    let account = accounts_in("ACC-CROSSED-COPY", &from, 1, &h.one.0, h.one.1.as_ref())
+        .await
+        .remove(0);
+    let beside = accounts_in("ACC-CROSSED-BESIDE", &to, 1, &h.one.0, h.one.1.as_ref())
+        .await
+        .remove(0);
+    let whole: Vec<usize> = blocking(|| {
+        let reads = every_read().into_iter();
+        reads
+            .map(|(_, read)| read(h.zero.1.as_ref()).unwrap())
+            .collect()
+    });
+    let stop = |point: &'static str, key: &str| {
+        let stopped = |_: &str| -> Result<(), String> { Err("stopped here".into()) };
+        points::arm(point, key, Arc::new(stopped));
+    };
+    stop("book.account.switched", &account);
+    let closed = moved_by_request(&h, 1, &account, &to).await;
+    points::disarm("book.account.switched", &account);
+    assert!(closed.is_err(), "closed, and not opened: {closed:?}");
+    // Its open asked in database 1: the account copied, and nothing decided.
+    blocking(|| {
+        let journal = h.one.1.database(2).journal(&account).unwrap();
+        let close = journal.last().expect("its close");
+        let key = meridian_bor::moves::open_key(&account, &from, close.first_sequence);
+        let opened = h.one.1.act(&account, "copied", &key, b"", &mut |_, _| {
+            Err(StoreError::Unavailable("its opener stopped".into()))
+        });
+        assert!(opened.is_err(), "copied, and not opened");
+    });
+    stop("book.forget.listed", &to);
+    moved_and_written(&h, &to, 0, &beside).await;
+    points::disarm("book.forget.listed", &to);
+    let rows: Vec<_> = blocking(|| (0..3).map(|d| held_whole(&h, d, &account).0).collect());
+    let there = Some(to.clone());
+    assert_eq!(rows[1..], [there.clone(), there], "in 1 as in 2: {rows:?}");
+    let mut wrong = Vec::new();
+    for ((name, read), whole) in every_read().into_iter().zip(&whole) {
+        let given = blocking(|| read(h.zero.1.as_ref()));
+        if !matches!(&given, Ok(given) if given == whole) {
+            wrong.push(format!("{name}: {whole}, then {given:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert!(blocking(|| swept_until_opened(&h, &account, &to)));
+    blocking(move || drop(h));
+}
+
 /// An account first placed by a member whose map is from before its
 /// partition moved: refused by the head let go here, and placed where the
 /// partition is written once the member's map is read again. Before, its row

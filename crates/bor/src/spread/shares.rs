@@ -103,6 +103,9 @@ impl Spread {
         for share in &mut shares {
             share.routed = self.routed_of(&share.partitions, found);
         }
+        // The one database each account between its close and its open is
+        // given by.
+        let mut given: BTreeMap<String, usize> = BTreeMap::new();
         for (d, store) in self.stores.iter().enumerate() {
             // By the database that writes each named partition.
             let mut toward = vec![BTreeMap::new(); self.stores.len()];
@@ -117,11 +120,22 @@ impl Spread {
                 if accounts.is_empty() {
                     continue;
                 }
-                for account in store.not_opened(&accounts, &self.stores[e])? {
+                for (account, made_in) in store.not_opened(&accounts, &self.stores[e])? {
                     shares[e].not.push(account.clone());
-                    shares[d].also.push(account);
+                    // A database it was copied into and not opened in holds
+                    // the same close, and says so too once the partition the
+                    // close names moved on to a third: its source's word
+                    // goes first, and where that partition moved as well,
+                    // either's, so it is given once and never by none.
+                    let first = *given.entry(account.clone()).or_insert(d);
+                    if first != d && made_in.iter().any(|p| written[d].contains(p)) {
+                        given.insert(account, d);
+                    }
                 }
             }
+        }
+        for (account, d) in given {
+            shares[d].also.push(account);
         }
         // A test moves a partition here: each database's share decided, and
         // none of them read yet.
