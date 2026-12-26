@@ -834,6 +834,60 @@ fn a_seat_holders_login_seeds_its_own_stores_items_only() {
     assert_eq!(seed(&mut book, &p0, 0, 0, 4).expect("its own"), 4);
 }
 
+/// M5 5.1, 2.1: the book and the instrument store read the owner map in the
+/// control database under their own logins, through the reader each process
+/// has, and hold the lake's entries, to which alone their requests are
+/// routed. The dashboard, no seat holder, can't: it asks the conductor.
+#[test]
+fn a_seat_holders_login_reads_the_owner_map() {
+    use meridian_bus::routing::OwnerMap;
+    use meridian_changes::assignment::{seed, Item};
+    use meridian_changes::generation::Unread;
+    use meridian_changes::seat::{pass_seed, seed as seed_seat, Seat};
+    use std::sync::Arc;
+    let deployed = deployed("owner_map");
+    meridian_changes::scratch::answered_here(&mut deployed.admin());
+    let seat = |store: &str| Seat {
+        store: store.into(),
+        writer_group: 0,
+        writer_groups: 1,
+    };
+    for (store, item) in [("lake", "control"), ("bor", "P0")] {
+        let mut own = deployed.login(&format!("meridian_{store}"), SERVING_PASSWORD);
+        seed_seat(&mut own, &seat(store), 3).unwrap();
+        let item = Item {
+            store: store.into(),
+            item: item.into(),
+        };
+        seed(&mut own, &item, 0, 0, 3).unwrap();
+        pass_seed(&mut own, store).unwrap();
+    }
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let read = |component: &str| {
+        let login = deployed
+            .serving
+            .replacen(SERVING, &format!("meridian_{component}"), 1);
+        let open = move || {
+            postgres::Client::connect(&login, postgres::NoTls)
+                .map_err(|failed| Unread::Failed(meridian_changes::serving::described(&failed)))
+        };
+        let map = Arc::new(OwnerMap::new());
+        let map_read = Arc::clone(&map);
+        let reader = meridian_member::owner_map::on_the_record(component, Arc::new(open), map_read);
+        let read = runtime.block_on(reader.read());
+        read.map(|()| map).map_err(|unread| unread.to_string())
+    };
+    for component in ["bor", "instrument"] {
+        let map = read(component).unwrap_or_else(|unread| panic!("{component}: {unread}"));
+        let owner = map.item("lake", "control").expect("the lake's");
+        assert_eq!(owner.segment, "g0", "{component}");
+        assert!(map.shape("lake").is_some() && map.read_position().is_some());
+        assert!(map.item("bor", "P0").is_none(), "{component}");
+    }
+    let refused = read("dashboard").err().expect("no seat holder's login");
+    assert!(refused.contains("permission denied"), "{refused}");
+}
+
 /// M2 2.1 (A12: "only the book's login writes account rows"), 4.5: the
 /// lake's login can neither place an account, seed accounts' rows nor move
 /// one (DL 2026-12-20, 4e option B); the book's places it.

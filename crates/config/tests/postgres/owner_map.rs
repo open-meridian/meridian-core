@@ -1,7 +1,7 @@
 //! The owner map read from the record and its tail (M5 5.1; M2 2.3; v32
-//! item 3): every item with the record's token, a page cut only between two
-//! changes, an account looked up and never listed, and a change published
-//! once it commits.
+//! item 3): every item with the record's token, a page cut between two
+//! changes or, by a cursor, inside one, an account looked up and never
+//! listed, and a change published once it commits.
 
 use super::assignment::item;
 use super::ownership::{client, raise, seed, take};
@@ -9,19 +9,27 @@ use super::*;
 use meridian_bus::sender::{Class, Sender, Verified};
 use meridian_changes::assignment::{self, Change, Moved, Mover};
 use meridian_changes::owner_map::{
-    read, Alone, Asked, NotRead, Page, Position, ENTRIES_MOST, HEADROOM,
+    read, read_as, After, Alone, Asked, NotRead, Page, Position, ENTRIES_MOST, HEADROOM,
 };
 use meridian_changes::scratch::answered_here;
 use meridian_changes::token::Token;
 use meridian_config::owner_map::{answered, changed_subject, spawn_tail, Whose};
 use meridian_config::shared::Shared;
 use meridian_domain::v1::{
-    DatasetEntitlement, OwnerMapChangedEvent, OwnerMapEntry, OwnerMapEntryState,
+    DatasetEntitlement, OwnerMapChangedEvent, OwnerMapEntry, OwnerMapEntryState, ReadOwnerMapReply,
     ReadOwnerMapRequest, StoreShape,
 };
 use meridian_pb::v1::{Catalogue, DatasetDeclaration};
 use prost::Message;
 use std::time::{Duration, Instant};
+
+#[path = "owner_map_bounded.rs"]
+mod bounded;
+#[path = "owner_map_reader.rs"]
+mod reader;
+
+/// The bound an answer is held to.
+const BOUND: Duration = Duration::from_secs(2);
 
 /// The book at two writer groups, P0 and P1 in group 0 and P2 in group 1,
 /// and the lake at one, with its control partition and two datasets, one
@@ -56,6 +64,11 @@ fn all() -> Asked {
         stores: vec!["bor".into(), "lake".into()],
         ..Default::default()
     }
+}
+
+/// The items `reply` tells, in its order.
+fn named(reply: &ReadOwnerMapReply) -> Vec<String> {
+    reply.entries.iter().map(|e| e.item.clone()).collect()
 }
 
 fn items(page: &Page) -> Vec<&str> {
@@ -367,81 +380,338 @@ fn a_take_of_a_group_is_one_change_for_all_its_items() {
 /// The bytes one entry of the book takes in an answer, and some: not two.
 const ONE_ENTRY: usize = 45;
 
-/// A take that touched more than an answer carries is refused by name: its
-/// store, its owner, its position and how many, never a cut list and never
-/// an empty one.
-#[test]
-fn a_take_past_the_payload_is_refused_by_name() {
-    let (_url, store, mut record) = mapped("map_past");
-    let from = read(&mut record, None, &all()).unwrap().position;
-    take(&mut record, "bor", 0, 2, (None, 4), "bor-0").unwrap();
-    let small = Asked {
-        bytes_most: ONE_ENTRY,
-        ..all()
-    };
-    let refused = store
-        .owner_map(
-            Default::default(),
-            Some(from),
-            BOUND,
-            &|_| Ok(small.clone()),
-        )
-        .unwrap_err();
-    assert!(refused.contains("failed-precondition"), "{refused}");
-    let position = format!("position {}", from.sequence + 1);
-    for named in ["bor's in g0", position.as_str(), "2 entries"] {
-        assert!(refused.contains(named), "{named}: {refused}");
+/// The request that reads on after `reply`: its position, its generation and
+/// its cursor, each named back.
+fn on_after(reply: &ReadOwnerMapReply) -> ReadOwnerMapRequest {
+    ReadOwnerMapRequest {
+        after_map_position: reply.map_position,
+        after_generation: reply.generation,
+        cursor: reply.next_cursor.clone(),
+        ..Default::default()
     }
 }
 
-/// Over the bus an asker can't read on, so a listing past one answer is
-/// refused by name: cut, it would read as the whole map with its newest
-/// changes missing. The bytes alone decide what one answer holds.
+/// A listing past one answer is read on by the position and the generation
+/// each answer gives: every item once, to an answer that holds none, which
+/// says its generation as every other does.
 #[test]
-fn a_listing_past_one_answer_is_refused_by_name_and_never_cut() {
-    let (_url, store, mut record) = mapped("map_past_one");
-    let listing = |payload_most| {
-        let request = ReadOwnerMapRequest::default();
-        answered(&store, &Verified::Here, &request, payload_most)
+fn a_listing_past_one_answer_is_read_on_by_its_position_and_generation() {
+    let (_url, store, _record) = mapped("map_read_on");
+    let listing = |request: &ReadOwnerMapRequest| {
+        answered(&store, &Verified::Here, request, HEADROOM + 2 * ONE_ENTRY).unwrap()
     };
-    let refused = listing(HEADROOM + 2 * ONE_ENTRY)
-        .map(|cut| cut.entries.len())
-        .unwrap_err();
-    assert!(refused.contains("failed-precondition"), "{refused}");
-    let bytes = format!("{} bytes", 2 * ONE_ENTRY);
-    for named in ["7 entries", bytes.as_str()] {
-        assert!(refused.contains(named), "{named}: {refused}");
-    }
-
-    for n in 0..ENTRIES_MOST {
-        assignment::seed(&mut record, &item("lake", &format!("feed-2:d{n}")), 0, 0, 1).unwrap();
-    }
-    let whole = listing(1024 * 1024).unwrap();
-    assert_eq!(whole.entries.len(), 7 + ENTRIES_MOST);
-}
-
-/// The same take, read across answers with bundle 32.1's cursor inside a
-/// position: each item once, and the read ends. Red until core pins it.
-// INTERIM(v32): held out until bundle 32.1's cursor lets an answer be cut inside a change
-#[test]
-#[ignore = "not built yet: bundle 32.1's cursor inside a position"]
-fn a_take_past_the_payload_is_read_across_answers() {
-    let (_url, _store, mut record) = mapped("map_across");
-    let mut after = read(&mut record, None, &all()).unwrap().position;
-    take(&mut record, "bor", 0, 2, (None, 4), "bor-0").unwrap();
-    let mut seen = Vec::new();
-    for _ in 0..4 {
-        let small = Asked {
-            bytes_most: ONE_ENTRY,
-            ..all()
-        };
-        let page = read(&mut record, Some(after), &small)
-            .expect("a change past one answer is read across two");
-        after = page.position;
-        seen.extend(page.entries.into_iter().map(|entry| entry.item));
-    }
+    let (mut request, mut seen, mut answers) = (ReadOwnerMapRequest::default(), Vec::new(), 0);
+    let last = loop {
+        let reply = listing(&request);
+        assert!(reply.generation > 0, "{reply:?}");
+        answers += 1;
+        if reply.entries.is_empty() || answers > 9 {
+            break reply;
+        }
+        assert!(reply.entries.len() < 7, "cut to what one answer holds");
+        request = on_after(&reply);
+        seen.extend(reply.entries.into_iter().map(|entry| entry.item));
+    };
+    assert!(answers > 2, "two answers of entries or more");
     seen.sort();
-    assert_eq!(seen, ["P0", "P1"]);
+    assert_eq!(
+        seen,
+        [
+            "P0",
+            "P1",
+            "P2",
+            "control",
+            "feed-1:daily/0000-7fff",
+            "feed-1:daily/8000-ffff",
+            "feed-1:minute"
+        ]
+    );
+    // Told nothing new by its position and generation, both as named.
+    assert_eq!(on_after(&last), request);
+    assert!(last.shapes.is_empty());
+}
+
+/// A generation only rises, so one named above the record's own shows a
+/// record left behind: unavailable, naming both, and never its older map.
+#[test]
+fn a_generation_named_above_the_records_is_unavailable() {
+    let (_url, store, _record) = mapped("map_left_behind");
+    let ask =
+        |request: &ReadOwnerMapRequest| answered(&store, &Verified::Here, request, 1024 * 1024);
+    let held = ask(&ReadOwnerMapRequest::default()).unwrap();
+    let above = ReadOwnerMapRequest {
+        after_generation: held.generation + 1,
+        ..on_after(&held)
+    };
+    let refused = ask(&above).map(|reply| reply.entries.len()).unwrap_err();
+    assert!(refused.contains("unavailable"), "{refused}");
+    for named in [
+        format!("generation {}", held.generation + 1),
+        format!("own, {}", held.generation),
+    ] {
+        assert!(refused.contains(&named), "{named}: {refused}");
+    }
+}
+
+/// A sequence of 0 names no position, whatever generation is beside it: a
+/// record that has shown no change yet is not at the asker's position, and
+/// a store whose seed has not passed is refused, never "nothing new".
+#[test]
+fn a_named_sequence_of_0_is_none_named() {
+    let (url, store) = store_at("map_from_0");
+    let mut record = client(&url);
+    answered_here(&mut record);
+    let row = record
+        .query_one(
+            "SELECT sequence, generation FROM ownership_map_position()",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(row.get::<_, i64>(0), 0, "nothing shown yet");
+    let request = ReadOwnerMapRequest {
+        after_generation: row.get::<_, i32>(1) as u32,
+        ..Default::default()
+    };
+    let refused = answered(&store, &Verified::Here, &request, 1024 * 1024)
+        .map(|reply| reply.entries.len())
+        .unwrap_err();
+    assert!(refused.contains("seed"), "{refused}");
+}
+
+/// A take that touched more than an answer carries, read across answers by
+/// the contract's cursor: each item once, complete no further than it was
+/// read on from until the last of them, and every one with the shapes.
+#[test]
+fn a_take_past_the_payload_is_read_across_answers() {
+    let (_url, store, mut record) = mapped("map_across");
+    let ask = |request: &ReadOwnerMapRequest, most| {
+        answered(&store, &Verified::Here, request, HEADROOM + most).unwrap()
+    };
+    let held = ask(&ReadOwnerMapRequest::default(), 1024);
+    take(&mut record, "bor", 0, 2, (None, 4), "bor-0").unwrap();
+    let first = ask(&on_after(&held), ONE_ENTRY);
+    assert_eq!(named(&first), ["P0"]);
+    assert_eq!(first.map_position, held.map_position, "no position whole");
+    assert!(!first.next_cursor.is_empty());
+    let last = ask(&on_after(&first), ONE_ENTRY);
+    assert_eq!(named(&last), ["P1"]);
+    assert_eq!(last.map_position, held.map_position + 1);
+    assert_eq!(last.next_cursor, "", "it stops at the end of a position");
+    assert_eq!((first.shapes.len(), last.shapes.len()), (2, 2));
+    let nothing = ask(&on_after(&last), ONE_ENTRY);
+    assert!(nothing.entries.is_empty() && nothing.next_cursor.is_empty());
+}
+
+/// A listing from the first entry whose first change is past one answer
+/// names position 0 back with its cursor, and is read on to its end.
+#[test]
+fn a_first_change_past_the_payload_is_read_on_from_position_0() {
+    let (_url, store, mut record) = mapped("map_across_0");
+    raise(&mut record, "restore", Some("r-1"), 200).unwrap();
+    let (mut request, mut seen) = (ReadOwnerMapRequest::default(), Vec::new());
+    for answer in 0..9 {
+        let reply = answered(&store, &Verified::Here, &request, HEADROOM + 100).unwrap();
+        if reply.entries.is_empty() {
+            break;
+        }
+        assert_eq!(reply.map_position == 0, !reply.next_cursor.is_empty());
+        assert!(
+            answer > 0 || reply.map_position == 0,
+            "cut inside the raise"
+        );
+        seen.extend(named(&reply));
+        request = on_after(&reply);
+    }
+    // In the order of their bytes, whatever the database's collation.
+    assert_eq!(
+        seen,
+        [
+            "P0",
+            "P1",
+            "P2",
+            "control",
+            "feed-1:daily/0000-7fff",
+            "feed-1:daily/8000-ffff",
+            "feed-1:minute"
+        ]
+    );
+}
+
+/// One change's entries are told in the order of their bytes, which is the
+/// cursor's, whatever the database's collation: none is told twice, and none
+/// skipped.
+#[test]
+fn a_change_is_read_across_answers_in_the_order_of_its_items_bytes() {
+    let (_url, store, mut record) = mapped("map_across_bytes");
+    let mut names = ["b:x", "B:x", "a-b:x", "ab:x", "a:x", "A:x", "a_b:x"];
+    for name in names {
+        assignment::seed(&mut record, &item("lake", name), 0, 0, 1).unwrap();
+    }
+    let ask = |request: &ReadOwnerMapRequest, most| {
+        answered(&store, &Verified::Here, request, HEADROOM + most).unwrap()
+    };
+    let mut request = on_after(&ask(&ReadOwnerMapRequest::default(), 4096));
+    take(&mut record, "lake", 0, 1, (None, 2), "lake-0").unwrap();
+    let mut seen = Vec::new();
+    for _ in 0..20 {
+        let reply = ask(&request, 70);
+        if reply.entries.is_empty() {
+            break;
+        }
+        seen.extend(named(&reply));
+        request = on_after(&reply);
+    }
+    seen.retain(|item| item.ends_with(":x"));
+    names.sort();
+    assert_eq!(seen, names);
+}
+
+/// The map as `asked`, read on `after`.
+fn on(record: &mut postgres::Client, after: After, asked: Asked) -> Page {
+    let by = Default::default();
+    read_as(
+        record,
+        by,
+        Some(after),
+        |unread: NotRead| unread,
+        |_| Ok(asked),
+    )
+    .unwrap()
+}
+
+/// What changes between two answers inside one change is told at its new
+/// position, and hides nothing: neither the last entry told, gone from the
+/// change, nor a page of [`ENTRIES_MOST`] entries told already, with none of
+/// the change's left.
+#[test]
+fn a_change_between_two_answers_inside_one_is_read_and_skips_nothing() {
+    let (_url, _store, mut record) = mapped("map_across_changed");
+    let names: Vec<String> = (0..ENTRIES_MOST + 20)
+        .map(|at| format!("f:{at:05}"))
+        .collect();
+    for name in &names {
+        assignment::seed(&mut record, &item("lake", name), 0, 0, 1).unwrap();
+    }
+    let lake = |bytes_most| Asked {
+        stores: vec!["lake".into()],
+        datasets: Some(names.clone()),
+        bytes_most,
+        ..Default::default()
+    };
+    let held = read(&mut record, None, &lake(1024 * 1024)).unwrap();
+    take(&mut record, "lake", 0, 1, (None, 2), "lake-0").unwrap();
+    let whole = on(&mut record, held.position.into(), lake(usize::MAX));
+    assert_eq!(whole.entries.len(), names.len());
+    let bytes = |entries: &[OwnerMapEntry]| {
+        ReadOwnerMapReply {
+            entries: entries.to_vec(),
+            ..Default::default()
+        }
+        .encoded_len()
+    };
+    let but_one = names.len() - 1;
+    let first = on(
+        &mut record,
+        held.position.into(),
+        lake(bytes(&whole.entries[..but_one])),
+    );
+    assert_eq!(first.entries.len(), but_one);
+    let inside = first.inside.clone().unwrap();
+    assert_eq!(inside.item, names[but_one - 1]);
+
+    // The last told and the one not told, each changed since.
+    for name in &names[but_one - 1..] {
+        record
+            .batch_execute(&format!(
+                "BEGIN;
+                 UPDATE ownership_change_head SET last_sequence = last_sequence + 1;
+                 INSERT INTO ownership_change (sequence, at, what, was, became, who, cause)
+                 SELECT h.last_sequence, clock_timestamp(), 'assignment:lake/{name}', NULL,
+                        'changed', session_user, 'changed'
+                   FROM ownership_change_head h;
+                 COMMIT;"
+            ))
+            .unwrap();
+    }
+    // Another store's, past them all: the last answer is complete to it.
+    take(&mut record, "bor", 0, 2, (None, 4), "bor-0").unwrap();
+    let book = Asked {
+        stores: vec!["bor".into()],
+        ..Default::default()
+    };
+    let newest = read(&mut record, None, &book).unwrap().position;
+    let after = After {
+        position: first.position,
+        inside: Some(inside),
+    };
+    let rest = on(&mut record, after, lake(1024 * 1024));
+    assert_eq!(items(&rest), names[but_one - 1..]);
+    assert_eq!(rest.inside, None);
+    assert_eq!(rest.position, newest, "nothing told already counts as left");
+}
+
+/// A cursor is good with the position and the generation of its answer
+/// alone: with another position, or not one at all, it is refused by its
+/// field; of another generation, the map is answered whole; and past the
+/// record's newest change, the record was left behind, unavailable.
+#[test]
+fn a_cursor_that_is_not_the_answers_own_is_refused_or_answered_whole() {
+    let (_url, store, mut record) = mapped("map_cursor");
+    let ask = |request: &ReadOwnerMapRequest, most| {
+        answered(&store, &Verified::Here, request, HEADROOM + most)
+    };
+    let held = ask(&ReadOwnerMapRequest::default(), 1024).unwrap();
+    take(&mut record, "bor", 0, 2, (None, 4), "bor-0").unwrap();
+    let first = ask(&on_after(&held), ONE_ENTRY).unwrap();
+    let cut = on_after(&first);
+    let refused = |request: ReadOwnerMapRequest, status: &str| {
+        let refused = ask(&request, 1024)
+            .map(|reply| named(&reply))
+            .expect_err(status);
+        assert!(refused.contains(status), "{refused}");
+        refused
+    };
+    let (sequence, generation) = (cut.after_map_position, cut.after_generation);
+    for cursor in [
+        "nothing".to_string(),
+        format!("{sequence}:{generation}:x:bor:P0"),
+        format!("{sequence}:{generation}:{sequence}:bor:P0"),
+        format!("{}\0", cut.cursor),
+    ] {
+        let not_one = ReadOwnerMapRequest {
+            cursor,
+            ..cut.clone()
+        };
+        assert!(refused(not_one, "invalid-argument").contains("not a cursor"));
+    }
+    let moved = ReadOwnerMapRequest {
+        after_map_position: sequence - 1,
+        ..cut.clone()
+    };
+    assert!(refused(moved, "invalid-argument").contains("another position"));
+    let past = ReadOwnerMapRequest {
+        cursor: format!("{sequence}:{generation}:{}:bor:P0", sequence + 9),
+        ..cut.clone()
+    };
+    let past = refused(past, "unavailable");
+    assert!(
+        past.contains(&format!("position {}", sequence + 9)),
+        "{past}"
+    );
+
+    // Of another generation than the one named beside it, and than the
+    // record's own.
+    let other = ReadOwnerMapRequest {
+        after_generation: generation - 1,
+        ..cut.clone()
+    };
+    assert_eq!(ask(&other, 1024).unwrap().entries.len(), 7);
+    raise(&mut record, "restore", Some("r-1"), 200).unwrap();
+    let whole = ask(&cut, 1024).unwrap();
+    assert_eq!(whole.entries.len(), 7);
+    assert!(whole.generation > generation);
+    // Whole, and cut inside its first change: from 0, not the position named.
+    assert_eq!(ask(&cut, 100).unwrap().map_position, 0);
 }
 
 /// M5 5.1 (2026-12-21): an account's row is looked up only when it is asked
@@ -715,7 +985,9 @@ fn one_listing_of_1608_ranges_is_one_answer_inside_the_deadline() {
                 stores: vec!["bor".into(), "lake".into()],
                 ..Default::default()
             };
-            let page = store.owner_map(Default::default(), after, BOUND, &|_| Ok(asked.clone()));
+            let page = store.owner_map(Default::default(), after.map(After::from), BOUND, &|_| {
+                Ok(asked.clone())
+            });
             reply = Some(page.unwrap());
             took.push(started.elapsed());
         }
@@ -723,10 +995,12 @@ fn one_listing_of_1608_ranges_is_one_answer_inside_the_deadline() {
         (reply.unwrap(), took[10], took[19])
     };
     let (page, median, most) = timed(None);
-    let reply = meridian_domain::v1::ReadOwnerMapReply {
+    let reply = ReadOwnerMapReply {
         entries: page.entries,
         map_position: page.position.sequence,
+        generation: page.position.generation,
         shapes: page.shapes,
+        ..Default::default()
     };
     assert_eq!(reply.entries.len(), 1608);
     eprintln!(
@@ -863,11 +1137,11 @@ fn a_position_of_another_generation_is_answered_the_whole_map() {
     }
 }
 
-/// Over the bus an asker can't say its generation yet, so a position is no
-/// ground for "nothing new": the map is answered whole, over a raise that
-/// took the number of the one change lost too.
+/// A position named with no generation is no ground for "nothing new": the
+/// map is answered whole, over a raise that took the number of the one
+/// change lost too.
 #[test]
-fn a_request_that_cannot_name_its_generation_is_answered_the_whole_map() {
+fn a_request_that_names_no_generation_is_answered_the_whole_map() {
     let (_url, store, mut record) = mapped("map_unnamed_generation");
     changed_five_times(&mut record);
     let listing = |after: u64| {
@@ -930,7 +1204,7 @@ fn nothing_new_is_answered_before_the_scope_and_a_shapes_change_is_new() {
         ..Default::default()
     };
     let nothing = store
-        .owner_map(whose, Some(held.position), BOUND, &|_| {
+        .owner_map(whose, Some(held.position.into()), BOUND, &|_| {
             panic!("the scope is not read")
         })
         .unwrap();
@@ -939,7 +1213,7 @@ fn nothing_new_is_answered_before_the_scope_and_a_shapes_change_is_new() {
 
     seed(&mut record, "lake", 2, 0, 2).unwrap();
     let after = store
-        .owner_map(whose, Some(held.position), BOUND, &|_| Ok(all()))
+        .owner_map(whose, Some(held.position.into()), BOUND, &|_| Ok(all()))
         .unwrap();
     assert!(after.position.sequence > held.position.sequence);
     let number = |page: &Page| {
@@ -959,7 +1233,9 @@ fn nothing_new_is_answered_before_the_scope_and_a_shapes_change_is_new() {
         ..all()
     };
     let unseen = store
-        .owner_map(whose, Some(after.position), BOUND, &|_| Ok(lake.clone()))
+        .owner_map(whose, Some(after.position.into()), BOUND, &|_| {
+            Ok(lake.clone())
+        })
         .unwrap();
     assert!(unseen.position.sequence > after.position.sequence);
     assert!(unseen.entries.is_empty());
@@ -976,9 +1252,11 @@ fn a_shape_changed_between_two_answers_is_in_the_rest_of_the_run() {
         bytes_most: 2 * ONE_ENTRY,
         ..all()
     };
-    let next = |after| {
+    let next = |after: Option<Position>| {
         store
-            .owner_map(Default::default(), after, BOUND, &|_| Ok(two.clone()))
+            .owner_map(Default::default(), after.map(After::from), BOUND, &|_| {
+                Ok(two.clone())
+            })
             .unwrap()
     };
     let lake = |page: &Page| {
@@ -1027,7 +1305,7 @@ fn a_lookup_at_the_records_own_position_is_answered_its_entry() {
     ] {
         for at in [newest, first] {
             let page = store
-                .owner_map(whose, Some(at), BOUND, &|_| {
+                .owner_map(whose, Some(at.into()), BOUND, &|_| {
                     Ok(Asked {
                         stores: vec!["bor".into()],
                         alone: Some(alone.clone()),
@@ -1037,6 +1315,14 @@ fn a_lookup_at_the_records_own_position_is_answered_its_entry() {
                 .unwrap();
             assert_eq!(items(&page), ["P2"], "{whose:?} at {at:?}");
             assert_eq!(page.shapes.len(), 1);
+            // The record's own read holds a lookup to the same.
+            let asked = Asked {
+                stores: vec!["bor".into()],
+                alone: Some(alone.clone()),
+                ..Default::default()
+            };
+            let read = read(&mut record, Some(at), &asked).unwrap();
+            assert_eq!(items(&read), ["P2"], "{alone:?} at {at:?}");
         }
     }
 }
@@ -1189,160 +1475,4 @@ fn a_plugins_scope_is_read_with_the_map_and_never_from_a_shared_snapshot() {
     entitled(&active, false);
     let refused = alone(&standby).unwrap_err();
     assert!(refused.contains("permission-denied"), "{refused}");
-}
-
-/// Nothing in an answer waits past its bound: not the configuration a
-/// plugin's scope is read from, and not the record. Each held locked, an
-/// asker is told the record is silent inside its own deadline.
-#[test]
-fn a_locked_table_is_unavailable_inside_the_askers_deadline() {
-    let (url, store, _record) = mapped("map_locked");
-    feed_and_signal(&store);
-    let store: Arc<dyn Store> = Arc::new(Shared::new(Arc::new(store)));
-    for table in [
-        "config_known_plugin",
-        "ownership_shape",
-        "ownership_assignment",
-    ] {
-        let mut holder = client(&url);
-        let mut held = holder.transaction().unwrap();
-        held.batch_execute(&format!("LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE"))
-            .unwrap();
-        let (tell, answer) = std::sync::mpsc::channel();
-        let asker = Arc::clone(&store);
-        std::thread::spawn(move || {
-            let asked_at = Instant::now();
-            let said = answered(
-                asker.as_ref(),
-                &plugin("signal-1"),
-                &ReadOwnerMapRequest::default(),
-                1024 * 1024,
-            );
-            let _ = tell.send((said, asked_at.elapsed()));
-        });
-        let said = answer.recv_timeout(meridian_bus::constants::REQUEST_DEADLINE_DEFAULT_SECONDS);
-        drop(held);
-        let (said, took) = said.unwrap_or_else(|_| panic!("{table} locked: no answer"));
-        let refused = said.unwrap_err();
-        assert!(refused.contains("unavailable"), "{table}: {refused}");
-        // The mark the bus answers a component's own load by, in its place.
-        assert!(
-            !refused.contains(meridian_bus::CANCELLED_QUERY),
-            "{table}: {refused}"
-        );
-        assert!(took < Duration::from_secs(3), "{table}: {took:?}");
-    }
-    let reply = answered(
-        store.as_ref(),
-        &plugin("signal-1"),
-        &ReadOwnerMapRequest::default(),
-        1024 * 1024,
-    );
-    assert_eq!(reply.unwrap().entries.len(), 1, "and answers after");
-}
-
-/// The bound an answer is held to, and the slack a loaded machine is given
-/// around it: under an asker's deadline of 5 seconds.
-const BOUND: Duration = Duration::from_secs(2);
-const SLACK: Duration = Duration::from_millis(1500);
-
-/// `signal-1`'s listing asked of `store`: refused UNAVAILABLE, at the bound
-/// and not before or long after.
-fn unavailable_at_the_bound(store: &dyn Store) {
-    let asked_at = Instant::now();
-    let refused = answered(
-        store,
-        &plugin("signal-1"),
-        &ReadOwnerMapRequest::default(),
-        1024 * 1024,
-    )
-    .unwrap_err();
-    let took = asked_at.elapsed();
-    assert!(refused.contains("unavailable"), "{refused}");
-    assert!(
-        refused.contains(meridian_changes::seat::CONTROL_SILENT),
-        "{refused}"
-    );
-    assert!(
-        !refused.contains(meridian_bus::CANCELLED_QUERY),
-        "{refused}"
-    );
-    assert!(took >= BOUND - Duration::from_millis(100), "{took:?}");
-    assert!(took < BOUND + SLACK, "{took:?}");
-}
-
-/// Every connection of the pool's held by other answers: the wait for one
-/// is the answer's own bound, never the pool's, which is longer than any
-/// asker waits.
-#[test]
-fn an_exhausted_pool_is_unavailable_at_the_bound() {
-    let (url, _store, _record) = mapped("map_pool");
-    let store = PostgresStore::connect(&url, 1).unwrap();
-    feed_and_signal(&store);
-    std::thread::scope(|scope| {
-        let (taken, is_taken) = std::sync::mpsc::channel();
-        // Dropped where this fails, which frees the holder too.
-        let (free, freed) = std::sync::mpsc::channel::<()>();
-        let store = &store;
-        let holder = scope.spawn(move || {
-            // Held inside an answer, which has the pool's one connection.
-            store.owner_map(Default::default(), None, Duration::from_secs(60), &|_| {
-                taken.send(()).unwrap();
-                let _ = freed.recv();
-                Err("held".into())
-            })
-        });
-        is_taken.recv().unwrap();
-        unavailable_at_the_bound(store);
-        free.send(()).unwrap();
-        assert_eq!(holder.join().unwrap().unwrap_err(), "held");
-    });
-    assert_eq!(
-        answered(
-            &store,
-            &plugin("signal-1"),
-            &Default::default(),
-            1024 * 1024
-        )
-        .unwrap()
-        .entries
-        .len(),
-        1,
-        "and answers once one is free"
-    );
-}
-
-/// The bound is one for the whole answer: two locks waited for in turn, each
-/// let go inside it, the second past it, and the answer is not given a new
-/// bound for each.
-#[test]
-fn two_waits_in_turn_share_the_one_bound() {
-    let (url, store, _record) = mapped("map_shared_bound");
-    feed_and_signal(&store);
-    let mut holders = [client(&url), client(&url)];
-    let [first, second] = &mut holders;
-    let mut first = first.transaction().unwrap();
-    let mut second = second.transaction().unwrap();
-    first
-        .batch_execute("LOCK TABLE config_known_plugin IN ACCESS EXCLUSIVE MODE")
-        .unwrap();
-    second
-        .batch_execute("LOCK TABLE ownership_shape IN ACCESS EXCLUSIVE MODE")
-        .unwrap();
-    std::thread::scope(|scope| {
-        let asker = scope.spawn(|| unavailable_at_the_bound(&store));
-        std::thread::sleep(Duration::from_millis(1200));
-        drop(first);
-        // 1.8 s after the first: inside a bound of its own, past the one.
-        std::thread::sleep(Duration::from_millis(1800));
-        drop(second);
-        asker.join().unwrap();
-    });
-    let reply = answered(
-        &store,
-        &plugin("signal-1"),
-        &Default::default(),
-        1024 * 1024,
-    );
-    assert_eq!(reply.unwrap().entries.len(), 1, "and answers after");
 }

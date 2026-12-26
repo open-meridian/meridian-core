@@ -466,6 +466,10 @@ fn run() -> Result<(), String> {
     meridian_member::serve_metrics();
     on_runtime(async {
         let bus = bus_from_env(&instance_id).await?;
+        // Each request is asked of its item's owner, by the map the
+        // conductor answers; of `any` until it has answered once (M5 5.1).
+        let owners = meridian_member::owner_map::follow("dashboard", &bus);
+        meridian_member::owner_map::route(&bus, Some(owners))?;
         let records = Arc::new(RecordsCache::default());
         let sessions = Arc::new(sessions);
         let delegations = Arc::new(

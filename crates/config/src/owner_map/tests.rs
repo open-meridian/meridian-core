@@ -258,7 +258,9 @@ async fn a_silent_record_is_unavailable_and_never_an_empty_map() {
     match answer {
         Err(meridian_bus::BusError::HandlerFailed { detail, .. }) => assert_eq!(
             detail,
-            silent("the owner map was not read: this store keeps no ownership record")
+            unread(record::NotRead::Silent(
+                "this store keeps no ownership record".into()
+            ))
         ),
         other => panic!("a silent record is never answered: {other:?}"),
     }

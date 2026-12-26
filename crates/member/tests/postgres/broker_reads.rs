@@ -13,16 +13,13 @@ use std::time::Duration;
 use meridian_bus::{Bus, NatsBackend};
 use prost::Message as _;
 
-async fn runtime_bus(name: &str, sender: &str) -> Bus {
-    let url = std::env::var("MERIDIAN_TEST_BROKER_URL_RUNTIME")
-        .expect("MERIDIAN_TEST_BROKER_URL_RUNTIME is not set; run `make test-broker`.");
-    let backend = NatsBackend::connect(&url)
-        .await
-        .expect("could not reach the test broker as the runtime");
-    let bus = Bus::single(name, Arc::new(backend), meridian_member::clock());
-    bus.send_as(sender).unwrap();
-    bus
-}
+#[path = "../at_a_broker/as_the_runtime.rs"]
+mod as_the_runtime;
+mod owners;
+#[path = "../at_a_broker/what_answers.rs"]
+mod what_answers;
+
+use as_the_runtime::runtime_bus;
 
 /// One page of `domain`'s control partition: `changes` after sequence 0,
 /// nothing after.

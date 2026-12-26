@@ -41,6 +41,7 @@ mod refusals;
 mod configuration;
 pub mod edge;
 mod older;
+pub mod owner_map;
 pub mod prepared;
 mod read_after;
 mod receive;

@@ -26,4 +26,5 @@ uuid.workspace = true
 [dev-dependencies]
 # The bundle's golden vectors, read as vendored (deploy/contract/vectors/).
 serde_json.workspace = true
+tracing-subscriber.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "test-util"] }

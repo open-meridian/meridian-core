@@ -15,6 +15,7 @@ pub mod floor;
 pub mod launched;
 pub mod lease;
 pub mod member;
+pub mod owner_map;
 pub mod probe;
 pub mod provision;
 pub mod reach;

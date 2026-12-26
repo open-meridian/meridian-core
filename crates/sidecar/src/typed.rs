@@ -952,16 +952,16 @@ impl Sidecar {
         stamp.account_scope = scope;
         stamp.connectivity_allowed = routed.unwrap_or(false);
         stamp.connectivity_demo = demo;
+        let message = message.encode_to_vec();
+        // One book act per account: asked of each (M5 11.3, P-d).
+        if payload_type == each_account::REQUEST {
+            if let Some(ended) = self.asked_of_each(topic, &message, &stamp).await {
+                return mirrored(ended?);
+            }
+        }
         let (_, payload) = self
             .bus
-            .call_stamped(
-                topic,
-                payload_type,
-                message.encode_to_vec(),
-                None,
-                None,
-                &stamp,
-            )
+            .call_stamped(topic, payload_type, message, None, None, &stamp)
             .await
             .map_err(refused)?;
         mirrored(payload)
@@ -1738,6 +1738,7 @@ pub(crate) fn refused(failed: BusError) -> Status {
     }
 }
 
+mod each_account;
 #[cfg(test)]
 mod tests;
 

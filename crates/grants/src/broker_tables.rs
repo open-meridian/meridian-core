@@ -963,7 +963,7 @@ pub static TOPICS: [Topic; 305] = [
     Topic {
         topic: "platform.config.query.read-owner-map",
         kind: "query",
-        publisher: &["sidecar"],
+        publisher: &["analytics", "dashboard", "sidecar"],
         subscriber: &["conductor"],
     },
     Topic {

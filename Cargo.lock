@@ -1880,7 +1880,10 @@ version = "0.1.0"
 dependencies = [
  "meridian-analytics",
  "meridian-analytics-engine",
+ "meridian-bus",
+ "meridian-domain",
  "meridian-member",
+ "prost 0.13.5",
  "tokio",
  "tracing",
 ]
@@ -1926,6 +1929,7 @@ dependencies = [
  "meridian-bus",
  "meridian-changes",
  "meridian-clock",
+ "meridian-domain",
  "meridian-member",
  "tokio",
  "tracing",
@@ -1974,6 +1978,7 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 
@@ -2341,6 +2346,7 @@ version = "0.1.0"
 dependencies = [
  "meridian-bus",
  "meridian-changes",
+ "meridian-domain",
  "meridian-instrument",
  "meridian-member",
  "postgres",
@@ -2442,7 +2448,7 @@ dependencies = [
 [[package]]
 name = "meridian-pb"
 version = "0.1.0"
-source = "git+https://github.com/open-meridian/meridian-schema.git?rev=8f9e98b5187845c8e68a09b1d505b727b6f7a3bf#8f9e98b5187845c8e68a09b1d505b727b6f7a3bf"
+source = "git+https://github.com/open-meridian/meridian-schema.git?rev=6d7f33db9d34290a24550c60284aef2634b247fc#6d7f33db9d34290a24550c60284aef2634b247fc"
 dependencies = [
  "prost 0.13.5",
  "tonic",
@@ -2495,6 +2501,7 @@ dependencies = [
  "tokio-rustls",
  "tonic",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

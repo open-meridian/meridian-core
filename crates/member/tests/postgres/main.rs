@@ -12,6 +12,7 @@ mod control_timeline;
 mod database_rights;
 mod floor;
 mod grants;
+mod no_floor;
 mod probe;
 mod scratch;
 mod serving;

@@ -110,6 +110,7 @@ impl Configuration {
     /// the conductor last announced a change.
     pub(crate) async fn current(&self, now_ns: i64) -> Result<PluginConfiguration, Status> {
         self.watch();
+        // INTERIM(v32): the lock is held across the read, and a failed read isn't remembered, so while the conductor is silent and the configuration held is over 30 seconds old, a plugin's concurrent calls wait up to 5 seconds each, one behind another, until part 3c of v32 item 2
         let mut held = self.held.lock().await;
         if let Some((configuration, read_at)) = held.as_ref() {
             if now_ns - read_at <= REFRESH_NS {

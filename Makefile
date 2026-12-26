@@ -2166,6 +2166,24 @@ test-broker: network runtime-image tests-image
 		     tail -40 .test-broker-reads.log >&2; exit 1; }
 	@grep -q 'the_book_and_the_conductor_read_other_stores_change_logs_as_themselves' .test-broker-reads.log \
 		|| { echo "test-broker FAILED: the change-log reads' test did not run (.test-broker-reads.log)" >&2; exit 1; }
+	@# What the book's process answers at its owner value, and where it, the
+	@# instrument store's, analytics', the dashboard's and a plugin's sidecar
+	@# send what they ask of a store (M5 5.1), each in its binary's crate.
+	@$(COMPOSE_TEST) run --rm -T tests \
+		run-tests -p meridian-bor-bin -p meridian-instrument-bin -p meridian-analytics-bin \
+			-p meridian-dashboard-bin -p meridian-sidecar-bin --test broker \
+		>.test-broker-owners.log 2>&1 \
+		|| { echo "test-broker FAILED: the store processes' owner values. The last 40 lines, and the whole of it in .test-broker-owners.log:" >&2; \
+		     tail -40 .test-broker-owners.log >&2; exit 1; }
+	@for ran in the_books_writer_answers_at_its_groups_owner_value_every_row_it_serves \
+			the_factors_are_asked_at_r0_of_a_lake_reader_and_of_the_writer_with_none \
+			a_series_listing_is_asked_at_r0_of_a_lake_reader_and_of_the_writer_with_none \
+			the_factors_are_asked_at_r0_once_the_conductor_has_answered_and_of_any_until_then \
+			an_accounts_change_is_asked_of_its_owner_and_a_listing_at_r0_and_each_of_any_until_the_conductor_answers \
+			a_plugins_account_write_is_asked_of_its_owner_and_its_lake_read_at_r0_and_each_of_any_until_the_conductor_answers; do \
+		grep -q "$$ran" .test-broker-owners.log \
+			|| { echo "test-broker FAILED: $$ran did not run (.test-broker-owners.log)" >&2; exit 1; }; \
+	done
 	@# The seat's one property on the three-server cluster (DL 2026-12-23,
 	@# the roll across the grammar, third round): a writer one server
 	@# refuses and the next holds keeps its Lease, one every server refuses
@@ -2584,11 +2602,10 @@ e2e-dashboard-accounts: network runtime-image
 # development broker traces every payload (-DV), the configuration reply that
 # carries a secret to its sidecar included, which a deployment's does not.
 #
-# The plugin and its sidecar start before the conductor: its sidecar cannot
-# yet read the declaration its version was uploaded with, refuses the
-# registration saying to register again, and the stand-in does, admitted once
-# the conductor serves; the conductor starts only once that refusal is in the
-# stand-in's log. Started together, which came first was the machine's.
+# The plugin and its sidecar start before the conductor: the sidecar holds no
+# owner map yet, so it binds nothing and says what it waits for, and the
+# stand-in asks on. The conductor starts only once that is in the sidecar's
+# log; the sidecar then reads the map, and the stand-in registers.
 E2E_SETTING_SECRET := sk-test-not-a-real-key-e2e-5c1d
 E2E_PLUGIN_PAGE := MERIDIAN_PLUGIN_FRONT_DOOR='http://sidecar-{instance}:9292' \
 	MERIDIAN_FRONT_DOOR_ADDRESS=0.0.0.0:9292 \
@@ -2608,18 +2625,26 @@ e2e-plugin-page: network runtime-image interop-image
 	$(E2E_PLUGIN_PAGE) run --rm -T settings-key >>.e2e-plugin-page.log 2>&1; \
 	$(E2E_PLUGIN_PAGE) run --rm -T conductor meridian-conductor migrate >>.e2e-plugin-page.log 2>&1; \
 	$(E2E_PLUGIN_PAGE) run --rm -T street meridian-street migrate >>.e2e-plugin-page.log 2>&1; \
+	$(E2E_PLUGIN_PAGE) run --rm -T bor meridian-bor migrate >>.e2e-plugin-page.log 2>&1; \
+	$(E2E_PLUGIN_PAGE) run --rm -T lake meridian-lake migrate >>.e2e-plugin-page.log 2>&1; \
 	$(E2E_PLUGIN_PAGE) run --rm -T dashboard meridian-dashboard migrate >>.e2e-plugin-page.log 2>&1; \
 	printf '%s\n' "INSERT INTO dashboard_local_account (name, display_name, password_hash, created_at_ns) VALUES ('bea', 'Bea Stone', :'hash', 0);" \
 		| $(E2E_PLUGIN_PAGE) exec -T postgres psql -v ON_ERROR_STOP=1 -v 'hash=$(E2E_ACCOUNT_HASH)' -U meridian -d meridian >>.e2e-plugin-page.log 2>&1; \
 	$(E2E_PLUGIN_PAGE) up -d street dashboard sidecar plugin-page >>.e2e-plugin-page.log 2>&1; \
-	tries=0; until $(E2E_PLUGIN_PAGE) logs plugin-page 2>&1 | grep -q "register again"; do \
+	tries=0; until $(E2E_PLUGIN_PAGE) logs sidecar 2>&1 | grep -q "waiting for the owner map"; do \
 		tries=$$((tries + 1)); \
 		if [ $$tries -ge 60 ]; then $(E2E_PLUGIN_PAGE) logs sidecar plugin-page >>.e2e-plugin-page.log 2>&1; \
-			echo "e2e-plugin-page FAILED: with no conductor serving, the stand-in was not told to register again in 60s; see .e2e-plugin-page.log" >&2; \
+			echo "e2e-plugin-page FAILED: with no conductor serving, the sidecar did not say in 60s that it waits for the owner map; see .e2e-plugin-page.log" >&2; \
 			$(E2E_PLUGIN_PAGE) down -v --remove-orphans >/dev/null 2>&1; exit 1; fi; \
 		sleep 1; done; \
 	$(E2E_PLUGIN_PAGE) up -d conductor >>.e2e-plugin-page.log 2>&1; \
-	status=0; $(E2E_PLUGIN_PAGE) run --rm -T plugin-page-runner || status=$$?; \
+	status=0; tries=0; until $(E2E_PLUGIN_PAGE) logs plugin-page 2>&1 | grep -q "registered, serving a page"; do \
+		tries=$$((tries + 1)); \
+		if [ $$tries -ge 60 ]; then status=1; \
+			echo "e2e-plugin-page FAILED: with the conductor started, the plugin was not registered in 60s" >&2; break; fi; \
+		sleep 1; done; \
+	if [ $$status -eq 0 ]; then \
+		$(E2E_PLUGIN_PAGE) run --rm -T plugin-page-runner || status=$$?; fi; \
 	if [ $$status -eq 0 ]; then \
 		$(E2E_PLUGIN_PAGE) run --rm -T plugin-page-runner kept-before || status=$$?; fi; \
 	if [ $$status -eq 0 ]; then \
@@ -2736,9 +2761,9 @@ e2e-settings-page: runtime-image settings-binary-image
 # street` is the expected file exactly, nothing for the account left
 # unlinked; the dashboard counts that one not linked; a second plugin is
 # opened at write only once the admin is granted it; and `store book` prints
-# the book empty but for the upgrade's records, each once on its control
-# partition: v24's escape hatch, v26's agents' guard and v29's fixed-income
-# backfill begun and done (decisions/031).
+# the book empty but for the upgrade's records and its writer's take of its
+# seat, each once on its control partition: v24's escape hatch, v26's agents'
+# guard and v29's fixed-income backfill begun and done (decisions/031).
 HARNESS_IMAGE := meridian-harness:local
 HARNESS_FILES := README.md activity.sql book.sql compose.yaml harness.py lake.sql moves.sql platform.py street.sql tickets.sql
 HARNESS_SECRET := sk-test-harness-not-a-real-key
@@ -2855,7 +2880,10 @@ harness-check: runtime-image harness-image interop-image
 	done_='^entry|~control|fixed-income-backfill-done|[0-9]\{4\}-[0-9]\{2\}-[0-9]\{2\}|instance bor-1$$'; \
 	[ "$$(grep -c "$$begun" .harness/book || true)" = 1 ] && [ "$$(grep -c "$$done_" .harness/book || true)" = 1 ] \
 		|| fail "the book does not hold contract v29's fixed-income backfill begun and done exactly once each, on its control partition, written by bor (W11.11, W11.27, decisions/031): $$(head -4 .harness/book)"; \
-	grep -v -e "$$backfill" -e "$$guard" -e "$$begun" -e "$$done_" .harness/book >.harness/book-written || true; \
+	took='^entry|~control|meridian.v1.WriterTookOver|[0-9]\{4\}-[0-9]\{2\}-[0-9]\{2\}|instance bor-1$$'; \
+	[ "$$(grep -c "$$took" .harness/book || true)" = 1 ] \
+		|| fail "the book does not hold its writer's one take of its seat exactly once, on its control partition: $$(head -5 .harness/book)"; \
+	grep -v -e "$$backfill" -e "$$guard" -e "$$begun" -e "$$done_" -e "$$took" .harness/book >.harness/book-written || true; \
 	[ ! -s .harness/book-written ] || fail "the book holds something nobody wrote: $$(head -3 .harness/book-written)"; \
 	$(HARNESS_STORE) ledger >/dev/null 2>&1 && fail "store printed a store it does not have"; \
 	$(HARNESS) exec -T -u 65532 custody python -c 'import os, pathlib; pathlib.Path(os.environ["MERIDIAN_STORAGE_DIR"], "kept").write_text("a raw record")' \
@@ -5081,17 +5109,19 @@ install-hooks:
 
 # Migration before start, because a starting runtime verifies the street store's
 # schema and refuses to serve against one it does not recognise. One command
-# per release rather than every process racing to apply the same change.
+# per release rather than every process racing to apply the same change. The
+# conductor's first: it makes the ownership record, in which each store's
+# then seeds that store's seat.
 migrate: network
 	@DOCKER_BUILDKIT=1 $(DOCKER) build -q -t $(RUNTIME_IMAGE) . >/dev/null
 	@$(BROKER_CONFIG) --instances /w/deploy/nats/dev-instances.json \
 		--dev-users /w/deploy/nats/dev-users.json --out /w/deploy/nats/dev.conf
 	@$(COMPOSE) up -d postgres >/dev/null
+	@$(COMPOSE) run --rm --build -T conductor meridian-conductor migrate
 	@$(COMPOSE) run --rm --build -T instrument meridian-instrument migrate
 	@$(COMPOSE) run --rm --build -T street meridian-street migrate
 	@$(COMPOSE) run --rm --build -T bor meridian-bor migrate
 	@$(COMPOSE) run --rm --build -T lake meridian-lake migrate
-	@$(COMPOSE) run --rm --build -T conductor meridian-conductor migrate
 
 up: migrate
 	@$(COMPOSE) up --build
@@ -5147,11 +5177,16 @@ interop: network interop-image runtime-image
 	@# another version, whose heads its conductor would refuse to adopt.
 	@$(COMPOSE_TEST) --profile interop down --remove-orphans >/dev/null 2>&1 || true
 	@$(COMPOSE_TEST) up -d postgres >/dev/null 2>&1
-	@$(COMPOSE_TEST) run --rm -T instrument meridian-instrument migrate
 	@# Every service runs the one runtime image, built (or, in CI, pulled) for
 	@# this checkout before anything here starts: never an earlier run's.
-	@{ $(COMPOSE_TEST) run --rm -T street meridian-street migrate \
-	   && $(COMPOSE_TEST) run --rm -T conductor meridian-conductor migrate; } >/dev/null 2>&1 \
+	@# The conductor's schema first: it makes the ownership record, in which each
+	@# store's migrate seeds that store's seat. The book and the lake serve
+	@# nothing here; a sidecar waits for an owner map that names both.
+	@{ $(COMPOSE_TEST) run --rm -T conductor meridian-conductor migrate \
+	   && $(COMPOSE_TEST) run --rm -T instrument meridian-instrument migrate \
+	   && $(COMPOSE_TEST) run --rm -T street meridian-street migrate \
+	   && $(COMPOSE_TEST) run --rm -T bor meridian-bor migrate \
+	   && $(COMPOSE_TEST) run --rm -T lake meridian-lake migrate; } >/dev/null 2>&1 \
 		|| { echo "interop FAILED: the schema could not be applied" >&2; exit 1; }
 	@$(COMPOSE_TEST) exec -T postgres psql -U meridian -d meridian -v ON_ERROR_STOP=1 -q \
 		<e2e/interop/a-linked-account.sql >/dev/null \
@@ -5175,6 +5210,13 @@ interop: network interop-image runtime-image
 		&& MERIDIAN_DEPLOYMENT_ID=DEP-interop $(COMPOSE_TEST) --profile interop logs conductor 2>/dev/null | grep -q "the conductor is connected" \
 		&& exit 0; sleep 1; done; \
 		echo "interop FAILED: the master's stand-in or the conductor did not come up" >&2; exit 1
+	@# A sidecar binds nothing until it holds the owner map, which the conductor
+	@# answers it once it has heard the sidecar's report, sent every 30 s: at
+	@# most the minute the SDK waits for its sidecar.
+	@for i in $$(seq 1 60); do \
+		[ "$$(MERIDIAN_DEPLOYMENT_ID=DEP-interop $(COMPOSE_TEST) --profile interop logs --no-color sidecar sidecar-operations sidecar-operations-unscoped 2>/dev/null | grep -c "the sidecar is serving")" -ge 3 ] \
+		&& exit 0; sleep 1; done; \
+		echo "interop FAILED: the three sidecars did not all serve within 60 s" >&2; exit 1
 	@# --no-deps: everything the suite reaches is up already, and the three
 	@# sidecars share the custody one's network namespace. A run that started
 	@# its dependencies could recreate that sidecar -- Compose 2.37.1 to 2.38.x
@@ -5270,10 +5312,11 @@ e2e-book: network interop-image runtime-image
 		|| { echo "no SDK at $(SDK); set SDK=<path to meridian-python>" >&2; exit 1; }
 	@$(COMPOSE_TEST) --profile book down -v --remove-orphans >/dev/null 2>&1 || true
 	@$(COMPOSE_TEST) up -d postgres >/dev/null 2>&1
-	@{ $(COMPOSE_TEST) run --rm -T instrument meridian-instrument migrate \
+	@{ $(COMPOSE_TEST) run --rm -T conductor meridian-conductor migrate \
+	   && $(COMPOSE_TEST) run --rm -T instrument meridian-instrument migrate \
 	   && $(COMPOSE_TEST) run --rm -T street meridian-street migrate \
 	   && $(COMPOSE_TEST) run --rm -T bor meridian-bor migrate \
-	   && $(COMPOSE_TEST) run --rm -T conductor meridian-conductor migrate; } >.e2e-book.log 2>&1 \
+	   && $(COMPOSE_TEST) run --rm -T lake meridian-lake migrate; } >.e2e-book.log 2>&1 \
 		|| { echo "e2e-book FAILED: the schema could not be applied; see .e2e-book.log" >&2; exit 1; }
 	@$(COMPOSE_TEST) exec -T postgres psql -U meridian -d meridian -v ON_ERROR_STOP=1 -q \
 		<e2e/book/accounts.sql >/dev/null \
@@ -5300,6 +5343,13 @@ e2e-book: network interop-image runtime-image
 		sleep 1; \
 	done; \
 	[ -n "$$ready" ] || { echo "e2e-book FAILED: the book, the street store and the instrument store did not all serve within 60 s; see .e2e-book.log" >&2; exit 1; }
+	@# Then each sidecar, which binds nothing until it holds the owner map: at
+	@# most the minute the SDK waits for its sidecar.
+	@ready=; for i in $$(seq 1 60); do \
+		[ "$$($(COMPOSE_TEST) --profile book logs --no-color sidecar-book sidecar-book-operations sidecar-book-reporting sidecar-book-unscoped 2>/dev/null | grep -c "the sidecar is serving")" -ge 4 ] && { ready=1; break; }; \
+		sleep 1; \
+	done; \
+	[ -n "$$ready" ] || { echo "e2e-book FAILED: the four sidecars did not all serve within 60 s; see .e2e-book.log" >&2; exit 1; }
 	@# --no-deps, as interop: everything the suite reaches is up already, and a
 	@# run that converged its dependencies could recreate sidecar-book under
 	@# Compose 2.38.x and leave the suite in a namespace nothing answers in.

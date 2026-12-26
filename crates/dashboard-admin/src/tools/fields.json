@@ -26729,6 +26729,20 @@
       "store": "conductor"
     },
     {
+      "name": "meridian.v1.ShardTookOver.generation",
+      "type": "integer",
+      "unit": "generations of the shard's token",
+      "empty": "0 where the generation isn't said; a reader then keeps to the epoch alone",
+      "intent": "states the generation the shard's epoch was raised under (W8.3; bundle 32.1)",
+      "meaning": "as TakeShardReply.generation",
+      "not_meaning": "a count of takeovers",
+      "filled": "decided",
+      "filled_by": "lake",
+      "since": "v32",
+      "stability": "preview",
+      "store": "conductor"
+    },
+    {
       "name": "meridian.v1.TakeShardRequest.instance",
       "type": "text",
       "empty": "never empty",
@@ -26870,6 +26884,20 @@
       "filled": "decided",
       "filled_by": "lake",
       "since": "v30",
+      "stability": "preview",
+      "store": "conductor"
+    },
+    {
+      "name": "meridian.v1.TakeShardReply.generation",
+      "type": "integer",
+      "unit": "generations of the shard's token",
+      "empty": "0 where the generation isn't said; a reader then keeps to the epoch alone",
+      "intent": "gives the generation the shard's new epoch was raised under (W8.3; bundle 32.1)",
+      "meaning": "the first half of the shard's token, which is compared by generation, then epoch; two fields, never packed into one",
+      "not_meaning": "an owner map position, or a store partition's generation",
+      "filled": "decided",
+      "filled_by": "lake",
+      "since": "v32",
       "stability": "preview",
       "store": "conductor"
     },
@@ -54331,13 +54359,20 @@
         }
       },
       "unit": "seconds",
-      "empty": "0 on every refusal but REFUSAL_REASON_OVERLOADED and REFUSAL_REASON_RATE_LIMITED",
-      "intent": "says how long to wait before sending a request refused for load again",
-      "meaning": "the refusing component's or the sidecar's estimate of when it will have room, at least 1 on a refusal for load (W4.4); gRPC's RetryInfo, as the MCP bounds' retry_after_seconds is",
+      "empty": "0 on every refusal that names no wait: one not for load, not of a reason whose entry names retry_after_seconds, and not of the three with no reason that the meaning lists",
+      "intent": "says how long to wait before sending a refused request again",
+      "meaning": "at least 1 on a refusal for load, the refusing component's or the sidecar's estimate of when it will have room (W4.4); as its reason's entry says, on an UNAVAILABLE refusal; and 1 on an UNAVAILABLE refusal with no reason whose request's item is owned elsewhere, whose hold ended before it could be served, or that nobody served before its deadline; gRPC's RetryInfo, as the MCP bounds' retry_after_seconds is",
       "not_meaning": "a promise that the request will then be answered, or a wait the sidecar does for the plugin",
       "filled": "decided",
       "filled_by": "sidecar",
       "since": "v30",
+      "changes": [
+        {
+          "version": "v32",
+          "kind": "clarified",
+          "what": "the UNAVAILABLE refusals that carry it are named: the reasons whose entries say so, and three with no reason (an item owned elsewhere, a hold that ended, nobody served before the deadline)"
+        }
+      ],
       "stability": "preview",
       "store": "sidecar"
     },
@@ -60803,11 +60838,18 @@
       "name": "meridian.v1.OwnershipFacts.item",
       "type": "text",
       "empty": "never empty",
-      "intent": "names the item the request was routed by",
-      "meaning": "the item, in the owner map's form: P0, control, or a dataset and its slot range (dataset/lo-hi)",
+      "intent": "names the item the answer is about",
+      "meaning": "the item the request was routed by, in the owner map's form: P0, control, or a dataset and its slot range (dataset/lo-hi); for an account, the partition that holds it; for one that has left its partition, the partition its close entry names, with that partition's owner and token where the member knows them",
       "not_meaning": "an account or an instrument",
       "filled": "decided",
       "since": "v31",
+      "changes": [
+        {
+          "version": "v32",
+          "kind": "clarified",
+          "what": "for an account that has left its partition, the partition its close entry names, not the one the request was routed by"
+        }
+      ],
       "stability": "preview",
       "store": "sidecar"
     },

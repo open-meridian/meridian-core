@@ -21,3 +21,7 @@ meridian-changes = { path = "../changes" }
 meridian-clock.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+# The owner map its broker test routes by.
+meridian-domain = { path = "../domain" }

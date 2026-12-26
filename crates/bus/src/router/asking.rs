@@ -5,24 +5,123 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use meridian_clock::Deadline;
 use meridian_domain::v1::Envelope;
 
 use super::Bus;
 use crate::backend::{BusError, Handler};
-use crate::routing::{self, Address, Heard, Next, OwnerMap, Retry};
+use crate::routing::{self, Address, Heard, Next, OwnerMap, OwnerMapReader, Retry};
 
 /// The items a request names, in its row's order: an account, a range, the
-/// sender's kept-state range. Given by the asker's caller, which reads its
-/// requests (the sidecar's typed operations); until one is given every
-/// request is addressed `any`.
+/// sender's kept-state range. Every asker's is [`routing::items_of`]; until
+/// one is given every request is addressed `any`.
 pub type ItemsOf = Arc<dyn Fn(&str, &Envelope) -> Vec<String> + Send + Sync>;
+
+/// The map a bus routes its requests by.
+#[derive(Clone)]
+pub enum RoutedBy {
+    /// With its reader: an account it doesn't hold is looked up, and it is
+    /// read first where a refusal says to (M5 5.1, 5.4).
+    Reader(Arc<OwnerMapReader>),
+    /// Alone, on what it holds.
+    Map(Arc<OwnerMap>),
+}
+
+impl RoutedBy {
+    fn map(&self) -> &OwnerMap {
+        match self {
+            RoutedBy::Reader(reader) => reader.map(),
+            RoutedBy::Map(map) => map,
+        }
+    }
+}
+
+impl From<Arc<OwnerMapReader>> for RoutedBy {
+    fn from(reader: Arc<OwnerMapReader>) -> Self {
+        RoutedBy::Reader(reader)
+    }
+}
+
+impl From<Arc<OwnerMap>> for RoutedBy {
+    fn from(map: Arc<OwnerMap>) -> Self {
+        RoutedBy::Map(map)
+    }
+}
 
 /// What the asker's routing holds: its map, and how a request's items are
 /// read.
 #[derive(Clone)]
 pub(super) struct Asking {
-    pub(super) map: Arc<OwnerMap>,
-    pub(super) items_of: ItemsOf,
+    by: RoutedBy,
+    items_of: ItemsOf,
+}
+
+/// What one request names: its row, its item, and whether that is an
+/// account, routed by the partition the map holds it in (5.1).
+struct Asked<'a> {
+    row: &'a routing::Row,
+    item: &'a str,
+    account: bool,
+}
+
+impl RoutedBy {
+    /// Where the request that names `asked` goes: its account looked up
+    /// first where the map holds no owner for it, for no longer than
+    /// [`looking_up`] gives of its `deadline`. One the record places
+    /// nowhere, or whose lookup is not answered, goes to `any`.
+    async fn address(&self, asked: &Asked<'_>, deadline: &Deadline) -> Address {
+        let &Asked { row, item, account } = asked;
+        let map = self.map();
+        if let RoutedBy::Reader(reader) = self {
+            let owned = row.answerer != routing::Answerer::Any;
+            if account && owned && map.owner(row.store, item, true).is_none() {
+                if let Err(why) = reader.look_up(row.store, item, &looking_up(deadline)).await {
+                    tracing::debug!("{item} of {} is asked of any: {why}", row.store);
+                }
+            }
+        }
+        routing::address(map, row, item, account)
+    }
+
+    /// Learn again who owns what `asked` names, once nobody serves the owner
+    /// the map holds: it may have moved, and nobody there can say so. Its
+    /// account is looked up, for no longer than a miss's is; of anything
+    /// else the reader's next read is made now, and not waited for.
+    async fn ask_again(&self, asked: &Asked<'_>, deadline: &Deadline) {
+        let (RoutedBy::Reader(reader), false) = (self, asked.item.is_empty()) else {
+            return;
+        };
+        let (store, item) = (asked.row.store, asked.item);
+        if !asked.account {
+            reader.read_soon();
+        } else if let Err(why) = reader.look_up(store, item, &looking_up(deadline)).await {
+            tracing::debug!("{item} of {store} is held for the owner it had: {why}");
+        }
+    }
+
+    /// Where the request that names `asked`, last sent to `sent`, goes now:
+    /// only where the map names a newer owner, or the account in another
+    /// partition. A re-route followed at an equal token (a reader naming its
+    /// writer) keeps asking where it went.
+    fn newer(&self, asked: &Asked<'_>, sent: &Address) -> Option<Address> {
+        let &Asked { row, item, account } = asked;
+        let (by, owner) = self.map().owner(row.store, item, account)?;
+        let newer = sent.routed.as_ref().is_none_or(|sent| {
+            sent.item != by || owner.token > routing::Token::new(sent.generation, sent.epoch)
+        });
+        newer.then(|| Address {
+            owner: routing::addressed(row.answerer, &owner),
+            routed: Some(owner.token.routed(&by)),
+        })
+    }
+}
+
+/// When a request's lookup, or the map's read before its re-send, must have
+/// ended: after
+/// [`routing::LOOK_UP_WITHIN`], or half of what its `deadline` leaves where
+/// that is less, the rest being the request's own.
+fn looking_up(deadline: &Deadline) -> Deadline {
+    Deadline::after(routing::LOOK_UP_WITHIN.min(deadline.left() / 2))
 }
 
 impl Bus {
@@ -61,25 +160,78 @@ impl Bus {
     /// Serve every topic served here that `serves` names to requests
     /// addressed `owner` too (M5 4.2): `g<n>` once the seat's eager raise is
     /// done, `r<n>` for a member serving reads from group n's database. Each
-    /// in a queue group of that owner's own, so one member answers it.
-    pub fn serve_owner(&self, owner: &str, serves: impl Fn(&str) -> bool) -> Result<(), String> {
+    /// in a queue group of that owner's own, so one member answers it. A
+    /// topic served after this is offered to `owner` as it is served, until
+    /// the owner is left ([`Bus::leave_owner`]): which came first says
+    /// nothing of what is answered.
+    pub fn serve_owner(
+        &self,
+        owner: &str,
+        serves: impl Fn(&str) -> bool + Send + Sync + 'static,
+    ) -> Result<(), String> {
         if !routing::is_owner(owner) {
             return Err(format!("{owner:?} cannot stand as an owner segment"));
         }
-        let handlers: Vec<(String, Handler)> = self
-            .handlers
-            .read()
-            .expect("handler lock poisoned")
-            .iter()
-            .filter(|(topic, _)| routing::takes_tail(topic) && serves(topic))
-            .map(|(topic, handler)| (topic.clone(), Arc::clone(handler)))
-            .collect();
-        for (topic, handler) in handlers {
-            let handler = routing::asked::addressed(owner, handler);
-            self.backend_for(&topic)
-                .serve_owner(&topic, &self.instance_id, owner, handler);
+        let serves: super::Serves = Arc::new(serves);
+        let offered: Vec<(String, Handler)> = {
+            // Said under the handlers' lock: one registered meanwhile is
+            // offered here or by `register`, and never by both.
+            let handlers = self.handlers.read().expect("handler lock poisoned");
+            self.owners
+                .write()
+                .expect("owners poisoned")
+                .push((owner.to_string(), Arc::clone(&serves)));
+            handlers
+                .iter()
+                .filter(|(topic, _)| routing::takes_tail(topic) && serves(topic))
+                .map(|(topic, handler)| (topic.clone(), Arc::clone(handler)))
+                .collect()
+        };
+        for (topic, handler) in offered {
+            self.offer_to_owner(&topic, owner, handler);
         }
         Ok(())
+    }
+
+    /// Answer as writer group `group`'s writer (M5 4.2): every topic served
+    /// here at `g<n>`, and at `r<n>` what its readers answer, the writer one
+    /// of them. A store says it once its eager raise is done.
+    pub fn serve_as_writer_of(&self, group: u32) -> Result<(), String> {
+        self.serve_owner(&routing::writer(group), |_| true)?;
+        self.serve_as_reader_of(group)
+    }
+
+    /// Answer `r<n>` for writer group `group`, whose database this member
+    /// reads (4.2): the topics whose row the contract gives to its readers.
+    pub fn serve_as_reader_of(&self, group: u32) -> Result<(), String> {
+        self.serve_owner(&routing::readers(group), |topic| {
+            routing::row(topic).is_some_and(|row| row.answerer == routing::Answerer::Readers)
+        })
+    }
+
+    /// `handler` held as `topic`'s here, and offered to each owner value
+    /// this member answers ([`Bus::serve_owner`]).
+    pub(super) fn register(&self, topic: &str, handler: &Handler) {
+        let owners: Vec<String> = {
+            let mut handlers = self.handlers.write().expect("handler lock poisoned");
+            handlers.insert(topic.to_string(), Arc::clone(handler));
+            self.owners
+                .read()
+                .expect("owners poisoned")
+                .iter()
+                .filter(|(_, serves)| routing::takes_tail(topic) && serves(topic))
+                .map(|(owner, _)| owner.clone())
+                .collect()
+        };
+        for owner in owners {
+            self.offer_to_owner(topic, &owner, Arc::clone(handler));
+        }
+    }
+
+    fn offer_to_owner(&self, topic: &str, owner: &str, handler: Handler) {
+        let handler = routing::asked::addressed(owner, handler);
+        self.backend_for(topic)
+            .serve_owner(topic, &self.instance_id, owner, handler);
     }
 
     /// Serve `topic` to requests addressed `owner` alone, never `any`
@@ -153,22 +305,37 @@ impl Bus {
     /// Stop serving requests addressed `owner`, first, before what was
     /// delivered is answered (M5 5.5: letting a seat go is a drain).
     pub fn leave_owner(&self, owner: &str) {
+        self.owners
+            .write()
+            .expect("owners poisoned")
+            .retain(|(served, _)| served != owner);
         for backend in self.backends.values() {
             backend.leave_owner(owner);
+        }
+    }
+
+    /// [`Bus::leave_owner`] for every owner value this member answers: what
+    /// a store's member does first when it stops, or lets its seat go.
+    pub fn leave_owners(&self) {
+        let served = std::mem::take(&mut *self.owners.write().expect("owners poisoned"));
+        for (owner, _) in served {
+            self.leave_owner(&owner);
         }
     }
 
     /// Route each request this bus asks by `map` (M5 5.1, 5.2), its items
     /// read by `items_of`. Set once; unset, every request is addressed
     /// `any`, as before.
-    pub fn route_by(&self, map: Arc<OwnerMap>, items_of: ItemsOf) -> Result<(), String> {
+    pub fn route_by(&self, map: impl Into<RoutedBy>, items_of: ItemsOf) -> Result<(), String> {
+        let by = map.into();
         self.asking
-            .set(Asking { map, items_of })
+            .set(Asking { by, items_of })
             .map_err(|_| "this bus already routes by a map".to_string())
     }
 
     /// Ask `topic` of whoever owns what it names (M5 5.2, 5.4): to the
-    /// owner its map names, the routed token stamped; re-routed once on an
+    /// owner its map names, an account it doesn't hold looked up first, the
+    /// routed token stamped; re-routed once on an
     /// ownership refusal; held while nobody serves the owner asked, to the
     /// deadline less `ANSWER_BACK`. Unrouted, or a row the map says nothing
     /// of, asked of `any`.
@@ -182,6 +349,10 @@ impl Bus {
         let Some((asking, row)) = self.asking.get().zip(routing::row(topic)) else {
             return backend.request(topic, envelope, timeout).await;
         };
+        // One deadline for the lookup and for every attempt: each is given
+        // what is left of it, time spent inside an attempt counted as time
+        // spent holding is (5.4, "the time left travels with each attempt").
+        let deadline = Deadline::after(timeout);
         let items = (asking.items_of)(topic, &envelope);
         // The item, and whether it is an account: routed by the partition
         // the map holds it in everywhere after (5.1).
@@ -201,20 +372,18 @@ impl Bus {
             // asker's split and assembly land.
             _ => (String::new(), false),
         };
+        let asked = Asked {
+            row: &row,
+            item: &item,
+            account,
+        };
         let sent = if item.is_empty() {
             Address::any()
         } else {
-            routing::address(&asking.map, &row, &item, account)
+            asking.by.address(&asked, &deadline).await
         };
         self.asked_of(
-            &backend,
-            topic,
-            envelope,
-            timeout,
-            &asking.map,
-            &row,
-            (&item, account),
-            sent,
+            &backend, topic, envelope, &deadline, &asking.by, &asked, sent,
         )
         .await
     }
@@ -225,17 +394,16 @@ impl Bus {
         backend: &Arc<dyn crate::Backend>,
         topic: &str,
         envelope: Envelope,
-        timeout: Duration,
-        map: &OwnerMap,
-        row: &routing::Row,
-        (item, account): (&str, bool),
+        deadline: &Deadline,
+        by: &RoutedBy,
+        asked: &Asked<'_>,
         mut sent: Address,
     ) -> crate::Result<Envelope> {
+        let &Asked { row, item, account } = asked;
+        let map = by.map();
         let mut retry = Retry::default();
-        // One deadline for every attempt: each is given what is left of it,
-        // time spent inside an attempt counted as time spent holding is
-        // (5.4, "the time left travels with each attempt").
-        let deadline = meridian_clock::Deadline::after(timeout);
+        // Whether it was held once: its owner is asked after at the first.
+        let mut held = false;
         loop {
             let left = deadline.left();
             let answered = backend
@@ -259,9 +427,29 @@ impl Bus {
                 }
                 Err(_) => Heard::Final,
             };
-            match retry.after(&heard, map, row, item, account, &sent) {
+            let next = retry.after(&heard, map, row, item, account, &sent);
+            let row = &retry.asks(row);
+            let asked = &Asked { row, ..*asked };
+            match next {
                 Next::Return => return answered,
                 Next::Send(to) => sent = to,
+                // Read or not, sent once more. With no more left than an
+                // answer needs to get back, an attempt could only end "not
+                // known": the refusal is answered as it was heard.
+                Next::ReadFirst(unread) => {
+                    let read = match by {
+                        RoutedBy::Reader(reader) => reader.read_first(&looking_up(deadline)).await,
+                        RoutedBy::Map(_) => false,
+                    };
+                    if routing::hold_budget(deadline.left()).is_zero() {
+                        return answered;
+                    }
+                    sent = if read {
+                        by.address(asked, deadline).await
+                    } else {
+                        unread
+                    };
+                }
                 // The second ownership refusal, as it came: "not the owner"
                 // and "fenced" each reach the plugin UNAVAILABLE, retry-after
                 // 1, with the reason and the facts (5.3; the sidecar's
@@ -271,41 +459,28 @@ impl Bus {
                     // Nothing was delivered: asked again at the interval or
                     // when the map changes, never past the deadline less
                     // ANSWER_BACK (5.4).
-                    if routing::HOLD_EVERY > routing::hold_budget(deadline.left()) {
-                        return Err(BusError::HandlerFailed {
-                            topic: topic.to_string(),
-                            detail: crate::backend::refusal_status_retrying(
-                                crate::backend::RefusalStatus::Unavailable,
-                                1,
-                                format!(
-                                    "{topic} was held for {}, whom nobody served before its deadline",
-                                    sent.owner
-                                ),
-                            ),
-                        });
+                    let spent = || routing::HOLD_EVERY > routing::hold_budget(deadline.left());
+                    let mut newer = None;
+                    if !held && !spent() {
+                        held = true;
+                        by.ask_again(asked, deadline).await;
+                        newer = by.newer(asked, &sent);
                     }
-                    tokio::select! {
-                        () = meridian_clock::wait(routing::HOLD_EVERY) => {}
-                        () = map.changed() => {}
+                    if newer.is_none() {
+                        if spent() {
+                            return Err(BusError::HandlerFailed {
+                                topic: topic.to_string(),
+                                detail: routing::held_out(topic, &sent.owner),
+                            });
+                        }
+                        tokio::select! {
+                            () = meridian_clock::wait(routing::HOLD_EVERY) => {}
+                            () = map.changed() => {}
+                        }
+                        newer = by.newer(asked, &sent);
                     }
-                    // Re-addressed only where the map now names a newer
-                    // owner, or the account in another partition: a
-                    // re-route followed at an equal token (a reader naming
-                    // its writer) keeps asking where it went.
-                    let newer = |by: &str, owner: &routing::Owner| {
-                        sent.routed.as_ref().is_none_or(|sent| {
-                            sent.item != by
-                                || owner.token > routing::Token::new(sent.generation, sent.epoch)
-                        })
-                    };
-                    if let Some((by, owner)) = map
-                        .owner(row.store, item, account)
-                        .filter(|(by, owner)| newer(by, owner))
-                    {
-                        sent = Address {
-                            owner: routing::addressed(row.answerer, &owner),
-                            routed: Some(owner.token.routed(&by)),
-                        };
+                    if let Some(to) = newer {
+                        sent = to;
                     }
                 }
             }

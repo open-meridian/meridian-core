@@ -19,3 +19,10 @@ meridian-analytics = { path = "../analytics" }
 meridian-analytics-engine = { path = "../analytics-engine" }
 tokio.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+# Its bus on a real broker, and the owner map its broker test's conductor
+# answers.
+meridian-bus = { path = "../bus" }
+meridian-domain = { path = "../domain" }
+prost.workspace = true

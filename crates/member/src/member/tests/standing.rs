@@ -211,7 +211,12 @@ async fn a_writer_whose_release_failed_comes_back_under_another_name_and_waits_f
     // Its step-down: every write of the release fails, for its second.
     api.writes_failing.store(1_000, Ordering::SeqCst);
     let failed = Instant::now();
-    let_go_stepping_down(&tokio::sync::Mutex::new(writer), "bor").await;
+    let_go_stepping_down(
+        &ServingOn::default(),
+        &tokio::sync::Mutex::new(writer),
+        "bor",
+    )
+    .await;
     api.writes_failing.store(0, Ordering::SeqCst);
     assert_eq!(api.holder(), first, "the release failed: it is still named");
     // Its pod starts it again: the same pod, a later start.

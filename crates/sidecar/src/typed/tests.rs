@@ -2615,6 +2615,7 @@ async fn a_service_account_administers_nothing_whatever_it_holds() {
 }
 
 /// Contract v22's admission (W4.9, W4.11, W11.20 to W11.22).
+mod each_account;
 mod order_path;
 
 /// W10.10 (contract v26): a QueryLake for a kind none of the plugin's roles

@@ -196,7 +196,10 @@ services:
     networks: [harness]
 
   # Every store's schema, once, before anything serves: a component verifies
-  # the schema at start and refuses one it does not recognise.
+  # the schema at start and refuses one it does not recognise. The
+  # conductor's first: it makes the ownership record, in which each
+  # store's then seeds that store's seat. The book's and the lake's one
+  # database is its last, so its migrate checks that store's seed.
   migrate:
     <<: *runtime
     command:
@@ -205,9 +208,10 @@ services:
         db=postgres://meridian:$$(cat /secrets/postgres)@postgres:5432/meridian
         export MERIDIAN_DATABASE_URL=$$db MERIDIAN_STREET_DATABASE_URL=$$db MERIDIAN_BOR_DATABASE_URL=$$db \
           MERIDIAN_CONFIG_DATABASE_URL=$$db MERIDIAN_LOCAL_ACCOUNTS_DATABASE_URL=$$db \
-          MERIDIAN_LAKE_DATABASE_URL=$$db
-        meridian-instrument migrate && meridian-street migrate && meridian-bor migrate \
-          && meridian-lake migrate && meridian-conductor migrate && meridian-dashboard migrate
+          MERIDIAN_LAKE_DATABASE_URL=$$db MERIDIAN_CONTROL_DATABASE_URL=$$db
+        meridian-conductor migrate && meridian-instrument migrate && meridian-street migrate \
+          && MERIDIAN_SEED_CHECK=true meridian-bor migrate \
+          && MERIDIAN_SEED_CHECK=true meridian-lake migrate && meridian-dashboard migrate
     depends_on:
       postgres:
         condition: service_healthy
@@ -226,6 +230,7 @@ services:
         broker=$$(cat /secrets/nats/runtime); db=$$(cat /secrets/postgres)
         export MERIDIAN_BROKER_URL=nats://runtime:$$broker@nats:4222
         export MERIDIAN_STREET_DATABASE_URL=postgres://meridian:$$db@postgres:5432/meridian
+        export MERIDIAN_CONTROL_DATABASE_URL=$$MERIDIAN_STREET_DATABASE_URL
         exec meridian-street
     depends_on: &serving
       migrate:
@@ -234,6 +239,9 @@ services:
         condition: service_started
     environment:
       MERIDIAN_INSTANCE_ID: street-1
+      # The one Postgres here holds the record and every store, and there is
+      # no Kubernetes API to keep a generation floor in.
+      MERIDIAN_GENERATION_FLOOR_CONFIG_MAP: none
     volumes:
       - secrets:/secrets:ro
 
@@ -247,10 +255,12 @@ services:
         broker=$$(cat /secrets/nats/runtime); db=$$(cat /secrets/postgres)
         export MERIDIAN_BROKER_URL=nats://runtime:$$broker@nats:4222
         export MERIDIAN_BOR_DATABASE_URL=postgres://meridian:$$db@postgres:5432/meridian
+        export MERIDIAN_CONTROL_DATABASE_URL=$$MERIDIAN_BOR_DATABASE_URL
         exec meridian-bor
     depends_on: *serving
     environment:
       MERIDIAN_INSTANCE_ID: bor-1
+      MERIDIAN_GENERATION_FLOOR_CONFIG_MAP: none
       # Where a new account is placed (step 3d), as the migrate step made.
       MERIDIAN_BOR_PARTITIONS: ${MERIDIAN_BOR_PARTITIONS:-1}
     volumes:
@@ -282,10 +292,12 @@ services:
         broker=$$(cat /secrets/nats/runtime); db=$$(cat /secrets/postgres)
         export MERIDIAN_BROKER_URL=nats://runtime:$$broker@nats:4222
         export MERIDIAN_LAKE_DATABASE_URL=postgres://meridian:$$db@postgres:5432/meridian
+        export MERIDIAN_CONTROL_DATABASE_URL=$$MERIDIAN_LAKE_DATABASE_URL
         exec meridian-lake
     depends_on: *serving
     environment:
       MERIDIAN_INSTANCE_ID: lake-1
+      MERIDIAN_GENERATION_FLOOR_CONFIG_MAP: none
     volumes:
       - secrets:/secrets:ro
 
@@ -297,10 +309,12 @@ services:
         broker=$$(cat /secrets/nats/instrument); db=$$(cat /secrets/postgres)
         export MERIDIAN_BROKER_URL=nats://instrument:$$broker@nats:4222
         export MERIDIAN_DATABASE_URL=postgres://meridian:$$db@postgres:5432/meridian
+        export MERIDIAN_CONTROL_DATABASE_URL=$$MERIDIAN_DATABASE_URL
         exec meridian-instrument
     depends_on: *serving
     environment:
       MERIDIAN_INSTANCE_ID: instrument-1
+      MERIDIAN_GENERATION_FLOOR_CONFIG_MAP: none
     volumes:
       - secrets:/secrets:ro
 
@@ -334,12 +348,14 @@ services:
         broker=$$(cat /secrets/nats/runtime); db=$$(cat /secrets/postgres)
         export MERIDIAN_BROKER_URL=nats://runtime:$$broker@nats:4222
         export MERIDIAN_CONFIG_DATABASE_URL=postgres://meridian:$$db@postgres:5432/meridian
+        export MERIDIAN_CONTROL_DATABASE_URL=$$MERIDIAN_CONFIG_DATABASE_URL
         exec meridian-conductor
     depends_on: *serving
     environment:
       MERIDIAN_PLATFORM_ADDRESS: http://platform:8000
       MERIDIAN_DEPLOYMENT_ID: DEP-harness
       MERIDIAN_INSTANCE_ID: conductor-1
+      MERIDIAN_GENERATION_FLOOR_CONFIG_MAP: none
       MERIDIAN_ADMINISTRATOR_LOGIN: local|harness
       MERIDIAN_SETTINGS_KEY_DIR: /keys/settings
       # The harness keeps a local archive (contract v16): a plugin listed
