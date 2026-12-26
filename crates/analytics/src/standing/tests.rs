@@ -1258,6 +1258,8 @@ async fn a_standing_chains_values_equal_run_jobs_figures_after_its_quotes_move()
 struct Cluster {
     members: Arc<Mutex<BTreeMap<String, Weak<Coordinator>>>>,
     live: Arc<Mutex<Vec<String>>>,
+    /// Every question one member asked another, in turn: who was asked.
+    asked: Arc<Mutex<Vec<String>>>,
 }
 
 struct Member {
@@ -1280,6 +1282,7 @@ impl Peers for Member {
         client: &str,
         scope: &Option<Vec<String>>,
     ) -> Result<Vec<u8>, String> {
+        self.cluster.asked.lock().unwrap().push(member.into());
         if !self.live().iter().any(|m| m == member) {
             return Err(format!("{member} is gone"));
         }
@@ -1396,4 +1399,80 @@ async fn a_standing_job_lives_where_its_key_falls_and_moves_when_the_coordinator
         assert!(unknown.is_empty(), "the key stays where it was");
         assert_eq!(other.standing_held().len(), 1);
     }
+}
+
+/// M5 T27: the relay is one hop. Each question a coordinator hands on,
+/// reaching a member that neither holds the job nor owns its key: a renewal
+/// is answered unknown and a read not found, and a registration is taken
+/// there, as its asker's view of the owner says. None is asked on again,
+/// though the member asked can name the owner.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_handed_question_is_never_handed_again() {
+    let (stores, _) = live_stores(stores());
+    let clock = Arc::new(ManualClock::at(NOW));
+    let cluster = Cluster::default();
+    *cluster.live.lock().unwrap() = vec!["c-a".into(), "c-b".into()];
+    let a = member(&cluster, "c-a", &stores, &clock);
+    let b = member(&cluster, "c-b", &stores, &clock);
+    let job = standing_job(vec![measure("market_value", &[], Refresh::PerChange, 0, 0)]);
+    let reply = register(&a, "reporting-1", job.clone()).await.unwrap();
+    let (held_by, other) = if a.standing_held().is_empty() {
+        (&b, &a)
+    } else {
+        (&a, &b)
+    };
+    let asked = || std::mem::take(&mut *cluster.asked.lock().unwrap());
+    let handed = |asked: Asked, payload: Vec<u8>| {
+        let other = Arc::clone(other);
+        let envelope = Envelope {
+            meta: Some(meridian_pb::v1::MessageMeta {
+                publisher_instance_id: crate::INSTANCE.into(),
+                on_behalf_of_instance_id: "reporting-1".into(),
+                account_scope: scope().unwrap_or_default(),
+                account_scope_applies: scope().is_some(),
+                ..Default::default()
+            }),
+            payload_type: asked.payload_type().into(),
+            payload,
+        };
+        blocking(move || other.handed(&envelope))
+    };
+    let renewal = RenewJobsRequest {
+        job_ids: vec![reply.job_id.clone()],
+    };
+    let page = ReadJobAnswerRequest {
+        job_id: reply.job_id.clone(),
+        ..Default::default()
+    };
+    // Asked by a client, each goes to the job's holder: the pair of what
+    // follows.
+    asked();
+    assert!(renew(other, "reporting-1", &[&reply.job_id])
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(asked().len(), 1);
+    read(other, "reporting-1", &reply.job_id).await.unwrap();
+    assert!(!asked().is_empty());
+
+    let (_, said) = handed(Asked::RenewJobs, renewal.encode_to_vec())
+        .await
+        .unwrap();
+    assert_eq!(
+        RenewJobsReply::decode(&said[..]).unwrap().unknown_job_ids,
+        vec![reply.job_id.clone()]
+    );
+    let refused = handed(Asked::ReadJobAnswer, page.encode_to_vec())
+        .await
+        .unwrap_err();
+    assert_eq!(refusal(&refused).0, RefusalStatus::NotFound, "{refused}");
+    let run = RunJobRequest { job: Some(job) };
+    handed(Asked::RunJob, run.encode_to_vec()).await.unwrap();
+    assert_eq!(other.standing_held().len(), 1);
+    assert_eq!(held_by.standing_held().len(), 1);
+    assert_eq!(
+        asked(),
+        Vec::<String>::new(),
+        "a handed question was handed on"
+    );
 }
