@@ -4745,6 +4745,7 @@ impl Store for PostgresStore {
             .iter()
             .map(|(dataset, sequence, _)| (dataset.clone(), *sequence as i64))
             .unzip();
+        self.reaches_all_of(&datasets)?;
         let mut conn = self.conn()?;
         let mut tx = conn
             .build_transaction()

@@ -2,6 +2,7 @@
 //! what is read of the record as a listing is: in time, no lock held
 //! meanwhile (M2 6.1; T12).
 
+use meridian_changes::not_begun::NotBegun;
 use meridian_changes::reach::Out;
 
 use super::*;
@@ -24,6 +25,20 @@ impl PostgresStore {
     /// is wired.
     pub fn look_out_of_reach(&self) -> std::result::Result<(), String> {
         self.looked_out_of_reach().map(|_| ())
+    }
+
+    /// The database the record names for each range, as last followed by
+    /// [`Self::look_out_of_reach`]; none where it never was.
+    pub fn named_in_record(&self) -> Option<BTreeMap<String, Option<u32>>> {
+        self.placing.get()?.reach.named()
+    }
+
+    /// Refuse what `not_begun` holds too, by name: a reader's of several
+    /// databases, handed once its record is wired and before its first read.
+    pub fn refuse_not_begun(&self, not_begun: &Arc<NotBegun>) {
+        if let Some(placing) = self.placing.get() {
+            placing.reach.refuse_not_begun(Arc::clone(not_begun));
+        }
     }
 
     /// Refused where one of the ranges `of` names is in a database this

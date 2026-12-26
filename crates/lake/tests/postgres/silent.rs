@@ -20,6 +20,8 @@ mod asked;
 mod frozen;
 #[path = "silent/heads.rs"]
 mod heads;
+#[path = "silent/not_begun.rs"]
+mod not_begun;
 #[path = "silent/passed_over.rs"]
 mod passed_over;
 #[path = "silent/record.rs"]
