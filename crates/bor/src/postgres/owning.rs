@@ -155,14 +155,12 @@ impl PostgresStore {
                 }
             }
         }
-        let group = row
-            .as_ref()
-            .map_or_else(|| self.groups.owner(partition), |row| row.writer_group);
-        let said = facts(partition, held, row.as_ref(), Some(group));
+        let named = self.groups.naming(row.as_ref());
+        let group = named.map_or_else(|| self.groups.owner(partition), |row| row.writer_group);
+        let said = facts(partition, held, named, Some(group));
         // This group's, in another of its databases: its book routes the
         // command there (`Spread::act_stamped`), and says nothing of it here.
-        let elsewhere = row
-            .as_ref()
+        let elsewhere = named
             .and_then(|row| row.database)
             .is_some_and(|database| database != self.database_number());
         if group == self.groups.mine() && !elsewhere {
@@ -253,6 +251,7 @@ impl PostgresStore {
             read => read.ok().flatten(),
         };
         let viewed = self.groups.owner(&partition);
-        asked::note(facts(&partition, held, row.as_ref(), Some(viewed)));
+        let named = self.groups.naming(row.as_ref());
+        asked::note(facts(&partition, held, named, Some(viewed)));
     }
 }

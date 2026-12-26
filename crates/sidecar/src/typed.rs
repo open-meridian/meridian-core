@@ -1602,31 +1602,44 @@ fn refused_with(
     Status::with_metadata(code, words, metadata)
 }
 
-/// `refused` without its retry-after, where it names no reason: what a call
-/// with no idempotency key ends with once recorded in part, since an SDK asks
-/// again what is marked and the part recorded would be recorded twice. A
-/// reason's own figure is the contract's, and stays.
+/// `refused` as a call with no idempotency key ends once another part of it
+/// was recorded: with its status, words and fields, and nothing an SDK sends a
+/// call again by, since the part recorded would be recorded twice. That is its
+/// retry-after and its reason: refused for load, an SDK goes by the reason.
 pub(crate) fn recorded_in_part(refused: Status) -> Status {
     let said = refused
         .metadata()
         .get_bin(REFUSAL_METADATA)
         .and_then(|carried| carried.to_bytes().ok())
-        .and_then(|bytes| Refusal::decode(bytes).ok());
-    match said {
-        Some(said) if said.reason == RefusalReason::Unspecified as i32 => refused_with(
-            refused.code(),
-            refused.message().to_string(),
-            RefusalReason::Unspecified,
-            said.fields,
-            0,
-            said.facts,
+        .and_then(|bytes| Refusal::decode(bytes).ok())
+        .unwrap_or_default();
+    refused_with(
+        refused.code(),
+        format!(
+            "{}; another part of this call was recorded: sent again with no idempotency key, \
+             it would be recorded twice",
+            refused.message()
         ),
-        _ => refused,
-    }
+        RefusalReason::Unspecified,
+        said.fields,
+        0,
+        said.facts,
+    )
 }
 
 pub(crate) fn refused(failed: BusError) -> Status {
     match failed {
+        // Nothing was delivered, so nothing was recorded, whichever component
+        // the topic is. Its writer may be changing over: one let go leaves
+        // `any` before its replacement serves (M5 5.5).
+        BusError::NoHandler(topic) if meridian_bus::routing::row(&topic).is_some() => refused_with(
+            Code::Unavailable,
+            format!("nothing serves {topic}"),
+            RefusalReason::Unspecified,
+            Vec::new(),
+            1,
+            None,
+        ),
         BusError::NoHandler(topic) => Status::unavailable(format!("nothing serves {topic}")),
         timeout @ BusError::Timeout { .. } => Status::deadline_exceeded(timeout.to_string()),
         // Held back by the sidecar's own gate (review c5a M1): its shard's

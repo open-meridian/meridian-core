@@ -58,6 +58,8 @@ NAMES = (
     Name("the lake's `platform.lake.internal.record` topic",
          re.compile(r"\bINTERNAL_RECORD\b|\bplatform\.lake\.internal\.record\b"),
          (BUS + "owners.rs", BUS + "router.rs", BUS + "sender.rs", LAKE + "service.rs"), "A2"),
+    Name("the book's `platform.book.internal.command` topic",
+         re.compile(r"\bINTERNAL_COMMAND\b|\bplatform\.book\.internal\.command\b")),
 )
 
 

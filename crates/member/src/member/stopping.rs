@@ -13,7 +13,8 @@ use std::time::Duration;
 use meridian_bus::{read_after, routing, Bus};
 use meridian_changes::moves;
 
-use super::{Holding, ServingOn, SERVES_ON_AT_MOST, STEP_DOWN_RELEASE};
+use super::{release_on_stop, Holding, ServingOn, SERVES_ON_AT_MOST, STEP_DOWN_RELEASE};
+use crate::lease::{Elector, Leases};
 
 /// How long a writer letting its seat go waits, in all, for its leaving to
 /// reach the broker and for what was delivered to it to be answered: less
@@ -139,6 +140,39 @@ impl Holding {
         self.serving_on.answers_on(bus);
         self.serving_on.0.drain.drain(false).await;
         bus.stop_writing_here(read_after::is_read);
+    }
+
+    /// Let this seat go on a planned stop, the last a writer does
+    /// ([`let_go_on_a_stop`]): drained here, whatever its main did before.
+    pub async fn release(&self) {
+        let_go_on_a_stop(&self.serving_on, self.elector.as_deref(), self.component).await;
+    }
+}
+
+/// A writer told to stop lets its seat go: what was delivered to it answered
+/// ([`ServingOn::drain`]) and its fence stopped, then its lease given up, so
+/// its standby takes over at its next look rather than after the lease
+/// lapses ([`release_on_stop`]). Drained already, it waits no more than its
+/// stop has left of [`DRAINS_AT_MOST`]. What outlasts that commits nothing
+/// ([`Holding::stops_by`]). One fenced has a successor, which waits for no
+/// drain: its fence stops and its lease goes at once, and what was delivered
+/// to it is answered "fenced" after, before its process ends.
+async fn let_go_on_a_stop<L: Leases>(
+    serving_on: &ServingOn,
+    elector: Option<&tokio::sync::Mutex<Elector<L>>>,
+    component: &str,
+) {
+    let fenced = meridian_changes::fenced_seen() || serving_on.was_fenced();
+    if fenced {
+        serving_on.stop_at_once(|| ());
+    } else {
+        serving_on.drain().await;
+    }
+    if let Some(elector) = elector {
+        release_on_stop(elector, component).await;
+    }
+    if fenced {
+        serving_on.drain().await;
     }
 }
 

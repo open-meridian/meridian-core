@@ -301,6 +301,9 @@ fn run() -> Result<(), String> {
         tracing::info!(epoch, "the instrument store writes under its epoch");
         let watched = postgres.clone();
         let writing = postgres.clone();
+        // Before its lease is let go, however it stops (M5 5.5).
+        let stopping = postgres.clone();
+        holding.stops_by(true, move || stopping.stop_committing());
         holding.keep(
             move || writing.epoch(),
             move || watched.head_epoch().map_err(|failed| failed.to_string()),

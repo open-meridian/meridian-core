@@ -233,6 +233,11 @@ impl PostgresStore {
         self.writer.forget_taken();
     }
 
+    /// Commit nothing more ([`meridian_changes::captured::Writer::stop`]).
+    pub fn stop_committing(&self) {
+        self.writer.stop();
+    }
+
     /// The epoch this writer commits under; 0 before it adopts one.
     pub fn epoch(&self) -> u64 {
         self.writer.epoch()

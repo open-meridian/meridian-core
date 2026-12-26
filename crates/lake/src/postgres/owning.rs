@@ -143,14 +143,26 @@ impl PostgresStore {
             }
         };
         let (row, seat) = read.unzip();
+        // The record's word into this member's view, never a guess of it.
+        if let Some(row) = &row {
+            self.groups.assign(range, Some(row.writer_group));
+        }
+        // One naming a group past the count names no writer: the range is
+        // the group's the count places it in, which this view then says,
+        // whatever a try was told.
+        let named = self.groups.naming(row.as_ref());
+        let past = named.is_none() && row.is_some();
         let answer = answers(
             &Look {
                 finds: found,
-                viewed,
-                row: row.as_ref(),
-                tried,
+                viewed: match past {
+                    true => self.groups.owner_by(range, dataset),
+                    false => viewed,
+                },
+                row: named,
+                tried: tried.filter(|_| !past),
                 known: routed.is_none_or(|routed| {
-                    row.as_ref().is_some_and(|row| {
+                    named.is_some_and(|row| {
                         (routed.generation, routed.epoch) <= (row.token.generation, row.token.epoch)
                     })
                 }),
@@ -160,16 +172,12 @@ impl PostgresStore {
             self.database,
         );
         let not_the_owner = |group: u32| {
-            asked::note(facts(item, held, row.as_ref(), Some(group)));
+            asked::note(facts(item, held, named, Some(group)));
             Err(StoreError::NotOwned {
                 partition: range.to_string(),
                 group,
             })
         };
-        // The record's word into this member's view, never a guess of it.
-        if let Some(row) = &row {
-            self.groups.assign(range, Some(row.writer_group));
-        }
         match (answer, row.as_ref().zip(seat)) {
             (Answers::Serves, Some((_, Ok(seat)))) if self.seat_lost(range, &seat)? => {}
             (Answers::Serves, _) => return Ok(Routed::Served),
@@ -182,7 +190,7 @@ impl PostgresStore {
             }
             _ => {}
         }
-        asked::note(facts(item, held, row.as_ref(), Some(mine)));
+        asked::note(facts(item, held, named, Some(mine)));
         Err(StoreError::NotThisWriters {
             partition: range.to_string(),
             group: mine,
@@ -206,7 +214,7 @@ impl PostgresStore {
             if row.is_none() && asked::now().is_none() {
                 continue;
             }
-            let said = facts(range, held, row.as_ref(), Some(viewed));
+            let said = facts(range, held, self.groups.naming(row.as_ref()), Some(viewed));
             if row.is_some_and(|row| row.token > held.unwrap_or_default()) {
                 return asked::note(said);
             }

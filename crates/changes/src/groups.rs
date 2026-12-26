@@ -227,6 +227,17 @@ impl Groups {
         (group < self.count).then_some(group)
     }
 
+    /// `row` where it names its item's writer: none where the group it names
+    /// is past the count. That item is written by the group the count places
+    /// it in ([`Groups::owner_by`]), and the row's token is not that group's:
+    /// what the owner map says of it (migration 0050).
+    pub fn naming<'a>(
+        &self,
+        row: Option<&'a crate::assignment::Assigned>,
+    ) -> Option<&'a crate::assignment::Assigned> {
+        row.filter(|row| row.writer_group < self.count)
+    }
+
     /// `partition` counted as changed though its writer group reads the
     /// same: the record names it under another token than at the last look,
     /// so it left and came back between the two, and what is held of it is

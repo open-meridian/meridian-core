@@ -11,6 +11,8 @@ mod lost_switch;
 mod on_any;
 #[path = "routed/one_re_route.rs"]
 mod one_re_route;
+#[path = "routed/past_the_count.rs"]
+mod past_the_count;
 
 use super::*;
 use meridian_bor::spread::Spread;

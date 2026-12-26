@@ -163,6 +163,18 @@ impl Writer {
         holding.stop_writing(&self.bus).await;
     }
 
+    /// Told to stop, a store that does nothing then but let its lease go:
+    /// the conductor's, launcher's, instrument's and street's.
+    async fn release(&self) {
+        let stopped = Arc::clone(&self.stopped);
+        let holding = meridian_member::member::Member::sole("street")
+            .wait_to_write(&self.bus)
+            .await
+            .unwrap();
+        holding.stops_by(true, move || stopped.store(true, Ordering::SeqCst));
+        holding.release().await;
+    }
+
     /// Told to stop, serving on until another writer group's writer serves,
     /// as it does already: its last drain, its process ending next.
     async fn serve_on_and_end(&self) {
@@ -216,6 +228,22 @@ async fn a_write_in_its_handler_as_the_writer_stops_is_taken_and_its_caller_told
         "taken before its fence"
     );
     asked.await.unwrap().expect("its caller is answered");
+}
+
+/// F1 of part 4's review: the same of a writer that does nothing at its stop
+/// but let its lease go. Its process ends next, so its answer is sent by then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_in_its_handler_as_its_writers_lease_is_let_go_is_answered_first() {
+    let old = writer_taking(Duration::from_secs(1)).await;
+    let asker = asker().await;
+    let asked = tokio::spawn(async move { write(&asker, 0).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(old.had.lock().unwrap().len(), 1, "in its handler");
+    old.release().await;
+    assert_eq!(*old.took.lock().unwrap(), ["0000"], "taken");
+    let answered = tokio::time::timeout(Duration::from_millis(200), asked).await;
+    let answered = answered.expect("its answer had not been sent");
+    answered.unwrap().expect("its caller is answered");
 }
 
 /// F5: writes sent all through a stop, its replacement beside it. None is

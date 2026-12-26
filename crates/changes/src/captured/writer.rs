@@ -317,6 +317,12 @@ impl Writer {
         self.fence.forget_taken();
     }
 
+    /// Commit nothing more, for good ([`Fence::stop`]): a writer told to
+    /// stop, drained (M5 5.5).
+    pub fn stop(&self) {
+        self.fence.stop();
+    }
+
     /// Follow the database's timeline on `client` (M2 4.6): the pair held
     /// compared with the control row, one look at a time. Nothing where this
     /// store writes under no token.
@@ -440,7 +446,8 @@ impl Writer {
     /// named in the transaction, never on the session. Refused where what it
     /// holds was not made good on the database's identity, the next
     /// connection looks; on an older timeline than the one held, `client` is
-    /// dropped, and nothing is brought forward.
+    /// dropped, and nothing is brought forward. Refused too where this writer
+    /// was told to stop ([`Writer::stop`]), before `run` or while it ran.
     pub fn write<T, E: std::fmt::Display>(
         &self,
         client: &mut postgres::Client,
@@ -452,7 +459,12 @@ impl Writer {
             self.spec
                 .prepare(&mut **tx, &named, crate::now_ns())
                 .map_err(&fail)?;
-            run(tx)
+            let ran = run(tx)?;
+            // The trigger knows a newer token alone, and a stop raises none.
+            if self.fence.stopped() {
+                super::refused_as_fenced(tx, crate::STOPPED).map_err(&fail)?;
+            }
+            Ok(ran)
         });
         if let Err(refused) = &written {
             if refused

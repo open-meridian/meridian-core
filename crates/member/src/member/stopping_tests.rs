@@ -246,15 +246,74 @@ async fn a_writer_that_served_on_leaves_its_owner_values_before_its_lease_is_giv
     );
 }
 
-/// Stopped before it serves on, or drained: its lease is never given up with
-/// its fence open.
+/// Its lease is never given up with its fence open, nor before what was
+/// delivered is answered, whoever calls for it.
 #[tokio::test(start_paused = true)]
 async fn a_writer_giving_its_lease_up_on_a_stop_has_stopped_its_fence() {
     let (told, bus) = a_writer();
     let holding = Holding::sole_of("bor").on(&bus);
     stops(&holding, &told, false);
     holding.release().await;
-    assert_eq!(told.said(), [&LEFT[..], &[STOPPED]].concat());
+    assert_eq!(told.said(), [&LEFT[..], &[ANSWERED, STOPPED]].concat());
+}
+
+/// F1 of part 4's review: the conductor's, launcher's, instrument's and
+/// street's writers do nothing at their stop but give their lease up. A
+/// write in its handler then is answered first, `any` left before it.
+#[tokio::test(start_paused = true)]
+async fn a_writer_whose_release_is_its_whole_stop_is_drained_by_it() {
+    let (told, bus) = a_writer();
+    let holding = Holding::sole_of("street").on(&bus);
+    stops(&holding, &told, true);
+    told.unanswered.store(1, Ordering::SeqCst);
+    let answering = Arc::clone(&told);
+    tokio::spawn(async move {
+        meridian_clock::wait(Duration::from_secs(1)).await;
+        answering.unanswered.store(0, Ordering::SeqCst);
+    });
+    let began = meridian_clock::moment();
+    holding.release().await;
+    let any = "left any, `any` served";
+    assert_eq!(told.said(), [&LEFT[..], &[any, ANSWERED, STOPPED]].concat());
+    let took = began.elapsed();
+    assert!(took >= Duration::from_secs(1), "{took:?}");
+    assert!(took < Duration::from_secs(2), "{took:?}");
+}
+
+/// Its lease is let go after its drain, and not before.
+#[tokio::test(start_paused = true)]
+async fn a_leased_writer_told_to_stop_is_drained_before_its_lease_goes() {
+    let (told, _, elector, serving_on) = a_leased_writer().await;
+    super::let_go_on_a_stop(&serving_on, Some(&elector), "bor").await;
+    let said = [&LEFT[..], &[ANSWERED, STOPPED, LET_GO]].concat();
+    assert_eq!(told.said(), said);
+}
+
+/// One fenced as it is told to stop: its lease waits for no drain.
+#[tokio::test(start_paused = true)]
+async fn a_fenced_writer_told_to_stop_lets_its_lease_go_before_its_drain() {
+    let (told, _, elector, serving_on) = a_leased_writer().await;
+    told.unanswered.store(1, Ordering::SeqCst);
+    serving_on.fence("bor");
+    super::let_go_on_a_stop(&serving_on, Some(&elector), "bor").await;
+    let said = [&LEFT[..], &[STOPPED, LET_GO, "1 unanswered, `any` served"]];
+    assert_eq!(told.said(), said.concat());
+}
+
+/// The lake's and the book's, drained as they serve on: letting go adds no
+/// wait, even over a handler that never returns.
+#[tokio::test(start_paused = true)]
+async fn a_writer_drained_already_gives_its_lease_up_with_no_wait() {
+    let (told, bus) = a_writer();
+    let holding = Holding::sole_of("lake").on(&bus);
+    stops(&holding, &told, true);
+    told.unanswered.store(1, Ordering::SeqCst);
+    holding
+        .serve_on_saying(1, 2, 42, |_, _| Ok(true), &bus, || {}, || {})
+        .await;
+    let began = meridian_clock::moment();
+    holding.release().await;
+    assert_eq!(began.elapsed(), Duration::ZERO);
 }
 
 /// A Lease whose holder letting it go is told, in order with the rest.
