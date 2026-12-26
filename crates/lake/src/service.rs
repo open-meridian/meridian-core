@@ -4893,14 +4893,19 @@ impl Lake {
         // the latest now passes over a stalled source by its liveness, which
         // the writer alone holds.
         let alive = (!self.reads_only).then(|| self.alive());
+        // A later page passes over what its first did: judged at the read's
+        // cut-off, never at its own time.
+        // A stated limit: a source stalled then and alive since is not told
+        // from one never stalled, liveness being its latest alone.
+        let live = request.as_of_ns == 0;
         let against = Against {
             config: &config,
             priorities: &priorities,
             declined: &declined,
             aliases: &aliases,
-            now_ns: self.clock.now_ns(),
+            now_ns: if live { as_of } else { self.clock.now_ns() },
             liveness: alive.as_ref(),
-            live: request.as_of_ns == 0 && request.cursor.is_empty(),
+            live,
             asks_source: wants,
         };
         // A later page read from the answer its first page made, where it is
@@ -5138,9 +5143,12 @@ impl Lake {
         if self.reads_only && answered.stall_unknown {
             return Err(to_the_writer());
         }
-        // Its switches, recorded by the writer (W10.6).
+        // Its switches, recorded by the writer (W10.6): its first page's, a
+        // later one's being of the past.
         let switching = std::mem::take(&mut answered.switching);
-        self.note_switches(read.data_type, &switching);
+        if offset == 0 {
+            self.note_switches(read.data_type, &switching);
+        }
         drop(switching);
         // A dataset served, not kept (W10.7; ruling 734): the read that
         // asked hears what is served within its wait; any other is told it
