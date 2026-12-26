@@ -149,3 +149,118 @@ fn retention_locks_no_other_datasets_month() {
     assert_eq!(round.join().unwrap().unwrap(), 1);
     assert!(ended, "it waited behind the other's month");
 }
+
+/// A move copies a range into the database without the dataset's lock. One
+/// copied in after a round named its ranges is not looked at by the round's
+/// statements, which would take its keys' latest for rows gone: the round is
+/// taken back whole, and the next removes that range's old rows too.
+#[test]
+fn a_range_copied_in_as_rows_are_removed_takes_the_round_back() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _on = runtime.enter();
+    let a = across("came-meanwhile", true);
+    let upper = format!("{}/8000-ffff", a.dataset);
+    let high = halves_of("came-meanwhile").1;
+    let late = trade(&a.dataset, "h-late", &high, 13);
+    a.zero.record(&a.dataset, vec![late], 5_000).unwrap();
+    let moves = |range: &str| {
+        let ended = a.mover().run(range, 1, &Default::default());
+        assert!(
+            matches!(ended, Ok(meridian_lake::partition_moves::Ended::Moved(_))),
+            "{ended:?}"
+        );
+        for store in a.zeros.iter().chain(&a.ones) {
+            store.read_owners().unwrap();
+        }
+    };
+    moves(&a.lower());
+    // Held, the round stops at the lower half's record: its ranges named, and
+    // nothing removed yet.
+    let connect = || postgres::Client::connect(&a.urls[1], postgres::NoTls).unwrap();
+    let (mut holder, mut looks) = (connect(), connect());
+    let mut held = holder.transaction().unwrap();
+    let sql = "SELECT 1 FROM lake_partition WHERE dataset = $1 FOR UPDATE";
+    assert_eq!(held.execute(sql, &[&a.lower()]).unwrap(), 1);
+    let retains = |store: &PostgresStore, dataset: &str| {
+        let why = "retention under the dataset's licence: a test";
+        store.remove_before(dataset, 2_000, why, 6_000)
+    };
+    let round = {
+        let (store, dataset) = (Arc::clone(&a.ones[1]), a.dataset.clone());
+        std::thread::spawn(move || retains(&store, &dataset))
+    };
+    let mut stopped = || {
+        let sql = "SELECT 1 FROM pg_stat_activity
+                    WHERE datname = current_database() AND wait_event_type = 'Lock'
+                      AND query LIKE '%FROM lake_partition%FOR UPDATE%'";
+        looks.query_opt(sql, &[]).unwrap().is_some()
+    };
+    let end = Deadline::after(Duration::from_secs(10));
+    while !stopped() {
+        assert!(!end.left().is_zero(), "the round never stopped");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    moves(&upper);
+    let kept = keeps(&a, "no other");
+    let of = |kept: &[Vec<String>], key: &str| -> Vec<String> {
+        let mut both = kept[1].iter().filter(|it| it.contains(key));
+        let named = |start: &str| both.clone().any(|it| it.starts_with(start));
+        assert_eq!(named("row|"), named("latest|"), "{key}");
+        both.by_ref().cloned().collect()
+    };
+    assert_eq!(of(&kept, "h-late").len(), 2, "copied in: {kept:?}");
+    held.rollback().unwrap();
+    let ended = round.join().unwrap();
+    assert_eq!(keeps(&a, "no other"), kept, "{ended:?}");
+    let said = ended.unwrap_err();
+    assert!(matches!(said, StoreError::Held(_)), "{said:?}");
+    assert!(said.to_string().contains("a range of it came"), "{said}");
+    // Both halves' old rows, and neither half's kept.
+    assert!(retains(&a.ones[1], &a.dataset).unwrap() >= 3);
+    let kept = keeps(&a, "no other");
+    assert_eq!(of(&kept, "h-late").len(), 2);
+    for gone in ["|l0|", "|split-l|", "|h0|"] {
+        assert_eq!(of(&kept, gone), Vec::<String>::new());
+    }
+}
+
+/// What a round removes, the rows left of its dataset and the other, and the
+/// locks its place was counted at; `legacy`: its rows not converted yet.
+fn a_round(legacy: bool) -> (u64, Vec<(bool, String)>, u64) {
+    let lake = Lake::of(2);
+    let dataset = lake.datasets[0].clone();
+    let store = Arc::new(lake.member(4).with_lock_budget(1_000_000));
+    let later = trade(&dataset, "later", "INS-1", FROM_NS);
+    store.record(&dataset, vec![later], 5).unwrap();
+    let mut raw = lake.raw();
+    if legacy {
+        unconverted(&mut raw);
+    }
+    let mut held = raw.transaction().unwrap();
+    let sql = "SELECT 1 FROM lake_partition WHERE dataset = $1 FOR UPDATE";
+    assert_eq!(held.execute(sql, &[&dataset]).unwrap(), 1);
+    let round = {
+        let (store, dataset) = (Arc::clone(&store), dataset.clone());
+        std::thread::spawn(move || store.remove_before(&dataset, 2, "a test's", 6))
+    };
+    assert!(soon(|| store.locks_in_flight().1 > 0), "it was not counted");
+    let counted = store.locks_in_flight().1;
+    held.rollback().unwrap();
+    let removed = round.join().unwrap().unwrap();
+    let sql = "SELECT dataset = $1, row_key FROM lake_row ORDER BY 1, 2";
+    let left = raw.query(sql, &[&dataset]).unwrap();
+    let left = left.iter().map(|row| (row.get(0), row.get(1))).collect();
+    (removed, left, counted)
+}
+
+/// Rows not converted yet are of any range and name none: the round's
+/// statements name none either, every month is asked for, and the rows
+/// removed are those it removes once they are converted.
+#[test]
+fn retention_of_rows_not_converted_yet_asks_for_every_month() {
+    let (removed, left, counted) = a_round(false);
+    assert_eq!((removed, counted), (1, 16 * MONTHS));
+    let kept = [(false, "m0".to_string()), (true, "later".to_string())];
+    assert_eq!(left, kept);
+    assert_eq!(a_round(true), (removed, left, 16 * 2 * MONTHS));
+}

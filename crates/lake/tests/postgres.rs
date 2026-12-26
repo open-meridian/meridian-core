@@ -6626,6 +6626,23 @@ fn a_restatement_keeps_its_keys_valid_time_and_first_subject() {
 /// behind a page at a time while a writer records; every read of them
 /// answers the same before, between every page, and after; nothing the
 /// writer recorded meanwhile is missed; and once the default is empty it is
+/// Every row the lake keeps in the release before's table, as a migration
+/// leaves them until they are converted.
+fn unconverted(sql: &mut postgres::Client) {
+    sql.batch_execute(
+        "CREATE TABLE lake_row_legacy (LIKE lake_row INCLUDING DEFAULTS);
+         WITH moved AS (DELETE FROM lake_row RETURNING *)
+         INSERT INTO lake_row_legacy SELECT * FROM moved;
+         UPDATE lake_row_legacy SET partition = NULL, anchor = NULL;
+         ALTER TABLE lake_row_legacy
+           ADD CONSTRAINT lake_row_unpartitioned CHECK (partition IS NULL);
+         ALTER TABLE lake_row ATTACH PARTITION lake_row_legacy DEFAULT;
+         DELETE FROM lake_latest;
+         UPDATE lake_conversion SET latest_all = false;",
+    )
+    .unwrap();
+}
+
 /// let go and `lake_latest` holds every key.
 #[test]
 fn lake_rows_are_partitioned_online_under_write_load_with_equal_answers() {
@@ -6662,18 +6679,7 @@ fn lake_rows_are_partitioned_online_under_write_load_with_equal_answers() {
         .collect();
     migrated.record(&dataset, restated, 2_000).unwrap();
     let mut sql = postgres::Client::connect(&url, postgres::NoTls).unwrap();
-    sql.batch_execute(
-        "CREATE TABLE lake_row_legacy (LIKE lake_row INCLUDING DEFAULTS);
-         WITH moved AS (DELETE FROM lake_row RETURNING *)
-         INSERT INTO lake_row_legacy SELECT * FROM moved;
-         UPDATE lake_row_legacy SET partition = NULL, anchor = NULL;
-         ALTER TABLE lake_row_legacy
-           ADD CONSTRAINT lake_row_unpartitioned CHECK (partition IS NULL);
-         ALTER TABLE lake_row ATTACH PARTITION lake_row_legacy DEFAULT;
-         DELETE FROM lake_latest;
-         UPDATE lake_conversion SET latest_all = false;",
-    )
-    .unwrap();
+    unconverted(&mut sql);
     drop(migrated);
     let store = Arc::new(PostgresStore::connect(&url, 4).unwrap());
     let legacy_rows = |sql: &mut postgres::Client| -> i64 {
