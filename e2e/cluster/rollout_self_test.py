@@ -50,6 +50,88 @@ def a_restarted_containers_last_words_are_read_at_the_check(holds):
     holds(last_words("ns", [], run=logs) == [] and len(asked) == 2, True, "nothing restarted: nothing asked")
 
 
+def the_right_to_the_floor_is_held_with_it(holds):
+    """A rollback to a chart from before the floor (CI's first across the
+    record, 2026-12-25): the ConfigMap kept, its Role and RoleBinding
+    deleted, and the upgraded pods left up refused the floor."""
+    floor = "trial-meridian-runtime-generation-floor"
+    rules = [{"apiGroups": [""], "resources": ["configmaps"], "resourceNames": [floor], "verbs": ["get", "update"]}]
+    manifest = "".join(f"---\n# Source: x/templates/generation-floor.yaml\napiVersion: v1\nkind: {kind}\nmetadata:\n"
+                       f"  name: {floor}\n" for kind in ("ConfigMap", "Role", "RoleBinding"))
+
+    def pod(component, account, told=True, going=False):
+        return {"metadata": {"name": f"{component}-0", "labels": {"meridian.dev/component": component},
+                             **({"deletionTimestamp": "now"} if going else {})},
+                "spec": {"serviceAccountName": account, "containers": [
+                    {"name": component, "env": [{"name": FLOOR_TOLD if told else "OTHER", "value": floor}]}]}}
+    kept = [pod("lake", "trial-member"), pod("bor", "trial-member"), pod("dashboard", "default", told=False)]
+
+    def cluster(pods=kept, gone=(), owner="trial", bound=("trial-member",), verbs=("get", "update"), listed=manifest,
+                live=rules):
+        def answered(args, **_):
+            done = lambda said, code=0: type("Done", (), {"returncode": code, "stdout": said, "stderr": "" if code == 0 else said})()
+            if args[1:3] == ["get", "manifest"]:
+                return done(listed)
+            verb, what = args[3], args[4]
+            if verb == "auth":
+                account, asked_for = args[-1].rsplit(":", 1)[1], args[5]
+                may = args[6] == f"configmaps/{floor}" and account in bound and asked_for in verbs
+                return done("yes\n") if may else done("no\n", 1)
+            if verb == "create":
+                return done(json.dumps({"rules": rules}))
+            if what == "pods":
+                return done(json.dumps({"items": list(pods)}))
+            return done("NotFound", 1) if what in gone else done(json.dumps(
+                {"metadata": {"annotations": {"meta.helm.sh/release-name": owner}}, "rules": live}))
+        return answered
+
+    def left(due=("bor", "lake"), adopted=False, **given):
+        return floor_grant("ns", "trial-meridian-runtime", "trial", due, adopted, run=cluster(**given))
+    holds(left() == ([], ["bor as trial-member", "lake as trial-member"]), True,
+          f"the right kept: held, each pod asked for named, the one told no floor not ({left()})")
+    holds(left(adopted=True)[0], False, "adopted, the manifest listing all three and the rules its own: held")
+    for what, given, words in (
+            ("the Role gone", {"gone": ("role",)}, f"no role {floor}"),
+            ("the RoleBinding gone", {"gone": ("rolebinding",)}, f"no rolebinding {floor}"),
+            ("another release's", {"owner": "other"}, "other release's"),
+            ("a binding that names another account", {"bound": ("trial-conductor",)}, "trial-member may not get"),
+            ("a Role that lost its write", {"verbs": ("get",)}, "trial-member may not update"),
+            ("no pod left up, one due", {"pods": []}, "no pod of lake is told"),
+            ("the one due going", {"pods": [pod("lake", "trial-member", going=True), pod("bor", "trial-member")]},
+             "no pod of lake is told"),
+            ("one not told", {"pods": [pod("lake", "trial-member", told=False), pod("bor", "trial-member")]},
+             "no pod of lake is told"),
+            ("a manifest without the RoleBinding", {"adopted": True, "listed": manifest.rsplit("---", 1)[0]},
+             f"lists no RoleBinding {floor}"),
+            ("rules that are not the chart's", {"adopted": True, "live": [{**rules[0], "verbs": ["get"]}]},
+             "rules are not the manifest's")):
+        why = left(**given)[0]
+        holds(any(words in line for line in why), True, f"{what}: named ({why})")
+    holds(left(due=(), pods=[]), True, "nothing due and nothing told, as a single copy's rollback: read, no pod asked for")
+    holds(left(due=(), pods=[])[0], False, "and nothing against it")
+
+
+def each_pod_not_ready_is_named_with_its_last_line(holds):
+    """A wait that ends names the clause that failed, a broker pod, and the
+    cause was in stores it did not name (CI's rollback, 2026-12-25)."""
+    def pod(name, ready, phase="Running"):
+        return {"metadata": {"name": name}, "status": {"phase": phase, "conditions": [
+            {"type": "Ready", "status": "True" if ready else "False"}]}}
+    said = {"lake-0": "[pod/lake-0/lake] may not read the floor\n[pod/lake-0/wait] done\n", "bor-0": ""}
+
+    def answered(args, **_):
+        listing = args[3] == "get"
+        return type("Done", (), {"returncode": 0, "stderr": "" if listing else "no log",
+                                 "stdout": json.dumps({"items": [
+                                     pod("lake-0", False), pod("street-0", True), pod("bor-0", False, "Pending"),
+                                     pod("migrate", False, "Succeeded")]}) if listing else said[args[4]]})()
+    found = not_ready_said("ns", "trial", run=answered)
+    holds(found == ["lake-0 (Running) not ready: [pod/lake-0/lake] may not read the floor",
+                    "lake-0 (Running) not ready: [pod/lake-0/wait] done",
+                    "bor-0 (Pending) not ready: nothing read of it: no log"], True,
+          f"each pod not ready, and its last lines; the ready one and the finished Job's not ({found})")
+
+
 def self_test():
     failed = []
 
@@ -1078,6 +1160,17 @@ def self_test():
               f"{what} arm reads the floor before its upgrade")
     holds("schemas_now(ask) if written else None)" in harness and "schemas=schemas_now() if written else None)"
           in failover, True, "and the stores' schemas again as it holds the floor after it")
+    # The right to the floor is held wherever the floor is, and a wait that
+    # ends unsettled names every pod not ready.
+    for what, text, call in (
+            ("the cluster's", harness, 'floor_grant(*where, release or RELEASE, () if rolled_back else ("conductor",),'),
+            ("the failover harness's", failover, "floor_grant(NAMESPACE, FULL, RELEASE, due, not rolled_back)")):
+        held = text[text.find("def floor_held("):]
+        holds(call in held[:held.find("\ndef ", 1)], True, f"{what} arm holds the right to the floor with it")
+    holds("rolled_back=True, due=sorted(leases))" in failover, True, "after a rollback, of each copy left up")
+    unsettled = failover[failover.find("def not_settled("):]
+    holds("rollout.not_ready_said(NAMESPACE, RELEASE)" in unsettled[:unsettled.find("\ndef ", 1)], True,
+          "a wait that ends unsettled names each pod not ready")
     # Which stores an upgrade moved, from each store's schema version read
     # before and after it (SCHEMAS_SQL's answer, `store|version` a line).
     holds("= 'schema_migration' then 'street'" in SCHEMAS_SQL and "or c.relname = 'schema_migration'" in SCHEMAS_SQL,
@@ -1152,6 +1245,8 @@ def self_test():
                      excused=excused)
     holds(asked == [excused], True, "the wait passes the excused sets to each read")
     a_restarted_containers_last_words_are_read_at_the_check(holds)
+    the_right_to_the_floor_is_held_with_it(holds)
+    each_pod_not_ready_is_named_with_its_last_line(holds)
     for line in failed:
         print(f"rollout self-test: {line}", file=sys.stderr)
     if not failed:

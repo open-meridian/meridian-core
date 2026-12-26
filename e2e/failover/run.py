@@ -3773,10 +3773,13 @@ def broker_health(s, when):
 
 def not_settled(s, when):
     """What a wait for every member found last, where it ended unsettled:
-    the clause that did not hold, and every broker server's health."""
+    the clause that did not hold, every pod not ready with its last line,
+    and every broker server's health."""
     ago = round(time.time() - UNSETTLED["at"]) if UNSETTLED["at"] else None
     s.note(f"{when}: not settled, at the last look ({'never looked' if ago is None else f'{ago} s ago'}): "
            f"{UNSETTLED['why'] or 'every member, database member and broker server ready'}")
+    for line in rollout.not_ready_said(NAMESPACE, RELEASE):
+        s.note(f"{when}: {line}")
     broker_health(s, when)
 
 
@@ -9288,7 +9291,7 @@ def still_serving(moved):
 UPGRADE_FLOOR = rollout.FloorHeld()
 
 
-def floor_held(s, what, written=False, rolled_back=False):
+def floor_held(s, what, written=False, rolled_back=False, due=rollout.FLOOR_READERS):
     """The generation floor, where this checkout's chart carries it
     (rollout.floor_carried). After the upgrade (`written`): the ha arm's
     members hold leases, so the first to take its seat on this chart raised
@@ -9303,7 +9306,9 @@ def floor_held(s, what, written=False, rolled_back=False):
     an identity answered -- the second upgrade's -- raises nothing, a raise
     added names an identity the database was at since, and the identity it
     is at now is one listed -- but not while `rolled_back`, when the members
-    are the published release's and know no floor. Nothing where the chart
+    are the published release's and know no floor. The right to it is held
+    with it (rollout.floor_grant), for a pod of each component of `due`:
+    after a rollback, those with a copy left up. Nothing where the chart
     has none."""
     if not rollout.floor_carried(CHART):
         return
@@ -9315,6 +9320,8 @@ def floor_held(s, what, written=False, rolled_back=False):
         s.note(f"{what}: not judged, whether the floor still lists what it did before the upgrade: {UPGRADE_FLOOR.unheld}")
     s.check(not left, f"{what}: the generation floor {'written and ' if written else ''}standing "
             f"({'; '.join(left) or 'as written'})")
+    lost, asked = rollout.floor_grant(NAMESPACE, FULL, RELEASE, due, not rolled_back)
+    s.check(not lost, f"{what}: the right to the generation floor held ({'; '.join(lost) or ', '.join(asked) or 'no pod told it'})")
 
 
 # A page the dashboard gives a deployment admin signed in, and nobody else.
@@ -9942,7 +9949,7 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, b
                 f"({was or 'no holder'} at {at} before; {now[0] or 'no holder'} at {now[1]} now"
                 + (f", {len(raised)} raise(s) on a new timeline" if raised and not lost else "")
                 + (f"; {'; '.join(lost[:3])}" if lost else "") + ")")
-    floor_held(s, "rolled back", rolled_back=True)
+    floor_held(s, "rolled back", rolled_back=True, due=sorted(leases))
     if dash:
         session_read(s, dash, "rolled back")
     happens(lambda: not going_pods(), 300, every=5)

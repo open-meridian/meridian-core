@@ -843,8 +843,9 @@ def floor_held(s, what, written=False, namespace=None, full=None, release=None, 
     release's (rollout.floor_stands), with the config database's identity
     read at each look (`ask`): a raise added names an identity it was seen
     at since, and where a member with a lease raised, the identity now is
-    one listed while this chart's members run (not `rolled_back`). Nothing
-    where the chart has none."""
+    one listed while this chart's members run (not `rolled_back`). The right
+    to it is held with it (rollout.floor_grant). Nothing where the chart has
+    none."""
     if not rollout.floor_carried(CHART):
         return
     where = (namespace or NAMESPACE, full or FULL)
@@ -863,6 +864,10 @@ def floor_held(s, what, written=False, namespace=None, full=None, release=None, 
         s.note(f"{what}: not judged, whether the floor still lists what it did before the upgrade: {arm.unheld}")
     s.check(not left, f"{what}: the generation floor {'written and ' if written else ''}standing "
             f"({'; '.join(left) or 'as written'})")
+    # With no lease the conductor alone is told it, and a rollback leaves none.
+    lost, asked = rollout.floor_grant(*where, release or RELEASE, () if rolled_back else ("conductor",),
+                                      not rolled_back, helm=HELM)
+    s.check(not lost, f"{what}: the right to the generation floor held ({'; '.join(lost) or ', '.join(asked) or 'no pod told it'})")
 
 
 def none_serving(moved, namespace=None):

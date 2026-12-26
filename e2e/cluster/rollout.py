@@ -937,6 +937,94 @@ def floor_asked(namespace, full, write=False, run=subprocess.run):
     return said
 
 
+# What the chart tells a container the floor's ConfigMap by, and the
+# components it tells in the ha profile, every one with a lease; with none,
+# the conductor alone (tools/check_kubernetes_rights.py holds the render to it).
+FLOOR_TOLD = "MERIDIAN_GENERATION_FLOOR_CONFIG_MAP"
+FLOOR_READERS = ("bor", "conductor", "instrument", "lake", "street")
+
+
+def floor_grant(namespace, full, release, due, adopted, run=subprocess.run, helm="helm"):
+    """The right to the generation floor, kept with it: `(why it is not
+    held, "component as account" of each pod asked for)`. The floor's Role
+    and RoleBinding stand, `release`'s by Helm's annotation; and the API
+    server says each account a pod told the floor runs under may get and
+    update it (`kubectl auth can-i`: over every binding, so one naming the
+    wrong account is not a pass). Each component of `due` has such a pod, so
+    nothing found is no pass either. Where the release renders the floor
+    (`adopted`; not after a rollback to a chart from before it), its manifest
+    lists all three, and the Role's rules are the manifest's."""
+    name, left = f"{full}-generation-floor", []
+
+    def asked(*args, **given):
+        return run(["kubectl", "--namespace", namespace, *args], capture_output=True, text=True, errors="replace", **given)
+
+    def read(*args, **given):
+        done = asked(*args, "-o", "json", **given)
+        try:
+            return json.loads(done.stdout) if done.returncode == 0 else None
+        except ValueError:
+            return None
+    live = {kind: read("get", kind, name) for kind in ("role", "rolebinding")}
+    for kind, item in live.items():
+        owner = ((item or {}).get("metadata", {}).get("annotations") or {}).get("meta.helm.sh/release-name")
+        if item is None:
+            left.append(f"no {kind} {name} is read")
+        elif owner != release:
+            left.append(f"the {kind} {name} is {owner or 'no'} release's, {release}'s wanted")
+    pods = read("get", "pods", "-l", f"app.kubernetes.io/instance={release}")
+    if pods is None:
+        left.append("the release's pods are not read")
+    told = sorted({(p["metadata"].get("labels", {}).get("meridian.dev/component", "?"),
+                    p["spec"].get("serviceAccountName") or "default")
+                   for p in (pods or {}).get("items", []) if not p["metadata"].get("deletionTimestamp")
+                   and any(e.get("name") == FLOOR_TOLD for c in p["spec"].get("containers", []) for e in c.get("env") or [])})
+    left += [f"no pod of {component} is told the floor" for component in due if component not in {c for c, _ in told}]
+    for account in sorted({account for _, account in told}):
+        for verb in ("get", "update"):
+            may = asked("auth", "can-i", verb, f"configmaps/{name}", f"--as=system:serviceaccount:{namespace}:{account}")
+            if may.stdout.strip() != "yes":
+                left.append(f"{account} may not {verb} the floor: {(may.stdout + may.stderr).strip()[-160:] or 'nothing said'}")
+    if adopted:
+        done = run([helm, "get", "manifest", release, "--namespace", namespace],
+                   capture_output=True, text=True, errors="replace")
+        ours = {kind.group(1): doc for doc in re.split(r"^---\s*$", done.stdout, flags=re.M)
+                if re.search(rf"^  name: \"?{re.escape(name)}\"?$", doc, re.M)
+                and (kind := re.search(r"^kind: (\S+)$", doc, re.M))}
+        left += [f"the release's manifest lists no {kind} {name}: not adopted"
+                 + (f" ({done.stderr.strip()[-160:]})" if done.returncode != 0 else "")
+                 for kind in ("ConfigMap", "Role", "RoleBinding") if kind not in ours]
+        if "Role" in ours and live["role"]:
+            wanted = read("create", "--dry-run=client", "-f", "-", input=ours["Role"])
+            if wanted is None or live["role"].get("rules") != wanted.get("rules"):
+                left.append(f"the role {name}'s rules are not the manifest's: {live['role'].get('rules')}, "
+                            f"{(wanted or {}).get('rules')} wanted")
+    return left, [f"{component} as {account}" for component, account in told]
+
+
+def not_ready_said(namespace, release, run=subprocess.run):
+    """Each pod of `release` that is not ready, a line for each of its
+    containers' last (`kubectl logs`), for a wait that ended unsettled: the
+    clause a wait stops at names one, and the cause may be in another. A
+    Job's finished pod is not one."""
+    def asked(*args):
+        return run(["kubectl", "--namespace", namespace, *args], capture_output=True, text=True, errors="replace")
+    listed = asked("get", "pods", "-l", f"app.kubernetes.io/instance={release}", "-o", "json")
+    if listed.returncode != 0:
+        return [f"the release's pods not read: {listed.stderr.strip()[-200:]}"]
+    said = []
+    for pod in json.loads(listed.stdout)["items"]:
+        phase = pod.get("status", {}).get("phase")
+        if phase == "Succeeded" or pod_ready(pod):
+            continue
+        name = pod["metadata"]["name"]
+        done = asked("logs", name, "--all-containers", "--prefix", "--tail=1")
+        lines = [line for line in re.sub(r"\x1b\[[0-9;]*m", "", done.stdout).splitlines() if line.strip()]
+        said += [f"{name} ({phase}{', going' if pod['metadata'].get('deletionTimestamp') else ''}) not ready: {line[:500]}"
+                 for line in lines or [f"nothing read of it: {done.stderr.strip()[-200:]}"]]
+    return said
+
+
 def rollback_settled(namespace, release, moved, ours, seconds, every=5, read=rollback_read, sleep=time.sleep,
                      excused=(), unraised=()):
     """A rollback waited for, within `seconds`, until every workload of the
