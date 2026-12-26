@@ -271,7 +271,7 @@ async fn a_reader_on_the_record_reads_as_one_over_the_bus_does() {
     conductor.answers(move || Err(BusError::HandlerFailed { topic, detail }));
     let unread = reader.read().await.unwrap_err();
     assert_eq!(unread.to_string(), silent);
-    assert_eq!(unread.again(), Duration::from_secs(3));
+    assert_eq!(unread.again(true), Duration::from_secs(3));
     assert_eq!((held(&map).len(), map.read_position()), (2, at(6, 1)));
 }
 
@@ -711,6 +711,26 @@ async fn a_read_not_answered_is_asked_again_when_its_refusal_says() {
     let wait = asked[1].0 - asked[0].0;
     let slack = Duration::from_millis(2);
     assert!(wait >= Duration::from_secs(2) && wait <= Duration::from_millis(2500) + slack);
+    assert_eq!(held(&map), owns(&[("a", "g0")]));
+}
+
+/// A refusal that says no time to ask again waits for the timer, but not
+/// before the first map: a plugin the conductor has not heard of yet is
+/// refused so, and is known to it a moment later.
+#[tokio::test(start_paused = true)]
+async fn until_a_map_is_held_a_refusal_with_no_time_is_asked_again_soon() {
+    let (reader, map, conductor) = asker();
+    let unknown = "fred-1 is no plugin of this deployment";
+    conductor.answers(move || {
+        Err(BusError::HandlerFailed {
+            topic: READ_OWNER_MAP.into(),
+            detail: crate::refusal_with_status(RefusalStatus::PermissionDenied, &[], unknown),
+        })
+    });
+    conductor.says(page(5, 1, &[("a", "g0", 1, 5)], &SHAPES));
+    let asked = followed(&reader, &conductor, Duration::from_secs(5)).await;
+    assert!(asked.len() > 1, "not asked again in 5 s");
+    assert!(asked[1].0 - asked[0].0 >= ASK_AGAIN);
     assert_eq!(held(&map), owns(&[("a", "g0")]));
 }
 

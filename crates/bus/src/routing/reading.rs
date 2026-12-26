@@ -103,13 +103,16 @@ pub enum Unread {
 
 impl Unread {
     /// How long until the next read: what the refusal says; the timer where
-    /// it says none, since asked again it says the same; [`ASK_AGAIN`] where
-    /// nobody answered, or a member with an older record did.
-    fn again(&self) -> Duration {
+    /// it says none, since asked again it says the same, but [`ASK_AGAIN`]
+    /// until a map is `held`, since a plugin new to the conductor is refused
+    /// only until it has reported; [`ASK_AGAIN`] where nobody answered, or a
+    /// member with an older record did.
+    fn again(&self, held: bool) -> Duration {
+        let unsaid = if held { READ_EVERY } else { ASK_AGAIN };
         match self {
             Unread::NotAnswered(BusError::HandlerFailed { detail, .. })
             | Unread::NotRead(detail) => crate::refusal_retry_after(detail)
-                .map_or(READ_EVERY, |seconds| Duration::from_secs(seconds.into())),
+                .map_or(unsaid, |seconds| Duration::from_secs(seconds.into())),
             _ => ASK_AGAIN,
         }
     }
@@ -367,7 +370,8 @@ impl OwnerMapReader {
                         tracing::warn!("{why}; the map held stays, and is asked for again");
                         said = why;
                     }
-                    drawn(unread.again(), unread.again() * 5 / 4)
+                    let again = unread.again(self.map.read_position().is_some());
+                    drawn(again, again * 5 / 4)
                 }
             };
             tokio::select! {
