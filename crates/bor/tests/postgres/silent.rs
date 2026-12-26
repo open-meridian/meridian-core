@@ -278,7 +278,7 @@ async fn served_beside_a_silent_database() -> Result<(), String> {
 
 /// A listed call of multiplier 100, as the members' instrument store
 /// answers it; every other record stays an equity.
-const CALL: &str = "INS-SILENT-CALL";
+pub(super) const CALL: &str = "INS-SILENT-CALL";
 
 pub(super) fn resolving_the_call(bus: &Bus) {
     bus.serve(RESOLVE_INSTRUMENT, |envelope| {
@@ -289,9 +289,11 @@ pub(super) fn resolving_the_call(bus: &Bus) {
             ResolveInstrumentReply {
                 found: true,
                 instrument: Some(InstrumentRecord {
-                    instrument_id: asked.instrument_id,
+                    instrument_id: asked.instrument_id.clone(),
                     asset_class: if call {
                         AssetClass::Derivative as i32
+                    } else if asked.instrument_id.starts_with("INS-CASH-") {
+                        AssetClass::Cash as i32
                     } else {
                         AssetClass::Equity as i32
                     },

@@ -4,6 +4,8 @@
 
 #[path = "children_elsewhere.rs"]
 mod children_elsewhere;
+#[path = "every_keyless_command.rs"]
+mod every_keyless_command;
 #[path = "unplaced_elsewhere.rs"]
 mod unplaced_elsewhere;
 
