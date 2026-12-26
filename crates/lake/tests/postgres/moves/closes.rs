@@ -24,6 +24,8 @@ mod deposed;
 mod elsewhere;
 #[path = "closes/frozen_record.rs"]
 mod frozen_record;
+#[path = "closes/held_since.rs"]
+mod held_since;
 #[path = "closes/let_go_again.rs"]
 mod let_go_again;
 #[path = "closes/looks.rs"]

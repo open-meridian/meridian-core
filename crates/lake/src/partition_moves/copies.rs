@@ -51,15 +51,16 @@ impl Mover {
 
     /// Whether `partition` is open and served in database `d`: once its
     /// move's target has opened, never while the open is owed, which is
-    /// made from the source.
+    /// made from the source. Whether it is held is asked last: the read of
+    /// its row may look at a new timeline first and hold it there.
     fn is_open(&self, d: usize, partition: &str) -> Result<bool> {
         let Some(store) = self.stores.get(d) else {
             return Ok(false);
         };
-        Ok(store.item_served(partition).is_ok()
-            && store
-                .range_tip(partition)?
-                .is_some_and(|tip| !tip.let_go && !tip.closed))
+        let open = store
+            .range_tip(partition)?
+            .is_some_and(|tip| !tip.let_go && !tip.closed);
+        Ok(open && store.item_served(partition).is_ok())
     }
 
     /// `partition`'s latest versions let go in database `d`, its caller
