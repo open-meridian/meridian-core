@@ -175,21 +175,25 @@ fn a_read_after_a_row_not_taken_yet_is_the_records() {
     assert_eq!(read(), (2, 2, true));
 }
 
-/// Marked by the record's heads, for a dataset memory did not hold yet, a
-/// read is not then answered by memory from behind them.
+/// Marked by the record's heads, for a dataset memory had no place of when it
+/// was asked, a read is not then answered from a copy loaded behind them.
 #[test]
 fn a_mark_the_record_gave_is_not_answered_from_a_copy_behind_it() {
     let (record, hot) = holding(1);
     hot.forget_dataset(LIVE);
-    // Loaded once the mark is read, from before the second row's commit.
-    noted::begin();
-    let second = committed(&record, 2);
-    let (heads, _) = hot.heads_apart(&[LIVE.to_string()]);
-    assert_eq!(heads[LIVE], 2);
-    assert_eq!(answered(&hot).0, 2);
-    hot.load_wanted();
-    hot.committed(LIVE, &[&second]);
-    assert_eq!(marked(&hot), (2, 2, true));
+    let (layer, inner) = (Arc::downgrade(&hot), Arc::downgrade(&record));
+    let asks = AtomicUsize::new(0);
+    record.on_heads_read(move || {
+        // As the mark's heads are asked, the key is loaded, and then the
+        // second row committed.
+        if asks.fetch_add(1, Ordering::SeqCst) == 0 {
+            let hot = layer.upgrade().unwrap();
+            hot.read(&of_btc()).unwrap();
+            hot.load_wanted();
+            committed(&inner.upgrade().unwrap(), 2);
+        }
+    });
+    assert_eq!(marked(&hot), (2, 2, false), "the record's");
 }
 
 /// A commit made while the place is read is not lost to it.

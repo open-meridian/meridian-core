@@ -926,8 +926,12 @@ impl Store for MemoryStore {
 
     fn heads(&self) -> Result<BTreeMap<String, u64>> {
         #[cfg(test)]
-        if let Some(read) = self.heads_read.lock().unwrap().clone() {
-            read();
+        {
+            // Let go before it runs: what it does may read them too.
+            let read = self.heads_read.lock().unwrap().clone();
+            if let Some(read) = read {
+                read();
+            }
         }
         Ok(self.lock().heads.clone())
     }
