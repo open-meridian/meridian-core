@@ -1054,7 +1054,9 @@ def self_test() -> int:
                   "bus.hand_writes_on(1, w)", "bus.route_writes_by(o)", "bus.hand_to_owner(1, t, e)",
                   "hand_unless_refusing(r, t, e)", "bus.stop_writing_here(l)", "bus.refuse_from_here()",
                   "bus.refused_once_fenced(t, h)", 'format!("{t} {NO_LONGER_WRITES}")', "serve(INTERNAL_RECORD)",
-                  'serve("platform.lake.internal.record")')
+                  'serve("platform.lake.internal.record")', "bus.serve(INTERNAL_COMMAND, q, h)",
+                  'bus.request("platform.book.internal.command", e)', 'get("http://a"); bus.hand_on(e);',
+                  """get(r#"a "//" b"#, '"', "//"); bus.hand_on(e); // \"""")
         gone = tuple(name._replace(held=()) for name in NAMES)
         for plant in plants:
             write("crates/h/src/h.rs", f"fn f() {{\n    {plant}\n}}\n")
