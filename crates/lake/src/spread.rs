@@ -1433,7 +1433,13 @@ impl Store for Spread {
                         dataset,
                         vec![std::mem::take(rows)],
                         &[shard],
-                        |store, parts, shards| store.record_parts(dataset, parts, shards, now_ns),
+                        |store, parts, shards| {
+                            let parts = parts.into_iter().enumerate();
+                            let taken = parts.map(|(at, rows)| {
+                                store.record_taken(dataset, rows, shard_at(shards, at), now_ns)
+                            });
+                            taken.collect()
+                        },
                     )
                     .pop()
                     .unwrap_or_else(|| Ok(Recorded::default()));

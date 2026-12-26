@@ -44,6 +44,7 @@ pub use moves::{Head, RangeTip, Standing, SwitchTimes, Switched, Switching};
 pub use seed::SeedHeld;
 
 use self::placing::Away;
+use crate::gate::Asks;
 use crate::memory::{as_of, number, number_parts, served_of};
 use crate::migrations;
 use crate::row::{DataType, Observation};
@@ -2562,14 +2563,27 @@ impl PostgresStore {
     /// names one (step 3d, checkpoint 5, item 32).
     fn record_alone(
         &self,
+        asks: Asks,
         dataset: &str,
         rows: Vec<Observation>,
         shard: Option<&ShardStamp>,
         now_ns: i64,
     ) -> Result<Recorded> {
-        self.record_together(dataset, vec![rows], &[shard.cloned()], now_ns)?
+        self.record_together(asks, dataset, vec![rows], &[shard.cloned()], now_ns)?
             .pop()
             .unwrap_or_else(|| Ok(Recorded::default()))
+    }
+
+    /// One part of a write the stream's writer took, its ranges in this
+    /// database and not in the writer's own.
+    pub(crate) fn record_taken(
+        &self,
+        dataset: &str,
+        rows: Vec<Observation>,
+        shard: Option<&ShardStamp>,
+        now_ns: i64,
+    ) -> Result<Recorded> {
+        self.record_alone(Asks::Taken, dataset, rows, shard, now_ns)
     }
 
     /// Batches of one dataset recorded in one transaction (step 3d, group
@@ -2579,6 +2593,7 @@ impl PostgresStore {
     /// in one INSERT (ruled 2026-11-10).
     fn record_together(
         &self,
+        asks: Asks,
         dataset: &str,
         parts: Vec<Vec<Observation>>,
         shards: &[Option<ShardStamp>],
@@ -2591,7 +2606,7 @@ impl PostgresStore {
             self.recorded_by(dataset, parts.iter().flatten())
         })?;
         let (mut place, mut conn) =
-            self.conn_to_write(parts.iter().map(|rows| (dataset, rows.as_slice())))?;
+            self.conn_to_write(asks, parts.iter().map(|rows| (dataset, rows.as_slice())))?;
         self.prepare(&mut conn, &[dataset])?;
         self.placed_first(&mut conn, &[dataset])?;
         // Kept to be recorded again where its transaction can be refused
@@ -3626,7 +3641,7 @@ impl PostgresStore {
         }
         let parts = batch.parts.iter();
         let parts = parts.map(|(dataset, rows)| (dataset.as_str(), rows.as_slice()));
-        let (mut place, mut conn) = self.conn_to_write(parts)?;
+        let (mut place, mut conn) = self.conn_to_write(Asks::Taken, parts)?;
         self.prepare(&mut conn, &datasets)?;
         self.placed_first(&mut conn, &datasets)?;
         // The whole batch's months, every dataset's, before its one
@@ -3902,7 +3917,7 @@ impl Store for PostgresStore {
     }
 
     fn record(&self, dataset: &str, rows: Vec<Observation>, now_ns: i64) -> Result<Recorded> {
-        self.record_alone(dataset, rows, None, now_ns)
+        self.record_alone(Asks::Write, dataset, rows, None, now_ns)
     }
 
     fn record_parts(
@@ -3916,12 +3931,14 @@ impl Store for PostgresStore {
             return parts
                 .into_iter()
                 .enumerate()
-                .map(|(at, rows)| self.record_alone(dataset, rows, shard_at(shards, at), now_ns))
+                .map(|(at, rows)| {
+                    self.record_alone(Asks::Write, dataset, rows, shard_at(shards, at), now_ns)
+                })
                 .collect();
         }
         // Kept to be tried again alone: a batch is at most 512 KiB.
         let each = parts.clone();
-        match self.record_together(dataset, parts, shards, now_ns) {
+        match self.record_together(Asks::Write, dataset, parts, shards, now_ns) {
             Ok(done) => done,
             // An unexpected database error: each part tried again alone
             // (section 6.5), so it is refused only for the part it was. A
@@ -3941,7 +3958,7 @@ impl Store for PostgresStore {
                 each.into_iter()
                     .enumerate()
                     .map(|(at, rows)| {
-                        self.record_alone(dataset, rows, shard_at(shards, at), now_ns)
+                        self.record_alone(Asks::Write, dataset, rows, shard_at(shards, at), now_ns)
                     })
                     .collect()
             }

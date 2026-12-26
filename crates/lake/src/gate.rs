@@ -25,14 +25,15 @@
 //! nothing, so a write asked meanwhile goes ahead of it.
 //!
 //! One dataset's read past the whole budget is refused before anything of it
-//! is sent (`room.rs`): no wait makes it room. So is a write, to be asked
-//! again: its caller cannot make one row's narrower, and it is recorded once
-//! the server's setting is raised.
+//! is sent (`room.rs`): no wait makes it room. So is a write sent directly,
+//! to be asked again: its caller cannot make one row's narrower, and it is
+//! recorded once the server's setting is raised.
 //!
 //! KNOWN GAP: any other that needs more than the whole budget goes alone
-//! without that look, and is said once: the counts of every month, a
-//! member's own read (its change log, a calendar's re-check), and an
-//! assessment's look at its row. Any other read of several datasets, a
+//! without that look, and is said once: a write taken from the write-ahead
+//! stream, which was published already and refused would stop every write
+//! behind it, the counts of every month, a member's own read (its change
+//! log, a calendar's re-check), and an assessment's look at its row. Any other read of several datasets, a
 //! page's rows and a listing too, is made in runs, each held to the share
 //! by itself (`postgres/reads.rs`).
 
@@ -69,6 +70,9 @@ fn budget_of(setting: u64, connections: u64) -> u64 {
 pub(crate) enum Asks {
     Read,
     Write,
+    /// The write-ahead stream's: a write no refusal can take back, so never
+    /// refused for the whole budget.
+    Taken,
 }
 
 /// One member's count of its statements' locks on one server.
@@ -126,13 +130,13 @@ impl Counts {
     fn queue(&mut self, asks: Asks) -> &mut VecDeque<u64> {
         match asks {
             Asks::Read => &mut self.reads,
-            Asks::Write => &mut self.writes,
+            Asks::Write | Asks::Taken => &mut self.writes,
         }
     }
 
     fn is_next(&self, asks: Asks, ticket: u64) -> bool {
         match asks {
-            Asks::Write => self.writes.front() == Some(&ticket),
+            Asks::Write | Asks::Taken => self.writes.front() == Some(&ticket),
             Asks::Read => self.writes.is_empty() && self.reads.front() == Some(&ticket),
         }
     }
@@ -147,8 +151,8 @@ pub(crate) enum NoRoom<E> {
     Server(u64, u64),
     /// The server was not asked what they hold.
     Unasked(E),
-    /// A write that may take more than the whole budget, which no wait makes
-    /// room for.
+    /// A write sent directly that may take more than the whole budget, which
+    /// no wait makes room for.
     Never(u64),
 }
 
@@ -304,6 +308,7 @@ impl Gate {
                 counts.in_flight += locks;
                 return Ok(Place {
                     gate: Some(Arc::clone(self)),
+                    asks,
                     locks,
                     wide: Arc::new(AtomicBool::new(locks > share)),
                 });
@@ -433,6 +438,7 @@ impl Drop for Joined {
 #[derive(Debug)]
 pub(crate) struct Place {
     gate: Option<Arc<Gate>>,
+    asks: Asks,
     locks: u64,
     /// Whether it passed the member's share.
     wide: Arc<AtomicBool>,
@@ -443,6 +449,7 @@ impl Place {
     pub(crate) fn uncounted() -> Self {
         Self {
             gate: None,
+            asks: Asks::Read,
             locks: 0,
             wide: Arc::default(),
         }
@@ -454,11 +461,15 @@ impl Place {
         Arc::clone(&self.wide)
     }
 
+    pub(crate) fn asks(&self) -> Asks {
+        self.asks
+    }
+
     /// Whether its transaction may take `locks` in all: the more of them
     /// taken now where there is room, and never waited for, as it is begun.
     /// Past the member's share, where it is alone and `held` leaves it room
     /// on the server, asked once. One that grew past the whole budget may
-    /// not: asked again, it is told so before it begins.
+    /// not, but the stream's: asked again, it is told so before it begins.
     pub(crate) fn grows_to<E>(
         &mut self,
         locks: u64,
@@ -471,15 +482,19 @@ impl Place {
         let (budget, share) = counts.limits().unwrap_or((u64::MAX, u64::MAX));
         let alone = counts.in_flight == self.locks;
         let in_all = counts.in_flight - self.locks + locks;
-        if locks > budget || (in_all > share && !alone) {
+        let goes = locks > budget && self.asks == Asks::Taken;
+        if (locks > budget && !goes) || (in_all > share && !alone) {
             return Ok(false);
+        }
+        if goes {
+            counts.says_too_wide(locks, budget);
         }
         // Its own from here on, so that none comes beside it as it asks: a
         // transaction refused gives it all back as it ends.
         counts.in_flight = in_all;
         drop(counts);
         self.locks = locks;
-        let room = locks <= share || held()? + locks <= budget;
+        let room = goes || locks <= share || held()? + locks <= budget;
         self.wide.fetch_or(room && locks > share, Ordering::Relaxed);
         Ok(room)
     }
@@ -679,6 +694,13 @@ mod tests {
         drop(beside);
         let mut place = gate.enter(Asks::Write, 50, soon(), asks).unwrap();
         assert!(!place.grows_to(401, asks).unwrap());
+        drop(place);
+        let beside = gate.enter(Asks::Read, 50, soon(), nobody).unwrap();
+        let taken = gate.enter(Asks::Taken, 401, soon(), asks);
+        assert_eq!(taken.unwrap_err(), NoRoom::Share(50, 100), "goes alone");
+        drop(beside);
+        let mut place = gate.enter(Asks::Taken, 401, soon(), asks).unwrap();
+        assert!(place.grows_to(500, asks).unwrap());
         drop(place);
         assert_eq!(gate.in_flight(), (0, 0));
     }

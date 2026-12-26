@@ -519,9 +519,11 @@ impl PostgresStore {
 
     /// A session to record `parts` on, each a dataset and its rows, in one
     /// transaction, and its place: a write reads its subjects' last
-    /// sequences in every month of the ranges they were ever in.
+    /// sequences in every month of the ranges they were ever in. `asks` says
+    /// whether they were taken from the write-ahead stream.
     pub(super) fn conn_to_write<'a>(
         &self,
+        asks: Asks,
         parts: impl Iterator<Item = (&'a str, &'a [Observation])>,
     ) -> Result<(Place, Connection)> {
         let end = self.given_up_at();
@@ -546,7 +548,7 @@ impl PostgresStore {
             }
         }
         let locks = months * A_MONTH_WRITTEN + MADE_IN_IT;
-        let place = self.room(Asks::Write, locks, end).inspect_err(|failed| {
+        let place = self.room(asks, locks, end).inspect_err(|failed| {
             // Several together are each tried alone, and may fit.
             if writes == 1 && matches!(failed, StoreError::PastLockBudget(_)) {
                 let gate = self.joined.gate();
@@ -595,9 +597,11 @@ impl PostgresStore {
         room.locks += months * A_MONTH_WRITTEN;
         match room.place.grows_to(room.locks, || held_by_others(tx))? {
             true => Ok(()),
-            false => match self.joined.gate().budget() {
-                Some(budget) if room.locks > budget => Err(never_fits(room.locks, budget)),
-                _ => Err(no_room(Asks::Write, &grown(room.locks))),
+            false => match (room.place.asks(), self.joined.gate().budget()) {
+                (Asks::Write, Some(budget)) if room.locks > budget => {
+                    Err(never_fits(room.locks, budget))
+                }
+                (asks, _) => Err(no_room(asks, &grown(room.locks))),
             },
         }
     }
@@ -672,7 +676,7 @@ fn no_room(asks: Asks, why: &str) -> StoreError {
     let said = format!("the database's lock table has no room yet for {why}; ask again");
     match asks {
         Asks::Read => StoreError::Unavailable(format!("{said} {}", meridian_bus::OUT_OF_LOCKS)),
-        Asks::Write => StoreError::Held(said),
+        Asks::Write | Asks::Taken => StoreError::Held(said),
     }
 }
 

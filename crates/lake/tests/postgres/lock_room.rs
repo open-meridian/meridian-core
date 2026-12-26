@@ -379,6 +379,46 @@ fn a_write_past_the_whole_budget_is_refused_before_it_is_sent() {
     raised.record(dataset, row(), 2).unwrap();
 }
 
+/// Published already, so refused it would only stop every write behind it:
+/// recorded once, in this member's own database and in another its ranges
+/// are in. The same write sent directly is refused.
+#[test]
+fn a_write_from_the_stream_past_the_whole_budget_goes_alone() {
+    use meridian_lake::store::{WriteAheadBatch, WriteAheadPosition};
+    let lakes: Vec<Lake> = databases(2)
+        .into_iter()
+        .map(|url| Lake::on(url, 1))
+        .collect();
+    let member = |lake: &Lake| Arc::new(lake.member(2).with_lock_budget(A_WRITE - 1));
+    let stores: Vec<_> = lakes.iter().map(member).collect();
+    let spread = meridian_lake::spread::Spread::new(stores.clone(), stores[0].groups());
+    let mut after = None;
+    for (at, (lake, store)) in lakes.iter().zip(&stores).enumerate() {
+        let dataset = &lake.datasets[0];
+        let row = |key: &str, at| vec![trade(dataset, key, "INS-1", FROM_NS + at)];
+        let taken = |after: Option<WriteAheadPosition>, sequence: u64| WriteAheadBatch {
+            stream: "room".to_string(),
+            after,
+            through: WriteAheadPosition { sequence, at_ns: 1 },
+            parts: vec![(dataset.clone(), row("w", 1))],
+            ..Default::default()
+        };
+        for recorded in [1, 0] {
+            let next = taken(after, after.map_or(1, |at| at.sequence + 1));
+            after = Some(next.through);
+            let mut done = spread.record_write_ahead(next, 2).unwrap();
+            let done = done.pop().unwrap().unwrap();
+            assert_eq!(done.recorded, recorded, "database {at}: recorded once");
+        }
+        let direct = store.record(dataset, row("d", 2), 2);
+        let refused = matches!(direct, Err(StoreError::PastLockBudget(_)));
+        assert!(refused, "database {at}: {direct:?}");
+        assert_eq!(store.locks_in_flight(), (Some(A_WRITE - 1), 0, 0));
+        assert_eq!(read(&lake.member(1), dataset).unwrap(), ["w"]);
+    }
+    assert_eq!(spread.write_ahead_position("room").unwrap(), after);
+}
+
 #[test]
 fn a_write_ahead_batch_is_cut_where_its_datasets_pass_the_share() {
     let lake = Lake::of(3);
