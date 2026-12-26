@@ -23,6 +23,7 @@ use meridian_changes::scratch::Scratch;
 
 mod before_the_record;
 mod rolled_back;
+mod silent;
 mod stamped;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);

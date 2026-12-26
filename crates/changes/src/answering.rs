@@ -52,6 +52,9 @@ const CHECKED_WITHIN: Duration = ANSWERS_WITHIN.saturating_add(LOOKS_EVERY);
 /// What a refusal says of a database that is not answering.
 pub const NOT_ANSWERING: &str = "does not answer";
 
+/// What a read ended by its caller's own time says ([`until`]).
+pub const NO_ANSWER_IN_TIME: &str = "no answer came in the time the ask is given";
+
 thread_local! {
     /// The end of the time this thread's asks are given ([`until`]).
     static UNTIL: Cell<Option<Deadline>> = const { Cell::new(None) };
@@ -578,8 +581,10 @@ impl<S: AsyncRead + Unpin> AsyncRead for Listening<S> {
             return Poll::Pending;
         }
         self.ended = true;
-        let why = "no answer came in the time the ask is given";
-        Poll::Ready(Err(io::Error::new(io::ErrorKind::TimedOut, why)))
+        Poll::Ready(Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            NO_ANSWER_IN_TIME,
+        )))
     }
 }
 
