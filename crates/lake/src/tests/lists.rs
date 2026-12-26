@@ -238,3 +238,79 @@ async fn a_series_page_cut_by_its_bytes_goes_on_at_its_answers_marks() {
     let last = page(&ahead, &second.next_cursor).unwrap();
     assert_eq!((last.series.len(), last.next_cursor.as_str()), (1, ""));
 }
+
+/// A query of outcomes is answered from the datasets it names, and marked at
+/// theirs alone. It was refused for good: its rows were chosen from every
+/// dataset the reader may read, and only those named had been marked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_query_of_outcomes_is_answered_from_the_datasets_it_names() {
+    use meridian_domain::v1::{OutcomeDetermination as D, OutcomeStage as S};
+    const OTHER: &str = "polymarket-1:outcomes";
+    const BARRED: &str = "forecastex-1:outcomes";
+    let mut c = outcomes_configuration();
+    for named in [OTHER, BARRED] {
+        let mut dataset = c.datasets.last().unwrap().clone();
+        dataset.dataset = named.into();
+        dataset.instance_id = named.split(':').next().unwrap().into();
+        c.datasets.push(dataset);
+    }
+    c.entitlements.push(DatasetEntitlement {
+        dataset: OTHER.into(),
+        instance_id: "reporting-1".into(),
+        allowed: true,
+        ..Default::default()
+    });
+    let (h, _) = writer_of(&c);
+    for dataset in [OUTCOMES, OTHER, BARRED] {
+        let mut row = outcome(NOW, S::Determined, D::Pays, "1.00");
+        row.meta.as_mut().unwrap().source.as_mut().unwrap().dataset = dataset.into();
+        committed(&h, dataset, vec![Observation::Outcome(Box::new(row))]);
+    }
+    let query = |sources: SourceChoice| {
+        crate::reader::begin();
+        let request = meridian_domain::v1::QueryLakeRequest {
+            kind: "outcomes".into(),
+            subjects: vec![SubjectRef {
+                entity_id: AAPL.into(),
+                ..Default::default()
+            }],
+            sources: Some(sources),
+            ..Default::default()
+        };
+        let by = envelope("reporting-1", true, "");
+        let reply = tokio::task::block_in_place(|| h.lake.query_lake(request, &by))?;
+        let of = |row: &meridian_domain::v1::Outcome| {
+            let source = row.meta.as_ref().unwrap().source.as_ref().unwrap();
+            source.dataset.clone()
+        };
+        let unanswered = reply.unanswered.iter();
+        Ok::<_, String>((
+            reply.outcomes.iter().map(of).collect::<Vec<_>>(),
+            [OUTCOMES, OTHER].map(|dataset| stands(&reply.watermark, dataset)),
+            unanswered
+                .map(|said| (said.dataset.clone(), said.reason))
+                .collect::<Vec<_>>(),
+        ))
+    };
+    let naming = |named: &[&str]| SourceChoice {
+        named_datasets: named.iter().map(|named| named.to_string()).collect(),
+        ..Default::default()
+    };
+    let one = query(naming(&[OTHER])).unwrap();
+    assert_eq!(one, (vec![OTHER.to_string()], [0, 1], vec![]));
+    // No outcome takes a default among its sources: each named answers.
+    let both = (vec![OUTCOMES.to_string(), OTHER.to_string()], [1, 1]);
+    let beside = SourceChoice {
+        side_by_side: true,
+        ..Default::default()
+    };
+    let unset = SourceChoice::default();
+    for sources in [naming(&[OTHER, OUTCOMES]), beside, unset] {
+        let (rows, marks, unanswered) = query(sources).unwrap();
+        assert_eq!(((rows, marks), unanswered), (both.clone(), vec![]));
+    }
+    // One the reader may not read is said, as a query of any kind says it.
+    let barred = (BARRED.to_string(), UnansweredReason::NotEntitled as i32);
+    let (rows, _, unanswered) = query(naming(&[BARRED])).unwrap();
+    assert_eq!((rows, unanswered), (vec![], vec![barred]));
+}

@@ -4770,23 +4770,7 @@ impl Lake {
             }
         };
         let sources = request.sources.clone().unwrap_or_default();
-        let chosen = [
-            sources.default,
-            !sources.named_datasets.is_empty(),
-            sources.side_by_side,
-        ]
-        .iter()
-        .filter(|c| **c)
-        .count();
-        if chosen > 1 {
-            return Err("sources: one of default, named_datasets or side_by_side".into());
-        }
-        if sources.named_datasets.len() > 16 {
-            return Err(format!(
-                "sources.named_datasets names {}; at most 16",
-                sources.named_datasets.len()
-            ));
-        }
+        paged::one_choice(&sources)?;
         let config = self.config();
         // The heads first, then the cut-off and the rows (M2 section 5 rule
         // 3): a catch-up from the mark is given what is written meanwhile.
@@ -6152,16 +6136,23 @@ impl Lake {
         request: ListOutcomesRequest,
         envelope: &Envelope,
     ) -> Result<ListOutcomesReply, String> {
-        self.list_outcomes_as(reader_of(envelope), request, None)
+        let every = SourceChoice::default();
+        self.list_outcomes_as(reader_of(envelope), request, None, &every)
+            .map(|(reply, _)| reply)
     }
 
-    /// Outcomes as `reader`, marked at `marks` as [`Lake::read_within`] is.
+    /// Outcomes as `reader`, marked at `marks` as [`Lake::read_within`] is:
+    /// of the datasets `sources` names, or of every one the reader may read
+    /// where it names none, never one by priority. With them, each dataset
+    /// named that the reader may not read, or that is none of outcomes.
     pub(crate) fn list_outcomes_as(
         &self,
         reader: Reader,
         request: ListOutcomesRequest,
         marks: Option<crate::pages::Marks>,
-    ) -> Result<ListOutcomesReply, String> {
+        sources: &SourceChoice,
+    ) -> Result<(ListOutcomesReply, Vec<read::NotServed>), String> {
+        paged::one_choice(sources)?;
         if !bounds::LIST_OUTCOMES_REQUEST_SUBJECTS_COUNT.admits(request.subjects.len()) {
             return Err(format!(
                 "subjects names {}; 1 to 500",
@@ -6195,7 +6186,9 @@ impl Lake {
         }
         let config = self.config();
         // The heads first, as [`Lake::read`] reads them.
-        let readable = config.readable(&reader, DataType::Outcome);
+        let named = &sources.named_datasets;
+        let mut readable = config.readable(&reader, DataType::Outcome);
+        readable.retain(|dataset| named.is_empty() || named.contains(dataset));
         let past = request.as_of_ns != 0 || matches!(when, When::After(_));
         let before = || crate::pages::Marks::before(self.store.as_ref(), readable.clone(), past);
         let mut heads = marks.unwrap_or_else(before).of(&readable)?.clone();
@@ -6219,7 +6212,8 @@ impl Lake {
             interval_ns: 0,
             sources: SourceChoice {
                 side_by_side: true,
-                ..Default::default()
+                default: false,
+                ..sources.clone()
             },
             when,
             as_of_ns: as_of,
@@ -6252,7 +6246,9 @@ impl Lake {
         crate::pages::chosen(readable.iter().map(String::as_str))?;
         crate::reader::answered(&mut heads);
         let readable: BTreeSet<String> = readable.into_iter().collect();
-        Ok(ListOutcomesReply {
+        let mut barred = answered.not_served;
+        barred.retain(|said| named.contains(&said.dataset) && !readable.contains(&said.dataset));
+        let reply = ListOutcomesReply {
             outcomes: answered
                 .rows
                 .into_iter()
@@ -6262,7 +6258,8 @@ impl Lake {
                 })
                 .collect(),
             watermark: Some(watermark(&heads, &readable)),
-        })
+        };
+        Ok((reply, barred))
     }
 
     /// `SplitPartition` (step 3d; section 6.1): a deployment admin's, its

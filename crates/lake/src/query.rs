@@ -329,7 +329,8 @@ impl Lake {
         };
 
         if kind == DataType::Outcome {
-            let answered = self.list_outcomes_as(
+            let sources = request.sources.clone().unwrap_or_default();
+            let (answered, barred) = self.list_outcomes_as(
                 reader.clone(),
                 ListOutcomesRequest {
                     subjects: request.subjects.clone(),
@@ -337,7 +338,18 @@ impl Lake {
                     ..Default::default()
                 },
                 Some(marks),
+                &sources,
             )?;
+            for said in barred {
+                let (dataset, reason) = (said.dataset, said.reason as i32);
+                let key = (String::new(), dataset.clone(), String::new(), reason);
+                let missing = Unanswered {
+                    dataset,
+                    reason,
+                    ..Default::default()
+                };
+                unanswered.insert(key, missing);
+            }
             rows.extend(
                 answered
                     .outcomes

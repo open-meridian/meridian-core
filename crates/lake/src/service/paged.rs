@@ -141,6 +141,19 @@ pub(super) fn choice(switching: &[read::Switching]) -> i64 {
     i64::from_be_bytes(*digest.first_chunk().expect("a SHA-256 is 32 bytes"))
 }
 
+/// Refused where `sources` is more than one choice, or names too many.
+pub(super) fn one_choice(sources: &SourceChoice) -> Result<(), String> {
+    let named = sources.named_datasets.len();
+    let given = [sources.default, named > 0, sources.side_by_side];
+    if given.iter().filter(|given| **given).count() > 1 {
+        return Err("sources: one of default, named_datasets or side_by_side".into());
+    }
+    if named > 16 {
+        return Err(format!("sources.named_datasets names {named}; at most 16"));
+    }
+    Ok(())
+}
+
 impl Lake {
     /// The marks of a read of `kind` whose caller fixes its cut-off itself,
     /// once it has them, and names it to each read it makes: `of_the_past`, or
