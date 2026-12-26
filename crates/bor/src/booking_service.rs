@@ -583,7 +583,7 @@ pub fn link_net_members(
 pub fn sweep_children(bus: &Bus, store: &dyn Store) -> Result<usize, String> {
     let mut owed = Owed::across(store)?;
     let moves = owed.moves();
-    let (lost, withdrawals) = owed.withdrawals();
+    let (lost, withdrawals) = owed.withdrawals(store);
     let (mut made, landed) =
         make_children_lost(bus, store, &moves, &withdrawals, &lost, None, None);
     for (account, net, members) in &owed.nets {

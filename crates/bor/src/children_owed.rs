@@ -8,15 +8,23 @@
 //! and the rest are read. No booking is then said lost, no child withdrawn or
 //! made, and no booking held, by what that account may hold: the next pass
 //! decides.
+//!
+//! **A child is withdrawn by a second read of its booking's account**
+//! ([`Owed::withdrawals`]). A pass reads the accounts one after another, so
+//! a booking made after its account was read, and its child before the
+//! child's was, leave the child seen and its booking not.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 use meridian_bus::read_after;
+use meridian_domain::v1::BookingState;
 
+use crate::book::Book;
 use crate::booking::{self, ChildMove};
 use crate::booking_service::member_views;
 use crate::decide::Context;
+use crate::orders::BookingHeld;
 use crate::store::Store;
 
 /// A booking awaiting its children in other partitions (step 3d; section
@@ -28,6 +36,13 @@ pub(crate) struct Awaiting {
     /// The account and the allocation of each child it awaits.
     children: Vec<(String, String)>,
     pub since_ns: i64,
+}
+
+/// Whether a booking is live and allocates `allocation_id`.
+fn carries(held: &BookingHeld, allocation_id: &str) -> bool {
+    let mut allocations = held.booking.allocations.iter();
+    held.state != BookingState::Cancelled
+        && allocations.any(|allocation| allocation.allocation_id == allocation_id)
 }
 
 /// An allocation received and not withdrawn: its account, and the booking and
@@ -53,8 +68,6 @@ pub(crate) struct Owed {
     receiving: Vec<Received>,
     /// The allocations each live booking carries.
     carried: BTreeSet<(String, String, String)>,
-    /// Every booking each account holds, cancelled or not.
-    booked: BTreeSet<(String, String)>,
     /// Bookings whose children could not be worked out, a member not read.
     undecided: BTreeSet<(String, String)>,
     pub awaiting: Vec<Awaiting>,
@@ -90,14 +103,13 @@ impl Owed {
         named.into_iter().cloned().collect()
     }
 
-    /// One account's book read into this, or left with a warning. The first
-    /// not read is waited for through a move's hold, and none after it: a
-    /// partition not opened would else cost a pass that hold for each of its
-    /// accounts.
-    fn read(&mut self, store: &dyn Store, account: &str) {
+    /// An account's book, or none, warned of. The first not read is waited
+    /// for through a move's hold, and none after it: a partition not opened
+    /// would else cost a pass that hold for each of its accounts.
+    fn book(&mut self, store: &dyn Store, account: &str) -> Option<Book> {
         let until = self.spent.or_else(read_after::deadline);
-        let book = match read_after::within_deadline(until, || store.book(account)) {
-            Ok(book) => book,
+        match read_after::within_deadline(until, || store.book(account)) {
+            Ok(book) => Some(book),
             Err(failed) => {
                 tracing::warn!(
                     account, %failed,
@@ -105,15 +117,21 @@ impl Owed {
                      without it, and the next decides what rests on it"
                 );
                 self.spent.get_or_insert_with(Instant::now);
-                self.unread.insert(account.to_string());
-                return;
+                None
             }
+        }
+    }
+
+    /// One account's book read into this, or said unread.
+    fn read(&mut self, store: &dyn Store, account: &str) {
+        let Some(book) = self.book(store, account) else {
+            self.unread.insert(account.to_string());
+            return;
         };
         self.read.insert(account.to_string());
         for (id, held) in &book.ledger.bookings {
             let named = (account.to_string(), id.clone());
-            self.booked.insert(named.clone());
-            if held.state == meridian_domain::v1::BookingState::Cancelled {
+            if held.state == BookingState::Cancelled {
                 continue;
             }
             if !held.posted && !held.pending.is_empty() {
@@ -205,25 +223,48 @@ impl Owed {
     }
 
     /// The bookings lost, and the children to withdraw: each received from an
-    /// account read, whose booking no longer carries it. A booking not in its
+    /// account whose booking no longer carries it. A booking not in its
     /// account at all was lost by a restore across databases, each taken to
     /// its time (step 3d; section 6.4): its child is reversed, saying so.
+    ///
+    /// Said by a read of the booking's account made again here, once an
+    /// account and only for one the first read would withdraw from. This read
+    /// is after every child was seen received, and a booking is journalled
+    /// before its child: `allocation-in`, the one act that receives, is made
+    /// by [`crate::booking_service::make_children_lost`] alone, for a booking
+    /// or a replace whose act has answered committed, or for one a pass read
+    /// in its account's journal. So a child's booking is in this read, and
+    /// what is not there or not carried now never comes to be: a replace
+    /// mints its allocations' IDs. An account not read again withdraws
+    /// nothing, and the next pass decides.
     #[allow(clippy::type_complexity)]
-    pub fn withdrawals(&self) -> (BTreeSet<String>, Vec<(String, String, String)>) {
+    pub fn withdrawals(
+        &mut self,
+        store: &dyn Store,
+    ) -> (BTreeSet<String>, Vec<(String, String, String)>) {
+        let mut doubted: BTreeMap<String, Vec<Received>> = BTreeMap::new();
+        for held in std::mem::take(&mut self.receiving) {
+            let (from, booking_id) = (held.from.clone(), held.booking_id.clone());
+            let carried = (from, booking_id, held.allocation_id.clone());
+            if self.read.contains(&held.from) && !self.carried.contains(&carried) {
+                doubted.entry(carried.0).or_default().push(held);
+            }
+        }
         let mut lost = BTreeSet::new();
         let mut withdrawn = Vec::new();
-        for held in &self.receiving {
-            if !self.read.contains(&held.from) {
+        for (from, children) in doubted {
+            let Some(book) = self.book(store, &from) else {
                 continue;
-            }
-            let booking = (held.from.clone(), held.booking_id.clone());
-            if !self.booked.contains(&booking) {
-                lost.insert(held.booking_id.clone());
-            }
-            let (from, booking_id) = booking;
-            let carried = (from, booking_id, held.allocation_id.clone());
-            if !self.carried.contains(&carried) {
-                withdrawn.push((held.account.clone(), carried.1, carried.2));
+            };
+            for child in children {
+                match book.ledger.bookings.get(&child.booking_id) {
+                    Some(held) if carries(held, &child.allocation_id) => continue,
+                    Some(_) => {}
+                    None => {
+                        lost.insert(child.booking_id.clone());
+                    }
+                }
+                withdrawn.push((child.account, child.booking_id, child.allocation_id));
             }
         }
         (lost, withdrawn)

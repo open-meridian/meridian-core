@@ -64,6 +64,10 @@ pub struct MemoryStore {
     /// book this key names fails as an unanswering database's would.
     #[cfg(test)]
     unreadable: Mutex<Option<String>>,
+    /// What a test does once an account's book is read, before the reader
+    /// has it: what is journalled between two of one pass's reads.
+    #[cfg(test)]
+    on_read: Mutex<Option<OnRead>>,
     /// The partitions a test has another writer group write: a request
     /// addressed to an owner value about one is that group's.
     #[cfg(test)]
@@ -77,6 +81,10 @@ pub(crate) const CONTROL_HEAD: &str = "the control partition's head";
 /// Which acts a test's crash fails: by account and idempotency key.
 #[cfg(test)]
 pub(crate) type Crash = Box<dyn Fn(&str, &str) -> bool + Send>;
+
+/// What a test does at each read of a book, by its account.
+#[cfg(test)]
+pub(crate) type OnRead = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
 
 #[cfg(test)]
 impl MemoryStore {
@@ -95,6 +103,11 @@ impl MemoryStore {
     /// `key` is in, until it is lifted with `None`.
     pub(crate) fn unreadable(&self, key: Option<&str>) {
         *self.unreadable.lock().expect("unpoisoned") = key.map(str::to_string);
+    }
+
+    /// Do `then` after each read of a book, until it is lifted with `None`.
+    pub(crate) fn on_read(&self, then: Option<OnRead>) {
+        *self.on_read.lock().expect("unpoisoned") = then;
     }
 
     /// `partition` writer group `group`'s, to a request addressed to an
@@ -175,6 +188,8 @@ impl MemoryStore {
             elsewhere: Mutex::new(None),
             #[cfg(test)]
             unreadable: Mutex::new(None),
+            #[cfg(test)]
+            on_read: Mutex::new(None),
             #[cfg(test)]
             others: Mutex::default(),
         }
@@ -510,12 +525,15 @@ impl Store for MemoryStore {
             )));
         }
         // Every entry's book is kept, which is a snapshot at every entry.
-        Ok(self
-            .state()
-            .books
-            .get(account_id)
-            .cloned()
-            .unwrap_or_else(|| Book::new(account_id, &self.starts_in(account_id))))
+        let book = self.state().books.get(account_id).cloned();
+        #[cfg(test)]
+        {
+            let then = self.on_read.lock().expect("unpoisoned").clone();
+            if let Some(then) = then {
+                then(account_id);
+            }
+        }
+        Ok(book.unwrap_or_else(|| Book::new(account_id, &self.starts_in(account_id))))
     }
 
     fn journal(&self, account_id: &str) -> Result<Vec<Entry>> {
