@@ -16,6 +16,7 @@ use meridian_domain::v1::{RecordObservationsReply, RecordPricesRequest};
 
 use super::*;
 
+mod in_part;
 mod routed;
 
 /// The broker, stood in: publishes and subscriptions the in-process

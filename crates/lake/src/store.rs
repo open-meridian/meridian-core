@@ -139,22 +139,6 @@ impl StoreError {
         ))
     }
 
-    /// Whether this refused a write that is to be asked again as it is: its
-    /// range held, another member's or not read, or its writer fenced.
-    pub(crate) fn asks_again(&self) -> bool {
-        match self {
-            StoreError::Held(_)
-            | StoreError::Overloaded(_)
-            | StoreError::RecordUnread(_)
-            | StoreError::NotThisWriters { .. }
-            | StoreError::OwnerUnread { .. }
-            | StoreError::NotOwned { .. }
-            | StoreError::Fenced(_) => true,
-            StoreError::Unavailable(words) => words.contains(RANGE_UNREAD),
-            _ => false,
-        }
-    }
-
     /// As a look or a raise says it, no one request's to be answered: its
     /// callers read an ownership record that is silent as a database that is.
     pub(crate) fn at_a_raise(self) -> Self {
