@@ -3064,6 +3064,7 @@ impl Lake {
             want_id: String,
             shard: Option<crate::store::ShardStamp>,
             envelope: Envelope,
+            asked: meridian_bus::sender::Streamed,
             /// Each dataset the lake keeps, its part of the batch and how
             /// many rows are in it.
             kept: Vec<(String, usize, usize)>,
@@ -3097,13 +3098,11 @@ impl Lake {
                 shard_of(&write.envelope).map(|stamp| self.in_stream(stamp, write.sequence));
             let prepared =
                 rows_of(&write.topic, &write.envelope).and_then(|(field, rows, want)| {
+                    // Its publisher first: every check after goes by it.
+                    write.asked.agrees(write.envelope.meta.as_ref())?;
                     let keys = row_keys(&rows);
-                    Ok((
-                        self.prepared(field, rows, &write.envelope)?,
-                        want,
-                        field,
-                        keys,
-                    ))
+                    let prepared = || self.prepared(field, rows, &write.envelope);
+                    Ok((write.asked.within(prepared)?, want, field, keys))
                 });
             let (by_dataset, want_id, field, keys) = match prepared {
                 Ok(prepared) => prepared,
@@ -3123,6 +3122,7 @@ impl Lake {
                 want_id,
                 shard: shard.clone(),
                 envelope: write.envelope,
+                asked: write.asked,
                 kept: Vec::new(),
                 unkept: Vec::new(),
                 field,
@@ -3279,7 +3279,8 @@ impl Lake {
                 if let Some(refused) = refused {
                     return Err(refused);
                 }
-                let reply = self.answered(said, &write.want_id, &write.envelope, now)?;
+                let answer = || self.answered(said, &write.want_id, &write.envelope, now);
+                let reply = write.asked.within(answer)?;
                 Ok((
                     "meridian.v1.RecordObservationsReply".to_string(),
                     reply.encode_to_vec(),

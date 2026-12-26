@@ -12,7 +12,7 @@ thread_local! {
     /// Who asked the request being answered on this thread.
     static VERIFIED: RefCell<Verified> = const { RefCell::new(Verified::Here) };
     /// How a refusal its handler makes of its sender is counted.
-    static COUNTED: RefCell<Counted> = const { RefCell::new(Counted { bound: false, clock: None }) };
+    static COUNTED: RefCell<Counted> = const { RefCell::new(Counted { bound: false, clock: None, elsewhere: false }) };
 }
 
 /// How the member that took a request counts a refusal of its sender
@@ -22,6 +22,8 @@ thread_local! {
 pub(crate) struct Counted {
     pub(crate) bound: bool,
     pub(crate) clock: Option<std::sync::Arc<dyn meridian_clock::Clock>>,
+    /// Another member answers the same write, and counts it.
+    pub(crate) elsewhere: bool,
 }
 
 impl Counted {
@@ -32,6 +34,7 @@ impl Counted {
         Counted {
             bound,
             clock: clock.cloned(),
+            elsewhere: false,
         }
     }
 }
@@ -49,6 +52,9 @@ pub(crate) fn answered_for<R>(asked: Verified, counted: Counted, answer: impl Fn
 /// Count this thread's request as refused for `why`, its sender `named`.
 pub(super) fn count_here(why: super::Dropped, named: &str, topic: &str) {
     let counted = COUNTED.with(|held| held.borrow().clone());
+    if counted.elsewhere {
+        return;
+    }
     let now = counted.clock.map(|clock| clock.now_ns());
     super::count_of(why, named, topic, now, counted.bound);
 }

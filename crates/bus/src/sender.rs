@@ -52,10 +52,12 @@ use std::sync::Mutex;
 
 mod asked;
 mod stamped;
+mod streamed;
 
 pub use asked::{account_scope, asked_by, sent_by, verified, within};
 pub(crate) use asked::{answered_for, handed_here, Counted};
 pub use stamped::{stamped, Field};
+pub use streamed::Streamed;
 
 /// The deployment's own components, as the contract names them.
 pub use crate::bus_tables::COMPONENTS;
