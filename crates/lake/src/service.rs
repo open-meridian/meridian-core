@@ -2586,7 +2586,7 @@ impl Lake {
             // Every row handed was taken: a group whose view of the ranges
             // differs from this member's may have left some (step 3d).
             let handed_rows: usize = parts.iter().map(|(_, rows)| rows.len()).sum();
-            // INTERIM(v32): the answer of a group handed rows is a count of its own rows of the whole write, by its own view of the ranges, compared with the count handed and never row by row, so where its view differs from this member's the two can match and the write is answered a success with a row recorded nowhere: two ranges moved in opposite directions, or one moved, the group handed it naming another whose own rows of the write are counted instead; ended by v32 item 3, which deletes the hand-off
+            // INTERIM(v32): the answer of a group handed rows is a count of its own rows of the whole write, by its own view of the ranges, compared with the count handed and never row by row, so where its view differs from this member's the two can match and the write is answered a success with a row recorded nowhere: two ranges moved in opposite directions, or one moved, the group handed it naming another whose own rows of the write are counted instead; ended by A2 (v32.2), which deletes the hand-off
             let taken = (reply.recorded + reply.restated + reply.unchanged) as usize;
             if taken < handed_rows
                 && std::time::Instant::now() < meridian_changes::moves::held_until(until)
@@ -4260,7 +4260,7 @@ impl Lake {
         now: i64,
     ) {
         let mut wants = self.wants.lock().expect("wants poisoned");
-        // INTERIM(v32): a want is open in the memory of writer group 0's member alone, so where the write answering it is handed whole to another group, as its range moved while it was held, that group settles nothing and the want stays open with its rows recorded: one asked once is asked again by the next read a minute on, a read waiting on it is not told, and a gap's want is withdrawn and its gap marked unrecovered after ten minutes; ended by v32 item 3, which deletes the hand-off
+        // INTERIM(v32): a want is open in the memory of writer group 0's member alone, so where the write answering it is handed whole to another group, as its range moved while it was held, that group settles nothing and the want stays open with its rows recorded: one asked once is asked again by the next read a minute on, a read waiting on it is not told, and a gap's want is withdrawn and its gap marked unrecovered after ten minutes; ended by A2 (v32.2), which deletes the hand-off
         let Some(open) = wants.open.get_mut(want_id) else {
             return;
         };
