@@ -995,7 +995,7 @@ impl PostgresStore {
             let mut client = opened(&*open)?;
             meridian_changes::assignment::now(&mut client, &item)
         })
-        .map_err(|failed| unlearnt(partition, failed))
+        .map_err(|failed| token_not_read(partition, failed))
     }
 
     /// Each open head here naming this writer's group that the take `by`
@@ -1062,7 +1062,7 @@ impl PostgresStore {
     /// successor's token. A seat that cannot be read refuses as
     /// [`Self::row_in_record`] does.
     pub(crate) fn mine_to_learn(&self, partition: &str, row: &Assigned) -> Result<bool> {
-        Ok(row.database == Some(self.database_number()) && self.my_seats(partition, row)?)
+        Ok(row.database == Some(self.database_number()) && self.open_at_my_seat(partition, row)?)
     }
 
     /// Whether `partition`, its head let go here, is this writer's in
@@ -1077,7 +1077,7 @@ impl PostgresStore {
     pub(super) fn learnt_elsewhere(&self, partition: &str, row: &Assigned) -> Result<bool> {
         let others = self.other_databases();
         let elsewhere = |d: u32| others.iter().any(|other| other.database_number() == d);
-        if !row.database.is_some_and(elsewhere) || !self.my_seats(partition, row)? {
+        if !row.database.is_some_and(elsewhere) || !self.open_at_my_seat(partition, row)? {
             return Ok(false);
         }
         self.fence.learn(partition, row.token, row.database);
@@ -1095,7 +1095,7 @@ impl PostgresStore {
     /// made for another of its databases, deposes nobody (M2 4.1 step 4).
     /// Never compared, and the look comes forward and takes the seat again
     /// (4.6).
-    fn my_seats(&self, partition: &str, row: &Assigned) -> Result<bool> {
+    fn open_at_my_seat(&self, partition: &str, row: &Assigned) -> Result<bool> {
         Ok(row.moving_to.is_none() && self.seat_still_held(partition, row)?)
     }
 
@@ -1131,7 +1131,7 @@ impl PostgresStore {
             let mut client = opened(&*open)?;
             meridian_changes::seat::now(&mut client, &asked).map_err(silent_where_cancelled)
         })
-        .map_err(|failed| unlearnt(partition, failed))?;
+        .map_err(|failed| token_not_read(partition, failed))?;
         if now.holder.as_deref() != Some(held.holder.as_str()) {
             return Ok(false);
         }
@@ -1292,8 +1292,9 @@ impl PostgresStore {
         let Some(placing) = self.placing.get() else {
             return Ok(None);
         };
-        let actor = (placing.seated)()
-            .ok_or_else(|| unlearnt(partition, "this member holds no seat of its group".into()))?;
+        let actor = (placing.seated)().ok_or_else(|| {
+            token_not_read(partition, "this member holds no seat of its group".into())
+        })?;
         Ok(Some(AsRead::new(
             Arc::clone(&placing.open),
             meridian_changes::assignment::Item {
@@ -1416,7 +1417,7 @@ pub(super) fn not_its_last_entrys(
 /// `partition`'s token not learnt, its row or its seat in the record not
 /// read (`words`): refused to be asked again, naming the control database
 /// and the partition (M2 6.1; section 5 rule 8).
-fn unlearnt(partition: &str, words: String) -> StoreError {
+fn token_not_read(partition: &str, words: String) -> StoreError {
     StoreError::Unavailable(format!(
         "partition {partition}'s token is not learnt: the control database's row of it cannot \
          be read ({words}): ask again"
