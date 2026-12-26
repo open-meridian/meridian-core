@@ -21,6 +21,11 @@
 //! conductor before anybody grants a person access to it: an access group
 //! naming a plugin that has never reported is refused, since what it carries
 //! is unknown.
+//!
+//! One sent before the conductor has answered this sidecar once may have gone
+//! to nobody, a conductor started after it hearing none, so the conductor is
+//! asked every few seconds and the report sent again once it answers. One the
+//! sidecar's own bus did not send is tried again as soon, a few times.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -34,6 +39,12 @@ pub const PLUGIN_REPORT: &str = "platform.deployment.event.plugin-reported";
 pub const UNLINKED_EXTERNAL_ACCOUNTS: &str =
     "platform.config.event.unlinked-external-accounts-reported";
 const EVERY: Duration = Duration::from_secs(30);
+/// How long after a report that was not sent, or that the conductor may not
+/// have been there for, it is looked at again.
+const AGAIN: Duration = Duration::from_secs(2);
+/// The most reports sent [`AGAIN`] after one not sent, before the next waits
+/// [`EVERY`].
+const AGAIN_AT_MOST: u32 = 5;
 /// Core's figure on a connectivity plugin's admin view (W11.13).
 pub(crate) const UNPLACED_LABEL: &str = "Unplaced facts";
 /// The book's read of its records, and the book it keeps the facts naming no
@@ -264,6 +275,21 @@ impl Sidecar {
     }
 }
 
+impl Sidecar {
+    /// Whether the conductor serves, by its answer to a read of the
+    /// configuration, which it serves where it hears reports. A refusal is an
+    /// answer; nothing serving the read, or no answer in time, is none.
+    async fn conductor_answers(&self) -> bool {
+        match self.configuration(self.clock.now_ns()).await {
+            Ok(_) => true,
+            Err(failed) => !matches!(
+                failed.code(),
+                tonic::Code::Unavailable | tonic::Code::DeadlineExceeded
+            ),
+        }
+    }
+}
+
 /// For as long as the process runs. A report that cannot be published is
 /// logged at debug and the next one tried: the plugin still runs, and the
 /// conductor shows an age rather than inferring failure from one silence.
@@ -272,7 +298,13 @@ pub async fn report_forever(sidecar: Arc<Sidecar>) {
         return;
     }
     let mut configuration = sidecar.configuration.changes();
+    let mut answered = false;
+    let mut tries = AGAIN_AT_MOST;
     loop {
+        // Asked before the report, so one sent after an answer is heard; not
+        // asked again once answered.
+        answered = answered || sidecar.conductor_answers().await;
+        let mut sent = true;
         let report = sidecar.report_now(sidecar.clock.now_ns()).await;
         if let Err(failed) = sidecar.bus.publish(
             PLUGIN_REPORT,
@@ -282,6 +314,7 @@ pub async fn report_forever(sidecar: Arc<Sidecar>) {
             None,
         ) {
             tracing::debug!(%failed, "the plugin report was not published");
+            sent = false;
         }
         if let Some(unlinked) = sidecar.unlinked_now() {
             if let Err(failed) = sidecar.bus.publish(
@@ -294,8 +327,20 @@ pub async fn report_forever(sidecar: Arc<Sidecar>) {
                 tracing::debug!(%failed, "the unlinked external accounts were not published");
             }
         }
+        if sent {
+            tries = AGAIN_AT_MOST;
+        }
+        let again = async {
+            meridian_clock::wait(AGAIN).await;
+            while !answered && !sidecar.conductor_answers().await {
+                meridian_clock::wait(AGAIN).await;
+            }
+        };
         tokio::select! {
             _ = tokio::time::sleep(EVERY) => {}
+            () = again, if !answered || (!sent && tries > 0) => {
+                tries = tries.saturating_sub(1);
+            }
             _ = sidecar.changed.notified() => {}
             _ = configuration.changed() => {}
         }
