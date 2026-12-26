@@ -2350,6 +2350,9 @@ impl Lake {
         // Addressed to this member's owner value (M5 5.3): written here
         // whole, never split between the groups nor handed on.
         let addressed = meridian_bus::routing::asked::now().is_some();
+        if !addressed && meridian_bus::routing::asked::delivered() {
+            return as_routed::unrouted(|| self.record(field, rows, want_id, envelope));
+        }
         let first = addressed.then(|| as_routed::first_rows(&rows));
         let mut pending = self.prepared(field, rows, envelope)?;
         let now = self.clock.now_ns();

@@ -87,6 +87,13 @@ pub(super) fn in_part(refused: String, said: &Said) -> String {
     }
 }
 
+/// `write`, a write of rows delivered on `any`, as an act of this process's
+/// own: answered as ever, never as a routed one.
+// INTERIM(v32): a write of rows on `any` keeps its live path and the record hand-on, until the lake's record write is routed (A2)
+pub(super) fn unrouted<T>(write: impl FnOnce() -> T) -> T {
+    asked::within_own(write)
+}
+
 /// Whether this request's caller waits no longer than its answer needs to
 /// get back.
 fn callers_time_is_over() -> bool {
@@ -146,13 +153,13 @@ impl Lake {
     }
 
     /// `act` on `range` alone, a split's: checked, and held, as a routed
-    /// write is, where the request was addressed to an owner value.
+    /// write is, where the broker delivered the request.
     pub(super) fn of_range_as_routed<T>(
         &self,
         range: &str,
         mut act: impl FnMut() -> StoreResult<T>,
     ) -> StoreResult<T> {
-        if asked::now().is_none() {
+        if !asked::delivered() {
             return act();
         }
         let ranges = [range.to_string()];
@@ -162,15 +169,17 @@ impl Lake {
     }
 
     /// A request about no dataset, whose owner is the control partition's,
-    /// where it was addressed to an owner value. A read addressed to its
-    /// group's readers is any member's that serves reads from that group's
-    /// database, the writer's too (4.2): no token is asked of it.
+    /// where the broker delivered it. A read addressed to its group's
+    /// readers is any member's that serves reads from that group's database,
+    /// the writer's too (4.2): no token is asked of it, nor of a read on
+    /// `any`.
     pub(super) fn control_as_routed(&self, topic: &str) -> Result<(), String> {
-        let Some((asked, row)) = asked::now().zip(routing::row(topic)) else {
+        let Some(row) = routing::row(topic).filter(|_| asked::delivered()) else {
             return Ok(());
         };
+        let readers = routing::readers(self.groups.mine());
         let read_here = row.answerer == routing::Answerer::Readers
-            && asked.owner == routing::readers(self.groups.mine());
+            && asked::now().is_none_or(|asked| asked.owner == readers);
         if row.key != routing::Key::Control || read_here {
             return Ok(());
         }

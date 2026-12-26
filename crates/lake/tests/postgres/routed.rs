@@ -1,6 +1,9 @@
 //! What the lake answers a write routed to its writer group (M5 5.3), over
 //! two writer groups, the record wired.
 
+#[path = "routed/on_any.rs"]
+mod on_any;
+
 use super::moved_in::{mover, seated, taken_over, two_groups, written_by};
 use super::moves::{now, opener, record_of};
 use super::*;

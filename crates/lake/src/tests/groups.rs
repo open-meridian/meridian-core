@@ -17,6 +17,7 @@ use meridian_domain::v1::{RecordObservationsReply, RecordPricesRequest};
 use super::*;
 
 mod in_part;
+mod on_any;
 mod routed;
 
 /// The broker, stood in: publishes and subscriptions the in-process
@@ -171,6 +172,12 @@ fn two_groups_routing(pre_check: bool) -> Groups2 {
 /// [`two_groups_routing`]; with `hot`, each member's store is the hot
 /// layer in front of the record, as the lake's binary builds it.
 fn two_groups_built(pre_check: bool, hot: bool) -> Groups2 {
+    two_groups_where(pre_check, hot, true)
+}
+
+/// [`two_groups_built`]; without `hands_on`, no member hands on a write it
+/// does not own, so what the broker delivers on `any` is answered as that.
+fn two_groups_where(pre_check: bool, hot: bool, hands_on: bool) -> Groups2 {
     let clock = Arc::new(ManualClock::at(NOW));
     let broker = Arc::new(GroupsBroker {
         inner: MemoryBackend::new(),
@@ -185,7 +192,9 @@ fn two_groups_built(pre_check: bool, hot: bool) -> Groups2 {
     for group in 0..2 {
         let bus = Arc::new(Bus::single("lake-1", broker.clone(), clock.clone()));
         stand_ins(&bus);
-        bus.hand_writes_on(service::INTERNAL_RECORD, group, service::is_record_write);
+        if hands_on {
+            bus.hand_writes_on(service::INTERNAL_RECORD, group, service::is_record_write);
+        }
         if group > 0 {
             bus.serve_only(service::is_record_write);
         }

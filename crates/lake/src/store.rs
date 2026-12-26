@@ -170,8 +170,8 @@ impl StoreError {
     }
 
     /// As the bus carries it to the writer's caller: held past the hold,
-    /// UNAVAILABLE with a retry-after where it was addressed to an owner
-    /// value (M5 5.5), else OVERLOADED with one (section 6.8), or in plain
+    /// UNAVAILABLE with a retry-after where the broker delivered it (M5
+    /// 5.5), else OVERLOADED with one (section 6.8), or in plain
     /// words where it needs an item its move has not opened; refused for
     /// load, OVERLOADED with a retry-after; a plugin shard's
     /// epoch passed, SHARD_FENCED, and its sidecar exits (step 3d,
@@ -194,18 +194,17 @@ impl StoreError {
             StoreError::Held(words) if asked && words.contains(IN_PART) => {
                 StoreError::Unavailable(words).on_the_bus()
             }
-            // A request addressed to an owner value, its hold ended first
-            // (M5 5.5).
-            StoreError::Held(words) if meridian_bus::routing::asked::now().is_some() => {
+            // A request the broker delivered, its hold ended first (M5 5.5).
+            StoreError::Held(words) if meridian_bus::routing::asked::delivered() => {
                 meridian_bus::refusal_status_retrying(
                     meridian_bus::RefusalStatus::Unavailable,
                     meridian_changes::moves::HELD_RETRY_SECONDS,
                     words,
                 )
             }
-            // Addressed to an owner value, and the ownership record unread
-            // (M2 6.1): UNAVAILABLE, its retry-after.
-            StoreError::RecordUnread(_) if meridian_bus::routing::asked::now().is_some() => {
+            // Delivered by the broker, and the ownership record unread (M2
+            // 6.1): UNAVAILABLE, its retry-after.
+            StoreError::RecordUnread(_) if meridian_bus::routing::asked::delivered() => {
                 meridian_bus::refusal_status_retrying(
                     meridian_bus::RefusalStatus::Unavailable,
                     meridian_changes::moves::HELD_RETRY_SECONDS,
@@ -250,8 +249,18 @@ impl StoreError {
             StoreError::NotThisWriters { .. } | StoreError::OwnerUnread { .. } => {
                 meridian_bus::routing::asked::not_the_owner(self)
             }
-            StoreError::NotOwned { .. } if meridian_bus::routing::asked::now().is_some() => {
-                meridian_bus::routing::asked::not_the_owner(self)
+            // On `any`, its owner not read from the record: to be asked
+            // again, never named from this member's own view.
+            StoreError::NotOwned { .. } if meridian_bus::routing::asked::delivered() => {
+                use meridian_bus::routing::asked;
+                match asked::now().is_some() || asked::noted().is_some() {
+                    true => asked::not_the_owner(self),
+                    false => meridian_bus::refusal_status_retrying(
+                        meridian_bus::RefusalStatus::Unavailable,
+                        meridian_changes::moves::HELD_RETRY_SECONDS,
+                        self,
+                    ),
+                }
             }
             StoreError::FailedPrecondition { field, words } => meridian_bus::refusal_with_status(
                 meridian_bus::RefusalStatus::FailedPrecondition,
