@@ -15,6 +15,8 @@ pub(super) struct AsSent<'a> {
     pub(super) keys: &'a [(i16, String)],
     /// The place of each dataset's first row.
     pub(super) first: BTreeMap<String, usize>,
+    /// The write as it was sent.
+    pub(super) envelope: &'a Envelope,
 }
 
 /// The place of each dataset's first row in `rows`.
@@ -141,7 +143,24 @@ impl Lake {
         }
         match left.is_empty() {
             true => Ok(()),
-            false => Err(left_to_ask(&left, said, sent)),
+            false => {
+                self.settle_own(want_id, said, sent, now);
+                Err(left_to_ask(&left, said, sent))
+            }
+        }
+    }
+
+    /// The want a write recorded in part names, answered where the want's
+    /// own dataset is among those `said` recorded, each whole: its rows are
+    /// not asked for again. One whose dataset was left stays open.
+    fn settle_own(&self, want_id: &str, said: &Said, sent: &AsSent, now: i64) {
+        let own = |open: &OpenWant| said.datasets.contains_key(&open.event.dataset);
+        let wants = self.wants.lock().expect("wants poisoned");
+        let recorded = wants.open.get(want_id).is_some_and(own);
+        drop(wants);
+        if recorded {
+            let (kind, by) = (WantChangeKind::Answered, publisher(sent.envelope));
+            self.settle(want_id, &said.subjects, kind, 0, &by, now);
         }
     }
 
