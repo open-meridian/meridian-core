@@ -154,6 +154,29 @@ const KEPT_STATE_NO_CLOSURE: [&str; 4] = [
 // INTERIM(v32): RecordRestoreResumed is the control group's, a closure the book gains at v32 item 11 (restore)
 const CONTROL_NO_CLOSURE: [&str; 1] = ["RecordRestoreResumed"];
 
+/// Both stores' binaries look, before they serve, for what the ownership
+/// record places past the databases they run, and go on looking: with the
+/// look lost, a write made before any read begins an item again that is in
+/// a database this member does not run.
+#[test]
+fn each_stores_binary_looks_for_what_is_out_of_its_reach_as_it_starts() {
+    for (store, main) in [
+        ("the book", include_str!("../../bor-bin/src/main.rs")),
+        ("the lake", include_str!("../../lake-bin/src/main.rs")),
+    ] {
+        let (before, _) = main.split_once("let adopted = ").expect("it adopts");
+        assert!(
+            holds(
+                before,
+                "let looking = every_database.clone(); \
+                 meridian_member::look_every_few_seconds(move || { \
+                 looking.iter().try_for_each(|store| store.look_out_of_reach()) });"
+            ),
+            "{store} looks before it adopts, so before it serves"
+        );
+    }
+}
+
 /// Routing (spec 6.2, unit (operation, routing key)): for every request the
 /// bus's tables list, its routing key is what the store's own closure
 /// decides its owner by -- the book's `account_of_write`, read before its

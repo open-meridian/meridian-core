@@ -62,6 +62,10 @@ fn behind_the_lowest_kept_is_refused_naming_after_sequence() {
     assert!(check_kept(10, 0, 10).is_ok());
     // Nothing kept and the follower behind the head: everything it lacks is gone.
     assert!(check_kept(3, 0, 10).is_err());
+    // Asked after the highest sequence there is: past the head, nothing
+    // to refuse, and never an overflow.
+    assert!(check_kept(u64::MAX, 5, 10).is_ok());
+    assert!(check_kept(u64::MAX, 0, 10).is_ok());
 }
 
 /// The log in any page split builds the same state: a follower reading a
@@ -135,18 +139,43 @@ fn a_fence_admits_its_own_epoch_and_refuses_a_newer_one() {
 #[test]
 fn a_fence_holds_its_own_raise_while_it_commits_and_keeps_its_epoch_where_it_fails() {
     let fence = Fence::new();
+    let here = || "1/00000001".to_string();
     fence.adopt(3);
-    let held = fence.adopt_committing(at(4), || Ok::<u64, ()>(fence.epoch()));
+    let held = fence.adopt_committing_on(at(4), here(), || Ok::<u64, ()>(fence.epoch()));
     assert_eq!(held, Ok(4), "the raise is the epoch while it commits");
     assert_eq!(fence.epoch(), 4);
     assert_eq!(fence.compare(4), Ok(crate::Admitted::Held));
-    assert_eq!(fence.adopt_committing(at(5), || Err::<(), ()>(())), Err(()));
+    assert_eq!(
+        fence.adopt_committing_on(at(5), here(), || Err::<(), ()>(())),
+        Err(())
+    );
     assert_eq!(fence.epoch(), 4, "a raise not committed is not the epoch");
-    let _ = fence.adopt_committing(at(6), || {
+    let _ = fence.adopt_committing_on(at(6), here(), || {
         fence.adopt(7);
         Err::<(), ()>(())
     });
     assert_eq!(fence.epoch(), 7, "an epoch adopted since is kept");
+}
+
+/// M2 4.6: the seat is taken again for another of its databases while this
+/// one's raise under the take before it commits. The later take stands,
+/// with nothing to present until it is raised here. Before, that raise put
+/// the earlier take back, good here, and nothing raised the later one.
+#[test]
+fn a_raise_under_an_earlier_take_leaves_the_later_one_held() {
+    let fence = Fence::new();
+    let here = || "1/00000001".to_string();
+    fence.adopt(3);
+    let later = TookOver {
+        token: Some(at(5)),
+        ..TookOver::unnamed("a test's take")
+    };
+    fence.hold_taken(&later);
+    fence
+        .adopt_committing_on(at(4), here(), || Ok::<_, ()>(()))
+        .unwrap();
+    assert_eq!(fence.pair(), (at(5), None));
+    assert_eq!(fence.awaiting(0).why, "a test's take");
 }
 
 /// A token at generation 0 and `epoch`.
@@ -164,10 +193,11 @@ fn at(epoch: u64) -> crate::token::Token {
 fn a_fence_compares_the_generation_before_the_epoch() {
     use crate::token::Token;
     let fence = Fence::new();
-    fence.adopt_token(Token {
+    let mine = Token {
         generation: 3,
         epoch: 41,
-    });
+    };
+    fence.adopt_once_on(mine, "1/00000001".into());
     let head = |generation, epoch| Token { generation, epoch };
     assert_eq!(fence.compare_token(head(3, 41)), Ok(crate::Admitted::Held));
     assert_eq!(
@@ -527,20 +557,23 @@ fn an_item_whose_database_did_not_answer_is_refused_by_name_until_it_does() {
                 generation: 1,
                 epoch: 45,
             },
+            closed_sequence: None,
+            item_epoch: None,
         },
     };
+    let seat = crate::token::Token {
+        generation: 1,
+        epoch: 45,
+    };
     let by = TookOver {
-        token: Some(crate::token::Token {
-            generation: 1,
-            epoch: 45,
-        }),
+        token: Some(seat),
         items: vec![item("P0", 0), item("P1", 1), item("P2", 1)],
         ..TookOver::unnamed(LEASE_LAPSED)
     };
     let unraised = Unraised::default();
     let silent = std::collections::BTreeMap::from([(1, not_raised("book", 1, "timeout"))]);
     let fence = Fence::new();
-    fence.adopt_taken(&by);
+    fence.adopt_raised(&by, seat, "1/00000001".into());
     fence.hold_unserved(unraised.keep(&by, silent));
     assert_eq!(fence.serves("P0"), Ok(()));
     let refused = fence.serves("P1").expect_err("its database did not answer");
@@ -549,15 +582,169 @@ fn an_item_whose_database_did_not_answer_is_refused_by_name_until_it_does() {
         "{refused}"
     );
     assert_eq!(unraised.take().map(|(_, silent)| silent), Some(vec![1]));
-    assert_eq!(unraised.answered(&by, 1), vec!["P1", "P2"]);
+    fence.hold_one("P2", "behind its close".into());
+    let answered = unraised.answered(&by, 1);
+    assert_eq!(answered.keys().collect::<Vec<_>>(), vec!["P1", "P2"]);
     assert!(unraised.take().is_none(), "nothing left to raise");
-    fence.serve(["P1"]);
+    fence.serve_held_for(&answered);
     assert_eq!(fence.serves("P1"), Ok(()));
-    assert!(fence.serves("P2").is_err(), "served only as named");
-    fence.adopt_taken(&by);
+    assert_eq!(
+        fence.serves("P2"),
+        Err("behind its close".into()),
+        "held for another reason: held still"
+    );
+    fence.adopt_raised(&by, seat, "1/00000001".into());
     assert_eq!(
         fence.serves("P2"),
         Ok(()),
         "a take that commits serves what it raised"
+    );
+}
+
+/// M2 4.1 step 2: what the record said of an item at a raise is forgotten by
+/// itself, never with what a move or a silent database holds; a hold made
+/// over it for another reason is that reason's.
+#[test]
+fn an_item_held_as_the_record_had_it_is_told_from_the_others() {
+    let fence = Fence::new();
+    fence.hold_unserved([("P1".to_string(), "silent".to_string())].into());
+    fence.hold_one("P2", "moving".into());
+    fence.hold_as_recorded("P3", "elsewhere".into(), true);
+    fence.hold_as_recorded("P4", "short".into(), true);
+    fence.hold_one("P4", "moving".into());
+    assert_eq!(fence.held_as_recorded(), ["P3"]);
+    for item in ["P1", "P2", "P4"] {
+        assert!(!fence.is_held_as_recorded(item), "{item}");
+        fence.record_answered(item, Ok(()));
+        assert!(!fence.is_record_answered(item), "{item}");
+    }
+    fence.record_answered("P3", Ok(()));
+    assert!(fence.is_record_answered("P3") && fence.serves("P3").is_err());
+    fence.record_answered("P3", Err("no answer".into()));
+    assert!(!fence.is_record_answered("P3"), "until it answers again");
+    assert_eq!(fence.serves("P3"), Err("no answer".into()));
+    fence.forget_recorded();
+    assert_eq!(fence.serves("P3"), Ok(()));
+    for item in ["P1", "P2", "P4"] {
+        assert!(fence.serves(item).is_err(), "{item}");
+    }
+}
+
+/// An item held for a reason read is told from one held because something
+/// did not answer, or for a move's moment, by its hold and never by its
+/// words.
+#[test]
+fn an_item_held_for_a_reason_read_is_told_from_one_not_answered_for() {
+    let fence = Fence::new();
+    fence.hold_unserved([("P1".to_string(), "why".to_string())].into());
+    fence.hold_one("P2", "why".into());
+    fence.hold_stated("P3", "why".into());
+    fence.hold_as_recorded("P4", "why".into(), true);
+    fence.hold_as_recorded("P5", "why".into(), false);
+    let stated = |item| fence.is_stated(item, "why");
+    assert_eq!(
+        ["P1", "P2", "P3", "P4", "P5"].map(stated),
+        [false, false, true, true, false]
+    );
+    assert!(!fence.is_stated("P3", "another why"));
+    fence.ask_again("P3", "no answer".into());
+    assert!(stated("P3"), "not the record's to say");
+    fence.ask_again("P4", "no answer".into());
+    assert_eq!(fence.serves("P4"), Err("no answer".into()));
+    assert!(!fence.is_stated("P4", "no answer") && fence.is_held_as_recorded("P4"));
+    fence.record_answered("P4", Err("elsewhere".into()));
+    assert!(fence.is_stated("P4", "elsewhere"));
+}
+
+/// What a mover found of an item it owes is a reason read only where it is
+/// a mismatch: an open not made yet is waited for, never passed over.
+#[test]
+fn an_item_whose_open_is_owed_is_told_from_one_held_as_a_mismatch() {
+    let fence = Fence::new();
+    fence.hold_owed("P1", "why".into(), true);
+    fence.hold_owed("P2", "why".into(), false);
+    assert_eq!(
+        ["P1", "P2"].map(|item| fence.is_stated(item, "why")),
+        [true, false]
+    );
+}
+
+/// M2 3.3, 4.6: a writer's token and the identity it was made good on are
+/// set together, by the transaction that raises or adopts. A take answered
+/// and not raised here has none; a raise whose commit fails leaves the pair
+/// before it; and what an older take answers never brings the token down.
+#[test]
+fn a_token_is_held_with_the_identity_it_was_made_good_on() {
+    let at = |epoch| token::Token {
+        generation: 1,
+        epoch,
+    };
+    let take = |epoch| TookOver {
+        token: Some(at(epoch)),
+        ..TookOver::unnamed("a test's take")
+    };
+    let on = |identity: &str| Some(identity.to_string());
+    let fence = Fence::new();
+    fence.adopt_raised(&take(41), at(41), "1/00000001".into());
+    assert_eq!(fence.pair(), (at(41), on("1/00000001")));
+    // Raised here already, or passed by a later take: held as it is.
+    fence.hold_taken(&take(41));
+    fence.hold_taken(&take(40));
+    assert_eq!(fence.pair(), (at(41), on("1/00000001")));
+    // A later take, not raised here: nothing to present.
+    fence.hold_taken(&take(50));
+    assert_eq!(fence.presented("P0"), (at(50), None));
+    let failed: Result<(), &str> =
+        fence.adopt_committing_on(at(50), "1/00000001".into(), || Err("the commit failed"));
+    assert!(failed.is_err());
+    assert_eq!(fence.pair(), (at(50), None));
+    // What the look raises then: the take, with an item learnt since at its
+    // own token and database.
+    fence.learn("P7", at(55), Some(1));
+    let awaiting = fence.awaiting(1);
+    assert_eq!(awaiting.token, Some(at(50)));
+    assert_eq!(awaiting.why, "a test's take");
+    assert_eq!(awaiting.above_the_seat("P7"), Some(at(55)));
+    assert!(awaiting.lives_elsewhere("P7", 0));
+    fence
+        .adopt_committing_on(at(50), "1/00000001".into(), || Ok::<_, &str>(()))
+        .unwrap();
+    assert_eq!(fence.presented("P0"), (at(50), on("1/00000001")));
+    assert_eq!(fence.presented("P7"), (at(55), on("1/00000001")));
+    // The answer to an earlier take's raise, read late.
+    fence.adopt_raised(&take(41), at(41), "1/00000001".into());
+    assert_eq!(fence.token(), at(50));
+}
+
+/// M2 4.6: while the seat is asked for again nothing is presented, and what
+/// was held stays for the next look to compare, which asks again where the
+/// record did not answer; a take held, a raise and a look finding the pair
+/// good each end it.
+#[test]
+fn a_seat_asked_for_again_presents_nothing_and_keeps_its_pair() {
+    let at = |epoch| token::Token {
+        generation: 1,
+        epoch,
+    };
+    let take = |epoch| TookOver {
+        token: Some(at(epoch)),
+        ..TookOver::unnamed("a test's take")
+    };
+    let held = (at(41), Some("1/00000001".to_string()));
+    let fence = Fence::new();
+    fence.adopt_raised(&take(41), at(41), "1/00000001".into());
+    fence.retaking();
+    assert_eq!(fence.presented("P0"), (at(41), None));
+    assert_eq!(fence.presented_seat(), (at(41), None));
+    assert_eq!(fence.pair(), held);
+    fence.still_good();
+    assert_eq!(fence.presented_seat(), held);
+    fence.retaking();
+    fence.hold_taken(&take(50));
+    assert_eq!(fence.presented_seat(), (at(50), None));
+    fence.adopt_raised(&take(50), at(50), "2/00000001".into());
+    assert_eq!(
+        fence.presented_seat(),
+        (at(50), Some("2/00000001".to_string()))
     );
 }

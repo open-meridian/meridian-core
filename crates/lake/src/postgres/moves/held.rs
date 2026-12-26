@@ -9,7 +9,8 @@ impl PostgresStore {
     /// Hold `partition` unserved here as a move holds it, from its let-go
     /// until it opens ([`meridian_changes::moves::OPENED_NOT_YET`]).
     pub fn hold_moving(&self, partition: &str) {
-        self.hold_one(
+        // For the move's moment: never the words of a range held on.
+        self.fence.hold_one(
             partition,
             meridian_changes::not_served(partition, meridian_changes::moves::OPENED_NOT_YET),
         );

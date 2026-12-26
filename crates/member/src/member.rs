@@ -1091,25 +1091,32 @@ impl Holding {
     /// record named before, and none names now, refuses by name rather than
     /// write at a token nobody's record answers.
     ///
+    /// With `take_over` comes what makes its store hold nothing of a take
+    /// (`forget_taken`): run where a leased writer's attempt is given up, its
+    /// raise having failed (the take-over's rule A), whatever the store and
+    /// however many its databases. Not for a writer with no lease: a raise
+    /// that fails ends its process.
+    ///
     /// None where `told` -- to stop ([`crate::stopping`]) -- says so before
     /// it adopted or took over: it holds nothing, and stops at once as a
     /// standby does (ruled 2026-11-15; review-245-r6 F1). Blocking: the
     /// store is read.
-    pub fn epoch<S, A, R, T>(
+    pub fn epoch<S, A, R, T, F>(
         &self,
         told: &tokio::sync::watch::Receiver<bool>,
         stamped: S,
         adopt: A,
         reach: R,
-        take_over: T,
+        (take_over, forget): (T, F),
     ) -> Result<Option<u64>, String>
     where
         S: FnOnce() -> Result<bool, String>,
         A: FnOnce() -> Result<u64, String>,
         R: FnMut() -> Result<(), String>,
         T: FnMut(&meridian_changes::TookOver) -> Result<u64, String>,
+        F: FnMut(),
     {
-        self.epoch_naming(told, stamped, adopt, reach, || Ok(()), take_over)
+        self.epoch_naming(told, stamped, adopt, reach, || Ok(()), (take_over, forget))
     }
 
     /// [`Self::epoch`], for a store whose partitions or ranges are each
@@ -1125,14 +1132,14 @@ impl Holding {
     /// ended the process holding its Lease). A writer with no lease does
     /// not run it: it names its owners before it calls this, as it always
     /// has.
-    pub fn epoch_naming<S, A, R, N, T>(
+    pub fn epoch_naming<S, A, R, N, T, F>(
         &self,
         told: &tokio::sync::watch::Receiver<bool>,
         stamped: S,
         adopt: A,
         mut reach: R,
         named: N,
-        mut take_over: T,
+        (mut take_over, forget): (T, F),
     ) -> Result<Option<u64>, String>
     where
         S: FnOnce() -> Result<bool, String>,
@@ -1140,6 +1147,7 @@ impl Holding {
         R: FnMut() -> Result<(), String>,
         N: FnMut() -> Result<(), String>,
         T: FnMut(&meridian_changes::TookOver) -> Result<u64, String>,
+        F: FnMut(),
     {
         if !self.took_over() {
             let Some(by) = (match &self.seats {
@@ -1165,24 +1173,31 @@ impl Holding {
                 self.component
             ));
         };
-        self.epoch_by_its_lease((elector, standing_by), told, reach, named, take_over)
+        self.epoch_by_its_lease(
+            (elector, standing_by),
+            told,
+            reach,
+            named,
+            (take_over, forget),
+        )
     }
 
     /// [`Self::epoch_naming`] for a writer that took `elector`'s lease,
     /// over any Leases.
-    fn epoch_by_its_lease<L, R, N, T>(
+    fn epoch_by_its_lease<L, R, N, T, F>(
         &self,
         (elector, standing_by): (&Arc<tokio::sync::Mutex<Elector<L>>>, &StandingBy),
         told: &tokio::sync::watch::Receiver<bool>,
         mut reach: R,
         mut named: N,
-        mut take_over: T,
+        (mut take_over, forget): (T, F),
     ) -> Result<Option<u64>, String>
     where
         L: Leases + 'static,
         R: FnMut() -> Result<(), String>,
         N: FnMut() -> Result<(), String>,
         T: FnMut(&meridian_changes::TookOver) -> Result<u64, String>,
+        F: FnMut(),
     {
         let seated = taking::seated_and_raised(
             elector,
@@ -1190,7 +1205,7 @@ impl Holding {
             told,
             || {
                 if let Some(seats) = &self.seats {
-                    seats.granted_anew();
+                    seats.granted();
                 }
             },
             || {
@@ -1198,7 +1213,7 @@ impl Holding {
                 named()
             },
             |by| self.seated(by),
-            &mut take_over,
+            (&mut take_over, forget),
         )?;
         let Some((by, epoch)) = seated else {
             return Ok(None);

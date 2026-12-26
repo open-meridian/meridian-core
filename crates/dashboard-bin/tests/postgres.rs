@@ -37,7 +37,7 @@ fn scratch(tag: &str) -> Scratch {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let name = format!("dashboard_{tag}_{nanos}_{seq}");
+    let name = format!("dashboard_{tag}_{nanos}_{}_{seq}", std::process::id());
     Scratch::schema(&base_url(), &name)
 }
 

@@ -39,6 +39,18 @@ pub fn is_of(partition: &str, dataset: &str) -> bool {
     dataset_of(partition) == dataset
 }
 
+/// Whether `partition` is one of `datasets`, or a range of one.
+pub fn is_of_any(partition: &str, datasets: &[String]) -> bool {
+    datasets.iter().any(|dataset| is_of(partition, dataset))
+}
+
+/// The datasets `partitions` are of, each once.
+pub fn datasets_of<'a>(partitions: impl IntoIterator<Item = &'a String>) -> Vec<String> {
+    let of = partitions.into_iter().map(|each| dataset_of(each));
+    let once: std::collections::BTreeSet<&str> = of.collect();
+    once.into_iter().map(str::to_string).collect()
+}
+
 /// A range's two halves at its midpoint, the lower first; none for a range
 /// of one hash value, which cannot halve.
 pub fn halves(lo: u16, hi: u16) -> Option<((u16, u16), (u16, u16))> {
@@ -47,6 +59,29 @@ pub fn halves(lo: u16, hi: u16) -> Option<((u16, u16), (u16, u16))> {
     }
     let mid = lo + (hi - lo) / 2;
     Some(((lo, mid), (mid + 1, hi)))
+}
+
+/// `partition` and every range it can have been split from, nearest first,
+/// the dataset's full range last: a split halves a range, so its lineage
+/// is the halvings that lead to it.
+pub fn lineage(partition: &str) -> Vec<String> {
+    let (dataset, lo, hi) = parse(partition);
+    let mut lineage = vec![partition.to_string()];
+    let mut within = (0, TOP);
+    while within != (lo, hi) {
+        lineage.insert(1, id(dataset, within.0, within.1));
+        let Some((low, high)) = halves(within.0, within.1) else {
+            break;
+        };
+        if hi <= low.1 {
+            within = low;
+        } else if lo >= high.0 {
+            within = high;
+        } else {
+            break;
+        }
+    }
+    lineage
 }
 
 /// A row key's 32-bit hash (FNV-1a), stable across releases: what a page
@@ -118,6 +153,18 @@ pub fn leaves(named: &[(String, u32)]) -> Vec<(Open, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_ranges_lineage_is_the_ranges_it_was_halved_from_nearest_first() {
+        assert_eq!(lineage("d"), ["d"]);
+        assert_eq!(lineage("d/8000-ffff"), ["d/8000-ffff", "d"]);
+        assert_eq!(
+            lineage("d/4000-5fff"),
+            ["d/4000-5fff", "d/4000-7fff", "d/0000-7fff", "d"]
+        );
+        // No halving leads to it: the ranges it lies within.
+        assert_eq!(lineage("d/7000-8fff"), ["d/7000-8fff", "d"]);
+    }
 
     #[test]
     fn the_open_ranges_are_those_no_other_lies_within() {

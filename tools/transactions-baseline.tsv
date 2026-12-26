@@ -8,5 +8,5 @@ crates/dashboard-admin/src/tickets/store.rs	4
 crates/dashboard-sign-in/src/database.rs	1
 crates/dashboard-sign-in/src/delegation/store.rs	9
 crates/dashboard-sign-in/src/in_flight.rs	1
-crates/lake/src/postgres.rs	13
+crates/lake/src/postgres.rs	12
 crates/lake/src/postgres/moves.rs	3

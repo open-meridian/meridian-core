@@ -189,13 +189,17 @@ pub const CONSERVATION_PAGE: i64 = 500;
 /// Bor-bin runs it every [`crate::conservation::CHECK_EVERY_NS`] while it
 /// writes the control partition, where the scrub runs (never a new
 /// holder); a run that could not read is tried again, from where the fold
-/// stands. A fold a panic left is dropped, and read in full again.
+/// stands. A fold a panic left is dropped, and read in full again. Refused
+/// where `member`, the book's own, does not reach every account: what is
+/// out of its reach would be called lost.
 pub async fn conservation_once(
+    member: Arc<PostgresStore>,
     urls: Vec<String>,
     clock: Arc<dyn meridian_clock::Clock>,
     running: Arc<Mutex<Running>>,
 ) -> std::result::Result<(), String> {
     let found = tokio::task::spawn_blocking(move || {
+        member.reaches_every_account()?;
         let stores = urls
             .iter()
             .map(|url| PostgresStore::connect(url, 1).map(Arc::new))

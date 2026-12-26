@@ -51,11 +51,12 @@ impl Spread {
         };
         let mut answered = false;
         for d in silent {
-            match self.database(d).take_over(&by) {
-                Ok(_) => {
+            match self.database(d).raise_held(&by) {
+                Ok(false) => {}
+                Ok(true) => {
                     let items = self.unraised.answered(&by, d);
                     for store in &self.stores {
-                        store.serve(items.iter().map(String::as_str));
+                        store.serve_held_for(&items);
                     }
                     answered = true;
                 }
@@ -69,6 +70,11 @@ impl Spread {
     /// The member's take, raised in each of its databases it reaches
     /// ([`Store::take_over`]). Answers the epoch.
     pub(super) fn raise_all(&self, by: &meridian_changes::TookOver) -> Result<u64> {
+        // The record's answer, held in every database before any raise: until
+        // each one's raise commits, no commit passes there (M2 3.3).
+        for store in &self.stores {
+            store.hold_taken(by);
+        }
         // One transaction per database, in parallel (M2 4.1 step 2): home;
         // each database the record names for one of the group's items, its
         // items raised there and only there. A take not answered with its
@@ -89,6 +95,7 @@ impl Spread {
         let every: Vec<u32> = (0..self.stores.len() as u32).collect();
         let mut epoch = None;
         let mut refused = None;
+        let mut raised = std::collections::BTreeSet::new();
         let mut silent = BTreeMap::new();
         for (d, answered) in meridian_changes::databases::in_parallel(&every, |d| {
             let store = &self.stores[d as usize];
@@ -97,8 +104,11 @@ impl Spread {
             }
             store.take_over(by).map(Some)
         }) {
+            if matches!(answered, Ok(Some(_))) {
+                raised.insert(d);
+            }
             match answered {
-                Ok(raised) if d == own => epoch = raised,
+                Ok(token) if d == own => epoch = token,
                 Ok(_) => {}
                 // Another of the group's databases silent at the raise
                 // (E3; T11; 6.2): the member serves the others' datasets,
@@ -135,8 +145,17 @@ impl Spread {
             );
         }
         let unserved = self.unraised.keep(by, silent);
-        for store in &self.stores {
-            store.hold_unserved(unserved.clone());
+        for (d, store) in self.stores.iter().enumerate() {
+            // A database this take was raised in holds its own items its
+            // raise passed by: the silent ones' beside them. In another, a
+            // take before this one's holds are replaced.
+            if raised.contains(&(d as u32)) && by.token.is_some() {
+                for (item, why) in &unserved {
+                    store.hold_one(item, why.clone());
+                }
+            } else {
+                store.hold_unserved(unserved.clone());
+            }
         }
         Ok(epoch)
     }

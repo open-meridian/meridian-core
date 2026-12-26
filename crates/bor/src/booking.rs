@@ -332,7 +332,10 @@ fn booking_refused(row_id: &str, state: BookingState, what: &str) -> StoreError 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Executed {
     pub quantity: Exact,
-    pub gross: Exact,
+    /// None where the record that prices one of them was not read: the
+    /// book's own sweeps sum executions for their side and dates and read
+    /// no record. Never a gross at a multiplier of one ([`ties_out`]).
+    pub gross: Option<Exact>,
     pub fees: BTreeMap<i32, Exact>,
     pub instrument_id: String,
     pub side: i32,
@@ -362,7 +365,7 @@ fn value_date_of(execution: &Execution) -> String {
 
 /// An execution as it stands now: itself, or what superseded it, a bust
 /// counting nothing (W11.11). What a hand-off's check and a replace compare.
-fn as_it_stands<'a>(book: &'a Book, execution_id: &str) -> Option<&'a Execution> {
+pub(crate) fn as_it_stands<'a>(book: &'a Book, execution_id: &str) -> Option<&'a Execution> {
     let mut current = book.ledger.executions.get(execution_id)?;
     let mut seen = BTreeSet::new();
     while let Some(next) = current.superseded_by.as_ref() {
@@ -382,7 +385,10 @@ fn as_it_stands<'a>(book: &'a Book, execution_id: &str) -> Option<&'a Execution>
 
 /// The executions summed, each as it stands now.
 pub fn executed(book: &Book, ctx: &Context, execution_ids: &[String]) -> Result<Executed> {
-    let mut out = Executed::default();
+    let mut out = Executed {
+        gross: Some(Exact::ZERO),
+        ..Default::default()
+    };
     for id in execution_ids {
         let Some(execution) = as_it_stands(book, id) else {
             continue;
@@ -397,21 +403,26 @@ pub fn executed(book: &Book, ctx: &Context, execution_ids: &[String]) -> Result<
         let held = book.ledger.executions.get(&execution.execution_id);
         let factor = held.map_or(execution.factor_used, |held| held.factor());
         // Contract v28 (559): a series' fill grossed by its multiplier.
-        let gross = orders::multiply(
-            "gross",
-            orders::multiply("gross", quantity, unit)?,
-            // Contract v29 (986, 987): per 100 of face, a pool's at
-            // its factor -- stated, or taken by the book for it.
-            ctx.fill_multiplier(&execution.instrument_id, factor.as_ref()),
-        )?;
-        // Contract v29 (993): a pool's or a tranche's fill's cash is to the
-        // cent, half-even, fill by fill, as its own lines moved it.
-        let gross = if ctx.is_pooled(&execution.instrument_id) {
-            numbers::cents("gross", gross)?
-        } else {
-            gross
+        // Contract v29 (986, 987): per 100 of face, a pool's at its factor
+        // -- stated, or taken by the book for it; (993) a pool's or a
+        // tranche's fill's cash to the cent, half-even, fill by fill, as its
+        // own lines moved it. Its record not read, there is no gross.
+        let priced = ctx
+            .fill_multiplier(&execution.instrument_id, factor.as_ref())
+            .and_then(|by| Ok((by, ctx.is_pooled(&execution.instrument_id)?)));
+        out.gross = match (out.gross, priced) {
+            (Some(sum), Ok((by, pooled))) => {
+                let gross =
+                    orders::multiply("gross", orders::multiply("gross", quantity, unit)?, by)?;
+                let gross = if pooled {
+                    numbers::cents("gross", gross)?
+                } else {
+                    gross
+                };
+                Some(numbers::add("executed gross", sum, gross)?)
+            }
+            _ => None,
         };
-        out.gross = numbers::add("executed gross", out.gross, gross)?;
         if out.factor.is_none() {
             out.factor = factor.as_ref().and_then(|f| Exact::from_wire(f).ok());
         }
@@ -493,11 +504,19 @@ fn ties_out(executed: &Executed, allocations: &[Allocation]) -> Result<Option<St
             executed.quantity
         )));
     }
-    if gross != executed.gross {
+    // Refused to be sent again where a record that prices an execution
+    // was not read: never compared with a gross at a multiplier of one.
+    let executed_gross = executed.gross.ok_or_else(|| {
+        StoreError::refused(
+            RefusalReason::ReferenceUnavailable,
+            "the record that prices one of the booking's executions was not read before this \
+             was decided; nothing was recorded, and the same command may be sent again",
+        )
+    })?;
+    if gross != executed_gross {
         return Ok(Some(format!(
-            "the allocations' gross sums to {gross} and the executions' to {}; the residual \
-             goes on a named allocation",
-            executed.gross
+            "the allocations' gross sums to {gross} and the executions' to {executed_gross}; \
+             the residual goes on a named allocation",
         )));
     }
     let kinds: BTreeSet<i32> = fees.keys().chain(executed.fees.keys()).copied().collect();

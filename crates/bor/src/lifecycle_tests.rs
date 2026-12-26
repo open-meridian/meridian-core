@@ -49,6 +49,13 @@ fn usd(text: &str) -> Option<Money> {
 }
 
 fn wired() -> (Arc<Bus>, Arc<MemoryStore>) {
+    wired_but_for(Silent::default())
+}
+
+/// The instruments the instrument store does not answer for now.
+type Silent = Arc<std::sync::Mutex<Vec<&'static str>>>;
+
+fn wired_but_for(silent: Silent) -> (Arc<Bus>, Arc<MemoryStore>) {
     let bus = Arc::new(Bus::single(
         "custody-1",
         Arc::new(MemoryBackend::new()),
@@ -56,8 +63,12 @@ fn wired() -> (Arc<Bus>, Arc<MemoryStore>) {
     ));
     let store = Arc::new(MemoryStore::new());
     serve(bus.clone(), store.clone(), bus.clock());
-    bus.serve(RESOLVE_INSTRUMENT, |envelope| {
+    bus.serve(RESOLVE_INSTRUMENT, move |envelope| {
         let asked = ResolveInstrumentRequest::decode(&envelope.payload[..]).unwrap();
+        let away = silent.lock().unwrap();
+        if away.contains(&asked.instrument_id.as_str()) {
+            return Err("the instrument store is away".into());
+        }
         let record = |class: AssetClass, kind: InstrumentType| InstrumentRecord {
             instrument_id: asked.instrument_id.clone(),
             asset_class: class as i32,
@@ -957,4 +968,88 @@ async fn a_proposal_or_a_release_re_sent_after_a_lost_reply_posts_once() {
     }
     assert!(answers[1] == answers[0], "the release's re-send");
     assert_eq!(entries(), before + 2, "one release");
+}
+
+/// The refusal reason of a refusal.
+fn reason_of(refused: &str) -> Option<RefusalReason> {
+    meridian_bus::read_refusal(refused).and_then(|(reason, _)| reason.try_into().ok())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_event_whose_records_were_not_read_is_refused_to_be_sent_again() {
+    // The record of the event's instrument, or of one it delivers, not
+    // read: refused as that, never as a record of another type or terms,
+    // which tells its sender the event is wrong. Read, the same is
+    // recorded.
+    let silent = Silent::default();
+    let (bus, store) = wired_but_for(silent.clone());
+    open_debt(&bus).await;
+    let delivery = |instrument: &str, face: &str, price: Option<&str>| LifecycleDelivery {
+        instrument_id: instrument.into(),
+        quantity: d(face),
+        price: price.and_then(usd),
+    };
+    let allocation = LifecycleEvent {
+        deliveries: vec![delivery(POOLA, "2000000", None)],
+        external_event_id: "TBA-AWAY".into(),
+        ..debt_event(TBA, LifecycleEventKind::TbaAllocation, "2000000")
+    };
+    let strip = LifecycleEvent {
+        deliveries: vec![
+            delivery(TINT, "20000", Some("95")),
+            delivery(TPRN, "100000", Some("80")),
+        ],
+        external_event_id: "STRIP-AWAY".into(),
+        ..debt_event(TSY, LifecycleEventKind::Strip, "100000")
+    };
+    for (event, unread) in [
+        (&allocation, TBA),
+        (&allocation, POOLA),
+        (&strip, TSY),
+        (&strip, TPRN),
+    ] {
+        *silent.lock().unwrap() = vec![unread];
+        let refused = record(&bus, event.clone()).await.unwrap_err();
+        assert_eq!(
+            reason_of(&refused),
+            Some(RefusalReason::ReferenceUnavailable),
+            "{unread}: {refused}"
+        );
+    }
+    silent.lock().unwrap().clear();
+    record(&bus, allocation).await.unwrap();
+    record(&bus, strip).await.unwrap();
+    assert_eq!(quantity(&held(&store, TBA, HoldingSide::Long)), "0");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proposed_tba_allocation_is_told_it_is_only_reported() {
+    // A proposal is checked as a report is, so what it delivers is read
+    // too: unread, it would be told for ever to send again what is never
+    // proposed.
+    let (bus, _store) = wired();
+    open_debt(&bus).await;
+    let refused = send(
+        &bus,
+        PROPOSE_LIFECYCLE_EVENTS,
+        "meridian.v1.ProposeLifecycleEventsRequest",
+        &ProposeLifecycleEventsRequest {
+            events: vec![LifecycleEvent {
+                deliveries: vec![LifecycleDelivery {
+                    instrument_id: POOLA.into(),
+                    quantity: d("2000000"),
+                    price: None,
+                }],
+                ..debt_event(TBA, LifecycleEventKind::TbaAllocation, "2000000")
+            }],
+            idempotency_key: String::new(),
+        },
+        None,
+    )
+    .await
+    .unwrap_err();
+    let named = meridian_bus::read_refusal_status(&refused)
+        .map(|(_, fields, _)| fields)
+        .unwrap_or_default();
+    assert_eq!(named, vec!["events[0].kind".to_string()], "{refused}");
 }

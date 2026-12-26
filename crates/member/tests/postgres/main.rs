@@ -8,6 +8,7 @@
 
 // Against the broker, not Postgres: run by `make test-broker`.
 mod broker_reads;
+mod control_timeline;
 mod database_rights;
 mod floor;
 mod grants;

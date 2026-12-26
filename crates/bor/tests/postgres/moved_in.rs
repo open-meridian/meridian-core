@@ -37,6 +37,20 @@ pub(super) fn group_ones_taken(record: &str) {
     meridian_changes::seat::take(&*opener(record), &seat(1), "bor-1", "group 1's member").unwrap();
 }
 
+/// Writer group `group`'s seat taken in `record` by `holder`, as its member
+/// hands it to its store: the token, and the items the take answered.
+pub(super) fn take_of(record: &str, group: u32, holder: &str) -> meridian_changes::TookOver {
+    let taken =
+        meridian_changes::seat::take_items(&*opener(record), &seat(group), holder, "a next member")
+            .unwrap();
+    meridian_changes::TookOver {
+        member: holder.into(),
+        token: Some(taken.token),
+        items: taken.items,
+        ..meridian_changes::TookOver::unnamed("a next member")
+    }
+}
+
 /// `partition`, moved into another writer group, opened by that group's
 /// writer from the record (M2 4.2 step 5; DL 2026-12-20, ruling A: the
 /// mover never opens at another group's partition): that group's member's
@@ -44,11 +58,56 @@ pub(super) fn group_ones_taken(record: &str) {
 /// one at the database the record's row names opening it -- the handed-on
 /// open. Its epoch.
 pub(super) fn opened_by_its_writer(urls: &[&str], record: &str, partition: &str) -> u64 {
-    let open = opener(record);
-    let row = assignment::now(&mut open().unwrap(), &item(partition))
+    open_asked_of_its_writer(urls, record, partition)
+        .1
+        .expect("opened by its writer")
+        .expect("its writer's to open")
+}
+
+/// [`opened_by_its_writer`]'s open, as it ended, and the store it was
+/// asked of.
+pub(super) fn open_asked_of_its_writer(
+    urls: &[&str],
+    record: &str,
+    partition: &str,
+) -> (Arc<PostgresStore>, meridian_bor::store::Result<Option<u64>>) {
+    let row = record_row(record, partition);
+    let stores = members_stores(urls, record, row.writer_group);
+    let store = Arc::clone(&stores[row.database.expect("a database") as usize]);
+    let opened = store.open_from_record(partition);
+    (store, opened)
+}
+
+/// [`open_asked_of_its_writer`], in the order a member starts in: its take
+/// `by` of its group's seat raised in each of its databases first (M2 4.1
+/// step 2), and only then the open handed on to it.
+pub(super) fn open_asked_once_raised(
+    urls: &[&str],
+    record: &str,
+    partition: &str,
+    by: &meridian_changes::TookOver,
+) -> (Arc<PostgresStore>, meridian_bor::store::Result<Option<u64>>) {
+    let row = record_row(record, partition);
+    let stores = members_stores(urls, record, row.writer_group);
+    meridian_bor::spread::Spread::new(stores.clone(), stores[0].groups())
+        .take_over(by)
+        .expect("its take raised");
+    let store = Arc::clone(&stores[row.database.expect("a database") as usize]);
+    let opened = store.open_from_record(partition);
+    (store, opened)
+}
+
+fn record_row(record: &str, partition: &str) -> Assigned {
+    assignment::now(&mut opener(record)().unwrap(), &item(partition))
         .unwrap()
-        .expect("the record holds the partition");
-    let now = meridian_changes::seat::now(&mut open().unwrap(), &seat(row.writer_group)).unwrap();
+        .expect("the record holds the partition")
+}
+
+/// Writer group `group`'s member's stores over `urls`, each wired to
+/// `record` at the group's seat as held now.
+pub(super) fn members_stores(urls: &[&str], record: &str, group: u32) -> Vec<Arc<PostgresStore>> {
+    let open = opener(record);
+    let now = meridian_changes::seat::now(&mut open().unwrap(), &seat(group)).unwrap();
     let held = assignment::Mover {
         holder: now.holder.expect("its seat taken"),
         seat: meridian_changes::token::Token {
@@ -62,7 +121,7 @@ pub(super) fn opened_by_its_writer(urls: &[&str], record: &str, partition: &str)
             let store = Arc::new(
                 PostgresStore::connect(url, 2)
                     .unwrap()
-                    .with_groups(Groups::new(row.writer_group, 2).unwrap())
+                    .with_groups(Groups::new(group, 2).unwrap())
                     .with_partitions(8),
             );
             let held = held.clone();
@@ -73,10 +132,7 @@ pub(super) fn opened_by_its_writer(urls: &[&str], record: &str, partition: &str)
     for store in &stores {
         store.link_databases(&stores);
     }
-    stores[row.database.expect("a database") as usize]
-        .open_from_record(partition)
-        .expect("opened by its writer")
-        .expect("its writer's to open")
+    stores
 }
 
 fn item(partition: &str) -> Item {
@@ -96,7 +152,7 @@ pub(super) fn row_of(h: &TwoDatabases, partition: &str) -> Assigned {
 
 /// `partition` moved to writer group `to` by `h`'s mover, through the
 /// record: how it ended, and how many opens of it the mover reached.
-fn moved_counting_opens(h: &TwoDatabases, partition: &str, to: u32) -> (Ended, usize) {
+pub(super) fn moved_counting_opens(h: &TwoDatabases, partition: &str, to: u32) -> (Ended, usize) {
     let opens = Arc::new(AtomicU64::new(0));
     {
         let opens = Arc::clone(&opens);
@@ -274,8 +330,8 @@ async fn a_partition_moved_into_a_group_is_its_writers_own_at_the_look_never_ano
     );
     let looks = blocking(|| {
         [
-            own.follow_timeline_from(&partition).unwrap(),
-            own.follow_timeline_from(&partition).unwrap(),
+            Store::follow_timeline(own.as_ref()).unwrap(),
+            Store::follow_timeline(own.as_ref()).unwrap(),
         ]
     });
     assert!(
@@ -349,6 +405,50 @@ fn item_reads_fail(h: &TwoDatabases, fail: bool) {
     admin
         .batch_execute(&format!("ALTER FUNCTION {from}(text, text) RENAME TO {to}"))
         .unwrap();
+}
+
+/// B2 part 2b, F8 (M2 4.2: the source owns the item until its let-go, "under
+/// A's unchanged token"; 2.3): a partition moved into group 1, its writer
+/// not having learnt its token, and a move away from group 1 intended since
+/// and not let go: its writer learns the token from the row, moving, and
+/// decides the act. Before, a moving row taught nothing, and a sound writer
+/// was refused as fenced and told to step down.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_partition_moved_in_and_intended_away_is_written_by_its_source_until_its_let_go() {
+    use meridian_changes::moves::points;
+    let h = blocking(two_databases);
+    let partition = partition_of(0, 7);
+    let accounts = accounts_in("ACC-F8-MOVING", &partition, 1, &h.zero.0, h.zero.1.as_ref()).await;
+    write_once(&h.zero.0, &accounts[0], 1).await.unwrap();
+    let (ended, _) = blocking(|| moved_counting_opens(&h, &partition, 1));
+    assert!(matches!(ended, Ended::Moved(..)), "{ended:?}");
+    // Opened by group 1's seat in another process: this member holds its
+    // seat's token for it alone.
+    let urls = [h.urls[0].to_string(), h.urls[1].to_string()];
+    let record = h.record.to_string();
+    blocking(|| opened_by_its_writer(&[&urls[0], &urls[1]], &record, &partition));
+    blocking(|| h.one.1.database(1).read_owner(&partition)).unwrap();
+    points::arm(
+        "book.move.intended",
+        &partition,
+        Arc::new(|_| Err("the mover stopped here".into())),
+    );
+    let away = blocking(|| {
+        h.mover.begin(&partition);
+        h.mover.run(&partition, 0, &Asked::default())
+    });
+    points::disarm("book.move.intended", &partition);
+    assert!(away.is_err(), "stopped once intended: {away:?}");
+    let row = blocking(|| row_of(&h, &partition));
+    assert_eq!((row.writer_group, row.moving_to), (1, Some((0, 0))));
+    write_once(&h.one.0, &accounts[0], 2)
+        .await
+        .expect("decided by the source's writer until its let-go");
+    assert!(
+        !meridian_changes::fenced_seen(),
+        "the source's writer was told a newer writer holds the partition"
+    );
+    blocking(move || drop(h));
 }
 
 /// R4 F1 (M2 6.1: "commits and reads go on under the tokens members hold";
@@ -909,155 +1009,6 @@ async fn a_writer_fenced_at_its_open_from_the_record_drops_the_token_it_learnt_a
     blocking(move || drop((d, h)));
 }
 
-/// `partition`'s open handed by group 0's member of `h` to group 1's, as
-/// the mover hands it on, naming writer group `named`: what it answered.
-fn open_handed_to_group_one(
-    h: &TwoDatabases,
-    partition: &str,
-    named: u32,
-) -> meridian_bus::HandlerReply {
-    use meridian_bor::partition_moves::MOVE_PARTITION;
-    let bus = &h.zero.0;
-    let now = bus.clock().now_ns();
-    let envelope = Envelope {
-        meta: Some(meridian_bus::MessageMeta {
-            topic: MOVE_PARTITION.into(),
-            publisher_instance_id: bus.instance_id().to_string(),
-            message_id: format!("partition-open:{partition}:{named}:{now}"),
-            published_at_ns: now,
-            deadline_ns: bus.deadline_from(now),
-            ..Default::default()
-        }),
-        payload_type: "meridian.v1.MoveBookPartitionRequest".into(),
-        payload: MoveBookPartitionRequest {
-            partition: partition.to_string(),
-            target_group: named,
-            ..Default::default()
-        }
-        .encode_to_vec(),
-    };
-    bus.hand_to_owner(1, MOVE_PARTITION, envelope)
-}
-
-/// B, condition 3: an open handed to a member naming another writer group
-/// than its own is refused, nothing opened and nothing handed on; the same
-/// hand-on naming its own group opens the partition. Before, the member
-/// opened whatever partition was handed to it, whichever group the
-/// request named.
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn an_open_handed_on_naming_another_writer_group_is_refused_and_opens_nothing() {
-    let h = blocking(two_databases);
-    meridian_bor::partition_moves::serve_opens(
-        &h.one.0,
-        (0..h.urls.len() as u32)
-            .map(|d| h.one.1.database(d).clone())
-            .collect(),
-    );
-    let partition = partition_of(0, 0);
-    let accounts = accounts_in("ACC-5H-B3", &partition, 1, &h.zero.0, h.zero.1.as_ref()).await;
-    write_once(&h.zero.0, &accounts[0], 1).await.unwrap();
-    blocking(|| {
-        let (ended, opens) = moved_counting_opens(&h, &partition, 1);
-        assert!(matches!(ended, Ended::Moved(..)), "{ended:?}");
-        assert_eq!(opens, 0, "the mover opened group 1's partition");
-        let handed = h.broker.handed.load(Ordering::SeqCst);
-        let refused = open_handed_to_group_one(&h, &partition, 0);
-        assert!(
-            refused.is_err(),
-            "handed to group 1's member to open for group 0, and answered: {refused:?}"
-        );
-        let tips = heads_of(&h.urls, &partition);
-        assert!(tips[1].let_go, "nothing opened: {tips:?}");
-        assert_eq!(
-            h.broker.handed.load(Ordering::SeqCst),
-            handed + 1,
-            "nothing handed on from there"
-        );
-        open_handed_to_group_one(&h, &partition, 1).expect("handed to group 1 for group 1");
-        let tips = heads_of(&h.urls, &partition);
-        assert!(!tips[1].let_go, "opened by its writer: {tips:?}");
-    });
-    blocking(move || drop(h));
-}
-
-/// B, condition 2: a deployment admin's move of a partition asked of a
-/// member that does not run the moves -- one that serves the handed-on
-/// open on the same topic -- is the control group's: handed on to it once,
-/// run by its mover, and never taken as an open. The mover's own hand-on
-/// of the open to the target group follows it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn a_partitions_move_asked_of_a_member_that_does_not_run_the_moves_is_run_by_the_control_group_handed_on_once(
-) {
-    use meridian_bor::partition_moves::{serve, MOVE_PARTITION};
-    let TwoDatabases {
-        zero,
-        one,
-        mover,
-        broker,
-        urls,
-        record,
-    } = blocking(two_databases_handing_opens);
-    let mover = Arc::new(mover);
-    let store: Arc<dyn Store> = zero.1.clone();
-    serve(&zero.0, &store, &mover);
-    let partition = partition_of(0, 0);
-    let accounts = accounts_in("ACC-5H-B2", &partition, 1, &zero.0, zero.1.as_ref()).await;
-    write_once(&zero.0, &accounts[0], 1).await.unwrap();
-    HANDED_IN_ORDER.lock().unwrap().clear();
-    let asked = send(
-        &one.0,
-        MOVE_PARTITION,
-        &MoveBookPartitionRequest {
-            partition: partition.clone(),
-            target_group: 1,
-            reason: "asked of group 1's member".into(),
-        },
-        Some(PERSON),
-    )
-    .await;
-    assert!(asked.is_ok(), "run by the control group: {asked:?}");
-    // The move runs on the control group's own thread: until the record
-    // names group 1 and its writer has opened the head, twenty seconds.
-    let moved = blocking(|| {
-        let began = std::time::Instant::now();
-        loop {
-            let row = assignment::now(
-                &mut postgres::Client::connect(&record, postgres::NoTls).unwrap(),
-                &item(&partition),
-            )
-            .unwrap()
-            .expect("the record holds a row of it");
-            let there = (row.writer_group, row.moving_to) == (1, None)
-                && !heads_of(&urls, &partition)[1].let_go;
-            if there || began.elapsed() > std::time::Duration::from_secs(20) {
-                return there;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-    });
-    assert!(moved, "moved to group 1 by the control group's mover");
-    let handed = handed_by_message(MOVE_PARTITION);
-    let (opens, asks): (Vec<_>, Vec<_>) = handed
-        .iter()
-        .partition(|(message, _)| message.starts_with("partition-open:"));
-    assert_eq!(
-        asks.iter()
-            .map(|(_, way)| way.as_slice())
-            .collect::<Vec<_>>(),
-        [&[0][..]],
-        "the request, handed on once, to the control group: {handed:?}"
-    );
-    assert_eq!(
-        opens
-            .iter()
-            .map(|(_, way)| way.as_slice())
-            .collect::<Vec<_>>(),
-        [&[1][..]],
-        "the open, handed on by the mover to group 1 once: {handed:?}"
-    );
-    blocking(move || drop((mover, store, zero, one, broker, urls, record)));
-}
-
 /// M2 4.5 ("An account that has left is answered 'not the owner', naming
 /// the partition its close entry names. The caller re-routes once"; "the
 /// record is read on a member's cache miss only, never per act"), and the
@@ -1230,7 +1181,7 @@ async fn an_account_moved_back_and_not_opened_yet_is_held_for_its_open_never_sen
 
 /// How many rows database `d` of `h` holds of `account` in each table the
 /// book projects it into.
-fn projected(h: &TwoDatabases, d: usize, account: &str) -> Vec<(&'static str, i64)> {
+pub(super) fn projected(h: &TwoDatabases, d: usize, account: &str) -> Vec<(&'static str, i64)> {
     let mut client = postgres::Client::connect(&h.urls[d], postgres::NoTls).unwrap();
     [
         "book_position",
@@ -1319,7 +1270,7 @@ async fn an_open_whose_named_source_holds_no_row_of_its_account_is_refused_by_na
 
 /// The mover's sweep of `h` over each partition, which moves home one
 /// written in another database than its group's (M2 2.5): what ended.
-fn swept(h: &TwoDatabases) -> Vec<Ended> {
+pub(super) fn swept(h: &TwoDatabases) -> Vec<Ended> {
     meridian_bor::partition_moves::rebalance(&h.zero.0, h.zero.1.as_ref(), &h.mover)
 }
 
@@ -1452,5 +1403,54 @@ async fn a_write_of_an_account_closed_toward_a_partition_that_left_its_group_is_
     blocking(move || drop(h));
 }
 
+/// R5 F5 (M2 4.2 step 3: the copy carries what the source holds of the
+/// item; 4.5: the source's close is the commit-time check): an account
+/// moved to a partition of group 1's, database 0 never letting it go, and
+/// closed there toward another partition of group 1's. Its old partition
+/// moved to group 0 and back leaves its row and all it holds in database 1
+/// as they were, and its move opens with them. Before, the move back copied
+/// database 0's row of it, never let go, over them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_partition_moved_out_and_back_leaves_an_account_that_left_it_as_it_is() {
+    let h = blocking(two_databases);
+    let (first, left, to) = (partition_of(0, 3), partition_of(1, 0), partition_of(1, 1));
+    let account = accounts_in("ACC-F5-BACK", &first, 1, &h.zero.0, h.zero.1.as_ref())
+        .await
+        .remove(0);
+    let there = accounts_in("ACC-F5-THERE", &left, 1, &h.one.0, h.one.1.as_ref())
+        .await
+        .remove(0);
+    moved_and_never_let_go(&h, &account, &left).await;
+    super::placing::stopped_after_its_close(&h, 1, &account, &left, &to).await;
+    let held = blocking(|| held_whole(&h, 1, &account));
+    assert_eq!(held.0.as_deref(), Some(to.as_str()), "closed toward {to}");
+    moved_and_written(&h, &left, 0, &there).await;
+    moved_and_written(&h, &left, 1, &there).await;
+    assert_eq!(
+        blocking(|| held_whole(&h, 1, &account)),
+        held,
+        "kept as it was closed, never taken back to what database 0 held of it"
+    );
+    assert!(
+        blocking(|| super::placing::swept_until_opened(&h, &account, &to)),
+        "opened in {to}"
+    );
+    assert_eq!(
+        blocking(|| held_whole(&h, 1, &account)).1.last(),
+        held.1.last(),
+        "opened with its attributes as written last"
+    );
+    blocking(move || drop(h));
+}
+
+#[path = "left.rs"]
+pub(super) mod left;
+use left::{held_whole, moved_and_never_let_go, moved_and_written};
 #[path = "look.rs"]
 mod look;
+
+#[path = "identity.rs"]
+mod identity;
+
+#[path = "handed_on.rs"]
+mod handed_on;

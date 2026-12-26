@@ -515,6 +515,42 @@ pub enum Record {
     Alert,
 }
 
+/// The accounts a member reaches, where the ownership record may place
+/// others in a database it does not run (M2 section 5).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InReach {
+    pub accounts: Vec<String>,
+    /// How many partitions are out of its reach, their accounts left: the
+    /// record answers for a partition, never listing its accounts.
+    pub left: usize,
+}
+
+impl InReach {
+    /// Says in the log how many partitions `work` leaves, where it leaves
+    /// any.
+    pub fn say(&self, work: &str) {
+        if self.left > 0 {
+            tracing::warn!(
+                work,
+                partitions = self.left,
+                "the accounts of the partitions in a database this member does not run are left: \
+                 they are done once the store's databases are raised again"
+            );
+        }
+    }
+}
+
+/// The orders due to expire where the book answered: each is decided again
+/// under its account's lock, so what did not answer keeps none back.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Expiring {
+    /// Each order's account and its ID.
+    pub orders: Vec<(String, String)>,
+    /// What was not read, and why, in words: its orders are found by the
+    /// next look that reads it.
+    pub left: Vec<String>,
+}
+
 /// Whose accounts a read answers for (W4.11).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Scope {
@@ -1003,6 +1039,16 @@ pub trait Store: Send + Sync {
     /// refused.
     fn take_over(&self, by: &meridian_changes::TookOver) -> Result<u64>;
 
+    /// Hold no token and no identity of a take from here: what a member's
+    /// store does where its attempt at the seat did not come through (the
+    /// take-over's rule A, CTO 2026-12-24), whichever of its databases'
+    /// raises committed. Called in one place, where the attempt is given up
+    /// (`seated_and_raised`, crates/member/src/member/taking.rs): a failed
+    /// [`Store::take_over`] keeps its take, for a raise sent and not
+    /// answered. Until its next take it follows no timeline and re-takes
+    /// nothing.
+    fn forget_taken(&self);
+
     /// The `control` partition's epoch now, as the record says (step 3b): a
     /// writer steps down once it moves past its own.
     fn head_epoch(&self) -> Result<u64>;
@@ -1121,8 +1167,35 @@ pub trait Store: Send + Sync {
     /// Every account the book holds an entry for.
     fn accounts(&self) -> Result<Vec<String>>;
 
+    /// The accounts this member reaches ([`InReach`]): what work is made
+    /// over that is decided from each account alone, and marks nothing done
+    /// for the whole book.
+    fn accounts_in_reach(&self) -> Result<InReach> {
+        Ok(InReach {
+            accounts: self.accounts()?,
+            left: 0,
+        })
+    }
+
     /// The head of every partition, as one read sees them.
     fn heads(&self) -> Result<Mark>;
+
+    /// The head of each of `partitions`, one the store does not hold absent:
+    /// what a read's `read_after` waits on. A store of several databases
+    /// asks each partition's own and no other.
+    fn heads_of(&self, partitions: &[String]) -> Result<Mark> {
+        let mut heads = self.heads()?;
+        heads.retain(|partition, _| partitions.contains(partition));
+        Ok(heads)
+    }
+
+    /// The `control` partition's head, none where the store holds none:
+    /// read where that partition is kept and nowhere else, database 0 of
+    /// several, so an act on an item in one database never waits for
+    /// another that is silent (M2 6.2; PR 257, run 51484592394).
+    fn control_head(&self) -> Result<Option<u64>> {
+        Ok(self.heads()?.get(CONTROL_PARTITION).copied())
+    }
 
     /// Accounts holding a position, tombstones aside, under an instrument.
     fn accounts_holding(&self, instrument_id: &str) -> Result<Vec<String>>;
@@ -1166,8 +1239,9 @@ pub trait Store: Send + Sync {
     ) -> Result<Page<meridian_domain::v1::TradingInstruction>>;
 
     /// Each live order whose own time in force ended at or before `now_ns`
-    /// and is not yet ending, with its account (W11.13).
-    fn expiring(&self, now_ns: i64) -> Result<Vec<(String, String)>>;
+    /// and is not yet ending, with its account (W11.13), and what of the
+    /// book was not read for them.
+    fn expiring(&self, now_ns: i64) -> Result<Expiring>;
 
     // ── Booking (W11.26 to W11.37, contract v24) ──
 

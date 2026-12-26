@@ -1289,5 +1289,64 @@ esac
         self.assertIn(f"does not name {self.COMMIT}", done.stderr)
 
 
+class PushingRepository(unittest.TestCase):
+    """The Makefile's targets, run as a push hook runs them: GIT_DIR names
+    the repository that is pushing, here one made for the test, pushed from
+    a linked worktree of it."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="pushing-")
+        self.addCleanup(shutil.rmtree, self.root)
+        self.maxDiff = None
+        self.env = {k: v for k, v in os.environ.items()
+                    if not k.startswith("GIT_") and k not in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL", "MAKEOVERRIDES")}
+        self.pushing = os.path.join(self.root, "pushing")
+        self.tree = os.path.join(self.root, "tree")
+        self.git("init", "-q", "-b", "main", self.pushing)
+        self.git("-C", self.pushing, "commit", "-q", "--allow-empty", "-m", "the pushing repository's own")
+        self.git("-C", self.pushing, "worktree", "add", "-q", "-b", "pushed", self.tree)
+        self.git_dir = self.git("-C", self.tree, "rev-parse", "--absolute-git-dir").strip()
+
+    def git(self, *args):
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", *args],
+                              capture_output=True, text=True, check=True, env=self.env).stdout
+
+    def holds(self):
+        """What a stray git command would change: every ref and what each
+        names, both HEADs, the config, and what the worktree's index lists."""
+        with open(os.path.join(self.pushing, ".git", "config")) as f:
+            config = f.read()
+        heads = []
+        for git_dir in (os.path.join(self.pushing, ".git"), self.git_dir):
+            with open(os.path.join(git_dir, "HEAD")) as f:
+                heads.append(f.read())
+        refs = self.git(f"--git-dir={self.pushing}/.git", "for-each-ref", "--format=%(refname) %(objectname)")
+        index = os.path.join(self.git_dir, "index")
+        with open(index, "rb") as f:
+            return {"config": config, "HEADs": heads, "refs": refs, "index": f.read()}
+
+    def make(self, *args, **settings):
+        """`make` as the hook runs it, with any other of git's settings."""
+        hook = dict(self.env, GIT_DIR=self.git_dir, **settings)
+        return subprocess.run(["make", "--no-print-directory", "-C", os.path.dirname(TOOLS), *args],
+                              capture_output=True, text=True, env=hook)
+
+    def test_a_gate_self_test_leaves_the_pushing_repository_as_it_was(self):
+        before = self.holds()
+        done = self.make("ci-tier-check")
+        self.assertEqual(self.holds(), before, "the self-test wrote to the repository that is pushing")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+
+    def test_no_recipe_is_given_the_hooks_git_settings(self):
+        probe = os.path.join(self.root, "probe.mk")
+        with open(probe, "w") as f:
+            f.write("probe:\n\t@env\n\t@$(MAKE) -f Makefile -f $(PROBE) probed\nprobed:\n\t@env\n")
+        others = {"GIT_WORK_TREE": self.tree, "GIT_INDEX_FILE": os.path.join(self.git_dir, "index")}
+        done = self.make("-f", "Makefile", "-f", probe, f"PROBE={probe}", "probe", **others)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        given = [line for line in done.stdout.splitlines() if line.split("=", 1)[0] in ("GIT_DIR", *others)]
+        self.assertEqual(given, [], "a recipe, or a make it runs, is given these")
+
+
 if __name__ == "__main__":
     unittest.main()

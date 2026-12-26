@@ -48,9 +48,52 @@ type Assigned = std::sync::RwLock<View>;
 struct View {
     by_partition: std::collections::HashMap<String, u32>,
     ranges: std::collections::HashMap<String, std::collections::BTreeSet<String>>,
+    /// The token each partition was last read under, where one was read.
+    tokens: std::collections::HashMap<String, crate::token::Token>,
+    /// The database the ownership record named for each partition when last
+    /// read, where it named one.
+    databases: std::collections::HashMap<String, u32>,
     /// How many times each lake dataset's ranges (or the dataset itself)
     /// changed group in this view: what a cache of its rows is kept by.
     changed: std::collections::HashMap<String, u64>,
+}
+
+impl View {
+    /// `partition`'s writer group as just read. Named for another group than
+    /// before, the database held for it is let go: where that group's take
+    /// or move put it is not known until the record is read again.
+    fn assign(&mut self, partition: &str, group: Option<u32>) {
+        match group {
+            Some(group) => {
+                // Its first naming too (none before): it was its
+                // rendezvous owner's by no name, and a move named it.
+                if self.by_partition.insert(partition.to_string(), group) != Some(group) {
+                    self.databases.remove(partition);
+                    let dataset = dataset_of_range(partition).unwrap_or(partition).to_string();
+                    *self.changed.entry(dataset).or_default() += 1;
+                }
+                if let Some(dataset) = dataset_of_range(partition) {
+                    if !self
+                        .ranges
+                        .get(dataset)
+                        .is_some_and(|ranges| ranges.contains(partition))
+                    {
+                        self.ranges
+                            .entry(dataset.to_string())
+                            .or_default()
+                            .insert(partition.to_string());
+                    }
+                }
+            }
+            None => {
+                if self.by_partition.remove(partition).is_some() {
+                    self.databases.remove(partition);
+                    let dataset = dataset_of_range(partition).unwrap_or(partition).to_string();
+                    *self.changed.entry(dataset).or_default() += 1;
+                }
+            }
+        }
+    }
 }
 
 /// The dataset a lake range's ID names (`<dataset>/<lo>-<hi>`); none for any
@@ -184,6 +227,40 @@ impl Groups {
         (group < self.count).then_some(group)
     }
 
+    /// `partition` counted as changed though its writer group reads the
+    /// same: the record names it under another token than at the last look,
+    /// so it left and came back between the two, and what is held of it is
+    /// from before (M2 section 5, rule 5).
+    pub fn reassigned(&self, partition: &str) {
+        let Some(assigned) = self.assigned else {
+            return;
+        };
+        let dataset = dataset_of_range(partition).unwrap_or(partition).to_string();
+        let mut assigned = assigned.write().expect("assignments poisoned");
+        *assigned.changed.entry(dataset).or_default() += 1;
+    }
+
+    /// The token `partition` was last read under: what a read is routed by
+    /// (M2 section 5, rule 2). None where this member has read none.
+    pub fn token(&self, partition: &str) -> Option<crate::token::Token> {
+        let assigned = self.assigned?.read().expect("assignments poisoned");
+        assigned.tokens.get(partition).copied()
+    }
+
+    /// `partition`'s token as just read, or none: held until the next look,
+    /// a writer group assigned meanwhile included, so a read routed by what
+    /// is held from before finds another at the head and reads again.
+    pub fn hold_token(&self, partition: &str, token: Option<crate::token::Token>) {
+        let Some(assigned) = self.assigned else {
+            return;
+        };
+        let mut assigned = assigned.write().expect("assignments poisoned");
+        match token {
+            Some(token) => assigned.tokens.insert(partition.to_string(), token),
+            None => assigned.tokens.remove(partition),
+        };
+    }
+
     /// `partition`'s `writer_group` as just read: `group`, or none (the
     /// rendezvous owner). What a member does at start, on its sweep, and on
     /// every write handed back to it by the group the column names.
@@ -192,35 +269,29 @@ impl Groups {
             return;
         };
         let mut assigned = assigned.write().expect("assignments poisoned");
-        match group {
-            Some(group) => {
-                // Its first naming too (none before): it was its
-                // rendezvous owner's by no name, and a move named it.
-                if assigned.by_partition.insert(partition.to_string(), group) != Some(group) {
-                    let dataset = dataset_of_range(partition).unwrap_or(partition).to_string();
-                    *assigned.changed.entry(dataset).or_default() += 1;
-                }
-                if let Some(dataset) = dataset_of_range(partition) {
-                    if !assigned
-                        .ranges
-                        .get(dataset)
-                        .is_some_and(|ranges| ranges.contains(partition))
-                    {
-                        assigned
-                            .ranges
-                            .entry(dataset.to_string())
-                            .or_default()
-                            .insert(partition.to_string());
-                    }
-                }
-            }
-            None => {
-                if assigned.by_partition.remove(partition).is_some() {
-                    let dataset = dataset_of_range(partition).unwrap_or(partition).to_string();
-                    *assigned.changed.entry(dataset).or_default() += 1;
-                }
-            }
-        }
+        assigned.assign(partition, group);
+    }
+
+    /// `partition`'s writer group and database as the ownership record names
+    /// them, read together and held together until the next look.
+    pub fn place(&self, partition: &str, group: u32, database: Option<u32>) {
+        let Some(assigned) = self.assigned else {
+            return;
+        };
+        let mut assigned = assigned.write().expect("assignments poisoned");
+        assigned.assign(partition, Some(group));
+        match database {
+            Some(database) => assigned.databases.insert(partition.to_string(), database),
+            None => assigned.databases.remove(partition),
+        };
+    }
+
+    /// The database the ownership record named for `partition` when last
+    /// read (M2 2.2, "per-item database"). None where it named none, holds
+    /// no row of it, or its writer group was found to be another since.
+    pub fn database(&self, partition: &str) -> Option<u32> {
+        let assigned = self.assigned?.read().expect("assignments poisoned");
+        assigned.databases.get(partition).copied()
     }
 
     /// How many times lake dataset `dataset`'s ranges changed group in
@@ -432,5 +503,21 @@ mod tests {
         // A range let go of is its dataset's group's again.
         one.assign("a:b/0000-7fff", None);
         assert_eq!(one.ranges_of("a:b")[0].1, owner("a:b", 2));
+    }
+
+    #[test]
+    fn a_partitions_database_is_held_until_its_group_changes() {
+        let one = Groups::new(0, 2).unwrap();
+        assert_eq!(one.database("P2"), None);
+        one.place("P2", 1, Some(2));
+        assert_eq!((one.owner("P2"), one.database("P2")), (1, Some(2)));
+        one.assign("P2", Some(1));
+        assert_eq!(one.database("P2"), Some(2), "the same group read again");
+        one.assign("P2", Some(0));
+        assert_eq!(one.database("P2"), None, "another group's: not known");
+        one.place("P2", 0, None);
+        assert_eq!((one.owner("P2"), one.database("P2")), (0, None));
+        Groups::one().place("P2", 0, Some(1));
+        assert_eq!(Groups::one().database("P2"), None);
     }
 }

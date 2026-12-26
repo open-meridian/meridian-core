@@ -22,14 +22,8 @@ fn a_write_while_the_seat_is_re_taken_waits_and_commits_under_the_re_take() {
     use meridian_changes::token::Token;
     let (url, store) = store_at("own_window");
     store.adopt().unwrap();
-    assert_eq!(store.follow_timeline().unwrap(), Timeline::First);
-    client(&url)
-        .execute(
-            "UPDATE config_change_head SET database_identity = 'another/00000001'
-              WHERE partition = 'control'",
-            &[],
-        )
-        .unwrap();
+    assert_eq!(store.follow_timeline().unwrap(), Timeline::Same);
+    store.known_by("another/00000001");
     let (entered, in_retake) = std::sync::mpsc::channel::<()>();
     let (release, released) = std::sync::mpsc::channel::<()>();
     let (entered, released) = (
@@ -44,7 +38,8 @@ fn a_write_while_the_seat_is_re_taken_waits_and_commits_under_the_re_take() {
             Ok(Token {
                 generation: 1,
                 epoch: 88,
-            })
+            }
+            .into())
         }),
     );
     store.timeline_watch().opened("another/00000002");
@@ -138,7 +133,11 @@ fn an_equal_token_from_another_writer_is_refused_as_fenced() {
         41,
         "its own, again: raised already"
     );
-    let refused = store
+    // Another process's store holds nothing of it: the database compares.
+    let other = PostgresStore::connect(&url, 1).unwrap();
+    assert_eq!(other.take_over(&by("writer-a")).unwrap(), 41);
+    let refused = PostgresStore::connect(&url, 1)
+        .unwrap()
         .take_over(&by("writer-b"))
         .expect_err("another writer's token at the epoch held");
     assert!(
@@ -237,7 +236,7 @@ fn account(id: &str) -> AccountRecord {
 }
 
 /// A takeover handed the record's answer `(generation, epoch)` for `member`.
-fn handed(member: &str, token: (i32, i64)) -> meridian_changes::TookOver {
+pub(super) fn handed(member: &str, token: (i32, i64)) -> meridian_changes::TookOver {
     meridian_changes::TookOver {
         member: member.to_string(),
         token: Some(meridian_changes::token::Token {
@@ -424,7 +423,8 @@ fn a_re_take_of_a_seat_the_generations_raise_emptied_takes_it_afresh() {
         meridian_changes::timeline::DATABASE_TIMELINE,
         taken.epoch,
     )
-    .expect("a seat nobody holds is taken afresh");
+    .expect("a seat nobody holds is taken afresh")
+    .token;
     assert_eq!(again.generation, taken.generation + 1);
     assert!(again.epoch > taken.epoch, "{again:?} after {taken:?}");
     assert_eq!(
@@ -499,7 +499,8 @@ fn a_member_deposed_before_the_raise_does_not_retake_the_cleared_seat() {
         meridian_changes::timeline::DATABASE_TIMELINE,
         b.epoch,
     )
-    .expect("its last holder re-takes it");
+    .expect("its last holder re-takes it")
+    .token;
     assert_eq!(again.generation, b.generation + 1);
 }
 
@@ -624,6 +625,33 @@ fn a_taker_that_read_a_dead_holders_seat_wins_across_a_seed_given_a_greater_epoc
     );
     let now = seat_now(&mut client, "lake", 1);
     assert_eq!((now.0.as_deref(), now.1), (Some("lake-b_2"), taken));
+}
+
+/// M2 2.5 (DL 2026-12-23, F2): a seat no take has ever set follows its
+/// store's heads, raised by every seed given a greater epoch; one a take
+/// set, cleared by a raise of the generation since, keeps its epoch.
+#[test]
+fn a_seat_only_ever_seeded_is_raised_again_and_one_a_take_set_never_is() {
+    let (url, _store) = store_at("own_seed_cleared");
+    let mut client = client(&url);
+    for given in [3, 9] {
+        assert_eq!(seed(&mut client, "lake", 2, 0, given), Ok(given));
+    }
+    assert_eq!(seed(&mut client, "lake", 2, 1, 3), Ok(3));
+    let (_, taken) = take(&mut client, "lake", 1, 2, (None, 3), "lake-a_1").unwrap();
+    raise(&mut client, "control-timeline", None, 2).unwrap();
+    assert_eq!(
+        seed(&mut client, "lake", 2, 1, taken + 4),
+        Ok(taken),
+        "the epoch its last holder took it at"
+    );
+    let now = seat_now(&mut client, "lake", 1);
+    assert_eq!((now.0, now.1), (None, taken));
+    assert_eq!(
+        seed(&mut client, "lake", 2, 0, taken + 4),
+        Ok(taken + 4),
+        "never taken: raised"
+    );
 }
 
 /// The seed reads the sequence and sets it: no take mints between the two,
@@ -956,7 +984,7 @@ fn a_lost_re_take_that_did_not_land_is_an_attempt_that_got_nothing_through() {
     assert!(matches!(lost, NotTaken::Failed(_)), "{lost:?}");
     let again = take_again(&open, &bor_seat(), "bor-a_1", "a new timeline", held.epoch)
         .expect("the next attempt takes the seat again");
-    assert!(again.epoch > held.epoch, "{again:?} after {held:?}");
+    assert!(again.token.epoch > held.epoch, "{again:?} after {held:?}");
 }
 
 /// And unchanged: a lost take whose read-back finds another member took

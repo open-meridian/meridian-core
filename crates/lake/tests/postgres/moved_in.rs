@@ -1,7 +1,6 @@
 //! Rows PR 1, review R3: a range moved into a writer group through the
 //! ownership record, as its target writer learns it and as its open
-//! leaves it (M2 2.3, 3.3, 4.2 step 5; DL 2026-12-20, ruling A); and a
-//! split's child, which the record places nowhere and no move takes.
+//! leaves it (M2 2.3, 3.3, 4.2 step 5; DL 2026-12-20, ruling A).
 
 use super::moves::{mover_of, now, opener, range_row, record_of};
 use super::seats::token;
@@ -15,7 +14,7 @@ use meridian_lake::store::StoreError;
 
 /// One lake database and two writer groups, each its own store, adopted
 /// there: the database and group 0's and group 1's stores.
-fn two_groups(tag: &str) -> (Scratch, Arc<PostgresStore>, Arc<PostgresStore>) {
+pub(super) fn two_groups(tag: &str) -> (Scratch, Arc<PostgresStore>, Arc<PostgresStore>) {
     let (url, migrated) = isolated(tag);
     drop(migrated);
     let member = |group: u32| {
@@ -33,7 +32,7 @@ fn two_groups(tag: &str) -> (Scratch, Arc<PostgresStore>, Arc<PostgresStore>) {
 
 /// A dataset whose rendezvous owner over two groups is `group`, written
 /// once by `writer`.
-fn written_by(writer: &PostgresStore, group: u32, tag: &str) -> String {
+pub(super) fn written_by(writer: &PostgresStore, group: u32, tag: &str) -> String {
     let dataset = (0..)
         .map(|n| unique(&format!("coinbase-1:{tag}{n}")))
         .find(|dataset| meridian_changes::groups::owner(dataset, 2) == group)
@@ -97,7 +96,11 @@ fn seated_through(
 }
 
 /// Group 0's mover over `zero`'s database, through `record` under `seat`.
-fn mover(zero: &Arc<PostgresStore>, record: &Scratch, seat: Arc<assignment::Seated>) -> Mover {
+pub(super) fn mover(
+    zero: &Arc<PostgresStore>,
+    record: &Scratch,
+    seat: Arc<assignment::Seated>,
+) -> Mover {
     Mover::new(
         vec![Arc::clone(zero)],
         zero.groups(),
@@ -210,6 +213,51 @@ fn a_range_moved_into_a_group_written_while_the_record_does_not_answer_is_refuse
     );
 }
 
+/// B2 part 2b, F8 (M2 4.2: the source owns the item until its let-go, "under
+/// A's unchanged token"; 2.3): a range moved into group 1, its writer not
+/// having learnt its token, and a move away from group 1 intended since and
+/// not let go. It is group 1's still: its writer learns the token from the
+/// row, moving, and writes it. Before, a moving row taught nothing, the
+/// head stood above the seat's token, and a sound writer was refused as
+/// fenced and told to step down.
+#[test]
+fn a_range_moved_in_and_intended_away_is_written_by_its_source_until_its_let_go_never_fenced() {
+    use meridian_changes::moves::points;
+    let (url, zero, one) = two_groups("lake-learn-moving");
+    let dataset = written_by(&zero, 0, "learnmoving");
+    zero.pin_owners().unwrap();
+    let record = record_of("lake_learn_moving_record", &dataset, 2, (0, 0));
+    seated(&one, &record, 1, "lake-1");
+    let mover = mover(&zero, &record, mover_of(&record));
+    let ended = mover
+        .run(&dataset, 1, &Asked::default())
+        .expect("the move ran");
+    assert!(matches!(ended, Ended::Moved(_)), "{ended:?}");
+    points::arm(
+        "lake.move.intended",
+        &dataset,
+        Arc::new(|_: &str| -> Result<(), String> { Err("the mover stopped here".into()) }),
+    );
+    let away = mover.run(&dataset, 0, &Asked::default());
+    points::disarm("lake.move.intended", &dataset);
+    assert!(away.is_err(), "stopped once intended: {away:?}");
+    let row = now(&record, &dataset);
+    assert_eq!((row.writer_group, row.moving_to), (1, Some((0, 0))));
+    one.read_owners().unwrap();
+    one.record(&dataset, vec![trade(&dataset, "w1", "BTC-USD", 20)], 2_000)
+        .expect("written by the source's writer until its let-go");
+    assert!(
+        !meridian_changes::fenced_seen(),
+        "the source's writer was told a newer writer holds the range"
+    );
+    let (group, epoch, generation, state) = range_row(&url, &dataset);
+    assert_eq!(
+        (group, epoch as u64, generation as u32, state.as_str()),
+        (1, row.token.epoch, row.token.generation, "open"),
+        "under its unchanged token"
+    );
+}
+
 /// R3 F1, the move home to group 0: a range of group 1's moved into group
 /// 0 through the record by group 0's mover is written by group 0's writer,
 /// the mover's own process, under the record's token -- learnt where its
@@ -222,6 +270,7 @@ fn a_range_moved_home_to_group_0_is_written_by_its_writer_under_the_records_toke
     let dataset = written_by(&one, 1, "learnhome");
     zero.pin_owners().unwrap();
     let record = record_of("lake_learn_home_record", &dataset, 2, (1, 0));
+    seated(&one, &record, 1, "lake-1");
     let seat = seated(&zero, &record, 0, "lake-0");
     let ended = mover(&zero, &record, seat)
         .run(&dataset, 0, &Asked::default())
@@ -282,7 +331,7 @@ fn an_open_under_a_token_done_already_answers_done_and_never_takes_the_head_back
     };
     assert_eq!(
         writer
-            .open_under(&writer, &dataset, closing, 0, None, Some(at))
+            .open_under(&writer, &dataset, closing, 0, None, Some(at), None)
             .expect("opened"),
         41
     );
@@ -297,7 +346,7 @@ fn an_open_under_a_token_done_already_answers_done_and_never_takes_the_head_back
     assert!(written > closing, "{written} {closing}");
     assert_eq!(
         writer
-            .open_under(&writer, &dataset, closing, 0, None, Some(at))
+            .open_under(&writer, &dataset, closing, 0, None, Some(at), None)
             .expect("the same open again answers done"),
         41
     );
@@ -309,109 +358,78 @@ fn an_open_under_a_token_done_already_answers_done_and_never_takes_the_head_back
     );
 }
 
-/// How many rows the record's changes, `child`'s item in it and the lake's
-/// control log hold: what an act that writes nothing leaves as they were.
-fn written_down(record: &Scratch, url: &Scratch, child: &str) -> (i64, i64, i64) {
-    let one = |url: &Scratch, sql: &str, given: &[&(dyn postgres::types::ToSql + Sync)]| -> i64 {
-        postgres::Client::connect(url, postgres::NoTls)
-            .unwrap()
-            .query_one(sql, given)
-            .unwrap()
-            .get(0)
-    };
-    (
-        one(record, "SELECT count(*) FROM ownership_change", &[]),
-        one(
-            record,
-            "SELECT count(*) FROM ownership_assignment WHERE store = 'lake' AND item = $1",
-            &[&child],
-        ),
-        one(url, "SELECT count(*) FROM lake_control_change", &[]),
-    )
-}
-
-/// A split writes its children in the lake alone, so the ownership record
-/// holds no row of either, and a child's move is refused by name, nothing
-/// written: not in the record, not in the lake's control log, not on the
-/// child's row. The child is served on by its parent's group. Rows PR 1b
-/// has the split write the children's rows and inverts this test: the
-/// same move is then made.
+/// Review rows PR 1b, the split of a range moved in (M2 2.3; section 6.1, a
+/// split's children stay with their parent's group): a range moved into
+/// group 1 through the record and split by its writer is written by that
+/// writer, each child under its parent's token, and nothing says a newer
+/// writer holds one, by another of its processes' stores too, which learns
+/// a child from the record. Before, each child's head was made at the switch's token, above the
+/// seat's the writer held for it: its first write was refused as fenced,
+/// and the writer's member told to step down.
 #[test]
-fn a_splits_child_holds_no_row_in_the_record_and_its_move_is_refused_by_name_and_it_is_served_on() {
-    let (url, zero, _one) = two_groups("lake-split-child");
-    let dataset = written_by(&zero, 0, "splitchild");
+fn a_range_moved_into_a_group_and_split_is_written_by_its_writer_never_fenced() {
+    let (url, zero, one) = two_groups("lake-learn-split");
+    let dataset = written_by(&zero, 0, "learnsplit");
     zero.pin_owners().unwrap();
-    let record = record_of("lake_split_child_record", &dataset, 2, (0, 0));
-    let seat = seated(&zero, &record, 0, "lake-0");
-    let split = zero
-        .split_partition(&dataset, "admin-1", "two halves", 1_100)
-        .expect("split");
-    zero.read_owners().unwrap();
-    let mover = mover(&zero, &record, seat);
-    let subjects = halves_of("splitchild");
-    for (child, subject) in split.children.iter().zip([subjects.0, subjects.1]) {
-        zero.record(
-            &dataset,
-            vec![trade(&dataset, &format!("{subject}-0"), &subject, 20)],
-            2_000,
-        )
-        .expect("the child is written after the split");
-        let before = (
-            written_down(&record, &url, child),
-            range_row(&url, child),
-            zero.range_tip(child).unwrap().expect("the child's row"),
-        );
-        assert_eq!(before.0 .1, 0, "the record holds no row of {child}");
-        let refused = mover
-            .run(child, 1, &Asked::default())
-            .expect_err("a child the record does not place is not moved")
-            .to_string();
-        assert!(
-            refused.contains(&format!(
-                "the ownership record holds no row for {child}: a move is made only of a range \
-                 the record places"
-            )),
-            "{refused}"
-        );
-        let after = (
-            written_down(&record, &url, child),
-            range_row(&url, child),
-            zero.range_tip(child).unwrap().expect("the child's row"),
-        );
-        assert_eq!(after, before, "nothing written of {child}'s move");
-        zero.record(
-            &dataset,
-            vec![trade(&dataset, &format!("{subject}-1"), &subject, 30)],
-            3_000,
-        )
-        .expect("the child is written on after the refusal");
-        assert_eq!(
-            zero.range_tip(child)
-                .unwrap()
-                .expect("the child's row")
-                .head,
-            before.2.head + 1,
-            "{child} took the write"
-        );
-        let read = zero
-            .read(&Query {
-                datasets: vec![dataset.clone()],
-                data_type: DataType::Trade,
-                subjects: vec![subject],
-                kinds: vec![],
-                interval_ns: 0,
-                when: When::Latest { at_ns: 0 },
-                as_of_ns: 0,
-                published_as_of_ns: 0,
-                latest_only: false,
-            })
-            .unwrap();
-        assert_eq!(read.len(), 2, "{child}'s rows are read: {read:?}");
-    }
-    assert!(
-        !meridian_changes::fenced_seen(),
-        "the writer was told a newer writer holds a child"
+    let record = record_of("lake_learn_split_record", &dataset, 2, (0, 0));
+    let seat = seated(&one, &record, 1, "lake-1");
+    // The same writer's, over the same database: it does not split, and
+    // learns a child from the record alone.
+    let beside = Arc::new(
+        PostgresStore::connect(&url, 4)
+            .unwrap()
+            .with_groups(Groups::new(1, 2).unwrap()),
     );
+    beside.adopt().unwrap();
+    Store::take_over(
+        &*beside,
+        &meridian_changes::TookOver {
+            member: "lake-1".into(),
+            token: seat().map(|by| by.seat),
+            ..meridian_changes::TookOver::unnamed("a test's takeover")
+        },
+    )
+    .unwrap();
+    beside.places_through_record(opener(&record), seat);
+    let ended = mover(&zero, &record, mover_of(&record))
+        .run(&dataset, 1, &Asked::default())
+        .expect("the move ran");
+    assert!(matches!(ended, Ended::Moved(_)), "{ended:?}");
+    let row = now(&record, &dataset);
+    one.read_owners().unwrap();
+    let split = one
+        .split_partition(&dataset, "tests", "a range moved in", 1_500)
+        .expect("group 1's writer splits the range moved into its group");
+    // A subject of each child's, with no address: the lake places it.
+    let subject = |child: &str| {
+        let (_, lo, hi) = meridian_lake::range::parse(child);
+        (0..)
+            .map(|n| format!("SUBJECT-{n}"))
+            .find(|subject| (lo..=hi).contains(&meridian_lake::range::hash(subject)))
+            .unwrap()
+    };
+    let children = split.children.iter().zip([&one, &beside]);
+    for (at, (child, writer)) in children.enumerate() {
+        let at = at as i64;
+        writer.read_owners().unwrap();
+        writer
+            .record(
+                &dataset,
+                vec![trade(&dataset, &format!("s{at}"), &subject(child), 20 + at)],
+                2_000 + at,
+            )
+            .unwrap_or_else(|refused| panic!("{child} is written by its writer: {refused:?}"));
+        assert!(
+            !meridian_changes::fenced_seen(),
+            "group 1's writer was told a newer writer holds {child}"
+        );
+        let (group, epoch, generation, state) = range_row(&url, child);
+        assert_eq!(
+            (group, epoch as u64, generation as u32, state.as_str()),
+            (1, row.token.epoch, row.token.generation, "open"),
+            "{child} is written under its parent's token"
+        );
+    }
 }
 
 /// The epoch of each of `dataset`'s changes, kept and served, in sequence
@@ -649,14 +667,16 @@ fn an_unnamed_range_is_named_by_the_records_row_never_by_its_members_count() {
     let dataset = written_by(&one, 1, "pinrecord");
     assert_eq!(named_rows(&url, &dataset), (1, vec![]), "written unnamed");
     let record = record_of("lake_pin_record", &dataset, 2, (0, 0));
-    let seat = seated(&zero, &record, 0, "lake-0");
-    seated(&one, &record, 1, "lake-1");
+    // Named before the take, which then raises it, as at a writer's start.
+    zero.places_through_record(opener(&record), Arc::new(|| None));
     let pinned = zero.pin_owners();
     assert_eq!(
         (pinned.as_ref().ok(), named_rows(&url, &dataset)),
         (Some(&1), (0, vec![0])),
         "named group 0, the record's, not its rendezvous owner at two groups, group 1: {pinned:?}"
     );
+    let seat = seated(&zero, &record, 0, "lake-0");
+    seated(&one, &record, 1, "lake-1");
     one.read_owners().unwrap();
     let by_one = one
         .record(&dataset, vec![trade(&dataset, "w1", "BTC-USD", 20)], 2_000)
@@ -691,6 +711,40 @@ fn an_unnamed_range_is_named_by_the_records_row_never_by_its_members_count() {
     one.read_owners().unwrap();
     one.record(&dataset, vec![trade(&dataset, "w2", "BTC-USD", 30)], 3_000)
         .expect("written by group 1, the record's group for it now");
+}
+
+/// A range the record gives group 1, its rendezvous owner group 0, named by
+/// group 0 only after group 1 took its seat: no take raised it under a name
+/// it did not have, so its move waits, refused to be asked again, until
+/// group 1's next take (M2 4.2 step 2), which the refusal names.
+#[test]
+fn a_range_named_after_its_groups_take_is_moved_after_the_next_take() {
+    let (url, zero, one) = two_groups("lake-pin-after");
+    let dataset = written_by(&zero, 0, "pinafter");
+    let record = record_of("lake_pin_after", &dataset, 2, (1, 0));
+    seated(&one, &record, 1, "lake-1");
+    let seat = seated(&zero, &record, 0, "lake-0");
+    assert_eq!(zero.pin_owners().unwrap(), 1);
+    assert_eq!(named_rows(&url, &dataset), (0, vec![1]), "the record's");
+    let mover = mover(&zero, &record, seat);
+    for _ in 0..2 {
+        let swept = mover.sweep();
+        assert!(swept.is_empty(), "{swept:?}");
+        let row = now(&record, &dataset);
+        assert_eq!((row.writer_group, row.moving_to), (1, None), "undone");
+        assert_eq!(range_row(&url, &dataset).3, "open");
+    }
+    assert!(mover.begin(&dataset));
+    let refused = format!("{:?}", mover.run(&dataset, 0, &Asked::default()));
+    assert!(
+        refused.contains("writer group 1's seat")
+            && refused.contains("takes its seat again, at a restart or a failover"),
+        "{refused}"
+    );
+    seated(&one, &record, 1, "lake-1-next");
+    let swept = mover.sweep();
+    assert!(matches!(&swept[..], [Ended::Moved(_)]), "{swept:?}");
+    assert_eq!(now(&record, &dataset).writer_group, 0);
 }
 
 /// CTO 2026-12-22, change 1: a split's child, which the record holds no
@@ -905,7 +959,7 @@ fn a_move_between_databases_to_the_group_the_record_names_already_is_refused_abo
         .expect("a row")
         .head;
     a.zeros[1]
-        .point_moved_in(&a.zeros[0], &partition, head, 1)
+        .point_moved_in(&a.zeros[0], &partition, head, 1, None)
         .unwrap();
     let held = Token {
         generation: named.token.generation,
@@ -940,4 +994,46 @@ fn a_move_between_databases_to_the_group_the_record_names_already_is_refused_abo
             2_000,
         )
         .expect("group 0 writes on in database 0");
+}
+
+/// The same with no row of the range in database 1, and the source's own
+/// row above the record's token (raised here by hand; row 23 of rows PR
+/// 1b's list): the move is refused by name before the source lets go. Before,
+/// only the target's row was read, and there was none: the source was let
+/// go and the range opened in database 1 under the record's token, below the
+/// one its rows were written at.
+#[test]
+fn a_move_between_databases_to_the_group_the_record_names_already_is_refused_from_above_its_token()
+{
+    let a = across("lake-named-from", false);
+    let partition = a.dataset.clone();
+    let record = record_of("lake_named_from_record", &partition, 2, (1, 1));
+    let mover = a.mover().through_record(opener(&record), mover_of(&record));
+    let named = now(&record, &partition);
+    let held = Token {
+        generation: named.token.generation,
+        epoch: named.token.epoch + 5,
+    };
+    postgres::Client::connect(&a.urls[0], postgres::NoTls)
+        .unwrap()
+        .execute(
+            "UPDATE lake_partition SET generation = $2, epoch = $3 WHERE dataset = $1",
+            &[&partition, &(held.generation as i32), &(held.epoch as i64)],
+        )
+        .unwrap();
+    let source = range_row(&a.urls[0], &partition);
+    let ended = mover.run(&partition, 1, &Asked::default());
+    assert_eq!(
+        (range_row(&a.urls[0], &partition), now(&record, &partition)),
+        (source, named.clone()),
+        "nothing is let go, and the record is as it was: {ended:?}"
+    );
+    assert!(
+        refused_by_name(&ended, &partition, (1, 0), (named.token, held)),
+        "refused by name, never as fenced: {ended:?}"
+    );
+    assert!(
+        a.zeros[1].range_tip(&partition).unwrap().is_none(),
+        "no row is made in database 1"
+    );
 }

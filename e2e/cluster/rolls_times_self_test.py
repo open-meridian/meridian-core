@@ -636,6 +636,153 @@ def moves_withins_comment_gives_the_longest_spell_seen(holds):
           "MOVES_WITHIN is 7, and its comment gives the longest refused spell seen as 8.41 s")
 
 
+def a_read_that_gives_nothing_replaces_no_words_kept_of_a_restart_count(holds):
+    """PR CI 51838813698, the ha upgrade's second upgrade: 79f68, the
+    conductor's published copy, stood at the first look with 3 restarts, its
+    container ended at 20:25:52 on the schema, and the watch read those
+    words at count 3 from that look on. The kubelet started its next
+    container at 20:26:34.2 and found it ended at 20:26:38.8. The look of
+    +31 s (about 20:26:33) listed the pod at count 3 and read it later in
+    that look; the look of +37 s saw count 4, exit 1, and the kubelet no
+    longer had the ended container's words (062ce729). The newest read at
+    count 3 replaced the words kept there, and the correct run was red.
+    That this read gave nothing, the next container's before it said a word,
+    is inferred: the run printed none of what the watch kept. No read
+    replaces a line kept since (ended_ahead.py): the ended container's words
+    are those within its own times, 20:25:52 here, and a line read within
+    them that says something else last is still a fault that gives it."""
+    who = "conductor-old-79f68"
+    schema = ("2026-12-25T20:25:52.456363Z ERROR meridian_conductor: the configuration store's database is at schema "
+              f"version 49, which is {rolls.SCHEMA_AHEAD} (47). Run the release that migrated it, or restore a database at 47.")
+    gone = rolls.UNRETRIEVABLE + " for containerd://062ce729ad5202e93fcf80100fca7e3ea4376de4f43f1f9ef8e603f3b6bfd740"
+
+    def judged(later, sooner=(schema,)):
+        """The run's looks, by their seconds; `later` what the read of +31 s
+        gave, `sooner` what each read before it gave."""
+        now = {"at": 0}
+
+        def kubectl(args, **_):
+            if "pods" in args:
+                return SimpleNamespace(returncode=0, stdout=json.dumps({"items": [
+                    pod(who, THEIRS, ready=False, restarts=4 if now["at"] >= 37 else 3, ended=1,
+                        ran=("2026-12-25T20:25:52Z", "2026-12-25T20:25:52Z"))]}))
+            if "leases" in args:
+                return SimpleNamespace(returncode=0, stdout=json.dumps({"items": []}))
+            said = [gone] if "--previous" in args else later if now["at"] == 31 else sooner
+            return SimpleNamespace(returncode=0, stdout="\n".join(said))
+        watch = rolls.Watch("ns", "fo", run=kubectl, clock=lambda: 100.0 + now["at"])
+        for at in (0, 6, 12, 17, 25, 28, 31, 37):
+            now["at"] = at
+            watch.look()
+        return rolls.restarts_as_ruled(watch.stop(), ("conductor",), OURS, FULL, ahead=["conductor"])
+    faults, allowed = judged(later=())
+    holds(faults == [] and len(allowed) == 1 and "0 by its last words, 1 by words the watch read" in allowed[0], True,
+          f"the run's restart, the words kept at count 3 read again as nothing before it was seen: allowed ({faults} {allowed})")
+    faults, allowed = judged(later=("2026-12-25T20:25:52.9Z WARN meridian_conductor: the database did not answer",))
+    holds(len(faults) == 1 and allowed == [] and "the latest the watch read of this container within its times, "
+          "2026-12-25T20:25:52Z to 1 s past the end of 2026-12-25T20:25:52Z, is \"2026-12-25T20:25:52.9Z WARN meridian_conductor: "
+          "the database did not answer\"" in faults[0], True,
+          f"planted: a later read's line within the ended container's times saying something else is a fault that gives "
+          f"it ({faults} {allowed})")
+    faults, allowed = judged(later=(), sooner=())
+    holds(len(faults) == 1 and allowed == [] and "the watch read no line of this container within its times, "
+          "2026-12-25T20:25:52Z to 1 s past the end of 2026-12-25T20:25:52Z" in faults[0], True,
+          f"planted: no read giving a word is a fault that says so ({faults} {allowed})")
+
+
+def an_ended_containers_words_are_its_own_by_the_kubelets_times(holds):
+    """PR CI 51854459808, the ha upgrade's second upgrade: 7lqjc, the
+    conductor's published copy, stood at the first look (22:30:18.9) with 3
+    restarts, its container bdb7f019 having run 22:30:09.4 to 09.6 and ended
+    on the schema. The kubelet started the next at 22:30:54.4 and found it
+    ended by 22:30:57.7. The look of +36 s listed the pod at count 3 and
+    read it later in that look: the next container's first line, 54.528,
+    which was filed under count 3 in place of bdb7's words. The look of
+    +41 s saw count 4, exit 1, and the kubelet no longer had bdb7's words:
+    a fault of a correct run. Whose words they are is shown by the
+    kubelet's times, not by the count (the decisions log, 2026-12-25): of
+    every line the watch read of the pod, those from the ended container's
+    `startedAt` to a second past its `finishedAt`'s, as the pod's status
+    gave them at the look that saw the restart, whatever a later look's
+    says. That status still named bdb7 is inferred from the kubelet's
+    answer, which names it; what the next container said last was not read
+    by anyone."""
+    who, bdb7, next_ = "conductor-old-7lqjc", ("2026-12-25T22:30:09Z", "2026-12-25T22:30:09Z"), ("2026-12-25T22:30:54Z", "2026-12-25T22:30:57Z")
+    ahead = (f"ERROR meridian_conductor: the configuration store's database is at schema version 49, which is {rolls.SCHEMA_AHEAD} "
+             "(47). Run the release that migrated it, or restore a database at 47.")
+    schema = f"2026-12-25T22:30:09.61308408Z 2026-12-25T22:30:09.612958Z {ahead}"
+    waiting = ("2026-12-25T22:30:54.528601Z 2026-12-25T22:30:54.528325Z  INFO meridian_member: waiting for the configuration "
+               "store's database: error connecting to server: Connection refused (os error 111) waited_s=0")
+    again = f"2026-12-25T22:30:57.412Z 2026-12-25T22:30:57.411902Z {ahead}"
+    gone = rolls.UNRETRIEVABLE + " for containerd://bdb7f019adcb2fb4939f2aca80784978a64af0366cfd2d4e6343b5337add6d41"
+
+    def judged(ended=bdb7, sooner=(schema,), late=(waiting,), after=(waiting, again), then=None):
+        """The run's looks, by their seconds: `sooner` what each read gave
+        to +31 s, `late` the read of +36 s, `after` those from +41 s, where
+        the pod's status gives `ended` as the times of the container that
+        last ended; and `then`, at one more look, +46 s."""
+        now = {"at": 0}
+
+        def kubectl(args, **_):
+            if "pods" in args:
+                return SimpleNamespace(returncode=0, stdout=json.dumps({"items": [
+                    pod(who, THEIRS, ready=False, restarts=4 if now["at"] >= 41 else 3, ended=1,
+                        ran=then if now["at"] > 41 else ended if now["at"] == 41 else bdb7)]}))
+            if "leases" in args:
+                return SimpleNamespace(returncode=0, stdout=json.dumps({"items": []}))
+            said = [gone] if "--previous" in args else sooner if now["at"] < 36 else late if now["at"] == 36 else after
+            return SimpleNamespace(returncode=0, stdout="\n".join(said))
+        watch = rolls.Watch("ns", "fo", run=kubectl, clock=lambda: 100.0 + now["at"])
+        for at in (0, 5, 10, 15, 20, 27, 31, 36, 41, *([46] if then else [])):
+            now["at"] = at
+            watch.look()
+        return rolls.restarts_as_ruled(watch.stop(), ("conductor",), OURS, FULL, ahead=["conductor"])
+
+    def allowed_by_kept(faults, allowed):
+        return faults == [] and len(allowed) == 1 and "0 by its last words, 1 by words the watch read" in allowed[0]
+
+    def one_fault(faults, allowed, *saying):
+        return len(faults) == 1 and allowed == [] and all(each in faults[0] for each in saying)
+    times = "of this container within its times, 2026-12-25T22:30:54Z to 1 s past the end of 2026-12-25T22:30:57Z"
+    no_times = "the pod's status, at the look that saw the restart, did not give both times of its ended container"
+    holds(allowed_by_kept(*judged()), True,
+          f"the run's restart, the next container's first line read at count 3 before it was seen: allowed ({judged()})")
+    holds(allowed_by_kept(*judged(late=())), True, f"and where that late read gave nothing, as in PR CI 51838813698 ({judged(late=())})")
+    holds(allowed_by_kept(*judged(ended=next_)), True,
+          f"a pod already in back-off at the look, its status naming the newest container, that one's last line read "
+          f"within its times saying the schema: allowed ({judged(ended=next_)})")
+    holds(allowed_by_kept(*judged(after=(waiting,), then=next_)), True,
+          f"a later look whose status names the next container, which said no such thing, changes nothing: the times "
+          f"are those of the look that saw the restart ({judged(after=(waiting,), then=next_)})")
+    holds(allowed_by_kept(*judged(sooner=(gone + schema,))), True,
+          f"the schema's line read glued behind the kubelet's answer for a container it no longer had is taken by its "
+          f"own time ({judged(sooner=(gone + schema,))})")
+    # What must stay a fault, each by itself.
+    got = judged(ended=next_, after=(waiting,))
+    holds(one_fault(*got, f"the latest the watch read {times}, is \"", "waited_s=0\""), True,
+          f"planted: the schema said by an earlier container only, the ended one's last line another, is a fault that "
+          f"gives the two times and that line ({got})")
+    other = "2026-12-25T22:30:09.9Z 2026-12-25T22:30:09.899Z ERROR meridian_conductor: the key could not be read"
+    got = judged(sooner=(schema, other))
+    holds(one_fault(*got, "to 1 s past the end of 2026-12-25T22:30:09Z, is \"", "the key could not be read\""), True,
+          f"planted: the ended container saying something else last is a fault that gives it ({got})")
+    got = judged(ended=next_, late=(), after=())
+    holds(one_fault(*got, f"the watch read no line {times}"), True,
+          f"planted: no line read within the ended container's times is a fault that says so ({got})")
+    got = judged(ended=())
+    holds(one_fault(*got, no_times), True,
+          f"planted: a status with no times of the ended container is a fault that says so ({got})")
+    got = judged(ended=bdb7[:1])
+    holds(one_fault(*got, no_times), True,
+          f"planted: a status with one of the two times only is that fault ({got})")
+    got = judged(sooner=(ahead,))
+    holds(one_fault(*got, "the watch read no line of this container within its times, 2026-12-25T22:30:09Z"), True,
+          f"planted: the schema's line with no time the kubelet gave counts for nothing ({got})")
+    got = judged(sooner=(schema.replace("22:30:09.61308408Z", "22:30:11.00000001Z"),))
+    holds(one_fault(*got, "the watch read no line of this container"), True,
+          f"planted: the schema said two seconds after the one the container finished in is not its words ({got})")
+
+
 def self_test(holds):
     a_pod_is_ready_from_its_ready_conditions_time(holds)
     the_broker_rolled_at_its_servers_latest_ready_transition(holds)
@@ -647,3 +794,5 @@ def self_test(holds):
     a_lease_gives_its_count_and_two_step_downs_in_one_gap_give_the_gap(holds)
     a_held_stores_records_are_read_once_more_after_the_first_look(holds)
     moves_withins_comment_gives_the_longest_spell_seen(holds)
+    a_read_that_gives_nothing_replaces_no_words_kept_of_a_restart_count(holds)
+    an_ended_containers_words_are_its_own_by_the_kubelets_times(holds)

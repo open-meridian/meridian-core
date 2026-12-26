@@ -221,6 +221,9 @@ impl Store for ReaderStore {
         Err(acted())
     }
 
+    /// It takes nothing over, so it holds nothing to forget.
+    fn forget_taken(&self) {}
+
     fn head_epoch(&self) -> Result<u64> {
         self.primary.head_epoch()
     }
@@ -294,6 +297,10 @@ impl Store for ReaderStore {
 
     fn accounts(&self) -> Result<Vec<String>> {
         self.now().accounts()
+    }
+
+    fn accounts_in_reach(&self) -> Result<crate::store::InReach> {
+        self.now().accounts_in_reach()
     }
 
     /// The position a read was answered at, where the read says its own
@@ -380,7 +387,7 @@ impl Store for ReaderStore {
         self.now().instructions(read)
     }
 
-    fn expiring(&self, now_ns: i64) -> Result<Vec<(String, String)>> {
+    fn expiring(&self, now_ns: i64) -> Result<crate::store::Expiring> {
         self.now().expiring(now_ns)
     }
 

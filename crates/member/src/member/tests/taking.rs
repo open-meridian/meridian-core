@@ -31,7 +31,7 @@ pub(super) fn seated_holding_its_lease(
         || {},
         || Ok(()),
         seat,
-        |_| Ok(0),
+        (|_| Ok(0), || {}),
     );
     tokio::runtime::Handle::current().block_on(renewals.stop());
     seated.map(|seated| seated.map(|(by, _)| by))
@@ -99,6 +99,23 @@ impl Taker {
         reach: impl FnMut() -> Result<(), String>,
         seat: impl FnMut(meridian_changes::TookOver) -> Result<meridian_changes::TookOver, NotSeated>,
         raise: impl FnMut(&meridian_changes::TookOver) -> Result<u64, String>,
+    ) -> Result<Option<(meridian_changes::TookOver, u64)>, String> {
+        self.take_forgetting(standing_by, told, granted, reach, seat, (raise, || {}))
+    }
+
+    /// [`Self::take_reaching`], its store made to hold nothing by the
+    /// second of `raise`.
+    fn take_forgetting(
+        &self,
+        standing_by: StandingBy,
+        told: &tokio::sync::watch::Receiver<bool>,
+        granted: impl FnMut(),
+        reach: impl FnMut() -> Result<(), String>,
+        seat: impl FnMut(meridian_changes::TookOver) -> Result<meridian_changes::TookOver, NotSeated>,
+        raise: (
+            impl FnMut(&meridian_changes::TookOver) -> Result<u64, String>,
+            impl FnMut(),
+        ),
     ) -> Result<Option<(meridian_changes::TookOver, u64)>, String> {
         tokio::task::block_in_place(|| {
             seated_and_raised(
@@ -268,6 +285,56 @@ async fn a_raise_that_fails_once_is_tried_again_with_its_seat_and_ends_nothing()
     assert!(matches!(seated, Ok(Some((_, 9)))), "{seated:?}");
     assert_eq!((seats, raises), (2, 2));
     assert_eq!(taker.written().0, 0, "the Lease was given back between");
+    taker.renewals.stop().await;
+}
+
+/// Rule A for a store of one database as of several (DL 2026-12-25, the
+/// sync of PR 1b, point 1): a store keeps the take of a raise that failed,
+/// its answer perhaps lost, and the attempt given up has it forget. So the
+/// next attempt's reach finds a store holding nothing, with nothing a look
+/// could re-take the seat by with no Lease read; it forgets once for each
+/// raise that failed, and not where one stands. Over the stores' own fence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_raise_that_fails_leaves_its_store_holding_no_take_at_the_next_reach() {
+    let taker = a_taker().await;
+    let (_tell, told) = tokio::sync::watch::channel(false);
+    let fence = meridian_changes::Fence::new();
+    let (mut held, mut epoch, mut raises, mut forgotten) = (Vec::new(), 40, 0, 0);
+    let seated = taker.take_forgetting(
+        Taker::lake("member-test-taking-rule-a"),
+        &told,
+        || {},
+        || {
+            held.push(fence.token().epoch);
+            Ok(())
+        },
+        |by| {
+            epoch += 1;
+            let generation = 1;
+            Ok(meridian_changes::TookOver {
+                token: Some(meridian_changes::token::Token { generation, epoch }),
+                ..by
+            })
+        },
+        (
+            |by: &meridian_changes::TookOver| {
+                fence.hold_taken(by);
+                raises += 1;
+                match raises {
+                    1 | 2 => Err("the book is unavailable: its answer lost".into()),
+                    _ => Ok(fence.token().epoch),
+                }
+            },
+            || {
+                fence.forget_taken();
+                forgotten += 1;
+            },
+        ),
+    );
+    assert!(matches!(seated, Ok(Some((_, 43)))), "{seated:?}");
+    assert_eq!(held, [0, 0, 0], "what each attempt's reach found held");
+    assert_eq!(forgotten, 2, "once for each raise that failed");
+    assert_eq!(fence.token().epoch, 43, "the raise that stood is held");
     taker.renewals.stop().await;
 }
 
@@ -853,10 +920,13 @@ async fn a_leased_writers_owners_read_that_fails_once_is_tried_again_its_lease_k
                 }
                 Ok(())
             },
-            |_| {
-                raises += 1;
-                Ok(9)
-            },
+            (
+                |_| {
+                    raises += 1;
+                    Ok(9)
+                },
+                || {},
+            ),
         )
     });
     assert_eq!(epoch, Ok(Some(9)), "ended, or not seated");
@@ -945,7 +1015,7 @@ async fn an_attempt_that_fails_at_any_step_is_said_in_the_report_until_it_serves
 /// seat a lost take read under the last grant is forgotten. Its record is
 /// never reached here: each attempt reaches nothing, the Lease is given
 /// back after one lease duration and taken again, and from that grant the
-/// read is kept no more. Red with the `granted_anew` call taken out: kept
+/// read is kept no more. Red with the `granted` call taken out: kept
 /// at every attempt.
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn a_leased_writers_new_grant_forgets_the_seat_its_lost_take_read() {
@@ -991,7 +1061,7 @@ async fn a_leased_writers_new_grant_forgets_the_seat_its_lost_take_read() {
                 Ok(())
             },
             || Ok(()),
-            |_| Ok(0),
+            (|_| Ok(0), || {}),
         )
     });
     assert_eq!(epoch, Ok(None), "told to stop, its record never reached");

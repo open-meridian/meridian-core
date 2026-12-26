@@ -7,6 +7,8 @@ use meridian_changes::assignment::{self, Assigned, Item};
 use meridian_changes::groups::Groups;
 use meridian_changes::seat::Seat;
 use meridian_lake::partition_moves::{Asked, Ended, Mover, Settings};
+use meridian_lake::postgres::RangeTip;
+pub(crate) use raised::taken_of;
 
 /// One lake database, two writer groups, each taken over there (its epoch
 /// its own), a dataset of group 0's written once, and a record holding
@@ -63,29 +65,11 @@ pub(super) fn mover_of(record: &Scratch) -> Arc<assignment::Seated> {
 
 /// Group 0's seat taken in the record by `holder`, once, and answered at
 /// each ask.
-fn taken_by(record: &Scratch, holder: &str) -> Arc<assignment::Seated> {
+pub(super) fn taken_by(record: &Scratch, holder: &str) -> Arc<assignment::Seated> {
     taken_of(record, holder, 2)
 }
 
-/// [`taken_by`], the lake's writer groups `writer_groups` in all.
-fn taken_of(record: &Scratch, holder: &str, writer_groups: u32) -> Arc<assignment::Seated> {
-    let open = opener(record);
-    let seat = Seat {
-        store: "lake".into(),
-        writer_group: 0,
-        writer_groups,
-    };
-    let token = meridian_changes::seat::take(&*open, &seat, holder, "a test's mover").unwrap();
-    let holder = holder.to_string();
-    Arc::new(move || {
-        Some(assignment::Mover {
-            holder: holder.clone(),
-            seat: token,
-        })
-    })
-}
-
-fn item(dataset: &str) -> Item {
+pub(super) fn item(dataset: &str) -> Item {
     Item {
         store: "lake".into(),
         item: dataset.into(),
@@ -272,9 +256,11 @@ fn a_move_by_a_mover_whose_seat_was_taken_again_is_intended_and_switched_at_its_
     // Its seat taken again, as on a new database timeline (4.6).
     let again =
         meridian_changes::seat::take_again(&*open, &seat, "lake-0", "a new timeline", taken.epoch)
-            .unwrap();
+            .unwrap()
+            .token;
     assert!(again > taken, "{again:?} {taken:?}");
     *held.lock().unwrap() = Some(again);
+    raised::raised(&record, Some(0));
     let changed = causes(&record, &dataset);
     let reason = "spread the lake over both writer groups";
     let ended = mover.run(
@@ -623,7 +609,9 @@ pub(super) fn record_of(
 /// written once in database 2, and a record holding the three groups'
 /// seats with the dataset seeded there. The databases, group 0's stores,
 /// the dataset and the record.
-fn three_databases(tag: &str) -> (Vec<Scratch>, Vec<Arc<PostgresStore>>, String, Scratch) {
+pub(super) fn three_databases(
+    tag: &str,
+) -> (Vec<Scratch>, Vec<Arc<PostgresStore>>, String, Scratch) {
     three_databases_owned(tag, 2)
 }
 
@@ -725,7 +713,7 @@ fn a_target_left_let_go_is_opened_from_its_source_never_from_a_stale_pointer_at_
     // A stale pointer to group 0 at the same head in database 1, which
     // holds none of the range's rows.
     zeros[1]
-        .point_moved_in(&zeros[2], &dataset, source.head, 0)
+        .point_moved_in(&zeros[2], &dataset, source.head, 0, None)
         .unwrap();
     let stale = zeros[1].range_tip(&dataset).unwrap().expect("the pointer");
     assert!(
@@ -783,7 +771,7 @@ fn open_in(urls: &[Scratch], partition: &str) -> Vec<usize> {
 /// mover of `record`, deposed under its switch -- its seat taken by `by`
 /// once the source let go: the source let go and the copy made and let go,
 /// the record left `moving`. Answers the source's row as it let go.
-fn deposed_across(a: &Across, record: &Scratch, by: &str) -> meridian_lake::postgres::RangeTip {
+pub(super) fn deposed_across(a: &Across, record: &Scratch, by: &str) -> RangeTip {
     use meridian_changes::moves::points;
     let partition = a.dataset.clone();
     let first = a.mover().through_record(opener(record), mover_of(record));
@@ -843,6 +831,8 @@ fn a_ranges_move_finished_at_a_later_generation_fences_its_source_before_the_tar
     let third = a
         .mover()
         .through_record(opener(&record), taken_by(&record, "lake-0-third"));
+    // The take's raise brought it there: no move lets go of it before that.
+    let held = now(&record, &partition).token.epoch as i64;
     let ended = third.finish_or_undo();
     assert!(
         matches!(ended.as_slice(), [Ended::Moved(moved)] if moved.partition == partition),
@@ -854,7 +844,7 @@ fn a_ranges_move_finished_at_a_later_generation_fences_its_source_before_the_tar
         (1, Some(1), None)
     );
     // The straggler: the source's member opens it again under its old token.
-    let reopened = a.zeros[0].reopen_let_go(&partition, 0, straggler);
+    let reopened = a.zeros[0].reopen_let_go(&partition, 0, straggler, None);
     assert_eq!(
         open_in(&a.urls, &partition),
         [1],
@@ -863,8 +853,8 @@ fn a_ranges_move_finished_at_a_later_generation_fences_its_source_before_the_tar
     let (_, epoch, generation, state) = range_row(&a.urls[0], &partition);
     assert_eq!(
         (generation as u32, epoch, state.as_str()),
-        (g, 0, "let-go"),
-        "the source fenced at the later generation, still let go"
+        (g, held, "let-go"),
+        "the source at the later generation, still let go"
     );
 }
 
@@ -921,6 +911,7 @@ fn a_ranges_move_undone_at_a_later_generation_refuses_a_straggler_open_under_an_
         1,
         None,
         Some(straggler),
+        None,
     );
     assert!(
         matches!(opened, Err(meridian_lake::store::StoreError::Fenced(_))),
@@ -1048,7 +1039,7 @@ fn a_ranges_move_whose_rerun_fenced_its_source_then_aborted_reopens_the_source_a
         .through_record(opener(&record), taken_by(&record, "lake-0-third"));
     let deposing = record.clone();
     points::arm(
-        "lake.switch.committed",
+        "lake.switch.fenced",
         &partition,
         Arc::new(move |_: &str| -> Result<(), String> {
             let seat = Seat {
@@ -1061,15 +1052,17 @@ fn a_ranges_move_whose_rerun_fenced_its_source_then_aborted_reopens_the_source_a
                 .map_err(|refused| format!("{refused:?}"))
         }),
     );
+    // The take's raise brought it there: no move lets go of it before that.
+    let held = now(&record, &partition).token.epoch as i64;
     let ended = third.finish_or_undo();
-    points::disarm("lake.switch.committed", &partition);
+    points::disarm("lake.switch.fenced", &partition);
     assert!(ended.is_empty(), "not switched: {ended:?}");
     assert_eq!(now(&record, &partition).moving_to, Some((1, 1)), "moving");
     let (_, epoch, generation, state) = range_row(&a.urls[0], &partition);
     assert_eq!(
         (generation as u32, epoch, state.as_str()),
-        (g, 0, "let-go"),
-        "the source fenced at the later generation, still let go"
+        (g, held, "let-go"),
+        "the source at the later generation, still let go"
     );
     // The next re-run ends Aborted: its target's lag stays above readyLagMs.
     let lag = std::env::temp_dir().join(unique("lake-move-lag"));
@@ -1207,7 +1200,9 @@ fn a_write_finding_no_row_for_its_range_makes_it_empty_at_its_own_database_under
 
 /// The lake's tables at `url` locked by a session of its own until the
 /// sender is dropped: a database that answers nothing in time.
-fn silenced(url: &Scratch) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+pub(super) fn silenced(
+    url: &Scratch,
+) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
     let url = url.to_string();
     let (release, released) = std::sync::mpsc::channel::<()>();
     let (locked, is_locked) = std::sync::mpsc::channel::<()>();
@@ -1489,3 +1484,12 @@ fn a_copy_left_in_the_other_database_after_an_undo_is_neither_served_nor_written
     );
     assert_eq!(read.len(), a.rows(0, &partition).len(), "the source's rows");
 }
+
+#[path = "moves/closes.rs"]
+pub(super) mod closes;
+
+#[path = "moves/raised.rs"]
+pub(super) mod raised;
+
+#[path = "moves/raises.rs"]
+mod raises;

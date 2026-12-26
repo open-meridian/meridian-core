@@ -24,13 +24,18 @@
 //! past the most waits for one being built to finish; its rows are read
 //! when it starts building, so it answers as of its own cut-off as before.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use meridian_domain::v1::SourceChoice;
+
+use crate::config::{DataConfig, Reader};
 use crate::read::{NotServed, Place};
-use crate::row::Observation;
+use crate::row::{DataType, Observation};
+use crate::service::ReadRequest;
+use crate::store::When;
 
 /// How long an answer is held for its next page.
 pub const HELD_FOR: Duration = Duration::from_secs(30);
@@ -87,6 +92,119 @@ pub struct Whole {
 pub struct Placed {
     pub rows: Vec<Place>,
     pub not_served: Vec<NotServed>,
+    /// Where each dataset it may be of stood before its rows were chosen.
+    pub marks: Marks,
+}
+
+/// The heads an answer is marked at, read before its rows are chosen: a row
+/// written meanwhile is past the mark, and a catch-up from it is given that
+/// row, never misses it (M2 section 5 rule 3; DL 2026-12-25 03:56, 2).
+// INTERIM(v32): a read whose caller names no time is cut off at its member's clock and its rows are stamped by their writer's, so where the writer's is ahead by more than the time from a row's stamp to the cut-off, a row the mark counts is left out and no catch-up from that mark gives it: at a reader, with a read replica or none, at a writer for rows another member stamped, and at one whose clock was set back; ended by rows PR 1c, whose cursors carry the mark: such a read is then cut off by it, by sequence, and not by the clock
+#[derive(Debug, Clone, Default)]
+pub struct Marks {
+    pub heads: BTreeMap<String, u64>,
+    /// The datasets asked.
+    of: BTreeSet<String>,
+    /// Those of them whose heads were not read, and why: an answer of one is
+    /// refused by it, and no other.
+    unread: BTreeMap<String, String>,
+}
+
+/// The datasets a read's answer may name, which its mark is of: those it
+/// chooses from, those it names that the lake knows, and those it catches up
+/// on.
+pub fn marked(
+    config: &DataConfig,
+    reader: &Reader,
+    data_type: DataType,
+    sources: &SourceChoice,
+    when: &When,
+) -> Vec<String> {
+    let mut of = if sources.named_datasets.is_empty() {
+        config.readable(reader, data_type)
+    } else {
+        let known = |dataset: &&String| config.datasets.contains_key(*dataset);
+        sources
+            .named_datasets
+            .iter()
+            .filter(known)
+            .cloned()
+            .collect()
+    };
+    if let When::After(watermark) = when {
+        let named = crate::range::datasets_of(watermark.keys());
+        of.extend(
+            named
+                .into_iter()
+                .filter(|dataset| config.datasets.contains_key(dataset)),
+        );
+    }
+    of.sort_unstable();
+    of.dedup();
+    of
+}
+
+/// An answer's rows are chosen, of `datasets`: a test records one more here.
+pub fn chosen<'a>(datasets: impl IntoIterator<Item = &'a str>) -> Result<(), String> {
+    if cfg!(debug_assertions) {
+        for dataset in datasets {
+            meridian_changes::moves::points::reached("lake.read.chosen", dataset)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether a read is of the record's past, its cut-off not yet fixed: a
+/// first page, no row of it a reader's hot layer's to answer
+/// ([`crate::hot::answers_latest`]). A later page's cut-off is its first's;
+/// and which rows a window keeps is asked of the latest listing.
+pub fn of_the_past(request: &ReadRequest, when: &When) -> bool {
+    let latest = matches!(when, When::Latest { at_ns: 0 })
+        && request.published_as_of_ns == 0
+        && request.dates.is_none()
+        && request.subjects.iter().all(|subject| subject.role == 0);
+    let named = request.as_of_ns != 0;
+    request.cursor.is_empty() && (named || !(latest || request.window.is_set()))
+}
+
+impl Marks {
+    /// The heads of `of`, for a read `of_the_past` or of the latest: asked
+    /// before its cut-off is fixed, and never raised after.
+    pub fn before(store: &dyn crate::store::Store, of: Vec<String>, of_the_past: bool) -> Marks {
+        crate::reader::marking(of_the_past);
+        let (heads, unread) = store.heads_apart(&of);
+        let of = of.into_iter().collect();
+        Marks { heads, of, unread }
+    }
+
+    /// The heads, once each of `datasets` was read.
+    // INTERIM(v32): while the control database does not answer, a read answered from memory is refused where its answer names a dataset the ownership record's map lacks, one declared and never written, and so is a list of outcomes, of expirations or of an instance's latest trades to a reader of such a dataset: its place is not known, and a reply says a place not known as 0, as if nothing was written; ended by rows PR 1c, a reply that can say a dataset's place is not known
+    pub fn of<'a>(
+        &self,
+        datasets: impl IntoIterator<Item = &'a String>,
+    ) -> Result<&BTreeMap<String, u64>, String> {
+        for dataset in datasets {
+            if let Some(failed) = self.unread.get(dataset) {
+                return Err(failed.clone());
+            }
+            if !self.of.contains(dataset) {
+                return Err(format!(
+                    "{dataset}'s place was not read before its rows were: ask again"
+                ));
+            }
+        }
+        Ok(&self.heads)
+    }
+
+    /// What they hold in memory, about.
+    fn held_bytes(&self) -> usize {
+        let named = self
+            .heads
+            .keys()
+            .chain(&self.of)
+            .chain(self.unread.values());
+        named.map(|name| name.len() + 48).sum()
+    }
 }
 
 impl Placed {
@@ -94,7 +212,8 @@ impl Placed {
     /// [`Whole::held_bytes`] counts a row, and each dataset's name once.
     pub fn held_bytes(&self) -> usize {
         let mut names: Vec<u32> = Vec::new();
-        let mut bytes = self.rows.capacity() * std::mem::size_of::<Place>()
+        let mut bytes = self.marks.held_bytes()
+            + self.rows.capacity() * std::mem::size_of::<Place>()
             + self.not_served.capacity() * std::mem::size_of::<NotServed>();
         for place in &self.rows {
             match place {
@@ -497,6 +616,7 @@ mod tests {
     fn placed(rows: usize) -> Arc<Placed> {
         let dataset: Arc<str> = Arc::from("tradier:options");
         Arc::new(Placed {
+            marks: Marks::default(),
             rows: (0..rows)
                 .map(|i| Place::Kept(crate::read::dataset_id(&dataset), 0, i as u64 + 1))
                 .collect(),
@@ -507,6 +627,7 @@ mod tests {
     /// The same rows held as they are.
     fn held(whole: &Whole) -> Placed {
         Placed {
+            marks: Marks::default(),
             rows: whole
                 .rows
                 .iter()

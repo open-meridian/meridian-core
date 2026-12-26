@@ -56,11 +56,19 @@ pub struct MemoryStore {
     /// account and idempotency key, fails as a writer gone mid-way would.
     #[cfg(test)]
     crash: Mutex<Option<Crash>>,
+    /// A test's account written by another writer group: its acts are
+    /// refused here naming the group, the request marked to be handed to it.
+    #[cfg(test)]
+    elsewhere: Mutex<Option<(String, u32)>>,
     /// A test's unreadable book (M8 7.2's fail-closed read): reading the
     /// book this key names fails as an unanswering database's would.
     #[cfg(test)]
     unreadable: Mutex<Option<String>>,
 }
+
+/// The control partition's head, as [`MemoryStore::unreadable`] names it.
+#[cfg(test)]
+pub(crate) const CONTROL_HEAD: &str = "the control partition's head";
 
 /// Which acts a test's crash fails: by account and idempotency key.
 #[cfg(test)]
@@ -68,12 +76,19 @@ pub(crate) type Crash = Box<dyn Fn(&str, &str) -> bool + Send>;
 
 #[cfg(test)]
 impl MemoryStore {
+    /// `account` is writer group `group`'s from now, as the record names it:
+    /// what a store of several groups says of another's under its lock.
+    pub(crate) fn written_by(&self, account: &str, group: u32) {
+        *self.elsewhere.lock().expect("unpoisoned") = Some((account.to_string(), group));
+    }
+
     /// Fail each act `crash` names until it is lifted with `None`.
     pub(crate) fn crash_when(&self, crash: Option<Crash>) {
         *self.crash.lock().expect("unpoisoned") = crash;
     }
 
-    /// Fail every read of `key`'s book until it is lifted with `None`.
+    /// Fail every read of `key`'s book, or of the account a record of ID
+    /// `key` is in, until it is lifted with `None`.
     pub(crate) fn unreadable(&self, key: Option<&str>) {
         *self.unreadable.lock().expect("unpoisoned") = key.map(str::to_string);
     }
@@ -145,6 +160,8 @@ impl MemoryStore {
             committed: Mutex::new(None),
             #[cfg(test)]
             crash: Mutex::new(None),
+            #[cfg(test)]
+            elsewhere: Mutex::new(None),
             #[cfg(test)]
             unreadable: Mutex::new(None),
         }
@@ -405,6 +422,22 @@ impl Store for MemoryStore {
         shard: Option<&crate::store::ShardStamp>,
         decide: &mut Decide<'_>,
     ) -> Result<Acted> {
+        #[cfg(test)]
+        if let Some((_, group)) = (self.elsewhere.lock().expect("unpoisoned").as_ref())
+            .filter(|(account, _)| account == account_id)
+        {
+            meridian_bus::owners::hand_to_named(*group);
+            return Err(StoreError::NotOwned {
+                partition: self.partition_of(account_id).unwrap_or_default(),
+                group: *group,
+            });
+        }
+        #[cfg(test)]
+        if self.unreadable.lock().expect("unpoisoned").as_deref() == Some(account_id) {
+            return Err(StoreError::Unavailable(format!(
+                "{account_id}'s book did not answer"
+            )));
+        }
         // Its plugin shard's epoch first (step 3d, checkpoint 5, item 32).
         if let Some(Err(fenced)) = self.shards.check(&[shard]).pop() {
             return Err(StoreError::ShardFenced(fenced));
@@ -482,6 +515,10 @@ impl Store for MemoryStore {
         state.epoch += 1;
         self.fence.adopt(state.epoch);
         Ok(state.epoch)
+    }
+
+    fn forget_taken(&self) {
+        self.fence.forget_taken();
     }
 
     fn head_epoch(&self) -> Result<u64> {
@@ -766,7 +803,22 @@ impl Store for MemoryStore {
         Ok(())
     }
 
+    /// As the trait has it, unless a test holds the head unreadable.
+    #[cfg(test)]
+    fn control_head(&self) -> Result<Option<u64>> {
+        if self.unreadable.lock().expect("unpoisoned").as_deref() == Some(CONTROL_HEAD) {
+            return Err(StoreError::Unavailable("the head did not answer".into()));
+        }
+        Ok(self.heads()?.get(crate::store::CONTROL_PARTITION).copied())
+    }
+
     fn owner(&self, record: Record, id: &str) -> Result<Option<String>> {
+        #[cfg(test)]
+        if self.unreadable.lock().expect("unpoisoned").as_deref() == Some(id) {
+            return Err(StoreError::Unavailable(format!(
+                "where {id} is did not answer"
+            )));
+        }
         let state = self.state();
         Ok(state
             .books
@@ -853,11 +905,12 @@ impl Store for MemoryStore {
         order_reads::keyed_page(records, &read.cursor, read.limit, state.heads.clone())
     }
 
-    fn expiring(&self, now_ns: i64) -> Result<Vec<(String, String)>> {
+    fn expiring(&self, now_ns: i64) -> Result<crate::store::Expiring> {
         let state = self.state();
-        let mut out = Vec::new();
+        let mut out = crate::store::Expiring::default();
         for (key, book) in &state.books {
-            out.extend(order_reads::expiring_of(key, book, now_ns)?);
+            out.orders
+                .extend(order_reads::expiring_of(key, book, now_ns)?);
         }
         Ok(out)
     }
