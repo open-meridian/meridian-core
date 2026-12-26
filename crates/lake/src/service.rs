@@ -5517,8 +5517,8 @@ impl Lake {
         let underlying = request.underlying_id;
         let config = self.config();
         let readable = config.readable(&reader_of(envelope), DataType::Series);
-        let heads = self.store.heads_of(&readable);
-        let heads = heads.map_err(|failed| failed.to_string())?;
+        let marks = crate::pages::Marks::before(self.store.as_ref(), readable.clone(), false);
+        let heads = marks.of(&readable)?;
         if readable.is_empty() {
             // As every read answers a reader entitled to no dataset of its
             // kind: not entitled where one serves it, else not covered.
@@ -5541,7 +5541,7 @@ impl Lake {
                     askable: false,
                 }],
                 datasets: Vec::new(),
-                watermark: Some(watermark(&heads, &BTreeSet::new())),
+                watermark: Some(watermark(heads, &BTreeSet::new())),
             });
         }
         // The underlying, and the records it replaced (W10.8).
@@ -5635,7 +5635,7 @@ impl Lake {
                     ..dataset.clone()
                 })
                 .collect(),
-            watermark: Some(watermark(&heads, &held)),
+            watermark: Some(watermark(heads, &held)),
         })
     }
 
@@ -6194,10 +6194,9 @@ impl Lake {
         let config = self.config();
         // The heads first, as [`Lake::read`] reads them.
         let readable = config.readable(&reader, DataType::Outcome);
-        let mut heads = match marks {
-            Some(marks) => marks.of(&readable)?.clone(),
-            None => self.store.heads_of(&readable).map_err(|e| e.to_string())?,
-        };
+        let past = request.as_of_ns != 0 || matches!(when, When::After(_));
+        let before = || crate::pages::Marks::before(self.store.as_ref(), readable.clone(), past);
+        let mut heads = marks.unwrap_or_else(before).of(&readable)?.clone();
         let as_of = if request.as_of_ns == 0 {
             let now = self.clock.now_ns();
             crate::reader::cut_off_its_own(now);

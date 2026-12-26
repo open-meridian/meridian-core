@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 const COINBASE: &str = "coinbase-1:daily";
 
 /// A lake over a hot layer over `record`: the writer's, or a reader's.
-fn over_memory(record: &Arc<MemoryStore>, reads_only: bool) -> (Harness, Arc<HotStore>) {
+pub(super) fn over_memory(record: &Arc<MemoryStore>, reads_only: bool) -> (Harness, Arc<HotStore>) {
     let clock = Arc::new(ManualClock::at(NOW));
     let backend = Arc::new(MemoryBackend::new());
     let bus = Arc::new(Bus::single("lake-1", backend, clock.clone()));

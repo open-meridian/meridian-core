@@ -26,10 +26,10 @@ use crate::service::{self, Lake, ReadRequest};
 
 const NOW: i64 = 1_791_417_600_000_000_000; // 2026-10-08T00:00Z
 const HOUR: i64 = 3_600 * 1_000_000_000;
-const AAPL: &str = "INS-01JC28AAPL000000000000001";
+pub(crate) const AAPL: &str = "INS-01JC28AAPL000000000000001";
 const ES: &str = "INS-01JC28ESZ6000000000000001";
 const HELD_CALL: &str = "INS-01JC28AAPLC230000000000001";
-const CHAIN: &str = "tradier-1:options";
+pub(crate) const CHAIN: &str = "tradier-1:options";
 const OSI_CALL: &str = "AAPL  261120C00230000";
 const OSI_PUT: &str = "AAPL  261218P00200000";
 const DERIVED: &str = "signal-1:derived";
@@ -109,7 +109,7 @@ fn harness_with(store: Arc<dyn crate::Store>) -> Harness {
 
 /// One options dataset serving a chain's series, quotes, trades and
 /// statistics; signal-1 entitled to every field.
-fn configuration() -> EntitlementsChangedEvent {
+pub(crate) fn configuration() -> EntitlementsChangedEvent {
     let (instance, key) = CHAIN.split_once(':').unwrap();
     let derived = DatasetRef {
         dataset: DERIVED.into(),
@@ -232,7 +232,7 @@ fn field(path: &str, value: &str) -> TemplateFieldValue {
     }
 }
 
-fn series(key: &str, put_or_call: &str, strike: &str, expiration: &str) -> ListedSeries {
+pub(crate) fn series(key: &str, put_or_call: &str, strike: &str, expiration: &str) -> ListedSeries {
     ListedSeries {
         meta: meta(&format!("series:{key}"), AAPL, osi(key), ""),
         template_id: "TPL-LISTED-OPTION".into(),
