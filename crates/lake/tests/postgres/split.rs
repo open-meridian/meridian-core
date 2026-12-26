@@ -1359,3 +1359,118 @@ fn an_answer_from_memory_after_a_split_is_marked_at_its_children() {
     assert_eq!(marked, lake.zero.heads_of(&of).unwrap());
     assert!(marked.len() > 1, "{marked:?}");
 }
+
+/// Two halves number on from one close, so a row of each can hold one
+/// sequence: read together, by two subjects or by one both name.
+struct Halves {
+    lake: Lake,
+    hot: Arc<meridian_lake::hot::HotStore>,
+    /// A subject of the lower half and one of the upper.
+    subjects: [String; 2],
+}
+
+/// What each of `Halves`' rows names after its own subject.
+const BOTH: &str = "INS-in-both";
+
+impl Halves {
+    fn new(tag: &str) -> Self {
+        let lake = lake(tag);
+        let hot = meridian_lake::hot::HotStore::new(
+            lake.zero.clone() as Arc<dyn Store>,
+            meridian_lake::hot::Bounds::DEFAULT,
+        );
+        let in_half = |upper: bool| {
+            let of = |subject: &String| (meridian_lake::range::hash(subject) >= 0x8000) == upper;
+            (0..).map(|n| format!("INS-{n}")).find(of).unwrap()
+        };
+        let subjects = [in_half(false), in_half(true)];
+        let made = Self {
+            lake,
+            hot,
+            subjects,
+        };
+        made.record("before", 0);
+        (made.hot)
+            .split_partition(&made.lake.dataset, "tests", "a test", 1_700)
+            .unwrap();
+        made
+    }
+
+    fn record(&self, key: &str, half: usize) {
+        let mut row = trade(&self.lake.dataset, key, &self.subjects[half], 1_800);
+        let both = meridian_domain::v1::SubjectRef {
+            entity_id: BOTH.into(),
+            ..Default::default()
+        };
+        row.meta_mut().subjects.push(both);
+        (self.hot)
+            .record(&self.lake.dataset, vec![row], 1_800)
+            .unwrap();
+    }
+
+    /// The sequences of `low` and `high` as a read of `subjects` answers
+    /// them, and whether memory did.
+    fn read(&self, subjects: &[String]) -> ([Option<u64>; 2], bool) {
+        let query = Query {
+            datasets: vec![self.lake.dataset.clone()],
+            subjects: subjects.to_vec(),
+            data_type: DataType::Trade,
+            kinds: Vec::new(),
+            interval_ns: 0,
+            when: When::Latest { at_ns: 0 },
+            as_of_ns: 0,
+            published_as_of_ns: 0,
+            latest_only: true,
+        };
+        meridian_lake::hot::noted::begin();
+        let rows = self.hot.read(&query).unwrap();
+        let at = |key: &str| {
+            let row = rows.iter().find(|row| row.meta().row_key == key);
+            row.map(|row| row.meta().sequence)
+        };
+        let answered = ["low", "high"].map(at);
+        (answered, meridian_lake::hot::noted::take().0)
+    }
+}
+
+#[test]
+fn two_halves_rows_of_one_sequence_are_both_read_from_memory() {
+    let halves = Halves::new("hot-halves");
+    halves.record("low", 0);
+    halves.record("high", 1);
+    let (kept, memory) = halves.read(&halves.subjects);
+    assert!(!memory, "read from the record first");
+    assert!(kept[0].is_some() && kept[0] == kept[1], "{kept:?}");
+    halves.hot.load_wanted();
+    assert_eq!(halves.read(&halves.subjects), (kept, true));
+}
+
+#[test]
+fn a_row_committed_as_the_other_halfs_of_its_sequence_loads_is_kept_in_memory() {
+    let halves = Halves::new("hot-halves-load");
+    halves.record("low", 0);
+    let of = [BOTH.to_string()];
+    let mut held = postgres::Client::connect(&halves.lake.url, postgres::NoTls).unwrap();
+    held.batch_execute("BEGIN; LOCK TABLE lake_closed_day IN ACCESS EXCLUSIVE MODE")
+        .unwrap();
+    let (kept, memory) = std::thread::scope(|scope| {
+        let read = scope.spawn(|| halves.read(&of));
+        // The read and the load it asks for: each has its snapshot, and
+        // waits to read its rows' re-checks.
+        let waiting = "SELECT 1 FROM pg_locks
+                        WHERE NOT granted AND relation = 'lake_closed_day'::regclass";
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while held.query(waiting, &[]).unwrap().len() < 2 {
+            assert!(std::time::Instant::now() < until, "the load never waited");
+        }
+        halves.record("high", 1);
+        held.batch_execute("ROLLBACK").unwrap();
+        read.join().unwrap()
+    });
+    assert!(
+        !memory && kept[0].is_some() && kept[1].is_none(),
+        "{kept:?}"
+    );
+    halves.hot.load_wanted();
+    assert_eq!(halves.read(&of), ([kept[0]; 2], true));
+}

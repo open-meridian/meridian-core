@@ -688,13 +688,9 @@ impl HotStore {
         }
         // What the writer committed while it loaded, applied again where
         // the record already held it.
-        let held: HashSet<u64> = rows.iter().map(|row| row.meta().sequence).collect();
-        rows.extend(
-            loading
-                .rows
-                .into_iter()
-                .filter(|row| !held.contains(&row.meta().sequence)),
-        );
+        let held: HashSet<_> = rows.iter().map(taken::row_place).collect();
+        let since = loading.rows.into_iter();
+        rows.extend(since.filter(|row| !held.contains(&taken::row_place(row))));
         let newest_ns = newest(&rows);
         let rows = pruned(rows);
         let size = cost_of(&rows);
@@ -909,7 +905,7 @@ impl HotStore {
         let datasets: BTreeSet<&String> = query.datasets.iter().collect();
         let mut missing = Vec::new();
         let mut out = Vec::new();
-        let mut seen: HashSet<(String, u64)> = HashSet::new();
+        let mut seen = HashSet::new();
         for dataset in &datasets {
             for subject in &subjects {
                 let key = ((*dataset).clone(), code, (*subject).clone());
@@ -924,9 +920,7 @@ impl HotStore {
                                 || query.kinds.contains(&row.kind()))
                                 && (query.interval_ns == 0
                                     || row.interval_ns() == query.interval_ns);
-                            if wanted
-                                && seen.insert((row.dataset().to_string(), row.meta().sequence))
-                            {
+                            if wanted && seen.insert(taken::row_place(row)) {
                                 out.push(row.clone());
                             }
                         }

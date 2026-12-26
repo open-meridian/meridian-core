@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, HashMap};
 use meridian_bus::read_after::{answering_after, behind};
 
 use crate::range::{is_of, is_of_any};
+use crate::row::Observation;
 use crate::service::met_by_children;
 use crate::store::Recorded;
 
@@ -28,6 +29,13 @@ thread_local! {
 /// The read this thread answers is marked at `heads`; at none as it begins.
 pub(super) fn marked_at(heads: BTreeMap<String, u64>) {
     MARKED.with(|held| held.replace(heads));
+}
+
+/// Which row it is of all a dataset keeps: the ranges of a split number
+/// apart, and its first subject names the range that numbered it.
+pub(super) fn row_place(row: &Observation) -> (String, String, u64) {
+    let (dataset, subject) = (row.dataset(), row.subject());
+    (dataset.into(), subject.into(), row.meta().sequence)
 }
 
 /// What was taken past a partition's place: each commit's run by its first
