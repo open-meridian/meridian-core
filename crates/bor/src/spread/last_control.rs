@@ -47,7 +47,7 @@ impl LastControl {
     /// `generation`, none where it has read none.
     pub fn unread(&self, generation: u32) -> Option<u64> {
         let mut kept = self.0.lock().expect("unpoisoned");
-        kept.unread = Some(Instant::now());
+        kept.unread = Some(meridian_clock::steady_moment());
         kept.under(generation)
     }
 

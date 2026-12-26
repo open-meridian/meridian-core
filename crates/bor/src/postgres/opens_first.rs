@@ -124,7 +124,7 @@ impl PostgresStore {
         if !self.looks_up_in_record() || partition == CONTROL_PARTITION {
             return Ok(());
         }
-        let until = std::time::Instant::now() + crate::moves::hold_now();
+        let until = meridian_clock::steady_moment() + crate::moves::hold_now();
         let at = Some(self.held_at_tokens(partition));
         let (look, mine) = {
             let mut slots = locked(&self.found_open.0);
@@ -145,7 +145,7 @@ impl PostgresStore {
             if let Some(said) = said.as_ref() {
                 return again_said(said);
             }
-            let left = until.saturating_duration_since(std::time::Instant::now());
+            let left = until.saturating_duration_since(meridian_clock::steady_moment());
             if left.is_zero() {
                 return Err(self.head_unread(partition, "nor its open made, within the hold"));
             }

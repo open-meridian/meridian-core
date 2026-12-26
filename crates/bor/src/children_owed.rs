@@ -116,7 +116,7 @@ impl Owed {
                     "an account could not be read for the child entries owed: the sweep goes on \
                      without it, and the next decides what rests on it"
                 );
-                self.spent.get_or_insert_with(Instant::now);
+                self.spent.get_or_insert_with(meridian_clock::steady_moment);
                 None
             }
         }
