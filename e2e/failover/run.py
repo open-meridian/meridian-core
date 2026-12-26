@@ -8779,19 +8779,28 @@ def lake_named_as_recorded(s):
     is its ownership record row's, in each of the lake's databases (PR CI
     51017592445, ha-2: the lake named drive-data:drive group 1 by its
     members' count while the record placed it at group 0, and a move to
-    group 0 then went by no intent)."""
+    group 0 then went by no intent). One the record holds that is let go in
+    a database and open in none is served nowhere, and said; so is a record
+    with no table, which holds nothing to compare with."""
     if psql("select to_regclass('ownership_assignment') is not null") != "t":
+        s.check(False, "rebalance: the ownership record's table, ownership_assignment, is in the control database")
         return
     recorded = {item: int(group) for item, group in (
         line.rsplit("|", 1) for line in psql(
             "select item || '|' || writer_group from ownership_assignment where store = 'lake'").splitlines() if line)}
-    rows = []
+    rows, let_go = [], []
     for d, pod in store_databases("lake"):
-        said = psql("select dataset || '|' || coalesce(writer_group::text, '') from lake_partition "
-                    f"where closed_at is null and state <> '{LET_GO}'", pod=pod)
-        rows += [(d, name, int(group) if group else None) for name, group in (
-            line.rsplit("|", 1) for line in said.splitlines() if line)]
-    differ = lake_groups_differ(recorded, rows)
+        said = psql("select dataset || '|' || coalesce(writer_group::text, '') || '|' || state from lake_partition "
+                    "where closed_at is null", pod=pod)
+        for name, group, state in (line.rsplit("|", 2) for line in said.splitlines() if line):
+            if state == LET_GO:
+                let_go.append((d, name))
+            else:
+                rows.append((d, name, int(group) if group else None))
+    is_open = {name for _, name, _ in rows}
+    differ = lake_groups_differ(recorded, rows) + [
+        f"{name} is let go in database {d} and open in none" for d, name in let_go
+        if name not in is_open and (name in recorded or name.split("/")[0] in recorded)]
     s.check(not differ, "rebalance: each open lake range's row names the ownership record's writer group for it "
             f"({'; '.join(differ) or f'{len(rows)} rows, {len(recorded)} in the record'})")
 
@@ -10387,7 +10396,9 @@ def sweep_moves_within(in_turn):
       order (`rebalance`), each move's gate and its switch bounded by
       moves.switchSeconds apiece (`warm_and_switch`).
     A move the sweep's first try aborted is not in it: its next try is a
-    pause later, and the class says so."""
+    pause later, and the class says so. Nor is the target group's takeover:
+    its writer's pod is ready before it holds its Lease and has raised its
+    ranges, and a sweep that finds it so leaves the range to the next."""
     return SWEEP_EVERY_S + 2 * SWITCH_SECONDS * max(1, in_turn)
 
 

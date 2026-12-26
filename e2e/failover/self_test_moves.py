@@ -1208,6 +1208,38 @@ class ALakeRangeIsNamedTheRecordsGroup(unittest.TestCase):
         rows = [(0, "drive-data:drive", None), (0, "kraken-1:trades", 1)]
         self.assertEqual(run.lake_groups_differ(self.RECORDED, rows), [])
 
+    def read(self, databases, table="t"):
+        """The class's end over `databases`, each the lines its ranges'
+        rows read as; the checks that failed."""
+        said = Checks()
+
+        def psql(sql, pod=None, **_):
+            if "to_regclass" in sql:
+                return table
+            if "ownership_assignment" in sql:
+                return "\n".join(f"{item}|{group}" for item, group in self.RECORDED.items())
+            return "\n".join(databases[pod or 0])
+        with mock.patch.object(run, "psql", side_effect=psql), \
+                mock.patch.object(run, "store_databases", lambda _: [(d, d) for d in range(len(databases))]):
+            run.lake_named_as_recorded(said)
+        self.assertTrue(said.said, "nothing said")
+        return [what for ok, what in said.said if not ok]
+
+    OPEN = ["drive-data:drive|0|open", "drive-flood:drive|0|open", "coinbase-1:trades|1|open"]
+
+    def test_a_missing_record_is_a_fault(self):
+        failed = self.read([self.OPEN], table="f")
+        self.assertEqual(len(failed), 1)
+        self.assertIn("ownership_assignment", failed[0])
+
+    def test_a_range_let_go_where_it_left_and_open_elsewhere_passes(self):
+        self.assertEqual(self.read([[*self.OPEN[:2], "coinbase-1:trades|1|let-go"], self.OPEN[2:]]), [])
+
+    def test_a_range_let_go_and_open_nowhere_is_said_by_name(self):
+        failed = self.read([self.OPEN[:2], ["coinbase-1:trades|1|let-go"]])
+        self.assertEqual(len(failed), 1)
+        self.assertIn("coinbase-1:trades is let go in database 1 and open in none", failed[0])
+
 
 def owner_body(partition, group, epoch):
     """A `PartitionOwner` as the lake writes it (prost: fields in number
