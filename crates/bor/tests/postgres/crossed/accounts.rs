@@ -310,3 +310,56 @@ async fn every_read_gives_an_account_whose_open_another_group_makes_once() {
     assert!(given.is_empty(), "{rows:?} asked {asked:?}: {given:#?}");
     blocking(move || drop(h));
 }
+
+/// An account placed before the record's seed and never written has a row in
+/// its database and none in the record, its key naming another partition
+/// since the count changed. Asked of its group's member and then of the
+/// other's, it is written in one partition. Before, the first wrote no row
+/// in the record, and the second placed it again by its key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_account_the_record_holds_no_row_of_is_recorded_where_its_own_row_is() {
+    let h = blocking(two_databases);
+    let (here, by_key) = (partition_of(0, 3), partition_of(1, 1));
+    let account = (0..)
+        .map(|n| unique(&format!("ACC-ADOPTED-{n}")))
+        .find(|a| meridian_bor::store::placement_of(a, 8) == by_key)
+        .expect("one its key places elsewhere");
+    let recorded = || {
+        blocking(|| {
+            let mut client = postgres::Client::connect(&h.record, postgres::NoTls).unwrap();
+            let row = meridian_changes::account::recorded(&mut client, &account).unwrap();
+            row.map(|row| (row.placed_first(), row.partition))
+        })
+    };
+    blocking(|| {
+        let mut client = postgres::Client::connect(&h.urls[0], postgres::NoTls).unwrap();
+        let row = "INSERT INTO book_account (account_id, partition, placement_key)
+                   VALUES ($1, $2, $1)";
+        client.execute(row, &[&account, &here]).unwrap();
+    });
+    assert_eq!(recorded(), None);
+    // What a member's writer asks before each act.
+    let placed_first = |store: &dyn Store| {
+        blocking(|| {
+            if store.placement_needed(&account).unwrap() {
+                store.place_first(&account, &account).unwrap();
+            }
+        });
+    };
+    placed_first(h.zero.1.as_ref());
+    open(&h.zero.0, &account, "INS-AAPL").await;
+    placed_first(h.one.1.as_ref());
+    write_once(&h.one.0, &account, 2).await.unwrap();
+    let written: Vec<Vec<String>> = blocking(|| {
+        let written_in = |url| {
+            let mut client = postgres::Client::connect(url, postgres::NoTls).unwrap();
+            let of = "SELECT DISTINCT partition FROM book_entry WHERE account_id = $1";
+            let rows = client.query(of, &[&account]).unwrap();
+            rows.iter().map(|row| row.get(0)).collect()
+        };
+        h.urls.iter().map(|url| written_in(url)).collect()
+    });
+    assert_eq!(written, [vec![here.clone()], vec![]]);
+    assert_eq!(recorded(), Some((true, here)));
+    blocking(move || drop(h));
+}

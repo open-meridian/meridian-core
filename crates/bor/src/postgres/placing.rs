@@ -20,6 +20,7 @@ use meridian_changes::seat::{silent, silent_where_cancelled};
 use super::*;
 use crate::partition_moves::OpenRecord;
 
+mod adopted;
 mod entries;
 mod reach;
 
@@ -303,12 +304,7 @@ impl PostgresStore {
         if self.partitions < 2 || self.placement_cached(account_id).is_some() {
             return Ok(false);
         }
-        let row = if self.other_databases().is_empty() {
-            self.account_row(account_id)?
-        } else {
-            self.account_row_asked(account_id)?
-        };
-        match row {
+        match self.own_row(account_id)? {
             Some(partition) => {
                 self.place(account_id, &partition);
                 Ok(false)
