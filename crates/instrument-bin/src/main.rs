@@ -115,6 +115,7 @@ fn run() -> Result<(), String> {
                 first: "instrument",
                 table: "instrument_writer_took_over",
                 column: "generation",
+                begun: "instrument_schema_version",
                 latest: meridian_instrument::postgres::SCHEMA_VERSION.into(),
             },
         )?;

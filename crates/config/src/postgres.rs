@@ -3783,6 +3783,10 @@ fn apply_migrations(conn: &mut Connection, clock: &dyn meridian_clock::Clock) ->
             if let Some(then) = migration.then {
                 then(tx, at_ns)?;
             }
+            if meridian_changes::begun::begins(applied, migration.version) {
+                meridian_changes::begun::say(&mut **tx, "config_schema_migration", at_ns)
+                    .map_err(unavailable)?;
+            }
             migrations::record(tx, migration, at_ns)?;
             Ok(())
         })?;

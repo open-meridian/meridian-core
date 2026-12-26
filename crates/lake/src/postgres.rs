@@ -6612,7 +6612,12 @@ fn apply_migrations(conn: &mut Connection, clock: &dyn meridian_clock::Clock) ->
         }
         let mut tx = conn.transaction().map_err(unavailable)?;
         tx.batch_execute(migration.sql).map_err(unavailable)?;
-        migrations::record(&mut tx, migration, clock.now_ns())?;
+        let at_ns = clock.now_ns();
+        if meridian_changes::begun::begins(applied, migration.version) {
+            meridian_changes::begun::say(&mut tx, "lake_schema_migration", at_ns)
+                .map_err(unavailable)?;
+        }
+        migrations::record(&mut tx, migration, at_ns)?;
         tx.commit().map_err(unavailable)?;
     }
     let filled = backfill_latest_keys(conn)?;

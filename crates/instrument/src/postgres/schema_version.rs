@@ -57,6 +57,26 @@ pub(super) fn refuse_ahead(client: &mut impl GenericClient) -> Result<Option<i32
     }
 }
 
+/// The table that keeps it, made before any other in a database with no
+/// schema: a `migrate` stopped part-way leaves it with no row, by which the
+/// next tells what it finishes from the schema a release that kept none left
+/// (`meridian_member::before_the_record`).
+pub(super) fn begin(client: &mut impl GenericClient) -> Result<()> {
+    let begun = client
+        .query_opt(
+            "SELECT 1 FROM information_schema.tables
+              WHERE table_schema = current_schema() AND table_name = 'instrument'",
+            &[],
+        )
+        .map_err(unavailable)?;
+    match begun {
+        Some(_) => Ok(()),
+        None => client
+            .batch_execute(include_str!("../../migrations/0019_schema_version.sql"))
+            .map_err(unavailable),
+    }
+}
+
 /// The schema's version set to this binary's, once its files are applied.
 pub(super) fn set(client: &mut impl GenericClient) -> Result<()> {
     client

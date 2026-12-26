@@ -2761,6 +2761,10 @@ pub fn apply_each(
                 .map_err(unavailable)?;
             tx.batch_execute(migration.sql).map_err(unavailable)?;
             CHANGES.capture_new_tables(&mut **tx).map_err(unavailable)?;
+            if meridian_changes::begun::begins(applied, migration.version) {
+                meridian_changes::begun::say(&mut **tx, "schema_migration", at_ns)
+                    .map_err(unavailable)?;
+            }
             migrations::record(tx, migration, at_ns)?;
             Ok(())
         })?;

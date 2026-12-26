@@ -7,7 +7,8 @@
 #[derive(Debug, Clone, Copy)]
 pub enum Before {
     /// A store that keeps a history: the last version such a release left,
-    /// and this release's.
+    /// and this release's. One this release or a later one began says so
+    /// ([`meridian_changes::begun`]), whatever version its migrate reached.
     Version {
         history: &'static str,
         last: i64,
@@ -15,11 +16,13 @@ pub enum Before {
     },
     /// A store that kept no version then: its `first` table is there, and
     /// `column` of `table`, which its first file since the record adds, is
-    /// not. `latest` is this release's.
+    /// not. `latest` is this release's. `begun`, a table no such release
+    /// made, is made before `first` by one since.
     Column {
         first: &'static str,
         table: &'static str,
         column: &'static str,
+        begun: &'static str,
         latest: i64,
     },
 }
@@ -37,10 +40,13 @@ impl Before {
                 if !has(client, history, None)? {
                     return Ok(None);
                 }
-                let at: Option<i64> = client
-                    .query_one(&format!("SELECT max(version) FROM {history}"), &[])?
-                    .get(0);
-                Ok(at.filter(|at| *at <= last).map(|at| {
+                let row = client.query_one(
+                    &format!("SELECT max(version), min(version) FROM {history}"),
+                    &[],
+                )?;
+                let (at, lowest): (Option<i64>, Option<i64>) = (row.get(0), row.get(1));
+                let begun = lowest == Some(meridian_changes::begun::BEGUN);
+                Ok(at.filter(|at| *at <= last && !begun).map(|at| {
                     format!("is at schema version {at}, and this release's is {latest}")
                 }))
             }
@@ -48,9 +54,12 @@ impl Before {
                 first,
                 table,
                 column,
+                begun,
                 latest,
             } => Ok(
-                (has(client, first, None)? && !has(client, table, Some(column))?).then(|| {
+                (has(client, first, None)?
+                    && !has(client, table, Some(column))?
+                    && !has(client, begun, None)?).then(|| {
                     format!("names no schema version, and has no {table}.{column}; this release's is {latest}")
                 }),
             ),

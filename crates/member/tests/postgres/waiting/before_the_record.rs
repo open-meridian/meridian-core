@@ -158,6 +158,25 @@ impl Store {
     }
 }
 
+impl Store {
+    /// Its migrate, stopped part-way on a database with no schema, is
+    /// finished by the next: a type of the name of `table`, which a file
+    /// from before the record makes, stands in for whatever stopped it.
+    fn finishes_one_cut_before(&self, table: &str) {
+        let schema = scratch_schema("cut");
+        let url = url_for(schema.name(), None);
+        let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+        client
+            .batch_execute(&format!("CREATE TYPE {table} AS ENUM ()"))
+            .unwrap();
+        let (migrated, said) = self.migrates(&url);
+        assert!(!migrated && said.contains(table), "not cut:\n{said}");
+        client.batch_execute(&format!("DROP TYPE {table}")).unwrap();
+        let (migrated, said) = self.migrates(&url);
+        assert!(migrated, "one cut at {table} was not finished:\n{said}");
+    }
+}
+
 /// Everything `client`'s schema holds: each relation's and function's
 /// catalog row, by the transaction that wrote it, and every row kept.
 fn whole(client: &mut postgres::Client) -> (String, String, String) {
@@ -204,7 +223,8 @@ fn a_street_database_from_before_the_record_is_refused_with_nothing_written() {
 }
 
 /// The instrument store kept no history of its schema then: it is told by
-/// the column its first file since the record adds, taken out here.
+/// the column its first file since the record adds, taken out here with the
+/// version it did not keep.
 #[test]
 fn an_instrument_database_from_before_the_record_is_refused_with_nothing_written() {
     let schema = scratch_schema("before");
@@ -213,7 +233,8 @@ fn an_instrument_database_from_before_the_record_is_refused_with_nothing_written
     assert!(migrated, "{said}");
     INSTRUMENT.refuses_at(
         &url,
-        "ALTER TABLE instrument_writer_took_over DROP COLUMN generation,
+        "DROP TABLE instrument_schema_version;
+         ALTER TABLE instrument_writer_took_over DROP COLUMN generation,
              ADD CONSTRAINT instrument_writer_took_over_pkey PRIMARY KEY (epoch)",
         &[
             "the instrument store's database",
@@ -246,4 +267,29 @@ fn a_street_database_with_no_schema_or_one_since_the_record_is_migrated() {
 #[test]
 fn an_instrument_database_with_no_schema_or_this_releases_is_migrated() {
     INSTRUMENT.migrates_no_schema_and_any_since(None);
+}
+
+#[test]
+fn a_configuration_migrate_cut_part_way_on_a_new_database_is_finished_by_the_next() {
+    CONFIG.finishes_one_cut_before("config_plugin_setting");
+}
+
+#[test]
+fn a_book_migrate_cut_part_way_on_a_new_database_is_finished_by_the_next() {
+    BOOK.finishes_one_cut_before("book_scrub");
+}
+
+#[test]
+fn a_lake_migrate_cut_part_way_on_a_new_database_is_finished_by_the_next() {
+    LAKE.finishes_one_cut_before("lake_writer_took_over");
+}
+
+#[test]
+fn a_street_migrate_cut_part_way_on_a_new_database_is_finished_by_the_next() {
+    STREET.finishes_one_cut_before("holding_pending");
+}
+
+#[test]
+fn an_instrument_migrate_cut_part_way_on_a_new_database_is_finished_by_the_next() {
+    INSTRUMENT.finishes_one_cut_before("instrument_writer_took_over");
 }

@@ -336,7 +336,8 @@ impl PostgresStore {
         // read in each of its transactions, and names no writer
         // (decisions/031 rule 3; re-review R2; review A1c N6).
         let created = schema_version::refuse_ahead(&mut *conn)
-            .and_then(|_| apply_schema(&mut *conn, SCHEMA))
+            .and_then(|_| schema_version::begin(&mut *conn))
+            .and_then(|()| apply_schema(&mut *conn, SCHEMA))
             .and_then(|()| CHANGES.install(&mut *conn).map_err(unavailable))
             .and_then(|()| schema_version::set(&mut *conn))
             .and_then(|()| Self::classes_to_the_enum(&mut conn, clock))

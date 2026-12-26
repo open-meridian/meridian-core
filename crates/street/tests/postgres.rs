@@ -1151,9 +1151,13 @@ fn migrating_applies_every_version_and_then_verifies() {
         .expect("could not apply the schema");
 
     let versions = applied_versions(&mut client);
-    let expected: Vec<i64> = meridian_street::migrations::MIGRATIONS
-        .iter()
-        .map(|m| m.version)
+    // Begun on a database with no schema, and said so before the first.
+    let expected: Vec<i64> = std::iter::once(meridian_changes::begun::BEGUN)
+        .chain(
+            meridian_street::migrations::MIGRATIONS
+                .iter()
+                .map(|m| m.version),
+        )
         .collect();
     assert_eq!(versions, expected);
     store.verify().expect("a migrated database must verify");

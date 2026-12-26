@@ -4768,7 +4768,12 @@ fn apply_migrations(conn: &mut Connection, clock: &dyn meridian_clock::Clock) ->
         }
         transaction::write(&mut *conn, unavailable, |tx| {
             tx.batch_execute(migration.sql).map_err(unavailable)?;
-            migrations::record(tx, migration, clock.now_ns())?;
+            let at_ns = clock.now_ns();
+            if meridian_changes::begun::begins(applied, migration.version) {
+                meridian_changes::begun::say(&mut **tx, "book_schema_migration", at_ns)
+                    .map_err(unavailable)?;
+            }
+            migrations::record(tx, migration, at_ns)?;
             Ok(())
         })?;
     }

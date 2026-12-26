@@ -116,7 +116,11 @@ fn a_deployment_at_this_releases_schema_is_ready_to_upgrade() {
         .query_one("SELECT count(*) FROM lake_schema_migration", &[])
         .unwrap()
         .get(0);
-    assert_eq!(lake as usize, meridian_lake::migrations::MIGRATIONS.len());
+    // Each migration's row, and the one that says the schema was begun here.
+    assert_eq!(
+        lake as usize,
+        meridian_lake::migrations::MIGRATIONS.len() + 1
+    );
 }
 
 #[test]
