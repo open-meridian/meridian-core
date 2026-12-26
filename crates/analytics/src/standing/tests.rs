@@ -31,7 +31,7 @@ const SECOND: i64 = 1_000_000_000;
 
 // ─── The parts alone ────────────────────────────────────────────────────────
 
-fn measure(
+pub(super) fn measure(
     definition: &str,
     breakdowns: &[&str],
     refresh: Refresh,
@@ -49,7 +49,7 @@ fn measure(
     }
 }
 
-fn standing_job(measures: Vec<MeasureRef>) -> Job {
+pub(super) fn standing_job(measures: Vec<MeasureRef>) -> Job {
     Job {
         account_ids: vec!["ACC-1".into()],
         measures,
@@ -58,7 +58,7 @@ fn standing_job(measures: Vec<MeasureRef>) -> Job {
     }
 }
 
-fn refusal(refused: &str) -> (RefusalStatus, Vec<String>) {
+pub(super) fn refusal(refused: &str) -> (RefusalStatus, Vec<String>) {
     let (status, fields, _) = read_refusal_status(refused).expect("a refusal with a status");
     (status, fields)
 }
@@ -281,7 +281,7 @@ type Prices = BTreeMap<(String, i32), (String, String, String)>;
 /// Prices by subject and kind, positions by account and instrument, and
 /// the datasets each client may read: the stores as a test moves them.
 #[derive(Clone, Default)]
-struct Live {
+pub(super) struct Live {
     prices: Arc<Mutex<Prices>>,
     positions: Arc<Mutex<BTreeMap<String, BTreeMap<String, String>>>>,
     entitled: Arc<Mutex<BTreeMap<String, Vec<String>>>>,
@@ -309,7 +309,7 @@ impl Live {
 
 /// The stores, their prices, positions and entitlements held where a test
 /// moves them; the lake's listing answering each client its own datasets.
-fn live_stores(base: Stores) -> (Stores, Live) {
+pub(super) fn live_stores(base: Stores) -> (Stores, Live) {
     let live = Live::default();
     {
         let mut prices = live.prices.lock().unwrap();
@@ -466,7 +466,11 @@ fn live_stores(base: Stores) -> (Stores, Live) {
 }
 
 /// A coordinator over `stores`, its clock the test's.
-fn coordinator(stores: &Stores, clock: &Arc<ManualClock>, settings: Settings) -> Arc<Coordinator> {
+pub(super) fn coordinator(
+    stores: &Stores,
+    clock: &Arc<ManualClock>,
+    settings: Settings,
+) -> Arc<Coordinator> {
     Coordinator::new(
         Arc::clone(&stores.bus),
         tokio::runtime::Handle::current(),
@@ -481,11 +485,11 @@ fn coordinator(stores: &Stores, clock: &Arc<ManualClock>, settings: Settings) ->
 }
 
 /// Run `f` off the runtime's own threads, as the bus runs a handler.
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+pub(super) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     tokio::task::spawn_blocking(f).await.unwrap()
 }
 
-fn scope() -> Option<Vec<String>> {
+pub(super) fn scope() -> Option<Vec<String>> {
     Some(vec!["ACC-1".into(), "ACC-2".into()])
 }
 
