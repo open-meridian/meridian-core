@@ -456,6 +456,65 @@ async fn a_hold_after_a_reroute_keeps_asking_where_it_was_rerouted() {
     assert_eq!(owners_heard(&heard), vec!["r2", "g2", "g2", "g2"]);
 }
 
+/// The same where the writer's successor raised its token during the hold
+/// and the map heard of it: the request was referred to the writer, and is
+/// not one a reader answers, whatever the token is now.
+#[tokio::test(start_paused = true)]
+async fn a_hold_after_a_readers_referral_asks_the_writer_at_its_next_token_too() {
+    let heard = Heard::default();
+    let map = Arc::new(OwnerMap::new());
+    map.seed(&[entry("lake", "control", "g2", 4)], 3);
+    let raised = Arc::clone(&map);
+    let asked = std::sync::atomic::AtomicUsize::new(0);
+    let bus = bus_over(Owners {
+        heard: Arc::clone(&heard),
+        answer: Box::new(move |_, owner, _| {
+            if owner == "r2" {
+                return Some(not_the_owner("g2", 4));
+            }
+            match asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                0 => None,
+                1 => {
+                    raised.seed(&[entry("lake", "control", "g2", 5)], 4);
+                    None
+                }
+                _ => Some(answered()),
+            }
+        }),
+    });
+    bus.route_by(Arc::clone(&map), items(&[])).unwrap();
+    bus.call(PRICES, "t", Vec::new(), None, Some(Duration::from_secs(5)))
+        .await
+        .expect("answered by the writer once it serves again");
+    assert_eq!(owners_heard(&heard), vec!["r2", "g2", "g2", "g2"]);
+}
+
+/// A reader names its writer under the token the read was routed by, which
+/// may be below the map's by the time it answers: a referral still, and
+/// followed to the writer.
+#[tokio::test(start_paused = true)]
+async fn a_readers_referral_is_followed_though_the_map_rose_meanwhile() {
+    let heard = Heard::default();
+    let map = Arc::new(OwnerMap::new());
+    map.seed(&[entry("lake", "control", "g2", 4)], 3);
+    let raised = Arc::clone(&map);
+    let bus = bus_over(Owners {
+        heard: Arc::clone(&heard),
+        answer: Box::new(move |_, owner, _| {
+            if owner == "r2" {
+                raised.seed(&[entry("lake", "control", "g2", 5)], 4);
+                return Some(not_the_owner("g2", 4));
+            }
+            Some(answered())
+        }),
+    });
+    bus.route_by(Arc::clone(&map), items(&[])).unwrap();
+    bus.call(PRICES, "t", Vec::new(), None, None)
+        .await
+        .expect("answered by the writer");
+    assert_eq!(owners_heard(&heard), vec!["r2", "g2"]);
+}
+
 /// The owners as a fake broker over time: each attempt's owner and the
 /// time it was given, and an attempt that takes time before it answers.
 struct Timed {

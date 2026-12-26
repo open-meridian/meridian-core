@@ -432,7 +432,10 @@ impl Bus {
                 }
                 Err(_) => Heard::Final,
             };
-            match retry.after(&heard, map, row, item, account, &sent) {
+            let next = retry.after(&heard, map, row, item, account, &sent);
+            let row = &retry.asks(row);
+            let asked = &Asked { row, ..*asked };
+            match next {
                 Next::Return => return answered,
                 Next::Send(to) => sent = to,
                 // Read or not, sent once more, inside the deadline.

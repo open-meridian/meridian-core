@@ -608,13 +608,26 @@ pub enum Next {
     Unavailable,
 }
 
-/// One request's retry state (5.4): whether its one re-route is spent.
+/// One request's retry state (5.4): whether its one re-route is spent, and
+/// whether whoever refused it named the writer that answers it.
 #[derive(Debug, Default)]
 pub struct Retry {
     rerouted: bool,
+    referred: bool,
 }
 
 impl Retry {
+    /// `row` as this request asks it now: a read referred to a writer is the
+    /// writer's from then on, whatever its token becomes. The readers would
+    /// refuse it again.
+    pub fn asks(&self, row: &Row) -> Row {
+        let answerer = match row.answerer {
+            Answerer::Readers if self.referred => Answerer::Writer,
+            said => said,
+        };
+        Row { answerer, ..*row }
+    }
+
     /// What to do after `heard`, for an attempt on `item` of `store` sent
     /// to `sent`, the map corrected from the facts upward by token. `row`
     /// says which segment a named owner is addressed by; `account`, whether
@@ -668,6 +681,13 @@ impl Retry {
                 let mut behind = false;
                 if let Some((segment, token, position)) = named {
                     let lower = mapped.as_ref().is_some_and(|(_, held)| token < held.token);
+                    // A reader names its writer under the token the read
+                    // was routed by, which the map may be above by now.
+                    self.referred = !lower
+                        || sent
+                            .routed
+                            .as_ref()
+                            .is_some_and(|sent| token == Token::new(sent.generation, sent.epoch));
                     if !lower {
                         // Not lower: the map corrected where it is above,
                         // and the named owner asked once. An equal token
@@ -691,7 +711,7 @@ impl Retry {
                 // the answer is from behind it.
                 let held = match mapped {
                     Some((routed, owner)) => Address {
-                        owner: addressed(row.answerer, &owner),
+                        owner: addressed(self.asks(row).answerer, &owner),
                         routed: Some(owner.token.routed(&routed)),
                     },
                     None => sent.clone(),
