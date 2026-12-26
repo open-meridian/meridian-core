@@ -67,6 +67,12 @@ pub enum StoreError {
     #[error("{0}")]
     Held(String),
 
+    /// A write that may take more locks than its database's lock table has
+    /// room for ([`crate::gate`]): refused OVERLOADED with a long
+    /// retry-after, never for good, until the server's setting is raised.
+    #[error("{0}")]
+    PastLockBudget(String),
+
     /// A restatement that changes its row key's valid time or first subject
     /// (step 3d; the-lake rule 5, ruled 2026-11-12): refused
     /// INVALID_ARGUMENT naming the field, `field` its path within the row
@@ -148,6 +154,11 @@ impl StoreError {
                 meridian_changes::moves::HELD_RETRY_SECONDS,
                 words,
             ),
+            StoreError::PastLockBudget(words) => meridian_bus::refusal_retrying(
+                meridian_pb::v1::RefusalReason::Overloaded as i32,
+                PAST_LOCK_BUDGET_RETRY_SECONDS,
+                words,
+            ),
             StoreError::ShardFenced(fenced) => {
                 meridian_bus::refusal(meridian_pb::v1::RefusalReason::ShardFenced as i32, fenced)
             }
@@ -170,6 +181,10 @@ impl StoreError {
         }
     }
 }
+
+/// The retry-after of a write past its database's whole lock budget: an
+/// admin raises a setting and starts the server again before it is recorded.
+const PAST_LOCK_BUDGET_RETRY_SECONDS: u32 = 60;
 
 /// The shard stamp of a batch's part at `place`: none where the part was
 /// sent by no shard, or the batch names none ([`WriteAheadBatch::shards`]).

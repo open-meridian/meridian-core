@@ -2395,6 +2395,7 @@ fn again(failed: &StoreError) -> StoreError {
             group: *group,
         },
         StoreError::Held(words) => StoreError::Held(words.clone()),
+        StoreError::PastLockBudget(words) => StoreError::PastLockBudget(words.clone()),
         StoreError::KeyFixed {
             data_type,
             row_key,
@@ -3924,8 +3925,13 @@ impl Store for PostgresStore {
             Ok(done) => done,
             // An unexpected database error: each part tried again alone
             // (section 6.5), so it is refused only for the part it was. A
-            // part that did commit is decided unchanged the second time.
-            Err(StoreError::Unavailable(failed) | StoreError::Unserved(failed)) => {
+            // part that did commit is decided unchanged the second time. And
+            // one of more locks than there is room for, where each may fit.
+            Err(
+                StoreError::Unavailable(failed)
+                | StoreError::Unserved(failed)
+                | StoreError::PastLockBudget(failed),
+            ) => {
                 tracing::warn!(
                     dataset,
                     parts = each.len(),

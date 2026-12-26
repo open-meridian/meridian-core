@@ -1715,7 +1715,7 @@ async fn written_until_gone(
             // INTERIM(v32): a write to a dataset wholly in a lake database that answers waits in the stream behind one to a database that does not: its caller hears DEADLINE_EXCEEDED, or OVERLOADED with a retry-after, and a write not acknowledged may have been recorded; so do a write to a dataset whose ranges span writer groups, kept by the lake or not, or to one it keeps whose ranges span databases, and every write behind it, while database 0 is silent, its aliases read there, or, for a key about a record that replaced another, while a database holding one of the dataset's open ranges is, and any other too while those do not hold all of them, as before a range has moved home; one to a dataset not kept whose ranges are one writer group's and span databases holds nothing behind it, its rows passed over meanwhile with a warning and served to no reader; such a write sent to a member itself, kept or not, is refused UNAVAILABLE meanwhile, to be sent again; ended by A2, which lands with the lake's test a_write_to_the_first_database_is_acknowledged_while_the_second_is_silent green; the cluster check's pause of the lake is not asserted while this stands, and a run that keeps its bound says the registered gap was not met here, never that it is closed
             // Where a move's switch holds it past its bound, each write
             // this group answers is refused for it (review c5r M2).
-            let held = writer.held_refusals(&batch);
+            let mut held = writer.held_refusals(&batch);
             let took = taken_past_a_switch(&mut writer, batch).await;
             let took = match (took, each) {
                 // An unexpected database error: each write tried alone, in the
@@ -1723,7 +1723,11 @@ async fn written_until_gone(
                 // writer goes on from the position the lake holds, as ever.
                 // INTERIM(v32): a write to a range this writer holds and does not serve is refused here each time it is taken, with every row written beside it to its dataset's other ranges, so nothing behind it in the stream is recorded for this writer's group, its other ranges' writes too, until that range is served again; gone when v32 takes the stream off the write path
                 (
-                    Err(StoreError::Unavailable(failed) | StoreError::Unserved(failed)),
+                    Err(
+                        StoreError::Unavailable(failed)
+                        | StoreError::Unserved(failed)
+                        | StoreError::PastLockBudget(failed),
+                    ),
                     Some(each),
                 ) => {
                     tracing::warn!(
@@ -1733,6 +1737,8 @@ async fn written_until_gone(
                     );
                     let mut alone = Ok(Vec::new());
                     for write in each {
+                        // Refused for it, those before it recorded.
+                        held = writer.held_refusals(std::slice::from_ref(&write));
                         match tokio::task::block_in_place(|| writer.take(vec![write])) {
                             Ok(answers) => {
                                 answer_when_settled(&lake, &client, &mut writer, answers).await
@@ -1753,8 +1759,9 @@ async fn written_until_gone(
                     return Err(format!("the lake's writer was fenced: {fenced}"));
                 }
                 Err(failed) => {
-                    if let StoreError::Held(words) = &failed {
-                        answer(&client, held_naming(held, words)).await;
+                    if let StoreError::Held(words) | StoreError::PastLockBudget(words) = &failed {
+                        let past = matches!(failed, StoreError::PastLockBudget(_));
+                        answer(&client, held_naming(held, words, past)).await;
                     }
                     tracing::warn!(
                         %failed,
@@ -1803,13 +1810,19 @@ pub async fn cut(lake: &Arc<Lake>, batch: &mut Vec<Taken>) -> Vec<Taken> {
 
 /// A held batch's refusals (review c5r M2), each in `words` where they
 /// name an item its move let go and has not opened (M2 4.2 step 5; DL
-/// 2026-12-19): refused naming it and why.
-fn held_naming(held: Answers, words: &str) -> Answers {
-    if !meridian_changes::is_not_served(words) {
+/// 2026-12-19): refused naming it and why. One `past` the database's whole
+/// lock budget is refused in its own words too.
+fn held_naming(held: Answers, words: &str, past: bool) -> Answers {
+    if !past && !meridian_changes::is_not_served(words) {
         return held;
     }
+    let refused = match past {
+        true => StoreError::PastLockBudget(words.to_string()),
+        false => StoreError::Held(words.to_string()),
+    };
+    let refused = refused.on_the_bus();
     held.into_iter()
-        .map(|(to, _)| (to, Err(StoreError::Held(words.to_string()).on_the_bus())))
+        .map(|(to, _)| (to, Err(refused.clone())))
         .collect()
 }
 

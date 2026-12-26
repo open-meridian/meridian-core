@@ -315,6 +315,7 @@ impl PostgresStore {
                 ),
             ),
             NoRoom::Unasked(failed) => failed,
+            NoRoom::Never(budget) => never_fits(locks, budget),
         })
     }
 
@@ -510,7 +511,7 @@ impl PostgresStore {
     ) -> Result<()> {
         self.know(datasets, found);
         let locks = found.values().sum::<u64>() * A_MONTH_READ;
-        match place.grows_to(Asks::Read, locks, || held_by_others(client))? {
+        match place.grows_to(locks, || held_by_others(client))? {
             true => Ok(()),
             false => Err(no_room(Asks::Read, &grown(locks))),
         }
@@ -524,10 +525,11 @@ impl PostgresStore {
         parts: impl Iterator<Item = (&'a str, &'a [Observation])>,
     ) -> Result<(Place, Connection)> {
         let end = self.given_up_at();
-        let mut months = 0;
+        let (mut months, mut writes) = (0, 0);
         if self.joined.gate().share().is_some() {
             let mut anchors: BTreeMap<&str, BTreeSet<u16>> = BTreeMap::new();
             for (dataset, rows) in parts {
+                writes += 1;
                 let subjects: BTreeSet<&str> = rows.iter().map(Observation::subject).collect();
                 let hashed = subjects.into_iter().map(crate::range::hash);
                 anchors.entry(dataset).or_default().extend(hashed);
@@ -543,7 +545,14 @@ impl PostgresStore {
                 };
             }
         }
-        let place = self.room(Asks::Write, months * A_MONTH_WRITTEN + MADE_IN_IT, end)?;
+        let locks = months * A_MONTH_WRITTEN + MADE_IN_IT;
+        let place = self.room(Asks::Write, locks, end).inspect_err(|failed| {
+            // Several together are each tried alone, and may fit.
+            if writes == 1 && matches!(failed, StoreError::PastLockBudget(_)) {
+                let gate = self.joined.gate();
+                gate.says_refused(locks, gate.budget().unwrap_or_default());
+            }
+        })?;
         self.conn_at(place, end)
     }
 
@@ -584,12 +593,12 @@ impl PostgresStore {
             false => known.values().sum(),
         };
         room.locks += months * A_MONTH_WRITTEN;
-        match room
-            .place
-            .grows_to(Asks::Write, room.locks, || held_by_others(tx))?
-        {
+        match room.place.grows_to(room.locks, || held_by_others(tx))? {
             true => Ok(()),
-            false => Err(no_room(Asks::Write, &grown(room.locks))),
+            false => match self.joined.gate().budget() {
+                Some(budget) if room.locks > budget => Err(never_fits(room.locks, budget)),
+                _ => Err(no_room(Asks::Write, &grown(room.locks))),
+            },
         }
     }
 
@@ -641,6 +650,16 @@ fn too_wide(dataset: &str, asked: u64, budget: u64) -> Result<()> {
         dataset: dataset.to_string(),
         words,
     })
+}
+
+/// A write refused before it is sent, or with nothing kept, and not for
+/// good: its caller cannot make it take fewer.
+fn never_fits(locks: u64, budget: u64) -> StoreError {
+    StoreError::PastLockBudget(format!(
+        "overloaded: the write may take {locks} locks, and the database's lock table has room \
+         for {budget}: nothing of it is recorded, and it may be once max_locks_per_transaction \
+         is raised (database.brought.maxLocksPerTransaction where the chart brings the database)"
+    ))
 }
 
 fn grown(locks: u64) -> String {

@@ -204,7 +204,7 @@ fn a_row_stamped_before_the_cut_off_and_committed_between_two_runs_is_in_the_lat
 #[test]
 fn a_write_asked_during_a_run_is_recorded_before_the_next() {
     let lake = named();
-    let store = Arc::new(store_of(&lake, 2 * A_READ));
+    let store = Arc::new(lake.member_of(2 * A_READ));
     let mut writing = None;
     let mut query = of_all(&lake, true);
     query.as_of_ns = 10;

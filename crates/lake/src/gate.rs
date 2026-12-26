@@ -25,11 +25,13 @@
 //! nothing, so a write asked meanwhile goes ahead of it.
 //!
 //! One dataset's read past the whole budget is refused before anything of it
-//! is sent (`room.rs`): no wait makes it room.
+//! is sent (`room.rs`): no wait makes it room. So is a write, to be asked
+//! again: its caller cannot make one row's narrower, and it is recorded once
+//! the server's setting is raised.
 //!
 //! KNOWN GAP: any other that needs more than the whole budget goes alone
-//! without that look, and is said once: a write, the counts of every month,
-//! a member's own read (its change log, a calendar's re-check), and an
+//! without that look, and is said once: the counts of every month, a
+//! member's own read (its change log, a calendar's re-check), and an
 //! assessment's look at its row. Any other read of several datasets, a
 //! page's rows and a listing too, is made in runs, each held to the share
 //! by itself (`postgres/reads.rs`).
@@ -88,8 +90,10 @@ struct Counts {
     of_the_lake: u64,
     /// What the transactions in flight may take.
     in_flight: u64,
-    /// Whether one past the whole budget was said.
+    /// Whether one past the whole budget was said, and a write refused for
+    /// it since the server's figures were read to be others.
     said: bool,
+    said_refused: bool,
     next: u64,
     writes: VecDeque<u64>,
     reads: VecDeque<u64>,
@@ -143,6 +147,9 @@ pub(crate) enum NoRoom<E> {
     Server(u64, u64),
     /// The server was not asked what they hold.
     Unasked(E),
+    /// A write that may take more than the whole budget, which no wait makes
+    /// room for.
+    Never(u64),
 }
 
 /// A transaction's turn in its queue, left as this is dropped, whichever way
@@ -190,7 +197,12 @@ impl Gate {
     /// The server's figures, as a connection just opened to it reads them.
     /// A budget too small for one read of a deep history is said once.
     pub(crate) fn server(&self, setting: u64, connections: u64) {
-        let was = self.counts().server.replace((setting, connections));
+        let was = {
+            let mut counts = self.counts();
+            let was = counts.server.replace((setting, connections));
+            counts.said_refused &= was == Some((setting, connections));
+            was
+        };
         let budget = budget_of(setting, connections);
         if was != Some((setting, connections)) && budget < DEEP_MONTHS * A_MONTH_READ {
             tracing::warn!(
@@ -201,6 +213,21 @@ impl Gate {
                 "the database's lock table has no room for one read of 60 years of history \
                  beside its other sessions: such a read may be refused as overloaded, and \
                  other sessions' statements with it. Raise max_locks_per_transaction to 512 \
+                 (database.brought.maxLocksPerTransaction where the chart brings the database)"
+            );
+        }
+    }
+
+    /// A write that may take `locks`, more than `budget`, was refused: said
+    /// once, however often it is asked again.
+    pub(crate) fn says_refused(&self, locks: u64, budget: u64) {
+        if !std::mem::replace(&mut self.counts().said_refused, true) {
+            tracing::warn!(
+                locks,
+                budget,
+                "a write needs more locks than the database's lock table has room for beside \
+                 its other sessions, and is refused as overloaded each time it is sent until \
+                 there is room for it. Raise max_locks_per_transaction \
                  (database.brought.maxLocksPerTransaction where the chart brings the database)"
             );
         }
@@ -259,7 +286,9 @@ impl Gate {
                     && (counts.in_flight == 0 || counts.in_flight + locks <= share)
             };
             let mut came = its_turn(&counts);
-            if came && locks > budget {
+            if asks == Asks::Write && locks > budget {
+                return Err(NoRoom::Never(budget));
+            } else if came && locks > budget {
                 counts.says_too_wide(locks, budget);
             } else if came && locks > share && !end.left().is_zero() {
                 // The counts let go as it asks: a write that comes goes ahead.
@@ -428,11 +457,10 @@ impl Place {
     /// Whether its transaction may take `locks` in all: the more of them
     /// taken now where there is room, and never waited for, as it is begun.
     /// Past the member's share, where it is alone and `held` leaves it room
-    /// on the server, asked once. A read that grew past the whole budget may
+    /// on the server, asked once. One that grew past the whole budget may
     /// not: asked again, it is told so before it begins.
     pub(crate) fn grows_to<E>(
         &mut self,
-        asks: Asks,
         locks: u64,
         held: impl FnOnce() -> Result<u64, E>,
     ) -> Result<bool, E> {
@@ -443,21 +471,15 @@ impl Place {
         let (budget, share) = counts.limits().unwrap_or((u64::MAX, u64::MAX));
         let alone = counts.in_flight == self.locks;
         let in_all = counts.in_flight - self.locks + locks;
-        if in_all > share && !alone {
+        if locks > budget || (in_all > share && !alone) {
             return Ok(false);
-        }
-        if locks > budget {
-            if asks == Asks::Read {
-                return Ok(false);
-            }
-            counts.says_too_wide(locks, budget);
         }
         // Its own from here on, so that none comes beside it as it asks: a
         // transaction refused gives it all back as it ends.
         counts.in_flight = in_all;
         drop(counts);
         self.locks = locks;
-        let room = locks <= share || locks > budget || held()? + locks <= budget;
+        let room = locks <= share || held()? + locks <= budget;
         self.wide.fetch_or(room && locks > share, Ordering::Relaxed);
         Ok(room)
     }
@@ -650,23 +672,40 @@ mod tests {
     fn one_past_the_budget_asks_nothing() {
         let (gate, _) = beside(0);
         let asks = || -> Result<u64, &str> { panic!("asked") };
-        let mut place = gate.enter(Asks::Write, 401, soon(), asks).unwrap();
-        assert!(place.grows_to(Asks::Write, 500, asks).unwrap());
+        drop(gate.enter(Asks::Read, 401, soon(), asks).unwrap());
+        let beside = gate.enter(Asks::Read, 50, soon(), nobody).unwrap();
+        let write = gate.enter(Asks::Write, 401, long(), asks);
+        assert_eq!(write.unwrap_err(), NoRoom::Never(400), "and waits for none");
+        drop(beside);
+        let mut place = gate.enter(Asks::Write, 50, soon(), asks).unwrap();
+        assert!(!place.grows_to(401, asks).unwrap());
+        drop(place);
+        assert_eq!(gate.in_flight(), (0, 0));
+    }
+
+    #[test]
+    fn a_write_refused_for_the_budget_is_said_once_until_the_servers_figures_change() {
+        let gate = Arc::<Gate>::default();
+        gate.server(512, 107);
+        gate.says_refused(30_000, 28_896);
+        gate.server(512, 107);
+        assert!(
+            gate.counts().said_refused,
+            "a connection opened changes none"
+        );
+        gate.server(520, 107);
+        assert!(!gate.counts().said_refused);
     }
 
     #[test]
     fn a_place_that_grows_past_the_share_asks_once_and_never_waits() {
         let (gate, _) = beside(0);
         let mut place = gate.enter(Asks::Read, 50, soon(), nobody).unwrap();
-        assert!(place
-            .grows_to(Asks::Read, 200, || Ok::<_, &str>(200))
-            .unwrap());
+        assert!(place.grows_to(200, || Ok::<_, &str>(200)).unwrap());
         assert!(place.wide().load(Ordering::Relaxed));
         drop(place);
         let mut place = gate.enter(Asks::Read, 50, soon(), nobody).unwrap();
-        assert!(!place
-            .grows_to(Asks::Read, 200, || Ok::<_, &str>(201))
-            .unwrap());
+        assert!(!place.grows_to(200, || Ok::<_, &str>(201)).unwrap());
         assert!(!place.wide().load(Ordering::Relaxed), "nothing was read");
         drop(place);
         assert_eq!(gate.in_flight(), (0, 0));
@@ -703,20 +742,13 @@ mod tests {
     fn a_place_grows_where_there_is_room_and_never_waits() {
         let gate = gate(100);
         let mut place = gate.enter(Asks::Read, 40, soon(), nobody).unwrap();
-        assert!(place.grows_to(Asks::Read, 60, nobody).unwrap());
-        assert!(
-            place.grows_to(Asks::Read, 10, nobody).unwrap(),
-            "less is no more"
-        );
+        assert!(place.grows_to(60, nobody).unwrap());
+        assert!(place.grows_to(10, nobody).unwrap(), "less is no more");
         let beside = gate.enter(Asks::Read, 40, soon(), nobody).unwrap();
-        assert!(!place.grows_to(Asks::Read, 61, nobody).unwrap());
+        assert!(!place.grows_to(61, nobody).unwrap());
         assert_eq!(gate.in_flight(), (100, 0));
         drop(beside);
-        assert!(
-            !place.grows_to(Asks::Read, 500, nobody).unwrap(),
-            "past it all"
-        );
-        assert!(place.grows_to(Asks::Write, 500, nobody).unwrap(), "alone");
+        assert!(!place.grows_to(500, nobody).unwrap(), "past it all");
         drop(place);
         assert_eq!(gate.in_flight(), (0, 0));
     }

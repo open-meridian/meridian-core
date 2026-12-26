@@ -74,6 +74,12 @@ impl Lake {
         PostgresStore::connect(&url, sessions).unwrap()
     }
 
+    /// A member of `share`, one of a hundred alike: a write past it fits the
+    /// budget.
+    fn member_of(&self, share: u64) -> PostgresStore {
+        self.member(4).among(400).with_lock_budget(100 * share)
+    }
+
     /// The member's sessions, by the server's own names for them.
     fn sessions(&self) -> Vec<i32> {
         let found = self.raw().query(
@@ -168,7 +174,7 @@ fn two_reads_past_the_share_go_one_after_the_other_and_both_are_answered() {
 fn a_write_asked_while_a_read_waits_is_recorded_before_it() {
     let lake = Lake::of(1);
     let dataset = lake.datasets[0].clone();
-    let store = Arc::new(lake.member(4).with_lock_budget(A_READ + A_READ / 2));
+    let store = Arc::new(lake.member_of(A_READ + A_READ / 2));
     let (go, first) = held(&store, &dataset);
     let waits = {
         let (store, dataset) = (Arc::clone(&store), dataset.clone());
@@ -202,7 +208,7 @@ fn a_write_asked_while_a_read_waits_is_recorded_before_it() {
 fn a_place_is_given_back_after_an_error_a_panic_and_a_caller_that_gave_up() {
     let lake = Lake::of(1);
     let dataset = &lake.datasets[0];
-    let store = Arc::new(lake.member(4).with_lock_budget(A_READ));
+    let store = Arc::new(lake.member_of(A_READ));
     let query = latest_query(dataset, "INS-1", true);
     // Its epoch adopted, which no ask with an end does.
     let again = vec![trade(dataset, "m0", "INS-1", FROM_NS)];
@@ -287,7 +293,7 @@ fn a_read_that_finds_more_months_than_were_known_is_counted_at_them() {
 fn a_write_to_a_range_made_since_it_was_counted_is_counted_at_its_lineage() {
     let lake = Lake::of(2);
     let (split, other) = (&lake.datasets[0], &lake.datasets[1]);
-    let store = Arc::new(lake.member(4).with_lock_budget(A_READ + A_WRITE));
+    let store = Arc::new(lake.member_of(A_READ + A_WRITE));
     let row = |key: &str, at: i64| vec![trade(split, key, "INS-1", FROM_NS + at)];
     store.record(split, row("a", 1), 2).unwrap();
     // Split and given months by another member, unknown to this one.
@@ -333,6 +339,44 @@ fn a_read_of_few_months_by_its_window_waits_for_nothing() {
     assert_eq!(store.locks_in_flight().1, A_READ);
     go.send(()).unwrap();
     first.join().unwrap();
+}
+
+/// A write that needs more than the whole budget is refused before anything
+/// of it is sent: to be asked again, never for good, naming the setting that
+/// lets it through.
+#[test]
+fn a_write_past_the_whole_budget_is_refused_before_it_is_sent() {
+    use meridian_pb::v1::RefusalReason::Overloaded;
+    let lake = Lake::of(1);
+    let dataset = &lake.datasets[0];
+    let short = lake.member(1).with_lock_budget(A_WRITE - 1);
+    let row = || vec![trade(dataset, "w", "INS-1", FROM_NS + 1)];
+    let parts = |store: &PostgresStore| store.record_parts(dataset, vec![row(), row()], &[], 2);
+    // One that was sent would wait here for the head.
+    let mut raw = lake.raw();
+    let (locked, is_locked) = std::sync::mpsc::channel();
+    let head = std::thread::spawn(move || {
+        let mut head = raw.transaction().unwrap();
+        head.execute("SELECT 1 FROM lake_partition FOR UPDATE", &[])
+            .unwrap();
+        locked.send(()).unwrap();
+        std::thread::sleep(Duration::from_secs(3));
+    });
+    is_locked.recv().unwrap();
+    let alone = short.record(dataset, row(), 2);
+    for refused in parts(&short).into_iter().chain([alone]) {
+        let said = refused.expect_err("it never fits").on_the_bus();
+        let reason = meridian_bus::read_refusal(&said).map(|(reason, _)| reason);
+        assert_eq!(reason, Some(Overloaded as i32), "{said}");
+        assert_eq!(meridian_bus::refusal_retry_after(&said), Some(60));
+        assert!(said.contains("max_locks_per_transaction"), "{said}");
+    }
+    assert!(!head.is_finished(), "refused, and never sent");
+    head.join().unwrap();
+    assert_eq!(short.locks_in_flight(), (Some(A_WRITE - 1), 0, 0));
+    let raised = lake.member(1).with_lock_budget(A_WRITE);
+    assert_eq!(read(&raised, dataset).unwrap(), ["m0"], "nothing was kept");
+    raised.record(dataset, row(), 2).unwrap();
 }
 
 #[test]
