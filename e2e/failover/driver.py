@@ -108,6 +108,7 @@ PER_KEY = int(os.environ.get("DRIVER_PER_KEY", "400"))
 RUN_OF = 40
 WORKERS = 2
 STOP = "/tmp/stop"
+KEYED_ASK = "/tmp/keyed-ask"
 # The person every order is recorded for (a recorded order is a user's act,
 # W11.2): vouched for as the dashboard vouches, signed with a key made for
 # the run (e2e/failover/run.py), whose public half the run puts beside the
@@ -166,6 +167,7 @@ def refused(kind, ident, began, said):
     now = time.time()
     text = said if isinstance(said, str) else refusal_words(said)
     kept("/tmp/refused", f"REFUSED {kind} {ident} {int(now * 1000)} {int((now - began) * 1000)} {text}")
+    noted("ENDED", kind, ident, "refused" if definitely_not(said) else "unknown", "-")
 
 
 def refusal_words(failed):
@@ -332,6 +334,12 @@ def read_edn(key, numbers):
 # ── data -> lake ────────────────────────────────────────────────────────────
 
 
+def noted(what, *words):
+    """`<what> <words>` in /tmp/<what>: SENT, ENDED and KEYED, a write as it is
+    sent, as it ends and as it is sent again (one_outcome.py says each)."""
+    kept(f"/tmp/{what.lower()}", " ".join(map(str, (what, *words))))
+
+
 class Recording(data.Role):
     seed = False
 
@@ -400,11 +408,13 @@ async def drive_data(plugin, gen):
             basis=ops.PriceBasis.PRICE_BASIS_PER_UNIT,
         )
         began = time.time()
+        noted("SENT", "price", key, int(began * 1000))
         try:
             done = await bounded(stub.RecordPrices(ops.RecordPricesParams(prices=[price])))
             took("price", began)
             if done.recorded + done.restated + done.unchanged == 1:
                 acked("price", key)
+                noted("ENDED", "price", key, "recorded", key)
             else:
                 # Answered, and its one row not counted (CI 43656183991, ha:
                 # every price after its range moved to another writer group
@@ -510,6 +520,18 @@ class Book:
                 return account
         return None
 
+    def order_of(self, number, account):
+        return ops.RecordOrderParams(
+            account_id=account, instrument_id=INSTRUMENT, side=ops.Side.SIDE_BUY,
+            quantity=decimal("1"), order_type=ops.OrderType.ORDER_TYPE_MARKET,
+            # Good till cancelled, never a day order: an unreleased day order
+            # expires at the deployment's day end, a change of its own, and the
+            # reads below order the list by each order's last change -- a run
+            # crossing midnight read its lists reordered (CI run 42536769361).
+            time_in_force=ops.TimeInForce.TIME_IN_FORCE_GOOD_TILL_CANCELLED,
+            venue_order_id=str(number), origin=ops.OrderOrigin.ORDER_ORIGIN_TELEPHONED,
+            idempotency_key=f"drive-{number}", acting_for=self.person.assertion())
+
     async def append(self, process):
         async with self.lock:
             account = self.key_now()
@@ -529,18 +551,9 @@ class Book:
         value = append_edn(key, number)
         self.history.write("invoke", process, value)
         began = time.time()
+        noted("SENT", "order", number, int(began * 1000))
         try:
-            done = await bounded(self.stub.RecordOrder(ops.RecordOrderParams(
-                account_id=account, instrument_id=INSTRUMENT, side=ops.Side.SIDE_BUY,
-                quantity=decimal("1"), order_type=ops.OrderType.ORDER_TYPE_MARKET,
-                # Good till cancelled, never a day order: an unreleased day
-                # order expires at the deployment's day end, a change of its
-                # own, and the reads below order the list by each order's
-                # last change -- a run crossing midnight read its lists
-                # reordered (CI run 42536769361). Nothing else changes these.
-                time_in_force=ops.TimeInForce.TIME_IN_FORCE_GOOD_TILL_CANCELLED,
-                venue_order_id=str(number), origin=ops.OrderOrigin.ORDER_ORIGIN_TELEPHONED,
-                idempotency_key=f"drive-{number}", acting_for=self.person.assertion())))
+            done = await bounded(self.stub.RecordOrder(self.order_of(number, account)))
         except (asyncio.TimeoutError, grpc.aio.AioRpcError) as failed:
             refused("order", number, began, failed)
             if definitely_not(failed):
@@ -553,7 +566,16 @@ class Book:
         took("order", began)
         self.history.write("ok", process, value)
         acked("order", done.order.order_id)
+        noted("ENDED", "order", number, "recorded", done.order.order_id)
         return "ok"
+
+    async def again(self, number, account):
+        """That order sent again: no append of the history, being held once."""
+        try:
+            said = (await bounded(self.stub.RecordOrder(self.order_of(number, account)))).order.order_id
+        except (asyncio.TimeoutError, grpc.aio.AioRpcError) as failed:
+            said = f"- {words(failed)}"
+        noted("KEYED", number, account, said)
 
     async def read(self, process):
         account = self.key_now() or ACCOUNTS[0]
@@ -632,9 +654,19 @@ async def worker(book, slot, gen):
         await asyncio.sleep(0.25 if said == "ok" else 1.0)
 
 
+async def keyed(book):
+    """`<number> <account>` in KEYED_ASK: that order sent again."""
+    while not stopped():
+        if os.path.exists(KEYED_ASK):
+            with open(KEYED_ASK, encoding="utf-8") as held:
+                await book.again(*held.read().split())
+            os.remove(KEYED_ASK)
+        await asyncio.sleep(0.5)
+
+
 async def drive_oms(plugin, gen):
     book = Book(plugin, gen, History("/tmp/history.edn"))
-    await asyncio.gather(*(worker(book, slot, gen) for slot in range(WORKERS)))
+    await asyncio.gather(keyed(book), *(worker(book, slot, gen) for slot in range(WORKERS)))
 
 
 # ── The ems stand-in: the order-plugin class's subject ─────────────────────

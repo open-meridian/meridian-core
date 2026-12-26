@@ -160,6 +160,7 @@ FIGURES = os.environ.get("E2E_FAILOVER_FIGURES", ".e2e-failover-figures.jsonl")
 # so the run and CI's claims-check judge a line by one rule.
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools"))
 import claims as claims_tool  # noqa: E402
+import one_outcome  # noqa: E402
 import second_database  # noqa: E402
 import shard_accounts  # noqa: E402
 import chart_restricted  # noqa: E402
@@ -8244,6 +8245,7 @@ def window_held(s, what, began_ms, ended_ms):
     if p99 is not None:
         claim(s, "rebalance", what, p99 / 1000, HOLD_SECONDS,
               {"move_s": round((ended_ms - began_ms) / 1000, 2), "writes": len(took)})
+    one_outcome.window(s, sys.modules[__name__], what, began_ms, until_ms)
 
 
 def refused_between(s, what, windows):
@@ -8895,7 +8897,9 @@ def moves(s, dash):
     # An account of group 0's database to group 1's.
     held = [a for a in accounts[1:] if psql(f"select partition from book_account where account_id = '{a}'") in zeros]
     if held and ones:
+        one_outcome.keyed_sent(s, sys.modules[__name__], held[0])
         a_move(s, dash, "book", "account", held[0], ones[0], (0, 1))
+        one_outcome.keyed_again(s, sys.modules[__name__], "rebalance")
     else:
         s.check(False, f"rebalance: an account in group 0's database to move ({held}, {ones})")
     moved_back = lake_in_one and a_move(s, dash, "lake", "range", UNSPLIT, 0, (1, 0))
@@ -10879,6 +10883,7 @@ def main():
             if PROFILE == "ha":
                 try:
                     second_database.lost_each(s, sys.modules[__name__])
+                    one_outcome.keyed_again(s, sys.modules[__name__], "second database")
                 except SystemExit as stopped:
                     s.check(False, f"second database: {stopped}")
         try:
