@@ -282,12 +282,11 @@ fn failed_over_to(url: &str, tables: &[String]) {
     client.batch_execute(&(back + "COMMIT;")).unwrap();
 }
 
-/// A move's target failed over to before the open, the database the account
-/// left not let go yet: the open is made again, by the control group's sweep
-/// or by the same request sent again, and once; the other of the two then
-/// opens nothing more, and the account is written.
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn an_open_its_targets_failover_lost_is_made_again_once() {
+/// Its target's database failed over to before the open, `settled` or not
+/// where it was before that: the open is made again, by the control group's
+/// sweep or by the same request sent again, and once; the other of the two
+/// then opens nothing more, and the account is written.
+async fn an_open_lost_is_made_again_once(settled: bool) {
     for (tag, by_sweep) in [("SWEPT", true), ("ASKED", false)] {
         let m = Moving::begun(&format!("ACC-OPEN-LOST-{tag}")).await;
         let (account, to) = (m.asked.account_id.clone(), m.asked.target_partition.clone());
@@ -300,9 +299,12 @@ async fn an_open_its_targets_failover_lost_is_made_again_once() {
             Ok(())
         };
         points::arm(point, &account, Arc::new(keeps));
-        m.ask_not_let_go().await;
+        match settled {
+            true => drop(m.ask().await.expect("moved there and opened")),
+            false => m.ask_not_let_go().await,
+        }
         points::disarm(point, &account);
-        assert_eq!(m.rows(), [m.there(), m.there()], "not let go");
+        assert_eq!(m.rows(), [m.there().filter(|_| !settled), m.there()]);
         let opens = || {
             let opens = |d| {
                 let journal = m.spread.database(d).journal(&account).unwrap();
@@ -326,4 +328,18 @@ async fn an_open_its_targets_failover_lost_is_made_again_once() {
         wrote.expect("written where it is open");
         blocking(move || drop(m));
     }
+}
+
+/// Lost before the database the account left had let go of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_open_its_targets_failover_lost_is_made_again_once() {
+    an_open_lost_is_made_again_once(false).await;
+}
+
+/// Lost once the database the account left had let go of it: the line at
+/// placing.rs `brought_from`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "a known gap until v33: an account whose open is lost once the database it left let go of it stays closed"]
+async fn a_settled_open_its_targets_failover_lost_is_made_again_once() {
+    an_open_lost_is_made_again_once(true).await;
 }

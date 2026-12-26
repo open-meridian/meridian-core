@@ -478,6 +478,7 @@ impl PostgresStore {
             if closed(self.account_row(account_id)?) {
                 return Ok(());
             }
+            // INTERIM(v33): an account's open lost by its database's failover once the database it left has let go of it is never made again: that one holds no row to copy, so every retry is refused here and the account stays closed, opened nowhere, its entries kept in the database it left; it takes a failover that lost a commit its standby never had, or one database restored alone (a_settled_open_its_targets_failover_lost_is_made_again_once, ignored); ended by the admin's act for a close no database holds
             return Err(StoreError::Unavailable(format!(
                 "account {account_id} is not opened: the database {from} is in now holds no row \
                  of it as it closed there: ask again"
