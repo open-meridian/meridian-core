@@ -663,6 +663,10 @@ spec:
             - postgres
             - -c
             - max_connections={{ include "meridian-runtime.databaseMaxConnections" . }}
+            # Its lock table sized for reads over a long history
+            # (databaseMaxLocks), not by Postgres's 64.
+            - -c
+            - max_locks_per_transaction={{ include "meridian-runtime.databaseMaxLocks" . }}
             {{- if $archive }}
             # Archiving its WAL (backup.walArchive): the image's own
             # entrypoint and server, told to archive through pgBackRest.

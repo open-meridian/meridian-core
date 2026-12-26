@@ -4093,13 +4093,16 @@ def connections_held(s, when):
     for -- refuses the new pods' connections once they pass it."""
     set_ = json.loads(out("get", "statefulset", f"{FULL}-database", "-o", "json"))
     container = next(c for c in set_["spec"]["template"]["spec"]["containers"] if c["name"] == "postgres")
-    counted = None
+    counted = locks = None
     for arg in container.get("args", []):
         if arg.startswith("max_connections="):
             counted = int(arg.split("=", 1)[1])
+        if arg.startswith("max_locks_per_transaction="):
+            locks = int(arg.split("=", 1)[1])
     for env in container.get("env", []):
         if env["name"] == "PATRONI_DYNAMIC":
-            counted = int(json.loads(env["value"])["postgresql"]["parameters"]["max_connections"])
+            given = json.loads(env["value"])["postgresql"]["parameters"]
+            counted, locks = int(given["max_connections"]), int(given["max_locks_per_transaction"])
     members = [p["metadata"]["name"] for p in json.loads(out(
         "get", "pods", "-l", f"app.kubernetes.io/instance={RELEASE},meridian.dev/component=database",
         "-o", "json"))["items"] if not p["metadata"].get("deletionTimestamp")]
@@ -4109,6 +4112,9 @@ def connections_held(s, when):
           f"{', '.join(f'{m} {n}' for m, n in allowed.items())}; {in_use} in use", flush=True)
     s.check(counted is not None and all(n == str(counted) for n in allowed.values()),
             f"{when}: every database member allows the {counted} connections the chart counted")
+    held = {member: psql("show max_locks_per_transaction", pod=member, quiet=True) for member in sorted(members)}
+    s.check(locks is not None and all(n == str(locks) for n in held.values()),
+            f"{when}: every database member runs on the chart's max_locks_per_transaction, {locks}: {held}")
     s.check(counted is not None and int(in_use or 0) < counted,
             f"{when}: {in_use} connections in use, under the {counted} allowed")
 

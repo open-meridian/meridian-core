@@ -1628,6 +1628,25 @@ found as connections refused while the new pods start. Takes the chart.
 {{- end -}}
 
 {{/*
+The brought database's max_locks_per_transaction: 512, since a read locks
+each month of history it covers, and at Postgres's own 64 one read of a long
+history filled the table every session shares and failed the others' writes.
+database.brought.maxLocksPerTransaction raises it; one below 512 is refused
+here. Takes the chart.
+*/}}
+{{- define "meridian-runtime.databaseMaxLocks" -}}
+{{- $least := 512 -}}
+{{- $set := index .Values.database.brought "maxLocksPerTransaction" -}}
+{{- if or (kindIs "invalid" $set) (eq (toString $set) "") -}}
+{{- $least -}}
+{{- else if lt (int $set) $least -}}
+{{- fail (printf "database.brought.maxLocksPerTransaction is %v, and %d is the least: with fewer, one read of a long history can fill the database's lock table and fail other sessions' writes. Leave it empty for %d, or set it to more." $set $least $least) -}}
+{{- else -}}
+{{- int $set -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 The brought database's memory limit: where it runs with
 standbys -- the ha profile -- what the preflight's memory judge counts it
 may use, shared buffers and work memory for every connection it allows
@@ -1703,8 +1722,8 @@ cut off from every standby cannot acknowledge a commit on its own. With
 none, neither: a database alone has nothing to wait for. Pages written
 whole after a checkpoint (full_page_writes) and hint bits logged, so a
 torn write is replayed and a rejoining primary rewound. And the
-connections the deployment holds (databaseMaxConnections). Takes a dict:
-top, standbys.
+connections the deployment holds (databaseMaxConnections) and the locks its
+lock table is sized by (databaseMaxLocks). Takes a dict: top, standbys.
 */}}
 {{- define "meridian-runtime.patroniDynamic" -}}
 ttl: 20
@@ -1737,6 +1756,7 @@ postgresql:
     max_replication_slots: 10
     wal_keep_size: 128MB
     max_connections: {{ include "meridian-runtime.databaseMaxConnections" .top }}
+    max_locks_per_transaction: {{ include "meridian-runtime.databaseMaxLocks" .top }}
 {{- end -}}
 
 {{/*

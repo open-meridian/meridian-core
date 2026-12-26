@@ -134,6 +134,11 @@ database:
     # for every connection allowed -- with a quarter's room, 1728Mi at 303,
     # or the limit above where that is more.
     # maxConnections:
+    # Its max_locks_per_transaction, which sizes the lock table every session
+    # shares: 512. A read locks each month of history it covers. Raise it
+    # where such reads are refused because the lock table is full; below 512
+    # is refused. Changing it restarts the database once.
+    # maxLocksPerTransaction:
     # The image the members run under Patroni: postgres:16-alpine's server
     # with Patroni and pgBackRest (deploy/database). Once a database has run
     # under Patroni it keeps this image, standbys or none.

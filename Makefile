@@ -4719,6 +4719,26 @@ chart-check:
 		|| { echo "chart-check FAILED: a max_connections below what the pods hold was refused without saying how many: $$said" >&2; exit 1; }; \
 	$(HELM_TEMPLATE) check deploy/chart $$base --set database.brought.maxConnections=300 2>/dev/null | grep -q -- "- max_connections=300$$" \
 		|| { echo "chart-check FAILED: database.brought.maxConnections=300 is not what the database is given" >&2; exit 1; }
+	@# Its max_locks_per_transaction: 512, given to the server alone and
+	@# under Patroni; raised by value, and one set below 512 refused, saying
+	@# what to do.
+	@base="--set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check"; \
+	ha="--set resilience.profile=ha --set key.generate=false --set key.existingSecret=k"; \
+	$(HELM_TEMPLATE) check deploy/chart $$base 2>/dev/null | grep -q -- "- max_locks_per_transaction=512$$" \
+		|| { echo "chart-check FAILED: the tolerant database is not given max_locks_per_transaction=512" >&2; exit 1; }; \
+	patroni="$$($(HELM_TEMPLATE) check deploy/chart $$base $$ha 2>/dev/null)"; \
+	echo "$$patroni" | grep -q "^ *max_locks_per_transaction: 512$$" \
+		|| { echo "chart-check FAILED: the ha database is not given max_locks_per_transaction: 512 under Patroni" >&2; exit 1; }; \
+	echo "$$patroni" | grep -q 'max_locks_per_transaction\\":512' \
+		|| { echo "chart-check FAILED: the ha database's members do not hold Patroni's max_locks_per_transaction to 512" >&2; exit 1; }; \
+	$(HELM_TEMPLATE) check deploy/chart $$base --set database.brought.maxLocksPerTransaction=1024 2>/dev/null | grep -q -- "- max_locks_per_transaction=1024$$" \
+		|| { echo "chart-check FAILED: database.brought.maxLocksPerTransaction=1024 is not what the database is given" >&2; exit 1; }; \
+	for low in 511 0 many; do \
+		said="$$($(HELM_TEMPLATE) check deploy/chart $$base --set database.brought.maxLocksPerTransaction=$$low 2>&1 >/dev/null)" \
+			&& { echo "chart-check FAILED: database.brought.maxLocksPerTransaction=$$low rendered, below 512" >&2; exit 1; }; \
+		echo "$$said" | grep -q "maxLocksPerTransaction is $$low" && echo "$$said" | grep -q "Leave it empty for 512, or set it to more" \
+			|| { echo "chart-check FAILED: maxLocksPerTransaction=$$low was refused without saying what to do: $$said" >&2; exit 1; }; \
+	done; true
 	@# A writer-group count changed within its store's most (PO items 104
 	@# and 106, 2026-11-18: lake.maxWriterGroups and bor.maxWriterGroups, 2
 	@# by default, 1 to 64) never restarts the database: its
