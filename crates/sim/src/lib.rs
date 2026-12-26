@@ -14,7 +14,7 @@
 //! - [`groups`]: scenario 4, a writer-group raise and lower over the lake's
 //!   one write-ahead stream, each group keeping its own place in it.
 //! - [`moves`]: scenario 5, a partition's move between two databases with a
-//!   crash at each step.
+//!   crash at each step; and by the record, with keyed requests in flight.
 //! - [`timeline`]: scenario 6, a database timeline change during a shard's
 //!   takeover: the epoch fence and the write-ahead replay.
 //!
