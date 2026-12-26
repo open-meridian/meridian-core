@@ -59,6 +59,20 @@ impl Moving {
         blocking(|| [0, 1].map(|d| row(d).unwrap()))
     }
 
+    /// One pass of the control group's sweep: how many opens it made.
+    fn swept(&self) -> usize {
+        let databases: Vec<_> = (0..2).map(|d| self.spread.database(d).clone()).collect();
+        blocking(|| {
+            meridian_bor::moves::finish_opens(
+                &self.bus,
+                self.spread.as_ref(),
+                &databases,
+                &meridian_changes::moves::Settings::default(),
+                meridian_changes::now_ns() + 1_000_000_000,
+            )
+        })
+    }
+
     fn there(&self) -> Option<String> {
         Some(self.asked.target_partition.clone())
     }
@@ -94,6 +108,29 @@ async fn a_move_opened_and_not_settled_is_answered_as_made_and_settled_when_aske
     assert_eq!(m.rows(), [m.there(), m.there()], "not let go");
     m.ask().await.expect("answered as it opened");
     assert_eq!(m.rows(), [None, m.there()]);
+    blocking(move || drop(m));
+}
+
+/// Opened, and its source not let go for a failure there: no one asks for
+/// the move again, and the control group's sweep, which finds the close
+/// opened elsewhere, lets go. A pass that finds the source silent still
+/// leaves the row to the next. Before, only the same request sent again or
+/// the account's next move did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_row_a_failed_let_go_left_is_let_go_by_the_sweep() {
+    let m = Moving::begun("ACC-SETTLE-SWEPT").await;
+    m.ask_not_let_go().await;
+    assert_eq!(m.rows(), [m.there(), m.there()], "not let go");
+    let (left, account) = ("book.account.left", &m.asked.account_id);
+    let silent = Arc::new(|_: &str| -> Result<(), String> { Err("still silent".into()) });
+    points::arm(left, account, silent);
+    let opened = m.swept();
+    points::disarm(left, account);
+    assert_eq!((opened, m.rows()), (0, [m.there(), m.there()]));
+    assert_eq!((m.swept(), m.rows()), (0, [None, m.there()]));
+    let (bus, _one) = member_of(&m.h, 1);
+    let wrote = write_once(&bus, account, 1).await;
+    wrote.expect("written where it is open");
     blocking(move || drop(m));
 }
 

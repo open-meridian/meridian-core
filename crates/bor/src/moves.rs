@@ -617,7 +617,8 @@ pub fn move_account_with(
 
 /// [`crate::store::Store::settle_move`], after an open that stands: what
 /// stops it never makes the move one that failed. What was not let go is
-/// left to the same request sent again, or to the account's next move.
+/// left to the sweep's next pass ([`finish_opens`]), or to the same request
+/// sent again.
 fn settle(store: &dyn crate::store::Store, account: &str) {
     if let Err(failed) = store.settle_move(account) {
         tracing::warn!(account, %failed, "an account's move is not settled yet: it is open where it went");
@@ -670,7 +671,9 @@ fn asked_for_its_open<'a>(
 /// section 6.8): the control group's sweep, over every database of the
 /// book, for a close committed before `before_ns` -- its member stopped,
 /// or the open's answer lost, between the two. Through `store`, which hands
-/// each open to its partition's writer. Says how many were opened.
+/// each open to its partition's writer. Says how many were opened. One
+/// opened in another database, the account's row still where it closed, is
+/// settled: its let-go failed.
 pub fn finish_opens(
     bus: &meridian_bus::Bus,
     store: &dyn crate::store::Store,
@@ -711,6 +714,15 @@ pub fn finish_opens(
                 .iter()
                 .any(|other| other.holds_entry(&moved.account_id, &key).unwrap_or(true));
             if elsewhere {
+                match database.account_row_asked(&moved.account_id) {
+                    Ok(Some(_)) => settle(store, &moved.account_id),
+                    Ok(None) => {}
+                    Err(failed) => tracing::warn!(
+                        account_id = moved.account_id,
+                        %failed,
+                        "whether an account moved out is let go was not read"
+                    ),
+                }
                 continue;
             }
             // Dated as the service dates a command it receives: the open's
