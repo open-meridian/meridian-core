@@ -56,6 +56,9 @@ pub struct Spec {
     pub announce: Option<Announce>,
 }
 
+/// The most rows of a log one query of a read takes ([`Spec::read`]).
+pub(crate) const BATCH: i64 = 4096;
+
 /// Publishes one committed transaction's announcement on the bus.
 pub type Announce = fn(&meridian_bus::Bus, &Change);
 
@@ -874,15 +877,13 @@ impl Spec {
             .get(0);
         let lowest_kept = lowest.map_or(0, |at| at as u64);
         check_kept(after, lowest_kept.max(kept_from).min(head + 1), head)?;
-        const BATCH: i64 = 4096;
         let mut page = Page::new(most_bytes);
         let mut from = after;
         'pages: loop {
             let rows = client
                 .query(
                     &format!(
-                        "SELECT sequence, epoch, origin, committed_at_ns, kind, body::text,
-                                coalesce(digest = sha256(convert_to(body::text, 'UTF8')), true)
+                        "SELECT {CARRIED}, sequence, epoch, origin, committed_at_ns
                            FROM {} WHERE partition = $1 AND sequence > $2
                           ORDER BY sequence, ordinal LIMIT $3",
                         self.change_table()
@@ -897,33 +898,21 @@ impl Spec {
             let mut groups: Vec<Change> = Vec::new();
             let mut bodies: Vec<Vec<String>> = Vec::new();
             for row in &rows {
-                let sequence = row.get::<_, i64>(0) as u64;
-                // A row changed beneath the store is never served: the
-                // follower stays behind, and the scrub records it.
-                if !row.get::<_, bool>(6) {
-                    return Err(ReadError::Unavailable(format!(
-                        "change {sequence} of partition {partition} does not match its digest: \
-                         the record changed beneath the store"
-                    )));
-                }
-                let entry = format!(
-                    "{{\"kind\":{},\"row\":{}}}",
-                    json_string(row.get::<_, &str>(4)),
-                    row.get::<_, &str>(5)
-                );
+                let sequence = row.get::<_, i64>(3) as u64;
+                let entry = carried(row, partition, sequence)?;
                 if groups.last().is_some_and(|last| last.sequence == sequence) {
                     let last = groups.last_mut().expect("a group");
-                    last.committed_at_ns = last.committed_at_ns.max(row.get(3));
+                    last.committed_at_ns = last.committed_at_ns.max(row.get(6));
                     bodies.last_mut().expect("a group").push(entry);
                     continue;
                 }
-                let origin: Option<String> = row.get(2);
+                let origin: Option<String> = row.get(5);
                 groups.push(Change {
                     partition: partition.to_string(),
                     sequence,
-                    epoch: row.get::<_, i64>(1) as u64,
+                    epoch: row.get::<_, i64>(4) as u64,
                     origin: origin.unwrap_or_else(|| own_origin.clone()),
-                    committed_at_ns: row.get(3),
+                    committed_at_ns: row.get(6),
                     kind: "rows".to_string(),
                     body: Vec::new(),
                     digest: Vec::new(),
@@ -940,19 +929,15 @@ impl Spec {
                 let rest = client
                     .query(
                         &format!(
-                            "SELECT kind, body::text FROM {} WHERE partition = $1 AND sequence = $2
+                            "SELECT {CARRIED} FROM {} WHERE partition = $1 AND sequence = $2
                               ORDER BY ordinal OFFSET $3",
                             self.change_table()
                         ),
                         &[&partition, &(sequence as i64), &BATCH],
                     )
                     .map_err(unavailable)?;
-                for row in rest {
-                    bodies[0].push(format!(
-                        "{{\"kind\":{},\"row\":{}}}",
-                        json_string(row.get::<_, &str>(0)),
-                        row.get::<_, &str>(1)
-                    ));
+                for row in &rest {
+                    bodies[0].push(carried(row, partition, sequence)?);
                 }
             }
             for (mut change, body) in groups.into_iter().zip(bodies) {
@@ -977,6 +962,28 @@ impl Spec {
             after_sequence: 0,
         })
     }
+}
+
+/// The columns [`carried`] reads, first in its query: a row's kind and body,
+/// and whether the body is the one its digest was taken of.
+const CARRIED: &str = "kind, body::text,
+                       coalesce(digest = sha256(convert_to(body::text, 'UTF8')), true)";
+
+/// A row of change `sequence` as a read carries it. One changed beneath the
+/// store is never served: the follower stays behind, and the scrub records
+/// it.
+fn carried(row: &postgres::Row, partition: &str, sequence: u64) -> Result<String, ReadError> {
+    if !row.get::<_, bool>(2) {
+        return Err(ReadError::Unavailable(format!(
+            "change {sequence} of partition {partition} does not match its digest: the record \
+             changed beneath the store"
+        )));
+    }
+    Ok(format!(
+        "{{\"kind\":{},\"row\":{}}}",
+        json_string(row.get::<_, &str>(0)),
+        row.get::<_, &str>(1)
+    ))
 }
 
 /// Whether a Postgres error is a commit refused by the fence.

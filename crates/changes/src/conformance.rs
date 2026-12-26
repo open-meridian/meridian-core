@@ -135,6 +135,9 @@ pub fn suite(url: &str, captured: Option<&captured::Spec>, store: &mut dyn Write
     the_stores_own_writes_name_their_writer_and_are_fenced(&mut client, store);
     the_records_tokens_compare_lower_equal_higher_and_by_generation(store);
     the_idle_check_sees_a_named_connection_in_a_transaction(&mut client, url);
+    if let Some(spec) = captured {
+        an_altered_row_past_a_reads_batch_is_refused(&mut client, spec);
+    }
 }
 
 /// How many of the connections named `application_name` are not idle: in a
@@ -432,4 +435,53 @@ fn a_writers_names_last_its_transaction_only(client: &mut Client, spec: &capture
             "conformance (3.7): {setting} outlived its transaction, on the session"
         );
     }
+}
+
+/// One change of a row more than a read takes at once is read whole; its
+/// last row altered beneath the store, it is refused by its number, as one
+/// of the first rows is. Last in the suite: it leaves the change so.
+fn an_altered_row_past_a_reads_batch_is_refused(client: &mut Client, spec: &captured::Spec) {
+    let rows = captured::BATCH + 1;
+    let (head, partition) = (spec.head, spec.partition);
+    let change = format!("{}_change", spec.prefix);
+    let sequence: i64 = client
+        .query(
+            &format!(
+                "WITH made AS (UPDATE {head} SET sequence = sequence + 1
+                                WHERE partition = $1 RETURNING sequence)
+                 INSERT INTO {change} (partition, sequence, ordinal, epoch, committed_at_ns,
+                                       kind, body, digest)
+                 SELECT $1, made.sequence, n::integer, 1, 1, 'suite', to_jsonb(n),
+                        sha256(convert_to(to_jsonb(n)::text, 'UTF8'))
+                   FROM made, generate_series(0, $2::bigint - 1) n
+                 RETURNING sequence"
+            ),
+            &[&partition, &rows],
+        )
+        .expect("conformance: a change of many rows is made")[0]
+        .get(0);
+    let after = sequence.unsigned_abs() - 1;
+    let read = |client: &mut Client| spec.read(client, partition, after, crate::PAGE_MOST);
+    let page = read(client).expect("conformance: the change is read");
+    let body = String::from_utf8(page.changes[0].body.clone()).expect("conformance: text");
+    assert_eq!(
+        body.matches("\"kind\":\"suite\"").count() as i64,
+        rows,
+        "conformance (3.7): a change past a read's batch is read whole"
+    );
+    client
+        .execute(
+            &format!(
+                "UPDATE {change} SET body = '\"altered\"'
+                  WHERE partition = $1 AND sequence = $2 AND ordinal = $3::bigint"
+            ),
+            &[&partition, &sequence, &(rows - 1)],
+        )
+        .expect("conformance: a row is altered beneath the store");
+    let refused = read(client).map(|page| page.changes.len());
+    assert!(
+        matches!(&refused, Err(crate::ReadError::Unavailable(why))
+            if why.contains(&format!("change {sequence} of partition {partition} does not match its digest"))),
+        "conformance (3.7): a row altered past a read's batch was served: {refused:?}"
+    );
 }
