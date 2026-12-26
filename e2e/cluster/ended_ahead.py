@@ -100,8 +100,11 @@ def ended_ahead(roll, event, pod, ahead):
     restart. "judged": where no last word was read, or the kubelet no longer
     had them and the watch kept none, the verdict the rollback left of that
     same container (`judged_in`: this pod's uid, this container, the count
-    before this restart), where it is the ruled one; a record with another
-    verdict, or none, is the fault, in its words: a higher count, and the
+    before this restart), where it is the ruled one and of this container:
+    the event's two times and exit code are the record's (the rollback's
+    last look may catch the next container counted and not yet running, its
+    record then a count too high; an event without both times goes by its
+    own words); a record with another verdict, or none, is the fault, in its words: a higher count, and the
     same count on another pod, have no record and are shown by their own
     words or not at all (the decisions log, 2026-12-26, 1226c Q4). "kept": where the kubelet answered those with UNRETRIEVABLE and
     nothing else, of every line the watch read of this pod (its uid) and this
@@ -119,10 +122,15 @@ def ended_ahead(roll, event, pod, ahead):
     last, times = any(SCHEMA_AHEAD in line for line in said), len(ran) == 2 and f"{ran[0]} to {PAST} s past the end of {ran[1]}"
     key = (pod.get("uid"), event["container"], event.get("count", 0) - 1)
     record = roll.get("judged", {}).get(key)
-    judged = bool(record) and not record["verdict"] and SCHEMA_AHEAD not in (kept or [""])[-1]
-    left = (f"; the rollback's verdict on that container ({', '.join(map(str, key[:2]))}, restart count {key[2]}) was: "
-            f"{record['verdict']}" if record else
-            f"; the rollback left no verdict on that container ({', '.join(map(str, key[:2]))}, restart count {key[2]})")
+    same = bool(record) and len(ran) == 2 and (ran, event["exit"]) == (record["ran"], record["exit"])
+    judged = same and not record["verdict"] and SCHEMA_AHEAD not in (kept or [""])[-1]
+    named = f"that container ({', '.join(map(str, key[:2]))}, restart count {key[2]})"
+    left = (f"; the rollback left no verdict on {named}" if not record else
+            f"; the rollback's verdict on {named} was: {record['verdict']}" if record["verdict"] else
+            f"; the rollback left a verdict on {named}, and the look that saw this restart did not give both times of "
+            f"the container it ended" if len(ran) != 2 else
+            f"; the rollback's verdict on {named} is of one that ran {' to '.join(record['ran'])} and ended with exit "
+            f"{record['exit']}, and this one ran {' to '.join(ran)} and ended with exit {event['exit']}" if not same else "")
     unshown = next((why for shown, why in (
         (pod.get("component", "").removesuffix("-reader") in ahead, "its store is not one the rollback held as moved"),
         (first and first["uid"] == pod.get("uid"), "the pod was not there at the roll's first look"),

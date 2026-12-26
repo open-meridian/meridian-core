@@ -47,20 +47,20 @@ def rolled_back(said=(AHEAD,), held=("conductor",), **how):
     return judged_in({"last": last, "events": events, "words": {}}, held, OURS)
 
 
-def upgraded_again(record, said=(), count=4, uid=UID, by=1):
+def upgraded_again(record, said=(), count=4, uid=UID, by=1, ran=RAN, code=1):
     """`ended_ahead` of the second upgrade's restart to `count`, the copy
     there at its first look at count 3, the rollback's `record` carried."""
     roll = {"first": {"pods": {WHO: {"uid": uid, "runs": {"conductor": (count - by, 1)}}}}, "words": {}, "judged": record}
-    return rolls.ended_ahead(roll, {"who": WHO, "container": "conductor", "by": by, "count": count, "exit": 1,
-                                    "ran": list(RAN), "said": list(said)}, {"component": "conductor", "uid": uid},
+    return rolls.ended_ahead(roll, {"who": WHO, "container": "conductor", "by": by, "count": count, "exit": code,
+                                    "ran": list(ran), "said": list(said)}, {"component": "conductor", "uid": uid},
                              ["conductor"])
 
 
-def both_rolls(held=("conductor",), second=4, again=UID):
+def both_rolls(held=("conductor",), second=4, again=UID, then=RAN):
     """`Rolls` driven as e2e/failover/run.py drives it over a rollback and
     the upgrade after it, two looks each: the second upgrade's checks."""
     looks = [[copy(2, ran=("2026-12-26T05:37:28Z",) * 2)], [copy(3)], [copy(3, uid=again)],
-             [copy(second, uid=again, going=True)]]
+             [copy(second, uid=again, going=True, ran=then)]]
     now = {"at": 0, "waited": 0}
 
     def kubectl(args, **_):
@@ -114,6 +114,15 @@ def a_restart_the_rollback_judged_is_not_judged_again_and_any_other_is(holds):
         holds(way == "" and "left no verdict" in unshown, True, f"planted: {what}, its last words not read, fails ({unshown})")
         holds(upgraded_again(record, said=[AHEAD], **how)[0] == "last", True, f"{what} is judged by its own last words")
     holds(upgraded_again(record, by=2, count=5)[0] == "", True, "planted: two exits between two looks, one of them the judged one, fails")
+    # The record is of one container, by its two times and its exit code: the rollback's last look may have caught
+    # the next one counted and not yet running, and its record would then sit one count too high (1226c Q4, amended).
+    for what, how, why in (("times that differ", {"ran": ("2026-12-26T05:38:44Z", "2026-12-26T05:38:45Z")}, "and this one ran"),
+                           ("times missing", {"ran": ()}, "did not give both times"),
+                           ("one time missing", {"ran": RAN[:1]}, "did not give both times"),
+                           ("an exit code that differs", {"code": 137}, "one exit with 1 is wanted")):
+        way, unshown = upgraded_again(record, **how)
+        holds(way == "" and why in unshown, True, f"planted: {what} is not the end the rollback judged, and fails ({unshown})")
+    holds(upgraded_again(record, said=[AHEAD], ran=())[0] == "last", True, "and with no times it goes by its own words")
     # The record does not speak over words that were read.
     way, unshown = upgraded_again(record, said=[OTHER])
     holds(way == "" and "say something else" in unshown, True, f"planted: last words read that say something else fail ({unshown})")
@@ -137,7 +146,8 @@ def a_restart_the_rollback_judged_is_not_judged_again_and_any_other_is(holds):
           and any("kept for the roll after it" in note and UID in note for note in first.noted), True,
           f"the red run's two rolls: the restart is allowed, and said with the rollback's words ({s.failed()} {s.noted} {first.noted})")
     for what, how in (("the rollback held nothing to a schema ahead", {"held": ()}), ("a count two higher", {"second": 5}),
-                      ("the pod made again under its name", {"again": "another"})):
+                      ("the pod made again under its name", {"again": "another"}),
+                      ("the ended container's times another's", {"then": ("2026-12-26T05:38:44Z",) * 2})):
         holds(len(restarted(both_rolls(**how)[0])) == 1, True, f"planted: {what} fails")
 
 
