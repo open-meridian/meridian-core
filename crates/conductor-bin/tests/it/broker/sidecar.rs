@@ -1,7 +1,6 @@
-//! A plugin's sidecar on a real broker, by its plugin's own credential: where
-//! it sends what it asks of the book and of the lake, by the owner map the
-//! conductor answers it (M5 5.1, 5.2). Run by `make test-broker`, which
-//! starts the broker; no database.
+//! Where a plugin's sidecar, by its plugin's own credential, sends what it
+//! asks of the book and of the lake, by the owner map the conductor answers
+//! it (M5 5.1, 5.2).
 
 use std::sync::{Arc, Mutex};
 
@@ -17,16 +16,9 @@ use meridian_pb::v1::RegisterRequest;
 use meridian_sidecar::{owner_map, Identity, Sidecar};
 use prost::Message;
 
-#[path = "../../member/tests/at_a_broker/as_the_runtime.rs"]
-mod as_the_runtime;
-#[path = "../../member/tests/at_a_broker/asks_the_lake.rs"]
-mod asks_the_lake;
-#[path = "../../member/tests/at_a_broker/by_the_conductor.rs"]
-mod by_the_conductor;
-
-use as_the_runtime::{held, runtime_bus};
-use asks_the_lake::{answers, lake_member, the_record, the_writer_with_no_reader_left};
-use by_the_conductor::once_the_conductor_answers;
+use super::as_the_runtime::{held, runtime_bus};
+use super::asks_the_lake::{answers, lake_member, the_record, the_writer_with_no_reader_left};
+use super::by_the_conductor::once_the_conductor_answers;
 
 const RECORD_BREAK: &str = "platform.book.command.record-break";
 const LIST_WANTS: &str = "platform.lake.query.list-wants";

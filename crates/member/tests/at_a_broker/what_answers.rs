@@ -1,5 +1,5 @@
 //! Which of a store's rows its members answer at an owner value. Shared, by
-//! its path, with the book's broker test (crates/bor-bin/tests/broker.rs).
+//! its path, with the book's broker test (crates/conductor-bin/tests/it/broker/book.rs).
 
 use std::collections::BTreeSet;
 use std::time::Duration;

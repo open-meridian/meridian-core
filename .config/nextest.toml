@@ -74,6 +74,19 @@ junit = { store-success-output = true }
 filter = 'package(meridian-bus) & binary(nats) & test(/^heartbeat::/)'
 threads-required = 'num-test-threads'
 
+# Where a process sends what it asks of a store, on the test broker
+# (crates/member/tests/postgres/broker_reads/asks.rs,
+# crates/conductor-bin/tests/it/broker.rs): each stands in for the lake, the
+# book or the conductor on the one broker, where one's stand-in, or the real
+# store beside it, would answer what another asks. Each runs alone.
+[[profile.default.overrides]]
+filter = 'package(meridian-member) & binary(postgres) & test(/^broker_reads::asks::/)'
+threads-required = 'num-test-threads'
+
+[[profile.default.overrides]]
+filter = 'package(meridian-conductor-bin) & binary(it) & test(/^broker::/)'
+threads-required = 'num-test-threads'
+
 # The ownership model's heavy searches (crates/sim/src/ownership/tests.rs,
 # each `#[ignore]` naming make test-sim-ownership; decisions log 2026-12-19,
 # "RULING (A): the ownership model's heavy PR searches get their own named

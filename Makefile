@@ -2158,27 +2158,30 @@ test-broker: network runtime-image tests-image
 		|| { echo "test-broker FAILED. The last 40 lines, and the whole of it in .test-broker.log:" >&2; \
 		     tail -40 .test-broker.log >&2; exit 1; }
 	@# The book's and the conductor's reads of other stores' change logs
-	@# under the generated grants (review b2-part2a F1; contract 32 row 32).
+	@# under the generated grants (review b2-part2a F1; contract 32 row 32), and
+	@# where the book's process, the instrument store's and analytics' send
+	@# what they ask of the lake (M5 5.1).
 	@$(COMPOSE_TEST) run --rm -T tests \
 		run-tests -p meridian-member --test postgres -- broker_reads:: \
 		>.test-broker-reads.log 2>&1 \
-		|| { echo "test-broker FAILED: the change-log reads. The last 40 lines, and the whole of it in .test-broker-reads.log:" >&2; \
+		|| { echo "test-broker FAILED: the change-log reads or the asks of the lake. The last 40 lines, and the whole of it in .test-broker-reads.log:" >&2; \
 		     tail -40 .test-broker-reads.log >&2; exit 1; }
-	@grep -q 'the_book_and_the_conductor_read_other_stores_change_logs_as_themselves' .test-broker-reads.log \
-		|| { echo "test-broker FAILED: the change-log reads' test did not run (.test-broker-reads.log)" >&2; exit 1; }
-	@# What the book's process answers at its owner value, and where it, the
-	@# instrument store's, analytics', the dashboard's and a plugin's sidecar
-	@# send what they ask of a store (M5 5.1), each in its binary's crate.
+	@for ran in the_book_and_the_conductor_read_other_stores_change_logs_as_themselves \
+			the_factors_are_asked_at_r0_of_a_lake_reader_and_of_the_writer_with_none \
+			a_series_listing_is_asked_at_r0_of_a_lake_reader_and_of_the_writer_with_none \
+			the_factors_are_asked_at_r0_once_the_conductor_has_answered_and_of_any_until_then; do \
+		grep -q "$$ran" .test-broker-reads.log \
+			|| { echo "test-broker FAILED: $$ran did not run (.test-broker-reads.log)" >&2; exit 1; }; \
+	done
+	@# What the book's process answers at its owner value, and where the
+	@# dashboard and a plugin's sidecar send what they ask of a store (M5
+	@# 5.1), in the one binary that links all three.
 	@$(COMPOSE_TEST) run --rm -T tests \
-		run-tests -p meridian-bor-bin -p meridian-instrument-bin -p meridian-analytics-bin \
-			-p meridian-dashboard-bin -p meridian-sidecar-bin --test broker \
+		run-tests -p meridian-conductor-bin --test it -- broker:: \
 		>.test-broker-owners.log 2>&1 \
 		|| { echo "test-broker FAILED: the store processes' owner values. The last 40 lines, and the whole of it in .test-broker-owners.log:" >&2; \
 		     tail -40 .test-broker-owners.log >&2; exit 1; }
 	@for ran in the_books_writer_answers_at_its_groups_owner_value_every_row_it_serves \
-			the_factors_are_asked_at_r0_of_a_lake_reader_and_of_the_writer_with_none \
-			a_series_listing_is_asked_at_r0_of_a_lake_reader_and_of_the_writer_with_none \
-			the_factors_are_asked_at_r0_once_the_conductor_has_answered_and_of_any_until_then \
 			an_accounts_change_is_asked_of_its_owner_and_a_listing_at_r0_and_each_of_any_until_the_conductor_answers \
 			a_plugins_account_write_is_asked_of_its_owner_and_its_lake_read_at_r0_and_each_of_any_until_the_conductor_answers; do \
 		grep -q "$$ran" .test-broker-owners.log \
