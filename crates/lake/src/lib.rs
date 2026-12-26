@@ -30,6 +30,7 @@
 //! crate. Licensed data never leaves the deployment: nothing here reaches
 //! the platform, and no row, licence or entitlement is in any report.
 
+pub mod aliases;
 pub mod config;
 pub mod hot;
 pub(crate) mod leaves;
