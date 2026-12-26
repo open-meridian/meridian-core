@@ -16,6 +16,7 @@ from unittest import mock
 
 from stand_ins import Checks  # noqa: E402  (first: it puts the harness on the path)
 import run  # noqa: E402
+import broker_restart as restart  # noqa: E402
 import frozen_holder as frozen  # noqa: E402
 import one_outcome as one  # noqa: E402
 
@@ -220,6 +221,165 @@ class TheDriverSaysHowEachWriteEnded(unittest.TestCase):
                          [("recorded", "ORD-1"), ("refused", "-")])
 
 
+    def test_a_price_not_known_is_sent_again_as_it_was_and_a_refused_one_never(self):
+        sent, answers = [], ["UNAVAILABLE", "ABORTED", 0, 1, "UNAVAILABLE", 1, 1]
+
+        async def record(params):
+            sent.append(params)
+            said = answers.pop(0)
+            if isinstance(said, str):
+                raise NotServed(said)
+            return types.SimpleNamespace(recorded=0, restated=0, unchanged=said)
+        book, kept = driver_with(types.SimpleNamespace(RecordPrices=record))
+        driver = type(book).append.__globals__
+        driver["ops"].RecordPricesParams = lambda prices: types.SimpleNamespace(key=len(sent))
+        prices = driver["Prices"](mock.MagicMock(
+            _operations=lambda: types.SimpleNamespace(RecordPrices=record)))
+        # Four sent: not known, refused, not counted, recorded.
+        driver["stopped"] = lambda: len(sent) >= 4
+        with mock.patch.object(driver["asyncio"], "sleep", mock.AsyncMock()):
+            asyncio.run(driver["drive_data"](mock.MagicMock(), 1, prices))
+        first = list(sent)
+        self.assertEqual([p[0] + " " + p[1] for p in kept["/tmp/refused"]], ["REFUSED price"] * 3)
+        with tempfile.TemporaryDirectory() as beside:
+            ask = driver["KEYED_ASK"] = os.path.join(beside, "ask")
+            driver["stopped"] = lambda: not os.path.exists(ask)
+            for _ in range(2):
+                with open(ask, "w", encoding="utf-8") as held:
+                    held.write("unsettled\n")
+                asyncio.run(driver["keyed"](prices))
+        # The very act each was: twice for the first, once for the third.
+        self.assertEqual([first.index(params) for params in sent[4:]], [0, 2, 0])
+        keys = [p[2] for p in kept["/tmp/sent"]]
+        self.assertEqual(len(keys), 4)
+        ended = one.ended(kept["/tmp/ended"])
+        self.assertEqual([[said for said, _ in ended[("price", key)]] for key in keys],
+                         [["unknown", "recorded"], ["refused"], ["unknown", "recorded"], ["recorded"]])
+        self.assertEqual(prices.unsettled, {})
+
+
+class ABrokersServerLost(unittest.TestCase):
+    """broker_restart.py, over a broker's answers stood in for."""
+    BOOK, LAKE = "platform.book.command.record-order.*.g0", "platform.lake.command.record-prices.*.g1"
+
+    def harness(self, answers, **over):
+        """`answers`: each round's {server: {ip: subjects}}, the last kept."""
+        at, rounds = [100.0], list(answers)
+
+        def monitored(server, paths):
+            now = rounds[0]
+            if server == h.broker_servers()[-1] and len(rounds) > 1:
+                rounds.pop(0)
+            holds = now.get(server)
+            said = {"now": "2026-12-26T10:00:00Z", "connections": [
+                {"cid": n, "ip": ip, "subscriptions_list_detail": [{"subject": each} for each in subjects]}
+                for n, (ip, subjects) in enumerate((holds or {}).items())]}
+            return {paths[0]: (0, "refused") if holds is None else (200, json.dumps(said))}
+
+        def happens(ready, seconds, every=2.0):
+            until = at[0] + seconds
+            while at[0] < until:
+                if ready():
+                    return True
+                at[0] += every
+            return False
+        pods = {"items": [{"metadata": {"labels": {"meridian.dev/component": name}}, "status": {"podIP": ip}}
+                          for name, ip in (("bor", "10.0.0.1"), ("bor", "10.0.0.2"), ("lake", "10.0.0.3"))]}
+        h = types.SimpleNamespace(**{**dict(
+            PROFILE="ha", DRIVEN=True, HA=run.HA, TOLERANT_BROKER=60, RELEASE="om",
+            out=lambda *_, **__: json.dumps(pods),
+            broker_servers=lambda: ["broker-0"], monitored=monitored, happens=happens, figure=mock.MagicMock(),
+            driver_lines=lambda path: [line.split() for line in (
+                ("SENT price p 100000", "SENT order 1 100000") if path == "/tmp/sent"
+                else ("ENDED price p recorded p", "ENDED order 1 recorded ORD-1"))]), **over})
+        return h, mock.patch.object(restart.time, "time", lambda: at[0])
+
+    def again(self, *after, **over):
+        whole = {"broker-0": {"10.0.0.1": [self.BOOK], "10.0.0.3": [self.LAKE]}}
+        h, clock = self.harness([whole, *after], **over)
+        s = Checks()
+        with clock, mock.patch.object(restart, "ThreadPoolExecutor", InTurn):
+            asked = restart.before(s, h)
+            restart.subscribed_again(s, h, asked, 100.0)
+        return s, h
+
+    def test_a_successor_holding_the_same_subjects_is_the_subscription_back(self):
+        s, h = self.again({"broker-0": None}, {"broker-0": {"10.0.0.2": [self.BOOK], "10.0.0.3": [self.LAKE]}})
+        self.assertEqual([ok for ok, _ in s.said], [True, True], s.said)
+        self.assertEqual({call.kwargs["component"] for call in h.figure.call_args_list}, {"bor", "lake"})
+
+    def test_a_component_not_subscribed_or_late_is_named(self):
+        gone = {"broker-0": {"10.0.0.2": [self.BOOK]}}
+        s, _ = self.again(gone)
+        self.assertFalse(s.said[-1][0])
+        self.assertIn(f"lake: wanted {self.LAKE}, read it held by none", s.said[-1][1])
+        back = {"broker-0": {"10.0.0.2": [self.BOOK], "10.0.0.3": [self.LAKE]}}
+        for rounds, wanted in ((28, True), (34, False)):
+            s, _ = self.again(*[gone] * rounds, back)
+            self.assertEqual(s.said[-1][0], wanted, s.said)
+        self.assertIn("lake: wanted it inside 15 s", s.said[-1][1])
+        s, _ = self.again(*[gone] * 34, back, PROFILE="tolerant")
+        self.assertTrue(s.said[-1][0], s.said)
+
+    def test_a_broker_that_names_no_owner_before_the_cut_is_named(self):
+        h, clock = self.harness([{"broker-0": {}}])
+        s = Checks()
+        with clock:
+            restart.before(s, h)
+        self.assertFalse(s.said[0][0])
+
+    def test_each_kind_not_known_is_asked_of_the_instance_that_sent_it(self):
+        for rows, wanted in ((1, True), (2, False), (0, False)):
+            asks, s = [], Checks()
+            lines = {"/tmp/sent": ["SENT price p 100500", "SENT order 1 100600", "SENT price q 100700"],
+                     "/tmp/ended": ["ENDED price p unknown -", "ENDED order 1 unknown -", "ENDED price q refused -"]}
+            settles = {"drive-data": "ENDED price p recorded p", "drive-oms": "ENDED order 1 recorded ORD-1"}
+
+            def kubectl(_, pod, *__, to=asks, ended=lines["/tmp/ended"], said=settles):
+                to.append(pod)
+                ended.append(said[pod])
+            h, clock = self.harness([{}], driver_pod=lambda name: name, kubectl=kubectl,
+                                    driver_lines=lambda path, held=lines: [line.split() for line in held[path]])
+            stores = {"price": Counter(p=rows), "order": Counter({"ORD-1": 1}), "entry": Counter({"drive-1": 1})}
+            with clock, mock.patch.object(one, "held_now", lambda h, held=stores: held), \
+                    mock.patch.object(frozen.time, "sleep"):
+                restart.writes_ended(s, h, types.SimpleNamespace(began_ms=100000), 101.0)
+            self.assertEqual(asks, ["drive-oms", "drive-data"])
+            self.assertEqual([ok for ok, _ in s.said], [wanted], s.said)
+            self.assertIn("price: 2 sent, 0 recorded, 1 refused, 1 unknown; order: 1 sent, 0 recorded, 0 refused, "
+                          "1 unknown before any was sent again", s.said[0][1])
+
+    def test_the_class_holds_the_writes_from_before_the_cut_to_its_answer(self):
+        turns = []
+        asked = types.SimpleNamespace(began_ms=5)
+        with mock.patch.multiple(
+                run, PROFILE="tolerant", wait_for=mock.DEFAULT, epoch_now=lambda _: 1, claim=mock.DEFAULT,
+                pod_ip=lambda _: "10.0.0.9", pods=lambda _: [{"metadata": {"name": "broker-0"}}],
+                crash=lambda *_: turns.append("crash"), happens=lambda *_, **__: True), \
+                mock.patch.object(run.time, "sleep"), \
+                mock.patch.multiple(
+                    run.broker_restart, before=lambda *_: turns.append("before") or asked,
+                    subscribed_again=lambda *_: turns.append("subscribed"),
+                    writes_ended=lambda *_: turns.append("writes")):
+            run.broker_lost(mock.MagicMock())
+        self.assertEqual(turns, ["before", "crash", "subscribed", "writes"])
+
+
+class InTurn:
+    """An executor that runs each where it is asked."""
+
+    def __init__(self, _):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        return False
+
+    map = staticmethod(map)
+
+
 class AFrozenHoldersShareEnds(unittest.TestCase):
     WROTE = {"cid": 7, "ip": "10.0.0.7", "subscriptions_list_detail": [
         {"subject": "platform.book.command.record-order.*.g0", "qgroup": "book"}, {"subject": "_INBOX.a.*"}]}
@@ -275,7 +435,7 @@ class AFrozenHoldersShareEnds(unittest.TestCase):
             kubectl=lambda *args: (asks.append(args[-1]), ended.append("ENDED order 7 recorded ORD-7")),
             happens=lambda ready, seconds, every: any(ready() for _ in range(3)))
         rows = {"price": Counter(), "order": Counter({"ORD-7": entries}), "entry": Counter({"drive-7": entries})}
-        with mock.patch.object(one, "held_now", lambda h: rows):
+        with mock.patch.object(one, "held_now", lambda h: rows), mock.patch.object(frozen.time, "sleep"):
             frozen.orders_settled(types.SimpleNamespace(check=lambda ok, said: checks.append((ok, said))), h, 0, 100)
         return checks, asks
 

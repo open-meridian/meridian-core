@@ -29,12 +29,9 @@ DRIVER_ROLE says which of its instances it is:
   /tmp/standing.log as `HELD <job ID> <unix ms>`, so a job registered
   again with another coordinator shows;
 - `flood`: holding data and reporting, the memory-pressure and noisy-plugin
-  classes' subject (stage M, below): its own dataset recorded once, then
-  read past the lake's budget, or past its own share at its sidecar, as
-  /tmp/flood says. It declares a second dataset too (`<instance>:unkept`,
-  asked of it, which the run licenses as served, not kept): each want of it
-  served, and in the `unkept` mode read: a lake reader that takes the read
-  names the writer, which is asked and answers it (contract v30, stage B).
+  classes' subject (stage M, below). It declares a second dataset too
+  (`<instance>:unkept`, asked of it, which the run licenses as served, not
+  kept): each want of it served, and in the `unkept` mode read.
 
 - `scale-data` and `scale-oms`: the write-scale step's load (step 3d,
   stage T, below), in the scaled run alone: nothing until /tmp/scale is
@@ -304,7 +301,6 @@ class History:
         self.path = path
         self.index = 0
         self.began = time.monotonic_ns()
-        # Indexes go on from a previous start's.
         try:
             with open(path, encoding="utf-8") as held:
                 self.index = sum(1 for _ in held)
@@ -375,8 +371,28 @@ async def serve_want(plugin, heard):
         say(f"driver: flood: want {want.want_id} not served ({words(failed)})")
 
 
-async def drive_data(plugin, gen):
-    stub = plugin._operations()
+class Prices:
+    """The prices whose outcome isn't known, by row key, each sent again as
+    it was: the same key, valid time and body."""
+
+    def __init__(self, plugin):
+        self.stub, self.unsettled = plugin._operations(), {}
+
+    async def again(self, key, params):
+        ended = "unknown"
+        try:
+            done = await bounded(self.stub.RecordPrices(params))
+            if done.recorded + done.restated + done.unchanged == 1:
+                ended = "recorded"
+        except (asyncio.TimeoutError, grpc.aio.AioRpcError) as failed:
+            if definitely_not(failed):
+                ended = "refused"
+        if ended != "unknown":
+            del self.unsettled[key]
+            noted("ENDED", "price", key, ended, key if ended == "recorded" else "-")
+
+
+async def drive_data(plugin, gen, prices):
     datasets = [f"{plugin.identity.instance_id}:{key}" for key in (DATASET_KEY, UNSPLIT_KEY)]
     # A row key fixes its valid time (the lake's rule 5, enforced from step
     # 3d): a pod rescheduled starts its generations again from 1 with an
@@ -403,19 +419,19 @@ async def drive_data(plugin, gen):
             price=ops.Money(amount=decimal(f"{100 + n % 50}.25"), instrument_id=USD),
             basis=ops.PriceBasis.PRICE_BASIS_PER_UNIT,
         )
+        params = ops.RecordPricesParams(prices=[price])
         began = time.time()
         noted("SENT", "price", key, int(began * 1000))
         try:
-            done = await bounded(stub.RecordPrices(ops.RecordPricesParams(prices=[price])))
+            done = await bounded(prices.stub.RecordPrices(params))
             took("price", began)
             if done.recorded + done.restated + done.unchanged == 1:
                 acked("price", key)
                 noted("ENDED", "price", key, "recorded", key)
             else:
-                # Answered, and its one row not counted (CI 43656183991):
-                # never acknowledged, and kept as a refusal is, so a move's
-                # window holds it to none. Never named `words`, the function
-                # the except below calls (CI 43804841979).
+                # Its one row not counted (CI 43656183991): kept as a refusal
+                # is. Never named `words`, the function (CI 43804841979).
+                prices.unsettled[key] = params
                 uncounted = (f"UNCOUNTED: answered recorded {done.recorded}, restated {done.restated}, "
                              f"unchanged {done.unchanged} for one row")
                 say(f"REFUSED price {key}: {uncounted}")
@@ -423,15 +439,15 @@ async def drive_data(plugin, gen):
         except (asyncio.TimeoutError, grpc.aio.AioRpcError) as failed:
             say(f"REFUSED price {key}: {words(failed)}")
             refused("price", key, began, failed)
+            if not definitely_not(failed):
+                prices.unsettled[key] = params
             await asyncio.sleep(0.5)
         await asyncio.sleep(0.5)
 
 
 async def drive_page(plugin):
-    """A live page's reads of the driver's own price (contract v30, stage
-    C): the latest, by the deployment's default sources, every second, as
-    the kit's live cells are drawn; each answer's row and its valid time
-    kept, or that it was empty or failed. The page ages each value itself."""
+    """A live page's reads of the driver's own price, by the deployment's
+    default sources (`data`, above). The page ages each value itself."""
     stub = plugin._operations()
     while not stopped():
         began = int(time.time() * 1000)
@@ -652,7 +668,8 @@ async def worker(book, slot, gen):
 
 async def keyed(book):
     """`<number> <account>` in KEYED_ASK: that order sent again; `unsettled`:
-    each whose outcome isn't known, its ending then kept as another's is."""
+    each order, or each of `Prices`, whose outcome isn't known, its ending
+    then kept as another's is."""
     while not stopped():
         if os.path.exists(KEYED_ASK):
             with open(KEYED_ASK, encoding="utf-8") as held:
@@ -674,10 +691,9 @@ async def drive_oms(plugin, gen):
 # does: it records an order in its account (DRIVER_ACCOUNTS, one) and places
 # it manually, agreed by phone (no connectivity plugin to reach), each act
 # acknowledged and kept as `ACKED order <id>` and `ACKED placement <id>`,
-# and each placement said as `PLACED <placement> <order>`. Nothing of its
-# work is kept but in the book (stateless compute, owned storage): started
-# again it reads its account back, places any order of its own the book
-# holds unplaced, and goes on numbering after the highest. Each act carries
+# and each placement said as `PLACED <placement> <order>`. Started again it
+# reads its account back, places any order of its own the book holds
+# unplaced, and goes on numbering after the highest. Each act carries
 # an idempotency key made from its order's number, so one sent twice -- the
 # second time after a restart -- is one in the book.
 
@@ -776,8 +792,6 @@ class Desk:
 
 
 async def drive_desk(plugin):
-    # Each pass reads the book back first, so a call whose outcome was not
-    # heard is settled by what the book holds before the next.
     while not stopped():
         try:
             await Desk(plugin).run()
@@ -798,13 +812,8 @@ async def drive_desk(plugin):
 #   (the resilience spec's section 10a), refused REFUSAL_REASON_OVERLOADED.
 #   Each reader is impatient, as a client in a retry storm is: a read not
 #   answered within FLOOD_PATIENCE is given up and asked again at once. What
-#   the lake already took keeps its turn there, so the flood's demand on
-#   each member answering it is no longer capped by the flooder's own
-#   requests in flight at its sidecar (`sidecar.limits.inFlight`, 32 then,
-#   16 since 2026-11-11), which, split over the lake's writer and its reader
-#   in ha, matched their 16 turns each (MERIDIAN_HANDLERS_AT_ONCE) and was
-#   refused only as the split ran uneven (8, 23 and 0 times in part 3's
-#   three runs); no bound is changed;
+#   the lake already took keeps its turn there, so the flood's demand is not
+#   capped by its own requests in flight at its sidecar;
 # - `noisy`: FLOOD_NOISY readers at once, each asking for one page as fast
 #   as it is answered -- past this plugin's share at its sidecar, refused
 #   REFUSAL_REASON_RATE_LIMITED;
@@ -886,7 +895,6 @@ async def flood_seed(plugin, dataset):
                 break
             except (asyncio.TimeoutError, grpc.aio.AioRpcError) as failed:
                 say(f"driver: flood: seeding batch {batch} again ({words(failed)})")
-                # Told to stop: stops, seeded or not.
                 if stopped():
                     return
                 await asyncio.sleep(1.0)
@@ -907,7 +915,6 @@ async def drive_flood(plugin):
     await flood_seed(plugin, dataset)
     stub = plugin._operations()
     heard = {"answered": 0, "overloaded": 0, "rate_limited": 0, "other": 0}
-    # What each `other` was: a read given up, or a status not for load.
     others = {}
     least = [0]
 
@@ -972,11 +979,9 @@ async def drive_flood(plugin):
             kept("/tmp/flood.log", line)
 
     async def calm():
-        """After a flood, one reader asking one page a second, as a plugin
-        does, waiting out each refusal's retry-after: each read says what
-        it was -- `answered` the reads answered since the last refusal, and
-        the last refusal's reason 1 where the last read was refused -- so
-        the runner sees the flooder answered again (the plan's Track 7)."""
+        """After a flood, one reader asking one page a second, waiting out
+        each refusal's retry-after: `answered` counts since the last refusal,
+        so the runner sees the flooder answered again (the plan's Track 7)."""
         while flood_mode() == "calm" and not stopped():
             last = {"answered": 0, "overloaded": 0, "rate_limited": 0, "other": 0}
             wait = 1.0
@@ -1003,12 +1008,10 @@ async def drive_flood(plugin):
             await asyncio.sleep(wait)
 
     async def unkept():
-        """Its dataset served, not kept, read a price at a time: each read
-        raises a want, which this instance serves, and is answered the price
-        served -- whichever of the lake's members took it, a reader naming
-        the writer to ask (contract v30, stage B). Each read says what it was,
-        as `UNKEPT answered=N served=N other=N ms=N why=<dataset>/<reason>,...`
-        in /tmp/unkept.log: `served` the reads answered with the price served
+        """Its dataset served, not kept, read a price at a time, whichever of
+        the lake's members takes it, a reader naming the writer to ask
+        (contract v30, stage B). Each read says what it was in
+        /tmp/unkept.log: `served` the reads answered with the price served
         for them; the last read's time and what it said it could not answer."""
         named = f"{plugin.identity.instance_id}:{UNKEPT_KEY}"
         said = {"answered": 0, "served": 0, "other": 0}
@@ -1034,10 +1037,8 @@ async def drive_flood(plugin):
             await asyncio.sleep(0.5)
 
     async def pulse():
-        """A price recorded into its own dataset every half second, each
-        acknowledged one kept as `pulse`, each other as refused with its
-        retry-after: what the second database's class reads the lake's
-        other database going on from."""
+        """The `pulse` mode; one not acknowledged is kept as refused, with
+        its retry-after."""
         started = time.time_ns() // 1_000_000
         n = 0
         while flood_mode() == "pulse" and not stopped():
@@ -1466,14 +1467,13 @@ async def main():
     roles = {"data": [Recording(), Reporting()], "oms": [Managing()], "desk": [Desking(), Managing()],
              "flood": [Recording(), Reporting()], "standing": [Reporting()],
              "scale-data": [Recording()], "scale-oms": [Managing()], "shard-reader": [Reporting()]}[ROLE]
-    # Registered once the sidecar and the stores behind it answer: refused
-    # while the deployment is not yet configured, asked again.
     while not stopped():
         try:
             async with await connect(declaration=declaration(), roles=roles) as plugin:
                 say(f"driver: registered as {plugin.identity.instance_id}")
                 kept("/tmp/registered", f"REGISTERED {int(time.time() * 1000)}")
-                await {"data": lambda: asyncio.gather(drive_data(plugin, gen), drive_page(plugin)),
+                await {"data": lambda: asyncio.gather(
+                           drive_data(plugin, gen, prices := Prices(plugin)), keyed(prices), drive_page(plugin)),
                        "oms": lambda: drive_oms(plugin, gen),
                        "desk": lambda: drive_desk(plugin), "flood": lambda: drive_flood(plugin),
                        "standing": lambda: drive_standing(roles[0]),

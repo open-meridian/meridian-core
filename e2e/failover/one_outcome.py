@@ -26,7 +26,7 @@ from collections import Counter
 
 # How a write ended, as the driver says it. `unknown` is an answer that never
 # came, or one that doesn't say whether the write took effect: it is no
-# outcome until its re-send settles it, and the driver sends none.
+# outcome until its re-send settles it, and the driver sends none unasked.
 RECORDED, REFUSED, UNKNOWN = "recorded", "refused", "unknown"
 # The order driver's idempotency key, for its number (driver.py, order_of).
 KEY = "drive-{}"

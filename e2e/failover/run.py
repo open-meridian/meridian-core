@@ -160,6 +160,7 @@ FIGURES = os.environ.get("E2E_FAILOVER_FIGURES", ".e2e-failover-figures.jsonl")
 # so the run and CI's claims-check judge a line by one rule.
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools"))
 import claims as claims_tool  # noqa: E402
+import broker_restart  # noqa: E402
 import frozen_holder  # noqa: E402
 import one_outcome  # noqa: E402
 import second_database  # noqa: E402
@@ -3261,6 +3262,7 @@ def broker_lost(s):
               for c in ("bor", "lake", "street", "instrument", "conductor", "broker", "dashboard")
               for p in pods(c) if p["metadata"]["name"] != victim]
     others = [ip for ip in others if ip]
+    asked = broker_restart.before(s, sys.modules[__name__])
     began = time.time()
     if len(servers) > 1:
         cut_rules(victim, others, "-I")
@@ -3278,6 +3280,7 @@ def broker_lost(s):
         return
     took_over = epoch_now("bor") != epoch
     claim(s, "broker", "bor", took, bound, {"servers": len(servers), "takeover": took_over})
+    broker_restart.subscribed_again(s, sys.modules[__name__], asked, began)
     if took_over:
         # A writer whose server was cut off may step down before its client
         # finds another, and its standby, on a live server, take over: the
@@ -3286,6 +3289,7 @@ def broker_lost(s):
     healed = happens(lambda: len(pods("broker")) == len(servers)
                      and all(ready(p) for p in pods("broker")), 180)
     s.check(healed, "broker: the killed server back")
+    broker_restart.writes_ended(s, sys.modules[__name__], asked, began + took)
     if PROFILE == "ha":
         made_again_since(s, began, "broker: a server cut off and killed")
 

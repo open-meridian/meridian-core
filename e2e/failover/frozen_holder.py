@@ -38,6 +38,8 @@ PING_BOUND_S = PING_INTERVAL_S * (2 + PING_MAX)
 # An owner's subscription: the internal or routed subject's last token.
 OWNER = re.compile(r"\.g\d+$")
 OPEN = "/connz?subs=detail&limit=4096"
+# The driver's instance that sends each kind of write (run.py's DRIVERS).
+DRIVES = {"price": "drive-data", "order": "drive-oms"}
 
 
 def owner_connections(said, ip):
@@ -148,23 +150,35 @@ def dropped_in_time(s, h, asked):
 
 def orders_settled(s, h, began_ms, until_ms):
     """The orders sent to a frozen writer's group, each ended once."""
+    writes_settled(s, h, began_ms, until_ms, ("order",),
+                   "node-freeze: every order sent while the writer was frozen")
+
+
+def writes_settled(s, h, began_ms, until_ms, kinds, what):
+    """The writes of `kinds` sent in a window, `what` in words: each not known
+    sent again by the driver as it was, then each held to its one ending."""
     def now():
-        sent = {key for key in one.sent_between(h.driver_lines("/tmp/sent"), began_ms, until_ms) if key[0] == "order"}
+        sent = {key for key in one.sent_between(h.driver_lines("/tmp/sent"), began_ms, until_ms) if key[0] in kinds}
         return sent, one.ended(h.driver_lines("/tmp/ended"))
 
     def ask():
-        sent, answers = now()
-        if unsettled(sent, answers):
-            h.kubectl("exec", h.driver_pod("drive-oms"), "-c", "plugin", "--", "sh", "-c",
+        open_kinds = {kind for kind, _ in unsettled(*now())}
+        for kind in sorted(open_kinds):
+            h.kubectl("exec", h.driver_pod(DRIVES[kind]), "-c", "plugin", "--", "sh", "-c",
                       f"echo unsettled > {one.KEYED_ASK}.new && mv {one.KEYED_ASK}.new {one.KEYED_ASK}")
-            return False
-        return True
+        return not open_kinds
 
     sent, first = now()
     h.happens(ask, one.KEYED_WITHIN_S, every=one.READ_EVERY_S)
-    sent, answers = now()
-    faults = one.outcome_faults(sent, settled(answers), one.held_now(h), kinds=("order",))
-    s.check(not faults, f"node-freeze: every order sent while the writer was frozen ended once, those not known by "
-            f"their own key sent again, and the rows and entries held are those acknowledged, none twice "
-            f"({one.counted(sent, first, kinds=('order',))} before any was sent again"
+    # Read again while it has a fault, as a move's window is: a row just
+    # acknowledged may not be in its table yet.
+    for attempt in range(one.READ_TIMES):
+        if attempt:
+            time.sleep(one.READ_EVERY_S)
+        sent, answers = now()
+        faults = one.outcome_faults(sent, settled(answers), one.held_now(h), kinds=kinds)
+        if not faults:
+            break
+    s.check(not faults, f"{what} ended once, those not known sent again as they were, and the rows and entries held "
+            f"are those acknowledged, none twice ({one.counted(sent, first, kinds=kinds)} before any was sent again"
             f"{'; ' + str(len(faults)) + ' at fault: ' + '; '.join(faults[:5]) if faults else ''})")
