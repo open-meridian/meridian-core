@@ -61,10 +61,10 @@ pub struct MemoryStore {
     /// The read of the aliases that fails, counted down to it.
     #[cfg(test)]
     aliases_fail_in: Mutex<Option<usize>>,
-    /// Whether an alias is refused, as a store whose database does not
-    /// answer refuses it.
+    /// The replaced record whose alias is refused, as a store whose database
+    /// does not answer refuses it.
     #[cfg(test)]
-    aliases_refused: std::sync::atomic::AtomicBool,
+    alias_refused: Mutex<Option<String>>,
     /// A dataset whose writes are refused as held until a time, as a store
     /// refuses a range a move is switching.
     #[cfg(test)]
@@ -119,11 +119,10 @@ impl MemoryStore {
         *self.aliases_fail_in.lock().unwrap() = Some(nth);
     }
 
-    /// Refuse every alias from now (`refused`), or keep them again.
+    /// Refuse the alias of `replaced` from now, or keep every one again.
     #[cfg(test)]
-    pub(crate) fn refuse_aliases(&self, refused: bool) {
-        self.aliases_refused
-            .store(refused, std::sync::atomic::Ordering::SeqCst);
+    pub(crate) fn refuse_alias(&self, replaced: Option<&str>) {
+        *self.alias_refused.lock().unwrap() = replaced.map(str::to_string);
     }
 
     /// Refuse `dataset`'s writes as held for `long` from now: what a store
@@ -1067,10 +1066,7 @@ impl Store for MemoryStore {
 
     fn keep_alias(&self, replaced: &str, stays: &str, at_ns: i64) -> Result<()> {
         #[cfg(test)]
-        if self
-            .aliases_refused
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
+        if self.alias_refused.lock().unwrap().as_deref() == Some(replaced) {
             return Err(StoreError::Unavailable("the alias is not kept".into()));
         }
         let mut held = self.lock();

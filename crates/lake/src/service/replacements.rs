@@ -1,48 +1,125 @@
-//! The replacements heard and not yet kept.
+//! The replacements of one instrument record by another, kept as aliases.
 //!
 //! A replacement is announced once, by an event no one answers and nothing
-//! sends again, and the lake asks no store for those it missed. So one heard
-//! while database 0 does not take it is held in memory and kept by the
-//! sweep that runs already ([`Lake::sweep_wants`]). Until then no alias
-//! joins the two records; what a writer that ends meanwhile loses is the
-//! register's (tools/code-structure.toml, the lake's instrument-replaced).
+//! sends again. One announced while no writer ran, or while database 0 did
+//! not take it, is asked of the instrument store, which lists every one in
+//! sequence: from the first at a writer's start and at a take-over, then
+//! after the last one kept, by the sweep that runs already. How far is held
+//! in memory alone: read again from the first, it also covers a lake
+//! database restored to an earlier time.
 
-use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use super::Lake;
+use meridian_domain::v1::{
+    InstrumentReplacedEvent, ListReplacementsReply, ListReplacementsRequest,
+};
 
-/// By the replaced record: the one that stays, and when it was heard.
+use super::{Lake, LIST_REPLACEMENTS};
+
+/// The epoch the list was read under, and the last sequence kept of it. A
+/// take-over, or a database's new timeline, raises the epoch: from the first
+/// again.
 #[derive(Default)]
-pub(super) struct Unkept(Mutex<BTreeMap<String, (String, i64)>>);
+pub(super) struct Listed(Mutex<(u64, i64)>);
 
 impl Lake {
-    /// A replacement heard by the writer that keeps it, kept now or by a
-    /// later sweep. The first heard of a record stands, as the first kept
-    /// does.
-    pub(super) fn heard_replaced(&self, replaced: String, stays: String, now: i64) {
-        let mut unkept = self.unkept.0.lock().expect("unkept poisoned");
-        unkept.entry(replaced).or_insert((stays, now));
-        drop(unkept);
-        self.keep_replacements();
+    /// A replacement heard. One not kept now is asked for at the next sweep.
+    pub(super) fn heard_replaced(&self, event: InstrumentReplacedEvent) {
+        match self.take_replaced(event) {
+            Ok(()) if self.keeps() => self.publish_control(),
+            Ok(()) => {}
+            Err(failed) => {
+                tracing::warn!(%failed, "a replacement was not kept; the next sweep asks for it again");
+            }
+        }
     }
 
-    /// Every replacement held, kept. The first the store does not take ends
-    /// it, so a silent database is waited for once: the rest stay held too.
-    pub(super) fn keep_replacements(&self) {
-        let held = self.unkept.0.lock().expect("unkept poisoned").clone();
-        let mut kept = false;
-        for (replaced, (stays, at)) in &held {
-            if let Err(failed) = self.store.keep_alias(replaced, stays, *at) {
-                tracing::warn!(%failed, held = held.len(), "a replacement was not kept; tried again at the next sweep");
-                break;
-            }
-            let mut unkept = self.unkept.0.lock().expect("unkept poisoned");
-            unkept.remove(replaced);
-            kept = true;
+    /// The one path of a replacement, heard or listed. Every member holds
+    /// the record that stays as the store said it; the writer that keeps the
+    /// aliases keeps this one, the first of a record standing.
+    fn take_replaced(&self, event: InstrumentReplacedEvent) -> crate::store::Result<()> {
+        let replaced = event.replaced_instrument_id;
+        let record = event.instrument.unwrap_or_default();
+        let said = (record.asset_class, record.instrument_type);
+        let stays = record.instrument_id;
+        if replaced.is_empty() || stays.is_empty() || replaced == stays {
+            return Ok(());
         }
-        if kept {
+        // Dated when the lake took it, never `replaced_at_ns`: the time is
+        // the control change's commit time too, which a replacement listed a
+        // month late would otherwise put before the changes it follows. No
+        // read goes by it.
+        let kept = if self.keeps() {
+            let now = self.clock.now_ns();
+            self.store.keep_alias(&replaced, &stays, now)
+        } else {
+            Ok(())
+        };
+        let mut unsettled = self.unsettled.lock().expect("unsettled poisoned");
+        unsettled.remove(&stays);
+        drop(unsettled);
+        self.held.lock().expect("held poisoned").insert(stays, said);
+        kept
+    }
+
+    /// The replacements listed after the last one kept, kept a page at a
+    /// time. The first the store does not take ends the round, and so does
+    /// an ask not answered: the next sweep goes on from there.
+    pub fn keep_listed(&self) {
+        if !self.keeps() {
+            return;
+        }
+        let epoch = self.store.epoch();
+        let held = *self.listed.0.lock().expect("listed poisoned");
+        let mut after = if held.0 == epoch { held.1 } else { 0 };
+        let mut aliases = None;
+        loop {
+            let from = after;
+            let asked = ListReplacementsRequest {
+                after_sequence: from,
+            };
+            let kind = "meridian.v1.ListReplacementsRequest";
+            let page: ListReplacementsReply = match self.ask(LIST_REPLACEMENTS, kind, asked) {
+                Ok(page) => page,
+                Err(failed) => {
+                    tracing::warn!(%failed, after = from, "the instrument store did not list its replacements; asked again at the next sweep");
+                    return;
+                }
+            };
+            if page.replacements.is_empty() {
+                return;
+            }
+            // Those kept already, read once a round: a start passes over
+            // every one without a transaction each.
+            let known = match aliases.take().map_or_else(|| self.store.aliases(), Ok) {
+                Ok(known) => known,
+                Err(failed) => {
+                    tracing::warn!(%failed, after = from, "the aliases kept were not read; tried again at the next sweep");
+                    return;
+                }
+            };
+            let mut refused = None;
+            for event in page.replacements {
+                let sequence = event.sequence;
+                if !known.contains_key(&event.replaced_instrument_id) {
+                    if let Err(failed) = self.take_replaced(event) {
+                        refused = Some(failed);
+                        break;
+                    }
+                }
+                after = after.max(sequence);
+                *self.listed.0.lock().expect("listed poisoned") = (epoch, after);
+            }
+            aliases = Some(known);
             self.publish_control();
+            if let Some(failed) = refused {
+                tracing::warn!(%failed, after, "a replacement was not kept; tried again at the next sweep");
+                return;
+            }
+            // A page past none of the sequence would be asked for ever.
+            if after == from {
+                return;
+            }
         }
     }
 }

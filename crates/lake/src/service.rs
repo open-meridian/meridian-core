@@ -338,6 +338,7 @@ pub const INSTRUMENT_REPLACED: &str = "platform.reference.event.instrument-repla
 pub const INSTRUMENT_MISSING: &str = "platform.reference.event.missing-instrument-detected";
 pub const VENUE_MISSING: &str = "platform.reference.event.missing-venue-detected";
 pub const RESOLVE_INSTRUMENT: &str = "platform.reference.query.resolve-instrument";
+pub const LIST_REPLACEMENTS: &str = "platform.reference.query.list-replacements";
 pub const RESOLVE_IDENTIFIER: &str = "platform.reference.query.resolve-identifier";
 pub const PLUGIN_CATALOGUE: &str = "platform.config.query.read-plugin-catalogue";
 
@@ -538,8 +539,8 @@ pub struct Lake {
     /// with what it answered and when: asked again after
     /// [`UNSETTLED_FOR_NS`].
     unsettled: Mutex<BTreeMap<String, Unsettled>>,
-    /// The replacements heard and not yet kept.
-    unkept: replacements::Unkept,
+    /// How far the instrument store's replacements were kept.
+    listed: replacements::Listed,
     cash: Mutex<CashInstruments>,
     versions: Mutex<(BTreeMap<String, String>, i64)>,
     /// Contract v27 (W10.4; ruling 418): the latest liveness per dataset
@@ -1130,7 +1131,7 @@ impl Lake {
             trades_recorded: std::sync::atomic::AtomicU64::new(0),
             held: Mutex::new(BTreeMap::new()),
             unsettled: Mutex::new(BTreeMap::new()),
-            unkept: replacements::Unkept::default(),
+            listed: replacements::Listed::default(),
             cash: Mutex::new(CashInstruments::default()),
             versions: Mutex::new((BTreeMap::new(), 0)),
             liveness: Mutex::new(BTreeMap::new()),
@@ -4483,7 +4484,6 @@ impl Lake {
     /// (at least a minute), withdrawn (W10.7).
     pub fn sweep_wants(&self) {
         let now = self.clock.now_ns();
-        self.keep_replacements();
         self.sweep_gaps(now);
         let mut withdrawn = Vec::new();
         let mut again = Vec::new();
@@ -9085,6 +9085,7 @@ pub fn serve_grouped(
                     if lake.groups.several() {
                         lake.assign();
                     }
+                    lake.keep_listed();
                 }
                 lake.return_freed();
             })
@@ -9128,21 +9129,7 @@ impl Lake {
             }
             "meridian.v1.InstrumentReplacedEvent" => {
                 if let Ok(event) = InstrumentReplacedEvent::decode(&envelope.payload[..]) {
-                    let record = event.instrument.unwrap_or_default();
-                    let said = (record.asset_class, record.instrument_type);
-                    let stays = record.instrument_id;
-                    if !event.replaced_instrument_id.is_empty() && !stays.is_empty() {
-                        // A reader holds what it heard; the writer keeps it,
-                        // group 0's (step 3d).
-                        if self.keeps() {
-                            self.heard_replaced(event.replaced_instrument_id, stays.clone(), now);
-                        }
-                        self.unsettled
-                            .lock()
-                            .expect("unsettled poisoned")
-                            .remove(&stays);
-                        self.held.lock().expect("held poisoned").insert(stays, said);
-                    }
+                    self.heard_replaced(event);
                 }
             }
             // Counted and re-checked by the writer alone (a reader keeps
