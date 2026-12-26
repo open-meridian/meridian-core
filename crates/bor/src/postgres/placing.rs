@@ -810,12 +810,16 @@ impl PostgresStore {
     /// already keeps its own. Answers its partition. Under the partition's
     /// head here: one let go is written elsewhere, whatever this member's
     /// map says, and its hold is asked past any look the connection made.
+    /// A row made of an account that has moved is undone and refused, to be
+    /// asked again: its placement was read before the move.
     pub(crate) fn place_first_at(
         &self,
         account_id: &str,
         key: &str,
         partition: &str,
     ) -> Result<String> {
+        meridian_changes::moves::points::reached("book.place.recorded", account_id)
+            .map_err(StoreError::Unavailable)?;
         let mut conn = self.conn()?;
         let placed = transaction::write(&mut conn, unavailable, |tx| {
             let held = heads::lock_head(tx, partition)?;
@@ -827,12 +831,21 @@ impl PostgresStore {
                     self.named_here()
                 )));
             }
-            tx.execute(
-                "INSERT INTO book_account (account_id, partition, placement_key)
+            let made = tx
+                .execute(
+                    "INSERT INTO book_account (account_id, partition, placement_key)
                  VALUES ($1, $2, $3) ON CONFLICT (account_id) DO NOTHING",
-                &[&account_id, &partition, &key],
-            )
-            .map_err(unavailable)?;
+                    &[&account_id, &partition, &key],
+                )
+                .map_err(unavailable)?;
+            // Asked after the insert, which waits for a settle letting go of
+            // the row: the entries committed with it are seen here.
+            if made > 0 && Self::ever_moved(tx, account_id)? {
+                return Err(StoreError::NotPlaced(format!(
+                    "account {account_id} cannot be placed first in {partition}: it has moved \
+                     since its placement was read; ask again"
+                )));
+            }
             let row = tx
                 .query_one(
                     "SELECT partition FROM book_account WHERE account_id = $1",
@@ -843,6 +856,17 @@ impl PostgresStore {
         })?;
         self.place(account_id, &placed);
         Ok(placed)
+    }
+
+    /// Whether `tx`'s database holds an entry of a move of `account`: one
+    /// that ever moved is never placed first.
+    fn ever_moved(tx: &mut Transaction<'_>, account: &str) -> Result<bool> {
+        tx.query_one(
+            "SELECT EXISTS (SELECT FROM book_entry WHERE account_id = $1 AND kind = $2)",
+            &[&account, &crate::journal::ACCOUNT_MOVED],
+        )
+        .map(|row| row.get(0))
+        .map_err(unavailable)
     }
 
     /// `partition`'s writer group as the record's row holds it (M2 2.3,

@@ -214,3 +214,43 @@ async fn a_partition_never_written_moved_in_alone_settles_the_timeline() {
     assert!(epoch as u64 > Store::epoch(own.as_ref()), "nothing raised");
     blocking(move || drop((own, h)));
 }
+
+/// A group further on than at home in two more databases, the first of
+/// them not read: the second is looked at all the same. Its new timeline
+/// raises its epoch there in that look and is answered, for the books held
+/// to be dropped; with nothing found, the first's failure is. Before, the
+/// second was not looked at while the first failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_database_not_read_does_not_keep_a_later_one_from_its_look() {
+    let urls = blocking(super::moves::three_databases);
+    let admin = |d: usize| postgres::Client::connect(&urls[d], postgres::NoTls).unwrap();
+    let mine: Vec<String> = (0..8)
+        .map(meridian_bor::store::partition_named)
+        .filter(|partition| meridian_changes::groups::owner(partition, 3) == 0)
+        .take(2)
+        .collect();
+    let member = blocking(|| super::moves::member_of_three(0, &urls));
+    for (d, partition) in mine.iter().enumerate() {
+        blocking(|| {
+            let ahead = "UPDATE book_partition_head SET sequence = 5 WHERE partition = $1";
+            assert_eq!(admin(d + 1).execute(ahead, &[partition]).unwrap(), 1);
+        });
+    }
+    blocking(|| member.adopt()).unwrap();
+    let look = || blocking(|| member.follow_timeline());
+    look().unwrap();
+    assert_eq!(look().unwrap(), Timeline::Same);
+    let renamed = |from: &str, to: &str| {
+        blocking(|| admin(1).batch_execute(&format!("ALTER TABLE {from} RENAME TO {to}"))).unwrap();
+    };
+    renamed("book_partition_head", "book_partition_head_away");
+    member.database(2).known_by(ANOTHER);
+    let looked = look();
+    let there = blocking(|| Store::follow_timeline(member.database(2).as_ref())).unwrap();
+    assert_eq!(there, Timeline::Same, "looked at already: {looked:?}");
+    assert!(matches!(looked, Ok(Timeline::Moved(_))), "{looked:?}");
+    look().expect_err("the database not read");
+    renamed("book_partition_head_away", "book_partition_head");
+    assert_eq!(look().unwrap(), Timeline::Same);
+    blocking(move || drop((member, urls)));
+}

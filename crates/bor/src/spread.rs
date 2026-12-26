@@ -146,18 +146,22 @@ impl Spread {
         self.database(here).brought_from(source, account_id, key)
     }
 
+    /// Every database's store but this member's own.
+    fn away(&self) -> impl Iterator<Item = &Arc<PostgresStore>> {
+        let own = self.own();
+        self.stores
+            .iter()
+            .filter(move |store| !Arc::ptr_eq(store, own))
+    }
+
     /// The databases past this member's own where its group holds a
     /// partition further on than at home: the database count was raised and
     /// they are not moved home yet (step 3d; ruled 2026-11-14). Its group's
     /// epoch is adopted, or taken over, in each, as at home, so a writer of
     /// its group before is fenced there too.
     fn ahead_away(&self) -> Result<Vec<&Arc<PostgresStore>>> {
-        let own = self.own();
         let mut away = Vec::new();
-        for store in &self.stores {
-            if Arc::ptr_eq(store, own) {
-                continue;
-            }
+        for store in self.away() {
             if self.ahead_in(store)? {
                 away.push(store);
             }
@@ -940,18 +944,42 @@ impl Store for Spread {
 
     fn follow_timeline(&self) -> Result<meridian_changes::timeline::Timeline> {
         use meridian_changes::timeline::Timeline;
-        let mut found = self.own().follow_timeline()?;
+        let mut failed = None;
+        let mut found = self.own().follow_timeline().unwrap_or_else(|why| {
+            failed = Some(why);
+            Timeline::Same
+        });
         // And each database where its group still writes a partition
         // further on than at home (a raised database count): a new
         // timeline there raises its epoch there too, so its hot books
         // reload what that database kept (section 6.4, restore; the
-        // review's A2).
-        for store in self.ahead_away()? {
-            if let Timeline::Moved(epoch) = store.follow_timeline()? {
-                found = Timeline::Moved(epoch);
+        // review's A2). Every one is looked at, whichever failed before it.
+        for store in self.away() {
+            let looked = self.ahead_in(store).and_then(|ahead| {
+                if ahead {
+                    store.follow_timeline()
+                } else {
+                    Ok(Timeline::Same)
+                }
+            });
+            match looked {
+                Ok(Timeline::Moved(epoch)) => found = Timeline::Moved(epoch),
+                Ok(_) => {}
+                Err(why) => {
+                    failed.get_or_insert(why);
+                }
             }
         }
-        Ok(found)
+        // What was found is acted on now, since the next look finds it
+        // settled; a database that failed is looked at again then.
+        match failed {
+            Some(why) if found == Timeline::Same => Err(why),
+            Some(why) => {
+                tracing::warn!(%why, "a database's timeline could not be read; looking again");
+                Ok(found)
+            }
+            None => Ok(found),
+        }
     }
 
     fn read_changes(

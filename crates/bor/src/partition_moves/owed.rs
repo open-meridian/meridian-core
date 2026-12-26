@@ -856,8 +856,9 @@ impl Mover {
                 && tip.head_digest == tip.held_digest
             {
                 // Not asked for its mark, which every source lacks: a let-go
-                // toward another database clears it, and one that was not
-                // whole was never let go (`let_go_as_read`).
+                // toward another database clears it. A move by the record lets
+                // go only of one known whole (`let_go_as_read`); one with no
+                // record wired, and a stray's settle, don't ask.
                 if source.is_some_and(|source| source != d) {
                     others += 1;
                 } else {
