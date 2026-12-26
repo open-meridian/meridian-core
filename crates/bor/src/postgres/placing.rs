@@ -464,6 +464,7 @@ impl PostgresStore {
             if closed(self.account_row(account_id)?) {
                 return Ok(());
             }
+            // INTERIM(v32): a partition moved to another database while an account is closed in it and not opened leaves the account's rows in the database it left, where no open looks: the account is unwritable, and the sweep refused here every time, until an operator moves the partition back (CI 51900842543, "120 lost": kept, not lost; on main too, where it takes a member stopped between the close and the open); ended by B2 part 4 session 4, the move between databases refused at its let-go, under the head's lock, naming the accounts (CTO batch 1226c, Q2)
             return Err(StoreError::Unavailable(format!(
                 "account {account_id} is not opened: the database {from} is in now holds no row \
                  of it as it closed there: ask again"

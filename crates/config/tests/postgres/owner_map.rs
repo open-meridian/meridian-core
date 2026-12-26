@@ -25,6 +25,8 @@ use std::time::{Duration, Instant};
 
 #[path = "owner_map_bounded.rs"]
 mod bounded;
+#[path = "owner_map_placed.rs"]
+mod placed;
 #[path = "owner_map_reader.rs"]
 mod reader;
 

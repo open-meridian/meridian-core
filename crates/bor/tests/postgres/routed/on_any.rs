@@ -43,8 +43,9 @@ const ORDER: &str = "platform.book.command.record-order";
 const MOVE: &str = "platform.book.command.move-account";
 
 /// An account's move closed here is never answered "not the owner", which
-/// says nothing was recorded, though its open is another group's: its open
-/// is owed, and it is asked again. A second asking is told where it went.
+/// says nothing was recorded, though its open is another group's: its new
+/// partition's writer is asked for that open, in the one call (CTO batch
+/// 1226c, Q1). A second asking is told where it went, and enters nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn an_account_move_closed_here_on_any_is_never_not_the_owner() {
     let h = blocking(two_databases);
@@ -53,23 +54,26 @@ async fn an_account_move_closed_here_on_any_is_never_not_the_owner() {
         .await
         .remove(0);
     blocking(|| {
-        let entries = || h.zero.1.journal(&account).unwrap().len();
-        let before = entries();
         let item = (account.as_str(), true);
         let ask = |first| {
             on_any(MOVE, item, first, |owner| {
                 moved_at(&h, owner, &account, &to)
             })
         };
-        let (owners, closed) = ask("g1");
-        let closed = closed.unwrap_err();
-        assert_eq!(owners, ["g1", "g0"], "{closed}");
-        assert_eq!(entries(), before + 1, "closed: {closed}");
-        hold_ended(&closed);
-        let (owners, opened) = ask("g0");
-        assert_eq!(owners, ["g0", "g1"], "{opened:?}");
-        assert!(opened.expect("opened").opening_sequence > 0);
-        assert_eq!(h.broker.handed.load(Ordering::SeqCst), 0);
+        let entries = || h.one.1.journal(&account).unwrap().len();
+        let (owners, moved) = ask("g1");
+        let moved = moved.expect("closed by its owner and opened by the next, in the one call");
+        assert_eq!(owners, ["g1", "g0"]);
+        assert!(moved.closing_sequence > 0 && moved.opening_sequence > 0);
+        assert!(placing::opened_in(&h, &account, &to), "open at its answer");
+        assert_eq!(h.broker.handed.load(Ordering::SeqCst), 1, "the open alone");
+        let before = entries();
+        let (owners, again) = ask("g0");
+        assert_eq!(owners, ["g0", "g1"], "{again:?}");
+        let again = again.expect("answered as it opened");
+        assert_eq!(again.opening_sequence, moved.opening_sequence);
+        assert_eq!(entries(), before, "opened once");
+        assert_eq!(h.broker.handed.load(Ordering::SeqCst), 1);
     });
     blocking(move || drop(h));
 }

@@ -1,16 +1,15 @@
-//! The dashboard's process on a real broker, by its own credential: where it
-//! sends what it asks of the book and of the lake, by the owner map the
-//! conductor answers it (M5 5.1, 5.2). Run by `make test-broker`, which
-//! starts the broker; no database.
+//! Where the dashboard, by its own credential, sends what it asks of the
+//! book and of the lake, by the owner map the conductor answers it (M5 5.1,
+//! 5.2).
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use meridian_bus::routing::asked;
 use meridian_bus::{Bus, NatsBackend};
-use meridian_dashboard_bin::admin::books::{self, SET_ACCOUNT_ATTRIBUTE};
-use meridian_dashboard_bin::admin::data_sources::LIST_DATASETS;
-use meridian_dashboard_bin::tools::resilience::SPLIT_PARTITION;
+use meridian_dashboard_admin::admin::books::{self, SET_ACCOUNT_ATTRIBUTE};
+use meridian_dashboard_admin::admin::data_sources::LIST_DATASETS;
+use meridian_dashboard_admin::tools::resilience::SPLIT_PARTITION;
 use meridian_domain::v1::{
     AccountAttributeReply, OwnerMapEntry, ReadOwnerMapReply, ReadOwnerMapRequest,
     SetAccountAttributeRequest, SplitPartitionRequest, StoreShape,
@@ -18,16 +17,9 @@ use meridian_domain::v1::{
 use meridian_member::owner_map;
 use prost::Message;
 
-#[path = "../../member/tests/at_a_broker/as_the_runtime.rs"]
-mod as_the_runtime;
-#[path = "../../member/tests/at_a_broker/asks_the_lake.rs"]
-mod asks_the_lake;
-#[path = "../../member/tests/at_a_broker/by_the_conductor.rs"]
-mod by_the_conductor;
-
-use as_the_runtime::{held, runtime_bus};
-use asks_the_lake::{answers, lake_member, the_record, the_writer_with_no_reader_left};
-use by_the_conductor::once_the_conductor_answers;
+use super::as_the_runtime::{held, runtime_bus};
+use super::asks_the_lake::{answers, lake_member, the_record, the_writer_with_no_reader_left};
+use super::by_the_conductor::once_the_conductor_answers;
 
 fn of_group_one(store: &str, item: &str) -> OwnerMapEntry {
     OwnerMapEntry {

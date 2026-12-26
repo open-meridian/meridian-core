@@ -1,5 +1,5 @@
 //! A bus on the test broker as the runtime, under its generated grants.
-//! Shared, by its path, with the binary crates' broker tests: no edge
+//! Shared, by its path, with the conductor binary's broker tests: no edge
 //! between crates is taken for it.
 
 use std::sync::Arc;
