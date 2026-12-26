@@ -339,3 +339,89 @@ async fn an_event_not_yet_in_the_held_book_is_past_the_mark_it_answers_at() {
     assert_eq!(listed(mark).await.0, [""; 0], "given once");
     blocking(move || drop((bus, store, writer, beside, first, url)));
 }
+
+/// A read that names a sequence is never answered from before it: the
+/// change is told at its commit, and the book held had not taken it.
+/// Before, the held book answered without it. Another account's sequence
+/// has the book read once more, and then held to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_after_an_entry_the_held_book_has_not_taken_is_the_stores() {
+    use meridian_pb::v1::{PartitionSequence, Watermark};
+    let (url, first) = blocking(isolated);
+    let broker = broker();
+    let (bus, store, writer) = blocking(|| held_member(&url, None, &broker));
+    let beside = blocking(|| held_member(&url, None, &self::broker()));
+    let account = unique("ACC-HELD-AFTER");
+    open(&bus, &account, "INS-AAPL").await;
+    write_once(&bus, &account, 1).await.unwrap();
+    let read = |sequence: Option<i64>| {
+        let partition = blocking(|| store.partition_now(&account)).unwrap().unwrap();
+        let at = sequence.map(|sequence| PartitionSequence {
+            partition,
+            sequence: sequence as u64,
+            ..Default::default()
+        });
+        let asked = Watermark {
+            partitions: at.into_iter().collect(),
+        };
+        let topic = meridian_bor::service::LIST_LIFECYCLE_EVENTS;
+        let book = blocking(|| {
+            (bus.reads_after()).answer(topic, &asked, || {
+                writer.book(&account).map_err(|failed| failed.to_string())
+            })
+        });
+        ids(&book.unwrap())
+    };
+    let written = || {
+        let entries = blocking(|| entries_of(&url, &account));
+        let last = entries.last().unwrap().2;
+        let ids: Vec<String> = entries.into_iter().map(|entry| entry.0).collect();
+        (ids, last)
+    };
+    let (held, _) = written();
+    write_once(&beside.0, &account, 2).await.unwrap();
+    let (all, at) = written();
+    assert_eq!((read(None), all.len()), (held.clone(), held.len() + 1));
+    assert_eq!(read(Some(at)), all);
+
+    let other = unique("ACC-HELD-AFTER-OTHER");
+    blocking(|| store.place_first(&other, &account)).unwrap();
+    open(&beside.0, &other, "INS-AAPL").await;
+    let past = blocking(|| entries_of(&url, &other)).last().unwrap().2;
+    assert!(past > at, "in the account's own partition");
+    assert_eq!(read(Some(past)), all);
+    write_once(&beside.0, &account, 3).await.unwrap();
+    assert_eq!(read(Some(past)), all, "the book held has reached it");
+    blocking(move || drop((bus, store, writer, beside, first, url)));
+}
+
+/// An act answered by a failure may have landed: the book held is dropped,
+/// and the next read is the store's. Before, it went on answering without
+/// the entry. Another member's entry stands for the one that landed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_book_is_dropped_where_an_acts_answer_is_lost() {
+    let (url, first) = blocking(isolated);
+    let broker = broker();
+    let (bus, store, writer) = blocking(|| held_member(&url, None, &broker));
+    let beside = blocking(|| held_member(&url, None, &self::broker()));
+    let account = unique("ACC-HELD-LOST");
+    open(&bus, &account, "INS-AAPL").await;
+    write_once(&bus, &account, 1).await.unwrap();
+    write_once(&beside.0, &account, 2).await.unwrap();
+    let renamed = |from: &str, to: &str| {
+        blocking(|| {
+            let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+            (admin.batch_execute(&format!("ALTER TABLE {from} RENAME TO {to}"))).unwrap();
+        });
+    };
+    renamed("book_entry", "book_entry_away");
+    let failed = write_once(&bus, &account, 3).await;
+    renamed("book_entry_away", "book_entry");
+    failed.expect_err("its database failed");
+    let written: Vec<String> = blocking(|| entries_of(&url, &account))
+        .into_iter()
+        .map(|entry| entry.0)
+        .collect();
+    assert_eq!(ids(&blocking(|| writer.book(&account)).unwrap()), written);
+    blocking(move || drop((bus, store, writer, beside, first, url)));
+}

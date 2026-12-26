@@ -19,7 +19,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use meridian_bus::Bus;
+use meridian_bus::{read_after::answering_after, Bus};
 use prost::Message as _;
 
 use meridian_domain::v1::{AccountAttributes, AccountFigures, BookPosition, Break};
@@ -99,21 +99,53 @@ fn cost(book: &Book) -> usize {
             * 768
 }
 
+/// How far into its account's partition a book is.
+fn reached_in_its_partition(book: &Book) -> u64 {
+    let mut firsts = book.entries.iter().rev().map(|entry| &entry.first);
+    firsts
+        .find(|first| first.partition == book.partition)
+        .map_or(0, |first| first.sequence)
+}
+
+/// Where the read this thread answers asks `partition` to have reached.
+fn asked_of(partition: &str) -> u64 {
+    let asked = answering_after().map(|asked| asked.partitions);
+    let of = asked
+        .iter()
+        .flatten()
+        .filter(|at| at.partition == partition);
+    of.map(|at| at.sequence).max().unwrap_or(0)
+}
+
+/// A book held: its cost, when it was last used, and where its partition
+/// had come to as it was read, where a read said.
+struct HeldBook {
+    book: Book,
+    size: usize,
+    used: u64,
+    read_at: u64,
+}
+
 #[derive(Default)]
 pub(crate) struct Books {
-    held: BTreeMap<String, (Book, usize, u64)>,
+    held: BTreeMap<String, HeldBook>,
     by_use: BTreeMap<u64, String>,
     bytes: usize,
     tick: u64,
 }
 
 impl Books {
-    pub(crate) fn put(&mut self, mut book: Book, bound: usize) {
+    pub(crate) fn put(&mut self, book: Book, bound: usize) {
+        self.put_read_at(book, 0, bound);
+    }
+
+    /// The same, of a book read once its partition had reached `read_at`.
+    fn put_read_at(&mut self, mut book: Book, read_at: u64, bound: usize) {
         // A book held answers as the record's does: no entry's body in it.
         book.bodies = Bodies::default();
         let account = book.account_id.clone();
-        if let Some((held, _, _)) = self.held.get(&account) {
-            if reached(held) > reached(&book) {
+        if let Some(held) = self.held.get(&account) {
+            if reached(&held.book) > reached(&book) {
                 return;
             }
         }
@@ -122,13 +154,20 @@ impl Books {
         self.tick += 1;
         self.bytes += size;
         self.by_use.insert(self.tick, account.clone());
-        self.held.insert(account, (book, size, self.tick));
+        let used = self.tick;
+        let held = HeldBook {
+            book,
+            size,
+            used,
+            read_at,
+        };
+        self.held.insert(account, held);
         while self.bytes > bound {
             let Some((_, oldest)) = self.by_use.pop_first() else {
                 break;
             };
-            if let Some((_, size, _)) = self.held.remove(&oldest) {
-                self.bytes -= size;
+            if let Some(held) = self.held.remove(&oldest) {
+                self.bytes -= held.size;
             }
         }
     }
@@ -142,10 +181,10 @@ impl Books {
     /// it cannot tell from it: nothing is held, and the next read is the
     /// record's, never folded forward over it.
     pub(crate) fn put_decided(&mut self, book: Book, bound: usize) {
-        let ahead = self.held.get(&book.account_id).is_some_and(|(held, _, _)| {
-            reached(held) > reached(&book)
+        let ahead = self.held.get(&book.account_id).is_some_and(|held| {
+            reached(&held.book) > reached(&book)
                 && !book.entries.last().is_some_and(|last| {
-                    held.entries
+                    (held.book.entries)
                         .iter()
                         .any(|entry| entry.entry_id == last.entry_id)
                 })
@@ -158,13 +197,13 @@ impl Books {
     }
 
     pub(crate) fn get(&mut self, account: &str) -> Option<Book> {
-        let (book, _, used) = self.held.get(account)?;
-        let (book, used) = (book.clone(), *used);
+        let held = self.held.get(account)?;
+        let (book, used) = (held.book.clone(), held.used);
         self.by_use.remove(&used);
         self.tick += 1;
         self.by_use.insert(self.tick, account.to_string());
         if let Some(held) = self.held.get_mut(account) {
-            held.2 = self.tick;
+            held.used = self.tick;
         }
         Some(book)
     }
@@ -175,10 +214,19 @@ impl Books {
     }
 
     pub(crate) fn forget(&mut self, account: &str) {
-        if let Some((_, size, used)) = self.held.remove(account) {
-            self.bytes -= size;
-            self.by_use.remove(&used);
+        if let Some(held) = self.held.remove(account) {
+            self.bytes -= held.size;
+            self.by_use.remove(&held.used);
         }
+    }
+
+    /// Whether the book held of `account` is behind the `read_after` of the
+    /// read this thread answers: a change is told at its commit, before the
+    /// book it decided is taken here.
+    fn behind(&self, account: &str) -> bool {
+        self.held.get(account).is_some_and(|held| {
+            asked_of(&held.book.partition) > held.read_at.max(reached_in_its_partition(&held.book))
+        })
     }
 }
 
@@ -346,7 +394,16 @@ impl Store for Writer {
             caller,
             shard,
             decide,
-        )?;
+        );
+        // Landed and not taken here, or it may have: its answer lost, or
+        // found by its key as it was tried again. The book held is dropped.
+        if matches!(
+            acted,
+            Ok(Acted::Duplicate(_)) | Err(crate::store::StoreError::Unavailable(_))
+        ) {
+            self.books().forget(account_id);
+        }
+        let acted = acted?;
         if let Acted::Committed(decided) = &acted {
             // An account moving away is not held here: its next acts are
             // another partition's, perhaps another group's (step 3d).
@@ -518,13 +575,20 @@ impl Store for Writer {
         }
         // The book's held copy answers.
         // INTERIM(v32): a deposed writer that none of M2 section 5 rule 5's signals has reached answers latest reads from its held copy, stamped with its old token, to callers whose `read_after` is not ahead of it, until a write, the feed, the Lease or a routed token tells it. It gets there idle at its database and cut off from the record and the Lease, or woken from a freeze and answering what was delivered to it before its first Lease or feed read (M2 6.3). Read-your-writes and monotonic reads hold; the bound is M2's open line 11, at v32.
-        if let Some(held) = self.books().get(account_id) {
-            return Ok(held);
+        // One behind the read's own `read_after` is passed over (M2 section
+        // 5): the store's, which has reached it, answers and is held.
+        let mut books = self.books();
+        if !books.behind(account_id) {
+            if let Some(held) = books.get(account_id) {
+                return Ok(held);
+            }
         }
+        drop(books);
         let book = self.inner.book(account_id)?;
         // Held only if the view stood while it was read.
         if self.inner.owner_changes() == owners {
-            self.books().put(book.clone(), self.bound);
+            let read_at = asked_of(&book.partition);
+            self.books().put_read_at(book.clone(), read_at, self.bound);
         }
         Ok(book)
     }
