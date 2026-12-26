@@ -196,6 +196,7 @@ fn run() -> Result<(), String> {
     // writes to database `group mod count`, and reads fan out over them all.
     let databases = meridian_changes::databases::Databases::from_env("lake", &url)?;
     let own = databases.of_group(groups.mine());
+    let among = lakes_connections()?;
     let connect = |d: u32, url: &str| {
         let what = if d == 0 {
             "the lake's database".to_string()
@@ -214,6 +215,7 @@ fn run() -> Result<(), String> {
                             .with_groups(groups)
                             .with_databases(databases.count())
                             .in_database(d)
+                            .among(among)
                     })
                     .map_err(|failed| failed.to_string())
             },
@@ -1016,9 +1018,15 @@ fn lake_replica(
             .verify()
             .map_err(|failed| Wait::NotYet(failed.to_string()))
     };
+    let among = lakes_connections()?;
     let connect = |url: &str| {
         PostgresStore::connect(url, 4)
-            .map(|store| store.with_groups(groups).with_databases(databases.count()))
+            .map(|store| {
+                store
+                    .with_groups(groups)
+                    .with_databases(databases.count())
+                    .among(among)
+            })
             .map_err(|failed| failed.to_string())
     };
     let first = meridian_member::read_replica(
@@ -1056,6 +1064,20 @@ fn lake_replica(
     }
     let lake = meridian_lake::spread::Spread::new(stores.clone(), groups);
     Ok(Some((Arc::new(lake), stores)))
+}
+
+/// The connections the lake's members may hold to one of its databases in
+/// all, as the chart counts them: 0 where unset, a member alone on it.
+const LAKES_CONNECTIONS_VAR: &str = "MERIDIAN_LAKE_DATABASE_CONNECTIONS";
+
+fn lakes_connections() -> Result<u32, String> {
+    match std::env::var(LAKES_CONNECTIONS_VAR) {
+        Err(_) => Ok(0),
+        Ok(said) => said
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| format!("{LAKES_CONNECTIONS_VAR} is {said:?}; a whole number")),
+    }
 }
 
 /// The book's count of writer groups, as the chart gives the lake

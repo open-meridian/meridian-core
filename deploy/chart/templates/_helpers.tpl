@@ -1561,6 +1561,30 @@ spec:
 {{- end -}}
 
 {{/*
+The connections one store's members hold on its database at most, as
+databaseConnections counts them. Takes a dict of `top`, the chart, and
+`component`, the store's.
+*/}}
+{{- define "meridian-runtime.storeConnections" -}}
+{{- $component := .component -}}
+{{- $values := index .top.Values $component -}}
+{{- $writeAhead := gt (int (include "meridian-runtime.jetstreamReplicas" .top)) 0 -}}
+{{- $members := int (include "meridian-runtime.memberCount" (dict "top" .top "component" $component "values" $values)) -}}
+{{- if and (gt $members 0) (include "meridian-runtime.leased" (dict "top" .top "component" $component "values" $values)) -}}
+{{- $members = add1 $members -}}
+{{- end -}}
+{{- /* Each writer group's members (step 3d), counted at the most groups
+       the store allows, so a count changed within
+       it never changes max_connections and never restarts the database. */ -}}
+{{- if has $component (list "lake" "bor") -}}
+{{- $members = mul $members (int (include "meridian-runtime.maxWriterGroups" (dict "top" .top "component" $component "values" $values))) -}}
+{{- end -}}
+{{- $each := 10 -}}
+{{- if and $writeAhead (eq $component "lake") }}{{ $each = 12 }}{{ end -}}
+{{- mul $members $each -}}
+{{- end -}}
+
+{{/*
 The connections the deployment's own pods and jobs hold on the brought
 database at most, counted from what this chart deploys:
 each store member -- the instrument store, the conductor's configuration
@@ -1579,23 +1603,9 @@ stage E). Kept in step with the pools the binaries open
 */}}
 {{- define "meridian-runtime.databaseConnections" -}}
 {{- $held := 6 -}}
-{{- $writeAhead := gt (int (include "meridian-runtime.jetstreamReplicas" .)) 0 -}}
 {{- range $component := list "instrument" "conductor" "street" "bor" "lake" -}}
-{{- $values := index $.Values $component -}}
-{{- if not (dig "database" "existingSecret" "" $values) -}}
-{{- $members := int (include "meridian-runtime.memberCount" (dict "top" $ "component" $component "values" $values)) -}}
-{{- if and (gt $members 0) (include "meridian-runtime.leased" (dict "top" $ "component" $component "values" $values)) -}}
-{{- $members = add1 $members -}}
-{{- end -}}
-{{- /* Each writer group's members (step 3d), counted at the most groups
-       the store allows, so a count changed within
-       it never changes max_connections and never restarts the database. */ -}}
-{{- if has $component (list "lake" "bor") -}}
-{{- $members = mul $members (int (include "meridian-runtime.maxWriterGroups" (dict "top" $ "component" $component "values" $values))) -}}
-{{- end -}}
-{{- $each := 10 -}}
-{{- if and $writeAhead (eq $component "lake") }}{{ $each = 12 }}{{ end -}}
-{{- $held = add $held (mul $members $each) -}}
+{{- if not (dig "database" "existingSecret" "" (index $.Values $component)) -}}
+{{- $held = add $held (int (include "meridian-runtime.storeConnections" (dict "top" $ "component" $component))) -}}
 {{- end -}}
 {{- end -}}
 {{- if .Values.dashboard.enabled -}}

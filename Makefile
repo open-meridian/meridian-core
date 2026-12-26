@@ -4741,6 +4741,15 @@ chart-check:
 		echo "$$said" | grep -q "maxLocksPerTransaction is $$low" && echo "$$said" | grep -q "Leave it empty for 512, or set it to more" \
 			|| { echo "chart-check FAILED: maxLocksPerTransaction=$$low was refused without saying what to do: $$said" >&2; exit 1; }; \
 	done; true
+	@# The lake told how many connections its members hold in all, as
+	@# max_connections counts them: 20 alone, 72 under ha, twice that at
+	@# twice the writer groups.
+	@base="--set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check"; \
+	ha="--set resilience.profile=ha --set key.generate=false --set key.existingSecret=k"; \
+	told() { $(HELM_TEMPLATE) check deploy/chart $$base "$$@" 2>/dev/null | grep -A1 "name: MERIDIAN_LAKE_DATABASE_CONNECTIONS" | sed -n 's/.*value: "\(.*\)"/\1/p' | sort -u; }; \
+	alone="$$(told)"; under="$$(told $$ha)"; more="$$(told $$ha --set lake.maxWriterGroups=4)"; \
+	[ "$$alone $$under $$more" = "20 72 144" ] \
+		|| { echo "chart-check FAILED: the lake is told its members hold \"$$alone\", \"$$under\" under ha and \"$$more\" at 4 writer groups, not 20, 72 and 144" >&2; exit 1; }
 	@# A writer-group count changed within its store's most (PO items 104
 	@# and 106, 2026-11-18: lake.maxWriterGroups and bor.maxWriterGroups, 2
 	@# by default, 1 to 64) never restarts the database: its
