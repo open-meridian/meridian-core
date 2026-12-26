@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use meridian_clock::Deadline;
@@ -96,6 +96,9 @@ pub enum Unread {
     /// The request that asked it had no time left to wait.
     #[error("the owner map was not read before the deadline of the request that asked it")]
     GivenUp,
+    /// The serving whose bus it is asked over has ended.
+    #[error("the owner map was not read: the bus it is asked over is gone")]
+    Ended,
 }
 
 impl Unread {
@@ -234,6 +237,10 @@ enum Source {
     /// Any member of the conductor, over the bus: an asker with no login to
     /// the control database.
     Conductor(Arc<Bus>),
+    /// The same, over the bus of one serving of several its process makes,
+    /// and not held: that bus may route by this reader, and is let go of as
+    /// the serving ends.
+    Serving(Weak<Bus>),
     /// The record itself: a member with one.
     Record(Record),
 }
@@ -281,6 +288,12 @@ impl OwnerMapReader {
         Self::of(Source::Conductor(bus), map, needs)
     }
 
+    /// One that asks the conductor over `bus`, which it doesn't hold: a bus
+    /// made for one serving, gone once that ended, and the reading with it.
+    pub fn of_a_serving(bus: &Arc<Bus>, map: Arc<OwnerMap>, needs: Needs) -> Self {
+        Self::of(Source::Serving(Arc::downgrade(bus)), map, needs)
+    }
+
     /// One that asks `record`, by its process's own login to the control
     /// database.
     pub fn on_the_record(record: Record, map: Arc<OwnerMap>, needs: Needs) -> Self {
@@ -317,8 +330,10 @@ impl OwnerMapReader {
     /// The connection to the broker the map is asked over, by the client's
     /// count of those it made; none of the record's, each ask its own.
     fn connection(&self) -> u64 {
+        let refused = |bus: &Bus| bus.refused(READ_OWNER_MAP).connection;
         match &self.source {
-            Source::Conductor(bus) => bus.refused(READ_OWNER_MAP).connection,
+            Source::Conductor(bus) => refused(bus),
+            Source::Serving(bus) => bus.upgrade().map_or(0, |bus| refused(&bus)),
             Source::Record(_) => 0,
         }
     }
@@ -333,7 +348,8 @@ impl OwnerMapReader {
     /// Read the map for as long as the process runs: within
     /// [`FIRST_WITHIN`], then on the timer, on a change of scope, when the
     /// connection to the broker was made again, and when an entry names a
-    /// generation above the one read.
+    /// generation above the one read. Ends with the serving whose bus it asks
+    /// over.
     pub async fn follow(&self) {
         meridian_clock::wait(drawn(Duration::ZERO, FIRST_WITHIN)).await;
         let mut said = String::new();
@@ -344,6 +360,7 @@ impl OwnerMapReader {
                     said.clear();
                     drawn(READ_EVERY * 3 / 4, READ_EVERY)
                 }
+                Err(Unread::Ended) => return,
                 Err(unread) => {
                     let why = unread.to_string();
                     if why != said {
@@ -488,18 +505,10 @@ impl OwnerMapReader {
         newest: u32,
     ) -> Result<ReadOwnerMapReply, Unread> {
         let reply = match &self.source {
-            Source::Conductor(bus) => {
-                let (_, reply) = bus
-                    .call(
-                        READ_OWNER_MAP,
-                        "meridian.v1.ReadOwnerMapRequest",
-                        request.encode_to_vec(),
-                        None,
-                        None,
-                    )
-                    .await
-                    .map_err(Unread::NotAnswered)?;
-                ReadOwnerMapReply::decode(reply.as_slice()).map_err(Unread::Malformed)?
+            Source::Conductor(bus) => conductors(bus, request).await?,
+            Source::Serving(bus) => {
+                let bus = bus.upgrade().ok_or(Unread::Ended)?;
+                conductors(&bus, request).await?
             }
             Source::Record(record) => record(request).await.map_err(Unread::NotRead)?,
         };
@@ -512,6 +521,14 @@ impl OwnerMapReader {
             _ => Ok(reply),
         }
     }
+}
+
+/// The conductor's answer to `request`, asked over `bus`.
+async fn conductors(bus: &Bus, request: ReadOwnerMapRequest) -> Result<ReadOwnerMapReply, Unread> {
+    let kind = "meridian.v1.ReadOwnerMapRequest";
+    let asked = bus.call(READ_OWNER_MAP, kind, request.encode_to_vec(), None, None);
+    let (_, reply) = asked.await.map_err(Unread::NotAnswered)?;
+    ReadOwnerMapReply::decode(reply.as_slice()).map_err(Unread::Malformed)
 }
 
 /// A wait drawn at random between `least` and `most`.

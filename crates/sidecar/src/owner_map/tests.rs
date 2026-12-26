@@ -126,3 +126,30 @@ async fn a_plugins_map_is_read_whole_again_when_what_it_may_see_changes() {
     configured("other-1");
     read_whole("another plugin's configuration", false).await;
 }
+
+/// A sidecar makes a bus for each serving, whose runtime ends with it: a bus
+/// that routes by its reader is let go of then, and the reader and its task
+/// with it.
+#[test]
+fn a_servings_bus_and_the_reader_it_routes_by_are_gone_once_its_runtime_has_ended() {
+    let serving = tokio::runtime::Runtime::new().unwrap();
+    let (bus, reader) = serving.block_on(async {
+        let (bus, sidecar, asked) = asked_by(&["oms"]);
+        let reader = follow(&sidecar);
+        meridian_clock::within(Duration::from_secs(10), async {
+            while reader.map().read_position().is_none() {
+                meridian_clock::wait(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the map was not read");
+        assert!(!since(&asked).is_empty());
+        let items = Arc::new(meridian_bus::routing::items_of);
+        bus.route_by(Arc::clone(&reader), items).unwrap();
+        (Arc::downgrade(&bus), Arc::downgrade(&reader))
+    });
+    assert!(reader.upgrade().is_some(), "its task reads on");
+    serving.shutdown_timeout(Duration::from_secs(5));
+    assert_eq!(bus.strong_count(), 0, "the bus is held");
+    assert_eq!(reader.strong_count(), 0, "the reader is held");
+}

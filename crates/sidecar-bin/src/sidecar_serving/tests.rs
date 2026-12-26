@@ -516,3 +516,20 @@ fn a_broker_not_answering_never_ends_the_pod_and_a_bus_set_up_wrongly_does() {
 
 // Ruling 184 (B): a taker serves its share within 10 s, driven whole.
 mod takes;
+
+/// Each shard lost and taken again is served on a bus of its own: the last
+/// serving's is let go of, with the reader of its owner map, once it ended.
+#[test]
+fn a_shard_lost_leaves_nothing_of_its_servings_bus_behind() {
+    local(async {
+        let buses = Arc::new(Buses::default());
+        let pod = Arc::new(pod(Arc::clone(&buses)));
+        assert!(within!(20.0, pod.serving().await), "not serving");
+        let first = Arc::downgrade(&buses.made.lock().unwrap().remove(0));
+        assert!(first.strong_count() > 0, "gone while it is served");
+        let other = pod.b_holds();
+        assert!(within!(20.0, !pod.serving().await), "the shard not lost");
+        assert!(within!(10.0, first.strong_count() == 0), "the bus is held");
+        drop(other);
+    });
+}

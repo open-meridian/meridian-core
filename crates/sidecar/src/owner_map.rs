@@ -18,18 +18,17 @@ use crate::lake::ENTITLEMENTS_CHANGED;
 use crate::service::Sidecar;
 
 /// The reader of the map of `sidecar`'s plugin, reading from now on. Inside a
-/// runtime, whose end ends the reading. It holds the sidecar's bus, so one
-/// that routes by it is never freed: the runtime's end closes its connection,
-/// and a serving's bus and map stay in memory until the process ends.
+/// runtime, whose end ends the reading. The sidecar's bus is made for one
+/// serving, and is not held by it: that bus may route by this reader, and
+/// both are let go of once the serving has ended.
 pub fn follow(sidecar: &Arc<Sidecar>) -> Arc<OwnerMapReader> {
     let needs: Vec<String> = meridian_grants::role_stores(&sidecar.identity.roles)
         .into_iter()
         .map(String::from)
         .collect();
-    let bus = Arc::clone(&sidecar.bus);
     let map = Arc::new(OwnerMap::new());
-    let kept = Arc::new(OwnerMapReader::new(
-        bus,
+    let kept = Arc::new(OwnerMapReader::of_a_serving(
+        &sidecar.bus,
         map,
         Box::new(move || needs.clone()),
     ));
