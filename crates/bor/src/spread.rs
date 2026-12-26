@@ -317,7 +317,7 @@ impl Spread {
     /// not answer, or that database does not hold the partition as far as
     /// the record says it went there: never taken for no entry.
     ///
-    /// INTERIM(v32): an account's journal reads every database the book's partitions are in: while any is silent no account's journal is read and the sweep opens no close owed its open, until PR 1c reads only the partitions the account was in
+    /// INTERIM(v33): an account's journal reads every database the book's partitions are in, so while any is silent, or holds a partition short of the close the record names, no account's move is made and the sweep opens no close owed its open, the account staying closed until it answers; ended by a read of only the partitions the account was in
     fn journal_where_recorded(
         &self,
         account_id: &str,
