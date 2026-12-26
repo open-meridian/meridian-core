@@ -19,6 +19,13 @@ use super::*;
 /// subject, and scanned the dataset's every row of the type for each place
 /// -- a page's 500 places in seconds, its burst past the pool's wait (CI run
 /// 43560029609; base fd50b1b0 the same, half its runs).
+///
+/// Each call prepares it anew, and must: `$4` keeps the other ranges'
+/// months unlocked only where the plan is made for its value. Prepared once
+/// and run again, it may be given one plan for any ranges, as Postgres
+/// chooses from the sixth run on; a server set to `force_generic_plan` gives
+/// it that from the first. That plan locks every month the lake keeps, more
+/// than its member's gate counted it at ([`crate::gate`]).
 pub(super) const ROWS_AT: &str = "
 SELECT r.body, p.n
   FROM unnest($1::text[], $2::bigint[]) WITH ORDINALITY AS p(dataset, sequence, n)

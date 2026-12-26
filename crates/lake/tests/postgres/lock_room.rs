@@ -61,6 +61,16 @@ impl Lake {
         PostgresStore::connect(&url, sessions).unwrap()
     }
 
+    /// The member's sessions, by the server's own names for them.
+    fn sessions(&self) -> Vec<i32> {
+        let found = self.raw().query(
+            "SELECT pid FROM pg_stat_activity
+              WHERE application_name = 'lake_room' AND datname = current_database()",
+            &[],
+        );
+        found.unwrap().iter().map(|row| row.get(0)).collect()
+    }
+
     /// The member's sessions in a transaction, as the server has them.
     fn begun(&self) -> i64 {
         self.raw()
@@ -466,6 +476,41 @@ fn a_pages_rows_lock_the_months_of_its_datasets_alone() {
     let rows = page.join().unwrap().unwrap();
     assert_eq!(rows.iter().map(place_of).collect::<Vec<_>>(), places);
     assert_eq!(store.locks_in_flight().1, 0);
+}
+
+/// Asked six times on one session, a page's rows lock their own datasets'
+/// months each time: a statement prepared once is planned for any ranges
+/// from its sixth run on where that looks no dearer, and locks every range's.
+#[test]
+fn a_page_read_six_times_on_one_session_locks_its_own_months_each_time() {
+    let lake = Lake::of(3);
+    let store = Arc::new(lake.member(1).with_lock_budget(100 * A_READ));
+    let mut sessions = std::collections::BTreeSet::new();
+    let mut raw = lake.raw();
+    for time in 1..=6 {
+        let dataset = &lake.datasets[time % 2];
+        let chosen = store.read(&latest_query(dataset, "INS-1", false)).unwrap();
+        let places: Vec<_> = chosen.iter().map(place_of).collect();
+        // Stopped past its rows, their locks held, at what was said of them.
+        let mut held = raw.transaction().unwrap();
+        held.batch_execute("LOCK TABLE lake_closed_day IN ACCESS EXCLUSIVE MODE")
+            .unwrap();
+        let page = {
+            let (store, places) = (Arc::clone(&store), places.clone());
+            std::thread::spawn(move || store.rows_at(DataType::Trade, &places, 0))
+        };
+        assert!(
+            soon(|| months_locked(&lake, dataset, true) == MONTHS as i64),
+            "time {time}: its rows were never read"
+        );
+        let others = months_locked(&lake, dataset, false);
+        assert_eq!(others, 0, "time {time}: another's months");
+        sessions.extend(lake.sessions());
+        held.rollback().unwrap();
+        let rows = page.join().unwrap().unwrap();
+        assert_eq!(rows.iter().map(place_of).collect::<Vec<_>>(), places);
+    }
+    assert_eq!(sessions.len(), 1, "one session read them all");
 }
 
 /// The rows after a watermark lock the months of their datasets alone, and
