@@ -30,6 +30,9 @@ from collections import Counter
 RECORDED, REFUSED, UNKNOWN = "recorded", "refused", "unknown"
 # The order driver's idempotency key, for its number (driver.py, order_of).
 KEY = "drive-{}"
+# The driver's bound for a call (driver.py, CALL_SECONDS): how long before a
+# fault a write still in flight at it may have been sent.
+CALL_S = 10
 # How often, and how many times, a window's last writes are waited for: with
 # window_held's own wait, past the driver's 10 s for a call.
 READ_EVERY_S, READ_TIMES = 2, 5
@@ -49,7 +52,8 @@ def sent_between(lines, began_ms, until_ms):
 
 def ended(lines):
     """Each write's outcomes as answered, by (kind, id), in turn: `ENDED
-    <kind> <id> <outcome> <the store's id for it, or ->`."""
+    <kind> <id> <outcome> <the store's id for it, or ->`; for one not known,
+    `<status>:retry-after=<s>` where its refusal carried a figure."""
     said = {}
     for p in lines:
         if len(p) == 5 and p[0] == "ENDED":
@@ -93,6 +97,30 @@ def outcome_faults(sent, answers, held, kinds=("price", "order")):
         wanted = 1 if outcome == RECORDED else 0
         if any(n != wanted for n in rows.values()):
             faults.append(f"{kind} {ident}: {outcome}, so wanted {wanted}, read {words}")
+    return faults
+
+
+def promised(sent, answers):
+    """The writes not known whose refusal carried a retry-after figure, and
+    the refusal. A price and an order are one commit each, so it promises
+    that nothing of them was recorded. Not the lake's overload of a price: an
+    answer that can't account for its row says so too, and the row may be
+    committed yet (crates/lake/src/write_ahead.rs, `unaccounted`)."""
+    found = {}
+    for key in sent:
+        for outcome, said in answers.get(key, [])[:1]:
+            if outcome == UNKNOWN and said != "-" and (key[0], said.split(":")[0]) != ("price", "RESOURCE_EXHAUSTED"):
+                found[key] = said
+    return found
+
+
+def promise_faults(promises, held):
+    """The faults of `promised`'s, by what is held before any is sent again."""
+    faults = []
+    for (kind, ident), said in sorted(promises.items()):
+        what, n = ("row", held["price"][ident]) if kind == "price" else ("entry", held["entry"][KEY.format(ident)])
+        if n:
+            faults.append(f"{kind} {ident}: refused {said}, so wanted 0, read {n} of its {what}")
     return faults
 
 

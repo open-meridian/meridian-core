@@ -3,8 +3,8 @@ run.py's `broker`).
 
 The driver writes on through the class. Held here:
 
-- each price and each order it sent, from just before the cut until the
-  class's own answer, ends recorded or refused; one that ended "not known" is
+- each price and each order it sent, from just before the cut until the book
+  answered and every component below was subscribed again, ends recorded or refused; one that ended "not known" is
   sent again as it was and settles once; the rows and entries held are those
   acknowledged, none twice (frozen_holder.py, writes_settled);
 - each component that held an owner's subscription (a subject ending `g<n>`)
@@ -86,7 +86,8 @@ def before(s, h):
 
 
 def subscribed_again(s, h, asked, began):
-    """Each component's subjects held again, by when from the cut."""
+    """Each component's subjects held again, by when from the cut. Says when
+    the last was, or the time now where one is not."""
     bound = h.TOLERANT_BROKER if h.PROFILE == "tolerant" else max(h.HA.values())
     took, now = {}, {}
 
@@ -111,10 +112,12 @@ def subscribed_again(s, h, asked, began):
     s.check(not faults, f"broker: each component that held an owner's subscriptions before the cut holds the same "
             f"again inside {bound} s, itself or its successor ({', '.join(sorted(asked.held)) or 'none'}"
             f"{'; ' + '; '.join(faults) if faults else ''})")
+    return began + max(took.values()) if took and len(took) == len(asked.held) else time.time()
 
 
 def writes_ended(s, h, asked, until):
     """The driver's writes from before the cut to `until`, once settled."""
     if h.DRIVEN:
         frozen.writes_settled(s, h, asked.began_ms, int(until * 1000), ("price", "order"),
-                              "broker: every price and order sent from before the cut until the book answered")
+                              "broker: every price and order sent from before the cut until the book "
+                              "answered and every component was subscribed again")

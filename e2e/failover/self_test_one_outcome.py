@@ -91,7 +91,8 @@ class EveryWriteOfAMoveEndsInOneOutcome(unittest.TestCase):
                 mock.patch.object(run, "WINDOWS", []), \
                 mock.patch.object(run.time, "sleep", lambda _: None):
             run.window_held(Checks(), "a move", 1_000, 2_000)
-        self.assertEqual(asked, [("a move", 1_000, 1_000 + run.HOLD_SECONDS * 1000 + 1000)])
+        self.assertEqual(asked, [("a move", 1_000 - one.CALL_S * 1000, 1_000 + run.HOLD_SECONDS * 1000 + 1000)])
+        self.assertEqual(one.CALL_S, driver_with(None)[0].append.__globals__["CALL_SECONDS"])
 
 
 class AKeyIsFoundWhereItsAccountMoved(unittest.TestCase):
@@ -124,9 +125,9 @@ class AKeyIsFoundWhereItsAccountMoved(unittest.TestCase):
 class NotServed(Exception):
     """A call's failure as grpc raises it, by its status code."""
 
-    def __init__(self, code):
+    def __init__(self, code, retry_after=0):
         super().__init__(code)
-        self.said = code
+        self.said, self.retry_after = code, retry_after
 
     def code(self):
         return types.SimpleNamespace(name=self.said)
@@ -135,7 +136,7 @@ class NotServed(Exception):
         return "held to its end"
 
     def trailing_metadata(self):
-        return ()
+        return (("meridian-refusal-bin", self.retry_after),) if self.retry_after else ()
 
 
 def driver_with(stub):
@@ -149,6 +150,8 @@ def driver_with(stub):
                                      for name in ("data", "ems", "oms", "reporting")})
     stands = {name: mock.MagicMock() for name in (
         "meridian", "meridian.client", "meridian.plugin", "meridian.plugin.v1", "meridian.v1")}
+    stands["meridian.v1"].sidecar_pb2.Refusal.FromString = lambda figure: types.SimpleNamespace(
+        reason=0, retry_after_seconds=figure)
     spec = importlib.util.spec_from_file_location(
         "driver_stood_in", os.path.join(os.path.dirname(os.path.abspath(run.__file__)), "driver.py"))
     driver = importlib.util.module_from_spec(spec)
@@ -171,14 +174,15 @@ class TheDriverSaysHowEachWriteEnded(unittest.TestCase):
         async def record(params):
             acts.append(params)
             said = answers.pop(0)
-            if isinstance(said, str):
-                raise NotServed(said)
+            if isinstance(said, (str, tuple)):
+                raise NotServed(*([said] if isinstance(said, str) else said))
             return types.SimpleNamespace(order=types.SimpleNamespace(order_id=said[0]))
         return *driver_with(types.SimpleNamespace(RecordOrder=record)), acts
 
     def test_an_order_is_sent_once_and_ends_as_it_was_answered(self):
         for answer, outcome in ((["ORD-1"], ("recorded", "ORD-1")), ("ABORTED", ("refused", "-")),
-                                ("UNAVAILABLE", ("unknown", "-"))):
+                                ("UNAVAILABLE", ("unknown", "-")),
+                                (("UNAVAILABLE", 1), ("unknown", "UNAVAILABLE:retry-after=1"))):
             book, kept, _ = self.told(answer)
             asyncio.run(book.append(1))
             sent = one.sent_between(kept["/tmp/sent"], 0, 2**62)
@@ -300,7 +304,7 @@ class ABrokersServerLost(unittest.TestCase):
         s = Checks()
         with clock, mock.patch.object(restart, "ThreadPoolExecutor", InTurn):
             asked = restart.before(s, h)
-            restart.subscribed_again(s, h, asked, 100.0)
+            self.ended_at = restart.subscribed_again(s, h, asked, 100.0)
         return s, h
 
     def test_a_successor_holding_the_same_subjects_is_the_subscription_back(self):
@@ -350,7 +354,7 @@ class ABrokersServerLost(unittest.TestCase):
                           "1 unknown before any was sent again", s.said[0][1])
 
     def test_the_class_holds_the_writes_from_before_the_cut_to_its_answer(self):
-        turns = []
+        turns, untils = [], []
         asked = types.SimpleNamespace(began_ms=5)
         with mock.patch.multiple(
                 run, PROFILE="tolerant", wait_for=mock.DEFAULT, epoch_now=lambda _: 1, claim=mock.DEFAULT,
@@ -359,10 +363,20 @@ class ABrokersServerLost(unittest.TestCase):
                 mock.patch.object(run.time, "sleep"), \
                 mock.patch.multiple(
                     run.broker_restart, before=lambda *_: turns.append("before") or asked,
-                    subscribed_again=lambda *_: turns.append("subscribed"),
-                    writes_ended=lambda *_: turns.append("writes")):
+                    subscribed_again=lambda *said: turns.append("subscribed") or said[-1] + 12.0,
+                    writes_ended=lambda *said: turns.append("writes") or untils.append(said[-1])):
+            began = run.time.time()
             run.broker_lost(mock.MagicMock())
         self.assertEqual(turns, ["before", "crash", "subscribed", "writes"])
+        # To the subscriptions back, which came after the book's answer.
+        self.assertGreaterEqual(untils[0], began + 12.0)
+
+    def test_the_time_said_is_the_last_components_back(self):
+        whole = {"broker-0": {"10.0.0.1": [self.BOOK], "10.0.0.3": [self.LAKE]}}
+        for after, wanted in (([{"broker-0": {"10.0.0.1": [self.BOOK]}}] * 4 + [whole], 102.0),
+                              ([{"broker-0": {}}], 145.0)):
+            self.again(*after)
+            self.assertEqual(self.ended_at, wanted)
 
 
 class InTurn:
@@ -448,6 +462,52 @@ class AFrozenHoldersShareEnds(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("read 2 of its entry", said)
 
+    def test_the_window_is_from_a_call_before_the_pause_to_the_drop_or_the_answer(self):
+        """Order 1 was in flight at the pause; order 2 came after the
+        successor's answer, the frozen member still taking its share."""
+        at = frozen.seconds("2026-12-26T10:00:00Z")
+        lines = [["SENT", "order", "1", str(int(at * 1000) - 100)], ["SENT", "order", "2", str(int(at * 1000) + 5_000)],
+                 ["SENT", "order", "3", str(int(at * 1000) + 7_500)], ["SENT", "order", "0", str(int(at * 1000) - 11_000)]]
+        dropped = {"connections": [{"cid": 7, "stop": "2026-12-26T10:00:07Z", "reason": "Stale Connection"}]}
+        for with_it, took_over, judged in ((False, 3, "12"), (True, 3, "123"), (False, 9, "123")):
+            windows = []
+            asked = types.SimpleNamespace(held=[("broker-0", with_it, 0.0, 7, ["g0"])], began_at=at, frozen_at=at + 0.2,
+                                          woken_at=at + 14)
+            h = types.SimpleNamespace(out=lambda *_, **__: "{}",
+                                      monitored=lambda _, paths: {paths[0]: (200, json.dumps(dropped))})
+            with mock.patch.object(frozen, "orders_settled", lambda s, h, *window, to=windows: to.append(window)):
+                frozen.after(mock.MagicMock(), h, asked, "bor-0", at + took_over)
+            self.assertEqual({ident for _, ident in one.sent_between(lines, *windows[0])}, set(judged))
+
+    def test_a_refusal_with_a_figure_that_did_record_is_named_before_it_is_sent_again(self):
+        for figure, entries, wanted in (("UNAVAILABLE:retry-after=1", 1, False), ("UNAVAILABLE:retry-after=1", 0, True),
+                                        ("-", 1, True)):
+            ended, reads = [f"ENDED order 7 unknown {figure}"], []
+
+            def now(_, first=entries, reads=reads, ended=ended):
+                reads.append(len(ended))
+                kept = first if len(ended) == 1 else 1
+                return {"price": Counter(), "order": Counter({"ORD-7": kept}), "entry": Counter({"drive-7": kept})}
+            h = types.SimpleNamespace(
+                driver_lines=lambda path, ended=ended: [line.split() for line in (
+                    ["SENT order 7 50"] if path == "/tmp/sent" else ended)], driver_pod=lambda _: "drive-oms-0",
+                kubectl=lambda *_, ended=ended: ended.append("ENDED order 7 recorded ORD-7"),
+                happens=lambda ready, seconds, every: any(ready() for _ in range(3)))
+            s = Checks()
+            with mock.patch.object(one, "held_now", now), mock.patch.object(frozen.time, "sleep"):
+                frozen.orders_settled(s, h, 0, 100)
+            self.assertEqual([ok for ok, _ in s.said], [wanted], s.said)
+            self.assertEqual(reads[0] == 1, figure != "-")
+            if not wanted:
+                self.assertIn(f"order 7: refused {figure}, so wanted 0, read 1 of its entry", s.said[0][1])
+
+    def test_the_lakes_overload_promises_nothing_of_a_price(self):
+        """write_ahead.rs, `unaccounted`: its row may be recorded yet."""
+        answers = {("price", "p"): [("unknown", "RESOURCE_EXHAUSTED:retry-after=1")],
+                   ("price", "q"): [("unknown", "UNAVAILABLE:retry-after=1")],
+                   ("order", "7"): [("unknown", "RESOURCE_EXHAUSTED:retry-after=1")]}
+        self.assertEqual(set(one.promised(set(answers), answers)), {("price", "q"), ("order", "7")})
+
     def test_node_freeze_holds_the_frozen_writer_to_it(self):
         turns = []
         asked = types.SimpleNamespace()
@@ -463,6 +523,7 @@ class AFrozenHoldersShareEnds(unittest.TestCase):
             run.node_freeze(mock.MagicMock())
         self.assertEqual(turns, ["before", "pause", "unpause", ("after", "took_over_at")])
         self.assertGreaterEqual(asked.woken_at, asked.frozen_at)
+        self.assertGreaterEqual(asked.frozen_at, asked.began_at)
 
 
 if __name__ == "__main__":

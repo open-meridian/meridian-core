@@ -155,12 +155,13 @@ def refused(kind, ident, began, said):
     """A write refused, or answered by nothing, kept in /tmp/refused as
     `REFUSED <kind> <id> <unix ms refused> <ms taken> <its words>`: what the
     rebalance class holds to none inside a move's hold. Its time taken, as
-    a TOOK line's, so a write is placed by when it began, not by when its
-    call timed out (PR CI 45225932982). `said` is the refusal or its words."""
+    a TOOK line's, so a write is placed by when it began, not when its call
+    timed out (PR CI 45225932982). `said`: the refusal or its words."""
     now = time.time()
     text = said if isinstance(said, str) else refusal_words(said)
     kept("/tmp/refused", f"REFUSED {kind} {ident} {int(now * 1000)} {int((now - began) * 1000)} {text}")
-    noted("ENDED", kind, ident, "refused" if definitely_not(said) else "unknown", "-")
+    figure = f"{said.code().name}:retry-after={refusal_of(said)[1]}" if refusal_of(said)[1] else "-"
+    noted("ENDED", kind, ident, *(("refused", "-") if definitely_not(said) else ("unknown", figure)))
 
 
 def refusal_words(failed):

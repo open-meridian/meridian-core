@@ -4,10 +4,13 @@ node-freeze, the book's writer).
 A member frozen while it is subscribed to its writer group keeps its share
 of the group's requests until the broker drops its connection. Held here:
 
-- each order the driver sent from the freeze to its successor's answer ends
-  recorded or refused. One that ended "not known" is sent again by the driver
+- each order the driver sent, from a call's time before the freeze to the
+  later of its successor's answer and the broker's drop of it, ends recorded
+  or refused. One that ended "not known" is sent again by the driver
   under its own key and settles once. One refused is settled as it is: the
   driver's history says it failed, so it is never sent again;
+- one not known whose refusal carried a retry-after figure had recorded
+  nothing: that is read before it is sent again (one_outcome.py, promised);
 - one entry and one row for each recorded, none for a refused;
 - the broker dropped the frozen member's connection, and its subscription as
   the group's owner with it, inside the ping bound (PING_BOUND_S), by the
@@ -117,22 +120,25 @@ def before(h, component):
         said = read(h, server, OPEN)
         ahead = clock_ahead(said["now"], asked_at, time.time()) if said else 0.0
         held += [(server, h.node_of(server) == node, ahead, *each) for each in owner_connections(said, ip)]
-    return types.SimpleNamespace(held=held, frozen_at=0.0, woken_at=0.0)
+    return types.SimpleNamespace(held=held, began_at=0.0, frozen_at=0.0, woken_at=0.0)
 
 
 def after(s, h, asked, writer, took_over_at):
     """Held once the frozen member is back and its successor serves."""
-    dropped_in_time(s, h, asked)
+    dropped_at = dropped_in_time(s, h, asked)
     pod = json.loads(h.out("get", "pod", writer, "-o", "json", check=False) or "{}")
     ends = [each["lastState"]["terminated"] for each in pod.get("status", {}).get("containerStatuses", [])
             if (each.get("lastState") or {}).get("terminated")]
     said = [f"{seconds(end['finishedAt']) - asked.woken_at:.0f} s after it woke, exit {end.get('exitCode')}"
             for end in ends if end.get("finishedAt") and seconds(end["finishedAt"]) >= int(asked.woken_at)]
     s.check(bool(said), f"node-freeze: the frozen writer's own end, once awake ({'; '.join(said) or 'none seen'})")
-    orders_settled(s, h, int(asked.frozen_at * 1000), int(took_over_at * 1000))
+    orders_settled(s, h, int((asked.began_at - one.CALL_S) * 1000), int(max(took_over_at, dropped_at) * 1000))
 
 
 def dropped_in_time(s, h, asked):
+    """The frozen member's connections dropped inside the bound; and when the
+    last was, by the harness's clock: the bound's end where it isn't known."""
+    ends = [asked.frozen_at + PING_BOUND_S] if not asked.held else []
     s.check(bool(asked.held), f"node-freeze: the writer held an owner's subscription before it froze "
             f"({len(asked.held)} connection(s))")
     for server, frozen_too, ahead, cid, subjects in asked.held:
@@ -141,11 +147,14 @@ def dropped_in_time(s, h, asked):
             # timed it: nothing this run can say.
             s.note(f"node-freeze: NOT SHOWN: the frozen writer's connection was to {server}, on the same node; the "
                    f"ping bound is not measured by this run")
+            ends.append(asked.frozen_at + PING_BOUND_S)
             continue
         faults, took = drop_faults(read(h, server, f"/connz?cid={cid}&state=all"), asked.frozen_at + ahead)
+        ends.append(asked.frozen_at + (PING_BOUND_S if took is None else took))
         s.check(not faults, f"node-freeze: the broker dropped the frozen writer, and its share of the group with it, "
                 f"inside {PING_BOUND_S} s ({'none' if took is None else f'{took:.1f} s'}; {len(subjects)} subjects; "
                 f"{server}{'; ' + '; '.join(faults) if faults else ''})")
+    return max(ends)
 
 
 def orders_settled(s, h, began_ms, until_ms):
@@ -168,7 +177,12 @@ def writes_settled(s, h, began_ms, until_ms, kinds, what):
                       f"echo unsettled > {one.KEYED_ASK}.new && mv {one.KEYED_ASK}.new {one.KEYED_ASK}")
         return not open_kinds
 
+    # Every call's own bound first: from then on each has ended, and the
+    # driver sends again none whose promise was not read.
+    h.happens(lambda: now()[0] <= set(now()[1]), one.CALL_S + one.READ_EVERY_S, every=one.READ_EVERY_S)
     sent, first = now()
+    promises = one.promised(sent, first)
+    broken = one.promise_faults(promises, one.held_now(h)) if promises else []
     h.happens(ask, one.KEYED_WITHIN_S, every=one.READ_EVERY_S)
     # Read again while it has a fault, as a move's window is: a row just
     # acknowledged may not be in its table yet.
@@ -179,6 +193,8 @@ def writes_settled(s, h, began_ms, until_ms, kinds, what):
         faults = one.outcome_faults(sent, settled(answers), one.held_now(h), kinds=kinds)
         if not faults:
             break
+    faults = broken + faults
     s.check(not faults, f"{what} ended once, those not known sent again as they were, and the rows and entries held "
-            f"are those acknowledged, none twice ({one.counted(sent, first, kinds=kinds)} before any was sent again"
+            f"are those acknowledged, none twice ({one.counted(sent, first, kinds=kinds)} before any was sent again, "
+            f"{len(promises)} of them refused with a retry-after figure, so read to hold nothing first"
             f"{'; ' + str(len(faults)) + ' at fault: ' + '; '.join(faults[:5]) if faults else ''})")

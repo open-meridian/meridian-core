@@ -2888,6 +2888,7 @@ def node_freeze(s):
     before = restarts(writer)
     epoch = epoch_now(component)
     began, began_ns = time.time(), time.time_ns()
+    asked.began_at = began
     run("docker", "pause", node)
     asked.frozen_at = time.time()
     try:
@@ -3280,7 +3281,7 @@ def broker_lost(s):
         return
     took_over = epoch_now("bor") != epoch
     claim(s, "broker", "bor", took, bound, {"servers": len(servers), "takeover": took_over})
-    broker_restart.subscribed_again(s, sys.modules[__name__], asked, began)
+    subscribed_at = broker_restart.subscribed_again(s, sys.modules[__name__], asked, began)
     if took_over:
         # A writer whose server was cut off may step down before its client
         # finds another, and its standby, on a live server, take over: the
@@ -3289,7 +3290,7 @@ def broker_lost(s):
     healed = happens(lambda: len(pods("broker")) == len(servers)
                      and all(ready(p) for p in pods("broker")), 180)
     s.check(healed, "broker: the killed server back")
-    broker_restart.writes_ended(s, sys.modules[__name__], asked, began + took)
+    broker_restart.writes_ended(s, sys.modules[__name__], asked, max(began + took, subscribed_at))
     if PROFILE == "ha":
         made_again_since(s, began, "broker: a server cut off and killed")
 
@@ -8255,7 +8256,8 @@ def window_held(s, what, began_ms, ended_ms):
     if p99 is not None:
         claim(s, "rebalance", what, p99 / 1000, HOLD_SECONDS,
               {"move_s": round((ended_ms - began_ms) / 1000, 2), "writes": len(took)})
-    one_outcome.window(s, sys.modules[__name__], what, began_ms, until_ms)
+    # From a call's time before it: a write then still in flight is the move's.
+    one_outcome.window(s, sys.modules[__name__], what, began_ms - one_outcome.CALL_S * 1000, until_ms)
 
 
 def refused_between(s, what, windows):
