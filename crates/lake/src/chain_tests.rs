@@ -1366,6 +1366,40 @@ async fn a_read_no_answer_is_built_for_within_its_wait_is_refused_with_a_retry_a
     );
 }
 
+/// A whole answer is made after a read too (a page asked again, one of its
+/// rows removed since): its wait for a place is what its request has left
+/// of its waits, what it did between them left out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_after_long_work_waits_for_a_place_what_its_request_has_left() {
+    let h = Arc::new(harness());
+    a_chain_of(&h, 450);
+    h.lake.build_at_most(1);
+    let process = meridian_budget::Process::unbounded(16);
+    let admitted = process
+        .admit(meridian_budget::Class::Rest, "signal-1", 0, "a read")
+        .await
+        .unwrap();
+    let reading = {
+        let h = Arc::clone(&h);
+        std::thread::spawn(move || {
+            admitted.within(|| {
+                quotes_asked(&h, NOW, "")?;
+                std::thread::sleep(meridian_budget::WAIT);
+                let taken = h.lake.building().enter();
+                std::thread::scope(|threads| {
+                    threads.spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        drop(taken);
+                    });
+                    quotes_asked(&h, NOW + 1, "")
+                })
+            })
+        })
+    };
+    let page = reading.join().unwrap().expect("the place came in time");
+    assert_eq!(page.rows.len(), 100);
+}
+
 /// Ruling 957 (b): the sweep hands freed memory back only while no whole
 /// answer is being built.
 #[tokio::test(flavor = "multi_thread")]

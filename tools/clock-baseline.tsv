@@ -56,9 +56,9 @@ crates/first-run/src/service.rs	3
 crates/instrument/src/service.rs	5
 crates/lake-bin/src/main.rs	7
 crates/lake/src/hot.rs	1
-crates/lake/src/hot/counts.rs	6
+crates/lake/src/hot/counts.rs	5
 crates/lake/src/memory.rs	2
-crates/lake/src/pages.rs	2
+crates/lake/src/pages.rs	1
 crates/lake/src/partition_moves.rs	4
 crates/lake/src/postgres.rs	4
 crates/lake/src/postgres/moves.rs	6

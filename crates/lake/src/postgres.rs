@@ -36,6 +36,7 @@ mod placing;
 mod reads;
 mod room;
 pub(crate) use placing::whereabouts_unread;
+pub(crate) use room::Waits;
 mod seed;
 pub(crate) mod split;
 pub(crate) use heads::at_look;

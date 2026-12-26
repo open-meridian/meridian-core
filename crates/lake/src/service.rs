@@ -5107,10 +5107,16 @@ impl Lake {
         // retry-after (the resilience spec's section 10a): it holds one of
         // the member's turns while it waits, and with every turn taken by
         // reads waiting here a caller heard nothing until its own deadline.
+        // It may come after a read (a page whose rows were removed as it was
+        // read is made again), and is one of the request's waits.
+        let waits = crate::postgres::Waits::of_this_request();
         let building = match meridian_budget::waiting() {
-            Some(waiting) => self
-                .building
-                .enter_by(&waiting.caller, waiting.until)
+            Some(waiting) => waits
+                .for_room(|until| {
+                    let until =
+                        until.unwrap_or_else(|| meridian_clock::Deadline::at(waiting.until));
+                    self.building.enter_by(&waiting.caller, until)
+                })
                 .map_err(|over| {
                     tracing::info!(
                         caller = waiting.caller,

@@ -34,7 +34,8 @@ pub struct Wait<'a> {
 }
 
 impl Waits {
-    pub(crate) fn of_one_whose_first_ends(first_ends: std::time::Instant) -> Self {
+    /// Of a request whose first wait ends at `first_ends`.
+    pub fn of_one_whose_first_ends(first_ends: std::time::Instant) -> Self {
         Self {
             first_ends: Deadline::at(first_ends),
             count: Mutex::default(),

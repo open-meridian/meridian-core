@@ -150,19 +150,21 @@ fn sooner(end: Deadline, other: Option<Deadline>) -> Deadline {
 /// For room, the time the request may wait in all
 /// ([`meridian_budget::Waits`]), its turn and its first room included: what
 /// it spends reading, handing its rows on, or on anything else between two
-/// waits, is no wait and is not counted. For a session, the pool's own time
+/// waits, is no wait and is not counted. The wait for one of the listing's
+/// counts (`hot/counts.rs`) and for a place to build a whole answer
+/// (`pages.rs`) are among them. For a session, the pool's own time
 /// at each transaction. Each wait but the request's first ends as its caller
 /// has gone, less the answer's way back, and neither a run nor a later read
 /// is begun after that; a thread that knows no caller's deadline adds no
 /// bound, and one that answers no request none for room.
-pub(super) struct Waits {
+pub(crate) struct Waits {
     gone: Option<Deadline>,
     of: Option<Arc<meridian_budget::Waits>>,
 }
 
 impl Waits {
     /// Of the request this thread answers, where it answers one.
-    pub(super) fn of_this_request() -> Self {
+    pub(crate) fn of_this_request() -> Self {
         let gone = meridian_bus::read_after::deadline().map(|deadline| {
             let back = crate::service::HANDED_BACK;
             Deadline::at(deadline.checked_sub(back).unwrap_or(deadline))
@@ -196,9 +198,16 @@ impl Waits {
         }
     }
 
+    /// Of a request that may wait until `until`, for a test of what waits.
+    #[cfg(test)]
+    pub(crate) fn of_one_until(until: Option<std::time::Instant>) -> Self {
+        let of = until.map(|end| Arc::new(meridian_budget::Waits::of_one_whose_first_ends(end)));
+        Self { gone: None, of }
+    }
+
     /// `wait` for room, given when it ends: the time it took is taken from
     /// what the request has left.
-    fn for_room<T>(&self, wait: impl FnOnce(Option<Deadline>) -> T) -> T {
+    pub(crate) fn for_room<T>(&self, wait: impl FnOnce(Option<Deadline>) -> T) -> T {
         let gone = self.gone.filter(|_| self.again());
         match self.of.as_ref().map(|of| of.begin()) {
             None => wait(None),
