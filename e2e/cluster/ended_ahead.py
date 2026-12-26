@@ -1,0 +1,94 @@
+"""Whether a published pod's restart in a second upgrade is its store's
+crash loop on a schema ahead of it, going on from the rollback (rolls.py,
+`restarts_as_ruled`; the decisions log, 2026-12-25).
+
+Whose words they are is shown by the kubelet's times, not by the restart
+count. The watch files nothing under a count: a read made late in a look is
+of whichever container runs by then, and the look's pod list may still give
+the count before (PR CI 51838813698, where such a read gave nothing, and
+51854459808, where it gave the next container's first line). Each line
+kubectl gives with `--timestamps` begins with the time the node's runtime
+took it, and the pod's status gives when the container that last ended
+started and finished, by the same clock, in whole seconds. A line is taken
+as the pipe is drained, which may be after the process ended, so the times
+reach one second past the second it finished in. Containers of a crash loop
+are the kubelet's back-off apart, 10 s and more, but for a pod's first
+restart, which has none: the one before may have said a line in the second
+the ended one started in, and the latest line by its time is never that one.
+"""
+
+import calendar
+import re
+import time
+
+# What the kubelet answers for a container's words before its restart once
+# it no longer has them (CI run 51541545223; PR CI 51739735267).
+UNRETRIEVABLE = "unable to retrieve container logs"
+# What a component says as it refuses a schema ahead of it.
+SCHEMA_AHEAD = "newer than this binary understands"
+# A line's first time, the kubelet's: its second, and the rest of it. A read
+# may give the kubelet's answer for a container it no longer has and a line
+# behind it with no newline between (PR CI 51854459808, the job's log, 898):
+# that answer is set aside.
+STAMP = re.compile(rf"(?:{UNRETRIEVABLE} for \S*?)?(\d{{4}}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d+)?Z(?: |$)")
+# How far past the second a container finished in its lines may be taken.
+PAST = 1
+
+
+def second(stamp):
+    """A status's time, or a line's, as the clock's whole seconds: None
+    where it is none."""
+    try:
+        return calendar.timegm(time.strptime(stamp.removesuffix("Z"), "%Y-%m-%dT%H:%M:%S"))
+    except (AttributeError, ValueError):
+        return None
+
+
+def within(lines, ran):
+    """Of `lines`, those the kubelet took from the start `ran` gives, a
+    container's `(startedAt, finishedAt)`, to PAST the end of the second it
+    finished in, in the order of their times, whatever order they were read
+    in. A line with no readable time counts for nothing, and none does where
+    either time is not readable."""
+    start, finish = (second(each) for each in (*ran, None, None)[:2])
+    timed = [(STAMP.match(line), line) for line in lines]
+    timed = [((second(at.group(1)), float(at.group(2) or 0)), line) for at, line in timed if at]
+    return [line for at, line in sorted(timed, key=lambda each: each[0])
+            if None not in (start, finish, at[0]) and start <= at[0] <= finish + PAST]
+
+
+def ended_ahead(roll, event, pod, ahead):
+    """`(way, unshown)`: how a published pod's restart in a second upgrade is
+    shown to be its store's crash loop on a schema ahead of it, going on from
+    the rollback; or "" and the first condition not shown, to end its fault.
+    All of: its store one of `ahead` (the moved stores' workloads the rollback
+    held, by name) or that store's reader; the pod there at the roll's first
+    look, not made in it, and restarted at least once by then; one exit in the
+    event, with 1, as the pod's status says; and its words saying SCHEMA_AHEAD,
+    one of two ways. "last": the ended container's last words, read at the
+    restart. "kept": where the kubelet answered those with UNRETRIEVABLE and
+    nothing else, of every line the watch read of this pod (its uid) and this
+    container in the roll, those within the ended container's own times
+    (`within`), as the pod's status gave them in the pod list of the look
+    that saw the restart (the event's `ran`, kept there with its exit code:
+    every later look overwrites the pod's status), the latest of them by its
+    time saying it. Words of another container or pod, a status without both
+    times, or last words read that say something else, show nothing, and the
+    fault says which."""
+    first, ran = roll["first"]["pods"].get(event["who"]), [each for each in event.get("ran") or () if each]
+    said = [line for line in event["said"] if line.strip()]
+    kept = within([line for uid, container, line in roll.get("words", {}).get(event["who"], ())
+                   if uid == pod.get("uid") and container == event["container"]], ran)
+    last, times = any(SCHEMA_AHEAD in line for line in said), len(ran) == 2 and f"{ran[0]} to {PAST} s past the end of {ran[1]}"
+    unshown = next((why for shown, why in (
+        (pod.get("component", "").removesuffix("-reader") in ahead, "its store is not one the rollback held as moved"),
+        (first and first["uid"] == pod.get("uid"), "the pod was not there at the roll's first look"),
+        (first and first["runs"].get(event["container"], (0, None))[0] >= 1, "it had not restarted by the roll's first look"),
+        (event["by"] == 1 and event["exit"] == 1, "one exit with 1 is wanted"),
+        (last or said and all(UNRETRIEVABLE in w for w in said), f"its last words {'say something else' if said else 'were not read'}"),
+        (last or SCHEMA_AHEAD in (kept or [""])[-1], "the kubelet no longer had its last words, and " + (
+            "the pod's status, at the look that saw the restart, did not give both times of its ended container" if not times else
+            f"the latest the watch read of this container within its times, {times}, is \"{kept[-1][-160:]}\"" if kept
+            else f"the watch read no line of this container within its times, {times}"))) if not shown), "")
+    return (("" if unshown else "last" if last else "kept"),
+            unshown and f"; nor shown to be its store's crash loop on a schema ahead of it since the rollback: {unshown}")
