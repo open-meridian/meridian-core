@@ -676,20 +676,6 @@ pub(crate) fn reader_of(envelope: &Envelope) -> Reader {
     }
 }
 
-/// Whose assessments a batch of them is: [`reader_of`]'s, but for one that
-/// says no scope applies.
-fn assessor_of(envelope: &Envelope) -> Reader {
-    // INTERIM(v32): a sidecar sends a plugin's quality assessments with no scope stamped, so they are held to no entitlement: a plugin may assess a row of a dataset it may not read, until it is ruled whether one entitled to none may still assess its own
-    if envelope
-        .meta
-        .as_ref()
-        .is_some_and(|meta| !meta.account_scope_applies)
-    {
-        return Reader::Core;
-    }
-    reader_of(envelope)
-}
-
 /// The rows of one recorded batch that a later row of the same batch
 /// supersedes under its conflation key (decisions/024; spec/one-data-access-
 /// model, "Subscriptions": batched, latest value wins): by their place in
@@ -6822,8 +6808,9 @@ impl Lake {
     /// escalate: one lower than the row's effective state -- the highest of
     /// its own and every assessment of it, those earlier in the batch
     /// included -- is refused naming its `state`; one naming a row or
-    /// version the lake does not hold, or one the plugin may not read, its
-    /// `row_key`. Recorded whole or refused naming the item and field.
+    /// version the lake does not hold, or one the plugin may not read and
+    /// whose dataset it does not declare, its `row_key`. Recorded whole or
+    /// refused naming the item and field.
     pub(crate) fn record_quality_assessments(
         &self,
         request: RecordQualityAssessmentsRequest,
@@ -6851,7 +6838,7 @@ impl Lake {
                 Field::Instance(&assessment.assessed_by_instance_id),
             )?;
         }
-        let reader = assessor_of(envelope);
+        let reader = reader_of(envelope);
         let config = self.config();
         let instance = publisher(envelope);
         let now = self.clock.now_ns();
@@ -6922,6 +6909,9 @@ impl Lake {
                     })?,
                 )
             };
+            // A dataset the plugin declares itself needs no entitlement.
+            let own = matches!(&reader, Reader::Plugin(name)
+                if config.declared_by(&assessment.dataset, name));
             let rows: Vec<Observation> = self
                 .store
                 .row_version(&assessment.dataset, &assessment.row_key, assessment.version)
@@ -6929,7 +6919,7 @@ impl Lake {
                 .into_iter()
                 .filter(|row| kind.is_none_or(|kind| row.data_type() == kind))
                 .filter(|row| {
-                    config
+                    own || config
                         .readable(&reader, row.data_type())
                         .contains(&assessment.dataset)
                 })
