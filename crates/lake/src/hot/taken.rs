@@ -33,7 +33,7 @@ pub(super) fn marked_at(heads: BTreeMap<String, u64>) {
 
 /// Which row it is of all a dataset keeps: the ranges of a split number
 /// apart, and its first subject names the range that numbered it.
-pub(super) fn row_place(row: &Observation) -> (String, String, u64) {
+pub(crate) fn row_place(row: &Observation) -> (String, String, u64) {
     let (dataset, subject) = (row.dataset(), row.subject());
     (dataset.into(), subject.into(), row.meta().sequence)
 }

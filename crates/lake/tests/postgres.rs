@@ -16863,6 +16863,9 @@ mod conformance;
 #[path = "postgres/going.rs"]
 mod going;
 
+#[path = "postgres/halves.rs"]
+mod halves;
+
 #[path = "postgres/held_split.rs"]
 mod held_split;
 

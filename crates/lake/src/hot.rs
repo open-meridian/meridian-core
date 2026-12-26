@@ -69,6 +69,7 @@ pub use counts::{COUNTS_BEHIND_AT_MOST, COUNT_PAUSE_FIRST};
 #[cfg(test)]
 pub(crate) use counts::{pause_after, NO_THREAD_FOR_A_COUNT};
 use counts::{Count, Turn};
+pub(crate) use taken::row_place;
 
 /// The bounds of each layer, in bytes, from the chart's values.
 #[derive(Debug, Clone, Copy)]
@@ -688,9 +689,9 @@ impl HotStore {
         }
         // What the writer committed while it loaded, applied again where
         // the record already held it.
-        let held: HashSet<_> = rows.iter().map(taken::row_place).collect();
+        let held: HashSet<_> = rows.iter().map(row_place).collect();
         let since = loading.rows.into_iter();
-        rows.extend(since.filter(|row| !held.contains(&taken::row_place(row))));
+        rows.extend(since.filter(|row| !held.contains(&row_place(row))));
         let newest_ns = newest(&rows);
         let rows = pruned(rows);
         let size = cost_of(&rows);
@@ -920,7 +921,7 @@ impl HotStore {
                                 || query.kinds.contains(&row.kind()))
                                 && (query.interval_ns == 0
                                     || row.interval_ns() == query.interval_ns);
-                            if wanted && seen.insert(taken::row_place(row)) {
+                            if wanted && seen.insert(row_place(row)) {
                                 out.push(row.clone());
                             }
                         }

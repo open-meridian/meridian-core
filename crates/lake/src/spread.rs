@@ -1818,7 +1818,12 @@ impl Store for Spread {
             }
             if databases.len() > 1 {
                 out.sort_by_key(|row| row.meta().sequence);
-                out.truncate(most);
+                // Two halves number on from one close: a chunk ends after
+                // every row at its last sequence, as one database's does.
+                if let Some(last) = most.checked_sub(1).and_then(|n| out.get(n)) {
+                    let last = last.meta().sequence;
+                    out.truncate(out.partition_point(|row| row.meta().sequence <= last));
+                }
             }
             Ok(out)
         })

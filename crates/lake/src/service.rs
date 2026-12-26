@@ -6815,7 +6815,7 @@ impl Lake {
         let now = self.clock.now_ns();
         let mut journal: Vec<Assessment> = Vec::new();
         // Each row's state as the batch has raised it so far.
-        let mut raised: BTreeMap<(String, u64), i32> = BTreeMap::new();
+        let mut raised: BTreeMap<(String, String, u64), i32> = BTreeMap::new();
         for (i, assessment) in request.assessments.iter().enumerate() {
             let at = format!("assessments[{i}]");
             if assessment.dataset.is_empty() {
@@ -6902,7 +6902,7 @@ impl Lake {
                 ));
             }
             for row in rows {
-                let key = (assessment.dataset.clone(), row.meta().sequence);
+                let key = crate::hot::row_place(&row);
                 let effective =
                     rank(row.meta().quality).max(raised.get(&key).copied().unwrap_or(0));
                 if rank(assessment.state) < effective {
