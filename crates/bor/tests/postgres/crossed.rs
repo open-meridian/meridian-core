@@ -16,6 +16,8 @@ mod accounts;
 pub(super) mod events;
 #[path = "crossed/first.rs"]
 mod first;
+#[path = "crossed/listed.rs"]
+mod listed;
 #[path = "crossed/one.rs"]
 pub(super) mod one;
 

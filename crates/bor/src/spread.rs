@@ -37,7 +37,7 @@ use crate::store::{
 };
 
 mod pages;
-use pages::{merge_mark, split_cursor, Filled};
+use pages::{merge_mark, Filled, Reached};
 
 /// A book member's stores, one per database, database 0 first.
 pub struct Spread {

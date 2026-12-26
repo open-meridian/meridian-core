@@ -22,6 +22,7 @@ use crate::partition_moves::OpenRecord;
 
 mod adopted;
 mod entries;
+mod listed;
 mod reach;
 
 /// The space of the locks on a partition's copied accounts

@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use super::{split_cursor, Filled, Spread};
+use super::{Filled, Reached, Spread};
 use crate::postgres::{answering_for, Answered, PostgresStore, Routed, Share};
 use crate::store::{Expiring, Mark, Result, Store, StoreError};
 
@@ -470,8 +470,9 @@ impl Spread {
     }
 
     /// A read naming an account from its database; one of every account
-    /// from each database in turn, `limit` at most, its cursor naming the
-    /// database it reached.
+    /// from each database in turn, `limit` at most, its cursor ([`Reached`])
+    /// naming the database it reached. A later page is refused where the
+    /// record has changed the book since the first was read.
     pub(super) fn fan<P: Filled>(
         &self,
         account_id: &str,
@@ -482,13 +483,25 @@ impl Spread {
         if !account_id.is_empty() {
             return self.read_held(account_id, |store| read(store, cursor, limit));
         }
-        // INTERIM(v32): a listing of every account over several databases is whole a page at a time: a partition, or an account, that moves between two pages to a database already paged is left out of the rest of the listing, and one that moves the other way is listed twice, and nothing says so; a listing asked for again whole is right, until PR 1c has the cursor carry the placement it was cut under and the next page refused where that changed (M2 section 5 rule 4; the review of PR 1b's reads, finding 2)
-        let (from, within) = split_cursor(cursor)?;
+        // The first page's is the held map's, before anything is read by it:
+        // no page but a later one asks the record. A later page asks once it
+        // is read, so no move it was cut by is after the look.
+        let recorded = &self.stores[0];
+        let later = Reached::read(cursor)?;
+        let reached = match &later {
+            Some(reached) => reached.clone(),
+            None if self.count() > 1 => Reached {
+                first_read_at: recorded.listed_as_of()?,
+                ..Reached::default()
+            },
+            None => Reached::default(),
+        };
+        let at = reached.first_read_at;
         // Each database answering its share of the accounts (the review's
         // C5; m9): never one read twice, nor one between its close and its
         // open missed.
-        self.whole(|shares| {
-            let (mut d, mut inner) = (from, within.clone());
+        let page = self.whole(|shares| {
+            let (mut d, mut inner) = (reached.database, reached.within.clone());
             let mut page = P::default();
             while d < self.stores.len() {
                 let room = limit.saturating_sub(page.len()).max(1);
@@ -500,18 +513,29 @@ impl Spread {
                 let next = part.cursor().to_string();
                 page.take(part);
                 if !next.is_empty() {
-                    page.set_cursor(format!("{d}:{next}"));
+                    page.set_cursor(Reached::cursor(d, at, &next));
                     return Ok(Answered::Whole(page));
                 }
                 d += 1;
                 inner = String::new();
                 if page.len() >= limit && d < self.stores.len() {
-                    page.set_cursor(format!("{d}:"));
+                    page.set_cursor(Reached::cursor(d, at, ""));
                     return Ok(Answered::Whole(page));
                 }
             }
             page.set_cursor(String::new());
             Ok(Answered::Whole(page))
-        })
+        })?;
+        if later.is_some() && self.count() > 1 && recorded.changed_since(at)? {
+            // The next first page is read by the map as it is now; where it
+            // cannot be read here, the member's own look at it does.
+            let _ = PostgresStore::read_owners_from(&self.stores);
+            return Err(StoreError::Invalid(
+                "the book moved between databases, or was taken over, since this listing's first \
+                 page was read: ask again from the first page"
+                    .into(),
+            ));
+        }
+        Ok(page)
     }
 }
