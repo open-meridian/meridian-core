@@ -10,6 +10,8 @@ use meridian_bus::{Bus, NatsBackend};
 mod as_the_runtime;
 #[path = "../../member/tests/at_a_broker/asks_the_lake.rs"]
 mod asks_the_lake;
+#[path = "../../member/tests/at_a_broker/by_the_record.rs"]
+mod by_the_record;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_series_listing_is_asked_at_r0_of_a_lake_reader_and_of_the_writer_with_none() {
@@ -18,5 +20,5 @@ async fn a_series_listing_is_asked_at_r0_of_a_lake_reader_and_of_the_writer_with
     let backend = NatsBackend::connect(&url).await.unwrap();
     let asking = Bus::single("instrument-1", Arc::new(backend), meridian_member::clock());
     let topic = meridian_instrument::service::LIST_SERIES;
-    asks_the_lake::at_r0_of_a_reader_else_the_writer("instrument", &asking, topic).await;
+    by_the_record::at_r0_of_a_reader_else_the_writer("instrument", &asking, topic).await;
 }

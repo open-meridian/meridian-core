@@ -12,6 +12,8 @@ use meridian_bus::routing::ANY;
 mod as_the_runtime;
 #[path = "../../member/tests/at_a_broker/asks_the_lake.rs"]
 mod asks_the_lake;
+#[path = "../../member/tests/at_a_broker/by_the_record.rs"]
+mod by_the_record;
 #[path = "../../member/tests/at_a_broker/what_answers.rs"]
 mod what_answers;
 
@@ -43,5 +45,5 @@ async fn the_books_writer_answers_at_its_groups_owner_value_every_row_it_serves(
 async fn the_factors_are_asked_at_r0_of_a_lake_reader_and_of_the_writer_with_none() {
     let asking = runtime_bus("bor-1", "bor").await;
     let topic = meridian_bor::service::LIST_FACTORS;
-    asks_the_lake::at_r0_of_a_reader_else_the_writer("bor", &asking, topic).await;
+    by_the_record::at_r0_of_a_reader_else_the_writer("bor", &asking, topic).await;
 }

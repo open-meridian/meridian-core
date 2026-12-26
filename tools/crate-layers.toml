@@ -265,6 +265,7 @@ dev = ["meridian-config"]
 kind = "binary"
 component = "analytics"
 deps = ["meridian-analytics", "meridian-analytics-engine", "meridian-member"]
+dev = ["meridian-bus", "meridian-domain"]
 
 # ── Tests ──────────────────────────────────────────────────────────────────
 # The simulation models of the failover protocols (item 102, layer A):

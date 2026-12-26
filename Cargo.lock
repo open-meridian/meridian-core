@@ -1880,7 +1880,10 @@ version = "0.1.0"
 dependencies = [
  "meridian-analytics",
  "meridian-analytics-engine",
+ "meridian-bus",
+ "meridian-domain",
  "meridian-member",
+ "prost 0.13.5",
  "tokio",
  "tracing",
 ]
