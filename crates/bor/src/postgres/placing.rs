@@ -472,6 +472,11 @@ impl PostgresStore {
             return Ok(());
         };
         let toward = source.close_at(account_id, from, closing)?;
+        // Another group's member brings it where that group writes it: a
+        // copy here would be given beside its source's until the open.
+        if toward.as_ref().is_some_and(|to| !self.groups.owns(to)) {
+            return Ok(());
+        }
         let closed = |row: Option<String>| toward.is_some() && row == toward;
         if std::ptr::eq(self, source) || !closed(source.account_row(account_id)?) {
             if closed(self.account_row(account_id)?) {

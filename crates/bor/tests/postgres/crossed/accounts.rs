@@ -258,3 +258,55 @@ async fn an_account_is_first_placed_where_its_partition_is_written() {
     assert!(listed.contains(&account), "{listed:?}");
     blocking(move || drop(h));
 }
+
+/// The sweep of group 0's member asks its own store first for an open of
+/// group 1's: no copy of the account is made in its home, and the open is
+/// handed on. Before, the home and the source both gave it until the open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn every_read_gives_an_account_whose_open_another_group_makes_once() {
+    let (from, to) = (partition_of(1, 0), partition_of(1, 1));
+    let placed = [(to.clone(), 2)];
+    let h = blocking(|| databases_placing(3, None, &placed));
+    let account = accounts_in("ACC-CROSSED-SWEPT", &from, 1, &h.one.0, h.one.1.as_ref())
+        .await
+        .remove(0);
+    write_once(&h.one.0, &account, 2).await.unwrap();
+    let stopped = |_: &str| -> Result<(), String> { Err("stopped here".into()) };
+    points::arm("book.account.switched", &account, Arc::new(stopped));
+    let closed = moved_by_request(&h, 1, &account, &to).await;
+    points::disarm("book.account.switched", &account);
+    assert!(closed.is_err(), "{closed:?}");
+    let asked = Arc::new(AtomicU64::new(0));
+    let counted = asked.clone();
+    points::arm(
+        "book.account.copying",
+        &account,
+        Arc::new(
+            move |_: &str| match counted.fetch_add(1, Ordering::SeqCst) {
+                0 => Ok(()),
+                _ => Err("its opener stopped".into()),
+            },
+        ),
+    );
+    let databases: Vec<_> = (0..3).map(|d| h.zero.1.database(d).clone()).collect();
+    blocking(|| {
+        meridian_bor::moves::finish_opens(
+            &h.zero.0,
+            h.zero.1.as_ref(),
+            &databases,
+            &meridian_changes::moves::Settings::default(),
+            meridian_changes::now_ns() + 1_000_000_000,
+        )
+    });
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let rows: Vec<_> = blocking(|| (0..3).map(|d| held_whole(&h, d, &account).0).collect());
+    let given: Vec<_> = every_read()
+        .into_iter()
+        .map(|(name, read)| (name, blocking(|| read(h.zero.1.as_ref()))))
+        .filter(|(_, given)| !matches!(given, Ok(0 | 1)))
+        .collect();
+    points::disarm("book.account.copying", &account);
+    assert_eq!(rows[0], None, "{rows:?} asked {asked:?}");
+    assert!(given.is_empty(), "{rows:?} asked {asked:?}: {given:#?}");
+    blocking(move || drop(h));
+}

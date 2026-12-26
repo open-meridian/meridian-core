@@ -501,7 +501,7 @@ impl Store for Spread {
             // A move's open in this database, the account closed in another:
             // everything that one holds of it copied here first (step 3d;
             // section 6.4, "a move between databases copies the data").
-            // INTERIM(v32): the account is copied into this member's own home before its store is asked whose partition the open is in, so where that is another group's, whose open is slow or fails, the home and the source both hold the account closed toward it, and book health, positions and attributes read of every account give it twice until it is opened and settled (seen by a test not kept here). So, by reading, do they an account copied where its partition is written, not opened, the partition moved on from there; and one whose old row, never let go, names a partition elsewhere, in a database the partition it was closed in is moved into; until rows PR 1c brings an account in only where this member's group owns the partition, and settles the other two
+            // INTERIM(v32): an account copied where its partition is written and not opened there, the partition moved on from that database since, is given by book health, positions and attributes read of every account both there and by its source; so is one whose old row, never let go, names a partition elsewhere, in a database the partition it was closed in is moved into; each until it is opened and settled (by reading; no test), until rows PR 1c settles both
             if crate::moves::is_book_open(idempotency_key, &caller.sender) {
                 self.bring_in(account_id, d, idempotency_key)?;
             }
