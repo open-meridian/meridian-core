@@ -85,6 +85,50 @@ pub(in super::super) async fn moved_and_written(
     write_once(&member_of(h, to).0, account, 1).await.unwrap();
 }
 
+/// The partition database `d` of `h` places `account` in, by its row, said
+/// to be `partition`: what it was before.
+fn placed_as(h: &TwoDatabases, d: usize, account: &str, partition: &str) -> String {
+    let mut client = postgres::Client::connect(&h.urls[d], postgres::NoTls).unwrap();
+    let mut place = |partition: &str| {
+        client
+            .execute(
+                "UPDATE book_account SET partition = $2 WHERE account_id = $1",
+                &[&account, &partition],
+            )
+            .unwrap()
+    };
+    let before = held_whole(h, d, account).0.expect("a row");
+    assert_eq!(place(partition), 1);
+    before
+}
+
+/// `moves`, which move a partition `accounts` are closed in and not opened
+/// out of database `d`, as a release before this one made them: refused now
+/// (`moves::closed_in`), but what such a move left is still met. Their rows
+/// in `d`, which the refusal goes by, name another partition while it runs,
+/// and are as they were after.
+pub(in super::super) async fn as_before_the_refusal<T>(
+    h: &TwoDatabases,
+    d: usize,
+    accounts: &[&str],
+    moves: impl std::future::Future<Output = T>,
+) -> T {
+    let aside = meridian_bor::store::CONTROL_PARTITION;
+    let rows: Vec<(String, &str)> = blocking(|| {
+        let accounts = accounts.iter();
+        accounts
+            .map(|account| (placed_as(h, d, account, aside), *account))
+            .collect()
+    });
+    let moved = moves.await;
+    blocking(|| {
+        for (partition, account) in &rows {
+            placed_as(h, d, account, partition);
+        }
+    });
+    moved
+}
+
 /// What `moved_in`'s
 /// `a_partition_moved_out_and_back_leaves_an_account_that_left_it_as_it_is`
 /// shows, between the two moves, with the account closed toward a
@@ -109,7 +153,8 @@ async fn a_partition_that_arrives_never_takes_back_an_account_that_left_it() {
     moved_and_never_let_go(&h, &account, &left).await;
     super::super::placing::stopped_after_its_close(&h, 1, &account, &left, &to).await;
     let held = blocking(|| held_whole(&h, 1, &account));
-    moved_and_written(&h, &left, 0, &there).await;
+    let arrives = moved_and_written(&h, &left, 0, &there);
+    as_before_the_refusal(&h, 1, &[&account], arrives).await;
     let within = std::time::Duration::from_secs(3);
     let written = write_within(&h.zero.0, &account, "between its moves", within).await;
     assert!(
@@ -153,7 +198,8 @@ async fn a_stale_row_beside_its_partition_is_neither_opened_over_nor_copied() {
     write_once(&h.one.0, &account, 2).await.unwrap();
     super::super::placing::stopped_after_its_close(&h, 1, &account, &left, &to).await;
     let held = blocking(|| held_whole(&h, 1, &account));
-    moved_and_written(&h, &left, 0, &there).await;
+    let arrives = moved_and_written(&h, &left, 0, &there);
+    as_before_the_refusal(&h, 1, &[&account], arrives).await;
     blocking(|| {
         postgres::Client::connect(&h.urls[0], postgres::NoTls)
             .unwrap()

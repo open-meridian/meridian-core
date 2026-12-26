@@ -56,6 +56,21 @@ pub(super) fn entry_held(
     Ok(held.map_err(unavailable)?.is_some())
 }
 
+/// How many of `opens`, each the book's own key of a move of `account`'s,
+/// the database `written` holds. One not answering in time is refused.
+pub(super) fn opened(written: &PostgresStore, account: &str, opens: &[String]) -> Result<usize> {
+    let (of, asked) = (account.to_string(), opens.to_vec());
+    let held: i64 = written.asked(account, move |tx| {
+        tx.query_one(
+            "SELECT count(DISTINCT idempotency_key) FROM book_entry
+              WHERE account_id = $1 AND idempotency_key = ANY($2) AND sender IN ('book', '')",
+            &[&of, &asked],
+        )
+        .map(|row| row.get(0))
+    })?;
+    Ok(held as usize)
+}
+
 /// The record's store name for the book's partitions.
 const BOOK: &str = "bor";
 
@@ -464,7 +479,6 @@ impl PostgresStore {
             if closed(self.account_row(account_id)?) {
                 return Ok(());
             }
-            // INTERIM(v32): a partition moved to another database while an account is closed in it and not opened leaves the account's rows in the database it left, where no open looks: the account is unwritable, and the sweep refused here every time, until an operator moves the partition back (CI 51900842543, "120 lost": kept, not lost; on main too, where it takes a member stopped between the close and the open); ended by B2 part 4 session 4, the move between databases refused at its let-go, under the head's lock, naming the accounts (CTO batch 1226c, Q2)
             return Err(StoreError::Unavailable(format!(
                 "account {account_id} is not opened: the database {from} is in now holds no row \
                  of it as it closed there: ask again"
@@ -573,16 +587,7 @@ impl PostgresStore {
         if opens.is_empty() {
             return Ok(false);
         }
-        let (of, asked) = (account.to_string(), opens.clone());
-        let held: i64 = written.asked(account, move |tx| {
-            tx.query_one(
-                "SELECT count(DISTINCT idempotency_key) FROM book_entry
-                  WHERE account_id = $1 AND idempotency_key = ANY($2) AND sender IN ('book', '')",
-                &[&of, &asked],
-            )
-            .map(|row| row.get(0))
-        })?;
-        Ok(held < opens.len() as i64)
+        Ok(opened(written, account, &opens)? < opens.len())
     }
 
     /// `accounts`' rows in `tx`'s database let go where they still name

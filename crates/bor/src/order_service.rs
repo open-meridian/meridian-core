@@ -342,6 +342,19 @@ fn act(
         reply_type,
         decide,
     );
+    let first = first.map_err(|refused| match &unplace {
+        Some((unplaced_fact::Fact::Placement(_) | unplaced_fact::Fact::Charge(_), ..)) => {
+            crate::kept_unplaced::judged_here(
+                store,
+                &ctx,
+                account_id,
+                idempotency_key,
+                decide,
+                refused,
+            )
+        }
+        _ => refused,
+    });
     match (first, unplace) {
         (Err(StoreError::Unplace { reason, words }), Some((fact, code, raw))) => {
             tracing::info!(words, "a venue's fact is kept unplaced, naming no account");

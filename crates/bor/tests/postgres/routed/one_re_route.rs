@@ -4,6 +4,8 @@
 
 #[path = "children_elsewhere.rs"]
 mod children_elsewhere;
+#[path = "unplaced_elsewhere.rs"]
+mod unplaced_elsewhere;
 
 use super::on_any::on_any;
 use super::*;
@@ -80,14 +82,28 @@ fn sent<M: Message>(
     person: &str,
     first: &str,
 ) -> (Vec<String>, Result<Vec<u8>, String>) {
+    let from = meridian_bus::MessageMeta {
+        publisher_instance_id: members[1].sender.clone(),
+        acting_for_subject: person.into(),
+        ..Default::default()
+    };
+    sent_as(from, members, topic, request, first)
+}
+
+/// [`sent`], its sender and that sender's scope as `from` says.
+fn sent_as<M: Message>(
+    from: meridian_bus::MessageMeta,
+    members: &[Member; 2],
+    topic: &str,
+    request: &M,
+    first: &str,
+) -> (Vec<String>, Result<Vec<u8>, String>) {
     let name = std::any::type_name::<M>().rsplit("::").next().unwrap();
     let envelope = Envelope {
         meta: Some(meridian_bus::MessageMeta {
             message_id: unique("on-any"),
-            publisher_instance_id: members[1].sender.clone(),
-            acting_for_subject: person.into(),
             connectivity_allowed: true,
-            ..Default::default()
+            ..from
         }),
         payload_type: format!("meridian.v1.{name}"),
         payload: request.encode_to_vec(),

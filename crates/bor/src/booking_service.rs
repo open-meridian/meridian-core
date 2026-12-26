@@ -35,7 +35,7 @@ use meridian_pb::bounds;
 use prost::Message;
 
 use crate::book::Book;
-use crate::booked_children::{corrected_moves, left_to_the_sweep};
+use crate::booked_children::{block_members, corrected_moves, left_to_the_sweep};
 use crate::booking::{self, ChildMove, MemberView};
 use crate::decide::{Context, Made};
 use crate::prior_reads::order_records;
@@ -1482,21 +1482,5 @@ fn booking_order(
             let booking = &held.booking;
             (booking.order_id.clone(), booking.execution_ids.clone())
         })
-        .unwrap_or_default())
-}
-
-/// A block's members, where the order is one (W11.1). Refused where the
-/// book is not read, never taken for "no members" (M2 section 5 rule 8).
-pub(crate) fn block_members(
-    store: &dyn Store,
-    account: &str,
-    order_id: &str,
-) -> Result<Vec<String>, String> {
-    let book = store.book(account).map_err(|failed| failed.on_the_bus())?;
-    Ok(book
-        .ledger
-        .orders
-        .get(order_id)
-        .map(|held| booking::joined_members(&held.order))
         .unwrap_or_default())
 }

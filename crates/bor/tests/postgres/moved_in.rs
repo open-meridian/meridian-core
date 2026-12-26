@@ -1231,7 +1231,9 @@ async fn an_open_whose_named_source_holds_no_row_of_its_account_is_refused_by_na
         super::placing::stopped_after_its_close(&h, 0, account, &from, to).await;
         moving.push((account, to, held));
     }
-    let (ended, _) = blocking(|| moved_counting_opens(&h, &from, 1));
+    let closed: Vec<&str> = theirs[1..].iter().map(String::as_str).collect();
+    let moves = async { blocking(|| moved_counting_opens(&h, &from, 1)) };
+    let (ended, _) = left::as_before_the_refusal(&h, 0, &closed, moves).await;
     assert!(matches!(ended, Ended::Moved(..)), "{ended:?}");
     // Opened at group 1's database by its writer's next write there.
     write_once(&h.one.0, &theirs[0], 1).await.unwrap();
@@ -1424,7 +1426,8 @@ async fn a_partition_moved_out_and_back_leaves_an_account_that_left_it_as_it_is(
     super::placing::stopped_after_its_close(&h, 1, &account, &left, &to).await;
     let held = blocking(|| held_whole(&h, 1, &account));
     assert_eq!(held.0.as_deref(), Some(to.as_str()), "closed toward {to}");
-    moved_and_written(&h, &left, 0, &there).await;
+    let out = moved_and_written(&h, &left, 0, &there);
+    left::as_before_the_refusal(&h, 1, &[&account], out).await;
     moved_and_written(&h, &left, 1, &there).await;
     assert_eq!(
         blocking(|| held_whole(&h, 1, &account)),
