@@ -246,6 +246,19 @@ pub fn answered(heads: &mut BTreeMap<String, u64>) {
     });
 }
 
+/// `read`, a part of the read this thread answers: where it gives nothing,
+/// a read replica that answered it holds the read's mark to nothing.
+pub(crate) fn noted_if_given<T, E>(
+    read: impl FnOnce() -> std::result::Result<Option<T>, E>,
+) -> std::result::Result<Option<T>, E> {
+    let before = REPLICA_ANSWERED.with(|held| held.borrow().clone());
+    let given = read();
+    if matches!(given, Ok(None)) {
+        REPLICA_ANSWERED.with(|held| *held.borrow_mut() = before);
+    }
+    given
+}
+
 /// Whether the replica, at `heads`, has reached the read's `read_after`:
 /// always, for a read naming none.
 fn reached(heads: &BTreeMap<String, u64>) -> bool {

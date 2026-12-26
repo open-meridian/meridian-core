@@ -790,6 +790,33 @@ async fn a_later_page_is_never_made_behind_the_first() {
     assert!(refused.contains("behind read_after"), "{refused}");
 }
 
+/// A held answer one of whose rows is no longer read at its page is made
+/// again at or past its first page's marks, as one not held is. It was made
+/// again by a read replica behind them: the page said the answer ended
+/// where that replica did, short of rows its first page had counted. The
+/// next page's cursor keeps them, whatever replica read this one's rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_answer_is_made_again_no_further_back_than_its_marks() {
+    let keys = [long("t1"), long("t2"), long("t3")];
+    let keys = keys.each_ref().map(String::as_str);
+    for reached in [1, 2] {
+        let (primary, late) = (Arc::new(MemoryStore::new()), Arc::new(MemoryStore::new()));
+        sold(primary.as_ref(), &keys, NOW);
+        sold(late.as_ref(), &keys[..reached], NOW);
+        let h = reading(&primary, Some(late), 3);
+        let page = |cursor: &str| page_at(&h, 0, (NOW + 1, 1, cursor));
+        // The replica is behind the first page's `read_after`: the primary's.
+        let after = h.bus.reads_after();
+        let first = after.answer(crate::service::LIST_TRADES, &mark(3), || page(""));
+        let (first, at, cursor) = first.unwrap();
+        assert_eq!((first, at), (vec!["t1".to_string()], 3), "the primary's");
+        let (second, _, cursor) = page(&cursor).unwrap();
+        assert_eq!(second, ["t2"], "made again behind its marks");
+        let (third, _, cursor) = page(&cursor).unwrap();
+        assert_eq!((third, cursor), (vec!["t3".to_string()], String::new()));
+    }
+}
+
 /// A later page of an answer this member does not hold is marked where its
 /// first page was, whatever was recorded since.
 #[tokio::test(flavor = "multi_thread")]

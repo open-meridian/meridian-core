@@ -4614,7 +4614,9 @@ impl Lake {
     }
 
     /// [`Lake::read_within`]'s page at `cursor`, from the answer `held` where
-    /// it is, found by `held_as` and its cut-off.
+    /// it is, found by `held_as` and its cut-off. None where a row of the page
+    /// is no longer read by its place: at once from a held answer, which is
+    /// forgotten; past three answers made here.
     fn read_page(
         &self,
         reader: Reader,
@@ -4623,7 +4625,7 @@ impl Lake {
         narrowed: read::Narrowed,
         marks: Option<crate::pages::Marks>,
         (cursor, held, held_as): (Option<Cursor>, Option<Arc<crate::pages::Placed>>, String),
-    ) -> Result<ReadAnswer, String> {
+    ) -> Result<Option<ReadAnswer>, String> {
         if !bounds::LIST_PRICES_REQUEST_SUBJECTS_COUNT.admits(request.subjects.len()) {
             return Err(format!(
                 "subjects names {}; 1 to 500",
@@ -4848,7 +4850,7 @@ impl Lake {
             .map_err(|failed| failed.to_string())?;
         let declined = Arc::clone(&self.declined.lock().expect("declined poisoned"));
         let aliases = self.store.aliases().map_err(|failed| failed.to_string())?;
-        let mut read = Read {
+        let read = Read {
             reader: reader.clone(),
             data_type: request.data_type,
             subjects: request
@@ -4910,7 +4912,8 @@ impl Lake {
         // 49,412 rows too large to hold whole, answered again whole at each
         // of its hundred pages). An answer one of whose rows is no longer
         // kept when its page is read (retention removed it since) is
-        // answered again whole.
+        // answered again whole: one held, by [`Lake::read_within`], at or
+        // past its marks.
         let mut placed = held;
         let mut fresh = false;
         let mut from_memory = false;
@@ -4919,18 +4922,6 @@ impl Lake {
             let answer = match &placed {
                 Some(held) => Arc::clone(held),
                 None => {
-                    if read.listed.is_none()
-                        && read.window.is_set()
-                        && read.data_type != DataType::Series
-                    {
-                        read.listed = Some(self.listed_within(
-                            &config,
-                            &aliases,
-                            &request.subjects,
-                            &read.window,
-                            as_of,
-                        )?);
-                    }
                     let mut built = self.answer_whole(&read, &against, offset, wants, &reader)?;
                     crate::reader::answered(&mut marks.heads);
                     built.marks = marks.clone();
@@ -4961,12 +4952,15 @@ impl Lake {
                 }
                 None => {
                     self.pages.lock().expect("pages poisoned").forget(&held_as);
+                    if !fresh {
+                        return Ok(None);
+                    }
                     placed = None;
                 }
             }
         }
         let (Some(placed), Some(rows)) = (placed, page_rows) else {
-            return Err("the rows this page would answer are no longer kept; read it again".into());
+            return Ok(None);
         };
         crate::pages::chosen(rows.iter().map(Observation::dataset))?;
         crate::reader::answered(&mut marks.heads);
@@ -5024,7 +5018,9 @@ impl Lake {
         let start = offset.min(total);
         let end = start.saturating_add(page).min(total);
         let next = (end < total).then(|| {
-            let heads = marks.heads.clone();
+            // The answer's own, not this page's: a replica that read its
+            // rows by their places may be behind what they were chosen at.
+            let heads = placed.marks.heads.clone();
             let (as_of_ns, offset) = (as_of, end);
             Cursor {
                 as_of_ns,
@@ -5053,7 +5049,7 @@ impl Lake {
                 .map(|n| n.dataset.clone()),
         );
         let heads = marks.of(&answered_from)?;
-        Ok(ReadAnswer {
+        Ok(Some(ReadAnswer {
             rows,
             unanswered: answered
                 .not_served
@@ -5080,7 +5076,7 @@ impl Lake {
             next_cursor: next.unwrap_or_default(),
             as_of_ns: as_of,
             heads: marks.heads.clone(),
-        })
+        }))
     }
 
     /// A read's whole answer, before its page is cut: each row by its place

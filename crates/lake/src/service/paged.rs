@@ -113,21 +113,29 @@ impl Lake {
             )
         };
         // A later page of an answer held is read from it; one made again, by
-        // a member at or past where the first page stood.
+        // a member at or past where the first page stood. So is one whose
+        // held answer has a row no longer read where its place says.
         let cursor = Cursor::of(&request.cursor)?;
         let held = cursor
             .as_ref()
             .and_then(|at| self.page_held(&format!("{}|{held_as}", at.as_of_ns)));
-        let again = cursor.clone().filter(|_| held.is_none());
+        if held.is_some() {
+            let (request, narrowed) = (request.clone(), narrowed.clone());
+            let from = (cursor.clone(), held, held_as.clone());
+            let page = crate::reader::noted_if_given(|| {
+                self.read_page(reader.clone(), request, wants, narrowed, None, from)
+            });
+            if let Some(page) = page? {
+                return Ok(page);
+            }
+        }
+        let again = cursor.clone();
         let page = || {
-            self.read_page(
-                reader,
-                request,
-                wants,
-                narrowed,
-                marks,
-                (cursor, held, held_as),
-            )
+            let from = (cursor, None, held_as);
+            self.read_page(reader, request, wants, narrowed, marks, from)?
+                .ok_or_else(|| {
+                    "the rows this page would answer are no longer kept; read it again".into()
+                })
         };
         match &again {
             Some(cursor) => self.held_to(cursor, page),
