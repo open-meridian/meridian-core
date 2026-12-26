@@ -741,8 +741,8 @@ fn run() -> Result<(), String> {
         // Several writer groups (step 3d; section 6.7): each write's
         // datasets of another group handed to it, and the writes handed to
         // this group answered here; a group past the first serves its
-        // writes and the change log alone, and does none of the lake's own
-        // work. Before the lake's handlers.
+        // writes, its ranges' splits and the change log alone, and does
+        // none of the lake's own work. Before the lake's handlers.
         if groups.several() {
             hot.for_group(groups);
             bus.hand_writes_on(groups.mine(), meridian_lake::service::is_record_write);
@@ -769,6 +769,7 @@ fn run() -> Result<(), String> {
                 let changes = meridian_changes::read_changes_topic("lake");
                 bus.serve_only(move |topic| {
                     meridian_lake::service::is_record_write(topic)
+                        || topic == meridian_lake::service::SPLIT_PARTITION
                         || topic == changes
                         // Its raise of a shard's epoch (step 3d, item 32).
                         || meridian_changes::shard_fence::is_raise_topic(topic)

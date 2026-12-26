@@ -19,7 +19,15 @@ async fn on_any<R: Message>(
     payload: R,
 ) -> Result<Vec<u8>, String> {
     let handler = Arc::clone(&g.broker.offered.lock().unwrap()[topic][to]);
-    let envelope = Envelope {
+    let envelope = asking(topic, payload_type, payload);
+    tokio::task::spawn_blocking(move || handler(envelope))
+        .await
+        .unwrap()
+        .map(|(_, reply)| reply)
+}
+
+fn asking<R: Message>(topic: &str, payload_type: &str, payload: R) -> Envelope {
+    Envelope {
         meta: Some(meridian_bus::MessageMeta {
             topic: topic.into(),
             publisher_instance_id: match topic == service::RECORD_EXECUTION_COSTS {
@@ -33,24 +41,27 @@ async fn on_any<R: Message>(
         }),
         payload_type: payload_type.into(),
         payload: payload.encode_to_vec(),
-    };
-    tokio::task::spawn_blocking(move || handler(envelope))
-        .await
-        .unwrap()
-        .map(|(_, reply)| reply)
+    }
 }
 
-async fn split(g: &Groups2) -> String {
-    let request = meridian_domain::v1::SplitPartitionRequest {
+const SPLIT_REQUEST: &str = "meridian.v1.SplitPartitionRequest";
+
+fn split_asked() -> meridian_domain::v1::SplitPartitionRequest {
+    meridian_domain::v1::SplitPartitionRequest {
         partition: "coinbase-1:hourly".into(),
         reason: "busy".into(),
-    };
+    }
+}
+
+/// `SplitPartition` of `coinbase-1:hourly`, writer group 1's, on `any` to the
+/// member of group `to`: its refusal, the store here splitting nothing.
+async fn split(g: &Groups2, to: usize) -> String {
     on_any(
         g,
-        1,
+        to,
         service::SPLIT_PARTITION,
-        "meridian.v1.SplitPartitionRequest",
-        request,
+        SPLIT_REQUEST,
+        split_asked(),
     )
     .await
     .unwrap_err()
@@ -74,7 +85,7 @@ async fn a_split_on_any_is_told_its_owner_or_to_ask_again() {
         });
         Err(theirs(range))
     });
-    let refused = split(&g).await;
+    let refused = split(&g, 1).await;
     assert!(
         meridian_bus::routing::is_ownership_refusal(&refused),
         "{refused}"
@@ -88,7 +99,7 @@ async fn a_split_on_any_is_told_its_owner_or_to_ask_again() {
                 _ => unread(range),
             })
         });
-        let refused = split(&g).await;
+        let refused = split(&g, 1).await;
         assert!(
             !meridian_bus::routing::is_ownership_refusal(&refused),
             "{refused}"
@@ -102,6 +113,65 @@ async fn a_split_on_any_is_told_its_owner_or_to_ask_again() {
         assert_eq!(meridian_bus::refusal_retry_after(&refused), Some(1));
     }
     assert!(g.broker.handed.lock().unwrap().is_empty());
+}
+
+/// A split of a range another group owns, at members that hand their writes
+/// of rows on as the lake's binary has them: "not the owner" with the facts,
+/// from the range its request names, and handed to nobody. The range's own
+/// writer, of a group past the first, serves one: its store is asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_split_is_its_owners_to_serve_and_is_never_handed_on() {
+    let g = two_groups_routing(true);
+    g.store.answer_as_routed(|range, _| {
+        let owner_segment = "g1".to_string();
+        asked::note(asked::OwnershipFacts {
+            item: range.to_string(),
+            owner_segment,
+            ..Default::default()
+        });
+        match asked::now().is_some_and(|asked| asked.owner == "g1") {
+            true => Ok(()),
+            false => Err(StoreError::NotOwned {
+                partition: range.to_string(),
+                group: 1,
+            }),
+        }
+    });
+    let refused = split(&g, 0).await;
+    assert!(
+        g.broker.handed.lock().unwrap().is_empty(),
+        "handed on: {refused}"
+    );
+    assert!(
+        meridian_bus::routing::is_ownership_refusal(&refused),
+        "{refused}"
+    );
+    let facts = meridian_bus::refusal_facts(&refused).and_then(|facts| facts.kind);
+    let Some(meridian_pb::v1::refusal_facts::Kind::Ownership(facts)) = facts else {
+        panic!("no facts: {refused}");
+    };
+    assert_eq!(
+        (facts.item.as_str(), facts.owner_segment.as_str()),
+        ("coinbase-1:hourly", "g1")
+    );
+
+    let handler = {
+        let offered = g.broker.offered.lock().unwrap();
+        let serving = offered.get(service::SPLIT_PARTITION).unwrap();
+        assert_eq!(serving.len(), 2, "group 1's writer serves a split");
+        Arc::clone(&serving[1])
+    };
+    let envelope = asking(service::SPLIT_PARTITION, SPLIT_REQUEST, split_asked());
+    let answered = tokio::task::spawn_blocking(move || {
+        asked::within(asked::Asked::new("g1", &[]), || handler(envelope))
+    })
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(
+        answered.contains("coinbase-1:hourly is not a range this lake has open"),
+        "its store was not asked: {answered}"
+    );
 }
 
 /// A write of rows on `any` is not looked at, and one held past its hold is

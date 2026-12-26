@@ -174,21 +174,13 @@ pub const OBSERVATIONS_WANTED: &str = "platform.lake.event.observations-wanted";
 /// before its handler checks any row (step 3d; the ownership pre-check
 /// decided 2026-11-13): a write answering a want is group 0's, which holds
 /// the wants; one whose rows are every one of one other group's datasets is
-/// that group's; a split is its range's dataset's group's. None where the
-/// write spans groups or is this group's own, which its handler takes.
+/// that group's. None where the write spans groups, or names no rows, which
+/// its handler takes.
 pub fn owner_of_write(
     groups: meridian_changes::groups::Groups,
     topic: &str,
     envelope: &Envelope,
 ) -> Option<u32> {
-    if topic == SPLIT_PARTITION {
-        let request =
-            meridian_domain::v1::SplitPartitionRequest::decode(envelope.payload.as_slice()).ok()?;
-        return Some(groups.owner_by(
-            &request.partition,
-            crate::range::dataset_of(&request.partition),
-        ));
-    }
     let (_, rows, want_id) = rows_of(topic, envelope).ok()?;
     if !want_id.is_empty() {
         return Some(0);

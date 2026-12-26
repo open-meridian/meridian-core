@@ -138,6 +138,7 @@ fn rows_owner(groups: Groups, name: &str, topic: &str, zero: &str, one: &str) ->
 /// Every other topic is group 0's alone.
 fn served_past_the_first(topic: &str) -> bool {
     meridian_lake::service::is_record_write(topic)
+        || topic == meridian_lake::service::SPLIT_PARTITION
         || topic == meridian_changes::read_changes_topic("lake")
         || meridian_changes::shard_fence::is_raise_topic(topic)
 }
@@ -229,12 +230,14 @@ fn each_requests_routing_key_is_its_stores_owner_closure() {
             "if !groups.holds_control() { \
              let changes = meridian_changes::read_changes_topic(\"lake\"); \
              bus.serve_only(move |topic| { \
-             meridian_lake::service::is_record_write(topic) || topic == changes"
+             meridian_lake::service::is_record_write(topic) \
+             || topic == meridian_lake::service::SPLIT_PARTITION || topic == changes"
         ) && holds(
             lake,
             "|| meridian_changes::shard_fence::is_raise_topic(topic) });"
         ),
-        "a lake group past the first serves its writes, the change log and its raises alone"
+        "a lake group past the first serves its writes, its splits, the change log and its raises \
+         alone"
     );
 
     // Two writer groups, and a dataset of each.
@@ -246,11 +249,11 @@ fn each_requests_routing_key_is_its_stores_owner_closure() {
             .expect("a dataset of each group")
     };
     let (zero, one) = (of(0), of(1));
-    let split = |dataset: &str| Envelope {
+    let split = Envelope {
         meta: None,
         payload_type: "meridian.v1.SplitPartitionRequest".into(),
         payload: v1::SplitPartitionRequest {
-            partition: format!("{dataset}/0000-7fff"),
+            partition: format!("{one}/0000-7fff"),
             reason: "why".into(),
         }
         .encode_to_vec(),
@@ -290,13 +293,13 @@ fn each_requests_routing_key_is_its_stores_owner_closure() {
                     if matches!(found, RowsOwner::WantsGroup | RowsOwner::Handler) {
                         lines.push((found, request.name));
                     }
-                    write && !splits && found != RowsOwner::Differs
+                    write && found != RowsOwner::Differs
                 }
+                // Its asker's to address, by the partition it names (M5
+                // 5.3): served by every group's writer, handed on by none.
                 "one-item:partition" => {
-                    let owner = |dataset: &str| {
-                        meridian_lake::service::owner_of_write(groups, topic, &split(dataset))
-                    };
-                    write && splits && owner(&one) == Some(1) && owner(&zero) == Some(0)
+                    let handed = meridian_lake::service::owner_of_write(groups, topic, &split);
+                    splits && past_the_first && !write && handed.is_none()
                 }
                 // The control partition's group's own: never handed on by
                 // the closure, and served by group 0 alone.

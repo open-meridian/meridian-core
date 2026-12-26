@@ -196,7 +196,9 @@ fn two_groups_where(pre_check: bool, hot: bool, hands_on: bool) -> Groups2 {
             bus.hand_writes_on(group, service::is_record_write);
         }
         if group > 0 {
-            bus.serve_only(service::is_record_write);
+            bus.serve_only(|topic| {
+                service::is_record_write(topic) || topic == service::SPLIT_PARTITION
+            });
         }
         let view = Groups::new(group, 2).unwrap();
         views.push(view);
@@ -592,19 +594,9 @@ fn a_writes_owner_is_read_from_its_request_first() {
         Some(0),
         "a want's answer"
     );
-    let split = Envelope {
-        meta: None,
-        payload_type: "meridian.v1.SplitPartitionRequest".into(),
-        payload: meridian_domain::v1::SplitPartitionRequest {
-            partition: format!("{one}/0000-7fff"),
-            reason: "why".into(),
-        }
-        .encode_to_vec(),
-    };
-    assert_eq!(
-        service::owner_of_write(groups, service::SPLIT_PARTITION, &split),
-        Some(1),
-        "a range is its dataset's group's"
+    assert!(
+        !service::is_record_write(service::SPLIT_PARTITION),
+        "a split is no write of rows: its asker addresses its range's owner"
     );
 }
 

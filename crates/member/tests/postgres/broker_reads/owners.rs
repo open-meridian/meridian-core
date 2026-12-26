@@ -42,7 +42,8 @@ async fn each_member_of_the_lake_answers_its_own_owner_values_and_no_others() {
     // Writer group 1's writer: what it registers, at g1 alone.
     let first = Arc::new(runtime_bus("lake", "lake").await);
     first.serve_only(|topic| {
-        meridian_lake::service::is_record_write(topic) && is_no_change_log(topic)
+        let split = topic == meridian_lake::service::SPLIT_PARTITION;
+        (meridian_lake::service::is_record_write(topic) || split) && is_no_change_log(topic)
     });
     let _first = meridian_lake::service::serve_grouped(
         Arc::clone(&first),
@@ -54,6 +55,7 @@ async fn each_member_of_the_lake_answers_its_own_owner_values_and_no_others() {
     held(&first).await;
     let at_g1 = answered_at(&asker, "lake", "g1").await;
     assert!(at_g1.contains("platform.lake.command.record-prices"));
+    assert!(at_g1.contains(meridian_lake::service::SPLIT_PARTITION));
     assert_eq!(at_g1, answered_at(&asker, "lake", ANY).await);
     for other in ["g0", "r0", "r1"] {
         assert_eq!(answered_at(&asker, "lake", other).await, none, "at {other}");
