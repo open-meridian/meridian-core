@@ -407,3 +407,68 @@ fn a_reads_count_is_what_its_months_lock() {
     first.join().unwrap();
     assert_eq!(locked as u64, A_READ);
 }
+
+/// The months' tables of `dataset`'s own ranges, or of any other's, the
+/// member's session in a transaction holds a lock on.
+fn months_locked(lake: &Lake, dataset: &str, its: bool) -> i64 {
+    lake.raw()
+        .query_one(
+            "SELECT count(DISTINCT c.oid) FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+               JOIN pg_class c ON c.oid = l.relation
+               JOIN pg_inherits m ON m.inhrelid = c.oid
+               JOIN pg_inherits r ON r.inhrelid = m.inhparent
+                AND r.inhparent = 'lake_row'::regclass
+              WHERE a.application_name = 'lake_room' AND a.datname = current_database()
+                AND l.granted
+                AND $2 = (m.inhparent = to_regclass('lake_row_' ||
+                          left(encode(sha256(convert_to($1, 'UTF8')), 'hex'), 16)))",
+            &[&dataset, &its],
+        )
+        .unwrap()
+        .get(0)
+}
+
+/// The rows after a watermark lock the months of their datasets alone, and
+/// are counted at them, whichever way they are chosen: in force, as published by a time, and every version of an outcome.
+#[test]
+fn rows_after_a_watermark_lock_the_months_of_their_datasets_alone() {
+    let lake = Lake::of(4);
+    let (trades, outcomes) = (&lake.datasets[0], &lake.datasets[1]);
+    let store = lake.member(2).with_lock_budget(100 * A_READ);
+    let again = vec![trade(trades, "m1", "INS-1", FROM_NS + 1)];
+    store.record(trades, again, 2).unwrap();
+    for stage in [1, 2] {
+        let said = vec![outcome(outcomes, "INS-1", stage, 100)];
+        store.record(outcomes, said, 2 + stage as i64).unwrap();
+    }
+    let after = |dataset: &str, data_type: DataType, published: i64| {
+        let mut query = latest_query(dataset, "INS-1", false);
+        query.data_type = data_type;
+        query.when = When::After([(dataset.to_string(), 0)].into());
+        query.published_as_of_ns = published;
+        query
+    };
+    let (row, twice) = (["m0", "m1"], ["KXFED-26OCT"; 2]);
+    for (query, keys) in [
+        (after(trades, DataType::Trade, 0), row),
+        (after(trades, DataType::Trade, i64::MAX), row),
+        (after(outcomes, DataType::Outcome, 0), twice),
+    ] {
+        let (dataset, mut found) = (&query.datasets[0], Vec::new());
+        store
+            .read_each(&query, &mut |row| {
+                found.push(row.meta().row_key.clone());
+                // The last one read as published by a time is answered once
+                // its transaction ended.
+                if found.len() == 1 {
+                    let its = months_locked(&lake, dataset, true);
+                    assert!(its >= MONTHS as i64, "{its}");
+                    assert_eq!(months_locked(&lake, dataset, false), 0, "another's");
+                    assert_eq!(store.locks_in_flight().1, 14 * its as u64);
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(found, keys);
+    }
+}

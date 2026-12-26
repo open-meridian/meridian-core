@@ -257,9 +257,23 @@ impl PostgresStore {
         Ok((place, self.conn_by(end)?))
     }
 
+    /// Every partition of `datasets` kept in this database, for a read to
+    /// name in its transaction, their months held to its `place`: whichever
+    /// database answers for each.
+    pub(super) fn kept_partitions(
+        &self,
+        client: &mut impl GenericClient,
+        datasets: &[String],
+        place: &mut Place,
+    ) -> Result<Vec<String>> {
+        let found = ranges_and_months(client, datasets)?;
+        self.read_holds(place, datasets, &found)?;
+        Ok(super::with_their_own(datasets, found.into_keys()))
+    }
+
     /// `found`, the ranges a read is about to name in its transaction, held
     /// to `place`.
-    pub(super) fn read_holds(
+    fn read_holds(
         &self,
         place: &mut Place,
         datasets: &[String],

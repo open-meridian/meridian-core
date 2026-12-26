@@ -4513,7 +4513,6 @@ impl Store for PostgresStore {
         each: &mut dyn FnMut(Observation) -> Result<()>,
     ) -> Result<()> {
         let (mut place, mut conn) = match &query.when {
-            When::After(_) => self.conn_to_read_every_month()?,
             // Its window names its months, and they are few.
             When::Range { from_ns, until_ns }
                 if *until_ns != 0 && until_ns.saturating_sub(*from_ns) <= room::FEW_MONTHS_NS =>
@@ -4536,7 +4535,7 @@ impl Store for PostgresStore {
             // A range named reads on into every range split from it since,
             // each numbering past the sequence named (step 3d; section 6.1),
             // where the watermark does not name that range itself.
-            let every = self.served_partitions(&mut tx, &query.datasets, None)?;
+            let every = self.served_partitions(&mut tx, &query.datasets, &mut place)?;
             let mut asked: BTreeMap<String, i64> = BTreeMap::new();
             for (named, sequence) in watermark {
                 if query
@@ -4578,20 +4577,24 @@ impl Store for PostgresStore {
             // chosen by the database, by the order versions take force in
             // (ruling 1006 (b): published time, then version), as
             // `memory::as_of` chose it; every version where the read asks
-            // for every one, by the time each was recorded.
+            // for every one, by the time each was recorded. The partitions
+            // are named beside the join too: by the join alone every month
+            // the lake keeps was locked ([`crate::leaves`]).
             let chosen = if query.published_as_of_ns != 0 {
                 "SELECT body FROM lake_row
                    JOIN unnest($1::text[], $2::bigint[], $6::text[]) AS asked(partition, after, dataset)
                      ON lake_row.dataset = asked.dataset AND lake_row.sequence > asked.after
                     AND coalesce(lake_row.partition, lake_row.dataset) = asked.partition
-                  WHERE subjects && $3 AND data_type = $4 AND recorded_at_ns <= $5
+                  WHERE (lake_row.partition = ANY($1) OR lake_row.partition IS NULL)
+                    AND subjects && $3 AND data_type = $4 AND recorded_at_ns <= $5
                   ORDER BY lake_row.dataset, row_key, version"
             } else if crate::store::every_version(query) {
                 "SELECT body FROM lake_row
                    JOIN unnest($1::text[], $2::bigint[], $6::text[]) AS asked(partition, after, dataset)
                      ON lake_row.dataset = asked.dataset AND lake_row.sequence > asked.after
                     AND coalesce(lake_row.partition, lake_row.dataset) = asked.partition
-                  WHERE subjects && $3 AND data_type = $4 AND recorded_at_ns <= $5
+                  WHERE (lake_row.partition = ANY($1) OR lake_row.partition IS NULL)
+                    AND subjects && $3 AND data_type = $4 AND recorded_at_ns <= $5
                   ORDER BY lake_row.dataset, sequence"
             } else {
                 "SELECT body FROM (
@@ -4601,7 +4604,8 @@ impl Store for PostgresStore {
                        JOIN unnest($1::text[], $2::bigint[], $6::text[]) AS asked(partition, after, dataset)
                          ON lake_row.dataset = asked.dataset AND lake_row.sequence > asked.after
                         AND coalesce(lake_row.partition, lake_row.dataset) = asked.partition
-                      WHERE subjects && $3 AND data_type = $4 AND recorded_at_ns <= $5
+                      WHERE (lake_row.partition = ANY($1) OR lake_row.partition IS NULL)
+                        AND subjects && $3 AND data_type = $4 AND recorded_at_ns <= $5
                       ORDER BY lake_row.dataset, row_key,
                                COALESCE(published_at_ns, 0) DESC, version DESC
                  ) AS in_force
@@ -4657,7 +4661,7 @@ impl Store for PostgresStore {
         }
         let kinds: Vec<i16> = query.kinds.iter().map(|k| *k as i16).collect();
         // Every range of the datasets: the read reads their tables alone.
-        let partitions = self.served_partitions(&mut tx, &query.datasets, Some(&mut place))?;
+        let partitions = self.served_partitions(&mut tx, &query.datasets, &mut place)?;
         let cut_off = if query.as_of_ns == 0 {
             i64::MAX
         } else {
@@ -4862,7 +4866,7 @@ impl Store for PostgresStore {
         // Its heads from this snapshot, where its thread asked (stage C).
         note_snapshot(&mut tx, datasets)?;
         let cut_off = if as_of_ns == 0 { i64::MAX } else { as_of_ns };
-        let partitions = self.served_partitions(&mut tx, datasets, Some(&mut place))?;
+        let partitions = self.served_partitions(&mut tx, datasets, &mut place)?;
         let rows = tx
             .query(LISTING, &[&datasets, &subjects, &cut_off, &partitions])
             .map_err(unavailable)?;
@@ -5434,7 +5438,7 @@ impl Store for PostgresStore {
     fn dated_range(&self, dataset: &str) -> Result<Option<(String, String)>> {
         let datasets = [dataset.to_string()];
         let (mut place, mut conn) = self.conn_to_read(&datasets)?;
-        let partitions = self.served_partitions(&mut *conn, &datasets, Some(&mut place))?;
+        let partitions = self.served_partitions(&mut *conn, &datasets, &mut place)?;
         let row = conn
             .query_one(
                 "SELECT min(business_date)::text, max(business_date)::text FROM lake_row
@@ -5469,7 +5473,7 @@ impl Store for PostgresStore {
                 .start()
                 .map_err(unavailable)?;
             let code = data_type.code();
-            let partitions = self.served_partitions(&mut tx, &datasets, Some(&mut place))?;
+            let partitions = self.served_partitions(&mut tx, &datasets, &mut place)?;
             let portal = tx
                 .bind(
                     "SELECT body FROM lake_row
@@ -5503,7 +5507,7 @@ impl Store for PostgresStore {
         // One snapshot, as every other read of a dataset's rows has: what
         // it answers is chosen from the rows it reads beside them.
         let mut tx = read_only(&mut conn)?;
-        let partitions = self.served_partitions(&mut tx, &datasets, Some(&mut place))?;
+        let partitions = self.served_partitions(&mut tx, &datasets, &mut place)?;
         let rows = tx
             .query(
                 "SELECT body FROM lake_row
@@ -5541,7 +5545,7 @@ impl Store for PostgresStore {
         let datasets = [dataset.to_string()];
         let (mut place, mut conn) = self.conn_to_read(&datasets)?;
         transaction::read(&mut conn, unavailable, |tx| {
-            let partitions = self.served_partitions(&mut **tx, &datasets, Some(&mut place))?;
+            let partitions = self.served_partitions(&mut **tx, &datasets, &mut place)?;
             let portal = tx
                 .bind(
                     "SELECT body FROM (
@@ -5583,7 +5587,7 @@ impl Store for PostgresStore {
         let datasets = [dataset.to_string()];
         let (mut place, mut conn) = self.conn_to_read(&datasets)?;
         let mut tx = read_only(&mut conn)?;
-        let partitions = self.served_partitions(&mut tx, &datasets, Some(&mut place))?;
+        let partitions = self.served_partitions(&mut tx, &datasets, &mut place)?;
         let rows = tx
             .query(
                 "SELECT body FROM lake_row
@@ -5621,7 +5625,7 @@ impl Store for PostgresStore {
             .map_err(unavailable)?;
         // By the key, from where the last chunk ended: each chunk an index
         // range, never the dataset sorted again.
-        let partitions = self.served_partitions(&mut tx, &datasets, Some(&mut place))?;
+        let partitions = self.served_partitions(&mut tx, &datasets, &mut place)?;
         let mut rows = tx
             .query(
                 "SELECT data_type, body, sequence, row_key FROM lake_row
@@ -5820,7 +5824,7 @@ impl Store for PostgresStore {
         let datasets = [dataset.to_string()];
         let (mut place, mut conn) = self.conn_to_read(&datasets)?;
         let mut tx = read_only(&mut conn)?;
-        let partitions = self.served_partitions(&mut tx, &datasets, Some(&mut place))?;
+        let partitions = self.served_partitions(&mut tx, &datasets, &mut place)?;
         let rows = tx
             .query(
                 "SELECT data_type, body FROM lake_row
@@ -6971,19 +6975,15 @@ impl PostgresStore {
     /// -- its row's `writer_group`, else its dataset's -- writes this
     /// database. A range moved to another database is read there, and the
     /// ranges its lineage copied here are read where they stay. The months
-    /// they have are held to the read's `place`, where they name its locks.
+    /// they have are held to the read's `place`.
     fn served_partitions(
         &self,
         client: &mut impl GenericClient,
         datasets: &[String],
-        place: Option<&mut crate::gate::Place>,
+        place: &mut crate::gate::Place,
     ) -> Result<Vec<String>> {
         self.reaches_all_of(datasets)?;
-        let found = room::ranges_and_months(client, datasets)?;
-        if let Some(place) = place {
-            self.read_holds(place, datasets, &found)?;
-        }
-        let every = with_their_own(datasets, found.into_keys());
+        let every = self.kept_partitions(client, datasets, place)?;
         if self.databases <= 1 {
             return Ok(every);
         }

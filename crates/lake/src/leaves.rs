@@ -23,7 +23,7 @@
 //! figure is given, and classed by reading the statement where none is.
 //! "Statements" counts each naming of `lake_row` in the file's SQL: 59 in
 //! `postgres.rs` and 6 in `postgres/moves.rs`, of which 6 are bounded, 1 is
-//! latest, 34 are a range's gap and 24 the lake's.
+//! latest, 37 are a range's gap and 21 the lake's.
 //!
 //! The classes: **bounded** (its months named, or few by rule), **latest**
 //! (served by `lake_latest` or the catalogue; no month, or the months it
@@ -54,7 +54,7 @@
 //! | the latest read (`LATEST`, `LATEST_BY_PUBLISHED`, `LATEST_NOW`) | 7 | KNOWN GAP, range | a row naming the subject after its first is found in the rows alone: `lake_latest` keeps no later subject |
 //! | a series listing (`LISTING`) | 2 | KNOWN GAP, range | |
 //! | whether a counted row is superseded, before `lake_latest` holds every key (`SUPERSEDED`) | 1 | KNOWN GAP, lake | within the counts below |
-//! | rows after a watermark (`read_each`, `When::After`) | 3 | KNOWN GAP, lake | its ranges are named by a join; it cuts at a sequence |
+//! | rows after a watermark (`read_each`, `When::After`) | 3 | KNOWN GAP, range | it cuts at a sequence |
 //! | rows at their places (`rows_at`) | 1 | KNOWN GAP, lake | names no range |
 //! | `counts` | 2 | KNOWN GAP, lake | no timer reads it now |
 //! | `unconverted_counts`, `closed_day_counts` | 4 | KNOWN GAP, lake | the datasets' listing; the catalogue keeps no such figure |
