@@ -1,5 +1,6 @@
-//! What a partition's source answers, let go and not switched, by whose seat
-//! it is (M5 5.3).
+//! What a writer group's members answer around a change of its seat: a
+//! partition's source, let go and not switched, by whose seat it is, and the
+//! next writer, asked by the token before its own (M5 5.3).
 
 use super::*;
 
@@ -60,4 +61,41 @@ async fn a_seated_source_of_a_partition_let_go_holds_the_command() {
     let (refused, stepped_down) = asked_at_a_let_go_home("ACC-2B-SEATED", false).await;
     hold_ended(&refused);
     assert!(!stepped_down, "its seat is its own");
+}
+
+/// A command addressed to group 1 by a map that still holds the token of its
+/// previous writer is served by the group's next writer, whose take and raise
+/// gave it a higher one, never refused as "not the owner" (M5 5.3: at or
+/// above the routed token), and recorded once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_command_routed_by_the_previous_writers_token_is_served_by_the_next_writer() {
+    let h = blocking(two_databases);
+    let partition = partition_of(1, 0);
+    let account = accounts_in("ACC-2B-NEXT", &partition, 1, &h.one.0, h.one.1.as_ref())
+        .await
+        .remove(0);
+    blocking(|| {
+        let previous = token_of(&h, &partition);
+        let next = moved_in::next_member(&h, 1);
+        let taken = moved_in::token_in(&next.takes().expect("group 1's seat taken"), &partition);
+        assert!(
+            Token::new(taken.generation, taken.epoch) > previous,
+            "{taken:?} {previous:?}"
+        );
+        assert_eq!(
+            heads_of(&h.urls, &partition)[1].epoch,
+            taken.epoch,
+            "its head raised by the take"
+        );
+        let entries = || {
+            Store::journal(next.spread.as_ref(), &account)
+                .unwrap()
+                .len()
+        };
+        let before = entries();
+        asked_of(&next.spread, "g1", (&partition, &account), previous)
+            .expect("served by the next writer, whose token is above the routed one");
+        assert_eq!(entries(), before + 1, "recorded once");
+    });
+    blocking(move || drop(h));
 }
