@@ -883,9 +883,13 @@ impl HotStore {
     }
 
     /// Everything held of a dataset dropped: a reader's partition whose
-    /// changes it did not follow.
-    pub fn forget_dataset(&self, dataset: &str) {
-        self.evict_dataset(crate::range::dataset_of(dataset));
+    /// changes it did not follow. Everything held, where that is `control`,
+    /// whose changes can change any dataset's rows ([`Self::follow`]).
+    pub fn forget_dataset(&self, partition: &str) {
+        if partition == meridian_changes::CONTROL {
+            return self.evict_all();
+        }
+        self.evict_dataset(crate::range::dataset_of(partition));
     }
 
     fn evict_all(&self) {

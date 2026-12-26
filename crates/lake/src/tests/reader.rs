@@ -114,6 +114,22 @@ fn a_readers_hot_layer_is_kept_current_by_the_writers_change_log() {
     assert!(again.contains(&decimal("101")), "{again:?}");
 }
 
+/// A closed day's amendment and an assessment are `control`'s, and change any
+/// dataset's rows: a reader that did not follow `control` holds none.
+#[test]
+fn a_reader_whose_control_was_not_followed_holds_no_datasets_rows() {
+    let primary: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    primary
+        .record(LIVE, vec![quote_at("q1", NOW, "100")], NOW)
+        .unwrap();
+    let hot = HotStore::new(Arc::clone(&primary), Bounds::DEFAULT);
+    hot.read(&latest_query(0)).unwrap();
+    hot.load_wanted();
+    assert_eq!(hot.held().0 .0, 1, "the quote's latest is held");
+    hot.forget_dataset(meridian_changes::CONTROL);
+    assert_eq!(hot.held().0 .0, 0);
+}
+
 #[test]
 fn a_reader_writes_nothing() {
     let primary: Arc<dyn Store> = Arc::new(MemoryStore::new());
