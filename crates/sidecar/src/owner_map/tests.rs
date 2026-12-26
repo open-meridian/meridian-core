@@ -12,6 +12,8 @@ use super::*;
 use crate::configuration::PLUGIN_CONFIGURATION_CHANGED;
 use crate::service::Identity;
 
+mod scope;
+
 /// A sidecar of `roles` on a bus whose conductor answers the map at position
 /// 5, and the position each request named.
 fn asked_by(roles: &[&str]) -> (Arc<Bus>, Arc<Sidecar>, Arc<Mutex<Vec<u64>>>) {
