@@ -1,6 +1,9 @@
 //! What a partition's source answers once the record has switched it, the
 //! switch's answer lost and its read-back failed (M2 2.3; M5 5.3).
 
+#[path = "opened_when_asked.rs"]
+mod opened_when_asked;
+
 use super::*;
 
 /// From here the record makes each switch asked and answers no row, and no

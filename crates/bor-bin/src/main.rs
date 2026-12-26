@@ -419,19 +419,9 @@ fn run() -> Result<(), String> {
             meridian_member::look_every_few_seconds(move || {
                 reads.iter().try_for_each(|store| store.look_out_of_reach())
             });
-            let reading = every_database.clone();
-            meridian_member::background(async move {
-                loop {
-                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                    let stores = reading.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        if let Err(failed) = PostgresStore::read_owners_from(&stores) {
-                            tracing::debug!(%failed, "the writer groups were not read again");
-                        }
-                    })
-                    .await;
-                }
-            });
+            meridian_member::background(meridian_bor::partition_moves::follow_owners(
+                every_database.clone(),
+            ));
             // INTERIM(v32): a reader starts by the heads of every book database, so while one is silent no reader started again comes up, and the reads of the others' accounts have the readers left and the writers alone; one running goes on, until PR 1c starts it on the databases that answer
             let start = tokio::task::block_in_place(|| meridian_bor::Store::heads(record.as_ref()))
                 .map_err(|failed| format!("the book's heads could not be read: {failed}"))?;

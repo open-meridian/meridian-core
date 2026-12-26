@@ -31,6 +31,17 @@ pub fn hold() -> Duration {
     })
 }
 
+/// How often a writer group's follower looks at what the record gives it,
+/// for requests that wait `hold`: a third of it, so at least two looks are
+/// made within it, whenever it begins. A deployment that holds nothing
+/// looks as often as at the default.
+pub fn follow_every(hold: Duration) -> Duration {
+    match hold.is_zero() {
+        true => Duration::from_secs(HOLD_SECONDS) / 3,
+        false => hold / 3,
+    }
+}
+
 /// How long before its caller stops waiting a held write is answered: its
 /// refusal has to reach the caller, which otherwise hears nothing.
 pub const ANSWERED_BEFORE: Duration = Duration::from_millis(500);
@@ -220,4 +231,23 @@ pub const OPENED_NOT_YET: &str = "its move let it go and has not opened it yet";
 /// ([`OPENED_NOT_YET`]): the one not-served refusal an act waits on.
 pub fn is_opened_not_yet(detail: &str) -> bool {
     detail.contains(OPENED_NOT_YET)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whatever the hold and whenever it begins, two of a follower's looks
+    /// begin and one more third of it is left for their work.
+    #[test]
+    fn a_follower_looks_twice_within_the_hold() {
+        for hold in [1, HOLD_SECONDS, 30].map(Duration::from_secs) {
+            let every = follow_every(hold);
+            assert!(!every.is_zero() && every * 2 < hold, "{hold:?}: {every:?}");
+        }
+        assert!(
+            !follow_every(Duration::ZERO).is_zero(),
+            "never without a pause"
+        );
+    }
 }

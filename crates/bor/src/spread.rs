@@ -815,6 +815,7 @@ impl Store for Spread {
         // Its partition moved since this member last read the writer
         // groups: by its heads, not the view, for this read alone.
         let partition = self.placed_or_first(account_id)?;
+        self.opens_asked(&partition);
         let routed = self.follow_owner(&partition)? as usize;
         let mut written = self.written(&shares::Found::new());
         for (d, partitions) in written.iter_mut().enumerate() {

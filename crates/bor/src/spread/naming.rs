@@ -64,6 +64,33 @@ impl Spread {
         )
     }
 
+    /// `partition` opened first where the record names it this writer's and
+    /// it is not open yet, for a read as for a write
+    /// ([`PostgresStore::opens_first`]). A read addressed to this writer that
+    /// its view does not name the owner of reads the record's row first. One
+    /// not opened, or the record silent, is read as before.
+    pub(super) fn opens_asked(&self, partition: &str) {
+        if self.replicas || !self.own().looks_up_in_record() {
+            return;
+        }
+        if !self.groups.owns(partition) {
+            if meridian_bus::routing::asked::now().is_none() {
+                return;
+            }
+            let Ok(Some(row)) = self.own().row_in_record(partition) else {
+                return;
+            };
+            for store in &self.stores {
+                store.sees_row(partition, &row);
+            }
+        }
+        if self.groups.owns(partition) {
+            if let Err(failed) = self.database(self.of(partition)).opens_first(partition) {
+                tracing::debug!(partition, %failed, "a partition read is not opened yet");
+            }
+        }
+    }
+
     /// [`Self::read_held`], as the record and the databases stand now: held
     /// ([`StoreError::Held`]) where the account's move is not opened yet.
     fn read_where_placed<T>(
@@ -80,6 +107,7 @@ impl Spread {
             meridian_changes::held::note(0);
             return Ok(answer);
         }
+        self.opens_asked(&partition);
         let mut found = Found::new();
         let (mut crossed_before, mut followed, mut named) = (false, false, false);
         let mut last = None;

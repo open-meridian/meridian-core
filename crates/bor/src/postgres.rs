@@ -49,6 +49,7 @@ use crate::store::{
 mod conservation;
 mod heads;
 mod look;
+mod opens_first;
 mod owning;
 mod placing;
 pub(crate) use placing::ACCOUNTS_LET_GO;
@@ -131,6 +132,8 @@ pub struct PostgresStore {
     /// Each partition's lane: the commands waiting for its transaction in
     /// flight (step 3d, group commit).
     lanes: Mutex<HashMap<String, Arc<Lane>>>,
+    /// Each partition as its head was last found open here.
+    found_open: opens_first::FoundOpen,
     /// The partition each account was last found in.
     placed: Mutex<HashMap<String, String>>,
     /// The partition the record named for an account where this member's
@@ -232,6 +235,7 @@ impl PostgresStore {
             fence: meridian_changes::Fence::new(),
             watch,
             lanes: Mutex::default(),
+            found_open: Default::default(),
             placed: Mutex::default(),
             record_named: Mutex::default(),
             committed: Mutex::default(),
@@ -3324,6 +3328,7 @@ impl PostgresStore {
                 }
             }
             self.routed_here(&partition)?;
+            self.opens_first(&partition)?;
             let lane = self.lane(&partition);
             let acted =
                 crate::group_commit::act(&lane, command.clone(), decide, |batch, decider| {

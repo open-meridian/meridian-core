@@ -60,7 +60,7 @@ mod opens;
 mod owed;
 mod serving;
 mod strays;
-pub use opens::{opens_handed_on, serve_opens};
+pub use opens::{follow_owners, opens_handed_on, serve_opens};
 pub use serving::{journal, rebalance, serve, sweep_one_group};
 
 /// How the mover opens a session on the ownership record.
