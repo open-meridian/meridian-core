@@ -9,8 +9,8 @@
 //! was recorded; else the refusal of the account named first answers it. The
 //! same key sent again completes either: a part recorded before is found by it
 //! and answered as it was, so a refusal keeps its retry-after. A call with an
-//! empty key is not found again, so where another part of it was recorded the
-//! refusal carries no retry-after.
+//! empty key, which the book takes, is not found again: where another part of
+//! it was recorded the refusal says so, and names no reason and no retry-after.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -174,10 +174,11 @@ async fn each(
             }
         }
     }
-    if let Some((_, _, answer)) = ended.into_iter().min_by_key(|(how, n, _)| (*how, *n)) {
-        return Err(match answered.is_empty() || found_again {
-            true => answer,
-            false => recorded_in_part(answer),
+    if let Some((how, _, answer)) = ended.into_iter().min_by_key(|(how, n, _)| (*how, *n)) {
+        let in_part = !answered.is_empty() && !found_again;
+        return Err(match how {
+            Ended::Failed | Ended::Refused if in_part => recorded_in_part(answer),
+            _ => answer,
         });
     }
     answered.sort_by_key(|(position, _)| *position);

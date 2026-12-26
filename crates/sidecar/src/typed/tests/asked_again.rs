@@ -4,7 +4,8 @@
 //! words, and one that may stand for something recorded carries none.
 
 use meridian_bus::routing::{self, asked};
-use meridian_bus::{refusal_status_retrying, refusal_with_status, RefusalStatus};
+use meridian_bus::{refusal_retrying, refusal_status_retrying, refusal_with_status, RefusalStatus};
+use meridian_pb::v1::RefusalReason;
 use tonic::{Code, Status};
 
 use super::each_account::{owned, propose, propose_keyed, recorded, retry_after, scope, served};
@@ -73,8 +74,25 @@ async fn a_request_that_may_have_been_recorded_carries_no_retry_after() {
 /// A call asked as a request for each account, with no idempotency key, one's
 /// part recorded and the other's held out: sent again, the part recorded would
 /// be recorded twice, so it is not marked. With no part recorded it is.
+///
+/// Refused for load, its reason alone has an SDK send it again (the Python
+/// SDK's `load_wait`), so it names none.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_call_recorded_in_part_carries_no_retry_after() {
+    for reason in [RefusalReason::Overloaded, RefusalReason::RateLimited] {
+        let (sidecar, book) = served(&scope(&["A", "B"]), FIVE_S).await;
+        let full = Ends::Refused(refusal_retrying(reason as i32, 2, "the book is full"));
+        book.lock().unwrap().ends.insert("A".into(), full);
+        let said = propose_keyed(&sidecar, &CALL, "").await.unwrap_err();
+        assert_eq!(recorded(&book), owned(&[("B", "i-0"), ("B", "i-2")]));
+        assert_eq!(said.code(), Code::ResourceExhausted);
+        let named = super::reason(&said);
+        assert_eq!(named, Some(RefusalReason::Unspecified), "{said}");
+        assert_eq!(retry_after(&said), 0);
+        let words = "the book is full; another part of this call was recorded";
+        assert!(said.message().starts_with(words), "{said}");
+    }
+
     let (sidecar, book) = served(&scope(&["A", "B"]), FIVE_S).await;
     let held_out = || Ends::Refused(routing::held_out(PROPOSE, "g1"));
     book.lock().unwrap().ends.insert("A".into(), held_out());
