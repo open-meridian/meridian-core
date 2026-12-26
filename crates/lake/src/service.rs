@@ -2344,17 +2344,18 @@ impl Lake {
         envelope: &Envelope,
     ) -> Result<RecordObservationsReply, String> {
         let keys = row_keys(&rows);
+        // Addressed to this member's owner value (M5 5.3): written here
+        // whole, never split between the groups nor handed on.
+        let addressed = meridian_bus::routing::asked::now().is_some();
+        let first = addressed.then(|| as_routed::first_rows(&rows));
         let mut pending = self.prepared(field, rows, envelope)?;
         let now = self.clock.now_ns();
         let shard = shard_of(envelope);
         let mut said = Said::default();
-        // Addressed to this member's owner value (M5 5.3): written here
-        // whole, never split between the groups nor handed on.
-        let addressed = meridian_bus::routing::asked::now().is_some();
-        if addressed {
-            let whole = std::mem::take(&mut pending);
-            self.record_as_routed(whole, want_id, shard.as_ref(), now, &mut said)
-                .map_err(|failed| refusal_of(failed, field, &keys))?;
+        if let Some(first) = first {
+            let (whole, keys) = (std::mem::take(&mut pending), &keys[..]);
+            let sent = as_routed::AsSent { field, keys, first };
+            self.record_as_routed(whole, want_id, shard.as_ref(), now, &mut said, &sent)?;
         }
         // A range a move is switching holds its rows -- its siblings'
         // commit -- until the switch ends, at most `moves.holdSeconds`;

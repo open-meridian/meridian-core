@@ -122,7 +122,8 @@ impl Backend for GroupsBroker {
     }
 }
 
-/// coinbase-1's daily and hourly datasets, reporting-1 entitled to both.
+/// coinbase-1's daily, hourly and weekly datasets, reporting-1 entitled to
+/// the first two.
 fn two_datasets() -> EntitlementsChangedEvent {
     let mut configured = configuration(true, &[]);
     configured.datasets[1] = DatasetRef {
@@ -133,6 +134,11 @@ fn two_datasets() -> EntitlementsChangedEvent {
         ..Default::default()
     };
     configured.entitlements[1].dataset = "coinbase-1:hourly".into();
+    configured.datasets.push(DatasetRef {
+        dataset: "coinbase-1:weekly".into(),
+        declaration: Some(declaration("weekly", 0)),
+        ..configured.datasets[1].clone()
+    });
     configured
 }
 

@@ -247,3 +247,79 @@ async fn a_routed_write_held_past_its_hold_is_unavailable_and_one_for_load_overl
         "{routed}"
     );
 }
+
+/// Three datasets' rows, `coinbase-1:hourly`'s second.
+fn of_three_datasets() -> Vec<meridian_domain::v1::Price> {
+    ["daily", "hourly", "weekly"]
+        .map(|series| price(&format!("coinbase-1:{series}"), "k", "7"))
+        .to_vec()
+}
+
+/// A write whose rows of `coinbase-1:hourly` alone were not taken: refused
+/// naming them, the others kept, and nothing in the answer an asker would
+/// send the whole write again by.
+fn asks_again_for_hourly_alone(g: &Groups2, refused: &str) {
+    let (status, fields, words) = meridian_bus::read_refusal_status(refused).expect("a status");
+    assert_eq!(status, meridian_bus::RefusalStatus::Unavailable);
+    assert_eq!(fields, ["prices[1].meta.source.dataset"], "{refused}");
+    assert!(words.contains("dataset coinbase-1:hourly"), "{words}");
+    assert!(words.contains("2 other rows are recorded"), "{words}");
+    assert_eq!(meridian_bus::refusal_retry_after(refused), None);
+    assert!(!meridian_bus::routing::is_ownership_refusal(refused));
+    let heads = g.store.heads().unwrap();
+    assert!(heads.contains_key("coinbase-1:daily"));
+    assert!(!heads.contains_key("coinbase-1:hourly"));
+    assert!(heads.contains_key("coinbase-1:weekly"));
+}
+
+/// N4: a routed write of several datasets, one's hold ended: that one's rows
+/// alone are to be asked for again, and the same write again finds the
+/// others unchanged.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_routed_write_one_of_whose_datasets_is_held_out_asks_again_for_its_rows_alone() {
+    let g = two_groups();
+    g.store.answer_as_routed(|_, _| Ok(()));
+    g.store
+        .hold_for("coinbase-1:hourly", Duration::from_secs(60));
+    let refused = addressed(&g, 0, of_three_datasets(), "").await.unwrap_err();
+    asks_again_for_hourly_alone(&g, &refused);
+
+    g.store.hold_for("coinbase-1:hourly", Duration::ZERO);
+    let reply = addressed(&g, 0, of_three_datasets(), "").await.unwrap();
+    assert_eq!((reply.recorded, reply.unchanged), (1, 2));
+}
+
+/// One's range gone to the other group once another was recorded: never
+/// "not the owner", by which the asker sends the whole write there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_routed_write_recorded_in_part_is_never_not_the_owner() {
+    let g = two_groups();
+    g.store.answer_as_routed(|range, tried| {
+        match tried.is_some() && range.starts_with("coinbase-1:hourly") {
+            false => Ok(()),
+            true => Err(crate::store::StoreError::NotOwned {
+                partition: range.to_string(),
+                group: 1,
+            }),
+        }
+    });
+    g.store
+        .hold_for("coinbase-1:hourly", Duration::from_secs(60));
+    let refused = addressed(&g, 0, of_three_datasets(), "").await.unwrap_err();
+    asks_again_for_hourly_alone(&g, &refused);
+}
+
+/// With nothing recorded before it, the hold that ended refuses the write
+/// whole, marked to be sent again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_routed_write_held_out_before_any_row_is_recorded_is_marked_to_be_asked_again() {
+    let g = two_groups();
+    g.store.answer_as_routed(|_, _| Ok(()));
+    g.store
+        .hold_for("coinbase-1:daily", Duration::from_secs(60));
+    let refused = addressed(&g, 0, of_three_datasets(), "").await.unwrap_err();
+    assert_eq!(meridian_bus::refusal_retry_after(&refused), Some(1));
+    let (_, fields, _) = meridian_bus::read_refusal_status(&refused).unwrap();
+    assert!(fields.is_empty(), "{refused}");
+    assert_eq!(g.store.heads().unwrap().get("coinbase-1:weekly"), None);
+}

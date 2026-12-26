@@ -8,13 +8,61 @@ use meridian_bus::routing::{self, asked};
 use super::*;
 use crate::store::{Result as StoreResult, ShardStamp, StoreError};
 
+/// A write's rows as its request names them, for its refusals.
+pub(super) struct AsSent<'a> {
+    /// The request's field holding them, and each row's key, in order.
+    pub(super) field: &'a str,
+    pub(super) keys: &'a [(i16, String)],
+    /// The place of each dataset's first row.
+    pub(super) first: BTreeMap<String, usize>,
+}
+
+/// The place of each dataset's first row in `rows`.
+pub(super) fn first_rows(rows: &[Observation]) -> BTreeMap<String, usize> {
+    let mut first = BTreeMap::new();
+    for (at, row) in rows.iter().enumerate() {
+        if let Some(source) = &row.meta().source {
+            first.entry(source.dataset.clone()).or_insert(at);
+        }
+    }
+    first
+}
+
+/// What a write is answered with that recorded its other datasets' rows and
+/// not all of those `left`: UNAVAILABLE, naming each dataset left where its
+/// first row names it, so those rows alone are sent again. With no
+/// retry-after, which says that nothing was recorded, and never "not the
+/// owner", by which its asker would send the whole write elsewhere.
+fn left_to_ask(left: &[(String, StoreError)], said: &Said, sent: &AsSent) -> String {
+    let named: Vec<String> = left
+        .iter()
+        .filter_map(|(dataset, _)| sent.first.get(dataset))
+        .map(|at| format!("{}[{at}].meta.source.dataset", sent.field))
+        .collect();
+    let why: Vec<String> = left
+        .iter()
+        .map(|(dataset, failed)| format!("dataset {dataset}: {failed}"))
+        .collect();
+    let recorded = said.reply.recorded + said.reply.restated + said.reply.unchanged;
+    meridian_bus::refusal_with_status(
+        meridian_bus::RefusalStatus::Unavailable,
+        &named,
+        format!(
+            "{}. Ask again for these datasets' rows alone: the write's {recorded} other rows are \
+             recorded",
+            why.join("; ")
+        ),
+    )
+}
+
 impl Lake {
     /// Record a checked batch addressed to this member's owner value into
     /// `said`: every row's range is this member's before any is written, or
-    /// the whole write is refused. A range that leaves while the write is
-    /// made is refused naming where it went; what was written before it
-    /// stands, and is found unchanged by its key when the write is sent
-    /// again.
+    /// the whole write is refused. A range that leaves, or is held past the
+    /// write's hold, while the write is made: with nothing recorded yet the
+    /// whole write is refused as that says, naming where it went; else the
+    /// other datasets are written still, and the refusal names those left
+    /// ([`left_to_ask`]).
     // INTERIM(v32): a write naming a want, addressed to another group than 0, records its rows and leaves the want open, since wants are group 0's; until the spec says who settles it
     pub(super) fn record_as_routed(
         &self,
@@ -23,20 +71,33 @@ impl Lake {
         shard: Option<&ShardStamp>,
         now: i64,
         said: &mut Said,
-    ) -> StoreResult<()> {
+        sent: &AsSent,
+    ) -> Result<(), String> {
+        let refused = |failed| refusal_of(failed, sent.field, sent.keys);
         let hold = Hold::begun();
         for (dataset, rows) in &by_dataset {
-            self.first_look(&hold, &self.ranges(dataset, rows)?)?;
+            let ranges = self.ranges(dataset, rows).map_err(refused)?;
+            self.first_look(&hold, &ranges).map_err(refused)?;
         }
+        let mut left: Vec<(String, StoreError)> = Vec::new();
         for (dataset, rows) in by_dataset {
             let done = self.held_as_routed(
                 &hold,
                 || self.ranges(&dataset, &rows),
                 || self.write_one(&dataset, rows.clone(), want_id, shard, now),
-            )?;
-            self.published(&dataset, &done, said);
+            );
+            match done {
+                Ok(done) => self.published(&dataset, &done, said),
+                Err(failed) if !said.datasets.is_empty() && failed.asks_again() => {
+                    left.push((dataset, failed))
+                }
+                Err(failed) => return Err(refused(failed)),
+            }
         }
-        Ok(())
+        match left.is_empty() {
+            true => Ok(()),
+            false => Err(left_to_ask(&left, said, sent)),
+        }
     }
 
     /// `act` on `range` alone, a split's: checked, and held, as a routed
