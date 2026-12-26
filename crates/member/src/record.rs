@@ -361,6 +361,23 @@ pub const ACCOUNTS_A_CALL: usize = 10_000;
 /// a migrate names one by one; the rest it counts.
 const DIFFERENCES_NAMED: usize = 100;
 
+/// What a stamp that `failed` is refused by: ended by a deadlock, in words
+/// that name its database and say what to do, for Postgres names no row; any
+/// other as it is. It is not tried again by itself
+/// ([`crate::seed_once_it_answers`]): the seed is run again by a person.
+fn stamp_refused(component: &str, database: u32, generation: u32, failed: &str) -> String {
+    if failed.ends_with(" [sqlstate 40P01]") {
+        return format!(
+            "the stamp of {component}'s database {database} was ended by a deadlock with \
+             another writer's transaction. Nothing was stamped. Run migrate again."
+        );
+    }
+    format!(
+        "{component}'s heads could not be stamped with the record's generation \
+         {generation}: {failed}"
+    )
+}
+
 /// Seed `component`'s seats in the record at `url` from `epochs`, each
 /// writer group's greatest head epoch its migrate found, at `writer_groups`
 /// (M2 2.5; `ownership_seed_seat`): what a store's `migrate` does last,
@@ -508,12 +525,8 @@ fn seed_store_once(
         },
     )?
     .generation;
-    let stamped = stamp(generation).map_err(|failed| {
-        format!(
-            "{component}'s heads could not be stamped with the record's generation \
-             {generation}: {failed}"
-        )
-    })?;
+    let stamped = stamp(generation)
+        .map_err(|failed| stamp_refused(component, found.database, generation, &failed))?;
     tracing::info!(
         component,
         database = found.database,

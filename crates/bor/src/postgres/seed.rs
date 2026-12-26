@@ -386,3 +386,19 @@ fn epochs_in(conn: &mut impl GenericClient, count: u32) -> Result<Vec<(u32, i64)
     }
     Ok(seeds)
 }
+
+/// What the stamp writes, locked before it writes any of it, in the raise's
+/// order: the control head, the group rows at generation 0, then every head
+/// at generation 0 by name. A takeover waits at the control head, holding
+/// nothing. An open of a move locks its group's epoch, then its head: a
+/// stamp that took the heads first would cross it.
+pub(super) fn lock_unstamped(tx: &mut transaction::Tx<'_>) -> Result<()> {
+    for locks in [
+        "SELECT 1 FROM book_partition_head WHERE partition = 'control' FOR UPDATE",
+        "SELECT 1 FROM book_writer_group WHERE generation = 0 ORDER BY writer_group FOR UPDATE",
+        "SELECT 1 FROM book_partition_head WHERE generation = 0 ORDER BY partition FOR UPDATE",
+    ] {
+        tx.execute(locks, &[]).map_err(unavailable)?;
+    }
+    Ok(())
+}
