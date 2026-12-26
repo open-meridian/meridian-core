@@ -332,7 +332,7 @@ async fn a_row_left_beside_a_copy_of_its_open_decides_no_act_and_is_given_by_no_
             h.zero
                 .1
                 .database(0)
-                .forget_moved_out(&account, &to)
+                .forget_moved_out(&account, &to, h.zero.1.database(1))
                 .unwrap(),
             0
         );

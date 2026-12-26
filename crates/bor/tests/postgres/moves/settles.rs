@@ -202,6 +202,56 @@ async fn a_settle_keeps_the_row_its_account_came_back_to_meanwhile() {
     blocking(move || drop(m));
 }
 
+/// The account moves back into the database it left, into `back`, and
+/// closes there again toward the partition it first went to, that open not
+/// made yet, while a settle of the first move waits: before it reads the
+/// row there, and as it is to let go. The row is the one the open copies,
+/// and is kept.
+async fn a_row_closed_with_again_is_kept(tag: &str, back: String) {
+    for point in ["book.account.settling", "book.account.left"] {
+        let m = Moving::begun(&format!("ACC-{tag}-{}", &point[13..])).await;
+        let (account, to) = (m.asked.account_id.clone(), m.asked.target_partition.clone());
+        let (h, there, back) = (Arc::clone(&m.h), to.clone(), back.clone());
+        let runtime = tokio::runtime::Handle::current();
+        let again = move |account: &str| -> Result<(), String> {
+            points::disarm(point, account);
+            let moved = |group, to| super::super::placing::moved_by_request(&h, group, account, to);
+            runtime.block_on(moved(1, &back))?;
+            let stop = Arc::new(|_: &str| -> Result<(), String> { Err("stopped here".into()) });
+            points::arm("book.account.switched", account, stop);
+            let stopped = runtime.block_on(moved(0, &there));
+            points::disarm("book.account.switched", account);
+            assert!(stopped.is_err(), "{stopped:?}");
+            Ok(())
+        };
+        points::arm(point, &account, Arc::new(again));
+        m.ask().await.expect("moved there and opened");
+        points::disarm(point, &account);
+        assert_eq!(m.rows(), [m.there(), None], "{point}: closed, not open yet");
+        let opened = || super::super::placing::swept_until_opened(&m.h, &account, &to);
+        assert!(blocking(opened), "{point}: opened by the sweep");
+        assert_eq!(m.rows()[1], m.there(), "{point}");
+        let (bus, _member) = member_of(&m.h, 1);
+        let wrote = write_once(&bus, &account, 1).await;
+        wrote.expect("written where it is open");
+        blocking(move || drop(m));
+    }
+}
+
+/// Back into the partition it left. Before, the row was deleted by the
+/// first close, and the account was never opened again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_settle_keeps_the_row_its_account_closed_with_again_meanwhile() {
+    a_row_closed_with_again_is_kept("CLOSED-AGAIN", partition_of(0, 1)).await;
+}
+
+/// Back into another partition of the database it left: its two closes
+/// there are two partitions', their sequences no order. Before, deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_settle_keeps_the_row_its_account_closed_with_from_another_partition() {
+    a_row_closed_with_again_is_kept("CLOSED-ELSEWHERE", partition_of(0, 0)).await;
+}
+
 /// Brought back over a row never let go, another member opening it first,
 /// and the account moved on from there to the partition that old row named,
 /// which is in this database by now: the row is its open one, and is kept.
