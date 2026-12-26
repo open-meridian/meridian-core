@@ -25,13 +25,18 @@ pub async fn lake_member(name: &'static str, topic: &str) -> Bus {
     bus
 }
 
+/// Who answers one ask of `topic`.
+pub async fn answered(asking: &Bus, topic: &str) -> String {
+    let within = Some(Duration::from_secs(5));
+    let asked = asking.call(topic, "asked", Vec::new(), None, within).await;
+    String::from_utf8(asked.unwrap().1).unwrap()
+}
+
 /// Who answers ten asks of `topic`, one answer for them all.
 pub async fn answers(asking: &Bus, topic: &str) -> String {
     let mut said = std::collections::BTreeSet::new();
     for _ in 0..10 {
-        let within = Some(Duration::from_secs(5));
-        let asked = asking.call(topic, "asked", Vec::new(), None, within).await;
-        said.insert(String::from_utf8(asked.unwrap().1).unwrap());
+        said.insert(answered(asking, topic).await);
     }
     assert_eq!(said.len(), 1, "{said:?}");
     said.pop_first().unwrap()

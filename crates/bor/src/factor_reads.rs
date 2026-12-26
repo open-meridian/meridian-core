@@ -86,7 +86,10 @@ pub(crate) struct Pass {
 impl Pass {
     /// Whether the lake is asked no more in this pass: nobody serves it, or
     /// two asks in a row timed out. One alone may be one instrument's read,
-    /// always slow, and keeps no other from being looked at.
+    /// always slow, and keeps no other from being looked at. Two instruments
+    /// next to each other whose reads are both always slow end every pass
+    /// there, and those after them are not looked at: each pass's warnings
+    /// name the two.
     pub(crate) fn ended(&self) -> bool {
         self.ended
     }

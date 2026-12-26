@@ -2167,17 +2167,19 @@ test-broker: network runtime-image tests-image
 	@grep -q 'the_book_and_the_conductor_read_other_stores_change_logs_as_themselves' .test-broker-reads.log \
 		|| { echo "test-broker FAILED: the change-log reads' test did not run (.test-broker-reads.log)" >&2; exit 1; }
 	@# What the book's process answers at its owner value, and where it, the
-	@# instrument store's and analytics' send what they ask of the lake (M5
-	@# 5.1), each in its binary's crate.
+	@# instrument store's, analytics' and the dashboard's send what they ask
+	@# of a store (M5 5.1), each in its binary's crate.
 	@$(COMPOSE_TEST) run --rm -T tests \
-		run-tests -p meridian-bor-bin -p meridian-instrument-bin -p meridian-analytics-bin --test broker \
+		run-tests -p meridian-bor-bin -p meridian-instrument-bin -p meridian-analytics-bin \
+			-p meridian-dashboard-bin --test broker \
 		>.test-broker-owners.log 2>&1 \
 		|| { echo "test-broker FAILED: the store processes' owner values. The last 40 lines, and the whole of it in .test-broker-owners.log:" >&2; \
 		     tail -40 .test-broker-owners.log >&2; exit 1; }
 	@for ran in the_books_writer_answers_at_its_groups_owner_value_every_row_it_serves \
 			the_factors_are_asked_at_r0_of_a_lake_reader_and_of_the_writer_with_none \
 			a_series_listing_is_asked_at_r0_of_a_lake_reader_and_of_the_writer_with_none \
-			the_factors_are_asked_at_r0_once_the_conductor_has_answered_and_of_any_until_then; do \
+			the_factors_are_asked_at_r0_once_the_conductor_has_answered_and_of_any_until_then \
+			an_accounts_change_is_asked_of_its_owner_and_a_listing_at_r0_and_each_of_any_until_the_conductor_answers; do \
 		grep -q "$$ran" .test-broker-owners.log \
 			|| { echo "test-broker FAILED: $$ran did not run (.test-broker-owners.log)" >&2; exit 1; }; \
 	done

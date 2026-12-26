@@ -4,21 +4,22 @@
 //! database.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use meridian_analytics::debt::LIST_FACTORS;
 use meridian_analytics::topics::RECORD_EXECUTION_COSTS;
 use meridian_bus::{Bus, NatsBackend};
 use meridian_member::owner_map;
-use prost::Message;
 
 #[path = "../../member/tests/at_a_broker/as_the_runtime.rs"]
 mod as_the_runtime;
 #[path = "../../member/tests/at_a_broker/asks_the_lake.rs"]
 mod asks_the_lake;
+#[path = "../../member/tests/at_a_broker/by_the_conductor.rs"]
+mod by_the_conductor;
 
-use as_the_runtime::{held, runtime_bus};
+use as_the_runtime::held;
 use asks_the_lake::{answers, lake_member, the_record, the_writer_with_no_reader_left};
+use by_the_conductor::once_the_conductor_answers;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_factors_are_asked_at_r0_once_the_conductor_has_answered_and_of_any_until_then() {
@@ -36,19 +37,8 @@ async fn the_factors_are_asked_at_r0_once_the_conductor_has_answered_and_of_any_
     owner_map::route(&asking, Some(owners)).unwrap();
     assert_eq!(answers(&asking, LIST_FACTORS).await, "reader at any");
 
-    let conductor = runtime_bus("conductor", "conductor").await;
-    conductor.serve(meridian_bus::routing::READ_OWNER_MAP, |_| {
-        let reply = the_record().encode_to_vec();
-        Ok(("meridian.v1.ReadOwnerMapReply".to_string(), reply))
-    });
-    held(&conductor).await;
-    // Asked for again within a few seconds, and by the map from then on.
-    let mut asked = 0;
-    while answers(&asking, LIST_FACTORS).await != "reader at r0" {
-        asked += 1;
-        assert!(asked < 100, "still asked of any, the conductor answering");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    let _conductor = once_the_conductor_answers(&asking, LIST_FACTORS, |_| the_record()).await;
+    assert_eq!(answers(&asking, LIST_FACTORS).await, "reader at r0");
     let writer = the_writer_with_no_reader_left(&asking, LIST_FACTORS, &reader).await;
 
     // Its one write of the lake names several items, which nobody splits
