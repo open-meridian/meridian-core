@@ -83,6 +83,7 @@ impl PostgresStore {
     /// Where some partition is out of reach, an account's is the record's:
     /// a row here may be of a book an older binary began again. One the
     /// record does not answer for is its row's here, where it has one.
+    // INTERIM(v33): an account moved out of the partition it starts in, then begun again in database 0 by a binary from before the record at a lowered count of databases, has two books once the count is raised: acts and reads naming it go by the record, but no sweep names the second book, and a read of every account gives both (by reading; no test); one begun again in the partition the record holds it in is named with that partition, held unserved as open in two databases; ended by the sweep comparing each account's row with the record's
     fn reached_by(&self, out: &Out, account_id: &str) -> Result<()> {
         let partition = match self.recorded(account_id) {
             Ok(Some(Some(partition))) => Some(partition),
