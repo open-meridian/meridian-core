@@ -48,7 +48,7 @@ use crate::{now_ns, var};
 mod followed;
 mod standing;
 
-pub use followed::Followed;
+pub use followed::{starts_as_reader, Followed};
 use standing::StandingBy;
 
 /// The exit a member steps down with: its pod's restart brings it back as
@@ -637,15 +637,7 @@ impl Member {
                 Some(settings)
             }
         };
-        let reader = match var("MERIDIAN_MEMBER_MODE").as_deref() {
-            None | Some("") => false,
-            Some("reader") => true,
-            Some(other) => {
-                return Err(format!(
-                    "MERIDIAN_MEMBER_MODE is {other:?}; \"reader\" or unset"
-                ))
-            }
-        };
+        let reader = starts_as_reader()?;
         if reader && domain.is_none() {
             return Err(format!("{component} keeps no store, and has no readers"));
         }

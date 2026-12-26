@@ -77,3 +77,38 @@ fn a_database_is_read_by_a_starting_reader_once_it_answers_verified_and_seeded()
     assert_eq!(answered.control, Some(7), "database 0's");
     assert!(!answered.heads.contains_key("control"), "{answered:?}");
 }
+
+/// A replica silent on one database: each read of the record's past is the
+/// primary's, after what the failed ask of the replica waits.
+#[test]
+fn a_read_beside_a_replica_silent_on_one_database_waits_for_its_ask_and_no_more() {
+    let lake = Lake::new();
+    let (near, subject) = lake.standing_in(0, "replica-near");
+    let silence = Silence::before(&lake.urls[1]);
+    silence.falls();
+    let groups = Groups::new(0, 2).unwrap();
+    let reached = [lake.urls[0].to_string(), silence.through(&lake.urls[1])];
+    let replicas = [0, 1].map(|d: usize| {
+        let store = PostgresStore::connect_without_waiting(&reached[d], 4).unwrap();
+        let store = store.with_groups(groups).with_databases(2);
+        Arc::new(store.in_database(d as u32))
+    });
+    std::mem::forget(replicas.clone());
+    let primary: Arc<dyn Store> = lake.fresh().0[0].clone();
+    let hot =
+        meridian_lake::hot::HotStore::new(primary.clone(), meridian_lake::hot::Bounds::DEFAULT);
+    let replica: Arc<dyn Store> = Arc::new(Spread::new(replicas.to_vec(), groups));
+    let applied = Arc::new(BTreeMap::new);
+    let reader = meridian_lake::reader::ReaderStore::new(hot, primary, Some(replica), applied);
+    for read in ["first", "next", "third"] {
+        let since = Instant::now();
+        let asked = Query {
+            as_of_ns: i64::MAX - 1,
+            ..latest_query(&near, &subject, false)
+        };
+        reader.read(&asked).unwrap();
+        let took = since.elapsed();
+        println!("the {read} read beside a silent replica took {took:?}");
+        assert!(took < 2 * ANSWERS_WITHIN, "{took:?}");
+    }
+}

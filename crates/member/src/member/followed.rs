@@ -10,6 +10,19 @@ use meridian_changes::not_begun::{Answered, Begun, NotBegun};
 
 use super::{Following, Gap};
 
+/// Whether this process is told to run as a reader
+/// (`MERIDIAN_MEMBER_MODE=reader`): asked before [`super::Member::from_env`]
+/// by a store that makes its sessions first.
+pub fn starts_as_reader() -> Result<bool, String> {
+    match crate::var("MERIDIAN_MEMBER_MODE").as_deref() {
+        None | Some("") => Ok(false),
+        Some("reader") => Ok(true),
+        Some(other) => Err(format!(
+            "MERIDIAN_MEMBER_MODE is {other:?}; \"reader\" or unset"
+        )),
+    }
+}
+
 /// Each answering database's heads, asked now: what the start, the look and
 /// a reconcile read alike.
 type Read = Arc<dyn Fn() -> Result<Answered, String> + Send + Sync>;

@@ -22,6 +22,8 @@ use std::time::{Duration, Instant};
 use meridian_changes::scratch::Scratch;
 
 mod before_the_record;
+mod broker;
+mod readers;
 mod rolled_back;
 mod silent;
 mod stamped;

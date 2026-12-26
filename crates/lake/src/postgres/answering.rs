@@ -33,19 +33,28 @@ impl PostgresStore {
         })
     }
 
-    /// Its heads, where it is at the schema this binary serves and its
-    /// migrate has stamped it: until then the record may lack its items, and
-    /// one it lacks would be answered as never begun (M2 2.5 rule 1).
-    /// `control`'s among them, read first: a reader begun from it reads what
-    /// was committed since.
-    fn heads_to_serve(&self) -> Result<HashMap<String, u64>> {
+    /// Whether its database answers at all, whatever it holds.
+    pub fn answers(&self) -> Result<()> {
+        let mut conn = self.pool.get().map_err(unavailable)?;
+        conn.simple_query("SELECT 1").map_err(unavailable)?;
+        Ok(())
+    }
+
+    /// `control`'s head here, where the database is at the schema this
+    /// binary serves and its migrate has stamped it: until then the record
+    /// may lack its items, and one it lacks would be answered as never begun
+    /// (M2 2.5 rule 1).
+    pub fn seeded(&self) -> Result<u64> {
         self.verify()?;
-        let Some(control) = self.control_stamped()? else {
-            return Err(StoreError::Unavailable(
-                "it is not seeded in the ownership record yet".into(),
-            ));
-        };
-        let control = (meridian_changes::CONTROL.to_string(), control);
+        self.control_stamped()?.ok_or_else(|| {
+            StoreError::Unavailable("it is not seeded in the ownership record yet".into())
+        })
+    }
+
+    /// Its heads, where it is [`Self::seeded`]. `control`'s among them, read
+    /// first: a reader begun from it reads what was committed since.
+    fn heads_to_serve(&self) -> Result<HashMap<String, u64>> {
+        let control = (meridian_changes::CONTROL.to_string(), self.seeded()?);
         Ok(self.heads()?.into_iter().chain([control]).collect())
     }
 
