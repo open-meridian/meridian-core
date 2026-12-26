@@ -269,15 +269,35 @@ pub fn judge_disk(used: u64, volume: Option<u64>, filesystem: Option<Filesystem>
     finding("database_disk", verdict, why)
 }
 
-/// The database's memory as configured -- shared buffers, and work memory
-/// for every connection it allows -- against the container's limit.
+/// What Postgres 16 keeps for one lock in the table its sessions share: the
+/// lock, its holders and their places in the index, with the tenth it adds.
+/// 403 to 414 bytes measured; counted as 416.
+const BYTES_A_LOCK: u64 = 416;
+
+/// The server's own processes that may hold locks, beside its connections,
+/// at Postgres's defaults: 4 for autovacuum, 8 workers and 10 WAL senders.
+const OWN_PROCESSES: u64 = 22;
+
+/// The lock table's size: the locks a transaction is allowed, for each
+/// connection and each process of the server's own, at [`BYTES_A_LOCK`].
+/// Postgres takes all of it as it starts, and touches about half until the
+/// locks are held. The chart counts it the same (databaseMemoryLimit).
+pub fn lock_table(max_locks: u64, max_connections: u64) -> u64 {
+    max_locks * (max_connections + OWN_PROCESSES) * BYTES_A_LOCK
+}
+
+/// The database's memory as configured -- shared buffers, its lock table,
+/// and work memory for every connection it allows -- against the
+/// container's limit.
 pub fn judge_memory(
     shared_buffers: u64,
     work_mem: u64,
     max_connections: u64,
+    max_locks: u64,
     limit: Option<u64>,
 ) -> Finding {
-    let configured = shared_buffers + work_mem * max_connections;
+    let locks = lock_table(max_locks, max_connections);
+    let configured = shared_buffers + locks + work_mem * max_connections;
     let Some(limit) = limit else {
         return finding(
             "database_memory",
@@ -289,8 +309,11 @@ pub fn judge_memory(
         );
     };
     let why = format!(
-        "shared buffers {} and {} work memory for each of {} connections: {} of its {} limit ({})",
+        "shared buffers {}, a lock table of {} ({} a transaction) and {} work memory for each of \
+         {} connections: {} of its {} limit ({})",
         bytes_said(shared_buffers),
+        bytes_said(locks),
+        max_locks,
         bytes_said(work_mem),
         max_connections,
         bytes_said(configured),
@@ -826,6 +849,9 @@ pub struct Inputs {
     /// counted by the chart from what it deploys: the memory is judged by
     /// it rather than by the server's count before the upgrade.
     pub max_connections: Option<u64>,
+    /// Its max_locks_per_transaction once the upgrade is applied, which
+    /// sizes the lock table the memory is judged with.
+    pub max_locks: Option<u64>,
     pub max_payload: u64,
     /// The backups' directory, mounted read-only, where backups are kept.
     pub backups: Option<String>,
@@ -875,6 +901,7 @@ impl Inputs {
             memory_limit: var("MERIDIAN_PREFLIGHT_DATABASE_MEMORY").and_then(|q| quantity(&q)),
             max_connections: var("MERIDIAN_PREFLIGHT_DATABASE_MAX_CONNECTIONS")
                 .and_then(|n| n.parse().ok()),
+            max_locks: var("MERIDIAN_PREFLIGHT_DATABASE_MAX_LOCKS").and_then(|n| n.parse().ok()),
             max_payload: var("MERIDIAN_PREFLIGHT_MAX_PAYLOAD")
                 .and_then(|q| quantity(&q))
                 .unwrap_or(1024 * 1024),
@@ -1105,12 +1132,14 @@ pub fn run(inputs: &Inputs) -> Vec<Finding> {
                 setting_bytes(&mut client, "shared_buffers"),
                 setting_bytes(&mut client, "work_mem"),
                 setting_bytes(&mut client, "max_connections"),
+                setting_bytes(&mut client, "max_locks_per_transaction"),
             ) {
-                (Some(shared), Some(work), Some(max)) => {
+                (Some(shared), Some(work), Some(max), Some(locks)) => {
                     findings.push(judge_memory(
                         shared,
                         work,
                         inputs.max_connections.unwrap_or(max),
+                        inputs.max_locks.unwrap_or(locks),
                         inputs.memory_limit,
                     ));
                     if let Ok(row) = client.query_one("SELECT count(*) FROM pg_stat_activity", &[])

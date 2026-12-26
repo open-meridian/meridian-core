@@ -148,14 +148,14 @@ fn a_filesystem_is_read_where_it_is_mounted() {
 #[test]
 fn memory_past_its_limit_warns_and_connections_near_the_max_warn() {
     assert_eq!(
-        judge_memory(128 * MIB, 4 * MIB, 100, Some(GIB)).verdict,
+        judge_memory(128 * MIB, 4 * MIB, 100, 64, Some(GIB)).verdict,
         Verdict::Ready
     );
     assert_eq!(
-        judge_memory(512 * MIB, 16 * MIB, 100, Some(GIB)).verdict,
+        judge_memory(512 * MIB, 16 * MIB, 100, 64, Some(GIB)).verdict,
         Verdict::Warning
     );
-    assert_eq!(judge_memory(1, 1, 1, None).verdict, Verdict::NotChecked);
+    assert_eq!(judge_memory(1, 1, 1, 64, None).verdict, Verdict::NotChecked);
     assert_eq!(judge_connections(10, 100).verdict, Verdict::Ready);
     assert_eq!(judge_connections(95, 100).verdict, Verdict::Warning);
 }
@@ -165,20 +165,53 @@ fn memory_past_its_limit_warns_and_connections_near_the_max_warn() {
 /// chart derives with the lake's write-ahead writer counted, and since PO
 /// items 104 and 106 the lake's and the book's members at the most writer
 /// groups they allow, 2 by default -- 303, Postgres's default shared buffers
-/// and work memory -- with a quarter's room, rounded up to 64 MiB: 1728Mi
-/// (the chart's databaseMemoryLimit). Before stage E, 1 GiB held 213
-/// connections' count at 96%.
+/// and work memory -- and its lock table at 512 locks a transaction, with a
+/// quarter's room, rounded up to 64 MiB: 1792Mi (the chart's
+/// databaseMemoryLimit). Before stage E, 1 GiB held 213 connections' count
+/// at 96%.
 #[test]
 fn the_ha_databases_memory_is_this_judges_count_with_a_quarters_room() {
-    let counted = 128 * MIB + 4 * MIB * 303;
-    assert_eq!(counted, 1340 * MIB);
+    // The lock table, 66.02 MiB, counted by the chart in whole MiB.
+    let counted = 128 * MIB + 4 * MIB * 303 + 67 * MIB;
+    assert_eq!(counted, 1407 * MIB);
     let limit = (counted * 5 / 4).div_ceil(64 * MIB) * 64 * MIB;
-    assert_eq!(limit, 1728 * MIB, "the chart's 1728Mi");
-    let judged = judge_memory(128 * MIB, 4 * MIB, 303, Some(limit));
+    assert_eq!(limit, 1792 * MIB, "the chart's 1792Mi");
+    let judged = judge_memory(128 * MIB, 4 * MIB, 303, 512, Some(limit));
     assert_eq!(judged.verdict, Verdict::Ready);
     assert!(judged.why.contains("(78%)"), "{}", judged.why);
-    let before = judge_memory(128 * MIB, 4 * MIB, 213, Some(GIB));
+    let before = judge_memory(128 * MIB, 4 * MIB, 213, 64, Some(GIB));
     assert!(before.why.contains("(96%)"), "{}", before.why);
+}
+
+/// The lock table is counted, at the size Postgres 16 gave it when measured
+/// at 107 and 303 connections and at 64, 512 and 1,024 locks a transaction.
+/// So 1 GiB at 512 locks holds 212 connections' count, where without the
+/// table it held 224.
+#[test]
+fn the_lock_table_counts_toward_the_databases_memory() {
+    // What raising 64 to 512, and 64 to 1,024, added to shared memory.
+    for (connections, locks, added) in [
+        (107, 512, 22.8),
+        (107, 1024, 48.8),
+        (303, 512, 55.9),
+        (303, 1024, 119.8),
+    ] {
+        let counted = (lock_table(locks, connections) - lock_table(64, connections)) as f64;
+        let over = counted / MIB as f64 / added;
+        assert!(
+            (1.0..1.05).contains(&over),
+            "{connections}, {locks}: {over}"
+        );
+    }
+    let at = |connections| judge_memory(128 * MIB, 4 * MIB, connections, 512, Some(GIB));
+    assert_eq!(at(107).verdict, Verdict::Ready);
+    assert_eq!(at(212).verdict, Verdict::Ready);
+    assert_eq!(at(213).verdict, Verdict::Warning);
+    assert!(
+        at(107).why.contains("(512 a transaction)"),
+        "{}",
+        at(107).why
+    );
 }
 
 #[test]

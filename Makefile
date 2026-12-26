@@ -4694,7 +4694,7 @@ chart-check:
 	@# given to the server alone and under Patroni and to the preflight's
 	@# memory judge; one set below what the pods hold is refused, saying how
 	@# many they hold. Its memory in ha is the judge's count of it with a
-	@# quarter's room, 1728Mi, given to the members and to the judge.
+	@# quarter's room, 1792Mi, given to the members and to the judge.
 	@base="--set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check"; \
 	ha="--set resilience.profile=ha --set key.generate=false --set key.existingSecret=k"; \
 	plain="$$($(HELM_TEMPLATE) check deploy/chart $$base 2>/dev/null)"; \
@@ -4702,15 +4702,17 @@ chart-check:
 		|| { echo "chart-check FAILED: the tolerant database is not given max_connections=107, the count of what the chart deploys" >&2; exit 1; }; \
 	echo "$$plain" | grep -A1 "name: MERIDIAN_PREFLIGHT_DATABASE_MAX_CONNECTIONS" | grep -q 'value: "107"' \
 		|| { echo "chart-check FAILED: the preflight does not judge the tolerant database's memory by its 107 connections" >&2; exit 1; }; \
+	echo "$$plain" | grep -A1 "name: MERIDIAN_PREFLIGHT_DATABASE_MAX_LOCKS" | grep -q 'value: "512"' \
+		|| { echo "chart-check FAILED: the preflight does not judge the tolerant database's memory by its 512 locks a transaction" >&2; exit 1; }; \
 	patroni="$$($(HELM_TEMPLATE) check deploy/chart $$base $$ha 2>/dev/null)"; \
 	echo "$$patroni" | grep -q "^ *max_connections: 303$$" \
 		|| { echo "chart-check FAILED: the ha database is not given max_connections: 303 under Patroni" >&2; exit 1; }; \
 	echo "$$patroni" | grep -q 'max_connections\\":303' \
 		|| { echo "chart-check FAILED: the ha database's members do not hold Patroni's max_connections to 303" >&2; exit 1; }; \
-	echo "$$patroni" | grep -A1 "name: MERIDIAN_PREFLIGHT_DATABASE_MEMORY" | grep -q 'value: "1728Mi"' \
-		|| { echo "chart-check FAILED: the preflight does not judge the ha database's memory against its 1728Mi" >&2; exit 1; }; \
-	echo "$$patroni" | grep -q "^ *memory: 1728Mi$$" \
-		|| { echo "chart-check FAILED: the ha database is not given the 1728Mi the memory judge counts at 303 connections" >&2; exit 1; }; \
+	echo "$$patroni" | grep -A1 "name: MERIDIAN_PREFLIGHT_DATABASE_MEMORY" | grep -q 'value: "1792Mi"' \
+		|| { echo "chart-check FAILED: the preflight does not judge the ha database's memory against its 1792Mi" >&2; exit 1; }; \
+	echo "$$patroni" | grep -q "^ *memory: 1792Mi$$" \
+		|| { echo "chart-check FAILED: the ha database is not given the 1792Mi the memory judge counts at 303 connections" >&2; exit 1; }; \
 	echo "$$plain" | grep -A1 "name: MERIDIAN_PREFLIGHT_DATABASE_MEMORY" | grep -q 'value: "1Gi"' \
 		|| { echo "chart-check FAILED: the tolerant database's memory is not its own 1Gi" >&2; exit 1; }; \
 	said="$$($(HELM_TEMPLATE) check deploy/chart $$base $$ha --set database.brought.maxConnections=100 2>&1 >/dev/null)" \

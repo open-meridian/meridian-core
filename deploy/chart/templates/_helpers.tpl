@@ -1649,11 +1649,14 @@ here. Takes the chart.
 {{/*
 The brought database's memory limit: where it runs with
 standbys -- the ha profile -- what the preflight's memory judge counts it
-may use, shared buffers and work memory for every connection it allows
-(crates/conductor-bin/src/preflight.rs, judge_memory), with a quarter's room as
-max_connections keeps, rounded up to 64 MiB; database.brought.resources'
-own where that is more. Postgres's defaults, which this chart leaves as they
-are: shared_buffers 128 MiB, work_mem 4 MiB. Alone, its own limit, as set.
+may use, shared buffers, its lock table and work memory for every connection
+it allows (crates/conductor-bin/src/preflight.rs, judge_memory), with a
+quarter's room as max_connections keeps, rounded up to 64 MiB;
+database.brought.resources' own where that is more. Postgres's defaults,
+which this chart leaves as they are: shared_buffers 128 MiB, work_mem 4 MiB.
+The lock table (lock_table there): 416 bytes for each lock a transaction is
+allowed, for each connection and the server's own 22 processes, in whole
+MiB. Alone, its own limit, as set.
 Takes the chart.
 */}}
 {{- define "meridian-runtime.databaseMemoryLimit" -}}
@@ -1662,7 +1665,9 @@ Takes the chart.
        server of its own held to the same max_connections (a hot standby
        takes no fewer than its primary), so each is given the same count. */}}
 {{- if gt (add (int (include "meridian-runtime.databaseStandbys" .)) (int (include "meridian-runtime.databaseReadReplicas" .))) 0 -}}
-{{- $judged := add 128 (mul 4 (int (include "meridian-runtime.databaseMaxConnections" .))) -}}
+{{- $connections := int (include "meridian-runtime.databaseMaxConnections" .) -}}
+{{- $locks := mul (int (include "meridian-runtime.databaseMaxLocks" .)) (add $connections 22) 416 -}}
+{{- $judged := add 128 (mul 4 $connections) (div (add $locks 1048575) 1048576) -}}
 {{- $roomy := div (add (mul $judged 5) 3) 4 -}}
 {{- $mib := mul (div (add $roomy 63) 64) 64 -}}
 {{- $setMib := 0 -}}

@@ -78,6 +78,7 @@ fn inputs(url: &str) -> Inputs {
         filesystem: None,
         memory_limit: None,
         max_connections: None,
+        max_locks: None,
         max_payload: 1024 * 1024,
         backups: None,
         backup_configured: false,
@@ -132,12 +133,15 @@ fn the_memory_is_judged_by_the_connections_the_upgrade_allows() {
     let mut asked = inputs(&url);
     asked.memory_limit = Some(1024 * 1024 * 1024);
     asked.max_connections = Some(213);
+    asked.max_locks = Some(777);
     let findings = run(&asked);
     let memory = findings
         .iter()
         .find(|f| f.check == "database_memory")
         .unwrap();
     assert!(memory.why.contains("each of 213 connections"), "{memory:?}");
+    // And by the lock table the upgrade gives it.
+    assert!(memory.why.contains("(777 a transaction)"), "{memory:?}");
 }
 
 #[test]

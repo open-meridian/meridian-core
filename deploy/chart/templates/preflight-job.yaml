@@ -231,10 +231,12 @@ spec:
             - name: MERIDIAN_PREFLIGHT_DATABASE_FILESYSTEM
               value: /database-volume
             {{- end }}
-            # And the connections it will allow once this upgrade is
-            # applied, which the memory is judged by.
+            # And the connections and the locks a transaction it will allow
+            # once this upgrade is applied, which the memory is judged by.
             - name: MERIDIAN_PREFLIGHT_DATABASE_MAX_CONNECTIONS
               value: {{ include "meridian-runtime.databaseMaxConnections" . | quote }}
+            - name: MERIDIAN_PREFLIGHT_DATABASE_MAX_LOCKS
+              value: {{ include "meridian-runtime.databaseMaxLocks" . | quote }}
             {{- with (include "meridian-runtime.databaseMemoryLimit" .) }}
             - name: MERIDIAN_PREFLIGHT_DATABASE_MEMORY
               value: {{ . | quote }}
