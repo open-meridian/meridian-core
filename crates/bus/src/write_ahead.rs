@@ -939,6 +939,10 @@ impl Backend for WriteAhead {
         self.fallback.leave_owner(owner);
     }
 
+    fn answered(&self, at_most: Duration) -> crate::backend::Unanswered<'_> {
+        self.fallback.answered(at_most)
+    }
+
     fn send_as(&self, sender: &str) {
         self.fallback.send_as(sender);
     }

@@ -22,6 +22,9 @@ pub(super) struct Owned {
     /// Each owner value served, and what tells each of its subscriptions to
     /// leave it.
     leaving: Mutex<HashMap<String, Vec<watch::Sender<bool>>>>,
+    /// What told those left already: each gone from here once its
+    /// subscription has ended, with all it had received read.
+    left: Mutex<Vec<watch::Sender<bool>>>,
 }
 
 impl Owned {
@@ -31,6 +34,7 @@ impl Owned {
             bound: user.is_some(),
             sender: Arc::new(RwLock::new(user.unwrap_or_else(|| NO_USER.to_string()))),
             leaving: Mutex::default(),
+            left: Mutex::default(),
         }
     }
 
@@ -77,16 +81,23 @@ impl Owned {
             .expect("owners poisoned")
             .remove(owner)
             .unwrap_or_default();
+        let mut left = self.left.lock().expect("left poisoned");
+        left.retain(|told| !told.is_closed());
         for tell in told {
-            let _ = tell.send(true);
+            tell.send_replace(true);
+            left.push(tell);
         }
     }
-}
 
-/// What a subscription that is never told to leave watches: its sender
-/// gone, it hears nothing more.
-pub(super) fn staying() -> watch::Receiver<bool> {
-    watch::channel(false).1
+    /// Until every subscription told to leave so far has ended: all that
+    /// this client had received on it is read, and counted
+    /// (`nats/unanswered.rs`).
+    pub(super) async fn all_left(&self) {
+        let left = self.left.lock().expect("left poisoned").clone();
+        for told in left {
+            told.closed().await;
+        }
+    }
 }
 
 /// The user a broker URL names, `nats://user:password@host`.
@@ -146,5 +157,18 @@ mod owned_tests {
         // Served again after a raise: a fresh subscription, not yet left.
         let again = owned.serving("g1");
         assert!(!*again.borrow());
+    }
+    #[tokio::test]
+    async fn a_member_has_left_once_each_subscription_told_to_leave_has_ended() {
+        let owned = Owned::new("nats://a:b@c");
+        let (g1, r1) = (owned.serving("g1"), owned.serving("r1"));
+        owned.all_left().await;
+        owned.leave("g1");
+        let soon = std::time::Duration::from_millis(50);
+        let waited = meridian_clock::within(soon, owned.all_left()).await;
+        assert!(waited.is_err(), "g1's subscription has not ended");
+        drop(g1);
+        owned.all_left().await;
+        assert!(!*r1.borrow(), "r1 was not told to leave");
     }
 }

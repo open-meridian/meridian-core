@@ -323,6 +323,15 @@ impl Bus {
         }
     }
 
+    /// Wait, `at_most`, for every request delivered to this member so far to
+    /// be answered, and say how many are not: what a writer letting its seat
+    /// go does once it has left its owner values (M5 5.5). What it answers
+    /// itself, asked in this process, is not counted: its asker ends with it.
+    pub async fn answered(&self, at_most: Duration) -> usize {
+        let each = self.backends.values().map(|to| to.answered(at_most));
+        futures_util::future::join_all(each).await.iter().sum()
+    }
+
     /// Route each request this bus asks by `map` (M5 5.1, 5.2), its items
     /// read by `items_of`. Set once; unset, every request is addressed
     /// `any`, as before.

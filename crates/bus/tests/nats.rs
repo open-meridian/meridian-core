@@ -3388,6 +3388,8 @@ fn cluster_as(user: &str) -> String {
     a.replacen("://", &format!("://{user}:{user}-dev-only@"), 1)
 }
 
+#[path = "nats/answered.rs"]
+mod answered;
 #[path = "nats/refused_publish.rs"]
 mod refused_publish;
 
