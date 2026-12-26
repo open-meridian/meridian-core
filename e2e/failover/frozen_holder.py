@@ -58,10 +58,18 @@ def seconds(said):
     return calendar.timegm(time.strptime(whole, "%Y-%m-%dT%H:%M:%S")) + float(f"0.{fraction or 0}")
 
 
+def clock_ahead(now, asked_at, answered_at):
+    """How far a server's clock is ahead of the harness's, by the time `now`
+    its answer names, asked and answered at those times here: none where the
+    asking's own time explains the difference."""
+    least, most = seconds(now) - answered_at, seconds(now) - asked_at
+    return 0.0 if least <= 0 <= most else least
+
+
 def drop_faults(said, frozen_at):
     """The faults of one connection of the frozen member, by the broker's
-    /connz of it alone, open or closed; and how long after the freeze it was
-    dropped, None where it was not."""
+    /connz of it alone, open or closed; and how long after the freeze, by
+    that broker's clock, it was dropped, None where it was not."""
     found = said.get("connections") or []
     if len(found) != 1:
         return [f"wanted the broker's record of the connection, read {len(found)}"], None
@@ -101,8 +109,12 @@ def before(h, component):
                    and h.writer_pod(component) not in (writer, "", None), seconds=300)
         writer = h.writer_pod(component)
     ip, node = h.pod_ip(writer), h.node_of(writer)
-    held = [(server, h.node_of(server) == node, *each) for server in h.broker_servers()
-            for each in owner_connections(read(h, server, OPEN), ip)]
+    held = []
+    for server in h.broker_servers():
+        asked_at = time.time()
+        said = read(h, server, OPEN)
+        ahead = clock_ahead(said["now"], asked_at, time.time()) if said else 0.0
+        held += [(server, h.node_of(server) == node, ahead, *each) for each in owner_connections(said, ip)]
     return types.SimpleNamespace(held=held, frozen_at=0.0, woken_at=0.0)
 
 
@@ -121,14 +133,14 @@ def after(s, h, asked, writer, took_over_at):
 def dropped_in_time(s, h, asked):
     s.check(bool(asked.held), f"node-freeze: the writer held an owner's subscription before it froze "
             f"({len(asked.held)} connection(s))")
-    for server, frozen_too, cid, subjects in asked.held:
+    for server, frozen_too, ahead, cid, subjects in asked.held:
         if frozen_too:
             # Its own broker server was frozen with it, so no ping of its
             # timed it: nothing this run can say.
             s.note(f"node-freeze: NOT SHOWN: the frozen writer's connection was to {server}, on the same node; the "
                    f"ping bound is not measured by this run")
             continue
-        faults, took = drop_faults(read(h, server, f"/connz?cid={cid}&state=all"), asked.frozen_at)
+        faults, took = drop_faults(read(h, server, f"/connz?cid={cid}&state=all"), asked.frozen_at + ahead)
         s.check(not faults, f"node-freeze: the broker dropped the frozen writer, and its share of the group with it, "
                 f"inside {PING_BOUND_S} s ({'none' if took is None else f'{took:.1f} s'}; {len(subjects)} subjects; "
                 f"{server}{'; ' + '; '.join(faults) if faults else ''})")

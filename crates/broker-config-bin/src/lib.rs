@@ -43,7 +43,8 @@ const HEADER: &str = "\
 max_payload: 1MB
 
 # A client that stops answering -- a frozen machine, a paused process -- is
-# dropped within about 6 s: pinged every 2 s, and let go after two pings
+# dropped 6 to 8 s after its last word: looked at every 2 s, pinged once it
+# has said nothing for 2 s, and let go at the look that finds two pings
 # unanswered (step 3b). Until then the broker still hands it its share of a
 # queue group's requests, which a frozen writer never answers, while the
 # standby that took its lease serves the rest. The broker's own default

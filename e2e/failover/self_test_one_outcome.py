@@ -4,9 +4,11 @@ sent again after one; no cluster. Run by self_test.py."""
 
 import asyncio
 import importlib.util
+import json
 import os
 import sys
 import tempfile
+import time
 import types
 import unittest
 from collections import Counter
@@ -244,6 +246,25 @@ class AFrozenHoldersShareEnds(unittest.TestCase):
         self.assertIn("read 8.5 s (Stale Connection)", faults("2026-12-26T10:00:08.5Z")[0])
         self.assertIn("read it open", faults(None)[0])
         self.assertIn("read 0", frozen.drop_faults({}, at)[0][0])
+
+    def test_the_drop_is_timed_by_the_brokers_clock_where_it_is_another(self):
+        at = frozen.seconds("2026-12-26T10:00:00Z")
+        for clock, stop, wanted in ((0.0, 7, True), (0.0, 9, False), (3600.0, 7, True), (3600.0, 9, False),
+                                    (-3600.0, 7, True), (-3600.0, 9, False)):
+            def stamp(when, clock=clock):
+                return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(when + clock))
+            answers = [{"now": stamp(at), "connections": [self.WROTE]},
+                       {"now": stamp(at), "connections": [{"cid": 7, "stop": stamp(at + stop)}]}]
+            checks = []
+            h = types.SimpleNamespace(
+                writer_pod=lambda _: "bor-0", driver_pod=lambda _: "drive-oms-0", node_of=lambda pod: pod,
+                pod_ip=lambda _: "10.0.0.7", broker_servers=lambda: ["broker-0"],
+                monitored=lambda server, paths, said=answers: {paths[0]: (200, json.dumps(said.pop(0)))})
+            with mock.patch.object(frozen.time, "time", side_effect=[at - 0.5, at + 0.5]):
+                asked = frozen.before(h, "bor")
+            asked.frozen_at = at
+            frozen.dropped_in_time(types.SimpleNamespace(check=lambda ok, said, to=checks: to.append(ok)), h, asked)
+            self.assertEqual(checks, [True, wanted], (clock, stop))
 
     def held(self, ended, entries):
         """The class's checks on its orders, over what the driver kept."""
