@@ -21,6 +21,7 @@
 //! With one database, the default, the book uses its one store as it always
 //! has, and none of this is built.
 
+mod last_control;
 mod naming;
 mod shares;
 
@@ -61,6 +62,7 @@ pub struct Spread {
     /// The take's databases that did not answer its raise (M2 E3): their
     /// items unserved, each raised again when an act is refused for one.
     unraised: meridian_changes::databases::Unraised,
+    last_control: last_control::LastControl,
     /// Whether its stores are read replicas ([`Self::over_replicas`]).
     replicas: bool,
 }
@@ -84,6 +86,7 @@ impl Spread {
             rollout: None,
             held: std::sync::OnceLock::new(),
             unraised: Default::default(),
+            last_control: Default::default(),
             replicas: false,
         }
     }
@@ -980,7 +983,33 @@ impl Store for Spread {
     }
 
     fn control_head(&self) -> Result<Option<u64>> {
-        self.database(0).control_head()
+        if self.count() == 1 {
+            return self.home().control_head();
+        }
+        // Bounded, as every read of one database made for another's act.
+        let generation = self.token().generation;
+        let control = crate::store::CONTROL_PARTITION;
+        let head = self.database(0).head_at(control, false)?;
+        let head = head.map(|(sequence, _)| sequence);
+        if let Some(sequence) = head {
+            self.last_control.read(generation, sequence);
+        }
+        Ok(head)
+    }
+
+    fn control_sequence(&self) -> Result<u64> {
+        let generation = self.token().generation;
+        let lease = self.held.get().map(|seat| seat.within());
+        let kept = lease.and_then(|lease| self.last_control.not_asked_again(generation, lease));
+        if let Some(kept) = kept {
+            return Ok(kept);
+        }
+        match self.control_head() {
+            Err(failed @ StoreError::Unavailable(_)) if self.count() > 1 => {
+                self.last_control.unread(generation).ok_or(failed)
+            }
+            head => Ok(head?.unwrap_or(0)),
+        }
     }
 
     fn accounts_holding(&self, instrument_id: &str) -> Result<Vec<String>> {

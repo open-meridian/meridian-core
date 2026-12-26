@@ -1633,12 +1633,15 @@ pub fn expire_due(bus: &Bus, store: &Arc<dyn Store>) -> Result<usize, String> {
             event_time_ns: now,
             received_at_ns: now,
             committed_at_ns: now,
-            // Never recorded as none because its read failed.
-            // INTERIM(v32): the control head is read in database 0 for each order, so while that database is silent no order past its expiry is expired, in a healthy database too, until v32's B2 decides it on the sequence held in memory within its bound (M2 section 5 rule 5)
+            // An act no instruction governs never waits on the control
+            // partition's database (M2 6.2): where its head is not read, the
+            // entry records the last control sequence this member read, never
+            // above the one in force. No decision read it (decisions/024's
+            // note; M8 I7 is of covered acts). A member that has read none
+            // refuses unavailable.
             control_sequence: store
-                .control_head()
-                .map_err(|failed| failed.to_string())?
-                .unwrap_or(0),
+                .control_sequence()
+                .map_err(|failed| failed.to_string())?,
             ..Default::default()
         };
         let outcome = store.act(

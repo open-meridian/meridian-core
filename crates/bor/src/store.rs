@@ -1273,6 +1273,14 @@ pub trait Store: Send + Sync {
         Ok(self.heads()?.get(CONTROL_PARTITION).copied())
     }
 
+    /// The control sequence an entry no instruction governs records: the one
+    /// in force, or the last this member read where a store of several
+    /// databases does not read it. No act is decided on it
+    /// ([`crate::kill_gate::read_control`] is what a covered act reads).
+    fn control_sequence(&self) -> Result<u64> {
+        Ok(self.control_head()?.unwrap_or(0))
+    }
+
     /// Accounts holding a position, tombstones aside, under an instrument.
     fn accounts_holding(&self, instrument_id: &str) -> Result<Vec<String>>;
 

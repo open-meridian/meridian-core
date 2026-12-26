@@ -13,6 +13,8 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
+#[path = "silent/control.rs"]
+mod control;
 #[path = "silent/expiry.rs"]
 mod expiry;
 #[path = "silent/opens.rs"]

@@ -656,6 +656,10 @@ impl Store for Writer {
         self.inner.control_head()
     }
 
+    fn control_sequence(&self) -> Result<u64> {
+        self.inner.control_sequence()
+    }
+
     fn accounts_holding(&self, instrument_id: &str) -> Result<Vec<String>> {
         self.inner.accounts_holding(instrument_id)
     }
