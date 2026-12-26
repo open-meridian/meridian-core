@@ -22,12 +22,16 @@
 //!    and counted, never answered: an answer would go into another's inbox.
 //! 4. **The class**: a component, by the reserved component names, or else
 //!    a plugin.
+//! 5. **The core-only fields** ([`crate::bus_tables::ENVELOPE`]) are left
+//!    unset by a plugin, and by every component but the one each is believed
+//!    from: a request setting one is refused `PERMISSION_DENIED`,
+//!    CORE_ONLY_FIELD, naming each by its path in the envelope.
 //! 7. **The verified sender** (name and class) is given to the handler
 //!    through one accessor, [`verified`]. A request that did not come by the
 //!    broker came from this process, and is its own component's.
 //!
-//! Steps 5 and 6 (core-only fields, stamped fields) are the stores', after
-//! this.
+//! Step 6 (stamped fields), and step 5 of a request's own body, are the
+//! stores', after this.
 //!
 //! **Never silent** (3.4's event list): every drop is counted by its reason
 //! and its sender, logged at most once a minute per (sender, reason), and
@@ -142,6 +146,9 @@ pub enum Dropped {
     Publisher,
     /// Step 2: the envelope names another topic than the subject's.
     Topic,
+    /// Step 5: the envelope sets a core-only field its sender is not
+    /// believed on.
+    CoreOnly,
 }
 
 impl Dropped {
@@ -152,24 +159,35 @@ impl Dropped {
             Dropped::Reply => "reply-subject",
             Dropped::Publisher => "publisher-instance-id",
             Dropped::Topic => "topic",
+            Dropped::CoreOnly => "core-only-field",
         }
     }
 
-    /// The answer a refused request is given (step 2), naming the envelope's
-    /// field and no value; none for one that is dropped unanswered.
-    fn refusal(self) -> Option<String> {
-        let (field, words) = match self {
+    /// The answer a refused request is given (steps 2 and 5), naming the
+    /// envelope's `fields` and no value; none for one that is dropped
+    /// unanswered.
+    fn refusal(self, fields: &[&str]) -> Option<String> {
+        use meridian_pb::v1::RefusalReason;
+        let (reason, words) = match self {
             Dropped::Unparsed | Dropped::Reply => return None,
             Dropped::Publisher => (
-                "publisher_instance_id",
-                "publisher_instance_id: not the instance whose credential sent this request",
+                RefusalReason::SenderMismatch,
+                "not the instance whose credential sent this request",
             ),
-            Dropped::Topic => ("topic", "topic: not the topic this request was sent on"),
+            Dropped::Topic => (
+                RefusalReason::SenderMismatch,
+                "not the topic this request was sent on",
+            ),
+            Dropped::CoreOnly => (
+                RefusalReason::CoreOnlyField,
+                "set by the deployment's own components, never by this request's sender",
+            ),
         };
+        let named: Vec<String> = fields.iter().map(|field| field.to_string()).collect();
         Some(crate::refusal_naming(
-            meridian_pb::v1::RefusalReason::SenderMismatch as i32,
-            &[field.to_string()],
-            words,
+            reason as i32,
+            &named,
+            format!("{}: {words}", fields.join(", ")),
         ))
     }
 }
@@ -223,17 +241,18 @@ pub fn check(
     }))
 }
 
-/// Step 2 for a request [`check`] let through on `topic`: whether `meta`
-/// names the sender as its publisher, in this deployment's `release`, and
-/// `topic` as its topic. A development broker binds no sender (`bound`), so
-/// no publisher is held to one there.
+/// Steps 2 and 5 for a request [`check`] let through on `topic`: whether
+/// `meta` names the sender as its publisher, in this deployment's `release`,
+/// and `topic` as its topic, and sets no core-only field the sender is not
+/// believed on. A development broker binds no sender (`bound`), so no
+/// publisher is held to one there. Else why it is refused, and the fields.
 fn agrees(
     asked_by: &Verified,
     topic: &str,
     meta: Option<&crate::MessageMeta>,
     bound: bool,
     release: Option<&str>,
-) -> Result<(), Dropped> {
+) -> Result<(), (Dropped, Vec<&'static str>)> {
     let Verified::Sender(sender) = asked_by else {
         return Ok(());
     };
@@ -243,17 +262,46 @@ fn agrees(
     let (publisher, said) = meta.map_or(("", ""), |meta| {
         (&meta.publisher_instance_id, meta.topic.as_str())
     });
-    let own = match component_of(&sender.name, release) {
+    let component = component_of(&sender.name, release);
+    let own = match component {
         Some(component) => component_of(publisher, release) == Some(component),
         None => publisher == sender.name,
     };
     if bound && !own {
-        return Err(Dropped::Publisher);
+        return Err((Dropped::Publisher, vec!["publisher_instance_id"]));
     }
     if said != topic {
-        return Err(Dropped::Topic);
+        return Err((Dropped::Topic, vec!["topic"]));
+    }
+    let set = meta.map_or_else(Vec::new, |meta| core_only_set(meta, component));
+    if !set.is_empty() {
+        return Err((Dropped::CoreOnly, set));
     }
     Ok(())
+}
+
+/// The core-only fields `meta` sets that are not believed from `component`,
+/// the sender's (none a plugin's), as the contract's table has them.
+fn core_only_set(meta: &crate::MessageMeta, component: Option<&str>) -> Vec<&'static str> {
+    crate::bus_tables::ENVELOPE
+        .iter()
+        .filter(|row| row.trust_class == CORE_ONLY)
+        .filter(|row| row.believed_from.is_none() || row.believed_from != component)
+        .filter(|row| is_set(meta, row.field) == Some(true))
+        .map(|row| row.field)
+        .collect()
+}
+
+/// The class of a field only a component sets.
+const CORE_ONLY: &str = "core-only";
+
+/// Whether `meta` sets the core-only `field`; none where this reads no such
+/// field, which a test holds to be no core-only row of the table.
+fn is_set(meta: &crate::MessageMeta, field: &str) -> Option<bool> {
+    match field {
+        "on_behalf_of_instance_id" => Some(!meta.on_behalf_of_instance_id.is_empty()),
+        _ => None,
+    }
 }
 
 /// What the sender check makes of a delivered request ([`admit`]).
@@ -263,7 +311,7 @@ fn agrees(
 pub enum Admitted {
     /// Who asked, and what: for its handler.
     Asked(Verified, crate::Envelope),
-    /// Answered with this refusal, its handler never run (step 2).
+    /// Answered with this refusal, its handler never run (steps 2 and 5).
     Refused(String),
     /// Left unanswered: dropped and counted, or no envelope at all.
     Left,
@@ -271,7 +319,7 @@ pub enum Admitted {
 
 /// The check as a member's subscription runs it, whole: steps 1, 3 and 4
 /// ([`check`]) on what the broker delivered, then `payload` read, once, into
-/// the envelope its handler is given, and step 2 on it. What is dropped or
+/// the envelope its handler is given, and steps 2 and 5 on it. What is dropped or
 /// refused is counted ([`count`]) by `clock`, the bus's, where the bus gave
 /// its backend one.
 pub fn admit(
@@ -306,14 +354,15 @@ fn admit_in(
     bound: bool,
     clock: Option<&std::sync::Arc<dyn meridian_clock::Clock>>,
 ) -> Admitted {
-    let counted = |why: Dropped| {
+    let counted = |why: Dropped, fields: &[&str]| {
         let now = clock.map(|clock| clock.now_ns());
         count(why, delivered, topic, now, bound);
-        why.refusal().map_or(Admitted::Left, Admitted::Refused)
+        why.refusal(fields)
+            .map_or(Admitted::Left, Admitted::Refused)
     };
     let asked_by = match check(delivered, topic, owner, reply, bound) {
         Ok(asked_by) => asked_by,
-        Err(why) => return counted(why),
+        Err(why) => return counted(why, &[]),
     };
     let envelope = match <crate::Envelope as prost::Message>::decode(payload) {
         Ok(envelope) => envelope,
@@ -324,7 +373,7 @@ fn admit_in(
     };
     match agrees(&asked_by, topic, envelope.meta.as_ref(), bound, release) {
         Ok(()) => Admitted::Asked(asked_by, envelope),
-        Err(why) => counted(why),
+        Err((why, fields)) => counted(why, &fields),
     }
 }
 
@@ -353,6 +402,7 @@ static DROPPED_SUBJECT: AtomicU64 = AtomicU64::new(0);
 static DROPPED_REPLY: AtomicU64 = AtomicU64::new(0);
 static REFUSED_PUBLISHER: AtomicU64 = AtomicU64::new(0);
 static REFUSED_TOPIC: AtomicU64 = AtomicU64::new(0);
+static REFUSED_CORE_ONLY: AtomicU64 = AtomicU64::new(0);
 
 /// Its reason's count.
 fn total(why: Dropped) -> &'static AtomicU64 {
@@ -361,6 +411,7 @@ fn total(why: Dropped) -> &'static AtomicU64 {
         Dropped::Reply => &DROPPED_REPLY,
         Dropped::Publisher => &REFUSED_PUBLISHER,
         Dropped::Topic => &REFUSED_TOPIC,
+        Dropped::CoreOnly => &REFUSED_CORE_ONLY,
     }
 }
 
@@ -566,11 +617,12 @@ pub struct Refusal {
 }
 
 /// The reasons' words a member's report may say ([`refusals_said`]).
-const REASONS: [Dropped; 4] = [
+const REASONS: [Dropped; 5] = [
     Dropped::Unparsed,
     Dropped::Reply,
     Dropped::Publisher,
     Dropped::Topic,
+    Dropped::CoreOnly,
 ];
 
 /// The credentials whose requests this process refused in the last day at
@@ -1199,6 +1251,75 @@ mod tests {
     }
 
     /// Counted by its reason, and by its sender and reason.
+    /// T3, over the contract's table: each core-only field set on a plugin's
+    /// subject is refused before the handler, by name and with no value, and
+    /// so is it from any component but the one it is believed from. A new
+    /// core-only row that [`is_set`] does not read fails here.
+    #[test]
+    fn every_core_only_field_is_refused_but_from_who_it_is_believed() {
+        const NAMED: &str = "reporting-1";
+        let topic = "platform.lake.query.list-datasets";
+        let ask = |from: &str, meta: crate::MessageMeta| {
+            let envelope = crate::Envelope {
+                meta: Some(crate::MessageMeta {
+                    publisher_instance_id: from.to_string(),
+                    topic: topic.to_string(),
+                    ..meta
+                }),
+                ..Default::default()
+            };
+            admit_in(
+                Some("rel"),
+                &format!("{topic}.{from}.any"),
+                topic,
+                "any",
+                &format!("_INBOX.{from}.x"),
+                &prost::Message::encode_to_vec(&envelope)[..],
+                true,
+                None,
+            )
+        };
+        let rows = crate::bus_tables::ENVELOPE.iter();
+        let mut checked = 0;
+        for row in rows.filter(|row| row.trust_class == CORE_ONLY) {
+            let field = row.field;
+            let mut meta = crate::MessageMeta::default();
+            assert_eq!(is_set(&meta, field), Some(false), "{field} is read by none");
+            match field {
+                "on_behalf_of_instance_id" => meta.on_behalf_of_instance_id = NAMED.into(),
+                _ => panic!("{field}: a core-only row this test sets nothing in"),
+            }
+            assert_eq!(is_set(&meta, field), Some(true), "{field}");
+            for from in [
+                "custody-test-1",
+                "sample-analytics",
+                "dashboard-1",
+                "rel-lake",
+            ] {
+                let before = dropped(Dropped::CoreOnly);
+                let Admitted::Refused(detail) = ask(from, meta.clone()) else {
+                    panic!("{field} from {from} was believed");
+                };
+                let (reason, words) = crate::read_refusal(&detail).expect("a reason");
+                assert_eq!(reason, meridian_pb::v1::RefusalReason::CoreOnlyField as i32);
+                assert_eq!(crate::refusal_fields(&detail), [field]);
+                assert!(!words.contains(NAMED) && !words.contains(from), "{words}");
+                assert!(dropped(Dropped::CoreOnly) > before, "{field} counted");
+            }
+            if let Some(component) = row.believed_from {
+                let own = [format!("{component}-1"), format!("rel-{component}")];
+                for from in own {
+                    let given = ask(&from, meta.clone());
+                    assert!(matches!(given, Admitted::Asked(..)), "{field} from {from}");
+                }
+            }
+            checked += 1;
+        }
+        assert!(checked > 0, "the table names a core-only field");
+        let unset = ask("custody-test-1", crate::MessageMeta::default());
+        assert!(matches!(unset, Admitted::Asked(..)), "set by nobody");
+    }
+
     /// Q1: a store asks whether the verified sender is a component, under
     /// any name reserved to it; an envelope alone never makes it one.
     #[test]

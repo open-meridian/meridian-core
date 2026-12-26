@@ -111,6 +111,7 @@ fn reason_words(reason: &str) -> &'static str {
         "reply-subject" => "its reply subject was not under its own inbox",
         "publisher-instance-id" => "it named another instance as its publisher",
         "topic" => "it named another topic than the one it was sent on",
+        "core-only-field" => "it set a field only the deployment's own components may set",
         _ => "its subject was not one the component serves",
     }
 }
