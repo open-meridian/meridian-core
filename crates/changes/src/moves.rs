@@ -5,7 +5,8 @@
 //! own warm, gate, hold and switch.
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// The retry-after a write held past the hold is answered with.
 pub const HELD_RETRY_SECONDS: u32 = 1;
@@ -52,18 +53,40 @@ pub const ANSWERED_BEFORE: Duration = Duration::from_millis(500);
 /// [`ANSWERED_BEFORE`] the caller's deadline, where that comes first (PR CI
 /// 43675491409, ha: a partition's switch between databases held its writes
 /// 5.4 s; an order whose caller waited 5 s was held the hold's 5 s, and
-/// its caller timed out with no answer). Every store's hold is this one:
-/// the book's and the lake's.
+/// its caller timed out with no answer), nor past a drain under way
+/// ([`draining`]). Every store's hold is this one: the book's and the
+/// lake's.
 pub fn hold_now() -> Duration {
-    let hold = hold();
-    match meridian_bus::read_after::deadline() {
-        Some(deadline) => hold.min(
-            deadline
-                .saturating_duration_since(std::time::Instant::now())
-                .saturating_sub(ANSWERED_BEFORE),
-        ),
-        None => hold,
-    }
+    let now = Instant::now();
+    let left = |ends: Instant| {
+        ends.saturating_duration_since(now)
+            .saturating_sub(ANSWERED_BEFORE)
+    };
+    let ends = [meridian_bus::read_after::deadline(), drain_ends()];
+    ends.into_iter()
+        .flatten()
+        .map(left)
+        .fold(hold(), Duration::min)
+}
+
+/// When the drain of this process's writer ends, while one is under way.
+static DRAIN_ENDS: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn drain_ends() -> Option<Instant> {
+    *DRAIN_ENDS.lock().expect("a drain's end poisoned")
+}
+
+/// This process's writer lets its seat go (M5 5.5): what it holds is
+/// answered before `ends`, [`ANSWERED_BEFORE`] it. `None`: its drain is over.
+// INTERIM(v33): a batch already waiting at its database for its partition's lock as the drain begins waits out the hold it began with, so with moves.holdSeconds set past the drain's bound (5 s, the default hold) its caller may be told nothing until its deadline; ended when that wait is asked again in steps, as every other hold is
+pub fn draining(ends: Option<Instant>) {
+    *DRAIN_ENDS.lock().expect("a drain's end poisoned") = ends;
+}
+
+/// Until when a request held until `until` is held, as of now: a drain
+/// begun since ends it sooner.
+pub fn held_until(until: Instant) -> Instant {
+    drain_ends().map_or(until, |ends| until.min(ends - ANSWERED_BEFORE))
 }
 
 /// `moves.switchSeconds`'s default (section 6.8, Vitess's `--timeout`).

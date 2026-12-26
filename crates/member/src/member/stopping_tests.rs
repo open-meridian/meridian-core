@@ -16,6 +16,11 @@ const WRITE: &str = "platform.book.command.record-order";
 struct Told {
     said: Mutex<Vec<String>>,
     bus: OnceLock<std::sync::Weak<Bus>>,
+    /// How many delivered requests stay unanswered, for as long as it is
+    /// waited.
+    unanswered: std::sync::atomic::AtomicUsize,
+    /// How long a request held for a move is held, as its drain waits.
+    holds: Mutex<Vec<Duration>>,
     inner: MemoryBackend,
 }
 
@@ -63,6 +68,24 @@ impl Backend for Told {
     fn leave_owner(&self, owner: &str) {
         self.say(&format!("left {owner}"));
     }
+    fn answered(&self, at_most: Duration) -> meridian_bus::Unanswered<'_> {
+        self.holds
+            .lock()
+            .unwrap()
+            .push(meridian_changes::moves::hold_now());
+        Box::pin(async move {
+            let mut unanswered = self.unanswered.load(Ordering::SeqCst);
+            let _ = meridian_clock::within(at_most, async {
+                while unanswered > 0 {
+                    meridian_clock::wait(Duration::from_millis(100)).await;
+                    unanswered = self.unanswered.load(Ordering::SeqCst);
+                }
+            })
+            .await;
+            self.say(&format!("{unanswered} unanswered"));
+            unanswered
+        })
+    }
     fn dropped(&self) -> u64 {
         0
     }
@@ -83,19 +106,90 @@ fn a_writer() -> (Arc<Told>, Arc<Bus>) {
     (told, bus)
 }
 
-#[test]
-fn a_writer_told_to_stop_leaves_its_owner_values_then_stops_its_fence_then_hands_on() {
+/// Its fence, told in order with the rest; `any` left at its last drain
+/// where `leaves_any`, as the lake's is.
+fn stops(holding: &Holding, told: &Arc<Told>, leaves_any: bool) {
+    let stopping = Arc::clone(told);
+    holding.stops_by(leaves_any, move || stopping.say("stopped"));
+}
+
+/// The lake's with no lease: it leaves `any` in its last drain alone.
+#[tokio::test(start_paused = true)]
+async fn a_writer_told_to_stop_leaves_its_owner_values_then_stops_its_fence_then_hands_on() {
     let (told, bus) = a_writer();
-    super::stop_writing(&bus, || told.say("stopped"));
+    let holding = Holding::sole_of("lake");
+    stops(&holding, &told, true);
+    holding.stop_writing(&bus).await;
+    let first = [
+        "left g1, `any` served",
+        "left r1, `any` served",
+        "0 unanswered, `any` served",
+        "stopped, `any` served",
+    ];
+    assert_eq!(told.said(), first);
+    assert!(bus.writes_nothing_here());
+    holding
+        .serve_on_saying(1, 2, 42, |_, _| Ok(true), &bus, || {}, || {})
+        .await;
+    let last = ["left any, `any` handed on", "0 unanswered, `any` handed on"];
+    assert_eq!(told.said(), [&first[..], &last[..]].concat());
+}
+
+/// A handler that never returns: the drains of one stop wait
+/// [`super::DRAINS_AT_MOST`] in all, and its fence stops and its lease is
+/// let go all the same.
+#[tokio::test(start_paused = true)]
+async fn a_drain_ends_at_its_bound_whatever_is_unanswered() {
+    let (told, _, elector, serving_on) = a_leased_writer().await;
+    told.unanswered.store(1, Ordering::SeqCst);
+    let began = meridian_clock::moment();
+    super::super::let_go_stepping_down(&serving_on, &elector, "bor").await;
     assert_eq!(
         told.said(),
-        vec![
-            "left g1, `any` served",
-            "left r1, `any` served",
-            "stopped, `any` served"
-        ]
+        [&LEFT[..], &["1 unanswered, `any` served", STOPPED, LET_GO]].concat()
     );
-    assert!(bus.writes_nothing_here());
+    serving_on.drain().await;
+    assert_eq!(began.elapsed(), super::DRAINS_AT_MOST);
+    // What it held is held less than what each drain had left: all, none.
+    let holds = told.holds.lock().unwrap().clone();
+    assert!(holds[0] < super::DRAINS_AT_MOST, "{holds:?}");
+    assert!(holds[0] > super::DRAINS_AT_MOST / 2, "{holds:?}");
+    assert_eq!(holds[1], Duration::ZERO, "{holds:?}");
+}
+
+/// A handler that never returns, the next renewal due as the drain begins,
+/// and a standby beside it, all at the chart's default durations: the
+/// lease is renewed through the whole drain, and its standby takes nothing.
+#[tokio::test(start_paused = true)]
+async fn the_lease_is_still_its_own_as_a_drain_of_its_whole_bound_ends() {
+    let (told, api, elector, serving_on) = a_leased_writer().await;
+    told.unanswered.store(1, Ordering::SeqCst);
+    let settings = crate::lease::Settings {
+        holder: "bor-b".into(),
+        ..elector.lock().await.settings().clone()
+    };
+    let mut standby = crate::lease::Elector::new(api.clone(), settings);
+    let standing_by = tokio::spawn(async move {
+        loop {
+            let now = meridian_clock::moment().into_std();
+            let looked = standby.look(now, super::super::now_ns()).await;
+            assert_ne!(looked, Ok(crate::lease::Standing::Held), "taken");
+            meridian_clock::wait(Duration::from_millis(100)).await;
+        }
+    });
+    let renewals =
+        super::super::taking::Renewals::stepping_down_with("bor", serving_on.clone(), |_, why| {
+            panic!("{why}")
+        });
+    renewals.begin(&elector);
+    meridian_clock::wait(Duration::from_millis(1_900)).await;
+    let began = meridian_clock::moment();
+    serving_on.drain().await;
+    assert_eq!(began.elapsed(), super::DRAINS_AT_MOST);
+    assert!(!standing_by.is_finished(), "its standby took its lease");
+    assert!(renewals.running());
+    let holder = api.held.lock().unwrap().clone().unwrap().holder;
+    assert_eq!(holder, "bor-a");
 }
 
 /// Serving on, told to stop, over a head `raised` from the epoch it holds
@@ -103,14 +197,13 @@ fn a_writer_told_to_stop_leaves_its_owner_values_then_stops_its_fence_then_hands
 async fn served_on(raised: bool) -> (Vec<String>, Vec<String>) {
     let (told, bus) = a_writer();
     let holding = Holding::sole_of("bor");
+    stops(&holding, &told, false);
     let head = Arc::new(AtomicU64::new(5));
     let reading = Arc::clone(&head);
     holding.keep_or(|| 5, move || Ok(reading.load(Ordering::SeqCst)), |_, _| {});
-    let stopping = Arc::clone(&told);
     let serving = tokio::spawn(async move {
-        let stop = move || stopping.say("stopped");
         holding
-            .serve_on_saying(1, 2, 42, |_, _| Ok(false), &bus, stop, || {})
+            .serve_on_saying(1, 2, 42, |_, _| Ok(false), &bus, || {}, || {})
             .await;
         bus
     });
@@ -132,18 +225,36 @@ async fn a_writer_fenced_while_it_serves_on_leaves_its_owner_values_first() {
         vec![
             "left g1, `any` served",
             "left r1, `any` served",
-            "stopped, `any` refused"
+            "stopped, `any` refused",
+            // Its fence's task and its serving on, each before it ends.
+            "0 unanswered, `any` refused",
+            "0 unanswered, `any` refused"
         ]
     );
 }
 
 /// One no fence stopped answers its owner values until its serving on ends,
-/// and leaves them there: its lease is given up after.
+/// and leaves them there: what was delivered is answered and it commits
+/// nothing more, its lease given up after.
 #[tokio::test(start_paused = true)]
 async fn a_writer_that_served_on_leaves_its_owner_values_before_its_lease_is_given_up() {
     let (before, said) = served_on(false).await;
     assert_eq!(before, Vec::<String>::new());
-    assert_eq!(said, vec!["left g1, `any` served", "left r1, `any` served"]);
+    assert_eq!(
+        said,
+        [&LEFT[..], &["0 unanswered, `any` served", STOPPED]].concat()
+    );
+}
+
+/// Stopped before it serves on, or drained: its lease is never given up with
+/// its fence open.
+#[tokio::test(start_paused = true)]
+async fn a_writer_giving_its_lease_up_on_a_stop_has_stopped_its_fence() {
+    let (told, bus) = a_writer();
+    let holding = Holding::sole_of("bor").on(&bus);
+    stops(&holding, &told, false);
+    holding.release().await;
+    assert_eq!(told.said(), [&LEFT[..], &[STOPPED]].concat());
 }
 
 /// A Lease whose holder letting it go is told, in order with the rest.
@@ -204,7 +315,9 @@ async fn a_leased_writer() -> (
         elector.look(at, super::super::now_ns()).await,
         Ok(crate::lease::Standing::Held)
     );
-    let serving_on = Holding::sole_of("bor").on(&bus).serving_on;
+    let holding = Holding::sole_of("bor").on(&bus);
+    stops(&holding, &told, false);
+    let serving_on = holding.serving_on.clone();
     (
         told,
         api,
@@ -214,23 +327,27 @@ async fn a_leased_writer() -> (
 }
 
 const LEFT: [&str; 2] = ["left g1, `any` served", "left r1, `any` served"];
+const STOPPED: &str = "stopped, `any` served";
+const ANSWERED: &str = "0 unanswered, `any` served";
 const LET_GO: &str = "lease let go, `any` served";
 
 /// Review B, F3: fenced while it is not serving on, it is in its owner's
-/// queue group no longer once its Lease can be taken. Its other tasks'
-/// step-downs after it leave nothing twice.
+/// queue group no longer, and commits nothing, once its Lease can be taken;
+/// what was delivered to it is answered after. Its other tasks' step-downs
+/// after it leave nothing twice.
 #[tokio::test(start_paused = true)]
 async fn a_writer_fenced_while_it_is_not_serving_on_leaves_its_owner_values_first() {
     let (told, _, elector, serving_on) = a_leased_writer().await;
     super::super::fenced_stepping_down(&serving_on, Some(&elector), "bor").await;
-    assert_eq!(told.said(), [&LEFT[..], &[LET_GO]].concat());
+    let said = [&LEFT[..], &[STOPPED, LET_GO, ANSWERED]].concat();
+    assert_eq!(told.said(), said);
     let stepping = super::super::SteppingDown {
         elector: Some(elector),
         component: "bor",
         serving_on,
     };
     stepping.before_stepping_down().await;
-    assert_eq!(told.said(), [&LEFT[..], &[LET_GO]].concat());
+    assert_eq!(told.said(), [&said[..], &[ANSWERED]].concat());
 }
 
 /// No fence: a task of its own that failed, a step-down all the same.
@@ -243,7 +360,10 @@ async fn a_writer_stepping_down_of_itself_leaves_its_owner_values_first() {
         serving_on,
     };
     stepping.before_stepping_down().await;
-    assert_eq!(told.said(), [&LEFT[..], &[LET_GO]].concat());
+    assert_eq!(
+        told.said(),
+        [&LEFT[..], &[ANSWERED, STOPPED, LET_GO]].concat()
+    );
 }
 
 /// Its Lease another's already: none to let go, and its owner values left
@@ -257,5 +377,8 @@ async fn a_writer_whose_lease_is_anothers_leaves_its_owner_values_before_it_ends
     let ending = Arc::clone(&told);
     let down = move |_, _: &str| ending.say("ended");
     super::super::renew_while_writing(elector, "bor", serving_on, down).await;
-    assert_eq!(told.said(), [&LEFT[..], &["ended, `any` served"]].concat());
+    assert_eq!(
+        told.said(),
+        [&LEFT[..], &[STOPPED, ANSWERED, "ended, `any` served"]].concat()
+    );
 }

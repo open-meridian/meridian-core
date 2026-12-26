@@ -487,7 +487,7 @@ impl Store for Spread {
             // Waited for within the hold: a switch's lock, or an item a
             // move let go and has not opened yet (M2 4.2 step 5 and Abort;
             // DL 2026-12-19) -- then asked again where it is now.
-            let hold_over = || std::time::Instant::now() >= deadline;
+            let hold_over = || std::time::Instant::now() >= crate::moves::held_until(deadline);
             let waits = match acted {
                 // Its own group's partition headed elsewhere: moved home, or
                 // not yet, or the account found in another of the group's
