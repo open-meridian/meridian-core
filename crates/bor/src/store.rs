@@ -1105,6 +1105,13 @@ pub trait Store: Send + Sync {
         crate::book::Book::replay_lean(account_id, &partition, &entries)
     }
 
+    /// The same, never from a copy a writer holds, which can be behind the
+    /// head of its partition (M2 section 5, rule 5): what a read marked by
+    /// the heads is made of.
+    fn book_in_record(&self, account_id: &str) -> Result<crate::book::Book> {
+        self.book(account_id)
+    }
+
     /// The book's health per account (W9.10, contract v25; ruling 155): its
     /// journal's length, the entries a command replays after its latest
     /// snapshot, and when that snapshot was taken -- `only` that account, or

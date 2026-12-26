@@ -233,8 +233,9 @@ fn accounts_from(mut accounts: Vec<String>, from: Option<&str>) -> Vec<String> {
 /// that again, and never misses it (M2 section 5, rule 3; DL 2026-12-25
 /// 03:47, 4). One account's is marked by its writer as far as its own book
 /// goes, and no head is read: a book held can be behind its partition's
-/// (rule 5). Any other is marked by the heads as they were before the books:
-/// a reader's are what it applied.
+/// (rule 5). Any other is marked by the heads as they were before the books,
+/// each then read from the record and never as its writer holds it: a
+/// reader's heads are what it applied, and the books it holds are there.
 pub struct MarkedBefore<'a> {
     store: &'a dyn Store,
     /// One account's, at its writer: marked by its book, never by a head.
@@ -273,7 +274,10 @@ impl<'a> MarkedBefore<'a> {
     /// was not read before it. One moved again by then leaves its partition
     /// out of the mark, which is then read from its start.
     pub fn book(&mut self, account: &str) -> Result<crate::book::Book> {
-        let mut book = self.store.book(account)?;
+        let mut book = match self.by_book {
+            true => self.store.book(account)?,
+            false => self.store.book_in_record(account)?,
+        };
         if self.by_book {
             // As far as its last entry in the partition it is in: none yet
             // leaves that out of the mark.
@@ -284,7 +288,7 @@ impl<'a> MarkedBefore<'a> {
         } else if self.asked.insert(book.partition.clone()) {
             let heads = self.store.heads_of(std::slice::from_ref(&book.partition))?;
             self.heads.extend(heads);
-            book = self.store.book(account)?;
+            book = self.store.book_in_record(account)?;
         }
         if let Some(head) = self.heads.get(&book.partition) {
             self.mark.insert(book.partition.clone(), *head);

@@ -340,6 +340,48 @@ async fn an_event_not_yet_in_the_held_book_is_past_the_mark_it_answers_at() {
     blocking(move || drop((bus, store, writer, beside, first, url)));
 }
 
+/// The same of a listing of every account: marked by the heads read first,
+/// it is answered from the record, so an event a held book has not taken is
+/// given at once. Before, it was answered from the books held and marked at
+/// the heads past them, and the event was in no answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_event_not_yet_in_a_held_book_is_in_the_listing_of_every_account() {
+    use super::crossed::events::booked;
+    use meridian_domain::v1::{ListLifecycleEventsReply, ListLifecycleEventsRequest};
+    let (url, first) = blocking(isolated);
+    let broker = broker();
+    let (bus, store, writer) = blocking(|| held_member(&url, None, &broker));
+    let beside = blocking(|| held_member(&url, None, &self::broker()));
+    let account = unique("ACC-HELD-EVERY");
+    open(&bus, &account, "INS-AAPL").await;
+    let listed = |since| {
+        let bus = Arc::clone(&bus);
+        async move {
+            let asked = ListLifecycleEventsRequest {
+                since,
+                ..Default::default()
+            };
+            let kind = meridian_bor::service::LIST_LIFECYCLE_EVENTS;
+            let reply = send(&bus, kind, &asked, Some(PERSON))
+                .await
+                .expect("listed");
+            let reply = ListLifecycleEventsReply::decode(&reply[..]).unwrap();
+            let events = reply.events.into_iter();
+            let named: Vec<String> = events.map(|event| event.external_event_id).collect();
+            (named, reply.watermark)
+        }
+    };
+    booked(&bus, &account, "E-1").await;
+    booked(&beside.0, &account, "E-2").await;
+    let held = blocking(|| writer.book(&account)).unwrap();
+    assert_eq!(held.lifecycle_events.len(), 1, "E-2 is not taken");
+    let (mut given, mark) = listed(None).await;
+    let (since, _) = listed(mark).await;
+    given.extend(since);
+    assert_eq!(given, ["E-1", "E-2"], "each in one of the two answers");
+    blocking(move || drop((bus, store, writer, beside, first, url)));
+}
+
 /// A read that names a sequence is never answered from before it: the
 /// change is told at its commit, and the book held had not taken it.
 /// Before, the held book answered without it. Another account's sequence

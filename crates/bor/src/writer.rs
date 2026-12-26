@@ -593,6 +593,10 @@ impl Store for Writer {
         Ok(book)
     }
 
+    fn book_in_record(&self, account_id: &str) -> Result<crate::book::Book> {
+        self.inner.book_in_record(account_id)
+    }
+
     fn book_health(
         &self,
         only: Option<&str>,
