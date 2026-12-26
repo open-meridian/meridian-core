@@ -18,7 +18,14 @@
 //! table is answered as the server says it ("overloaded"), as before.
 //!
 //! In the order asked, a write ahead of every read that waits. A
-//! transaction that needs more than the whole share goes alone.
+//! transaction that needs more than the whole share goes when nothing else
+//! of the member is in flight and what every session of its server holds
+//! leaves it room within the budget, as the server is asked: members do not
+//! see each other's gates. It keeps its turn as it asks and waits, holding
+//! nothing, so a write asked meanwhile goes ahead of it.
+//!
+//! KNOWN GAP: one that needs more than the whole budget goes alone without
+//! that look, since no room can come, and is said once.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -74,21 +81,35 @@ struct Counts {
     of_the_lake: u64,
     /// What the transactions in flight may take.
     in_flight: u64,
+    /// Whether one past the whole budget was said.
+    said: bool,
     next: u64,
     writes: VecDeque<u64>,
     reads: VecDeque<u64>,
 }
 
 impl Counts {
-    /// The member's share: none where there is nothing to share out.
-    fn share(&self) -> Option<u64> {
+    /// The server's budget and the member's share of it: none where there
+    /// is nothing to share out.
+    fn limits(&self) -> Option<(u64, u64)> {
         let read = self.server.map(|(setting, of)| budget_of(setting, of));
         let budget = self.given.or(read).filter(|budget| *budget > 0)?;
-        (budget * self.connections).checked_div(self.of_the_lake)
+        let share = (budget * self.connections).checked_div(self.of_the_lake)?;
+        Some((budget, share))
     }
 
-    fn fits(&self, share: u64, locks: u64) -> bool {
-        self.in_flight == 0 || self.in_flight + locks <= share
+    /// `locks`, more than `budget`, go alone: said once.
+    fn says_too_wide(&mut self, locks: u64, budget: u64) {
+        if !std::mem::replace(&mut self.said, true) {
+            tracing::warn!(
+                locks,
+                budget,
+                "a statement may take more locks than the database's lock table has room for \
+                 beside its other sessions: it is sent alone, and it or another session's may \
+                 be refused as overloaded. Raise max_locks_per_transaction \
+                 (database.brought.maxLocksPerTransaction where the chart brings the database)"
+            );
+        }
     }
 
     fn queue(&mut self, asks: Asks) -> &mut VecDeque<u64> {
@@ -103,6 +124,35 @@ impl Counts {
             Asks::Write => self.writes.front() == Some(&ticket),
             Asks::Read => self.writes.is_empty() && self.reads.front() == Some(&ticket),
         }
+    }
+}
+
+/// Why there was no room for a transaction by its time.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum NoRoom<E> {
+    /// What the member's others in flight may take, of its share.
+    Share(u64, u64),
+    /// What the server's other sessions hold, of its budget.
+    Server(u64, u64),
+    /// The server was not asked what they hold.
+    Unasked(E),
+}
+
+/// A transaction's turn in its queue, left as this is dropped, whichever way
+/// its wait ended.
+struct Turn<'a> {
+    gate: &'a Gate,
+    asks: Asks,
+    ticket: u64,
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let mut counts = self.gate.counts();
+        let queue = counts.queue(self.asks);
+        queue.retain(|waits| *waits != self.ticket);
+        // The next may have room too, or be first now.
+        self.gate.changed.notify_all();
     }
 }
 
@@ -151,7 +201,7 @@ impl Gate {
 
     /// The member's share, where it holds anything back.
     pub(crate) fn share(&self) -> Option<u64> {
-        self.counts().share()
+        self.counts().limits().map(|(_, share)| share)
     }
 
     /// What is in flight, and how many wait.
@@ -161,42 +211,67 @@ impl Gate {
         (counts.in_flight, waiting)
     }
 
-    /// Room for a transaction that may take `locks`, waited for until `end`:
-    /// what was in flight and the share, where none came.
-    pub(crate) fn enter(
+    /// Room for a transaction that may take `locks`, waited for until `end`.
+    /// `held` asks the server what its other sessions hold, for one that
+    /// passes the member's share.
+    pub(crate) fn enter<E>(
         self: &Arc<Self>,
         asks: Asks,
         locks: u64,
         end: Deadline,
-    ) -> Result<Place, (u64, u64)> {
+        held: impl Fn() -> Result<u64, E>,
+    ) -> Result<Place, NoRoom<E>> {
+        let turn = {
+            let mut counts = self.counts();
+            if locks == 0 || counts.limits().is_none() {
+                return Ok(Place::uncounted());
+            }
+            let ticket = counts.next;
+            counts.next += 1;
+            counts.queue(asks).push_back(ticket);
+            Turn {
+                gate: self,
+                asks,
+                ticket,
+            }
+        };
+        // Dropped before the turn is, which counts again as it is left.
         let mut counts = self.counts();
-        if locks == 0 || counts.share().is_none() {
-            return Ok(Place::uncounted());
-        }
-        let ticket = counts.next;
-        counts.next += 1;
-        counts.queue(asks).push_back(ticket);
+        let mut others = None;
         loop {
             // Read at each look: a server restarted meanwhile has others.
-            let share = counts.share().unwrap_or(u64::MAX);
-            let came = counts.is_next(asks, ticket) && counts.fits(share, locks);
+            let (budget, share) = counts.limits().unwrap_or((u64::MAX, u64::MAX));
+            let its_turn = |counts: &Counts| {
+                counts.is_next(asks, turn.ticket)
+                    && (counts.in_flight == 0 || counts.in_flight + locks <= share)
+            };
+            let mut came = its_turn(&counts);
+            if came && locks > budget {
+                counts.says_too_wide(locks, budget);
+            } else if came && locks > share && !end.left().is_zero() {
+                // The counts let go as it asks: a write that comes goes ahead.
+                drop(counts);
+                let hold = held().map_err(NoRoom::Unasked)?;
+                others = Some(hold);
+                counts = self.counts();
+                came = its_turn(&counts) && hold + locks <= budget;
+            } else if locks > share {
+                came = false;
+            }
+            if came {
+                counts.in_flight += locks;
+                return Ok(Place {
+                    gate: Some(Arc::clone(self)),
+                    locks,
+                    wide: Arc::new(AtomicBool::new(locks > share)),
+                });
+            }
             let left = end.left();
-            if came || left.is_zero() {
-                counts.queue(asks).retain(|waits| *waits != ticket);
-                let in_flight = counts.in_flight;
-                if came {
-                    counts.in_flight += locks;
-                }
-                // The next may have room too, or be first now.
-                self.changed.notify_all();
-                return match came {
-                    true => Ok(Place {
-                        gate: Some(Arc::clone(self)),
-                        locks,
-                        wide: Arc::new(AtomicBool::new(locks > share)),
-                    }),
-                    false => Err((in_flight, share)),
-                };
+            if left.is_zero() {
+                return Err(match others.filter(|_| counts.in_flight == 0) {
+                    Some(others) => NoRoom::Server(others, budget),
+                    None => NoRoom::Share(counts.in_flight, share),
+                });
             }
             counts = self
                 .changed
@@ -339,21 +414,34 @@ impl Place {
 
     /// Whether its transaction may take `locks` in all: the more of them
     /// taken now where there is room, and never waited for, as it is begun.
-    pub(crate) fn grows_to(&mut self, locks: u64) -> bool {
+    /// Past the member's share, where it is alone and `held` leaves it room
+    /// on the server, asked once.
+    pub(crate) fn grows_to<E>(
+        &mut self,
+        locks: u64,
+        held: impl FnOnce() -> Result<u64, E>,
+    ) -> Result<bool, E> {
         let Some(gate) = self.gate.as_ref().filter(|_| locks > self.locks) else {
-            return true;
+            return Ok(true);
         };
-        let more = locks - self.locks;
         let mut counts = gate.counts();
-        let share = counts.share().unwrap_or(u64::MAX);
-        let room = counts.in_flight == self.locks || counts.in_flight + more <= share;
-        if room {
-            counts.in_flight += more;
-            drop(counts);
-            self.locks = locks;
-            self.wide.fetch_or(locks > share, Ordering::Relaxed);
+        let (budget, share) = counts.limits().unwrap_or((u64::MAX, u64::MAX));
+        let alone = counts.in_flight == self.locks;
+        let in_all = counts.in_flight - self.locks + locks;
+        if in_all > share && !alone {
+            return Ok(false);
         }
-        room
+        if locks > budget {
+            counts.says_too_wide(locks, budget);
+        }
+        // Its own from here on, so that none comes beside it as it asks: a
+        // transaction refused gives it all back as it ends.
+        counts.in_flight = in_all;
+        drop(counts);
+        self.locks = locks;
+        let room = locks <= share || locks > budget || held()? + locks <= budget;
+        self.wide.fetch_or(room && locks > share, Ordering::Relaxed);
+        Ok(room)
     }
 }
 
@@ -369,6 +457,7 @@ impl Drop for Place {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicU64;
 
     /// A gate of a share of `share`, one member alone.
     fn gate(share: u64) -> Arc<Gate> {
@@ -376,6 +465,11 @@ mod tests {
         gate.joins((8, 8));
         gate.given(share);
         gate
+    }
+
+    /// No other session of the server holds a lock.
+    fn nobody() -> Result<u64, &'static str> {
+        Ok(0)
     }
 
     fn soon() -> Deadline {
@@ -448,7 +542,7 @@ mod tests {
         gate.joins((8, 8));
         gate.server(64, 107);
         let held: Vec<Place> = (0..4)
-            .map(|_| gate.enter(Asks::Read, 1_000_000, soon()).unwrap())
+            .map(|_| gate.enter(Asks::Read, 1_000_000, soon(), nobody).unwrap())
             .collect();
         assert_eq!(gate.in_flight(), (0, 0));
         drop(held);
@@ -458,12 +552,15 @@ mod tests {
     #[test]
     fn one_past_the_share_waits_to_its_own_time_and_then_is_refused() {
         let gate = gate(100);
-        let first = gate.enter(Asks::Read, 60, soon()).unwrap();
-        let beside = gate.enter(Asks::Read, 40, soon()).unwrap();
-        assert_eq!(gate.enter(Asks::Read, 1, soon()).unwrap_err(), (100, 100));
+        let first = gate.enter(Asks::Read, 60, soon(), nobody).unwrap();
+        let beside = gate.enter(Asks::Read, 40, soon(), nobody).unwrap();
+        assert_eq!(
+            gate.enter(Asks::Read, 1, soon(), nobody).unwrap_err(),
+            NoRoom::Share(100, 100)
+        );
         assert_eq!(gate.in_flight(), (100, 0), "it left the line");
         drop(first);
-        let after = gate.enter(Asks::Read, 60, soon()).unwrap();
+        let after = gate.enter(Asks::Read, 60, soon(), nobody).unwrap();
         drop((beside, after));
         assert_eq!(gate.in_flight(), (0, 0));
     }
@@ -471,24 +568,97 @@ mod tests {
     #[test]
     fn one_wider_than_the_share_goes_alone() {
         let gate = gate(100);
-        let small = gate.enter(Asks::Read, 10, soon()).unwrap();
-        assert!(gate.enter(Asks::Read, 500, soon()).is_err());
+        let small = gate.enter(Asks::Read, 10, soon(), nobody).unwrap();
+        assert!(gate.enter(Asks::Read, 500, soon(), nobody).is_err());
         drop(small);
-        let wide = gate.enter(Asks::Read, 500, soon()).unwrap();
-        assert!(gate.enter(Asks::Write, 1, soon()).is_err());
+        let wide = gate.enter(Asks::Read, 500, soon(), nobody).unwrap();
+        assert!(gate.enter(Asks::Write, 1, soon(), nobody).is_err());
         drop(wide);
-        assert!(gate.enter(Asks::Write, 1, soon()).is_ok());
+        assert!(gate.enter(Asks::Write, 1, soon(), nobody).is_ok());
+    }
+
+    /// A gate of a share of 100 in a budget of 400, its server's other
+    /// sessions holding what is stored.
+    fn beside(held: u64) -> (Arc<Gate>, Arc<AtomicU64>) {
+        let gate = Arc::<Gate>::default();
+        gate.joins((2, 8));
+        gate.given(400);
+        (gate, Arc::new(AtomicU64::new(held)))
+    }
+
+    #[test]
+    fn one_past_the_share_goes_once_its_server_has_room_and_a_write_before_it() {
+        let (gate, held) = beside(201);
+        let asked = |held: &AtomicU64| Ok::<u64, &str>(held.load(Ordering::Relaxed));
+        let refused = gate.enter(Asks::Read, 200, soon(), || asked(&held));
+        assert_eq!(refused.unwrap_err(), NoRoom::Server(201, 400));
+        assert_eq!(gate.in_flight(), (0, 0), "it left the line");
+
+        let waits = {
+            let (gate, held) = (Arc::clone(&gate), Arc::clone(&held));
+            std::thread::spawn(move || {
+                let place = gate.enter(Asks::Read, 200, long(), || asked(&held));
+                assert_eq!(gate.in_flight().0, 200);
+                assert!(place.unwrap().wide().load(Ordering::Relaxed));
+            })
+        };
+        waits_for(&gate, 1);
+        let write = gate.enter(Asks::Write, 100, soon(), nobody).unwrap();
+        held.store(200, Ordering::Relaxed);
+        std::thread::sleep(2 * LOOKS_EVERY);
+        assert_eq!(gate.in_flight(), (100, 1), "never beside another");
+        drop(write);
+        waits.join().unwrap();
+        assert_eq!(gate.in_flight(), (0, 0));
+    }
+
+    #[test]
+    fn one_that_comes_as_a_wide_one_asks_goes_ahead_and_a_failed_ask_leaves_the_line() {
+        let (gate, _) = beside(0);
+        let came = std::cell::RefCell::new(None);
+        let wide = gate.enter(Asks::Read, 200, soon(), || {
+            let write = gate.enter(Asks::Write, 10, soon(), nobody).unwrap();
+            came.borrow_mut().get_or_insert(write);
+            nobody()
+        });
+        assert_eq!(wide.unwrap_err(), NoRoom::Share(10, 100));
+        came.take();
+        let failed = gate.enter(Asks::Read, 200, long(), || Err("unread"));
+        assert_eq!(failed.unwrap_err(), NoRoom::Unasked("unread"));
+        assert_eq!(gate.in_flight(), (0, 0));
+    }
+
+    #[test]
+    fn one_past_the_budget_asks_nothing() {
+        let (gate, _) = beside(0);
+        let asks = || -> Result<u64, &str> { panic!("asked") };
+        let mut place = gate.enter(Asks::Read, 401, soon(), asks).unwrap();
+        assert!(place.grows_to(500, asks).unwrap());
+    }
+
+    #[test]
+    fn a_place_that_grows_past_the_share_asks_once_and_never_waits() {
+        let (gate, _) = beside(0);
+        let mut place = gate.enter(Asks::Read, 50, soon(), nobody).unwrap();
+        assert!(place.grows_to(200, || Ok::<_, &str>(200)).unwrap());
+        assert!(place.wide().load(Ordering::Relaxed));
+        drop(place);
+        let mut place = gate.enter(Asks::Read, 50, soon(), nobody).unwrap();
+        assert!(!place.grows_to(200, || Ok::<_, &str>(201)).unwrap());
+        assert!(!place.wide().load(Ordering::Relaxed), "nothing was read");
+        drop(place);
+        assert_eq!(gate.in_flight(), (0, 0));
     }
 
     #[test]
     fn a_write_goes_ahead_of_the_reads_that_wait_and_they_go_in_turn() {
         let gate = gate(100);
-        let held = gate.enter(Asks::Read, 100, soon()).unwrap();
+        let held = gate.enter(Asks::Read, 100, soon(), nobody).unwrap();
         let (said, order) = std::sync::mpsc::channel();
         let waits = |name: &'static str, asks: Asks, waiting: usize| {
             let (at, said) = (Arc::clone(&gate), said.clone());
             let thread = std::thread::spawn(move || {
-                let _place = at.enter(asks, 100, long()).unwrap();
+                let _place = at.enter(asks, 100, long(), nobody).unwrap();
                 said.send(name).unwrap();
             });
             waits_for(&gate, waiting);
@@ -510,14 +680,14 @@ mod tests {
     #[test]
     fn a_place_grows_where_there_is_room_and_never_waits() {
         let gate = gate(100);
-        let mut place = gate.enter(Asks::Read, 40, soon()).unwrap();
-        assert!(place.grows_to(60));
-        assert!(place.grows_to(10), "less is no more");
-        let beside = gate.enter(Asks::Read, 40, soon()).unwrap();
-        assert!(!place.grows_to(61));
+        let mut place = gate.enter(Asks::Read, 40, soon(), nobody).unwrap();
+        assert!(place.grows_to(60, nobody).unwrap());
+        assert!(place.grows_to(10, nobody).unwrap(), "less is no more");
+        let beside = gate.enter(Asks::Read, 40, soon(), nobody).unwrap();
+        assert!(!place.grows_to(61, nobody).unwrap());
         assert_eq!(gate.in_flight(), (100, 0));
         drop(beside);
-        assert!(place.grows_to(500), "alone");
+        assert!(place.grows_to(500, nobody).unwrap(), "alone");
         drop(place);
         assert_eq!(gate.in_flight(), (0, 0));
     }
@@ -527,7 +697,7 @@ mod tests {
         let gate = gate(100);
         let at = Arc::clone(&gate);
         let panicked = std::thread::spawn(move || {
-            let _place = at.enter(Asks::Write, 100, soon()).unwrap();
+            let _place = at.enter(Asks::Write, 100, soon(), nobody).unwrap();
             panic!("the transaction's");
         });
         assert!(panicked.join().is_err());

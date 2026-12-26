@@ -6,6 +6,11 @@
 //! then. A transaction that finds more once begun takes the more where
 //! there is room and is refused where there is none, never waiting as it
 //! holds a snapshot or a lock: what it found is known to the next.
+//!
+//! KNOWN GAP: a server whose owner set `plan_cache_mode =
+//! force_generic_plan` locks more than is counted here: a statement run
+//! again on a session is planned for any ranges, and locks every month the
+//! lake keeps.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Mutex, PoisonError};
@@ -15,7 +20,7 @@ use meridian_clock::Deadline;
 use postgres::{GenericClient, Transaction};
 
 use super::{unavailable, Connection, PostgresStore, Result, StoreError};
-use crate::gate::{Asks, LockTables, Place, A_MONTH_READ, A_MONTH_WRITTEN};
+use crate::gate::{Asks, LockTables, NoRoom, Place, A_MONTH_READ, A_MONTH_WRITTEN};
 use crate::leaves::MONTHS_A_TRANSACTION;
 use crate::row::Observation;
 
@@ -41,6 +46,10 @@ const RANGES_AND_MONTHS: &str = "SELECT p.dataset,
 const EVERY_MONTH: &str = "SELECT count(*) FROM pg_inherits m
        JOIN pg_inherits r ON r.inhrelid = m.inhparent
       WHERE r.inhparent = 'lake_row'::regclass";
+
+/// The locks every other session of the server holds, in whichever database.
+const HELD_BY_OTHERS: &str = "SELECT count(*) FROM pg_locks
+      WHERE pid IS DISTINCT FROM pg_backend_pid()";
 
 /// The months' tables a store knows of.
 #[derive(Debug, Default)]
@@ -121,6 +130,15 @@ pub(super) fn ranges_and_months(
         .collect())
 }
 
+/// What the other sessions of `client`'s server hold in its lock table.
+fn held_by_others(client: &mut impl GenericClient) -> Result<u64> {
+    let held: i64 = client
+        .query_one(HELD_BY_OTHERS, &[])
+        .map_err(unavailable)?
+        .get(0);
+    Ok(held as u64)
+}
+
 impl PostgresStore {
     /// The store, one of `connections` the lake's members may hold to its
     /// database in all, as the chart counts them: its share of the locks
@@ -170,18 +188,28 @@ impl PostgresStore {
                 until = caller;
             }
         }
-        self.joined
-            .gate()
-            .enter(asks, locks, until)
-            .map_err(|(in_flight, share)| {
-                no_room(
-                    asks,
-                    &format!(
-                        "{locks} locks, beside the {in_flight} its member's others may take of a \
-                         share of {share}"
-                    ),
-                )
-            })
+        // On this store's own server: a read replica may share a gate with
+        // another, each with a lock table of its own. The session goes back
+        // as it is answered.
+        let held = || held_by_others(&mut *self.conn_by(until)?);
+        let entered = self.joined.gate().enter(asks, locks, until, held);
+        entered.map_err(|none| match none {
+            NoRoom::Share(others, share) => no_room(
+                asks,
+                &format!(
+                    "{locks} locks, beside the {others} its member's others may take of a \
+                     share of {share}"
+                ),
+            ),
+            NoRoom::Server(others, budget) => no_room(
+                asks,
+                &format!(
+                    "{locks} locks, beside the {others} its server's other sessions hold, of a \
+                     budget of {budget}"
+                ),
+            ),
+            NoRoom::Unasked(failed) => failed,
+        })
     }
 
     /// A session for the transaction that holds `place`, closed after one
@@ -242,15 +270,11 @@ impl PostgresStore {
 
     /// A session for a statement that names no range, and its place: it
     /// locks every month the lake keeps.
-    ///
-    /// KNOWN GAP: one that needs more than the member's whole share goes
-    /// uncounted, as before the gate. The datasets' listing's counts alone
-    /// are read so.
     pub(super) fn conn_to_read_every_month(&self) -> Result<(Place, Connection)> {
         let end = self.given_up_at();
-        let Some(share) = self.joined.gate().share() else {
+        if self.joined.gate().share().is_none() {
             return self.conn_at(Place::uncounted(), end);
-        };
+        }
         let known = *self.months.every();
         let months = match known.filter(|(_, until)| !until.left().is_zero()) {
             Some((months, _)) => months,
@@ -265,11 +289,7 @@ impl PostgresStore {
                 months as u64
             }
         };
-        let locks = months * A_MONTH_READ;
-        let place = match locks <= share {
-            true => self.room(Asks::Read, locks, end)?,
-            false => Place::uncounted(),
-        };
+        let place = self.room(Asks::Read, months * A_MONTH_READ, end)?;
         self.conn_at(place, end)
     }
 
@@ -283,7 +303,7 @@ impl PostgresStore {
         place: &mut Place,
     ) -> Result<Vec<String>> {
         let found = ranges_and_months(client, datasets)?;
-        self.read_holds(place, datasets, &found)?;
+        self.read_holds(client, place, datasets, &found)?;
         Ok(super::with_their_own(datasets, found.into_keys()))
     }
 
@@ -291,13 +311,14 @@ impl PostgresStore {
     /// to `place`.
     fn read_holds(
         &self,
+        client: &mut impl GenericClient,
         place: &mut Place,
         datasets: &[String],
         found: &BTreeMap<String, u64>,
     ) -> Result<()> {
         self.know(datasets, found);
         let locks = found.values().sum::<u64>() * A_MONTH_READ;
-        match place.grows_to(locks) {
+        match place.grows_to(locks, || held_by_others(client))? {
             true => Ok(()),
             false => Err(no_room(Asks::Read, &grown(locks))),
         }
@@ -371,7 +392,7 @@ impl PostgresStore {
             false => known.values().sum(),
         };
         room.locks += months * A_MONTH_WRITTEN;
-        match room.place.grows_to(room.locks) {
+        match room.place.grows_to(room.locks, || held_by_others(tx))? {
             true => Ok(()),
             false => Err(no_room(Asks::Write, &grown(room.locks))),
         }
@@ -399,7 +420,7 @@ impl PostgresStore {
 }
 
 fn grown(locks: u64) -> String {
-    format!("{locks} locks, more than were asked for: months were made since they were counted")
+    format!("{locks} locks, more than were asked for before it began")
 }
 
 /// Refused for load, before anything is sent or with nothing kept: a read

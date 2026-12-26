@@ -634,3 +634,113 @@ fn a_member_on_two_databases_of_one_server_counts_them_at_one_gate() {
     assert_eq!(first.locks_in_flight(), second.locks_in_flight());
     assert_eq!(first.locks_in_flight().1, 0);
 }
+
+/// A store whose share is half its budget, `budget` and no more than what a
+/// transaction of the test may take: any lock another session of the server
+/// holds, and `other` holds one, leaves it no room.
+struct Narrowed {
+    store: Arc<PostgresStore>,
+    tables: LockTables,
+    other: postgres::Client,
+}
+
+impl Narrowed {
+    fn at(lake: &Lake, budget: u64) -> Self {
+        let tables = LockTables::default();
+        let store = lake.member(1).among(2).sharing(&tables);
+        let mut other = lake.raw();
+        other
+            .batch_execute("BEGIN; SELECT pg_advisory_xact_lock(1)")
+            .unwrap();
+        Self {
+            store: Arc::new(store.with_lock_budget(budget)),
+            tables,
+            other,
+        }
+    }
+
+    /// Room on the server for anything it asks from here on.
+    fn widened(&self, lake: &Lake) -> PostgresStore {
+        let beside = lake.member(1).sharing(&self.tables);
+        beside.with_lock_budget(1_000_000)
+    }
+
+    fn refuses(&self, ask: impl FnOnce() -> Result<(), StoreError>) {
+        let ended = answering::until(Deadline::after(Duration::from_millis(400)), ask);
+        let said = ended.unwrap_err().to_string();
+        assert!(said.contains(meridian_bus::OUT_OF_LOCKS), "{said}");
+        assert!(said.contains("its server's other sessions hold"), "{said}");
+        assert_eq!((self.store.locks_in_flight().1, self.waiting()), (0, 0));
+    }
+
+    fn waiting(&self) -> usize {
+        self.store.locks_in_flight().2
+    }
+}
+
+/// One past the member's share is begun once the server's other sessions
+/// leave it room, which only the server knows. It waits holding neither the
+/// member's one session nor a head's lock, and a write goes ahead of it.
+#[test]
+fn a_read_past_the_share_waits_for_room_among_its_servers_other_sessions() {
+    let lake = Lake::of(2);
+    let [narrow, wide] = &lake.datasets[..] else {
+        panic!("two")
+    };
+    lake.made(wide, MONTHS..5 * MONTHS);
+    let member = Narrowed::at(&lake, 5 * A_READ);
+    let store = &member.store;
+    member.refuses(|| read(store, wide).map(drop));
+    // Within the share, the server is not asked.
+    assert_eq!(read(store, narrow).unwrap(), ["m0"]);
+
+    let waits = {
+        let (store, wide) = (Arc::clone(store), wide.clone());
+        std::thread::spawn(move || read(&store, &wide))
+    };
+    assert!(soon(|| member.waiting() == 1), "it never waited");
+    let row = vec![trade(narrow, "w", "INS-1", FROM_NS + 1)];
+    store.record(narrow, row, 2).unwrap();
+    assert_eq!(member.waiting(), 1, "the write went ahead of it");
+    lake.raw()
+        .execute("SELECT 1 FROM lake_partition FOR UPDATE NOWAIT", &[])
+        .expect("no head is held");
+
+    let _beside = member.widened(&lake);
+    assert_eq!(waits.join().unwrap().unwrap(), ["m0"]);
+    assert_eq!(store.locks_in_flight().1, 0);
+}
+
+/// One that finds itself past the share once begun asks once, and is refused
+/// for load where there is no room: it never waits holding its snapshot.
+#[test]
+fn a_read_that_grows_past_the_share_is_begun_only_where_its_server_has_room() {
+    let lake = Lake::of(1);
+    let dataset = &lake.datasets[0];
+    let mut member = Narrowed::at(&lake, 5 * A_READ);
+    assert_eq!(read(&member.store, dataset).unwrap(), ["m0"]);
+    lake.made(dataset, MONTHS..5 * MONTHS);
+    let asked = std::time::Instant::now();
+    let said = read(&member.store, dataset).unwrap_err().to_string();
+    assert!(asked.elapsed() < Duration::from_secs(2), "it waited");
+    assert!(said.contains(meridian_bus::OUT_OF_LOCKS), "{said}");
+    assert_eq!(member.store.locks_in_flight().1, 0);
+    // Known now, it waits its turn as any does.
+    member.refuses(|| read(&member.store, dataset).map(drop));
+    member.other.batch_execute("ROLLBACK").unwrap();
+
+    let _beside = member.widened(&lake);
+    assert_eq!(read(&member.store, dataset).unwrap(), ["m0"]);
+}
+
+/// The datasets' listing's counts name no range: they lock every month the
+/// lake keeps, and are counted at them however many.
+#[test]
+fn the_listings_counts_past_the_share_wait_for_room_too() {
+    let lake = Lake::of(3);
+    let member = Narrowed::at(&lake, 3 * A_READ);
+    let store = &member.store;
+    member.refuses(|| store.quality_counts().map(drop));
+    let _beside = member.widened(&lake);
+    assert_eq!(store.quality_counts().unwrap().len(), 3);
+}
