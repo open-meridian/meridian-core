@@ -35,12 +35,8 @@ use crate::store::{
 /// The book's change log's domain in its component topics.
 pub const DOMAIN: &str = "book";
 
-/// The topic a command is handed to its partition's writer group on (step
-/// 3d; the resilience spec's section 6.7): the public command, unchanged.
-pub const INTERNAL_COMMAND: &str = "platform.book.internal.command";
-
-/// Whether `topic` is one of the book's commands, which a member hands to
-/// the writer group owning its account's partition.
+/// Whether `topic` is one of the book's commands, which the writer group
+/// owning its account's partition writes.
 pub fn is_command(topic: &str) -> bool {
     topic
         .strip_prefix("platform.book.")
@@ -447,11 +443,15 @@ impl Store for Writer {
         self.inner.answers_as_routed(partition)
     }
 
+    fn owner_named(&self, partition: &str, group: u32) -> meridian_pb::v1::OwnershipFacts {
+        self.inner.owner_named(partition, group)
+    }
+
     fn settle_move(&self, account_id: &str) -> Result<()> {
         self.inner.settle_move(account_id)
     }
 
-    fn switch_account(&self, account_id: &str, from: &str, to: &str) -> Result<()> {
+    fn switch_account(&self, account_id: &str, from: &str, to: &str) -> Result<bool> {
         self.inner.switch_account(account_id, from, to)
     }
 
@@ -654,6 +654,10 @@ impl Store for Writer {
 
     fn control_head(&self) -> Result<Option<u64>> {
         self.inner.control_head()
+    }
+
+    fn control_sequence(&self) -> Result<u64> {
+        self.inner.control_sequence()
     }
 
     fn accounts_holding(&self, instrument_id: &str) -> Result<Vec<String>> {

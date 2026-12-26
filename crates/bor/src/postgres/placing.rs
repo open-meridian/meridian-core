@@ -56,6 +56,21 @@ pub(super) fn entry_held(
     Ok(held.map_err(unavailable)?.is_some())
 }
 
+/// How many of `opens`, each the book's own key of a move of `account`'s,
+/// the database `written` holds. One not answering in time is refused.
+pub(super) fn opened(written: &PostgresStore, account: &str, opens: &[String]) -> Result<usize> {
+    let (of, asked) = (account.to_string(), opens.to_vec());
+    let held: i64 = written.asked(account, move |tx| {
+        tx.query_one(
+            "SELECT count(DISTINCT idempotency_key) FROM book_entry
+              WHERE account_id = $1 AND idempotency_key = ANY($2) AND sender IN ('book', '')",
+            &[&of, &asked],
+        )
+        .map(|row| row.get(0))
+    })?;
+    Ok(held as usize)
+}
+
 /// The record's store name for the book's partitions.
 const BOOK: &str = "bor";
 
@@ -224,7 +239,7 @@ impl PostgresStore {
         if !self.groups.owns(&named) {
             return Ok(Some(Found::Elsewhere(named)));
         }
-        if self.database_of_partition(&named, held.database) != self.database_number() {
+        if self.written_elsewhere(account_id, &held)? {
             return Ok(Some(Found::Elsewhere(named)));
         }
         Ok(Some(if held.placed_first() {
@@ -235,13 +250,13 @@ impl PostgresStore {
     }
 
     /// [`Self::found`] for an act this member's view holds in another
-    /// group's partition, read before it is handed on (M2 4.5, "which
+    /// group's partition, read before its owner is named (M2 4.5, "which
     /// wins: the record's row"; 6.2; DL 2026-12-24, "an act that lands on a
     /// member of a silent database's group" and "PR 257's hand-on after
     /// its review"). The store asked is its own group's home, which may be
     /// silent while the account's is not.
     ///
-    /// - A key that is no account's never moves: handed on where it
+    /// - A key that is no account's never moves: its owner is where it
     ///   starts, nothing read. A pause, on `~control`, never waits on a
     ///   database that is not its own.
     /// - One partition, one database, or no record wired:
@@ -251,15 +266,19 @@ impl PostgresStore {
     ///   group's partition, that group answers for it and no database is
     ///   asked -- one read of this database fewer than [`Self::found`]
     ///   makes.
-    /// - Naming a partition of this group's, or holding no row: this
+    /// - Naming a partition of this group's in another of its databases:
+    ///   acted on there, this one asked nothing. Its own row says nothing
+    ///   of an account written elsewhere: silent, it refused an act on a
+    ///   healthy database for its outage; stale, left by a let-go that
+    ///   failed, it held the act for as long as it stayed.
+    /// - Naming a partition written here, or holding no row: this
     ///   database's own row, read as another database's is
     ///   ([`Self::account_row_asked`]); unread, the act is refused, to be
     ///   asked again. The record naming this group's partition and the row
     ///   another group's, the account is between its close and its switch
     ///   in the record, this group's to make (M2 4.2): held for it,
-    ///   whatever database the row's partition is written in -- handed to
-    ///   the group it goes to, that group hands it back by the record's
-    ///   row until its caller's deadline. Otherwise the row decides as in
+    ///   whatever database the row's partition is written in, never sent
+    ///   on to the group it goes to. Otherwise the row decides as in
     ///   [`Self::found`]. A record holding no row is never taken for an
     ///   account placed nowhere while that row is unread: the seed reads
     ///   the journals, so an account placed before it and never written
@@ -274,7 +293,7 @@ impl PostgresStore {
     /// checkout's wait and on the statement, not on the pool's check of an
     /// idle session, which a database that went silent holds until the
     /// network ends it (`tcp_user_timeout`).
-    pub(super) fn found_to_hand_on(&self, account_id: &str) -> Result<Found> {
+    pub(super) fn found_by_record_first(&self, account_id: &str) -> Result<Found> {
         if !crate::store::is_account(account_id) {
             return Ok(Found::Here(first_partition_of(account_id).to_string()));
         }
@@ -283,12 +302,14 @@ impl PostgresStore {
         }
         match self.recorded_now(account_id) {
             Ok(None) => self.found(account_id),
-            // INTERIM(v32): the record names a partition the book has closed and moved on from, the account opened elsewhere since -- after a rollback to a release from before the record, a move there and an upgrade again -- so once the member of the account's group has forgotten it, its acts are handed to the closed partition's group, which holds them, and refused until then; ended by the seed run again, which follows the journals (the second review of PR 257's hand-on, finding 1)
+            // INTERIM(v32): the record names a partition the book has closed and moved on from, the account opened elsewhere since -- after a rollback to a release from before the record, a move there and an upgrade again -- so once the member of the account's group has forgotten it, its acts are refused naming the closed partition's group, which holds them, until then; ended by the seed run again, which follows the journals (the second review of PR 257's hand-on, finding 1)
             // INTERIM(v32): the record names a partition the book has closed and moved on from where the control database lost the move's switch, by a failover or by a restore to before it: the account's acts are refused as after a rollback, until then; ended by the reconcile of the record with the books at its new generation (the second review of PR 257's hand-on, finding 1)
             Ok(Some(Some(held))) if !self.groups.owns(&held.partition) => {
                 Ok(Found::Elsewhere(held.partition))
             }
-            // INTERIM(v32): this database's own row is asked where the record's item row places this group's partition in another database, so with this member's home silent and its view naming another group's partition, an act on its own group's item in a healthy database is refused for the outage, until rows PR 1c answers it as elsewhere and hands it to this group's database before any batch here; and where that own row is a stale one, left by let-gos that failed, naming another group's partition while the record places the account in this group's other database, the act is held as between its close and its switch for as long as the row stays, ended by the same answer (the review of PR 257's hand-on, finding 6; its second review, finding 4)
+            Ok(Some(Some(held))) if self.written_elsewhere(account_id, &held)? => {
+                Ok(Found::Elsewhere(held.partition))
+            }
             Ok(Some(held)) => match self.account_row_asked(account_id)? {
                 Some(here) if held.is_some() && !self.groups.owns(&here) => {
                     Ok(Found::Switching(here))
@@ -302,6 +323,17 @@ impl PostgresStore {
         }
     }
 
+    /// Whether the record's row `held` of `account_id`, in a partition of
+    /// this group's, places it in another of the book's databases.
+    fn written_elsewhere(
+        &self,
+        account_id: &str,
+        held: &meridian_changes::account::Recorded,
+    ) -> Result<bool> {
+        self.placed_in_reach(account_id, held)?;
+        Ok(self.database_of_partition(&held.partition, held.database) != self.database_number())
+    }
+
     /// Whether `account_id` needs placing by this database's own row of
     /// it, read as another database's is ([`Self::account_row_asked`]):
     /// none, it does. Unread, it is refused, to be asked again, never
@@ -309,7 +341,7 @@ impl PostgresStore {
     /// asks it of the database the record's first placement names, and of
     /// its own for an account the record holds no row of: one placed
     /// before the record's seed and never written has a row here and none
-    /// in the record (DL 2026-12-24, as [`Self::found_to_hand_on`]). With
+    /// in the record (DL 2026-12-24, as [`Self::found_by_record_first`]). With
     /// one database there is no other to be silent, and the read waits for
     /// the pool as every read of it does: a busy pool is no refusal.
     pub(crate) fn placement_needed_by_row(&self, account_id: &str) -> Result<bool> {
@@ -357,18 +389,24 @@ impl PostgresStore {
     /// held now: won only by the holder of the seat of the writer group
     /// `from` is in. Nothing where no record is wired. The record's row is
     /// read first (DL 2026-12-20, item 4 Q2), and is the target-side check
-    /// before an open handed on: a row in `to` is the switch made (by the
+    /// before an open: a row in `to` is the switch made (by the
     /// source's writer, or before an answer was lost), and the open goes
     /// ahead with nothing more written; a row in `from` is switched here
-    /// where this member writes `from`, and handed to the group that does
-    /// otherwise, as its close was -- never switched at another group's
-    /// seat; a row in neither, or none, is refused, named, and nothing
+    /// where this member writes `from`, and refused as not the owner's
+    /// otherwise, naming the group that does -- never switched at another
+    /// group's seat; a row in neither, or none, is refused, named, and nothing
     /// opened: it is left for a person. A record that does not answer
     /// refuses, naming the control database, and the move's open is not
     /// made by it.
-    pub(crate) fn switched_in_record(&self, account_id: &str, from: &str, to: &str) -> Result<()> {
+    /// Whether this call made the switch.
+    pub(crate) fn switched_in_record(
+        &self,
+        account_id: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<bool> {
         let Some(placing) = self.placing.get() else {
-            return Ok(());
+            return Ok(false);
         };
         let not_switched = |words: String| {
             StoreError::Unavailable(format!(
@@ -377,7 +415,7 @@ impl PostgresStore {
             ))
         };
         match self.recorded(account_id)? {
-            Some(Some(held)) if held == to => return Ok(()),
+            Some(Some(held)) if held == to => return Ok(false),
             Some(Some(held)) if held == from => {}
             held => {
                 let holds = match held.flatten() {
@@ -397,7 +435,6 @@ impl PostgresStore {
         }
         if !self.groups.owns(from) {
             let group = self.groups.owner(from);
-            meridian_bus::owners::hand_to_named(group);
             return Err(StoreError::NotOwned {
                 group,
                 partition: from.to_string(),
@@ -409,10 +446,10 @@ impl PostgresStore {
             ))
         })?;
         match meridian_changes::account::move_to(&*placing.open, account_id, from, to, &holder) {
-            Ok(_) => Ok(()),
+            Ok(_) => Ok(true),
             Err(meridian_changes::assignment::NotSet::Refused(words)) => {
                 match self.recorded(account_id)? {
-                    Some(Some(held)) if held == to => Ok(()),
+                    Some(Some(held)) if held == to => Ok(false),
                     _ => Err(not_switched(words)),
                 }
             }
@@ -464,7 +501,6 @@ impl PostgresStore {
             if closed(self.account_row(account_id)?) {
                 return Ok(());
             }
-            // INTERIM(v32): a partition moved to another database while an account is closed in it and not opened leaves the account's rows in the database it left, where no open looks: the account is unwritable, and the sweep refused here every time, until an operator moves the partition back (CI 51900842543, "120 lost": kept, not lost; on main too, where it takes a member stopped between the close and the open); ended by B2 part 4 session 4, the move between databases refused at its let-go, under the head's lock, naming the accounts (CTO batch 1226c, Q2)
             return Err(StoreError::Unavailable(format!(
                 "account {account_id} is not opened: the database {from} is in now holds no row \
                  of it as it closed there: ask again"
@@ -573,16 +609,7 @@ impl PostgresStore {
         if opens.is_empty() {
             return Ok(false);
         }
-        let (of, asked) = (account.to_string(), opens.clone());
-        let held: i64 = written.asked(account, move |tx| {
-            tx.query_one(
-                "SELECT count(DISTINCT idempotency_key) FROM book_entry
-                  WHERE account_id = $1 AND idempotency_key = ANY($2) AND sender IN ('book', '')",
-                &[&of, &asked],
-            )
-            .map(|row| row.get(0))
-        })?;
-        Ok(held < opens.len() as i64)
+        Ok(opened(written, account, &opens)? < opens.len())
     }
 
     /// `accounts`' rows in `tx`'s database let go where they still name
@@ -1292,7 +1319,7 @@ impl PostgresStore {
     }
 
     /// `partition` opened by this writer from the record's row for it --
-    /// the handed-on open (M2 4.2 step 5; DL 2026-12-20, ruling A) -- where
+    /// the follower's open (M2 4.2 step 5; DL 2026-12-20, ruling A) -- where
     /// the row is open naming this writer's group and this database, and
     /// this member still holds its group's seat: the item's token learnt,
     /// and its head opened ([`Self::open_moved_in`]). Its epoch; none where

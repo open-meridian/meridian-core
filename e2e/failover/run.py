@@ -4711,11 +4711,10 @@ SCRUB_DAYS = 8
 def not_answered(began_ms, ended_ms):
     """The driver's writes refused or answered by nothing, whatever the
     cause, from `began_ms` to `ended_ms`: each its time, its kind and its
-    words. A write handed to a writer group whose writer is down is never
-    told "nothing serves": every group's queue is subscribed to the internal
-    topic, so the broker finds a responder, the absent group's member is
-    not there to answer, and the caller is refused at its deadline (stage
-    T's review, finding 7)."""
+    words. A write of a writer group whose writer is down is never told
+    "nothing serves", and is refused at its deadline (stage T's review,
+    finding 7): the book's, its asker holds for the owner (M5 5.4); the
+    lake's is handed on, on a topic every group's queue is subscribed to."""
     found = []
     for p in driver_lines("/tmp/refused"):
         said = refusal(p)
@@ -4764,8 +4763,8 @@ def rollout_served(s, what, began_ms, groups, held):
     timed out, whatever the cause, and how many were refused "nothing
     serves" -- and claimed against the shape's own bound for a member lost
     (1048, 1056; none is new). A writer group whose one member restarts is
-    not written meanwhile, and its writes are handed on and time out, never
-    told "nothing serves": counted here too (stage T's review, finding 7).
+    not written meanwhile, and its writes end at their deadline, never told
+    "nothing serves": counted here too (stage T's review, finding 7).
     With `held`, an upgrade made at two writer groups with one member each:
     none refused "nothing serves" at all, the public topic served by one
     group's writer throughout."""
@@ -6588,8 +6587,8 @@ def properties_broken(after):
 
 FLOOD = "drive-flood"
 FLOOD_DATASET = f"{FLOOD}:drive"
-# Its dataset asked of it, licensed here as served, not kept: what a lake
-# reader hands to its writer (contract v30, stage B; reader_hands_on).
+# Its dataset asked of it, licensed here as served, not kept: a read of it
+# needs the lake's writer (contract v30, stage B; unkept_reads_answered).
 FLOOD_UNKEPT = f"{FLOOD}:unkept"
 FLOOD_SECONDS = 60
 # Every other instance within its band during a flood: the data driver
@@ -6867,7 +6866,6 @@ def reader_held(s):
     s.check(probe_said.get("mode") == "reader", f"reader held: still a reader ({probe_said.get('mode')})")
 
 
-HANDED_ON = "a read handed to the writer: answered by it"
 # Reads of the flood's dataset served, not kept, each answered the price
 # served for it: enough that the broker's queue group gives the lake's
 # reader some (each read goes to one of two members).
@@ -6890,33 +6888,19 @@ def unkept_heard():
     return {k: int(v) for k, v in unkept_said().items() if v.isdigit()}
 
 
-def handed_list_prices(pod_name, since_s):
-    """The lake reader's list-prices reads handed to the writer and
-    answered by it, in the last `since_s` seconds."""
-    logs = kubectl("logs", pod_name, "-c", "lake", f"--since={since_s}s", check=False, quiet=True)
-    if logs.returncode != 0:
-        return 0
-    return sum(1 for line in logs.stdout.decode(errors="replace").splitlines()
-               if HANDED_ON in line and "platform.lake.query.list-prices" in line)
-
-
-def reader_hands_on(s):
+def unkept_reads_answered(s):
     """A read whose answer depends on the lake writer's own acts, taken by
     the lake's reader: the flood instance reads its dataset served, not kept,
     a price at a time, each read raising a want -- the writer's recorded act
     -- that the instance serves, so each answered the price served for its
-    want was answered by the writer. Asked at `r<n>`, a reader answers "not
-    the owner" naming `g<n>` and hands nothing on (M5 5.3; crates/lake
-    read_from_writer.rs); no log or count shows that refusal in a run. One
-    on `any` may still be handed on until part 4: said, never a condition."""
-    print("R: a lake reader hands its writer a read that depends on it", flush=True)
-    readers = pods("lake-reader")
-    if not readers:
-        s.check(False, "reader hands on: the lake has no reader")
+    want was answered by the writer. A reader hands no read on: it answers
+    "not the owner" naming `g<n>`, and the asker asks there (M5 5.3;
+    crates/lake read_from_writer.rs). No log or count shows that refusal."""
+    print("R: a read that depends on the lake's writer, taken by its reader, is answered", flush=True)
+    if not pods("lake-reader"):
+        s.check(False, "served, not kept: the lake has no reader")
         return
-    reader = readers[0]["metadata"]["name"]
     flood_entitled(s)
-    started = time.time()
     flood_set("unkept")
     try:
         # Until the licence and entitlement the run recorded are in force and
@@ -6927,13 +6911,10 @@ def reader_hands_on(s):
     said = unkept_said()
     heard = unkept_heard()
     wants = driver_file(FLOOD, "/tmp/unkept-wants.log").splitlines()
-    s.note(f"reader hands on: the flood's last read said {said}; it heard {len(wants)} want line(s), "
+    s.note(f"served, not kept: the flood's last read said {said}; it heard {len(wants)} want line(s), "
            f"the last {wants[-3:]}")
-    s.check(enough, f"reader hands on: {UNKEPT_READS} reads of the flood's dataset served, not kept, "
+    s.check(enough, f"served, not kept: {UNKEPT_READS} reads of the flood's dataset served, not kept, "
                     f"each answered the price served for its want ({heard})")
-    handed = handed_list_prices(reader, int(time.time() - started) + 5)
-    s.note(f"reader hands on: the lake's reader handed {handed} of those reads to the writer, each answered by "
-           f"it; not judged: a reader asked for one names its writer, and the asker asks it there (M5 5.3)")
 
 
 def api_addresses():
@@ -10445,8 +10426,11 @@ def write_scale(s):
 # ── Two writer groups (step 3d, stage G) ──────────────────────────────────
 
 # The internal topics a write is handed to its owning group on (the
-# resilience spec's section 6.7).
-WRITES_HANDED_ON = ("platform.lake.internal.record", "platform.book.internal.command")
+# resilience spec's section 6.7): the lake's writes of rows alone.
+WRITES_HANDED_ON = ("platform.lake.internal.record",)
+# The book's, which no member serves: its grant and its row stay in the
+# contract until 32.1.
+BOOK_INTERNAL = "platform.book.internal.command"
 
 
 def handed_on_counts():
@@ -10465,10 +10449,16 @@ def handed_on_counts():
             for sub in connection.get("subscriptions_list_detail", []) or []:
                 topic, _, tail = (sub.get("subject") or "").rpartition(".")
                 topic = topic.rpartition(".")[0]
-                if topic in WRITES_HANDED_ON and tail:
+                if topic in (*WRITES_HANDED_ON, BOOK_INTERNAL) and tail:
                     key = (topic, sub.get("qgroup", ""))
                     counts[key] = counts.get(key, 0) + int(sub.get("msgs", 0))
     return counts
+
+
+def book_acts_handed_on(counts):
+    """Each queue group of the book that serves its internal topic, with the
+    messages it took: none, since a book act is asked of its owner (M5 5.3)."""
+    return {group: n for (topic, group), n in counts.items() if topic == BOOK_INTERNAL}
 
 
 # The lake's control group's sweep, as lake-bin runs it (main.rs, "At start
@@ -10708,7 +10698,9 @@ def writer_groups(s):
             f"({p0} and {book_control})")
     s.check(acted.isdigit() and int(acted) > 0,
             f"writer groups: the driver's orders committed in P0 by the book's group 1 since ({acted} entries)")
-    # Handed on: each internal topic's messages to its group-1 queue group.
+    # Each internal topic's messages to its group-1 queue group. Only a lake
+    # write of rows is handed on. The book's group 1 was asked its own acts
+    # by their askers: its entries above, and none on the internal topic.
     # In `ha` a data plugin's lake writes reach every group by the lake's
     # write-ahead stream, never by a hand-off (section 6.1): there, group
     # 1's own place in the stream, moved since, says it took them.
@@ -10723,6 +10715,9 @@ def writer_groups(s):
             continue
         to_one = sum(n for (subject, group), n in counts.items() if subject == topic and group.endswith(".group-1"))
         s.check(to_one > 0, f"writer groups: writes handed to group 1 on {topic} ({to_one} as the broker counts)")
+    by_hand = book_acts_handed_on(counts)
+    s.check(not by_hand, f"writer groups: no member of the book serves {BOOK_INTERNAL}, so none took a message on it "
+            f"({by_hand or 'none'}, as the broker counts)")
     s.note(f"writer groups: the hand-offs by topic and queue group: {counts}")
     driver_rpo_held(s, "writer groups")
     print("G: two writer groups held", flush=True)
@@ -10817,9 +10812,9 @@ def main():
         except SystemExit as stopped:
             s.check(False, f"reader held: {stopped}")
         try:
-            reader_hands_on(s)
+            unkept_reads_answered(s)
         except SystemExit as stopped:
-            s.check(False, f"reader hands on: {stopped}")
+            s.check(False, f"served, not kept: {stopped}")
     if PROFILE == "reconfigure":
         try:
             reconfigure(s)

@@ -728,13 +728,8 @@ pub fn raise_to_token(
         let said = format!(
             "{FENCED} (this writer's {} at generation {}, {why})",
             to.epoch, to.generation
-        )
-        .replace('\'', "''");
-        tx.batch_execute(&format!(
-            "DO $refused$ BEGIN RAISE EXCEPTION USING ERRCODE = '{FENCED_STATE}',
-                MESSAGE = '{said}';
-             END $refused$"
-        ))
+        );
+        refused_as_fenced(tx, &said)
     };
     if held > to {
         refused(
@@ -1003,6 +998,20 @@ impl Spec {
             after_sequence: 0,
         })
     }
+}
+
+/// The refusal of a commit by the fence, in the trigger's own state, `said`
+/// its words: always an error, `tx` committing nothing after it.
+fn refused_as_fenced(
+    tx: &mut postgres::Transaction<'_>,
+    said: &str,
+) -> Result<(), postgres::Error> {
+    let said = said.replace('\'', "''");
+    tx.batch_execute(&format!(
+        "DO $refused$ BEGIN RAISE EXCEPTION USING ERRCODE = '{FENCED_STATE}',
+            MESSAGE = '{said}';
+         END $refused$"
+    ))
 }
 
 /// Whether a Postgres error is a commit refused by the fence.

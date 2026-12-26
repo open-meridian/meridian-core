@@ -6,7 +6,7 @@
 
 use super::shares::Found;
 use super::Spread;
-use crate::postgres::{answering_naming, Answered, PostgresStore, Share};
+use crate::postgres::{answering_naming, Answered, NotOpened, PostgresStore, Share};
 use crate::store::{Result, StoreError, CONTROL_PARTITION};
 
 /// What the account's rows, beside its partition's head, say of an answer.
@@ -64,6 +64,51 @@ impl Spread {
         )
     }
 
+    /// `partition` opened first where the record names it this writer's and
+    /// it is not open yet, for a read as for a write
+    /// ([`PostgresStore::opens_first`]). A read addressed to this writer that
+    /// its view does not name the owner of reads the record's row first. One
+    /// not opened, or the record silent, is read as before; one whose head's
+    /// database does not answer within the bound of a head is refused by
+    /// name, as where a read is made again there, never held for its pool.
+    pub(super) fn opens_asked(&self, partition: &str) -> Result<()> {
+        if self.replicas || !self.own().looks_up_in_record() {
+            return Ok(());
+        }
+        if !self.groups.owns(partition) {
+            if meridian_bus::routing::asked::now().is_none() {
+                return Ok(());
+            }
+            let Ok(Some(row)) = self.own().row_in_record(partition) else {
+                return Ok(());
+            };
+            for store in &self.stores {
+                store.sees_row(partition, &row);
+            }
+        }
+        if !self.groups.owns(partition) {
+            return Ok(());
+        }
+        let store = self.database(self.of(partition));
+        if store.serves(partition).is_err() {
+            store.head_at(partition, false).map_err(|failed| {
+                StoreError::RecordUnread(format!(
+                    "partition {partition}'s head in database {} could not be read ({failed}): \
+                     ask again",
+                    store.database_number()
+                ))
+            })?;
+            return Ok(());
+        }
+        match store.opens_first(partition) {
+            Err(NotOpened::Refused(failed)) => {
+                tracing::debug!(partition, %failed, "a partition read is not opened yet");
+                Ok(())
+            }
+            read => Ok(read?),
+        }
+    }
+
     /// [`Self::read_held`], as the record and the databases stand now: held
     /// ([`StoreError::Held`]) where the account's move is not opened yet.
     fn read_where_placed<T>(
@@ -80,6 +125,7 @@ impl Spread {
             meridian_changes::held::note(0);
             return Ok(answer);
         }
+        self.opens_asked(&partition)?;
         let mut found = Found::new();
         let (mut crossed_before, mut followed, mut named) = (false, false, false);
         let mut last = None;

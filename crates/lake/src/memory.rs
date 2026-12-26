@@ -6,6 +6,8 @@ use std::sync::Mutex;
 
 use meridian_domain::v1::{EntitlementsChangedEvent, SourcePriority};
 
+use meridian_changes::assignment::Assigned;
+
 use crate::row::{DataType, Observation};
 use crate::store::{
     as_assessed, as_flagged, closed_reason, counted, force_order, matches, Assessment,
@@ -80,6 +82,10 @@ pub struct MemoryStore {
     #[cfg(test)]
     #[allow(clippy::type_complexity)]
     as_routed: Mutex<Option<std::sync::Arc<dyn Fn(&str, Option<u32>) -> Result<()> + Send + Sync>>>,
+    /// What the ownership record answers of an item's row.
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    in_record: Mutex<Option<Box<dyn Fn(&str) -> Result<Option<Assigned>> + Send>>>,
     /// Whether every write-ahead batch is refused, as a store that cannot
     /// be reached refuses it.
     #[cfg(test)]
@@ -152,6 +158,15 @@ impl MemoryStore {
         answer: impl Fn(&str, Option<u32>) -> Result<()> + Send + Sync + 'static,
     ) {
         *self.as_routed.lock().unwrap() = Some(std::sync::Arc::new(answer));
+    }
+
+    /// `read` what the ownership record answers of an item's row.
+    #[cfg(test)]
+    pub(crate) fn answer_in_record(
+        &self,
+        read: impl Fn(&str) -> Result<Option<Assigned>> + Send + 'static,
+    ) {
+        *self.in_record.lock().unwrap() = Some(Box::new(read));
     }
 
     /// Refuse every write-ahead batch from now (`refused`), or take them
@@ -467,6 +482,15 @@ impl Store for MemoryStore {
         Ok(())
     }
 
+    /// No record: its rows are a test's stand-in.
+    fn row_of_owner(&self, _item: &str) -> Result<Option<Assigned>> {
+        #[cfg(test)]
+        if let Some(read) = self.in_record.lock().unwrap().as_ref() {
+            return read(_item);
+        }
+        Ok(None)
+    }
+
     fn says_owner(&self, _: &[String]) {}
 
     fn record(&self, dataset: &str, rows: Vec<Observation>, now_ns: i64) -> Result<Recorded> {
@@ -478,6 +502,7 @@ impl Store for MemoryStore {
             if said.as_ref().is_some_and(|(moved, ..)| moved == dataset) {
                 let (partition, group, marked) = said.take().unwrap();
                 if marked {
+                    // INTERIM(v32): a write of rows is marked to be handed on, as the lake's Postgres store marks one, until A2 (v32.2).
                     meridian_bus::owners::hand_to(group);
                 }
                 return Err(StoreError::NotOwned { partition, group });

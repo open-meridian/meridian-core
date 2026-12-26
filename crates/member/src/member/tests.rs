@@ -4185,9 +4185,7 @@ async fn a_writer_handing_every_write_on_fenced_while_it_serves_on_refuses_to_be
     ));
     let write = "platform.book.command.record-order";
     bus.serve(write, |_| Ok(("R".into(), vec![])));
-    bus.hand_writes_on("platform.book.internal.command", 1, move |topic| {
-        topic == write
-    });
+    bus.hand_writes_on(1, move |topic| topic == write);
     // Told to stop with no lease: every write handed on.
     assert!(bus.stop_writing_here(|_| false));
     assert!(bus.writes_nothing_here());

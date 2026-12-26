@@ -60,7 +60,7 @@ use minding::minding;
 #[cfg(test)]
 use minding::MINDED;
 use standing::StandingBy;
-pub use stopping::stop_writing;
+pub use stopping::DRAINS_AT_MOST;
 #[cfg(test)]
 use taking::given_back_where_refused;
 use taking::NotSeated;
@@ -376,8 +376,8 @@ struct ServingOnSeen {
     /// with: a fence and a stop that land together are put in one order
     /// (review-c5n2 L1).
     held: std::sync::Mutex<Held>,
-    /// The bus its owner values are answered on ([`ServingOn::on`]).
-    bus: std::sync::OnceLock<Arc<Bus>>,
+    /// What it leaves, answers and stops as it lets its seat go.
+    drain: stopping::Drain,
 }
 
 #[derive(Default)]
@@ -408,7 +408,7 @@ impl Default for ServingOn {
         Self(Arc::new(ServingOnSeen {
             at: tokio::sync::watch::channel(NOT_SERVING_ON).0,
             held: std::sync::Mutex::new(Held::default()),
-            bus: std::sync::OnceLock::new(),
+            drain: stopping::Drain::default(),
         }))
     }
 }
@@ -464,10 +464,13 @@ impl ServingOn {
     /// commits through every database, the epoch refusing only those of
     /// partitions raised, were let run meanwhile. Not serving on, nothing
     /// but that, said for good: told to stop after, it serves on no more
-    /// (review-c5n2 L1). Its owner values are left first either way
-    /// ([`ServingOn::leave_owners`]).
+    /// (review-c5n2 L1). Either way its owner values are left first and it
+    /// commits nothing more ([`ServingOn::stop_at_once`]).
     fn fence(&self, component: &str) {
-        self.leave_owners();
+        self.stop_at_once(|| self.refuse_serving_on(component));
+    }
+
+    fn refuse_serving_on(&self, component: &str) {
         let refuse = {
             let mut held = self.0.held.lock().expect("serving on poisoned");
             let serving = *held
@@ -568,7 +571,8 @@ async fn successor<L: Leases>(
 /// its lease given up where it still names it (ruled 2026-11-16); then its
 /// serve-on waited out where it serves on (ruled 2026-11-18, item 110;
 /// [`ServingOn`]) -- unless its own writer group's successor holds the
-/// lease.
+/// lease. What was delivered to it is answered before it ends, its lease
+/// given up already: nothing waits for a fenced writer's commits (M5 5.5).
 async fn fenced_stepping_down<L: Leases>(
     serving_on: &ServingOn,
     elector: Option<&tokio::sync::Mutex<Elector<L>>>,
@@ -576,9 +580,10 @@ async fn fenced_stepping_down<L: Leases>(
 ) {
     serving_on.fence(component);
     if let Some(elector) = elector {
-        let_go_stepping_down(serving_on, elector, component).await;
+        give_up_stepping_down(elector, component).await;
     }
     serving_on.fenced(component, elector).await;
+    serving_on.drain().await;
 }
 
 /// A member's settings, from what the chart sets.
@@ -1578,31 +1583,34 @@ impl Holding {
     /// [`serve_on_within`] for this writer, told to
     /// stop at `told_at_ns`, and known to its fence's step-downs (ruled
     /// 2026-11-18, item 110; [`ServingOn`]): fenced meanwhile, at the fence
-    /// it is not ready, commits nothing more -- `stop_committing`, every
-    /// database's ([`meridian_changes::Fence::stop`]), as a writer with no
+    /// it is not ready, commits nothing more -- by [`Holding::stops_by`],
+    /// every database's, as a writer with no
     /// lease told to stop does (review-c5n2 M2) -- and refuses its store's
     /// topics from here, to be asked again ([`Bus::refuse_from_here`]),
     /// one that already hands every write on, with no lease, too (ruled
     /// 2026-11-18, item 120: nothing more handed on by the owners it last
-    /// read); and it ends when this does, not at the fence. The owner values
-    /// it answers are left at the fence, else as this ends: before its lease
-    /// is given up.
-    pub async fn serve_on_until_another_group_serves<F, S>(
+    /// read); and it ends when this does, not at the fence. It is
+    /// drained as this ends, before its lease is given up.
+    pub async fn serve_on_until_another_group_serves<F>(
         &self,
         mine: u32,
         count: u32,
         told_at_ns: i64,
         look: F,
         bus: &Arc<Bus>,
-        stop_committing: S,
     ) -> ServedOn
     where
         F: Fn(i64, i64) -> Result<bool, String> + Send + Sync + 'static,
-        S: FnOnce() + Send + 'static,
     {
-        self.serve_on_saying(mine, count, told_at_ns, look, bus, stop_committing, || {
-            crate::mark_ready(false)
-        })
+        self.serve_on_saying(
+            mine,
+            count,
+            told_at_ns,
+            look,
+            bus,
+            || (),
+            || crate::mark_ready(false),
+        )
         .await
     }
 
@@ -1610,7 +1618,6 @@ impl Holding {
     /// the fence that this member is not ready: the process's readiness
     /// ([`crate::mark_ready`]), or a test's own, which leaves the process's
     /// to the tests that read it (review-c5n5 F5).
-    // INTERIM(v32): a planned stop does not answer what was already delivered to this member: a request in a handler as the process ends goes unanswered, and one taken after the fence is refused as fenced, until B2 part 4's drain answers each before the seat is let go (M5 5.5)
     #[allow(clippy::too_many_arguments)]
     async fn serve_on_saying<F, S, U>(
         &self,
@@ -1627,6 +1634,7 @@ impl Holding {
         S: FnOnce() + Send + 'static,
         U: FnOnce() + Send + 'static,
     {
+        self.serving_on.answers_on(bus);
         let fenced = Arc::clone(bus);
         let served = self
             .serving_on
@@ -1644,16 +1652,8 @@ impl Holding {
             )
             .await;
         // Its lease is given up next, and its process ends.
-        bus.leave_owners();
+        self.serving_on.drain().await;
         served
-    }
-
-    /// Give the lease up on a planned stop: the standby takes over at its
-    /// next look rather than after the lease lapses ([`release_on_stop`]).
-    pub async fn release(&self) {
-        if let Some(elector) = &self.elector {
-            release_on_stop(elector, self.component).await;
-        }
     }
 }
 
@@ -1837,7 +1837,8 @@ async fn renew_while_writing<L, D>(
             // it ends at once, serving on or not (the coordinator's ruling
             // of 2026-11-18 on review-c5n2 H1), the successor serving.
             Ok(Standing::HeldBy(holder)) if holder != me => {
-                serving_on.leave_owners();
+                serving_on.stop_at_once(|| ());
+                serving_on.drain().await;
                 return down(
                     component,
                     &format!("another member ({holder}) holds the lease"),
@@ -1899,14 +1900,23 @@ async fn give_up_if_mine<L: Leases>(elector: &mut Elector<L>, component: &str) {
 /// next look rather than after the lease lapses -- a write gap of up to the
 /// lease's duration (CI 43788516279: group 0's lake writer, its epoch
 /// passed, stepped down holding its lease, and its standby waited it out).
-/// Only a lease still this member's is released (`release_if_mine`). Its
-/// owner values are left before it ([`ServingOn::leave_owners`]).
+/// Only a lease still this member's is released (`release_if_mine`). It is
+/// drained before it, its lease renewed meanwhile ([`ServingOn::drain`]).
 pub async fn let_go_stepping_down<L: Leases>(
     serving_on: &ServingOn,
     elector: &tokio::sync::Mutex<Elector<L>>,
     component: &str,
 ) {
-    serving_on.leave_owners();
+    serving_on.drain().await;
+    give_up_stepping_down(elector, component).await;
+}
+
+/// The lease given up, of [`let_go_stepping_down`] and of a fence's
+/// step-down, which waits for nobody first.
+async fn give_up_stepping_down<L: Leases>(
+    elector: &tokio::sync::Mutex<Elector<L>>,
+    component: &str,
+) {
     let until = tokio::time::Instant::now() + STEP_DOWN_RELEASE;
     let released = tokio::time::timeout_at(until, async {
         elector
@@ -1958,6 +1968,8 @@ impl<L: Leases> SteppingDown<L> {
             fenced_stepping_down(&self.serving_on, self.elector.as_deref(), self.component).await;
         } else if let Some(elector) = &self.elector {
             let_go_stepping_down(&self.serving_on, elector, self.component).await;
+        } else {
+            self.serving_on.drain().await;
         }
     }
 }

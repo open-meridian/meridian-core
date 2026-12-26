@@ -20,8 +20,8 @@ async fn a_routed_move_whose_target_is_silent_says_its_open_is_owed_and_the_swee
     blocking(|| {
         let map = mapped(&h, &account, &from);
         let asks = || asked_by(&map, &account, |owner| moved_at(&h, owner, &account, &to));
-        // Group 1's member answers nothing handed to it.
-        let internal = (meridian_bor::writer::INTERNAL_COMMAND.to_string(), 1);
+        // Group 1's member answers nothing asked of it.
+        let internal = (meridian_bor::moves::MOVE_ACCOUNT.to_string(), 1);
         let serving = h.broker.groups.lock().unwrap().remove(&internal).unwrap();
         let wait = Duration::from_secs(3);
         let began = Instant::now();
@@ -44,6 +44,31 @@ async fn a_routed_move_whose_target_is_silent_says_its_open_is_owed_and_the_swee
             held,
             "opened once"
         );
+    });
+    blocking(move || drop(h));
+}
+
+/// Review of B2 part 4's book, finding 1: an account's source writer stopped
+/// between its close and its switch, its next one serving. One pass of the
+/// control group's sweep asks the source's writer, whose the switch is, and
+/// that writer asks the new partition's for the open. Before, the pass asked
+/// the new partition's writer, spent its one re-route on the source's, and
+/// left the account closed until the next.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn one_pass_of_the_sweep_opens_an_account_closed_and_not_switched() {
+    let h = blocking(two_databases);
+    let (from, to) = (partition_of(1, 0), partition_of(0, 0));
+    let account = accounts_in("ACC-4FA-SWEPT", &from, 1, &h.one.0, h.one.1.as_ref())
+        .await
+        .remove(0);
+    placing::stopped_after_its_close(&h, 1, &account, &from, &to).await;
+    blocking(|| {
+        let databases = [h.zero.1.database(0).clone(), h.zero.1.database(1).clone()];
+        let before = meridian_changes::now_ns() + 1_000_000_000;
+        meridian_bor::moves::finish_opens(&h.zero.0, h.zero.1.as_ref(), &databases, before);
+        assert_eq!(placing::held_in(&h, &account), Some(to.clone()), "switched");
+        assert!(placing::opened_in(&h, &account, &to), "opened in one pass");
+        acted(&h.zero.1, &account).expect("written where it went");
     });
     blocking(move || drop(h));
 }

@@ -55,8 +55,8 @@ pub(super) fn take_of(record: &str, group: u32, holder: &str) -> meridian_change
 /// writer from the record (M2 4.2 step 5; DL 2026-12-20, ruling A: the
 /// mover never opens at another group's partition): that group's member's
 /// stores over `urls`, each wired to `record` at its seat as held now, the
-/// one at the database the record's row names opening it -- the handed-on
-/// open. Its epoch.
+/// one at the database the record's row names opening it, as its
+/// follower does. Its epoch.
 pub(super) fn opened_by_its_writer(urls: &[&str], record: &str, partition: &str) -> u64 {
     open_asked_of_its_writer(urls, record, partition)
         .1
@@ -80,7 +80,7 @@ pub(super) fn open_asked_of_its_writer(
 
 /// [`open_asked_of_its_writer`], in the order a member starts in: its take
 /// `by` of its group's seat raised in each of its databases first (M2 4.1
-/// step 2), and only then the open handed on to it.
+/// step 2), and only then the open.
 pub(super) fn open_asked_once_raised(
     urls: &[&str],
     record: &str,
@@ -196,8 +196,8 @@ async fn the_targets_next_write_after_a_move_between_writer_groups_is_accepted_n
     assert!(matches!(ended, Ended::Moved(..)), "{ended:?}");
     let (ended, _) = blocking(|| moved_counting_opens(&h, &into_one, 1));
     assert!(matches!(ended, Ended::Moved(..)), "{ended:?}");
-    // Each written through its new group's member, then handed on from
-    // the other's.
+    // Each written through its new group's member, then asked at the
+    // other's, which names its owner.
     write_once(&h.zero.0, &zeros[0], 1).await.unwrap();
     write_once(&h.one.0, &ones[0], 2).await.unwrap();
     write_once(&h.one.0, &zeros[0], 3).await.unwrap();
@@ -592,16 +592,17 @@ async fn a_move_stopped_after_its_switch_is_finished_by_the_target_groups_next_w
     blocking(move || drop(h));
 }
 
-/// The handed-on open (M2 4.2 step 5; DL 2026-12-20, ruling A): the mover
-/// hands a partition it switched to another writer group to that group's
-/// member, which opens it from the record's row -- under the item's
+/// The follower's open (M2 4.2 step 5; DL 2026-12-20, ruling A): a
+/// partition the mover switched to another writer group is opened by that
+/// group's member from the record's row -- under the item's
 /// token, served on its own store -- before any write of it arrives. A
 /// read of it at that member, with no write since the move, is answered
-/// from an open head its writer serves. Before, nothing handed the open on: the head stayed let go, a copy's,
+/// from an open head its writer serves. Before, nothing made the open: the head stayed let go, a copy's,
 /// until the target group's first write of the partition.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_read_of_a_partition_moved_into_a_group_is_served_before_any_write_of_it() {
-    let h = blocking(two_databases_handing_opens);
+    let h = blocking(two_databases);
+    follows(&h.one.1);
     let partition = partition_of(0, 1);
     let accounts = accounts_in("ACC-5F-READ", &partition, 1, &h.zero.0, h.zero.1.as_ref()).await;
     write_once(&h.zero.0, &accounts[0], 1).await.unwrap();
@@ -616,8 +617,9 @@ async fn a_read_of_a_partition_moved_into_a_group_is_served_before_any_write_of_
         h.mover.run(&partition, 1, &Asked::default())
     });
     assert!(matches!(ended, Ok(Ended::Moved(..))), "{ended:?}");
-    // No write since the move: opened by group 1's writer, handed on.
+    // No write since the move: opened by group 1's writer, following it.
     blocking(|| {
+        opened_by_the_follower(&h.urls, &partition);
         let row = row_of(&h, &partition);
         assert_eq!((row.writer_group, row.database), (1, Some(1)), "{row:?}");
         let tips = heads_of(&h.urls, &partition);
@@ -666,15 +668,25 @@ pub(super) struct Next {
 }
 
 pub(super) fn next_member(h: &TwoDatabases, group: u32) -> Next {
+    next_member_reaching(h, group, &|_, url| url.to_string())
+}
+
+/// [`next_member`], its database `d` reached at `at(d, its URL)`.
+pub(super) fn next_member_reaching(
+    h: &TwoDatabases,
+    group: u32,
+    at: &dyn Fn(usize, &str) -> String,
+) -> Next {
     let groups = Groups::new(group, 2).unwrap();
     let held: Arc<std::sync::Mutex<Option<assignment::Mover>>> = Default::default();
     let open = opener(&h.record);
     let stores: Vec<Arc<PostgresStore>> = h
         .urls
         .iter()
-        .map(|url| {
+        .enumerate()
+        .map(|(d, url)| {
             let store = Arc::new(
-                PostgresStore::connect(url, 2)
+                PostgresStore::connect(&at(d, url), 2)
                     .unwrap()
                     .with_groups(groups)
                     .with_partitions(8),
@@ -982,7 +994,7 @@ pub(super) async fn a_move_into_the_first_group_with_its_seat_taken_at_the_open(
     })
 }
 
-// ---- The carrier of the handed-on open ------------------------------------
+// ---- The open from the record's row ----------------------------------------
 // (DL 2026-12-20, rows 5f's stopped questions, B)
 
 /// B, condition 4 (M2 4.1 step 4): a writer refused as fenced at its open
@@ -1136,7 +1148,7 @@ async fn an_account_moved_back_and_not_opened_yet_is_held_for_its_open_never_sen
         &back,
         Arc::new(|_| Err("its member stopped after the switch".into())),
     );
-    let stopped = super::placing::moved_by_request(&h, 0, &back, &from).await;
+    let stopped = asker::once(super::placing::moved_by_request(&h, 0, &back, &from)).await;
     points::disarm("book.account.switched", &back);
     assert!(stopped.is_err(), "stopped after its switch: {stopped:?}");
     assert_eq!(
@@ -1231,7 +1243,9 @@ async fn an_open_whose_named_source_holds_no_row_of_its_account_is_refused_by_na
         super::placing::stopped_after_its_close(&h, 0, account, &from, to).await;
         moving.push((account, to, held));
     }
-    let (ended, _) = blocking(|| moved_counting_opens(&h, &from, 1));
+    let closed: Vec<&str> = theirs[1..].iter().map(String::as_str).collect();
+    let moves = async { blocking(|| moved_counting_opens(&h, &from, 1)) };
+    let (ended, _) = left::as_before_the_refusal(&h, 0, &closed, moves).await;
     assert!(matches!(ended, Ended::Moved(..)), "{ended:?}");
     // Opened at group 1's database by its writer's next write there.
     write_once(&h.one.0, &theirs[0], 1).await.unwrap();
@@ -1277,8 +1291,8 @@ pub(super) fn swept(h: &TwoDatabases) -> Vec<Ended> {
 /// R5 F3 (M2 4.2, Crashes after step 4: the target group's writer finishes
 /// step 5 from the record; 2.3): a partition of group 1's the record
 /// placed in database 0 -- the count of databases raised -- moved home to
-/// database 1 by group 0's mover, its group unchanged, and its open not
-/// handed on. Group 1's next write of it finds its head let go in
+/// database 1 by group 0's mover, its group unchanged, and its open asked
+/// of nobody. Group 1's next write of it finds its head let go in
 /// database 0 and the record naming database 1, and is written there: it
 /// opens the partition from the record. Before, it was held at database
 /// 0's head to its deadline, and every write after it, until a sweep
@@ -1388,7 +1402,7 @@ async fn a_write_of_an_account_closed_toward_a_partition_that_left_its_group_is_
     );
     assert_eq!(
         handed, 0,
-        "held at group 1, never handed on before its switch"
+        "held at group 1, no other asked before its switch"
     );
     assert_eq!(
         blocking(|| h.one.1.of(&to)),
@@ -1424,7 +1438,8 @@ async fn a_partition_moved_out_and_back_leaves_an_account_that_left_it_as_it_is(
     super::placing::stopped_after_its_close(&h, 1, &account, &left, &to).await;
     let held = blocking(|| held_whole(&h, 1, &account));
     assert_eq!(held.0.as_deref(), Some(to.as_str()), "closed toward {to}");
-    moved_and_written(&h, &left, 0, &there).await;
+    let out = moved_and_written(&h, &left, 0, &there);
+    left::as_before_the_refusal(&h, 1, &[&account], out).await;
     moved_and_written(&h, &left, 1, &there).await;
     assert_eq!(
         blocking(|| held_whole(&h, 1, &account)),

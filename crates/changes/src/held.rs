@@ -318,6 +318,11 @@ impl Seat {
         self.own
     }
 
+    /// The lease duration its bounds are of.
+    pub fn within(&self) -> Duration {
+        self.bounds[self.own].within
+    }
+
     /// Taken before a statement that may confirm is sent to `database`.
     pub fn sending(&self, database: usize) -> Option<Sending> {
         self.bounds.get(database).map(Bound::sending)

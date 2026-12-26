@@ -904,6 +904,7 @@ impl PostgresStore {
                 if owner != mine {
                     // Handed here as its ranges' group, and no range here.
                     self.read_ranges_from_record(placing, dataset)?;
+                    // INTERIM(v32): the lake's hand-on of a write of rows to a group with no range of its dataset here, marked for the bus to pass, until A2 (v32.2) has each write's asker address its owners.
                     meridian_bus::owners::hand_to(owner);
                     return Err(StoreError::NotOwned {
                         partition: dataset.to_string(),

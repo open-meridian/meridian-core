@@ -948,6 +948,9 @@ pub struct Withdrawn {
 pub type Settled<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), BusError>> + Send + 'a>>;
 
+/// How many delivered requests are not answered ([`Backend::answered`]).
+pub type Unanswered<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = usize> + Send + 'a>>;
+
 /// What a server of the broker has refused a member of one topic, on the
 /// connection the member has now ([`Backend::refused`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1043,6 +1046,16 @@ pub trait Backend: Send + Sync {
         let _ = owner;
     }
 
+    /// Wait, `at_most`, for every request delivered here so far to be
+    /// answered, its answer handed to the broker: those of the topics told
+    /// to leave ([`Backend::leave_owner`]) up to the broker's hearing of it.
+    /// How many are not answered by then. Defaulted to none: an in-process
+    /// backend delivers nothing from elsewhere.
+    fn answered(&self, at_most: Duration) -> Unanswered<'_> {
+        let _ = at_most;
+        Box::pin(std::future::ready(0))
+    }
+
     /// Send as `sender` from now on (M5 4.1): the sender segment of every
     /// request. Defaulted to nothing: a backend with no wire names none.
     fn send_as(&self, sender: &str) {
@@ -1057,6 +1070,7 @@ pub trait Backend: Send + Sync {
         let _ = clock;
     }
 
+    // INTERIM(v32): the lake's hand-on of a write of rows asks one writer group by its header, and serves one, until A2 (v32.2) has each write's asker address its owners.
     /// Ask writer group `group` of whoever serves `topic` (step 3d; the
     /// resilience spec's section 6.7): a write handed to its partition's
     /// owner. Defaulted to an unaddressed ask: a backend with one member of

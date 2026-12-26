@@ -20,6 +20,7 @@ from .shellouts import check_shellouts
 from .size import check_size
 from .transactions import check_transactions
 from .conformance import check_conformance
+from .hand_on import NAMES, check_hand_on
 from .write_paths import check_write_paths
 
 
@@ -1042,6 +1043,50 @@ def self_test() -> int:
         expect("S11: an exception removed with no trailer fails",
                any("write_path_exceptions changed with no `Baseline-Change:`" in f
                    for f in check_baselines(root, dict(cfg, **gone), "HEAD~1")))
+
+        # T5: what handed a request on stays out, each name planted in turn.
+        plants = ("self.bus.hand_on(e)", "Bus::hand_on(&bus, e)", "owners::named_by_the_record(g)",
+                  "bor::serve_opens(&bus, d)", "mover.handing_opens(o)", "moves::opens_handed_on(b)",
+                  'let t = "platform.lake.internal.read-from-writer";', "meridian_bus::owners::hand_to(1)",
+                  "hand_to_named(1)", "crate::owners::NOT_THIS_GROUPS", "owners::answered_here()",
+                  "use meridian_bus::owners::{TAKE_SHARD, handed};", "h.get(WRITER_GROUP_HEADER)",
+                  'h.get("Meridian-Writer-Group")', "b.request_to_group(t, e, w, 1)", "b.serve_group(t, q, 1, h)",
+                  "bus.hand_writes_on(1, w)", "bus.route_writes_by(o)", "bus.hand_to_owner(1, t, e)",
+                  "hand_unless_refusing(r, t, e)", "bus.stop_writing_here(l)", "bus.refuse_from_here()",
+                  "bus.refused_once_fenced(t, h)", 'format!("{t} {NO_LONGER_WRITES}")', "serve(INTERNAL_RECORD)",
+                  'serve("platform.lake.internal.record")', "bus.serve(INTERNAL_COMMAND, q, h)",
+                  'bus.request("platform.book.internal.command", e)', 'get("http://a"); bus.hand_on(e);',
+                  """get(r#"a "//" b"#, '"', "//"); bus.hand_on(e); // \"""")
+        gone = tuple(name._replace(held=()) for name in NAMES)
+        for plant in plants:
+            write("crates/h/src/h.rs", f"fn f() {{\n    {plant}\n}}\n")
+            expect(f"T5: `{plant}` in shipped code fails",
+                   [f for f in check_hand_on(root, gone) if "crates/h/src/h.rs:2: " in f] != [])
+        write("crates/bus/src/b.rs", "impl Bus {\n    pub fn hand_on(&self) {}\n}\n")
+        expect("T5: the bus's `hand_on` defined again fails",
+               any("crates/bus/src/b.rs:2: " in f for f in check_hand_on(root, gone)))
+        write("crates/bus/src/b.rs", "")
+        write("crates/h/src/h.rs", "// bus.hand_on(e)\nfn hand_on(q: &Q) {\n    q.0.hand_on();\n    scratch::answered_here(c);\n"
+                                   "    self.handed(e);\n}\n#[cfg(test)]\nmod tests {\n    fn t() { bus.hand_on(e); }\n}\n")
+        write("crates/sim/src/s.rs", "fn refuse_from_here() {}\n")
+        expect("T5: another's function of the name, a comment, a test and the simulation hold",
+               check_hand_on(root, gone) == [])
+        opened = "#[cfg(test)]\nmod tests {\n    fn t() { split('{', \"http://{\", r#\"{\"{\"#); } // {\n}\n"
+        write("crates/h/src/h.rs", opened + "fn f() { bus.hand_on(e); }\n")
+        expect("T5: code after a test module whose literals open braces is read",
+               any("crates/h/src/h.rs:5: " in f for f in check_hand_on(root, gone)))
+        kept = tuple(name._replace(held=("crates/h/src/h.rs",)) for name in NAMES if "header" in name.said)
+        held = "fn f() { b.serve_group(t, q, 1, h); }\n"
+        for says, marker in (("no marker", ""), ("a marker of another end", "// INTERIM(v32): the hand-on, until later\n"),
+                             ("a marker of another thing", "// INTERIM(v32): the stream, until A2\n")):
+            write("crates/h/src/h.rs", marker + held)
+            expect(f"T5: a name in its listed file with {says} fails",
+                   any("with no `INTERIM(vNN)" in f for f in check_hand_on(root, kept)))
+        write("crates/h/src/h.rs", "// INTERIM(v32): the hand-on, until A2\n" + held)
+        expect("T5: a name in its listed file with its marker holds", check_hand_on(root, kept) == [])
+        write("crates/h/src/h.rs", "fn f() {}\n")
+        expect("T5: a listed file that no longer holds the name fails",
+               any("no longer holds" in f for f in check_hand_on(root, kept)))
 
     for name in failed:
         print(f"FAIL  {name}", file=sys.stderr)

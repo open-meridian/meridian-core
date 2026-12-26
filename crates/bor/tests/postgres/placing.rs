@@ -415,8 +415,8 @@ pub(super) fn member_of_three_on(
 /// second part), on the record (M2 4.5): with three databases, an act on an
 /// account asked of a database holding no row of it goes to the partition
 /// the record's row names, whatever a database it plays no part in
-/// answers: the first answers nothing, and the act is still handed to its
-/// home's group within its bound, never decided and never refused for that
+/// answers: the first answers nothing, and the act is still said to be its
+/// home's group's within its bound, never decided and never refused for that
 /// database. Before, every other database was asked for its row, the first
 /// first, and the silent one held the act past its bound.
 #[test]
@@ -713,7 +713,6 @@ pub(super) fn swept_until_opened(h: &TwoDatabases, account: &str, to: &str) -> b
             &h.zero.0,
             h.zero.1.as_ref(),
             &databases,
-            &meridian_changes::moves::Settings::default(),
             meridian_clock::Clock::now_ns(&meridian_clock::SystemClock) + 1_000_000_000,
         );
         if opened_in(h, account, to) {
@@ -742,7 +741,7 @@ pub(super) async fn stopped_after_its_close(
         account,
         Arc::new(|_| Err("its member stopped".to_string())),
     );
-    let stopped = moved_by_request(h, group, account, to).await;
+    let stopped = asker::once(moved_by_request(h, group, account, to)).await;
     meridian_changes::moves::points::disarm(point, account);
     assert!(stopped.is_err(), "stopped after its close");
     assert_eq!(
@@ -758,8 +757,8 @@ pub(super) async fn stopped_after_its_close(
 /// taking its seat through the record: the close is group 1's, the switch
 /// is made by group 1's seat holder, and the open is group 0's once the
 /// record names the target. Answered, the row names the target, switched
-/// once, and the request is handed on twice: to group 1 for its close and
-/// its switch, and back to group 0 for its open. Before, the target's
+/// once: the request was asked again of group 1, for its close and its
+/// switch, and group 1's member asked group 0's for the open. Before, the target's
 /// member saw the source as another group's and handed the move back to
 /// it before reading the record, which named the target already: the move
 /// went back and forth and never opened.
@@ -773,18 +772,25 @@ async fn an_accounts_move_between_writer_groups_by_request_is_switched_by_the_so
     HANDED_IN_ORDER.lock().unwrap().clear();
     let answered = moved_by_request(&h, 0, &account, &to).await;
     assert!(answered.is_ok(), "answered: {answered:?}");
-    let way: Vec<u32> = HANDED_IN_ORDER
+    let mut way: Vec<u32> = HANDED_IN_ORDER
         .lock()
         .unwrap()
         .iter()
         .filter(|(topic, _, _)| topic == meridian_bor::moves::MOVE_ACCOUNT)
         .map(|(_, _, group)| *group)
         .collect();
+    // Its open, asked by the source's member as one of the book's writers.
+    let opens = ADDRESSED.lock().unwrap();
+    way.extend(opens.iter().filter_map(|(owner, meta)| {
+        let open = meta.topic == meridian_bor::moves::MOVE_ACCOUNT;
+        open.then(|| owner[1..].parse::<u32>().unwrap())
+    }));
+    drop(opens);
     assert_eq!(
         way,
         [1, 0],
-        "asked of the target's member: handed to the source's group, which closes and switches, \
-         and back for its open"
+        "asked of the target's member: then of the source's group's, which closes and switches, \
+         and of the target's for its open"
     );
     assert!(blocking(|| opened_in(&h, &account, &to)), "opened in {to}");
     assert_eq!(
@@ -803,8 +809,8 @@ async fn an_accounts_move_between_writer_groups_by_request_is_switched_by_the_so
 /// The same by the sweep (M2 4.2, Crashes; DL 2026-12-20, Q2: "the switch
 /// is always the source group's seat holder's, never the sweeper's"): the
 /// move's member stopped after its close and before its switch; the
-/// control group's sweep (group 0's) finishes it from the close: it hands
-/// the switch to group 1, the source's, and the target opens once the
+/// control group's sweep (group 0's) finishes it from the close: it asks
+/// the switch of group 1, the source's, and the target opens once the
 /// record names it there. Before, the sweep's open went back and forth
 /// between the two groups and was never made.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -1093,7 +1099,7 @@ fn with_the_record_wired_no_other_database_is_asked_where_an_account_is() {
 /// and one more read, never a wrong write"; 4.5: "the record is read on a
 /// member's cache miss only, never per act"): an act on another group's
 /// partition, by a member whose view names the partition's owner, is
-/// handed on by that view -- the partition's row is not read from the
+/// "not the owner" by that view -- the partition's row is not read from the
 /// record, and no head is asked. One session on the record is left: the
 /// account's row, which Q1 reads where this database holds none of it.
 /// Before, every such act also read its partition's owner from the record
@@ -1137,7 +1143,7 @@ fn a_handed_on_act_with_a_warm_view_reads_no_owner_from_the_record_and_asks_no_h
     match decided_in(&book, &account, "q4-warm") {
         Err(refused) => assert!(
             refused.starts_with("NotOwned") && refused.contains("group: 1"),
-            "handed on to group 1: {refused}"
+            "group 1's, by the view: {refused}"
         ),
         Ok(partition) => panic!("decided in {partition}, another group's partition"),
     }
@@ -1195,7 +1201,7 @@ fn an_account_whose_row_names_another_databases_partition_is_the_records_and_no_
     match decided_in(&book, &account, "f3-row") {
         Err(refused) => assert!(
             refused.starts_with("NotOwned") && refused.contains("group: 1"),
-            "handed on to the group the record names, no other database's row read: {refused}"
+            "the group's the record names, no other database's row read: {refused}"
         ),
         Ok(partition) => panic!("decided in {partition}, another group's partition"),
     }

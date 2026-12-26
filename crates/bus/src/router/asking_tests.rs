@@ -11,6 +11,10 @@ use super::*;
 use crate::backend::{Answer, Backend, Subscription};
 use crate::routing::{Token, ANY};
 
+#[path = "asking_named_tests.rs"]
+mod named;
+#[path = "asking_owner_twice_tests.rs"]
+mod owner_twice;
 #[path = "asking_reading_tests.rs"]
 mod reading;
 
@@ -810,9 +814,7 @@ fn a_write_addressed_to_an_owner_value_is_never_handed_on() {
         answer: Box::new(|_, _, _| None),
     });
     let write = "platform.lake.command.record-prices";
-    bus.hand_writes_on("platform.lake.internal.record", 0, move |topic| {
-        topic == write
-    });
+    bus.hand_writes_on(0, move |topic| topic == write);
     bus.route_writes_by(|_, _| Some(1));
     bus.serve(write, |_| {
         assert_eq!(routing::asked::now().unwrap().owner, "g0");
@@ -823,6 +825,57 @@ fn a_write_addressed_to_an_owner_value_is_never_handed_on() {
     let answered = routing::asked::addressed("g0", handler)(Envelope::default());
     assert!(routing::is_ownership_refusal(&answered.unwrap_err()));
     assert_eq!(crate::owners::take_hand_to(), None);
+}
+
+/// The handler a bus offers the broker for each topic, on `any`.
+#[derive(Default)]
+struct OnAny(Mutex<HashMap<String, Handler>>);
+
+impl Backend for OnAny {
+    fn publish(&self, _: &str, _: Envelope) -> Result<u64, BusError> {
+        Ok(0)
+    }
+    fn subscribe(&self, pattern: &str) -> Subscription {
+        crate::MemoryBackend::new().subscribe(pattern)
+    }
+    fn subscribe_shared(&self, pattern: &str, _: &str) -> Subscription {
+        self.subscribe(pattern)
+    }
+    fn dropped(&self) -> u64 {
+        0
+    }
+    fn serve(&self, topic: &str, _: &str, handler: Handler) {
+        self.0.lock().unwrap().insert(topic.to_string(), handler);
+    }
+}
+
+/// M5 5.3: a request the broker delivered on `any` is told apart from an act
+/// this process makes itself, by the same handler. A write whose member hands
+/// on what it does not own is answered as before while that hand-on stands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_the_broker_delivers_on_any_is_no_act_of_this_process() {
+    let broker = Arc::new(OnAny::default());
+    let bus = Bus::single("bor", broker.clone(), Arc::new(ManualClock::at(1)));
+    let topic = "platform.book.command.record-order";
+    bus.serve(topic, |_| {
+        assert_eq!(routing::asked::now(), None, "routed by no map");
+        Ok((routing::asked::delivered().to_string(), Vec::new()))
+    });
+    let on_any = || {
+        let handler = Arc::clone(&broker.0.lock().unwrap()[topic]);
+        std::thread::spawn(move || {
+            let answered = handler(Envelope::default()).unwrap().0;
+            assert!(!routing::asked::delivered(), "kept past its answer");
+            answered
+        })
+        .join()
+        .unwrap()
+    };
+    assert_eq!(on_any(), "true");
+    let own = bus.call(topic, "Q", vec![], None, None).await.unwrap();
+    assert_eq!(own.0, "false", "an act of this process's own");
+    bus.hand_writes_on(0, move |asked| asked == topic);
+    assert_eq!(on_any(), "false", "the hand-on still answers it");
 }
 
 /// What is offered to each owner value, and left: `+<topic> <owner>`,
@@ -856,6 +909,12 @@ impl Backend for Offered {
     }
     fn leave_owner(&self, owner: &str) {
         self.0.lock().unwrap().push(format!("-{owner}"));
+    }
+    fn withdraw(&self, what: crate::backend::Withdrawn) {
+        let mut said = self.0.lock().unwrap();
+        let left = [PRICES, ORDER].into_iter().filter(|t| (what.topics)(t));
+        said.extend(left.map(|topic| format!("-{topic}")));
+        said.extend(what.shared_work.then(|| "-shared work".to_string()));
     }
     fn dropped(&self) -> u64 {
         0
@@ -894,4 +953,26 @@ fn a_topic_served_after_its_owner_value_is_offered_to_it_until_it_is_left() {
     bus.serve(SPLIT, answer);
     bus.leave_owners();
     assert_eq!(offered.taken(), Vec::<String>::new());
+}
+
+/// A writer that hands no write on, told to stop, leaves its reads and its
+/// shared work to the members that serve them (stage T's review, finding
+/// 3), and goes on answering each write itself.
+#[test]
+fn a_writer_that_hands_nothing_on_leaves_its_reads_and_shared_work_when_it_stops() {
+    let offered = Arc::new(Offered::default());
+    let bus = Bus::single(
+        "bor",
+        Arc::clone(&offered) as Arc<dyn Backend>,
+        Arc::new(ManualClock::at(0)),
+    );
+    bus.serve(ORDER, |_| Err("refused as fenced".into()));
+    assert!(!bus.stop_writing_here(|topic| topic == PRICES));
+    assert_eq!(
+        offered.taken(),
+        [format!("-{PRICES}"), "-shared work".to_string()]
+    );
+    assert!(!bus.writes_nothing_here(), "no write is handed on");
+    let write = Arc::clone(&bus.handlers.read().unwrap()[ORDER]);
+    assert_eq!(write(Envelope::default()).unwrap_err(), "refused as fenced");
 }

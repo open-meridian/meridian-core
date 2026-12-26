@@ -33,8 +33,8 @@ DRIVER_ROLE says which of its instances it is:
   read past the lake's budget, or past its own share at its sidecar, as
   /tmp/flood says. It declares a second dataset too (`<instance>:unkept`,
   asked of it, which the run licenses as served, not kept): each want of it
-  served, and in the `unkept` mode read, so a lake reader that takes the read
-  hands it to the writer (contract v30, stage B).
+  served, and in the `unkept` mode read: a lake reader that takes the read
+  names the writer, which is asked and answers it (contract v30, stage B).
 
 - `scale-data` and `scale-oms`: the write-scale step's load (step 3d,
   stage T, below), in the scaled run alone: nothing until /tmp/scale is
@@ -95,7 +95,7 @@ DATASET_KEY = "drive"
 UNSPLIT_KEY = "unsplit"
 UNSPLIT = "/tmp/unsplit"
 # The flood instance's dataset asked of it, served and not kept (the run
-# licenses it so): what a lake reader hands to its writer (contract v30).
+# licenses it so): a read of it needs the lake's writer (contract v30).
 UNKEPT_KEY = "unkept"
 # Every call bounded: a stop is heard within this, whatever the stores do.
 CALL_SECONDS = 10
@@ -974,8 +974,8 @@ async def drive_flood(plugin):
     async def unkept():
         """Its dataset served, not kept, read a price at a time: each read
         raises a want, which this instance serves, and is answered the price
-        served -- whichever of the lake's members took it, a reader handing
-        it to the writer (contract v30, stage B). Each read says what it was,
+        served -- whichever of the lake's members took it, a reader naming
+        the writer to ask (contract v30, stage B). Each read says what it was,
         as `UNKEPT answered=N served=N other=N ms=N why=<dataset>/<reason>,...`
         in /tmp/unkept.log: `served` the reads answered with the price served
         for them; the last read's time and what it said it could not answer."""

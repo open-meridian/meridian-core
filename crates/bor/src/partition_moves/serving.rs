@@ -179,8 +179,8 @@ pub fn rebalance(bus: &meridian_bus::Bus, store: &dyn Store, mover: &Mover) -> V
     let mut ended = Vec::new();
     // Each head made since the start and not named yet -- a raised
     // `bor.partitions`, made by a member after this group's start -- named
-    // its rendezvous owner at the count now, so a write handed for it is
-    // handed on by the record's word, never refused as a guess (CI
+    // its rendezvous owner at the count now, so a write of it is
+    // told its owner by the record's word, never refused as a guess (CI
     // 43636763392: "handed to this writer group, which does not own its
     // partition").
     for database in &mover.stores {
@@ -236,7 +236,7 @@ pub fn rebalance(bus: &meridian_bus::Bus, store: &dyn Store, mover: &Mover) -> V
     // Each account's move closed and never opened, opened: a close older
     // than two switches' bound, so a move under way finishes its own.
     let before = mover.clock.now_ns() - 2 * mover.settings.switch.as_nanos() as i64;
-    crate::moves::finish_opens(bus, store, &mover.stores, &mover.settings, before);
+    crate::moves::finish_opens(bus, store, &mover.stores, before);
     ended
 }
 
@@ -254,7 +254,7 @@ pub fn sweep_one_group(bus: &meridian_bus::Bus, store: &dyn Store, mover: &Mover
         }
     }
     let before = mover.clock.now_ns() - 2 * mover.settings.switch.as_nanos() as i64;
-    crate::moves::finish_opens(bus, store, &mover.stores, &mover.settings, before);
+    crate::moves::finish_opens(bus, store, &mover.stores, before);
     finished
 }
 

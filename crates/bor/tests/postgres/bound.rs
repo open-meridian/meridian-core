@@ -5,7 +5,7 @@
 
 use super::*;
 use meridian_bor::spread::Spread;
-use meridian_bor::writer::{is_command, Writer, INTERNAL_COMMAND};
+use meridian_bor::writer::Writer;
 use meridian_changes::groups::{owner, Groups};
 use meridian_changes::held::{Bound, Seat, Shown};
 use meridian_changes::token::Token;
@@ -50,13 +50,7 @@ fn spread_over(urls: &[Scratch], record: &Scratch, group: u32, databases: usize)
 
 impl Away {
     fn bus(&self, group: u32) -> Arc<Bus> {
-        let bus = Arc::new(Bus::single(
-            "bor-away-test",
-            Arc::clone(&self.broker) as Arc<dyn meridian_bus::Backend>,
-            Arc::new(meridian_clock::SystemClock),
-        ));
-        bus.hand_writes_on(INTERNAL_COMMAND, group, is_command);
-        bus
+        asker::member_bus("bor-away-test", &self.broker, group)
     }
 
     pub(super) fn fresh(&self, d: usize) -> PostgresStore {

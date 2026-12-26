@@ -77,10 +77,6 @@ async fn owned_across_databases() -> Result<(), String> {
         orders.push((account, order.order_id, placement.placement_id));
     }
     let moved = blocking(|| {
-        meridian_bor::partition_moves::serve_opens(
-            &h.one.0,
-            (0..2).map(|d| h.one.1.database(d).clone()).collect(),
-        );
         h.mover.begin(&moving);
         h.mover.run(&moving, 1, &Asked::default())
     });

@@ -836,8 +836,9 @@ fn a_seat_holders_login_seeds_its_own_stores_items_only() {
 
 /// M5 5.1, 2.1: the book and the instrument store read the owner map in the
 /// control database under their own logins, through the reader each process
-/// has, and hold the lake's entries, to which alone their requests are
-/// routed. The dashboard, no seat holder, can't: it asks the conductor.
+/// has, and hold the entries of the stores their requests are routed to: the
+/// lake's, and the book's own for the book. The dashboard, no seat holder,
+/// can't: it asks the conductor.
 #[test]
 fn a_seat_holders_login_reads_the_owner_map() {
     use meridian_bus::routing::OwnerMap;
@@ -882,7 +883,9 @@ fn a_seat_holders_login_reads_the_owner_map() {
         let owner = map.item("lake", "control").expect("the lake's");
         assert_eq!(owner.segment, "g0", "{component}");
         assert!(map.shape("lake").is_some() && map.read_position().is_some());
-        assert!(map.item("bor", "P0").is_none(), "{component}");
+        // The book asks another of its writers for an account's open.
+        let books = map.item("bor", "P0").is_some();
+        assert_eq!(books, component == "bor", "{component}");
     }
     let refused = read("dashboard").err().expect("no seat holder's login");
     assert!(refused.contains("permission denied"), "{refused}");

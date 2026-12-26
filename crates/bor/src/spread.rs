@@ -7,9 +7,9 @@
 //!   writer group's database: an act reads its account's partition again
 //!   under the partition's lock, in the same database (section 6.3).
 //! - **Acts** go to this member's own database's store, which commits only
-//!   its group's partitions and hands every other's on (section 6.7). An
+//!   its group's partitions and refuses every other's (section 6.7). An
 //!   account's placement is looked for in every database, so an act on an
-//!   account placed elsewhere is handed on, never placed again here.
+//!   account placed elsewhere is refused, never placed again here.
 //! - **Reads** naming an account go to its database; a read of every
 //!   account fans out, a page at a time from each database in turn, its
 //!   cursor naming the database it reached.
@@ -21,6 +21,7 @@
 //! With one database, the default, the book uses its one store as it always
 //! has, and none of this is built.
 
+mod last_control;
 mod naming;
 mod shares;
 
@@ -61,6 +62,7 @@ pub struct Spread {
     /// The take's databases that did not answer its raise (M2 E3): their
     /// items unserved, each raised again when an act is refused for one.
     unraised: meridian_changes::databases::Unraised,
+    last_control: last_control::LastControl,
     /// Whether its stores are read replicas ([`Self::over_replicas`]).
     replicas: bool,
 }
@@ -84,6 +86,7 @@ impl Spread {
             rollout: None,
             held: std::sync::OnceLock::new(),
             unraised: Default::default(),
+            last_control: Default::default(),
             replicas: false,
         }
     }
@@ -487,7 +490,7 @@ impl Store for Spread {
             // Waited for within the hold: a switch's lock, or an item a
             // move let go and has not opened yet (M2 4.2 step 5 and Abort;
             // DL 2026-12-19) -- then asked again where it is now.
-            let hold_over = || std::time::Instant::now() >= deadline;
+            let hold_over = || std::time::Instant::now() >= crate::moves::held_until(deadline);
             let waits = match acted {
                 // Its own group's partition headed elsewhere: moved home, or
                 // not yet, or the account found in another of the group's
@@ -538,7 +541,7 @@ impl Store for Spread {
                         // command addressed to an owner value (M5 5.5):
                         // answered as any write a move holds is, with a
                         // retry-after, naming the item.
-                        let routed = meridian_bus::routing::asked::now().is_some();
+                        let routed = meridian_bus::routing::asked::delivered();
                         return Err(if cut_short || routed {
                             StoreError::Held(words)
                         } else {
@@ -600,7 +603,7 @@ impl Store for Spread {
         to.warm_account_from(from, account_id).map(Some)
     }
 
-    fn switch_account(&self, account_id: &str, from: &str, to: &str) -> Result<()> {
+    fn switch_account(&self, account_id: &str, from: &str, to: &str) -> Result<bool> {
         // Through the record, with this member's seat: each database's
         // store holds the same handle.
         self.own().switch_account(account_id, from, to)
@@ -620,6 +623,10 @@ impl Store for Spread {
             Err(StoreError::NotOwned { group, .. }) if group == mine => Ok(()),
             answered => answered,
         }
+    }
+
+    fn owner_named(&self, partition: &str, group: u32) -> meridian_pb::v1::OwnershipFacts {
+        self.own().owner_named(partition, group)
     }
 
     fn settle_move(&self, account_id: &str) -> Result<()> {
@@ -814,6 +821,7 @@ impl Store for Spread {
         // Its partition moved since this member last read the writer
         // groups: by its heads, not the view, for this read alone.
         let partition = self.placed_or_first(account_id)?;
+        self.opens_asked(&partition)?;
         let routed = self.follow_owner(&partition)? as usize;
         let mut written = self.written(&shares::Found::new());
         for (d, partitions) in written.iter_mut().enumerate() {
@@ -975,7 +983,33 @@ impl Store for Spread {
     }
 
     fn control_head(&self) -> Result<Option<u64>> {
-        self.database(0).control_head()
+        if self.count() == 1 {
+            return self.home().control_head();
+        }
+        // Bounded, as every read of one database made for another's act.
+        let generation = self.token().generation;
+        let control = crate::store::CONTROL_PARTITION;
+        let head = self.database(0).head_at(control, false)?;
+        let head = head.map(|(sequence, _)| sequence);
+        if let Some(sequence) = head {
+            self.last_control.read(generation, sequence);
+        }
+        Ok(head)
+    }
+
+    fn control_sequence(&self) -> Result<u64> {
+        let generation = self.token().generation;
+        let lease = self.held.get().map(|seat| seat.within());
+        let kept = lease.and_then(|lease| self.last_control.not_asked_again(generation, lease));
+        if let Some(kept) = kept {
+            return Ok(kept);
+        }
+        match self.control_head() {
+            Err(failed @ StoreError::Unavailable(_)) if self.count() > 1 => {
+                self.last_control.unread(generation).ok_or(failed)
+            }
+            head => Ok(head?.unwrap_or(0)),
+        }
     }
 
     fn accounts_holding(&self, instrument_id: &str) -> Result<Vec<String>> {

@@ -1,6 +1,7 @@
 //! What the lake answers a write routed to its writer group (M5 5.3).
 
-use meridian_bus::routing::{asked, writer};
+use meridian_bus::routing::asked::{self, Asked};
+use meridian_bus::routing::writer;
 use meridian_changes::assignment::Assigned;
 use meridian_changes::owning::{facts, finds, Finds};
 
@@ -80,8 +81,9 @@ pub(crate) enum Routed {
 
 impl PostgresStore {
     /// M5 5.3's table for `range`, before any work on a write addressed to
-    /// an owner value: the one place the lake decides it. A write that was
-    /// not is answered as before.
+    /// an owner value: the one place the lake decides it. A command on
+    /// `any` is asked as this writer, by no token; an act of this process's
+    /// own is answered as before.
     ///
     /// Nothing is read where this member holds the range at or above the
     /// token the write was routed by. `tried` is the group a try of this
@@ -94,10 +96,12 @@ impl PostgresStore {
     /// read says nothing of the owner: a range not held here is "not the
     /// owner" naming none, or the group a try was told, never this member's
     /// own view; the row read and the seat not, the write is to be asked
-    /// again (M2 6.1).
+    /// again (M2 6.1), as one on `any` is whose row is not read.
     pub(crate) fn routed_here(&self, range: &str, tried: Option<u32>) -> Result<Routed> {
-        let Some(asked) = asked::now() else {
-            return Ok(Routed::Served);
+        let asked = match asked::now() {
+            Some(asked) => asked,
+            None if asked::delivered() => Asked::new(&writer(self.groups.mine()), &[]),
+            None => return Ok(Routed::Served),
         };
         // Its epoch adopted before it says what it holds, as its first
         // batch adopts it: no request is refused for want of one (T18).
@@ -123,6 +127,10 @@ impl PostgresStore {
         let read = match self.row_in_record(range) {
             Ok(read) => read,
             Err(unread) => {
+                let another = tried.is_some_and(|tried| tried != mine);
+                if asked::now().is_none() && (found != Finds::Holds || another) {
+                    return Err(unread);
+                }
                 if found != Finds::Holds && tried.is_none_or(|tried| tried == mine) {
                     asked::note(facts(item, held, None, None));
                     return Err(StoreError::OwnerUnread {
@@ -135,14 +143,26 @@ impl PostgresStore {
             }
         };
         let (row, seat) = read.unzip();
+        // The record's word into this member's view, never a guess of it.
+        if let Some(row) = &row {
+            self.groups.assign(range, Some(row.writer_group));
+        }
+        // One naming a group past the count names no writer: the range is
+        // the group's the count places it in, which this view then says,
+        // whatever a try was told.
+        let named = self.groups.naming(row.as_ref());
+        let past = named.is_none() && row.is_some();
         let answer = answers(
             &Look {
                 finds: found,
-                viewed,
-                row: row.as_ref(),
-                tried,
+                viewed: match past {
+                    true => self.groups.owner_by(range, dataset),
+                    false => viewed,
+                },
+                row: named,
+                tried: tried.filter(|_| !past),
                 known: routed.is_none_or(|routed| {
-                    row.as_ref().is_some_and(|row| {
+                    named.is_some_and(|row| {
                         (routed.generation, routed.epoch) <= (row.token.generation, row.token.epoch)
                     })
                 }),
@@ -152,16 +172,12 @@ impl PostgresStore {
             self.database,
         );
         let not_the_owner = |group: u32| {
-            asked::note(facts(item, held, row.as_ref(), Some(group)));
+            asked::note(facts(item, held, named, Some(group)));
             Err(StoreError::NotOwned {
                 partition: range.to_string(),
                 group,
             })
         };
-        // The record's word into this member's view, never a guess of it.
-        if let Some(row) = &row {
-            self.groups.assign(range, Some(row.writer_group));
-        }
         match (answer, row.as_ref().zip(seat)) {
             (Answers::Serves, Some((_, Ok(seat)))) if self.seat_lost(range, &seat)? => {}
             (Answers::Serves, _) => return Ok(Routed::Served),
@@ -174,7 +190,7 @@ impl PostgresStore {
             }
             _ => {}
         }
-        asked::note(facts(item, held, row.as_ref(), Some(mine)));
+        asked::note(facts(item, held, named, Some(mine)));
         Err(StoreError::NotThisWriters {
             partition: range.to_string(),
             group: mine,
@@ -184,9 +200,10 @@ impl PostgresStore {
     /// The facts of a routed write of `ranges` refused as fenced, said
     /// beside its refusal (M5 5.3, the same facts on "fenced"): of the range
     /// the record holds above this writer's token, else of the first. They
-    /// replace what an earlier look of the same request said.
+    /// replace what an earlier look of the same request said. On `any`, none
+    /// of a range whose row was not read.
     pub(crate) fn says_owner(&self, ranges: &[String]) {
-        if asked::now().is_none() {
+        if !asked::delivered() {
             return;
         }
         let mut first = None;
@@ -194,7 +211,10 @@ impl PostgresStore {
             let viewed = self.groups.owner_by(range, crate::range::dataset_of(range));
             let held = (viewed == self.groups.mine()).then(|| self.fence.token_of(range));
             let row = self.row_in_record(range).ok().flatten().map(|(row, _)| row);
-            let said = facts(range, held, row.as_ref(), Some(viewed));
+            if row.is_none() && asked::now().is_none() {
+                continue;
+            }
+            let said = facts(range, held, self.groups.naming(row.as_ref()), Some(viewed));
             if row.is_some_and(|row| row.token > held.unwrap_or_default()) {
                 return asked::note(said);
             }

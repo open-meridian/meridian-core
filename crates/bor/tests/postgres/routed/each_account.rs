@@ -36,7 +36,6 @@ fn resolving_futures(bus: &Bus) {
 /// A writer group's member as the broker reaches it: its handler of the
 /// proposals, asked at its owner value.
 struct Member {
-    owner: &'static str,
     handler: meridian_bus::Handler,
     _bus: Arc<Bus>,
 }
@@ -51,28 +50,25 @@ impl Member {
         ));
         serve(bus.clone(), book.clone(), bus.clock());
         resolving_futures(&bus);
+        bus.serve_owner(owner, |_| true).unwrap();
         let handler = served.offered.lock().unwrap()[PROPOSE_LIFECYCLE_EVENTS].clone();
-        Self {
-            owner,
-            handler,
-            _bus: bus,
-        }
+        Self { handler, _bus: bus }
     }
 
     /// A request proposing an event for each of `accounts`, routed by the
     /// token the record holds for the first's partition: the events' ids.
     fn asked(&self, h: &TwoDatabases, accounts: &[&Placed]) -> Result<Vec<String>, String> {
         let request = proposing(accounts);
+        let partition = &accounts[0].partition;
         let envelope = Envelope {
-            meta: Some(Default::default()),
+            meta: Some(meridian_bus::MessageMeta {
+                routed_tokens: vec![token_of(h, partition).routed(partition)],
+                ..Default::default()
+            }),
             payload_type: "meridian.v1.ProposeLifecycleEventsRequest".into(),
             payload: request.encode_to_vec(),
         };
-        let partition = &accounts[0].partition;
-        let routed = token_of(h, partition).routed(partition);
-        let (_, reply) = asked::within(Asked::new(self.owner, &[routed]), || {
-            (self.handler)(envelope)
-        })?;
+        let (_, reply) = (self.handler)(envelope)?;
         let reply = ProposeLifecycleEventsReply::decode(&reply[..]).unwrap();
         assert_eq!(reply.events.len(), accounts.len());
         for (event, at) in reply.events.iter().zip(accounts) {
@@ -263,7 +259,7 @@ fn once_each() -> (Vec<usize>, Vec<usize>) {
 }
 
 /// Each part asked of `any`, as the sidecar asks it today, and taken by the
-/// other group's member: handed on once to its account's owner, which records
+/// other group's member: asked once again of its account's owner, which records
 /// it once, in its own group's database. Again under the key it is answered
 /// as it was recorded, whichever member takes it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -275,7 +271,7 @@ async fn a_part_taken_by_the_other_groups_member_is_handed_on_and_recorded_once(
     let parts = [&first, &second];
     let (zero, one) = (&h.zero.0, &h.one.0);
     let mut recorded: Option<[String; 2]> = None;
-    // The members that take the parts, and the groups they are handed to.
+    // The members that take the parts, and the groups asked again.
     let other = ([one, zero], vec![0, 1]);
     for (taken_by, handed_to) in [other.clone(), other, ([zero, one], vec![])] {
         let mut events = Vec::new();
@@ -358,4 +354,31 @@ async fn a_request_naming_accounts_of_two_groups_is_refused_at_either_owner() {
         }
     });
     blocking(move || drop((zero, one, h)));
+}
+
+/// A booking's child entry is the book's own act, though it is made inside
+/// the request its parent came by: one owed in another writer group's
+/// account is left to that group's sweep, and says nothing of ownership on
+/// the request's own answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_bookings_child_inside_an_addressed_request_is_not_answered_as_one() {
+    let (h, members, [_, second]) = two_groups("ACC-T31-CHILD", true).await;
+    let owed = [(second.account.clone(), "BKG-1".into(), "ALC-1".into())];
+    blocking(|| {
+        let (bus, book) = &h.zero;
+        let (made, said) = asked::within(Asked::new("g0", &[]), || {
+            let made = meridian_bor::booking_service::make_children(
+                bus,
+                book.as_ref(),
+                &[],
+                &owed,
+                None,
+                None,
+            );
+            assert_eq!(asked::now().unwrap().owner, "g0", "the request's own route");
+            (made, asked::noted())
+        });
+        assert_eq!((made, said), (0, None));
+    });
+    blocking(move || drop((h, members)));
 }

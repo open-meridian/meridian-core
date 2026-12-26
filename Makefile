@@ -15,7 +15,7 @@ COMPOSE := docker compose
 COMPOSE_TEST := $(COMPOSE) -f docker-compose.yaml -f e2e/postgres-for-tests.yaml
 DOCKER := DOCKER_BUILDKIT=1 docker
 
-.PHONY: check-structure check-structure-selftest check-layers report-build check-interims check-pins check-licences check-size check-failing-first check-quarantine check-blocking check-transactions check-conformance check-write-paths check-baselines bench-book ci-tier-check migrate test-broker test-jetstream test-reference-fuzz serve-home-page test-by-hand nats-permissions check-nats-permissions help ci-local ci-local-deep pre-push pre-push-run fast-rust install-hooks ci-mirror-check licence-check-test gate-start check-leftovers check-leftovers-end \
+.PHONY: check-structure check-structure-selftest check-layers report-build check-interims check-pins check-licences check-size check-failing-first check-quarantine check-blocking check-transactions check-conformance check-write-paths check-hand-on check-baselines bench-book ci-tier-check migrate test-broker test-jetstream test-reference-fuzz serve-home-page test-by-hand nats-permissions check-nats-permissions help ci-local ci-local-deep pre-push pre-push-run fast-rust install-hooks ci-mirror-check licence-check-test gate-start check-leftovers check-leftovers-end \
         gate-mark-broker gate-mark-tests gate-mark-stores-1 gate-mark-stores-2 ci-stage images runtime-images test-images ci-images runtime-image analytics-image harness-image interop-image version-check-image tests-image settings-binary-image backup-cli-image stage-checks stage-images stage-compile stage-stores-1 stage-stores-2 stage-broker stage-tests stage-settings-page stage-sdk stage-dashboards stage-harness stage-first-run stage-image stage-lint \
         e2e-first-run-brought e2e-first-run-oidc e2e-cluster e2e-cluster-external e2e-cluster-backup e2e-cluster-reconfigure \
         test-directory e2e-dashboard-oidc e2e-dashboard-ldap e2e-dashboard-accounts e2e-plugin-page e2e-settings-page harness-check e2e-tickets e2e-activity e2e-access-per-role e2e-archive e2e-plugin-area e2e-prepared e2e-service-account e2e-lake e2e-recorded e2e-orders e2e-one-id e2e-harness \
@@ -526,6 +526,8 @@ licence-check-test:
 #   S11 check-write-paths: a try_send, try_reserve, try_acquire(_owned) or
 #       try_lock in a write_paths module says where its loss is counted and
 #       who re-sends it, and what nothing re-sends is a listed exception;
+#   check-hand-on: what passed a request on to its owner stays out of shipped
+#       code (M5 section 9, T5), but where the lake's write of rows uses it;
 #   and check-baselines: a baseline or allowlist changed only with a
 #       `Baseline-Change:` trailer, a ratchet only lowered, and an INTERIM
 #       marker moved to a later version only with a trailer naming it.
@@ -533,7 +535,7 @@ licence-check-test:
 # CONTRACT_DIFF_BASE; a push compares with PRE_PUSH_BASE.
 # Core's checks are in tools/structure/, one module per rule; a check the
 # SDK's or the CLI's tools/code_structure.py also holds is kept the same by hand.
-check-structure: check-structure-selftest check-layers check-interims check-pins check-licences check-size check-failing-first check-quarantine check-blocking check-transactions check-conformance check-write-paths check-baselines
+check-structure: check-structure-selftest check-layers check-interims check-pins check-licences check-size check-failing-first check-quarantine check-blocking check-transactions check-conformance check-write-paths check-hand-on check-baselines
 
 check-structure-selftest:
 	@$(PY) tools/code_structure.py --self-test
@@ -569,6 +571,9 @@ check-conformance:
 
 check-write-paths:
 	@$(PY) tools/code_structure.py write-paths
+
+check-hand-on:
+	@$(PY) tools/code_structure.py hand-on
 
 check-baselines:
 	@$(PY) tools/code_structure.py baselines --base "$(or $(CONTRACT_DIFF_BASE),$(PRE_PUSH_BASE))"
@@ -984,7 +989,7 @@ bench: network
 		run-tests -p meridian-lake --test postgres -p meridian-config --test postgres -p meridian-bor --test postgres \
 		-- --ignored --exact --nocapture capacity_lake_as_a_dataset_grows capacity_lake_steady_hours \
 		capacity_chain_page_reads capacity_relaunch_read_mix capacity_store_at_two_thousand_versions \
-		capacity_book_proposals_at_wealth_scale capacity_book_hand_off capacity_book_partitions >.bench.log 2>&1 \
+		capacity_book_proposals_at_wealth_scale capacity_book_partitions >.bench.log 2>&1 \
 		|| { echo "bench FAILED. The last 40 lines, and the whole of it in .bench.log:" >&2; tail -40 .bench.log >&2; exit 1; }
 	@$(COMPOSE) run --rm -T tests run-tests -p meridian-config --lib \
 		-- --ignored --exact --nocapture plugins::catalogue::tests::capacity_catalogue_at_two_thousand_versions \

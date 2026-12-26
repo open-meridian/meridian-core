@@ -653,11 +653,15 @@ pub(crate) fn command_store(
     ctx.idempotency_key = idempotency_key.to_string();
     // A covered act's entry records the control sequence its gate read
     // (M8 7.2; K9): the last its `~control` book applied, and a missing head
-    // refused it. Every other act records the head in force.
+    // refused it.
     ctx.control_sequence = match &ctx.control {
         crate::kill_gate::ControlRead::Read { sequence, .. } => *sequence,
-        // INTERIM(v32): database 0 silent, an act no pause covers, on an account of another database, is refused unavailable for the control sequence its entry records, until v32's B2 decides it on the sequence held in memory within its bound (M2 section 5 rule 5)
-        _ => store.control_head()?.unwrap_or(0),
+        // An act no instruction governs never waits on the control partition's
+        // database (M2 6.2): where its head is not read, the entry records the
+        // last control sequence this member read, never above the one in
+        // force. No decision read it (decisions/024's note; M8 I7 is of
+        // covered acts). A member that has read none refuses unavailable.
+        _ => store.control_sequence()?,
     };
     // Its plugin shard and epoch, as its sidecar stamped it (step 3d,
     // checkpoint 5, item 32): checked in its batch's transaction.

@@ -10,8 +10,8 @@
 //! added or removed; `hash mod N` would move nearly all (Kafka's and NATS's
 //! warning). `control` is always group 0's, whatever the count.
 //!
-//! With one group, the default, group 0 owns every partition and nothing is
-//! handed on.
+//! With one group, the default, group 0 owns every partition and no act is
+//! another group's.
 
 pub use meridian_bus::routing::range::{dataset_of, parse};
 use sha2::{Digest, Sha256};
@@ -192,8 +192,8 @@ impl Groups {
         self.count
     }
 
-    /// Whether the store has more than one group: only then is anything
-    /// handed on.
+    /// Whether the store has more than one group: only then is any act
+    /// another group's.
     pub fn several(&self) -> bool {
         self.count > 1
     }
@@ -225,6 +225,17 @@ impl Groups {
             .by_partition
             .get(partition)?;
         (group < self.count).then_some(group)
+    }
+
+    /// `row` where it names its item's writer: none where the group it names
+    /// is past the count. That item is written by the group the count places
+    /// it in ([`Groups::owner_by`]), and the row's token is not that group's:
+    /// what the owner map says of it (migration 0050).
+    pub fn naming<'a>(
+        &self,
+        row: Option<&'a crate::assignment::Assigned>,
+    ) -> Option<&'a crate::assignment::Assigned> {
+        row.filter(|row| row.writer_group < self.count)
     }
 
     /// `partition` counted as changed though its writer group reads the

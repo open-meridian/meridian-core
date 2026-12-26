@@ -41,6 +41,7 @@ mod address;
 mod owned;
 mod refused;
 mod subscribing;
+mod unanswered;
 pub use address::INTERNAL_TLS_CA;
 use address::{credential_in, redacted};
 
@@ -143,6 +144,9 @@ pub struct NatsBackend {
 
     /// Its sender segment, and the owner values it serves (M5 4.1, 4.2).
     owned: owned::Owned,
+
+    /// The requests delivered here and not answered yet (M5 5.5).
+    unanswered: Arc<unanswered::Unanswered>,
 
     /// The bus's clock, once the bus is made with it
     /// ([`Backend::keep_time_by`]): what the sender check's drops are
@@ -280,6 +284,7 @@ impl NatsBackend {
             withdrawn: Arc::new(tokio::sync::watch::channel(None).0),
             url: url.to_string(),
             owned: owned::Owned::new(url),
+            unanswered: Arc::default(),
             clock: Arc::default(),
         })
     }
@@ -611,6 +616,7 @@ impl Backend for NatsBackend {
         self.ask(topic, envelope, timeout, None, owner)
     }
 
+    // INTERIM(v32): the lake's hand-on of a write of rows says its writer group in a header, until A2 (v32.2) has each write's asker address its owners.
     /// The same, addressed to writer group `group` (step 3d, approved
     /// 2026-11-12): [`crate::owners::WRITER_GROUP_HEADER`] beside the
     /// timeout, so every other group's member leaves it unanswered.
@@ -639,6 +645,10 @@ impl Backend for NatsBackend {
 
     fn leave_owner(&self, owner: &str) {
         self.owned.leave(owner);
+    }
+
+    fn answered(&self, at_most: Duration) -> crate::backend::Unanswered<'_> {
+        Box::pin(self.answers_given(at_most))
     }
 
     fn send_as(&self, sender: &str) {
@@ -912,7 +922,7 @@ const OTHER_SERVER_WITHIN: Duration = Duration::from_secs(2);
 /// what the broker sends before it hears so is lost, its asker unanswered. The
 /// client keeps a drained one until its next turn, so nothing here asks a
 /// turn of it: no flush.
-// INTERIM(v33): the client ends a drained subscription at its next turn and not when the broker has answered, so what the broker sends between the two is lost, its asker told nothing until its deadline and answered when it asks again, and a connection made again in that turn leaves a subscription nobody reads until the process ends; until the client keeps it to the broker's answer (nats.rs issues 1675 and 1710, open; async-nats 0.53.0 has both)
+// INTERIM(v33): the client ends a drained subscription at its next turn and not when the broker has answered, so what the broker sends between the two is lost, at an owner value or at any alike, its asker told nothing until its deadline and answered when it asks again, and a connection made again in that turn leaves a subscription nobody reads until the process ends; until the client keeps it to the broker's answer (nats.rs issues 1675 and 1710, open; async-nats 0.53.0 has both), which owners.rs's ignored no_write_sent_through_a_stop_is_refused_and_none_sent_before_it_is_unanswered shows
 async fn leave(subscription: &mut async_nats::Subscriber, what: &str) {
     if let Err(failed) = subscription.drain().await {
         tracing::warn!(topic = what, %failed, "could not leave a subscription at the broker");
@@ -1144,7 +1154,7 @@ impl NatsBackend {
         writer_group: Option<u32>,
         route: Option<crate::backend::PreRoute>,
     ) {
-        let any = (crate::routing::ANY, owned::staying());
+        let any = (crate::routing::ANY, self.owned.serving(crate::routing::ANY));
         self.offer_to(topic, group, handler, delivered, writer_group, route, any);
     }
 
@@ -1173,6 +1183,7 @@ impl NatsBackend {
         self.refused.subscribed_again(&served_on);
         self.refused.serves(&subject);
         let mut withdrawing = self.withdrawn.subscribe();
+        let unanswered = Arc::clone(&self.unanswered);
 
         self.handle.spawn(async move {
             // One of the component's queue group (contract v25): each request
@@ -1228,6 +1239,7 @@ impl NatsBackend {
                 let Some(reply_to) = message.reply.clone() else {
                     continue;
                 };
+                let unanswered = unanswered.delivered();
 
                 // The sender check (M5 3.4, steps 1, 3 and 4), before anything
                 // else is done with the request: a dropped one is counted there.
@@ -1290,6 +1302,8 @@ impl NatsBackend {
                 // HANDLERS_AT_ONCE answering at once -- and its working memory
                 // reserved; or refused for load with a retry-after.
                 tokio::spawn(async move {
+                    // Unanswered until this task ends, its answer flushed.
+                    let _unanswered = unanswered;
                     // Another writer group's write, as the request says (step
                     // 3d; section 6.7): passed to its owner as it came, its
                     // caller's reply address kept and what is left of its
@@ -1345,6 +1359,11 @@ impl NatsBackend {
                             {
                                 Ok(()) => {
                                     crate::owners::note_passed(started.elapsed());
+                                    // Queued is not sent, as of an answer
+                                    // below.
+                                    if let Err(failed) = client.flush().await {
+                                        tracing::warn!(topic, %failed, "a write passed on was not flushed to the broker");
+                                    }
                                     return;
                                 }
                                 Err(failed) => {

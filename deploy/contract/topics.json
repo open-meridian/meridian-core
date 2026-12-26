@@ -442,7 +442,8 @@
         "MoveAccountReply"
       ],
       "publisher": [
-        "dashboard"
+        "dashboard",
+        "bor"
       ],
       "publisher_scoped": false,
       "queue_group": "bor",

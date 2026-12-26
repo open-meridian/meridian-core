@@ -1173,8 +1173,8 @@ fn each_stores_change_log_is_held_by_its_members_and_no_plugin() {
         ));
     }
     assert!(holds_none(analytics, "platform.street.internal.changes.*"));
-    // A lake reader hands its writer a read on the lake's own topic
-    // (contract v30, stage B): the lake's members alone.
+    // The lake's own topic for a read that needs its writer (contract v30,
+    // stage B), which nothing sends since M5 5.3: the lake's members alone.
     assert!(holds(
         runtime,
         "platform.lake.internal.read-from-writer",

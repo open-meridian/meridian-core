@@ -20,7 +20,8 @@ import re
 TEST_MODULE = re.compile(r"#\[cfg\(test\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{")
 DECLARED_MODULE = re.compile(r"((?:#\[[^\]]*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?\bmod\s+(\w+)\s*;")
 PATH_ATTRIBUTE = re.compile(r'#\[path\s*=\s*"([^"]+)"\s*\]')
-LINE_COMMENT = re.compile(r"//[^\n]*")
+# What a brace or a comment's `//` is read past in: comments and literals.
+BRACE = re.compile(r"""//[^\n]*|/\*.*?\*/|\bb?r(#*)".*?"\1|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])'|[{}]""", re.S)
 USE = re.compile(r"\b(?:pub(?:\([^)]*\))?\s+)?use\s+([^;]+);")
 PATH = re.compile(r"(?<![\w:.])(?:::\s*)?([A-Za-z_]\w*(?:\s*::\s*[A-Za-z_]\w*)*)")
 
@@ -42,20 +43,25 @@ def is_test_file(relative: pathlib.PurePosixPath) -> bool:
     return relative.name == "tests.rs" or any(p in ("tests", "examples", "benches") for p in parts)
 
 
+def uncommented(text: str) -> str:
+    """The text with each `//` comment blanked, columns kept: one in a
+    literal is no comment, and hides nothing after it."""
+    return BRACE.sub(lambda m: " " * len(m.group(0)) if m.group(0).startswith("//") else m.group(0), text)
+
+
 def shipped(text: str) -> str:
     """The text with comments and every inline test module blanked, line
     numbers kept."""
-    text = LINE_COMMENT.sub(lambda m: " " * len(m.group(0)), text)
+    said = text
+    text = uncommented(text)
     out = list(text)
     for match in TEST_MODULE.finditer(text):
-        depth = 1
-        at = match.end()
-        while at < len(text) and depth:
-            if text[at] == "{":
-                depth += 1
-            elif text[at] == "}":
-                depth -= 1
-            at += 1
+        depth, at = 1, len(text)
+        for brace in BRACE.finditer(said, match.end()):
+            depth += {"{": 1, "}": -1}.get(brace.group(0), 0)
+            if not depth:
+                at = brace.end()
+                break
         for i in range(match.start(), at):
             if out[i] != "\n":
                 out[i] = " "
@@ -68,7 +74,7 @@ def declared(relative: pathlib.PurePosixPath, text: str, tests_only: bool) -> li
     found = []
     directory = relative.parent
     own = directory if relative.name in ("lib.rs", "main.rs", "mod.rs") else directory / relative.stem
-    for match in DECLARED_MODULE.finditer(LINE_COMMENT.sub("", text)):
+    for match in DECLARED_MODULE.finditer(uncommented(text)):
         attributes, name = match.group(1), match.group(2)
         if tests_only and "#[cfg(test)]" not in re.sub(r"\s+", "", attributes):
             continue

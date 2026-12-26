@@ -17,6 +17,7 @@ use meridian_domain::v1::{RecordObservationsReply, RecordPricesRequest};
 use super::*;
 
 mod in_part;
+mod on_any;
 mod routed;
 
 /// The broker, stood in: publishes and subscriptions the in-process
@@ -171,6 +172,12 @@ fn two_groups_routing(pre_check: bool) -> Groups2 {
 /// [`two_groups_routing`]; with `hot`, each member's store is the hot
 /// layer in front of the record, as the lake's binary builds it.
 fn two_groups_built(pre_check: bool, hot: bool) -> Groups2 {
+    two_groups_where(pre_check, hot, true)
+}
+
+/// [`two_groups_built`]; without `hands_on`, no member hands on a write it
+/// does not own, so what the broker delivers on `any` is answered as that.
+fn two_groups_where(pre_check: bool, hot: bool, hands_on: bool) -> Groups2 {
     let clock = Arc::new(ManualClock::at(NOW));
     let broker = Arc::new(GroupsBroker {
         inner: MemoryBackend::new(),
@@ -185,9 +192,13 @@ fn two_groups_built(pre_check: bool, hot: bool) -> Groups2 {
     for group in 0..2 {
         let bus = Arc::new(Bus::single("lake-1", broker.clone(), clock.clone()));
         stand_ins(&bus);
-        bus.hand_writes_on(service::INTERNAL_RECORD, group, service::is_record_write);
+        if hands_on {
+            bus.hand_writes_on(group, service::is_record_write);
+        }
         if group > 0 {
-            bus.serve_only(service::is_record_write);
+            bus.serve_only(|topic| {
+                service::is_record_write(topic) || topic == service::SPLIT_PARTITION
+            });
         }
         let view = Groups::new(group, 2).unwrap();
         views.push(view);
@@ -583,19 +594,9 @@ fn a_writes_owner_is_read_from_its_request_first() {
         Some(0),
         "a want's answer"
     );
-    let split = Envelope {
-        meta: None,
-        payload_type: "meridian.v1.SplitPartitionRequest".into(),
-        payload: meridian_domain::v1::SplitPartitionRequest {
-            partition: format!("{one}/0000-7fff"),
-            reason: "why".into(),
-        }
-        .encode_to_vec(),
-    };
-    assert_eq!(
-        service::owner_of_write(groups, service::SPLIT_PARTITION, &split),
-        Some(1),
-        "a range is its dataset's group's"
+    assert!(
+        !service::is_record_write(service::SPLIT_PARTITION),
+        "a split is no write of rows: its asker addresses its range's owner"
     );
 }
 

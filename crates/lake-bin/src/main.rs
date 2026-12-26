@@ -704,6 +704,13 @@ fn run() -> Result<(), String> {
         tracing::info!(epoch, "the lake writes under its epoch");
         let watched = Arc::clone(&store);
         let writing = Arc::clone(&store);
+        // Before its lease is let go, however it stops (M5 5.5).
+        let stopping = every_database.clone();
+        holding.stops_by(true, move || {
+            for store in &stopping {
+                store.stop_committing();
+            }
+        });
         holding.keep(
             move || writing.epoch(),
             move || watched.head_epoch().map_err(|failed| failed.to_string()),
@@ -734,15 +741,12 @@ fn run() -> Result<(), String> {
         // Several writer groups (step 3d; section 6.7): each write's
         // datasets of another group handed to it, and the writes handed to
         // this group answered here; a group past the first serves its
-        // writes and the change log alone, and does none of the lake's own
-        // work. Before the lake's handlers.
+        // writes, its ranges' splits and the change log alone, and does
+        // none of the lake's own work. Before the lake's handlers.
         if groups.several() {
             hot.for_group(groups);
-            bus.hand_writes_on(
-                meridian_lake::service::INTERNAL_RECORD,
-                groups.mine(),
-                meridian_lake::service::is_record_write,
-            );
+            // INTERIM(v32): the lake's hand-on of a write of rows, and the pre-route before it, are set up here, until A2 (v32.2) has each write's asker address its owners.
+            bus.hand_writes_on(groups.mine(), meridian_lake::service::is_record_write);
             // Its owner decided from the request first (the ownership
             // pre-check decided 2026-11-13): a write wholly another group's
             // handed to it before any of its rows is checked.
@@ -766,6 +770,7 @@ fn run() -> Result<(), String> {
                 let changes = meridian_changes::read_changes_topic("lake");
                 bus.serve_only(move |topic| {
                     meridian_lake::service::is_record_write(topic)
+                        || topic == meridian_lake::service::SPLIT_PARTITION
                         || topic == changes
                         // Its raise of a shard's epoch (step 3d, item 32).
                         || meridian_changes::shard_fence::is_raise_topic(topic)
@@ -1005,11 +1010,7 @@ fn run() -> Result<(), String> {
         // keeps the store's public write topics served meanwhile. With a
         // lease nothing changes: no standby writes until it is given up.
         if !holding.took_over() && groups.mine() != 0 && groups.several() {
-            meridian_member::member::stop_writing(&bus, || {
-                for store in &every_database {
-                    store.stop_committing();
-                }
-            });
+            holding.stop_writing(&bus).await;
             tracing::info!(
                 writer_group = groups.mine(),
                 "told to stop with no lease: committing nothing more, every write handed on"
@@ -1023,7 +1024,6 @@ fn run() -> Result<(), String> {
         // review-c5n2 M2), one that already hands every write on, with no
         // lease, too (item 120): nothing more handed on by the owners it
         // last read.
-        let stopping = every_database.clone();
         holding
             .serve_on_until_another_group_serves(
                 groups.mine(),
@@ -1031,11 +1031,6 @@ fn run() -> Result<(), String> {
                 meridian_member::now_ns(),
                 another_serves,
                 &bus,
-                move || {
-                    for store in &stopping {
-                        store.stop_committing();
-                    }
-                },
             )
             .await;
         holding.release().await;

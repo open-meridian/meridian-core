@@ -718,6 +718,7 @@ impl Mover {
                 switch: &switch,
                 read: reading,
                 owed: Some(owed),
+                opens_in: &|partition| self.written_in(partition),
             }),
         )? {
             Ended::Moved(_) => {

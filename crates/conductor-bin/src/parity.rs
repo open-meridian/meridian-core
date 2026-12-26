@@ -138,6 +138,7 @@ fn rows_owner(groups: Groups, name: &str, topic: &str, zero: &str, one: &str) ->
 /// Every other topic is group 0's alone.
 fn served_past_the_first(topic: &str) -> bool {
     meridian_lake::service::is_record_write(topic)
+        || topic == meridian_lake::service::SPLIT_PARTITION
         || topic == meridian_changes::read_changes_topic("lake")
         || meridian_changes::shard_fence::is_raise_topic(topic)
 }
@@ -177,10 +178,50 @@ fn each_stores_binary_looks_for_what_is_out_of_its_reach_as_it_starts() {
     }
 }
 
+/// A partition switched to another writer group is opened by that group's
+/// writer, asked for or not (M2 4.2 step 5): the book's writer runs its
+/// follower, and its reader, which opens nothing, does not.
+#[test]
+fn the_books_writer_follows_its_partitions_and_its_reader_opens_none() {
+    let main = include_str!("../../bor-bin/src/main.rs");
+    let (_, reader) = main
+        .split_once("if member.is_reader() {")
+        .expect("a reader");
+    let (reader, writer) = (reader.split_once("holding.stops_by(")).expect("a writer");
+    let follows = "meridian_member::background(meridian_bor::partition_moves::follow_owners( \
+                   every_database.clone(), ));";
+    assert!(holds(writer, follows), "the writer's follower");
+    assert!(!holds(reader, "follow_owners("), "the reader opens nothing");
+}
+
+/// Every writer says what its fence stops by before it can let its lease go
+/// (M5 5.5): its release drains it, `any` left, and it commits nothing after.
+/// The launcher keeps no store, so it has no fence to stop.
+#[test]
+fn every_writer_says_what_it_stops_by_before_it_lets_its_lease_go() {
+    for (writer, main) in [
+        ("conductor", include_str!("main.rs")),
+        ("launcher", include_str!("../../launcher-bin/src/main.rs")),
+        (
+            "instrument",
+            include_str!("../../instrument-bin/src/main.rs"),
+        ),
+        ("street", include_str!("../../street-bin/src/main.rs")),
+        ("lake", include_str!("../../lake-bin/src/main.rs")),
+        ("bor", include_str!("../../bor-bin/src/main.rs")),
+    ] {
+        let (before, _) = main.split_once("holding.release()").expect("it lets go");
+        let (_, says) = before
+            .split_once("holding.stops_by(true, ")
+            .unwrap_or_else(|| panic!("{writer} says nothing"));
+        let (says, _) = says.split_once("holding.keep(").expect("beside it");
+        assert_eq!(says.contains("stop_committing()"), writer != "launcher");
+    }
+}
+
 /// Routing (spec 6.2, unit (operation, routing key)): for every request the
 /// bus's tables list, its routing key is what the store's own closure
-/// decides its owner by -- the book's `account_of_write`, read before its
-/// handler runs, and the lake's `is_record_write` and `owner_of_write`,
+/// decides its owner by -- the book's `account_of_write`, and the lake's `is_record_write` and `owner_of_write`,
 /// called with two writer groups, and the topics a group past the first
 /// serves -- both ways. Test-only: nothing routes by the table until v32.3.
 #[test]
@@ -189,27 +230,14 @@ fn each_requests_routing_key_is_its_stores_owner_closure() {
     let lake = include_str!("../../lake-bin/src/main.rs");
     // The closures the binaries install, as the tests below call them.
     assert!(
-        holds(
-            book,
-            "bus.hand_writes_on(meridian_bor::writer::INTERNAL_COMMAND, groups.mine(), \
-             meridian_bor::writer::is_command,);"
-        ),
-        "the book hands on its commands"
-    );
-    assert!(
-        holds(
-            book,
-            "if topic == meridian_bor::partition_moves::MOVE_PARTITION { return Some(0); } \
-             let account = meridian_bor::service::account_of_write(topic, &envelope.payload)?;"
-        ),
-        "the book's closure: a partition's move is the control group's, every other command \
-         its account's"
+        !book.contains("hand_writes_on") && !book.contains("route_writes_by"),
+        "the book hands nothing on"
     );
     assert!(
         holds(
             lake,
-            "bus.hand_writes_on(meridian_lake::service::INTERNAL_RECORD, groups.mine(), \
-             meridian_lake::service::is_record_write,);"
+            "bus.hand_writes_on(groups.mine(), \
+             meridian_lake::service::is_record_write);"
         ),
         "the lake hands on its record writes"
     );
@@ -227,12 +255,14 @@ fn each_requests_routing_key_is_its_stores_owner_closure() {
             "if !groups.holds_control() { \
              let changes = meridian_changes::read_changes_topic(\"lake\"); \
              bus.serve_only(move |topic| { \
-             meridian_lake::service::is_record_write(topic) || topic == changes"
+             meridian_lake::service::is_record_write(topic) \
+             || topic == meridian_lake::service::SPLIT_PARTITION || topic == changes"
         ) && holds(
             lake,
             "|| meridian_changes::shard_fence::is_raise_topic(topic) });"
         ),
-        "a lake group past the first serves its writes, the change log and its raises alone"
+        "a lake group past the first serves its writes, its splits, the change log and its raises \
+         alone"
     );
 
     // Two writer groups, and a dataset of each.
@@ -244,11 +274,11 @@ fn each_requests_routing_key_is_its_stores_owner_closure() {
             .expect("a dataset of each group")
     };
     let (zero, one) = (of(0), of(1));
-    let split = |dataset: &str| Envelope {
+    let split = Envelope {
         meta: None,
         payload_type: "meridian.v1.SplitPartitionRequest".into(),
         payload: v1::SplitPartitionRequest {
-            partition: format!("{dataset}/0000-7fff"),
+            partition: format!("{one}/0000-7fff"),
             reason: "why".into(),
         }
         .encode_to_vec(),
@@ -288,13 +318,13 @@ fn each_requests_routing_key_is_its_stores_owner_closure() {
                     if matches!(found, RowsOwner::WantsGroup | RowsOwner::Handler) {
                         lines.push((found, request.name));
                     }
-                    write && !splits && found != RowsOwner::Differs
+                    write && found != RowsOwner::Differs
                 }
+                // Its asker's to address, by the partition it names (M5
+                // 5.3): served by every group's writer, handed on by none.
                 "one-item:partition" => {
-                    let owner = |dataset: &str| {
-                        meridian_lake::service::owner_of_write(groups, topic, &split(dataset))
-                    };
-                    write && splits && owner(&one) == Some(1) && owner(&zero) == Some(0)
+                    let handed = meridian_lake::service::owner_of_write(groups, topic, &split);
+                    splits && past_the_first && !write && handed.is_none()
                 }
                 // The control partition's group's own: never handed on by
                 // the closure, and served by group 0 alone.

@@ -922,11 +922,7 @@ fn a_write_whose_second_dataset_is_refused_is_never_answered_by_the_first_ones_g
         let groups = store.groups();
         let (bus, served) = ha_lake_on(broker.clone(), store, groups, "coinbase-1", &first);
         served.configured(&kept(&[&first, &second]));
-        bus.hand_writes_on(
-            service::INTERNAL_RECORD,
-            groups.mine(),
-            service::is_record_write,
-        );
+        bus.hand_writes_on(groups.mine(), service::is_record_write);
         (bus, served)
     });
     // The second's row restates its key at another valid time (rule 5).

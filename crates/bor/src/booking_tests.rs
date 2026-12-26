@@ -2554,13 +2554,9 @@ async fn a_booking_alert_or_setting_re_sent_after_a_lost_reply_posts_once() {
 #[path = "conservation_tests.rs"]
 mod conservation_tests;
 
-/// `account` another writer group's, and this member one that hands a
-/// command on: the group has no member here, so a command handed to it is
-/// refused, and one answered its own success was handed to nobody.
+/// `account` another writer group's.
 fn written_by_another_group(w: &Wired, account: &str) {
-    use crate::writer::{is_command, INTERNAL_COMMAND};
     w.store.written_by(account, 1);
-    w.bus.hand_writes_on(INTERNAL_COMMAND, 0, is_command);
 }
 
 /// How many entries of `kind` are in `account`'s journal.
@@ -2570,9 +2566,7 @@ fn journalled(w: &Wired, account: &str, kind: &str) -> usize {
 }
 
 /// A booking committed here, its allocation's account another writer
-/// group's, is answered its own success and handed to nobody: the child is
-/// that group's to make. Before, the child's "another group's" had the bus
-/// hand the committed command on, and its caller was answered by that.
+/// group's, is answered its own success: the child is that group's to make.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_booking_whose_child_is_another_groups_is_answered_its_own_success() {
     let w = wired();
@@ -2713,3 +2707,6 @@ async fn a_correction_committed_is_answered_its_success_with_its_children_unread
     sweep_children(&w.bus, w.store.as_ref()).unwrap();
     assert_eq!(read(&aapl_in(&w, OTHER).unwrap().trade_date_quantity), "4");
 }
+
+#[path = "booking_sweep_tests.rs"]
+mod booking_sweep_tests;

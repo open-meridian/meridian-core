@@ -7,14 +7,19 @@ mod deposed;
 mod each_account;
 #[path = "routed/lost_switch.rs"]
 mod lost_switch;
-#[path = "routed/open_asked.rs"]
-mod open_asked;
+#[path = "routed/on_any.rs"]
+mod on_any;
+#[path = "routed/one_re_route.rs"]
+mod one_re_route;
+#[path = "routed/past_the_count.rs"]
+mod past_the_count;
 
 use super::*;
 use meridian_bor::spread::Spread;
 use meridian_bor::store::StoreError;
 use meridian_bus::routing::asked::{self, Asked, OwnershipFacts};
 use meridian_bus::routing::{self, Heard, Next, OwnerMap, Retry, Token};
+use on_any::moved_at;
 
 /// `account` acted on by `book` as a command addressed `owner`, routed by
 /// `routed`, the token its asker's map holds for the partition it holds the
@@ -109,7 +114,7 @@ fn facts_in(refused: &str) -> OwnershipFacts {
 
 /// `refused` is a hold that ended first (M5 5.5): UNAVAILABLE, to be asked
 /// again in a second, never "not the owner" and never OVERLOADED.
-fn hold_ended(refused: &str) {
+pub(super) fn hold_ended(refused: &str) {
     assert!(!routing::is_ownership_refusal(refused), "{refused}");
     let status = meridian_bus::read_refusal_status(refused).map(|(status, _, _)| status);
     assert_eq!(
@@ -193,41 +198,11 @@ async fn a_command_routed_to_the_group_its_partition_left_names_the_target() {
     blocking(move || drop(h));
 }
 
-/// `account`'s move to `to`, answered by `h`'s member that `owner`
-/// addresses, as the bus would carry it.
-fn moved_at(
-    h: &TwoDatabases,
-    owner: &str,
-    account: &str,
-    to: &str,
-) -> Result<meridian_domain::v1::AccountMoved, String> {
-    let (bus, book) = addressed(h, owner);
-    let now = bus.clock().now_ns();
-    let ctx = meridian_bor::decide::Context {
-        acting_for: PERSON.into(),
-        message_id: unique("move-routed"),
-        received_at_ns: now,
-        committed_at_ns: now,
-        ..Default::default()
-    };
-    let request = meridian_domain::v1::MoveAccountRequest {
-        account_id: account.to_string(),
-        target_partition: to.to_string(),
-        reason: "to the other writer group".into(),
-        idempotency_key: String::new(),
-    };
-    meridian_bor::moves::move_account(bus, book.as_ref(), &ctx, &request)
-        .map_err(|failed| failed.on_the_bus())
-}
-
 /// M5 5.2 and 5.3: an account's move into the other group's partition,
 /// `to`, from `from`, group 0's, each asked as an asker's bus asks it. The
-/// member that is not its account's owner answers "not the owner" and
-/// closes nothing. The owner closes it and asks the new partition's writer
-/// for the open (CTO batch 1226c, Q1): one call, answered with the open,
-/// the account written where it went. The router hands nothing on for an
-/// addressed request: before this nobody asked again (CI 51900842543).
-/// Asked again, it is answered as it opened, and nothing more is entered.
+/// member that is not its account's owner closes nothing. The owner closes
+/// it and asks the new partition's writer for the open (CTO batch 1226c,
+/// Q1), in one call. Asked again, nothing more is entered.
 fn closed_by_its_owner_and_opened_by_the_next(
     h: &TwoDatabases,
     account: &str,
@@ -236,7 +211,10 @@ fn closed_by_its_owner_and_opened_by_the_next(
 ) {
     let map = mapped(h, account, from);
     let entries = || h.zero.1.journal(account).unwrap().len();
-    let handed = h.broker.handed.load(Ordering::SeqCst);
+    let (handed, addressed) = (
+        h.broker.handed.load(Ordering::SeqCst),
+        ADDRESSED.lock().unwrap().len(),
+    );
     let before = entries();
     let missed = asked::within(Asked::new("g1", &[token_of(h, from).routed(from)]), || {
         moved_at(h, "g1", account, to)
@@ -254,10 +232,11 @@ fn closed_by_its_owner_and_opened_by_the_next(
     assert!(opened.opening_sequence > 0, "{opened:?}");
     assert!(placing::opened_in(h, account, to), "open at its answer");
     assert_eq!(
-        h.broker.handed.load(Ordering::SeqCst),
-        handed + 1,
+        ADDRESSED.lock().unwrap().len(),
+        addressed + 1,
         "the open, asked of the new partition's writer once"
     );
+    assert_eq!(h.broker.handed.load(Ordering::SeqCst), handed);
     acted(&h.one.1, account).expect("written where it went");
 
     let held = h.one.1.journal(account).unwrap().len();
@@ -505,7 +484,8 @@ fn a_member_that_has_adopted_no_epoch_yet_is_the_owner_with_one_group() {
     });
 }
 
-/// The handlers a bus serves, for a test to ask as the broker delivers.
+/// The handlers a bus serves an owner value, for a test to ask as the broker
+/// delivers what is addressed to it.
 #[derive(Default)]
 struct Served {
     inner: MemoryBackend,
@@ -529,7 +509,7 @@ impl meridian_bus::Backend for Served {
         self.inner.dropped()
     }
 
-    fn serve(&self, topic: &str, _: &str, handler: meridian_bus::Handler) {
+    fn serve_owner(&self, topic: &str, _: &str, _: &str, handler: meridian_bus::Handler) {
         let mut offered = self.offered.lock().unwrap();
         offered.insert(topic.to_string(), handler);
     }
@@ -540,7 +520,7 @@ impl meridian_bus::Backend for Served {
 /// handed on (M5 5.3).
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_routed_partition_move_is_not_the_owner_at_a_member_without_control() {
-    use meridian_bor::partition_moves::{serve_opens, MOVE_PARTITION};
+    use meridian_bor::partition_moves::{refuse_moves, MOVE_PARTITION};
     let h = blocking(two_databases);
     let served = Arc::new(Served::default());
     let bus = Arc::new(Bus::single(
@@ -548,12 +528,8 @@ async fn a_routed_partition_move_is_not_the_owner_at_a_member_without_control() 
         served.clone(),
         Arc::new(meridian_clock::SystemClock),
     ));
-    serve_opens(
-        &bus,
-        (0..h.urls.len() as u32)
-            .map(|d| h.one.1.database(d).clone())
-            .collect(),
-    );
+    refuse_moves(&bus, h.one.1.database(0).clone());
+    bus.serve_owner("g1", |_| true).unwrap();
     let handler = served.offered.lock().unwrap()[MOVE_PARTITION].clone();
     let envelope = Envelope {
         payload_type: "meridian.v1.MoveBookPartitionRequest".into(),
@@ -566,7 +542,7 @@ async fn a_routed_partition_move_is_not_the_owner_at_a_member_without_control() 
         ..Default::default()
     };
     blocking(|| {
-        let refused = asked::within(Asked::new("g1", &[]), || handler(envelope)).unwrap_err();
+        let refused = handler(envelope).unwrap_err();
         let missed = facts_of(&refused);
         assert_eq!(missed.owner_segment, "g0");
         assert_eq!((missed.held_generation, missed.held_epoch), (0, 0));

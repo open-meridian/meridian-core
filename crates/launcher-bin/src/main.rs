@@ -510,7 +510,11 @@ fn run() -> Result<(), String> {
             let bus = bus_from_env(&instance_id).await?;
             let holding = member.wait_to_write(&bus).await?;
             // The launcher keeps no store, so no epoch: its lease alone says
-            // which member launches, and a member that loses it stops.
+            // which member launches, and a member that loses it stops. Told to
+            // stop it is drained, with no fence to stop (M5 5.5): a plugin's
+            // Deployment being made or removed past the drain's bound may
+            // still reach the Kubernetes API after its lease is let go.
+            holding.stops_by(true, || ());
             holding.keep(|| 0, || Ok(0));
             // Not, or no longer, a development deployment: nothing it made live
             // stays (spec/live-plugin-development, ruling 2). The launcher

@@ -118,6 +118,15 @@ pub(super) async fn propose(
     sidecar: &Sidecar,
     events: &[(&str, &str)],
 ) -> Result<Vec<(String, String)>, Status> {
+    propose_keyed(sidecar, events, "propose-1").await
+}
+
+/// [`propose`] with an idempotency key of its own, or the empty one.
+pub(super) async fn propose_keyed(
+    sidecar: &Sidecar,
+    events: &[(&str, &str)],
+    key: &str,
+) -> Result<Vec<(String, String)>, Status> {
     let call = ProposeLifecycleEventsRequest {
         events: events
             .iter()
@@ -129,7 +138,7 @@ pub(super) async fn propose(
                 ..Default::default()
             })
             .collect(),
-        idempotency_key: "propose-1".into(),
+        idempotency_key: key.into(),
     };
     let params = ProposeLifecycleEventsParams::decode(&call.encode_to_vec()[..]).unwrap();
     let reply = sidecar

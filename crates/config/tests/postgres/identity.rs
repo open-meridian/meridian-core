@@ -371,3 +371,33 @@ fn a_takeover_waits_for_the_look_at_its_database() {
     assert!(!beside, "raised beside the look");
     assert_eq!(head_epochs(&url), vec![60, 60]);
 }
+
+/// A writer told to stop commits nothing more (M5 5.5): neither a write
+/// begun after, nor one begun before that had yet to commit.
+#[test]
+fn a_captured_writer_told_to_stop_commits_nothing_more() {
+    let (url, store, mut admin) = seated("stopped");
+    let store = Arc::new(store);
+    let mut holding = client(&url);
+    let mut held = holding.transaction().unwrap();
+    held.execute("SELECT 1 FROM config_change_head FOR UPDATE", &[])
+        .unwrap();
+    let writing = Arc::clone(&store);
+    let begun = std::thread::spawn(move || write(&writing, "ACC-BEGUN"));
+    let waiting = "SELECT count(*) FROM pg_locks WHERE NOT granted
+                    AND pid IN (SELECT pid FROM pg_stat_activity
+                                 WHERE datname = current_database())";
+    while admin.query_one(waiting, &[]).unwrap().get::<_, i64>(0) == 0 {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    store.stop_committing();
+    held.rollback().unwrap();
+    for (id, refused) in [
+        ("ACC-BEGUN", begun.join().unwrap()),
+        ("ACC-AFTER", write(&store, "ACC-AFTER")),
+    ] {
+        let refused = refused.expect_err(id).to_string();
+        assert!(refused.contains(meridian_changes::STOPPED), "{refused}");
+        assert_eq!(written(&mut admin, id), 0, "{id}");
+    }
+}

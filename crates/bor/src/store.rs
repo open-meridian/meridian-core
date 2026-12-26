@@ -159,7 +159,8 @@ pub enum StoreError {
     Held(String),
 
     /// Refused since the ownership record did not answer for the act's item,
-    /// its seat or its account: nothing said of whose it is, and
+    /// its seat or its account, or its partition's head, not found open here
+    /// yet, was not read: nothing said of whose it is, and
     /// nothing recorded (M2 6.1). In words, and UNAVAILABLE with a
     /// retry-after where it was addressed to an owner value (M5 5.3).
     #[error("the book is unavailable: {0}")]
@@ -411,18 +412,18 @@ impl StoreError {
                 &[field.to_string()],
                 words,
             ),
-            // A command addressed to an owner value, its hold ended first (M5
-            // 5.5): UNAVAILABLE, its retry-after.
-            StoreError::Held(words) if meridian_bus::routing::asked::now().is_some() => {
+            // A command the broker delivered, its hold ended first (M5 5.5):
+            // UNAVAILABLE, its retry-after.
+            StoreError::Held(words) if meridian_bus::routing::asked::delivered() => {
                 meridian_bus::refusal_status_retrying(
                     meridian_bus::RefusalStatus::Unavailable,
                     crate::moves::HELD_RETRY_SECONDS,
                     words,
                 )
             }
-            // Addressed to an owner value, and the ownership record unread
-            // (M2 6.1): UNAVAILABLE, its retry-after.
-            StoreError::RecordUnread(_) if meridian_bus::routing::asked::now().is_some() => {
+            // Delivered by the broker, and the ownership record unread (M2
+            // 6.1): UNAVAILABLE, its retry-after.
+            StoreError::RecordUnread(_) if meridian_bus::routing::asked::delivered() => {
                 meridian_bus::refusal_status_retrying(
                     meridian_bus::RefusalStatus::Unavailable,
                     crate::moves::HELD_RETRY_SECONDS,
@@ -446,9 +447,19 @@ impl StoreError {
             // Its writer fenced, by a newer epoch or told to stop: asked
             // again of the writer that serves (items 110 and 120).
             StoreError::Fenced(fenced) => fenced.on_the_bus(),
-            // Routed here and another group's (M5 5.3): never handed on.
-            StoreError::NotOwned { .. } if meridian_bus::routing::asked::now().is_some() => {
-                meridian_bus::routing::asked::not_the_owner(self)
+            // Delivered here and another group's (M5 5.3): never handed on.
+            // On `any`, its owner not read from the record, now or before:
+            // to be asked again, never named from the rule alone.
+            StoreError::NotOwned { .. } if meridian_bus::routing::asked::delivered() => {
+                use meridian_bus::routing::asked;
+                match asked::now().is_some() || asked::noted().is_some() {
+                    true => asked::not_the_owner(self),
+                    false => meridian_bus::refusal_status_retrying(
+                        meridian_bus::RefusalStatus::Unavailable,
+                        crate::moves::HELD_RETRY_SECONDS,
+                        self,
+                    ),
+                }
             }
             other => other.to_string(),
         }
@@ -648,7 +659,7 @@ pub fn mark_of(watermark: Option<&Watermark>) -> Option<Mark> {
 /// The watermark a read of `account_id` is answered at (step 3d): its own
 /// partition's head alone where the book has several, since a record of the
 /// account is numbered in its partition and no other's number is comparable
-/// with it. A follower that read an account with nothing to hand on is had
+/// with it. A follower that read an account with nothing to pass its reader is had
 /// to its partition's head, never another partition's (found by e2e-orders
 /// at two partitions: a venue's SDK took P0's head for an account in P1, and
 /// passed over the account's first placement as had). No partition where
@@ -946,8 +957,7 @@ pub trait Store: Send + Sync {
 
     /// The writer group `account_id`'s commands are its owner's by, decided
     /// from its placement as this store last found it, never read from the
-    /// record (step 3d; the ownership pre-check decided 2026-11-13): none
-    /// with one writer group, where nothing is handed on.
+    /// record (step 3d): none with one writer group.
     fn writer_group_of(&self, account_id: &str) -> Option<u32> {
         let _ = account_id;
         None
@@ -960,6 +970,14 @@ pub trait Store: Send + Sync {
     /// itself; this is a request's that does more than act. Every store says
     /// its own: a default would answer for one that reads the record.
     fn answers_as_routed(&self, partition: &str) -> Result<()>;
+
+    /// The owner the ownership record names for `partition`, another
+    /// group's, for a request to be sent it: its group and its token.
+    /// `group`, which this member was refused `partition` for, with no
+    /// token, where no record is wired or it does not answer.
+    fn owner_named(&self, partition: &str, group: u32) -> meridian_pb::v1::OwnershipFacts {
+        meridian_changes::owning::facts(partition, None, None, Some(group))
+    }
 
     /// An account's move settled where it crossed databases (step 3d;
     /// section 6.4, "a move between databases copies the data"): once its
@@ -974,10 +992,11 @@ pub trait Store: Send + Sync {
     /// An account's move switched in the ownership record (M2 4.2's last
     /// paragraph, 4.5; DL 2026-12-20, 4e option B): its row moved from
     /// `from` to `to` after its close and before its open, by the holder of
-    /// the seat of `from`'s writer group. Nothing where no record is wired.
-    fn switch_account(&self, account_id: &str, from: &str, to: &str) -> Result<()> {
+    /// the seat of `from`'s writer group: whether this call switched it.
+    /// Nothing where no record is wired.
+    fn switch_account(&self, account_id: &str, from: &str, to: &str) -> Result<bool> {
         let _ = (account_id, from, to);
-        Ok(())
+        Ok(false)
     }
 
     /// The writer group that owns `partition`, as this store last read it
@@ -1252,6 +1271,14 @@ pub trait Store: Send + Sync {
     /// another that is silent (M2 6.2; PR 257, run 51484592394).
     fn control_head(&self) -> Result<Option<u64>> {
         Ok(self.heads()?.get(CONTROL_PARTITION).copied())
+    }
+
+    /// The control sequence an entry no instruction governs records: the one
+    /// in force, or the last this member read where a store of several
+    /// databases does not read it. No act is decided on it
+    /// ([`crate::kill_gate::read_control`] is what a covered act reads).
+    fn control_sequence(&self) -> Result<u64> {
+        Ok(self.control_head()?.unwrap_or(0))
     }
 
     /// Accounts holding a position, tombstones aside, under an instrument.

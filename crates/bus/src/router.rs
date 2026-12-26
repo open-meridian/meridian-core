@@ -389,8 +389,6 @@ pub type SendGate = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 /// A member's hand-off of writes to their owners.
 #[derive(Clone)]
 struct Routing {
-    /// The store's internal topic a write is handed on.
-    internal: String,
     /// Which of its topics are writes.
     writes: Serves,
     /// The group a write is its owner's by, read from the request before
@@ -719,10 +717,11 @@ impl Bus {
                     return None;
                 }
                 let group = (route.owner_of.as_ref()?)(&asked, envelope)?;
-                (group != route.group).then(|| (route.internal.clone(), group))
+                (group != route.group).then(|| (crate::owners::INTERNAL_RECORD.to_string(), group))
             },
             refusing,
         );
+        let handler = crate::routing::asked::on_any(handler);
         self.backend_for(topic)
             .serve_routed(topic, &self.instance_id, handler, route);
     }
@@ -733,21 +732,22 @@ impl Bus {
         &self.reads
     }
 
+    // INTERIM(v32): the lake's hand-on of a write of rows: the topic, the pre-route, the pass, and a stopped or fenced writer's, until A2 (v32.2) has each write's asker address its owners; a store's drain of its owner values takes their place.
     /// Hand each write this member's writer group `group` does not own to
     /// its owner (step 3d; the resilience spec's section 6.7): every topic
     /// `writes` says is a write is answered as ever, but where its store
     /// says, by [`crate::owners::hand_to`], that the write is another
-    /// group's, the request is handed on `internal`, unchanged and
-    /// addressed to that group, and answered with the owner's reply. And
-    /// `internal` offered to this group alone: a write handed here is
+    /// group's, the request is handed on [`crate::owners::INTERNAL_RECORD`],
+    /// unchanged and addressed to that group, and answered with the owner's
+    /// reply. And that topic offered to this group alone: a write handed here is
     /// answered by its public topic's own handler, never handed on again.
     /// With one writer group nothing calls this, and nothing is handed on.
     pub fn hand_writes_on(
         &self,
-        internal: &str,
         group: u32,
         writes: impl Fn(&str) -> bool + Send + Sync + 'static,
     ) {
+        let internal = crate::owners::INTERNAL_RECORD;
         let writes: Serves = Arc::new(writes);
         let owner_of = self
             .routing
@@ -756,7 +756,6 @@ impl Bus {
             .as_ref()
             .and_then(|routing| routing.owner_of.clone());
         *self.routing.write().expect("routing poisoned") = Some(Routing {
-            internal: internal.to_string(),
             writes: Arc::clone(&writes),
             owner_of,
             group,
@@ -793,7 +792,7 @@ impl Bus {
     }
 
     /// `envelope`, a write of `topic`, handed to writer group `group` on the
-    /// internal topic [`Bus::hand_writes_on`] named, and answered with the
+    /// internal topic [`Bus::hand_writes_on`] offers, and answered with the
     /// owner's reply (step 3d): what a member does with each other group's
     /// part of a write spanning several. Called from a handler, off the
     /// runtime's own threads. Refused where no hand-off is configured.
@@ -838,22 +837,24 @@ impl Bus {
     /// while it never commits beside its replacement. A write whose group
     /// has no writer serving is not answered there, and its caller is
     /// refused UNAVAILABLE at its deadline, to ask again: held, never lost.
-    /// False, and nothing done, where no hand-off is configured.
+    /// False where no hand-off is configured, as the book's: no write is
+    /// handed on, its handler refusing each, and `leaves` and the shared
+    /// subscriptions are left all the same.
     pub fn stop_writing_here(&self, leaves: impl Fn(&str) -> bool + Send + Sync + 'static) -> bool {
-        let Some(route) = self.routing.read().expect("routing poisoned").clone() else {
-            return false;
-        };
+        let route = self.routing.read().expect("routing poisoned").clone();
+        let hands = route.is_some();
         self.handing
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        let internal = route.internal.clone();
+            .store(hands, std::sync::atomic::Ordering::SeqCst);
         let what = crate::backend::Withdrawn {
-            topics: Arc::new(move |topic: &str| topic == internal || leaves(topic)),
+            topics: Arc::new(move |topic: &str| {
+                (hands && topic == crate::owners::INTERNAL_RECORD) || leaves(topic)
+            }),
             shared_work: true,
         };
         for backend in self.backends.values() {
             backend.withdraw(what.clone());
         }
-        true
+        hands
     }
 
     /// Whether [`Bus::stop_writing_here`] was called.
@@ -946,7 +947,7 @@ impl Bus {
             }
             crate::owners::begin(handed);
             let kept = envelope.clone();
-            let answered = handler(envelope);
+            let answered = crate::routing::asked::within_own(|| handler(envelope));
             let named = crate::owners::take_named();
             match crate::owners::take_hand_to() {
                 None => answered,
@@ -1039,6 +1040,7 @@ impl Bus {
         let handler = self.held_to_read_after(topic, Arc::new(handler));
         self.register(topic, &handler);
 
+        let handler = crate::routing::asked::on_any(handler);
         self.backend_for(topic)
             .serve_delivered(topic, &self.instance_id, handler, delivered);
     }
@@ -1158,28 +1160,6 @@ impl Bus {
         answered
     }
 
-    /// Hand `envelope` on, unchanged, to whoever serves `topic` in another
-    /// process, and answer with their answer: one member of a component
-    /// handing a request to the member that must answer it (topics.md,
-    /// "Component topics": a lake reader's read that depends on the writer's
-    /// own acts, contract v30 stage B). Nothing is stamped: who asked, their
-    /// scope and their `read_after` stay the original caller's, and its
-    /// topic the public one it was asked on. Never answered in this process,
-    /// which is the one handing it on.
-    pub async fn hand_on(
-        &self,
-        topic: &str,
-        envelope: Envelope,
-        timeout: Option<Duration>,
-    ) -> crate::Result<(String, Vec<u8>)> {
-        let timeout = timeout.unwrap_or(self.default_timeout);
-        let answered = self
-            .backend_for(topic)
-            .request(topic, envelope, timeout)
-            .await?;
-        Ok((answered.payload_type, answered.payload))
-    }
-
     /// Tell `observer` of every call this bus asks from now on (ruling 798).
     pub fn observe_calls(&self, observer: CallObserver) {
         *self.observer.write().expect("observer poisoned") = Some(observer);
@@ -1206,20 +1186,9 @@ impl Bus {
             .get(&asking::served_here(topic, owner))
             .cloned();
 
-        let message_id = uuid::Uuid::new_v4().to_string();
         let timeout = timeout.unwrap_or(self.default_timeout);
-        let mut meta = self.meta(&message_id, topic, correlation_id, None, stamp);
-        // Contract 31, row 1: a request core sends carries when its caller
-        // stops waiting, beside its sending, unless its stamp carries one
-        // already. Nothing is refused on it in 31 (P31b-0, item 2).
-        if meta.deadline_ns == 0 {
-            meta.deadline_ns = deadline_after(meta.published_at_ns, timeout);
-        }
-        let envelope = Envelope {
-            meta: Some(meta),
-            payload_type: payload_type.to_string(),
-            payload,
-        };
+        let envelope =
+            self.request_of(topic, payload_type, payload, correlation_id, timeout, stamp);
 
         let topic_owned = topic.to_string();
 
@@ -1273,8 +1242,8 @@ impl Bus {
     }
 
     /// When a request this bus sends at `published_at_ns` with its default
-    /// wait stops being waited for (contract 31, row 1): for a request a
-    /// component builds itself and hands on, as the book's sweep does.
+    /// wait stops being waited for (contract 31, row 1): for one a component
+    /// says the deadline of itself, as the book asking for an account's open.
     pub fn deadline_from(&self, published_at_ns: i64) -> i64 {
         deadline_after(published_at_ns, self.default_timeout)
     }
@@ -1820,9 +1789,7 @@ mod tests {
         for spanning in [true, false] {
             let bus = Arc::new(bus());
             let write = "platform.lake.command.record-prices";
-            bus.hand_writes_on("platform.lake.internal.command", 1, move |topic| {
-                topic == write
-            });
+            bus.hand_writes_on(1, move |topic| topic == write);
             let (entered, running) = std::sync::mpsc::channel::<()>();
             let (release, released) = std::sync::mpsc::channel::<()>();
             let (entered, released) = (
@@ -2216,7 +2183,7 @@ fn hand(route: &Routing, group: u32, topic: &str, envelope: Envelope) -> Handler
     }
     let started = std::time::Instant::now();
     let answered = handle.block_on(route.backend.request_to_group(
-        &route.internal,
+        crate::owners::INTERNAL_RECORD,
         envelope,
         timeout,
         group,
