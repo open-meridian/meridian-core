@@ -162,6 +162,42 @@ impl Writer {
         holding.stops_by(true, move || stopped.store(true, Ordering::SeqCst));
         holding.stop_writing(&self.bus).await;
     }
+
+    /// Told to stop, serving on until another writer group's writer serves,
+    /// as it does already: its last drain, its process ending next.
+    async fn serve_on_and_end(&self) {
+        let stopped = Arc::clone(&self.stopped);
+        let holding = meridian_member::member::Holding::sole("lake");
+        holding.stops_by(true, move || stopped.store(true, Ordering::SeqCst));
+        holding
+            .serve_on_until_another_group_serves(1, 2, 0, |_, _| Ok(true), &self.bus)
+            .await;
+    }
+}
+
+/// A write on `any`, in its handler as its writer's serving on ends: its
+/// answer is at the broker by then, so before the process and its connection
+/// end. An order of a cluster run was recorded and its answer lost there,
+/// by a book with no drain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_on_any_in_its_handler_as_the_serving_on_ends_is_answered_before_it_does() {
+    let old = writer_taking(Duration::from_secs(1)).await;
+    let asker = asker().await;
+    let asked = tokio::spawn(async move {
+        let envelope = Envelope {
+            payload_type: "write".to_string(),
+            payload: b"0000".to_vec(),
+            ..Default::default()
+        };
+        asker.request(WRITE, envelope, ASKED_WITHIN).await
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(old.had.lock().unwrap().len(), 1, "in its handler");
+    old.serve_on_and_end().await;
+    assert_eq!(*old.took.lock().unwrap(), ["0000"], "taken");
+    let answered = tokio::time::timeout(Duration::from_millis(200), asked).await;
+    let answered = answered.expect("its answer had not been sent");
+    answered.unwrap().expect("its caller is answered");
 }
 
 /// F2 of the review of b2-part2b: a write in its handler as the stop comes
