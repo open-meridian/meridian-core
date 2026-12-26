@@ -14,6 +14,17 @@ async fn addressed(
     prices: Vec<Price>,
     want_id: &str,
 ) -> Result<RecordObservationsReply, String> {
+    addressed_until(g, to, prices, want_id, None).await
+}
+
+/// [`addressed`], its caller waiting until `deadline`.
+pub(super) async fn addressed_until(
+    g: &Groups2,
+    to: usize,
+    prices: Vec<Price>,
+    want_id: &str,
+    deadline: Option<std::time::Instant>,
+) -> Result<RecordObservationsReply, String> {
     let handler = Arc::clone(
         &g.broker
             .offered
@@ -38,7 +49,9 @@ async fn addressed(
         .encode_to_vec(),
     };
     tokio::task::spawn_blocking(move || {
-        asked::within(Asked::new(&format!("g{to}"), &[]), || handler(envelope))
+        meridian_bus::read_after::within_deadline(deadline, || {
+            asked::within(Asked::new(&format!("g{to}"), &[]), || handler(envelope))
+        })
     })
     .await
     .unwrap()
@@ -249,7 +262,7 @@ async fn a_routed_write_held_past_its_hold_is_unavailable_and_one_for_load_overl
 }
 
 /// Three datasets' rows, `coinbase-1:hourly`'s second.
-fn of_three_datasets() -> Vec<meridian_domain::v1::Price> {
+pub(super) fn of_three_datasets() -> Vec<meridian_domain::v1::Price> {
     ["daily", "hourly", "weekly"]
         .map(|series| price(&format!("coinbase-1:{series}"), "k", "7"))
         .to_vec()

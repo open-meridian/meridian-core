@@ -29,30 +29,71 @@ pub(super) fn first_rows(rows: &[Observation]) -> BTreeMap<String, usize> {
 }
 
 /// What a write is answered with that recorded its other datasets' rows and
-/// not all of those `left`: UNAVAILABLE, naming each dataset left where its
-/// first row names it, so those rows alone are sent again. With no
-/// retry-after, which says that nothing was recorded, and never "not the
-/// owner", by which its asker would send the whole write elsewhere.
+/// not all of those `left`: each dataset left named where its first row
+/// names it, so those rows alone are sent again, with a fixed key's own
+/// field beside its. UNAVAILABLE; INVALID_ARGUMENT where every one left is a
+/// fixed key's; or SHARD_FENCED where any is, by which a sidecar stands
+/// down. With no retry-after, which says that nothing was recorded, and
+/// never "not the owner", by which its asker would send the whole write
+/// elsewhere.
 fn left_to_ask(left: &[(String, StoreError)], said: &Said, sent: &AsSent) -> String {
-    let named: Vec<String> = left
-        .iter()
-        .filter_map(|(dataset, _)| sent.first.get(dataset))
-        .map(|at| format!("{}[{at}].meta.source.dataset", sent.field))
-        .collect();
-    let why: Vec<String> = left
-        .iter()
-        .map(|(dataset, failed)| format!("dataset {dataset}: {failed}"))
-        .collect();
-    let recorded = said.reply.recorded + said.reply.restated + said.reply.unchanged;
-    meridian_bus::refusal_with_status(
-        meridian_bus::RefusalStatus::Unavailable,
-        &named,
-        format!(
-            "{}. Ask again for these datasets' rows alone: the write's {recorded} other rows are \
-             recorded",
-            why.join("; ")
-        ),
-    )
+    let mut named = Vec::new();
+    let mut why = Vec::new();
+    let mut fixed = 0;
+    for (dataset, failed) in left {
+        if let Some(at) = sent.first.get(dataset) {
+            named.push(format!("{}[{at}].meta.source.dataset", sent.field));
+        }
+        if let Some(refused) = crate::store::key_fixed_refusal(failed, sent.field, sent.keys) {
+            fixed += 1;
+            let own = meridian_bus::read_refusal_status(&refused).map(|(_, fields, _)| fields);
+            named.extend(own.unwrap_or_default());
+        }
+        why.push(format!("dataset {dataset}: {failed}"));
+    }
+    let done = said.reply.recorded + said.reply.restated + said.reply.unchanged;
+    let words = format!(
+        "{}. Ask again for these datasets' rows alone: the write's {done} other rows are \
+         recorded, or served where nothing is kept",
+        why.join("; ")
+    );
+    let shard_fenced = |(_, failed): &(_, _)| matches!(failed, StoreError::ShardFenced(_));
+    if left.iter().any(shard_fenced) {
+        let reason = meridian_pb::v1::RefusalReason::ShardFenced as i32;
+        return meridian_bus::refusal_naming(reason, &named, words);
+    }
+    let status = match fixed == left.len() {
+        true => meridian_bus::RefusalStatus::InvalidArgument,
+        false => meridian_bus::RefusalStatus::Unavailable,
+    };
+    meridian_bus::refusal_with_status(status, &named, words)
+}
+
+/// `refused`, what a write not addressed to an owner value is answered with,
+/// as it is said once some of its rows are recorded, here or by the group
+/// they were handed to: a retry-after with no reason says that nothing was,
+/// so it is left out, and the words say that some are. A reason's own figure
+/// stays: OVERLOADED is sent again whole (ruled 2026-11-15).
+pub(super) fn in_part(refused: String, said: &Said) -> String {
+    if said.datasets.is_empty() && !said.taken_short {
+        return refused;
+    }
+    match meridian_bus::read_refusal_status(&refused) {
+        Some((status, fields, why)) if meridian_bus::refusal_retry_after(&refused).is_some() => {
+            let words = format!("some of this write's rows are recorded, and others not: {why}");
+            meridian_bus::refusal_with_status(status, &fields, words)
+        }
+        _ => refused,
+    }
+}
+
+/// Whether this request's caller waits no longer than its answer needs to
+/// get back.
+fn callers_time_is_over() -> bool {
+    meridian_bus::read_after::deadline().is_some_and(|deadline| {
+        let waits = deadline.saturating_duration_since(meridian_clock::steady_moment());
+        routing::hold_budget(waits).is_zero()
+    })
 }
 
 impl Lake {
@@ -60,9 +101,10 @@ impl Lake {
     /// `said`: every row's range is this member's before any is written, or
     /// the whole write is refused. A range that leaves, or is held past the
     /// write's hold, while the write is made: with nothing recorded yet the
-    /// whole write is refused as that says, naming where it went; else the
-    /// other datasets are written still, and the refusal names those left
-    /// ([`left_to_ask`]).
+    /// whole write is refused as that says, naming where it went. Once a
+    /// dataset is recorded, one that fails, whatever refused it, is left and
+    /// the others are written still, until the caller's time is over; the
+    /// refusal names those left ([`left_to_ask`]).
     // INTERIM(v32): a write naming a want, addressed to another group than 0, records its rows and leaves the want open, since wants are group 0's; until the spec says who settles it
     pub(super) fn record_as_routed(
         &self,
@@ -81,6 +123,11 @@ impl Lake {
         }
         let mut left: Vec<(String, StoreError)> = Vec::new();
         for (dataset, rows) in by_dataset {
+            if !said.datasets.is_empty() && callers_time_is_over() {
+                let untried = "not tried: its caller's time is over".to_string();
+                left.push((dataset, StoreError::Unavailable(untried)));
+                continue;
+            }
             let done = self.held_as_routed(
                 &hold,
                 || self.ranges(&dataset, &rows),
@@ -88,9 +135,7 @@ impl Lake {
             );
             match done {
                 Ok(done) => self.published(&dataset, &done, said),
-                Err(failed) if !said.datasets.is_empty() && failed.asks_again() => {
-                    left.push((dataset, failed))
-                }
+                Err(failed) if !said.datasets.is_empty() => left.push((dataset, failed)),
                 Err(failed) => return Err(refused(failed)),
             }
         }
