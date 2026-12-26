@@ -29,8 +29,10 @@ pub fn replacement_event(
     })
 }
 
-/// The most replacements of a page, whatever their size.
-const MOST: usize = 1_000;
+/// The most replacements of a page, whatever their size: a reader waits for
+/// an answer a few seconds, the lake three, and each record this store does
+/// not hold is read for it, at some twelve round trips to its database.
+const MOST: usize = 100;
 
 /// W3.22: the replacements after a sequence, a page at most, and the sequence
 /// of the last sent: what a reader asks after next. Each carries its whole
@@ -146,13 +148,16 @@ mod tests {
     #[test]
     fn a_long_list_is_answered_in_pages_the_bus_carries() {
         let store = MemoryStore::new();
-        let names: Vec<String> = (0..1_500).map(|n| format!("LCL-{n:04}")).collect();
+        let names: Vec<String> = (0..150).map(|n| format!("LCL-{n:04}")).collect();
         for (n, name) in names.iter().enumerate() {
-            let stays = full(&format!("INS-{n:04}"));
+            let mut stays = full(&format!("INS-{n:04}"));
+            // A hundred of these are past what a page may weigh.
+            stays.description = "x".repeat(PAGE_MOST / 80);
             store.replace(name, &stays.instrument_id, 1).unwrap();
             held(&store, stays);
         }
         let pages = pages(&store);
+        assert!(pages[0].replacements.len() < MOST, "ended by its bytes");
         for page in &pages {
             assert!(page.encoded_len() <= PAGE_MOST, "{}", page.encoded_len());
         }
@@ -160,15 +165,15 @@ mod tests {
     }
 
     #[test]
-    fn a_page_holds_a_thousand_at_most_and_one_at_least() {
+    fn a_page_holds_a_hundred_at_most_and_one_at_least() {
         let store = MemoryStore::new();
-        let names: Vec<String> = (0..1_001).map(|n| format!("LCL-{n:04}")).collect();
+        let names: Vec<String> = (0..101).map(|n| format!("LCL-{n:04}")).collect();
         for name in &names {
             store.replace(name, "INS-BARE", 1).unwrap();
         }
         let bare = pages(&store);
         let sizes = bare.iter().map(|page| page.replacements.len());
-        assert_eq!(sizes.collect::<Vec<_>>(), [1_000, 1]);
+        assert_eq!(sizes.collect::<Vec<_>>(), [100, 1]);
         assert_eq!(replaced(&bare), names);
 
         // One longer than a page is sent alone.
