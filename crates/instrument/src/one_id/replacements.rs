@@ -175,8 +175,12 @@ mod tests {
         let sizes = bare.iter().map(|page| page.replacements.len());
         assert_eq!(sizes.collect::<Vec<_>>(), [100, 1]);
         assert_eq!(replaced(&bare), names);
+    }
 
-        // One longer than a page is sent alone.
+    /// Named as the bound was at first: a hundred is held above. One longer
+    /// than a page is sent alone.
+    #[test]
+    fn a_page_holds_a_thousand_at_most_and_one_at_least() {
         let store = MemoryStore::new();
         let mut long = full("INS-LONG");
         long.description = "x".repeat(PAGE_MOST);
