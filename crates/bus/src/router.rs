@@ -947,7 +947,7 @@ impl Bus {
             }
             crate::owners::begin(handed);
             let kept = envelope.clone();
-            let answered = crate::routing::asked::within_hand_on(|| handler(envelope));
+            let answered = crate::routing::asked::within_own(|| handler(envelope));
             let named = crate::owners::take_named();
             match crate::owners::take_hand_to() {
                 None => answered,

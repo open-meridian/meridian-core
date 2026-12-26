@@ -93,9 +93,10 @@ pub fn within_any<R>(answer: impl FnOnce() -> R) -> R {
     as_delivered(Some(Delivered::OnAny), answer)
 }
 
-/// [`within`], for a write on `any` whose member hands on what it does not
-/// own: answered as before, with no facts, while that hand-on stands.
-pub(crate) fn within_hand_on<R>(answer: impl FnOnce() -> R) -> R {
+/// Run `answer` as an act of this process's own, though it is made while a
+/// request is answered: a booking's child entry inside its parent's, or a
+/// write on `any` whose member still hands on what it does not own.
+pub fn within_own<R>(answer: impl FnOnce() -> R) -> R {
     as_delivered(None, answer)
 }
 

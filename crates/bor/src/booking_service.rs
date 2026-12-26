@@ -305,20 +305,17 @@ pub fn post_owed(
     booking_id: &str,
     version: u32,
 ) -> usize {
-    let ctx = own_context(bus);
-    let key = post_key(booking_id, version);
-    let acted =
-        store.act(
-            account,
-            "",
-            &key,
-            key.as_bytes(),
-            &mut |book, head| match booking::post_booking(book, head, &ctx, booking_id)? {
+    meridian_bus::routing::asked::within_own(|| {
+        let ctx = own_context(bus);
+        let key = post_key(booking_id, version);
+        let acted = store.act(account, "", &key, key.as_bytes(), &mut |book, head| {
+            match booking::post_booking(book, head, &ctx, booking_id)? {
                 Some(made) => Ok(crate::service::decided(made, Vec::new())),
                 None => Err(StoreError::Invalid(NOTHING_OWED.into())),
-            },
-        );
-    said(bus, acted, None, None)
+            }
+        });
+        said(bus, acted, None, None)
+    })
 }
 
 /// A booking awaiting its children past its bound held in `account`, its
@@ -405,97 +402,99 @@ pub fn make_children_lost(
     correlation: Option<&str>,
     causation: Option<&str>,
 ) -> (usize, BTreeSet<(String, String)>) {
-    let mut landed = BTreeSet::new();
-    let mut made = 0;
-    let now = bus.clock().now_ns();
-    let ctx = Context {
-        instance_id: bus.instance_id().to_string(),
-        event_time_ns: now,
-        received_at_ns: now,
-        committed_at_ns: now,
-        ..Default::default()
-    };
-    for (account, booking_id, allocation_id) in withdrawals {
-        let key = format!("allocation-out:{booking_id}:{allocation_id}");
-        let mut at: crate::conservation::DecidedAt = None;
-        let acted = store.act(account, "", &key, key.as_bytes(), &mut |book, head| {
-            at = Some((book.partition.clone(), head));
-            match booking::withdraw_allocation_because(
-                book,
-                head,
-                &ctx,
-                booking_id,
-                allocation_id,
-                lost.contains(booking_id),
-            )? {
-                Some(made) => Ok(crate::service::decided(made, Vec::new())),
-                None => Err(StoreError::Invalid(NOTHING_OWED.into())),
-            }
-        });
-        let acted = crate::conservation::kept_if_unbalanced(store, &at, &key, acted, now);
-        made += said(bus, acted, correlation, causation);
-    }
-    for moved in moves {
-        let key = format!(
-            "allocation-in:{}:{}",
-            moved.booking_id, moved.allocation.allocation_id
-        );
-        let mut at: crate::conservation::DecidedAt = None;
-        let acted = store.act(
-            &moved.allocation.account_id,
-            "",
-            &key,
-            key.as_bytes(),
-            &mut |book, head| {
+    meridian_bus::routing::asked::within_own(|| {
+        let mut landed = BTreeSet::new();
+        let mut made = 0;
+        let now = bus.clock().now_ns();
+        let ctx = Context {
+            instance_id: bus.instance_id().to_string(),
+            event_time_ns: now,
+            received_at_ns: now,
+            committed_at_ns: now,
+            ..Default::default()
+        };
+        for (account, booking_id, allocation_id) in withdrawals {
+            let key = format!("allocation-out:{booking_id}:{allocation_id}");
+            let mut at: crate::conservation::DecidedAt = None;
+            let acted = store.act(account, "", &key, key.as_bytes(), &mut |book, head| {
                 at = Some((book.partition.clone(), head));
-                match booking::receive_allocation(book, head, &ctx, moved)? {
+                match booking::withdraw_allocation_because(
+                    book,
+                    head,
+                    &ctx,
+                    booking_id,
+                    allocation_id,
+                    lost.contains(booking_id),
+                )? {
                     Some(made) => Ok(crate::service::decided(made, Vec::new())),
                     None => Err(StoreError::Invalid(NOTHING_OWED.into())),
                 }
-            },
-        );
-        let acted = crate::conservation::kept_if_unbalanced(store, &at, &key, acted, now);
-        let journalled = match &acted {
-            Ok(_) => true,
-            Err(StoreError::Invalid(said)) => said == NOTHING_OWED,
-            Err(_) => false,
-        };
-        if journalled {
-            landed.insert((
+            });
+            let acted = crate::conservation::kept_if_unbalanced(store, &at, &key, acted, now);
+            made += said(bus, acted, correlation, causation);
+        }
+        for moved in moves {
+            let key = format!(
+                "allocation-in:{}:{}",
+                moved.booking_id, moved.allocation.allocation_id
+            );
+            let mut at: crate::conservation::DecidedAt = None;
+            let acted = store.act(
+                &moved.allocation.account_id,
+                "",
+                &key,
+                key.as_bytes(),
+                &mut |book, head| {
+                    at = Some((book.partition.clone(), head));
+                    match booking::receive_allocation(book, head, &ctx, moved)? {
+                        Some(made) => Ok(crate::service::decided(made, Vec::new())),
+                        None => Err(StoreError::Invalid(NOTHING_OWED.into())),
+                    }
+                },
+            );
+            let acted = crate::conservation::kept_if_unbalanced(store, &at, &key, acted, now);
+            let journalled = match &acted {
+                Ok(_) => true,
+                Err(StoreError::Invalid(said)) => said == NOTHING_OWED,
+                Err(_) => false,
+            };
+            if journalled {
+                landed.insert((
+                    moved.booking_id.clone(),
+                    moved.allocation.allocation_id.clone(),
+                ));
+            }
+            made += said(bus, acted, correlation, causation);
+        }
+        // Step 3d (section 6.3): each cleared booking whose every child here
+        // landed posts; one whose did not waits for the sweep.
+        let mut bookings: BTreeMap<(String, String), bool> = BTreeMap::new();
+        for moved in moves.iter().filter(|moved| moved.cleared) {
+            let all = bookings
+                .entry((moved.from_account.clone(), moved.booking_id.clone()))
+                .or_insert(true);
+            *all &= landed.contains(&(
                 moved.booking_id.clone(),
                 moved.allocation.allocation_id.clone(),
             ));
         }
-        made += said(bus, acted, correlation, causation);
-    }
-    // Step 3d (section 6.3): each cleared booking whose every child here
-    // landed posts; one whose did not waits for the sweep.
-    let mut bookings: BTreeMap<(String, String), bool> = BTreeMap::new();
-    for moved in moves.iter().filter(|moved| moved.cleared) {
-        let all = bookings
-            .entry((moved.from_account.clone(), moved.booking_id.clone()))
-            .or_insert(true);
-        *all &= landed.contains(&(
-            moved.booking_id.clone(),
-            moved.allocation.allocation_id.clone(),
-        ));
-    }
-    for ((account, booking_id), all) in bookings {
-        if all {
-            let version = store
-                .book(&account)
-                .ok()
-                .and_then(|book| {
-                    book.ledger
-                        .bookings
-                        .get(&booking_id)
-                        .map(|held| held.version)
-                })
-                .unwrap_or(1);
-            made += post_owed(bus, store, &account, &booking_id, version);
+        for ((account, booking_id), all) in bookings {
+            if all {
+                let version = store
+                    .book(&account)
+                    .ok()
+                    .and_then(|book| {
+                        book.ledger
+                            .bookings
+                            .get(&booking_id)
+                            .map(|held| held.version)
+                    })
+                    .unwrap_or(1);
+                made += post_owed(bus, store, &account, &booking_id, version);
+            }
         }
-    }
-    (made, landed)
+        (made, landed)
+    })
 }
 
 fn said(
@@ -531,36 +530,38 @@ pub fn link_net_members(
     net_order_id: &str,
     members: &[String],
 ) -> usize {
-    let now = bus.clock().now_ns();
-    let ctx = Context {
-        instance_id: bus.instance_id().to_string(),
-        event_time_ns: now,
-        received_at_ns: now,
-        committed_at_ns: now,
-        ..Default::default()
-    };
-    let mut made = 0;
-    for member in members {
-        let Ok(Some(account)) = store.owner(Record::Order, member) else {
-            continue;
+    meridian_bus::routing::asked::within_own(|| {
+        let now = bus.clock().now_ns();
+        let ctx = Context {
+            instance_id: bus.instance_id().to_string(),
+            event_time_ns: now,
+            received_at_ns: now,
+            committed_at_ns: now,
+            ..Default::default()
         };
-        let key = format!("net-link:{net_order_id}:{member}");
-        let acted = store.act(&account, "", &key, key.as_bytes(), &mut |book, head| {
-            match crate::order_decide::link_net_member(
-                book,
-                head,
-                &ctx,
-                member,
-                net_order_id,
-                net_account_id,
-            )? {
-                Some(made) => Ok(crate::service::decided(made, Vec::new())),
-                None => Err(StoreError::Invalid(NOTHING_OWED.into())),
-            }
-        });
-        made += said(bus, acted, None, None);
-    }
-    made
+        let mut made = 0;
+        for member in members {
+            let Ok(Some(account)) = store.owner(Record::Order, member) else {
+                continue;
+            };
+            let key = format!("net-link:{net_order_id}:{member}");
+            let acted = store.act(&account, "", &key, key.as_bytes(), &mut |book, head| {
+                match crate::order_decide::link_net_member(
+                    book,
+                    head,
+                    &ctx,
+                    member,
+                    net_order_id,
+                    net_account_id,
+                )? {
+                    Some(made) => Ok(crate::service::decided(made, Vec::new())),
+                    None => Err(StoreError::Invalid(NOTHING_OWED.into())),
+                }
+            });
+            made += said(bus, acted, None, None);
+        }
+        made
+    })
 }
 
 /// Every child entry owed, across the deployment (W11.30): each allocation of

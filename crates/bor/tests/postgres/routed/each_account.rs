@@ -355,3 +355,30 @@ async fn a_request_naming_accounts_of_two_groups_is_refused_at_either_owner() {
     });
     blocking(move || drop((zero, one, h)));
 }
+
+/// A booking's child entry is the book's own act, though it is made inside
+/// the request its parent came by: one owed in another writer group's
+/// account is left to that group's sweep, and says nothing of ownership on
+/// the request's own answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_bookings_child_inside_an_addressed_request_is_not_answered_as_one() {
+    let (h, members, [_, second]) = two_groups("ACC-T31-CHILD", true).await;
+    let owed = [(second.account.clone(), "BKG-1".into(), "ALC-1".into())];
+    blocking(|| {
+        let (bus, book) = &h.zero;
+        let (made, said) = asked::within(Asked::new("g0", &[]), || {
+            let made = meridian_bor::booking_service::make_children(
+                bus,
+                book.as_ref(),
+                &[],
+                &owed,
+                None,
+                None,
+            );
+            assert_eq!(asked::now().unwrap().owner, "g0", "the request's own route");
+            (made, asked::noted())
+        });
+        assert_eq!((made, said), (0, None));
+    });
+    blocking(move || drop((h, members)));
+}
