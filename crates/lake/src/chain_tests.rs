@@ -251,7 +251,7 @@ pub(crate) fn series(key: &str, put_or_call: &str, strike: &str, expiration: &st
     }
 }
 
-fn quote(key: &str, bid: &str, ask: &str, at: i64) -> Quote {
+pub(crate) fn quote(key: &str, bid: &str, ask: &str, at: i64) -> Quote {
     let mut meta = meta(&format!("quote:{key}"), AAPL, osi(key), "");
     meta.as_mut().unwrap().valid_from_ns = at;
     Quote {
@@ -1183,31 +1183,34 @@ fn quotes_page(h: &Harness, as_of_ns: i64, cursor: &str) -> service::ReadAnswer 
 }
 
 fn quotes_asked(h: &Harness, as_of_ns: i64, cursor: &str) -> Result<service::ReadAnswer, String> {
-    h.lake.read(
-        ReadRequest {
-            data_type: DataType::Quote,
-            subjects: subjects(AAPL),
-            kinds: vec![],
-            interval_ns: 0,
-            sources: None,
-            at_ns: 0,
-            business_date: String::new(),
-            valid_from_ns: 0,
-            valid_until_ns: 0,
-            as_of_ns,
-            page_size: 100,
-            cursor: cursor.into(),
-            after: None,
-            tenors: vec![],
-            published_as_of_ns: 0,
-            series_keys: vec![],
-            all_series: true,
-            dates: None,
-            window: Default::default(),
-            fields: Vec::new(),
-        },
-        &envelope("signal-1"),
-    )
+    h.lake
+        .read(quotes_request(as_of_ns, cursor), &envelope("signal-1"))
+}
+
+/// A page of the quotes of every series of AAPL's chain.
+pub(crate) fn quotes_request(as_of_ns: i64, cursor: &str) -> ReadRequest {
+    ReadRequest {
+        data_type: DataType::Quote,
+        subjects: subjects(AAPL),
+        kinds: vec![],
+        interval_ns: 0,
+        sources: None,
+        at_ns: 0,
+        business_date: String::new(),
+        valid_from_ns: 0,
+        valid_until_ns: 0,
+        as_of_ns,
+        page_size: 100,
+        cursor: cursor.into(),
+        after: None,
+        tenors: vec![],
+        published_as_of_ns: 0,
+        series_keys: vec![],
+        all_series: true,
+        dates: None,
+        window: Default::default(),
+        fields: Vec::new(),
+    }
 }
 
 fn a_chain_of(h: &Harness, series: usize) {

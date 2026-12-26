@@ -1390,6 +1390,10 @@ impl Store for HotStore {
         self.inner.keep_alias(replaced, stays, at_ns)
     }
 
+    fn keep_aliases(&self, aliases: &[(String, String, i64)]) -> (usize, Option<StoreError>) {
+        self.inner.keep_aliases(aliases)
+    }
+
     fn anchors(
         &self,
         dataset: &str,

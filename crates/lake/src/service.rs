@@ -44,13 +44,14 @@ use meridian_domain::v1::{
 };
 use meridian_domain::v1::{
     BarsRecordedEvent, DatasetRef, DeclineWantReply, DeclineWantRequest, EntitlementsChangedEvent,
-    ExecutionCost, Identifier, InstrumentReplacedEvent, ListBarsReply, ListBarsRequest,
-    ListDatasetsReply, ListDatasetsRequest, ListExecutionCostsReply, ListExecutionCostsRequest,
-    ListOutcomesReply, ListOutcomesRequest, ListPricesReply, ListPricesRequest, ListQuotesReply,
-    ListQuotesRequest, ListSourcePrioritiesReply, ListSourcePrioritiesRequest, ListTradesReply,
-    ListTradesRequest, MissingInstrumentDetectedEvent, MissingVenueDetectedEvent,
-    ObservationsWantedEvent, OutcomesRecordedEvent, PluginCatalogue, PluginLaunchState, PriceBasis,
-    PriceKind, PricesRecordedEvent, QuoteCharacteristic, QuotesRecordedEvent, RatesRecordedEvent,
+    ExecutionCost, Identifier, InstrumentRecord, InstrumentReplacedEvent, ListBarsReply,
+    ListBarsRequest, ListDatasetsReply, ListDatasetsRequest, ListExecutionCostsReply,
+    ListExecutionCostsRequest, ListOutcomesReply, ListOutcomesRequest, ListPricesReply,
+    ListPricesRequest, ListQuotesReply, ListQuotesRequest, ListSourcePrioritiesReply,
+    ListSourcePrioritiesRequest, ListTradesReply, ListTradesRequest,
+    MissingInstrumentDetectedEvent, MissingVenueDetectedEvent, ObservationsWantedEvent,
+    OutcomesRecordedEvent, PluginCatalogue, PluginLaunchState, PriceBasis, PriceKind,
+    PricesRecordedEvent, QuoteCharacteristic, QuotesRecordedEvent, RatesRecordedEvent,
     ReadPluginCatalogueRequest, RecordBarsRequest, RecordExecutionCostsRequest,
     RecordObservationsReply, RecordOutcomesRequest, RecordPricesRequest, RecordQuotesRequest,
     RecordTradesRequest, ResolveIdentifierReply, ResolveIdentifierRequest, ResolveInstrumentReply,
@@ -81,6 +82,7 @@ mod paged;
 mod replacements;
 use paged::Cursor;
 
+use crate::aliases::Asked;
 use crate::config::{DataConfig, Reader};
 use crate::read::{self, Against, Read};
 use crate::row::{DataType, Observation};
@@ -252,6 +254,11 @@ pub fn ranges_of_rows(
         .collect())
 }
 
+/// The IDs `subjects` name, in order.
+fn ids_of(subjects: &[SubjectRef]) -> Vec<String> {
+    subjects.iter().map(|s| s.entity_id.clone()).collect()
+}
+
 /// The anchor each of `rows` of `dataset`, one write's, goes by: the hash of
 /// its key's first subject in the write, or, for a subject an alias names,
 /// the anchor its key was first recorded under. The one rule for the group a
@@ -338,6 +345,7 @@ pub const INSTRUMENT_REPLACED: &str = "platform.reference.event.instrument-repla
 pub const INSTRUMENT_MISSING: &str = "platform.reference.event.missing-instrument-detected";
 pub const VENUE_MISSING: &str = "platform.reference.event.missing-venue-detected";
 pub const RESOLVE_INSTRUMENT: &str = "platform.reference.query.resolve-instrument";
+pub const LIST_REPLACEMENTS: &str = "platform.reference.query.list-replacements";
 pub const RESOLVE_IDENTIFIER: &str = "platform.reference.query.resolve-identifier";
 pub const PLUGIN_CATALOGUE: &str = "platform.config.query.read-plugin-catalogue";
 
@@ -538,8 +546,8 @@ pub struct Lake {
     /// with what it answered and when: asked again after
     /// [`UNSETTLED_FOR_NS`].
     unsettled: Mutex<BTreeMap<String, Unsettled>>,
-    /// The replacements heard and not yet kept.
-    unkept: replacements::Unkept,
+    /// How far the instrument store's replacements were kept.
+    listed: replacements::Listed,
     cash: Mutex<CashInstruments>,
     versions: Mutex<(BTreeMap<String, String>, i64)>,
     /// Contract v27 (W10.4; ruling 418): the latest liveness per dataset
@@ -1130,7 +1138,7 @@ impl Lake {
             trades_recorded: std::sync::atomic::AtomicU64::new(0),
             held: Mutex::new(BTreeMap::new()),
             unsettled: Mutex::new(BTreeMap::new()),
-            unkept: replacements::Unkept::default(),
+            listed: replacements::Listed::default(),
             cash: Mutex::new(CashInstruments::default()),
             versions: Mutex::new((BTreeMap::new(), 0)),
             liveness: Mutex::new(BTreeMap::new()),
@@ -1576,6 +1584,12 @@ impl Lake {
         let Some(record) = reply.instrument.filter(|_| reply.found) else {
             return Ok(None);
         };
+        Ok(Some(self.remember(entity, &record, now)))
+    }
+
+    /// The asset class and type of `record`, remembered by `entity` as
+    /// [`Self::subject_record`] says.
+    fn remember(&self, entity: &str, record: &InstrumentRecord, now: i64) -> (i32, i32) {
         let said = (record.asset_class, record.instrument_type);
         // A type is no type's absence to wait for: an equity's or a
         // crypto asset's record has none. A provisional record, or one
@@ -1591,7 +1605,7 @@ impl Lake {
         } else {
             unsettled.insert(entity.to_string(), (said, now));
         }
-        Ok(Some(said))
+        said
     }
 
     /// The cash instrument a currency's ISO 4217 code names (W3.1, W10.5),
@@ -4483,7 +4497,6 @@ impl Lake {
     /// (at least a minute), withdrawn (W10.7).
     pub fn sweep_wants(&self) {
         let now = self.clock.now_ns();
-        self.keep_replacements();
         self.sweep_gaps(now);
         let mut withdrawn = Vec::new();
         let mut again = Vec::new();
@@ -4835,15 +4848,11 @@ impl Lake {
             .priorities()
             .map_err(|failed| failed.to_string())?;
         let declined = Arc::clone(&self.declined.lock().expect("declined poisoned"));
-        let aliases = self.store.aliases().map_err(|failed| failed.to_string())?;
+        let asked = self.asked(ids_of(&request.subjects))?;
         let read = Read {
             reader: reader.clone(),
             data_type: request.data_type,
-            subjects: request
-                .subjects
-                .iter()
-                .map(|s| s.entity_id.clone())
-                .collect(),
+            subjects: ids_of(&request.subjects),
             kinds: request.kinds,
             interval_ns: request.interval_ns,
             sources,
@@ -4868,9 +4877,7 @@ impl Lake {
             listed: (held.is_none()
                 && request.window.is_set()
                 && request.data_type != DataType::Series)
-                .then(|| {
-                    self.listed_within(&config, &aliases, &request.subjects, &request.window, as_of)
-                })
+                .then(|| self.listed_within(&config, &asked, &request.window, as_of))
                 .transpose()?,
             window: request.window,
             fields: request.fields.into_iter().collect(),
@@ -4888,7 +4895,7 @@ impl Lake {
             config: &config,
             priorities: &priorities,
             declined: &declined,
-            aliases: &aliases,
+            asked: &asked,
             now_ns: if live { as_of } else { self.clock.now_ns() },
             liveness: alive.as_ref(),
             live,
@@ -5531,14 +5538,7 @@ impl Lake {
             });
         }
         // The underlying, and the records it replaced (W10.8).
-        let aliases = self.store.aliases().map_err(|failed| failed.to_string())?;
-        let mut subjects = vec![underlying.clone()];
-        subjects.extend(
-            aliases
-                .iter()
-                .filter(|(_, stays)| **stays == underlying)
-                .map(|(replaced, _)| replaced.clone()),
-        );
+        let subjects = self.asked(vec![underlying.clone()])?.records();
         let listing = self
             .store
             .listing(&readable, &subjects, 0)
@@ -5625,7 +5625,13 @@ impl Lake {
         })
     }
 
-    /// The series the lake's listing holds of `subjects` expiring in
+    /// The records a read of `subjects` asks for, by the aliases kept.
+    fn asked(&self, subjects: Vec<String>) -> Result<Asked, String> {
+        let aliases = self.store.aliases().map_err(|failed| failed.to_string())?;
+        Ok(Asked::of(subjects, &aliases))
+    }
+
+    /// The series the lake's listing holds of the records `asked` expiring in
     /// `window`, named as [`read::series_named`] names them, at the
     /// recorded-time cut-off (contract v28, amended 2026-10-28; ruling 821):
     /// every dataset's listing, since what it answers is only which rows a
@@ -5633,8 +5639,7 @@ impl Lake {
     fn listed_within(
         &self,
         config: &DataConfig,
-        aliases: &BTreeMap<String, String>,
-        subjects: &[SubjectRef],
+        asked: &Asked,
         window: &read::Window,
         as_of_ns: i64,
     ) -> Result<BTreeSet<String>, String> {
@@ -5647,18 +5652,11 @@ impl Lake {
         if datasets.is_empty() {
             return Ok(BTreeSet::new());
         }
-        let named: Vec<String> = subjects.iter().map(|s| s.entity_id.clone()).collect();
-        let mut asked = named.clone();
-        for (replaced, stays) in aliases {
-            if named.contains(stays) && !asked.contains(replaced) {
-                asked.push(replaced.clone());
-            }
-        }
         let rows = self
             .store
             .read(&Query {
                 datasets,
-                subjects: asked,
+                subjects: asked.records(),
                 data_type: DataType::Series,
                 kinds: Vec::new(),
                 interval_ns: 0,
@@ -6199,15 +6197,11 @@ impl Lake {
         } else {
             request.as_of_ns
         };
-        let aliases = self.store.aliases().map_err(|failed| failed.to_string())?;
+        let asked = self.asked(ids_of(&request.subjects))?;
         let read = Read {
             reader: reader.clone(),
             data_type: DataType::Outcome,
-            subjects: request
-                .subjects
-                .iter()
-                .map(|s| s.entity_id.clone())
-                .collect(),
+            subjects: ids_of(&request.subjects),
             kinds: Vec::new(),
             interval_ns: 0,
             sources: SourceChoice {
@@ -6235,7 +6229,7 @@ impl Lake {
                 config: &config,
                 priorities: &[],
                 declined: &read::Declined::new(),
-                aliases: &aliases,
+                asked: &asked,
                 now_ns: self.clock.now_ns(),
                 liveness: None,
                 live: false,
@@ -7094,12 +7088,12 @@ impl Lake {
             .priorities()
             .map_err(|failed| failed.to_string())?;
         let declined = read::Declined::new();
-        let aliases = BTreeMap::new();
+        let asked = Asked::default();
         let against = Against {
             config: &config,
             priorities: &priorities,
             declined: &declined,
-            aliases: &aliases,
+            asked: &asked,
             now_ns: self.clock.now_ns(),
             liveness: None,
             live: false,
@@ -9085,6 +9079,7 @@ pub fn serve_grouped(
                     if lake.groups.several() {
                         lake.assign();
                     }
+                    lake.keep_listed();
                 }
                 lake.return_freed();
             })
@@ -9128,21 +9123,7 @@ impl Lake {
             }
             "meridian.v1.InstrumentReplacedEvent" => {
                 if let Ok(event) = InstrumentReplacedEvent::decode(&envelope.payload[..]) {
-                    let record = event.instrument.unwrap_or_default();
-                    let said = (record.asset_class, record.instrument_type);
-                    let stays = record.instrument_id;
-                    if !event.replaced_instrument_id.is_empty() && !stays.is_empty() {
-                        // A reader holds what it heard; the writer keeps it,
-                        // group 0's (step 3d).
-                        if self.keeps() {
-                            self.heard_replaced(event.replaced_instrument_id, stays.clone(), now);
-                        }
-                        self.unsettled
-                            .lock()
-                            .expect("unsettled poisoned")
-                            .remove(&stays);
-                        self.held.lock().expect("held poisoned").insert(stays, said);
-                    }
+                    self.heard_replaced(event);
                 }
             }
             // Counted and re-checked by the writer alone (a reader keeps
