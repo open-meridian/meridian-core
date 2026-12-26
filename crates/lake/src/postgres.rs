@@ -11,6 +11,7 @@
 //! no holes, and two lakes running at once during a rolling update still
 //! number one partition one batch at a time.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 
 use postgres::{GenericClient, IsolationLevel, Transaction};
@@ -2267,6 +2268,23 @@ SELECT r.dataset, r.latest_key, r.expires::text, r.listed_type,
    AND NOT EXISTS (SELECT 1 FROM lake_quality_assessment a
                     WHERE a.dataset = r.dataset AND a.sequence = r.sequence
                       AND a.row_key = r.row_key AND a.state = 3 AND a.at_ns <= $3)";
+
+/// What a row of [`LISTING`] lists, its body decoded where it carries one.
+fn listed_at(row: &postgres::Row) -> Result<Option<Listed>> {
+    if let Some(body) = row.get::<_, Option<Vec<u8>>>(4) {
+        let observation = Observation::decode(DataType::Series, &body).map_err(unreadable)?;
+        return Ok(listed_of(&observation));
+    }
+    let expires: Option<String> = row.get(2);
+    let kind: Option<i16> = row.get(3);
+    Ok(Some(Listed {
+        dataset: row.get(0),
+        series: row.get::<_, Option<String>>(1).unwrap_or_default(),
+        expires: expires.and_then(|date| Date::parse(&date).ok()),
+        listed_type: InstrumentType::try_from(i32::from(kind.unwrap_or(0)))
+            .unwrap_or(InstrumentType::ListedOption),
+    }))
+}
 
 /// How many rows a read takes from the database at once, decoded and
 /// handed on before the next ([`crate::store::READ_CHUNK`]).
@@ -4554,40 +4572,23 @@ impl Store for PostgresStore {
         subjects: &[String],
         as_of_ns: i64,
     ) -> Result<Vec<Listed>> {
-        let (mut place, mut conn) = self.conn_to_read(datasets)?;
-        let mut tx = conn
-            .build_transaction()
-            .isolation_level(IsolationLevel::RepeatableRead)
-            .read_only(true)
-            .start()
-            .map_err(unavailable)?;
-        // Its heads from this snapshot, where its thread asked (stage C).
-        note_snapshot(&mut tx, datasets)?;
         let cut_off = if as_of_ns == 0 { i64::MAX } else { as_of_ns };
-        let partitions = self.served_partitions(&mut tx, datasets, &mut place)?;
-        let rows = tx
-            .query(LISTING, &[&datasets, &subjects, &cut_off, &partitions])
-            .map_err(unavailable)?;
-        tx.commit().map_err(unavailable)?;
-        let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
-            let body: Option<Vec<u8>> = row.get(4);
-            if let Some(body) = body {
-                let observation =
-                    Observation::decode(DataType::Series, &body).map_err(unreadable)?;
-                out.extend(listed_of(&observation));
-                continue;
+        let mut out = Vec::new();
+        // None is handed on before the last run is read. `LISTING` fixes no
+        // order, so neither do its runs, one after the other.
+        self.in_runs(datasets, &Cell::new(false), |datasets, before, at| {
+            let (mut place, mut conn) = at;
+            let mut tx = reads::begun(&mut conn, datasets, before)?;
+            let partitions = self.served_partitions(&mut tx, datasets, &mut place)?;
+            let rows = tx
+                .query(LISTING, &[&datasets, &subjects, &cut_off, &partitions])
+                .map_err(unavailable)?;
+            tx.commit().map_err(unavailable)?;
+            for row in rows {
+                out.extend(listed_at(&row)?);
             }
-            let expires: Option<String> = row.get(2);
-            let kind: Option<i16> = row.get(3);
-            out.push(Listed {
-                dataset: row.get(0),
-                series: row.get::<_, Option<String>>(1).unwrap_or_default(),
-                expires: expires.and_then(|date| Date::parse(&date).ok()),
-                listed_type: InstrumentType::try_from(i32::from(kind.unwrap_or(0)))
-                    .unwrap_or(InstrumentType::ListedOption),
-            });
-        }
+            Ok(())
+        })?;
         Ok(out)
     }
 

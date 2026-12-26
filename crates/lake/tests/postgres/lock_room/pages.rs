@@ -55,3 +55,43 @@ fn a_pages_rows_past_the_share_are_read_in_runs_in_their_places_order() {
     assert_eq!(heads, Some(each));
     assert_eq!(store.locks_in_flight().1, 0);
 }
+
+/// A listing of four datasets answers what one transaction does, though in
+/// its runs' order, where one would wait for the whole share; and its
+/// cut-off is every run's.
+#[test]
+fn a_listing_past_the_share_is_read_in_runs() {
+    let lake = named();
+    let small = with_a_small_one(&lake);
+    let whole = lake.member(1).with_lock_budget(0);
+    for dataset in &lake.datasets {
+        for (key, now_ns) in [("A", 10), ("B", 20)] {
+            let mut row = listed_series(dataset, "INS-1", key, "2026-11-20", false);
+            // In a month the dataset has.
+            row.meta_mut().valid_from_ns = FROM_NS;
+            whole.record(dataset, vec![row], now_ns).unwrap();
+        }
+    }
+    let subjects = ["INS-1".to_string()];
+    let listing = |store: &PostgresStore, as_of_ns| {
+        // One dataset named twice, as a read may.
+        let datasets = of_all(&lake, true).datasets;
+        let mut listed = store.listing(&datasets, &subjects, as_of_ns)?;
+        listed.sort_by(|a, b| (&a.dataset, &a.series).cmp(&(&b.dataset, &b.series)));
+        Ok::<_, StoreError>(listed)
+    };
+    let (store, go, reading) = beside_a_read(&lake, &small);
+    meridian_lake::postgres::stamp_from_snapshot();
+    let found = [0, 15].map(|as_of_ns| listing(&store, as_of_ns));
+    let heads = meridian_lake::postgres::snapshot_heads();
+    go.send(()).unwrap();
+    reading.join().unwrap();
+    for ((found, as_of_ns), many) in found.into_iter().zip([0, 15]).zip([8, 4]) {
+        let found = found.unwrap();
+        assert_eq!(found.len(), many, "as of {as_of_ns}");
+        assert_eq!(found, listing(&whole, as_of_ns).unwrap());
+    }
+    let each = lake.datasets.iter().map(|of| (of.clone(), 4)).collect();
+    assert_eq!(heads, Some(each));
+    assert_eq!(store.locks_in_flight().1, 0);
+}

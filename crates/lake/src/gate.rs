@@ -29,10 +29,10 @@
 //!
 //! KNOWN GAP: any other that needs more than the whole budget goes alone
 //! without that look, and is said once: a write, the counts of every month,
-//! a member's own read (its change log, a calendar's re-check), an
-//! assessment's look at its row, and a listing of several datasets. Any
-//! other read of several, a page's rows too, is made in runs, each held to
-//! the share by itself (`postgres/reads.rs`).
+//! a member's own read (its change log, a calendar's re-check), and an
+//! assessment's look at its row. Any other read of several datasets, a
+//! page's rows and a listing too, is made in runs, each held to the share
+//! by itself (`postgres/reads.rs`).
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
