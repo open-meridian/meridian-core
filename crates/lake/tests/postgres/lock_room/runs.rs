@@ -168,7 +168,7 @@ fn a_row_stamped_ahead_of_the_members_clock_is_in_a_read_given_no_cut_off() {
     assert_eq!(its, [&(last.clone(), "m1".to_string(), RESTATED)]);
 }
 
-// INTERIM(v32): a row stamped before a read's cut-off and committed between two of its runs is in the later one, since the cut-off is a time and not a sequence, until a read is cut by sequence (ruling 1226b C)
+// INTERIM(v32): a row stamped before a read's cut-off and committed between two of its runs, or an assessment or a closed day's amendment recorded between two runs of a page's rows, is in the later one, since the cut-off is a time and not a sequence, until a read is cut by sequence (ruling 1226b C)
 /// Such a row is past the heads the read says, so a follower is given it
 /// again and loses nothing.
 #[test]
