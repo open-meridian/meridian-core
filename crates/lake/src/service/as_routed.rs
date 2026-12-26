@@ -88,10 +88,14 @@ pub(super) fn in_part(refused: String, said: &Said) -> String {
 }
 
 /// `write`, a write of rows delivered on `any`, as an act of this process's
-/// own: answered as ever, never as a routed one.
+/// own: answered as ever, never as a routed one. One addressed to an owner
+/// value keeps its route.
 // INTERIM(v32): a write of rows on `any` keeps its live path and the record hand-on, until the lake's record write is routed (A2)
 pub(super) fn unrouted<T>(write: impl FnOnce() -> T) -> T {
-    asked::within_own(write)
+    match asked::now() {
+        Some(_) => write(),
+        None => asked::within_own(write),
+    }
 }
 
 /// Whether this request's caller waits no longer than its answer needs to

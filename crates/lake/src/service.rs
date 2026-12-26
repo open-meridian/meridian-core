@@ -3788,10 +3788,11 @@ impl Lake {
             meta.closed_day = None;
             rows.push(Observation::ExecutionCost(Box::new(cost)));
         }
-        let done = self
-            .store
-            .record(lake::EXECUTION_COST_DATASET, rows, self.clock.now_ns())
-            .map_err(crate::store::StoreError::on_the_bus)?;
+        let done = as_routed::unrouted(|| {
+            self.store
+                .record(lake::EXECUTION_COST_DATASET, rows, self.clock.now_ns())
+                .map_err(crate::store::StoreError::on_the_bus)
+        })?;
         let dataset = lake::EXECUTION_COST_DATASET;
         let written = [(dataset.to_string(), done.left_at(dataset))].into();
         Ok(RecordObservationsReply {

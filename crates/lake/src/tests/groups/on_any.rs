@@ -22,7 +22,10 @@ async fn on_any<R: Message>(
     let envelope = Envelope {
         meta: Some(meridian_bus::MessageMeta {
             topic: topic.into(),
-            publisher_instance_id: "coinbase-1".into(),
+            publisher_instance_id: match topic == service::RECORD_EXECUTION_COSTS {
+                true => "analytics".into(),
+                false => "coinbase-1".into(),
+            },
             message_id: "on-any".into(),
             published_at_ns: NOW,
             acting_for_subject: "admin".into(),
@@ -120,6 +123,39 @@ async fn a_write_of_rows_on_any_is_answered_as_before() {
         0,
         service::RECORD_PRICES,
         "meridian.v1.RecordPricesRequest",
+        request,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        meridian_bus::read_refusal(&held).map(|(reason, _)| reason),
+        Some(meridian_pb::v1::RefusalReason::Overloaded as i32),
+        "{held}"
+    );
+}
+
+/// The same of the analytics component's execution costs, which have a
+/// handler of their own.
+#[tokio::test(flavor = "multi_thread")]
+async fn execution_costs_on_any_are_answered_as_before() {
+    let g = two_groups_where(false, false, false);
+    g.store.hold_for(
+        meridian_domain::lake::EXECUTION_COST_DATASET,
+        Duration::from_secs(30),
+    );
+    let cost = meridian_domain::v1::ExecutionCost {
+        execution_id: "EXE-1".into(),
+        account_id: "ACC-1".into(),
+        benchmark: meridian_domain::v1::TcaBenchmark::Arrival as i32,
+        meta: price("coinbase-1:daily", "k", "7").meta,
+        ..Default::default()
+    };
+    let request = meridian_domain::v1::RecordExecutionCostsRequest { costs: vec![cost] };
+    let held = on_any(
+        &g,
+        0,
+        service::RECORD_EXECUTION_COSTS,
+        "meridian.v1.RecordExecutionCostsRequest",
         request,
     )
     .await
