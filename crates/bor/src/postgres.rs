@@ -303,7 +303,9 @@ impl PostgresStore {
         let mut conn = self.pool.get().map_err(unavailable)?;
         let generation = i32::try_from(generation).unwrap_or(i32::MAX);
         transaction::write(&mut conn, unavailable, |tx| {
-            seed::lock_unstamped(tx)?;
+            if !seed::lock_unstamped(tx, generation)? {
+                return Ok(0);
+            }
             let heads = tx
                 .execute(
                     "UPDATE book_partition_head SET generation = $1 WHERE generation = 0",

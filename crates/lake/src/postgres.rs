@@ -540,7 +540,9 @@ impl PostgresStore {
         let mut conn = self.pool.get().map_err(unavailable)?;
         let generation = i32::try_from(generation).unwrap_or(i32::MAX);
         transaction::write(&mut conn, unavailable, |tx| {
-            seed::lock_unstamped(tx)?;
+            if !seed::lock_unstamped(tx, generation)? {
+                return Ok(0);
+            }
             let mut stamped = 0;
             for table in ["lake_change_head", "lake_partition", "lake_writer_group"] {
                 stamped += tx
