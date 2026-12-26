@@ -805,7 +805,9 @@ impl PostgresStore {
 
     /// `account_id`'s row in this database's book, in `partition` (`key`
     /// its placement key): fixed at its creation, so an account placed
-    /// already keeps its own. Answers its partition.
+    /// already keeps its own. Answers its partition. Under the partition's
+    /// head here: one let go is written elsewhere, whatever this member's
+    /// map says, and its hold is asked past any look the connection made.
     pub(crate) fn place_first_at(
         &self,
         account_id: &str,
@@ -813,19 +815,30 @@ impl PostgresStore {
         partition: &str,
     ) -> Result<String> {
         let mut conn = self.conn()?;
-        conn.execute(
-            "INSERT INTO book_account (account_id, partition, placement_key) VALUES ($1, $2, $3)
-             ON CONFLICT (account_id) DO NOTHING",
-            &[&account_id, &partition, &key],
-        )
-        .map_err(unavailable)?;
-        let placed: String = conn
-            .query_one(
-                "SELECT partition FROM book_account WHERE account_id = $1",
-                &[&account_id],
+        let placed = transaction::write(&mut conn, unavailable, |tx| {
+            let held = heads::lock_head(tx, partition)?;
+            self.serves(partition).map_err(StoreError::Unavailable)?;
+            if held.is_some_and(|held| held.let_go) {
+                return Err(StoreError::NotPlaced(format!(
+                    "account {account_id} cannot be placed now: {partition} is let go in {}, and \
+                     where it is written is not read here yet; ask again",
+                    self.named_here()
+                )));
+            }
+            tx.execute(
+                "INSERT INTO book_account (account_id, partition, placement_key)
+                 VALUES ($1, $2, $3) ON CONFLICT (account_id) DO NOTHING",
+                &[&account_id, &partition, &key],
             )
-            .map_err(unavailable)?
-            .get(0);
+            .map_err(unavailable)?;
+            let row = tx
+                .query_one(
+                    "SELECT partition FROM book_account WHERE account_id = $1",
+                    &[&account_id],
+                )
+                .map_err(unavailable)?;
+            Ok(row.get::<_, String>(0))
+        })?;
         self.place(account_id, &placed);
         Ok(placed)
     }

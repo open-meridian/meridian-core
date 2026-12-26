@@ -228,3 +228,33 @@ async fn every_read_gives_an_account_moved_on_from_a_partition_not_let_go_once()
     assert!(wrong.is_empty(), "{wrong:#?}");
     blocking(move || drop(h));
 }
+
+/// An account first placed by a member whose map is from before its
+/// partition moved: refused by the head let go here, and placed where the
+/// partition is written once the member's map is read again. Before, its row
+/// was made in the database the partition left, and no listing gave it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_account_is_first_placed_where_its_partition_is_written() {
+    let h = blocking(two_databases);
+    let partition = partition_of(1, 1);
+    let there = accounts_in("ACC-PLACED-STAY", &partition, 1, &h.one.0, h.one.1.as_ref()).await;
+    moved_and_written(&h, &partition, 0, &there[0]).await;
+    let account = (0..)
+        .map(|n| unique(&format!("ACC-PLACED-LATE-{n}")))
+        .find(|a| meridian_bor::store::placement_of(a, 8) == partition)
+        .expect("one of its accounts");
+    let late = blocking(|| h.one.1.place_first(&account, &account));
+    assert!(
+        matches!(&late, Err(StoreError::NotPlaced(words)) if words.contains(&partition)),
+        "{late:?}"
+    );
+    blocking(|| {
+        let own: Vec<_> = (0..2).map(|d| h.one.1.database(d).clone()).collect();
+        PostgresStore::read_owners_from(&own).unwrap();
+    });
+    let placed = blocking(|| h.one.1.place_first(&account, &account)).unwrap();
+    assert_eq!(placed, partition);
+    let listed = blocking(|| Store::accounts(h.zero.1.as_ref())).unwrap();
+    assert!(listed.contains(&account), "{listed:?}");
+    blocking(move || drop(h));
+}

@@ -779,7 +779,7 @@ fn opened_last(tx: &mut Transaction<'_>, account: &str, partition: &str) -> Resu
 
 /// `partition`'s head here locked in `tx`, none where it holds none. `tx`
 /// is bounded from here on ([`bounded`]).
-fn lock_head(tx: &mut Transaction<'_>, partition: &str) -> Result<Option<Held>> {
+pub(super) fn lock_head(tx: &mut Transaction<'_>, partition: &str) -> Result<Option<Held>> {
     bounded(tx)?;
     head_locked(tx, partition)
 }

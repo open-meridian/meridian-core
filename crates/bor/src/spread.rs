@@ -799,7 +799,6 @@ impl Store for Spread {
         if recorded != partition {
             served(&recorded)?;
         }
-        // INTERIM(v32): placed by this member's own map, the partition's head not looked at: where the partition moved to another database and this member has not read it, the account's row is made in the database it left alone, and no read of every account names the account, which holds no entry yet, until its first act is handed to the partition's writer and places it there; one whose first act is not handed on stays unnamed until its next (seen by a test not kept here); until rows PR 1c looks at the partition's head as it places
         let placed = self
             .database(self.of(&recorded))
             .place_first_at(account_id, key, &recorded)?;
