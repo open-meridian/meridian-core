@@ -705,6 +705,13 @@ fn run() -> Result<(), String> {
         tracing::info!(epoch, "the lake writes under its epoch");
         let watched = Arc::clone(&store);
         let writing = Arc::clone(&store);
+        // Before its lease is let go, however it stops (M5 5.5).
+        let stopping = every_database.clone();
+        holding.stops_by(true, move || {
+            for store in &stopping {
+                store.stop_committing();
+            }
+        });
         holding.keep(
             move || writing.epoch(),
             move || watched.head_epoch().map_err(|failed| failed.to_string()),
@@ -1006,11 +1013,7 @@ fn run() -> Result<(), String> {
         // keeps the store's public write topics served meanwhile. With a
         // lease nothing changes: no standby writes until it is given up.
         if !holding.took_over() && groups.mine() != 0 && groups.several() {
-            meridian_member::member::stop_writing(&bus, || {
-                for store in &every_database {
-                    store.stop_committing();
-                }
-            });
+            holding.stop_writing(&bus).await;
             tracing::info!(
                 writer_group = groups.mine(),
                 "told to stop with no lease: committing nothing more, every write handed on"
@@ -1024,7 +1027,6 @@ fn run() -> Result<(), String> {
         // review-c5n2 M2), one that already hands every write on, with no
         // lease, too (item 120): nothing more handed on by the owners it
         // last read.
-        let stopping = every_database.clone();
         holding
             .serve_on_until_another_group_serves(
                 groups.mine(),
@@ -1032,11 +1034,6 @@ fn run() -> Result<(), String> {
                 meridian_member::now_ns(),
                 another_serves,
                 &bus,
-                move || {
-                    for store in &stopping {
-                        store.stop_committing();
-                    }
-                },
             )
             .await;
         holding.release().await;

@@ -103,17 +103,27 @@ const WRITE: &str = "platform.stopping-test.command.record";
 /// keeping the name of each write it takes; its fence stopped, it refuses
 /// as a store whose fence stopped does.
 struct Writer {
-    bus: Bus,
+    bus: Arc<Bus>,
     stopped: Arc<AtomicBool>,
     asked: Arc<AtomicUsize>,
     took: Arc<Mutex<Vec<String>>>,
 }
 
 async fn writer() -> Writer {
+    writer_taking(Duration::ZERO).await
+}
+
+/// One whose handler takes `each` to reach its commit, and is refused there
+/// where its fence stopped meanwhile.
+async fn writer_taking(each: Duration) -> Writer {
     let url = std::env::var("MERIDIAN_TEST_BROKER_URL").unwrap();
     let backend = NatsBackend::connect(&url).await.unwrap();
     let writer = Writer {
-        bus: Bus::single("stopping-test", Arc::new(backend), meridian_member::clock()),
+        bus: Arc::new(Bus::single(
+            "stopping-test",
+            Arc::new(backend),
+            meridian_member::clock(),
+        )),
         stopped: Arc::default(),
         asked: Arc::default(),
         took: Arc::default(),
@@ -129,6 +139,9 @@ async fn writer() -> Writer {
     );
     writer.bus.serve(WRITE, move |envelope| {
         asked.fetch_add(1, Ordering::SeqCst);
+        if !each.is_zero() {
+            std::thread::sleep(each);
+        }
         if stopped.load(Ordering::SeqCst) {
             let fenced = meridian_changes::Fenced::epochs(meridian_changes::Fenced::STOPPED, 5);
             return Err(fenced.on_the_bus());
@@ -140,6 +153,34 @@ async fn writer() -> Writer {
     writer.bus.serve_as_writer_of(1).unwrap();
     held(&writer.bus).await;
     writer
+}
+
+impl Writer {
+    /// Told to stop, with no lease.
+    async fn stop(&self) {
+        let stopped = Arc::clone(&self.stopped);
+        let holding = meridian_member::member::Holding::sole("lake");
+        holding.stops_by(true, move || stopped.store(true, Ordering::SeqCst));
+        holding.stop_writing(&self.bus).await;
+    }
+}
+
+/// F2 of the review of b2-part2b: a write in its handler as the stop comes
+/// is taken, and its caller told so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_in_its_handler_as_the_writer_stops_is_taken_and_its_caller_told() {
+    let old = writer_taking(Duration::from_secs(1)).await;
+    let asker = asker().await;
+    let asked = tokio::spawn(async move { write(&asker, 0).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(old.asked.load(Ordering::SeqCst), 1, "in its handler");
+    old.stop().await;
+    assert_eq!(
+        *old.took.lock().unwrap(),
+        ["0000"],
+        "taken before its fence"
+    );
+    asked.await.unwrap().expect("its caller is answered");
 }
 
 /// Review b2-part2b F4: a writer told to stop with its replacement beside
@@ -173,8 +214,7 @@ async fn writes_addressed_to_a_stopping_writers_group_are_its_replacements_and_n
     // Stopped with asks in flight.
     let through = tokio::spawn(ask(100, 4000));
     tokio::time::sleep(Duration::from_millis(60)).await;
-    let stopped = Arc::clone(&old.stopped);
-    meridian_member::member::stop_writing(&old.bus, || stopped.store(true, Ordering::SeqCst));
+    old.stop().await;
     let old_took = old.took.lock().unwrap().len();
     held(&old.bus).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -204,17 +244,7 @@ async fn writes_addressed_to_a_stopping_writers_group_are_its_replacements_and_n
 /// refusal or silence fails.
 async fn ask_until_taken(asker: &NatsBackend, at: usize) {
     for attempt in 0..2 {
-        let envelope = Envelope {
-            meta: Some(MessageMeta {
-                message_id: format!("{at}-{attempt}"),
-                topic: WRITE.to_string(),
-                ..Default::default()
-            }),
-            payload_type: "write".to_string(),
-            payload: format!("{at:04}").into_bytes(),
-        };
-        let asked = asker.request_to(WRITE, "g1", envelope, Duration::from_secs(2));
-        match asked.await {
+        match write(asker, at).await {
             Ok(_) => return,
             Err(BusError::Timeout { .. }) if attempt == 0 => {}
             Err(BusError::HandlerFailed { detail, .. })
@@ -222,4 +252,20 @@ async fn ask_until_taken(asker: &NatsBackend, at: usize) {
             Err(other) => panic!("write {at}, attempt {attempt}: {other:?}"),
         }
     }
+}
+
+/// Write `at`, asked of g1 once.
+async fn write(asker: &NatsBackend, at: usize) -> Result<Envelope, BusError> {
+    let envelope = Envelope {
+        meta: Some(MessageMeta {
+            message_id: format!("{at}-{:?}", std::time::Instant::now()),
+            topic: WRITE.to_string(),
+            ..Default::default()
+        }),
+        payload_type: "write".to_string(),
+        payload: format!("{at:04}").into_bytes(),
+    };
+    asker
+        .request_to(WRITE, "g1", envelope, Duration::from_secs(2))
+        .await
 }
