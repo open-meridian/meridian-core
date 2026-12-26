@@ -4545,54 +4545,7 @@ impl Store for PostgresStore {
         places: &[(String, u64, u32)],
         as_of_ns: i64,
     ) -> Result<Vec<Observation>> {
-        if places.is_empty() {
-            return Ok(Vec::new());
-        }
-        let (datasets, sequences): (Vec<String>, Vec<i64>) = places
-            .iter()
-            .map(|(dataset, sequence, _)| (dataset.clone(), *sequence as i64))
-            .unzip();
-        let mut named: Vec<String> = datasets.clone();
-        named.sort();
-        named.dedup();
-        let (mut place, mut conn) = self.conn_to_read(&named)?;
-        let mut tx = conn
-            .build_transaction()
-            .isolation_level(IsolationLevel::RepeatableRead)
-            .read_only(true)
-            .start()
-            .map_err(unavailable)?;
-        // Its heads from this snapshot, where its thread asked (stage C).
-        note_snapshot(&mut tx, &named)?;
-        // Every range kept in this database, open or closed, and not those
-        // `served_partitions` answers here: a row was chosen where its range
-        // was read then, and one that is moving, read in neither database
-        // or in the other by now, still has it here.
-        let partitions = self.kept_partitions(&mut tx, &named, &mut place)?;
-        let code = data_type.code();
-        let found = tx
-            .query(
-                places::ROWS_AT,
-                &[&datasets, &sequences, &code, &partitions],
-            )
-            .map_err(unavailable)?;
-        // Two ranges split from one number on from the same sequence: each
-        // place's own row by its key's hash.
-        let mut out = Vec::with_capacity(found.len());
-        for row in found {
-            let at = row.get::<_, i64>(1) as usize - 1;
-            let body: &[u8] = row.get(0);
-            let found = Observation::decode(data_type, body).map_err(unreadable)?;
-            if crate::range::key_hash(&found.meta().row_key) == places[at].2 {
-                out.push(found);
-            }
-        }
-        let amendments = amendments_for(&mut tx, &out)?;
-        let assessments = assessments_of(&mut tx, &out)?;
-        tx.commit().map_err(unavailable)?;
-        as_flagged(&mut out, &amendments, as_of_ns);
-        as_assessed(&mut out, &assessments, as_of_ns);
-        Ok(out)
+        self.rows_in_runs(data_type, places, as_of_ns)
     }
 
     fn listing(

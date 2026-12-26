@@ -14,8 +14,28 @@
 //! read to be asked again. Its waits are counted with its request's others
 //! ([`room::Waits`]).
 
+use std::cell::Cell;
+
 use super::*;
 use crate::gate::Place;
+
+/// The heads a whole read answers from, where a transaction of it is a run.
+pub(super) type Before<'a> = Option<&'a BTreeMap<String, u64>>;
+
+/// One transaction of a read of `datasets`: its heads from its own snapshot,
+/// where its thread asked (stage C), or no run short of those of `before`.
+pub(super) fn begun<'a>(
+    conn: &'a mut Connection,
+    datasets: &[String],
+    before: Before<'_>,
+) -> Result<Transaction<'a>> {
+    let mut tx = read_only(conn)?;
+    match before {
+        None => note_snapshot(&mut tx, datasets)?,
+        Some(before) => reaches(&mut tx, datasets, before)?,
+    }
+    Ok(tx)
+}
 
 impl PostgresStore {
     /// [`Store::read_each`], in as many transactions as the member's share
@@ -35,22 +55,40 @@ impl PostgresStore {
                 return self.read_run(query, None, at, each);
             }
         }
-        let end = waits.begin(self.given_up_at())?;
-        let Some(runs) = self.runs_to_read(&query.datasets, end)? else {
-            let at = self.conn_to_read_run(&query.datasets, end, false)?;
-            return self.read_run(query, None, at, each);
-        };
-        let heads = self.heads_before(&query.datasets, waits.end(end)?)?;
+        let handed = Cell::new(false);
         let mut run = query.clone();
-        let mut handed = false;
-        for datasets in runs {
-            let end = waits.end(self.given_up_at())?;
-            let at = self.conn_to_read_run(&datasets, end, handed)?;
-            run.datasets = datasets;
-            self.read_run(&run, Some(&heads), at, &mut |row| {
-                handed = true;
+        self.in_runs(&query.datasets, &handed, |datasets, before, at| {
+            run.datasets = datasets.to_vec();
+            self.read_run(&run, before, at, &mut |row| {
+                handed.set(true);
                 each(row)
-            })?;
+            })
+        })
+    }
+
+    /// `read` of `datasets`, whole or a run at a time, in as many
+    /// transactions as the member's share asks for: each is given the
+    /// datasets it reads, the heads the whole read answers from where it is
+    /// a run of one ([`begun`]), and its place and session. `handed`:
+    /// whether a row of it was handed on by then, never where its caller
+    /// has none until it is whole.
+    pub(super) fn in_runs(
+        &self,
+        datasets: &[String],
+        handed: &Cell<bool>,
+        mut read: impl FnMut(&[String], Before<'_>, (Place, Connection)) -> Result<()>,
+    ) -> Result<()> {
+        let waits = room::Waits::of_this_request();
+        let end = waits.begin(self.given_up_at())?;
+        let Some(runs) = self.runs_to_read(datasets, end)? else {
+            let at = self.conn_to_read_run(datasets, end, false)?;
+            return read(datasets, None, at);
+        };
+        let heads = self.heads_before(datasets, waits.end(end)?)?;
+        for run in runs {
+            let end = waits.end(self.given_up_at())?;
+            let at = self.conn_to_read_run(&run, end, handed.get())?;
+            read(&run, Some(&heads), at)?;
         }
         Ok(())
     }
@@ -78,16 +116,11 @@ impl PostgresStore {
     fn read_run(
         &self,
         query: &Query,
-        before: Option<&BTreeMap<String, u64>>,
+        before: Before<'_>,
         (mut place, mut conn): (Place, Connection),
         each: &mut dyn FnMut(Observation) -> Result<()>,
     ) -> Result<()> {
-        let mut tx = read_only(&mut conn)?;
-        // Its heads from this snapshot, where its thread asked (stage C).
-        match before {
-            None => note_snapshot(&mut tx, &query.datasets)?,
-            Some(before) => reaches(&mut tx, &query.datasets, before)?,
-        }
+        let mut tx = begun(&mut conn, &query.datasets, before)?;
         if let When::After(watermark) = &query.when {
             // The rows each partition named recorded after its sequence
             // there, by the partition's own key (contract v19, the plan's Q33).

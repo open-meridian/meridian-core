@@ -3,7 +3,11 @@
 //!
 //! [`Store::rows_at`]: crate::store::Store::rows_at
 
+use std::cell::Cell;
+
+use super::reads::{begun, Before};
 use super::*;
+use crate::gate::Place;
 
 /// The rows at the places of datasets `$1` and sequences `$2`, of data type
 /// `$3`, in the partitions `$4`.
@@ -38,6 +42,81 @@ SELECT r.body, p.n
  ORDER BY p.n";
 
 impl PostgresStore {
+    /// [`Store::rows_at`], in as many transactions as the member's share
+    /// asks for: a run reads the places of its own datasets, and the rows of
+    /// every run are put back in the places' order.
+    pub(super) fn rows_in_runs(
+        &self,
+        data_type: DataType,
+        places: &[(String, u64, u32)],
+        as_of_ns: i64,
+    ) -> Result<Vec<Observation>> {
+        if places.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut named: Vec<String> = places.iter().map(|(of, _, _)| of.clone()).collect();
+        named.sort();
+        named.dedup();
+        let mut found: Vec<(usize, Observation)> = Vec::new();
+        // None is handed on before the last run is read.
+        self.in_runs(&named, &Cell::new(false), |datasets, before, at| {
+            let its = places.iter().enumerate();
+            let its: Vec<_> = its
+                .filter(|(_, (of, _, _))| datasets.contains(of))
+                .collect();
+            found.extend(self.rows_of_run(data_type, &its, as_of_ns, datasets, before, at)?);
+            Ok(())
+        })?;
+        found.sort_by_key(|(at, _)| *at);
+        Ok(found.into_iter().map(|(_, row)| row).collect())
+    }
+
+    /// The rows at `places`, all of `named`'s, each with its number among
+    /// the whole read's, in one transaction on the session given.
+    fn rows_of_run(
+        &self,
+        data_type: DataType,
+        places: &[(usize, &(String, u64, u32))],
+        as_of_ns: i64,
+        named: &[String],
+        before: Before<'_>,
+        (mut place, mut conn): (Place, Connection),
+    ) -> Result<Vec<(usize, Observation)>> {
+        let (datasets, sequences): (Vec<&str>, Vec<i64>) = places
+            .iter()
+            .map(|(_, (dataset, sequence, _))| (dataset.as_str(), *sequence as i64))
+            .unzip();
+        let mut tx = begun(&mut conn, named, before)?;
+        // Every range kept in this database, open or closed, and not those
+        // `served_partitions` answers here: a row was chosen where its range
+        // was read then, and one that is moving, read in neither database
+        // or in the other by now, still has it here.
+        let partitions = self.kept_partitions(&mut tx, named, &mut place)?;
+        let code = data_type.code();
+        let found = tx
+            .query(ROWS_AT, &[&datasets, &sequences, &code, &partitions])
+            .map_err(unavailable)?;
+        // Two ranges split from one number on from the same sequence: each
+        // place's own row by its key's hash. `ROWS_AT` numbers the places it
+        // was given, which are this run's.
+        let (mut numbers, mut out) = (Vec::new(), Vec::with_capacity(found.len()));
+        for row in found {
+            let (number, (_, _, key)) = places[row.get::<_, i64>(1) as usize - 1];
+            let body: &[u8] = row.get(0);
+            let found = Observation::decode(data_type, body).map_err(unreadable)?;
+            if crate::range::key_hash(&found.meta().row_key) == *key {
+                numbers.push(number);
+                out.push(found);
+            }
+        }
+        let amendments = amendments_for(&mut tx, &out)?;
+        let assessments = assessments_of(&mut tx, &out)?;
+        tx.commit().map_err(unavailable)?;
+        as_flagged(&mut out, &amendments, as_of_ns);
+        as_assessed(&mut out, &assessments, as_of_ns);
+        Ok(numbers.into_iter().zip(out).collect())
+    }
+
     /// The plan one of this store's sessions gives [`ROWS_AT`] for `places`,
     /// a line each: for the test that each is looked up by its sequence.
     #[doc(hidden)]

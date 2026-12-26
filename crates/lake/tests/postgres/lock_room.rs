@@ -15,6 +15,8 @@ use meridian_lake::LockTables;
 
 #[path = "lock_room/named.rs"]
 mod named;
+#[path = "lock_room/pages.rs"]
+mod pages;
 #[path = "lock_room/runs.rs"]
 mod runs;
 #[path = "lock_room/waits.rs"]
