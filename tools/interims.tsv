@@ -1,6 +1,5 @@
 # Interims (S4), generated from the INTERIM(vNN) markers by `tools/code_structure.py interims --write`. Roadmap version: v31b.
 # version	place	reason
-v32	crates/bor-bin/src/main.rs	a reader's start waits, not ready, until every book database has connected and verified, so while one of several does not answer no reader started again comes up; one already running goes on until it next reconciles with its writer (the writer's first answer or restart, or a read answered from the primary past its wait), which reads every database's heads and leaves it unready past its lag bound until the silent one answers; the writers answer for the accounts meanwhile, and nothing is lost or answered from behind; ended by the readers' start PR, before the release
 v32	crates/bor/src/decide.rs	this is asked before the command's key is looked up, so one recorded already and sent again while the instrument store is silent is told nothing was recorded, and answered its first reply once the store answers; until the key is looked up first
 v32	crates/bor/src/group_commit.rs	a command carries no deadline, so one waiting behind a slow or hung batch is decided and recorded after its caller has gone (the record-store spec's section 13, row 4), until v32 item 2 bounds the book's lane by it
 v32	crates/bor/src/order_decide.rs	a send intent is refused, as before it was named, until

@@ -1,0 +1,84 @@
+//! What a reader of the book in several databases reads of those that
+//! answer (M2 6.2: with one silent, the accounts in the others are served):
+//! its stores made without waiting for one that does not, and each asked
+//! for its heads only as a start asks one.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+use meridian_changes::answering::Sessions;
+use meridian_changes::not_begun::{self, Answered};
+
+use super::{unavailable, PostgresStore};
+use crate::store::{Result, Store, StoreError};
+
+impl PostgresStore {
+    /// [`Self::connect`], whether its database answers or not: each session
+    /// is asked for as it is wanted, and refused by the database's name
+    /// while there is none.
+    pub fn connect_without_waiting(url: &str, pool_size: u32) -> Result<Self> {
+        Self::over(url, pool_size, Sessions::without_waiting)
+    }
+
+    /// The heads of those of `databases`, by number, that answer now, and
+    /// what `named` -- the record's word on each partition -- is left to
+    /// begin of the rest. Refused where none answers.
+    pub fn heads_answering(
+        databases: &[Arc<Self>],
+        named: &BTreeMap<String, Option<u32>>,
+    ) -> std::result::Result<Answered, String> {
+        not_begun::heads_answering(named, databases.len() as u32, |d| {
+            let heads = databases[d as usize].heads_to_serve();
+            heads.map_err(|failed| failed.to_string())
+        })
+    }
+
+    /// Whether its database answers at all, whatever it holds.
+    pub fn answers_at_all(&self) -> Result<()> {
+        let mut conn = self.pool.get().map_err(unavailable)?;
+        conn.simple_query("SELECT 1").map_err(unavailable)?;
+        Ok(())
+    }
+
+    /// `control`'s head here, where the database is at the schema this
+    /// binary serves and its migrate has stamped it: until then the record
+    /// may lack its accounts, and one it lacks would be answered as one the
+    /// book does not hold (M2 2.5 rule 1).
+    pub fn seeded(&self) -> Result<u64> {
+        self.verify()?;
+        self.control_stamped()?.ok_or_else(|| {
+            StoreError::Unavailable("it is not seeded in the ownership record yet".into())
+        })
+    }
+
+    /// Its heads, where it is [`Self::seeded`]. `control`'s among them, read
+    /// first: a reader begun from it reads what was committed since.
+    fn heads_to_serve(&self) -> Result<HashMap<String, u64>> {
+        let control = (meridian_changes::CONTROL.to_string(), self.seeded()?);
+        Ok(self.heads()?.into_iter().chain([control]).collect())
+    }
+
+    /// Whether the migrate has stamped the record's generation on this
+    /// database's rows ([`Self::stamp_generation`], one transaction): its
+    /// control head past generation 0. What a writer told the record waits
+    /// for before it adopts, or raises by itself, in any of its databases
+    /// (M2 2.5, 3.1; debug-245-r7): one that did at generation 0 was
+    /// refused by its own rows once the stamp landed under it. Read on a
+    /// connection as the pool gives it: a look that raises nothing.
+    pub fn stamped(&self) -> Result<bool> {
+        Ok(self.control_stamped()?.is_some())
+    }
+
+    /// `control`'s head here, or none until it is [`Self::stamped`].
+    fn control_stamped(&self) -> Result<Option<u64>> {
+        let mut conn = self.pool.get().map_err(unavailable)?;
+        let head = conn
+            .query_one(
+                "SELECT sequence, generation FROM book_partition_head WHERE partition = 'control'",
+                &[],
+            )
+            .map_err(unavailable)?;
+        let stamped = head.get::<_, i32>(1) > 0;
+        Ok(stamped.then(|| head.get::<_, i64>(0).max(0) as u64))
+    }
+}

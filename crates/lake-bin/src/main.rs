@@ -237,7 +237,7 @@ fn run() -> Result<(), String> {
     // reads through, and what a move warms and switches (step 3d).
     let mut every_database: Vec<Arc<PostgresStore>> = Vec::new();
     // INTERIM(v33): a writer's or a standby's start waits, not ready, until every lake database has connected and verified, so while one of several does not answer no member started again comes up, though its own group's database answers: the ranges of a group with no other member running wait for the silent database, their writes refused or unanswered and sent again by their writers; one already running goes on, and nothing is lost; a member already running takes the seat meanwhile and serves what the others hold (seats.rs::a_lake_database_silent_at_the_raise_refuses_its_datasets_by_name_and_serves_the_rest), and a group left with no running member is not served until the silent one answers; ended by v33's first store item, a writer's start on the readers' second constructor (DL 2026-12-25)
-    let not_begun = starting::not_begun(&databases);
+    let not_begun = meridian_member::starting::not_begun("lake", &databases);
     if not_begun.is_some() {
         for (d, url) in (0..).zip(databases.urls()) {
             let store = PostgresStore::connect_without_waiting(url, pool_of(d))

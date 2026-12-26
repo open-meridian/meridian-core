@@ -1,6 +1,6 @@
-//! A lake reader's start beside a silent database (M2 6.2; the CTO's ruling
-//! 1225x, 1): the real binary, real databases, and one of the two accepting
-//! its sessions and answering none.
+//! A reader's start beside a silent database (M2 6.2; the CTO's ruling
+//! 1225x, 1), the lake's and the book's: the real binary, real databases, and
+//! one of the two accepting its sessions and answering none.
 
 use meridian_bus::{Bus, NatsBackend};
 use meridian_changes::groups::Groups;
@@ -277,4 +277,173 @@ fn a_writer_and_a_reader_of_one_database_wait_for_a_silent_database() {
             "{what}:\n{said}"
         );
     }
+}
+
+const BOOK_SERVES: &str = "the book is serving reads, as a reader";
+const PARTITIONS: (&str, &str) = ("MERIDIAN_BOR_PARTITIONS", "8");
+
+/// An account in the partition writer group `d` owns, which the book's
+/// database `d` holds, and that partition.
+fn account_of(d: u32) -> (String, String) {
+    let owner = meridian_changes::groups::owner;
+    let n = (0..8).find(|n| owner(&format!("P{n}"), 2) == d).unwrap();
+    let mut accounts = (0..).map(|a| format!("ACC-BESIDE-{d}-{a}"));
+    (
+        accounts.find(|account| owner(account, 8) == n).unwrap(),
+        format!("P{n}"),
+    )
+}
+
+/// One attribute of `account` set, by the writer that serves `bus`.
+async fn attribute_set(bus: &Bus, account: &str) {
+    use meridian_domain::v1::{set_account_attribute_request::Attribute, *};
+    let request = SetAccountAttributeRequest {
+        account_id: account.into(),
+        attribute: Some(Attribute::WaitsForCompliance(true)),
+        reason: "beside".into(),
+        ..Default::default()
+    };
+    let stamp = meridian_bus::Stamp {
+        acting_for_subject: "https://directory.example.org|8812".into(),
+        ..Default::default()
+    };
+    let topic = "platform.book.command.set-account-attribute";
+    let kind = "meridian.v1.SetAccountAttributeRequest";
+    let within = Some(Duration::from_secs(20));
+    let set = bus.call_stamped(topic, kind, request.encode_to_vec(), None, within, &stamp);
+    set.await.unwrap();
+}
+
+/// How many records of `account`'s attributes the reader answers, or its
+/// refusal.
+async fn attributes(bus: &Bus, account: &str) -> Result<usize, String> {
+    let ask = meridian_domain::v1::ListAccountAttributesRequest {
+        account_id: account.into(),
+        ..Default::default()
+    };
+    let topic = "platform.book.query.list-account-attributes";
+    let kind = "meridian.v1.ListAccountAttributesRequest";
+    let (within, stamp) = (Some(Duration::from_secs(20)), Default::default());
+    let answer = bus.call_stamped(topic, kind, ask.encode_to_vec(), None, within, &stamp);
+    let (_, reply) = answer.await.map_err(|failed| failed.to_string())?;
+    let reply = meridian_domain::v1::ListAccountAttributesReply::decode(&reply[..]).unwrap();
+    Ok(reply.attributes.len())
+}
+
+/// Before, it waited for the silent one, serving nothing. Its replica of
+/// that one is silent too, and is not waited for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_book_reader_started_beside_a_silent_database_serves_the_rest_and_begins_it_later() {
+    let [(near, first), (far, second)] = [0, 1].map(account_of);
+    let (book, broker, writers) = tokio::task::block_in_place(|| {
+        let book = Unstamped::two_databases("bor");
+        // The last of its databases' migrates passes the store's seed.
+        let last = (meridian_member::record::SEED_CHECK_VAR, "true");
+        book.stamp_with(0, &[PARTITIONS]);
+        book.stamp_with(1, &[PARTITIONS, last]);
+        let mut record = postgres::Client::connect(&book.record_url, postgres::NoTls).unwrap();
+        meridian_changes::scratch::answered_here(&mut record);
+        for (d, partition) in [(0, &first), (1, &second)] {
+            let placed = "UPDATE ownership_assignment SET writer_group = $2, database = $2
+                           WHERE store = 'bor' AND item = $1";
+            assert_eq!(record.execute(placed, &[partition, &d]).unwrap(), 1);
+        }
+        let broker = super::broker::started();
+        let writers = [0, 1].map(|group| {
+            let environment = [
+                (PARTITIONS.0, PARTITIONS.1.into()),
+                ("MERIDIAN_BROKER_URL", broker.clone()),
+            ];
+            let mut writer = book.started_with(group, &environment);
+            writer.until_said("the book is serving", Duration::from_secs(60));
+            writer
+        });
+        (book, broker, writers)
+    });
+    let backend = Arc::new(NatsBackend::connect(&broker).await.unwrap());
+    let clock = Arc::new(meridian_clock::SystemClock);
+    let bus = Arc::new(Bus::single("dashboard-1", backend, clock));
+    // The conductor's word on each account, which a first placement asks.
+    let held = meridian_domain::v1::Accounts {
+        accounts: [&near, &far]
+            .map(|account| meridian_domain::v1::AccountRecord {
+                account_id: account.clone(),
+                ..Default::default()
+            })
+            .into(),
+    };
+    bus.serve("platform.config.query.list-accounts", move |_| {
+        Ok(("meridian.v1.Accounts".to_string(), held.encode_to_vec()))
+    });
+    attribute_set(&bus, &near).await;
+    attribute_set(&bus, &far).await;
+    // Every answer from here on is the reader's.
+    let (silence, mut reader) = tokio::task::block_in_place(|| {
+        writers.into_iter().for_each(Running::stopped);
+        let silence = Silence::before(&book.urls[1]);
+        silence.falls();
+        let through = silence.through(&book.urls[1]);
+        let far = meridian_changes::databases::url_var("bor", 1);
+        let replica = [0, 1].map(|d| meridian_changes::databases::read_url_var("bor", d));
+        let environment = [
+            (READER.0, READER.1.into()),
+            (PARTITIONS.0, PARTITIONS.1.into()),
+            (far.as_str(), through.clone()),
+            (replica[0].as_str(), book.urls[0].clone()),
+            (replica[1].as_str(), through),
+            ("MERIDIAN_BROKER_URL", broker.clone()),
+        ];
+        let mut reader = book.started_with(0, &environment);
+        reader.until_said(BOOK_SERVES, Duration::from_secs(40));
+        (silence, reader)
+    });
+    assert_eq!(attributes(&bus, &near).await, Ok(1), "{}", reader.said());
+    let refused = attributes(&bus, &far).await.unwrap_err();
+    assert!(
+        refused.contains("database 1") && refused.contains("ask again"),
+        "{refused}"
+    );
+
+    silence.ends();
+    let by = Instant::now() + Duration::from_secs(20);
+    while attributes(&bus, &far).await != Ok(1) {
+        assert!(Instant::now() < by, "not begun:\n{}", reader.said());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(attributes(&bus, &near).await, Ok(1));
+    assert!(reader.running(), "it was started again:\n{}", reader.said());
+    tokio::task::block_in_place(|| {
+        reader.stopped();
+        drop(book);
+    });
+}
+
+/// One that answers and is not seeded is waited for as the reader starts. A
+/// writer's start waits for a silent database, by its name, as it did.
+#[test]
+fn a_starting_book_reader_waits_for_a_database_not_seeded_and_a_writer_for_a_silent_one() {
+    let book = Unstamped::two_databases("bor");
+    book.stamp(0);
+    let mut record = postgres::Client::connect(&book.record_url, postgres::NoTls).unwrap();
+    meridian_changes::scratch::answered_here(&mut record);
+    let silence = Silence::before(&book.urls[1]);
+    let far = meridian_changes::databases::url_var("bor", 1);
+    let far = (far.as_str(), silence.through(&book.urls[1]));
+    let reads = (READER.0, READER.1.to_string());
+    let mut reader = book.started_with(0, &[far.clone(), reads]);
+    reader.until_said("not seeded", Duration::from_secs(40));
+    std::thread::sleep(Duration::from_secs(5));
+    assert!(!reader.said().contains(BOOK_SERVES), "{}", reader.said());
+    assert!(reader.running(), "it exited:\n{}", reader.said());
+    book.stamp(1);
+    reader.until_said(BOOK_SERVES, Duration::from_secs(40));
+    reader.stopped();
+
+    silence.falls();
+    let mut writer = book.started_with(0, &[far]);
+    writer.until_said("the book's database 1", Duration::from_secs(30));
+    std::thread::sleep(Duration::from_secs(3));
+    let said = writer.said();
+    assert!(writer.running() && !said.contains("serving"), "{said}");
+    assert!(!said.contains("each of the book's databases"), "{said}");
 }

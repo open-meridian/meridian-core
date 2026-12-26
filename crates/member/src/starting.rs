@@ -1,0 +1,91 @@
+//! How a reader of a store in several databases starts beside one that does
+//! not answer (M2 6.2): its stores made without waiting for it, what the
+//! ownership record names there refused by name, and begun as it answers. A
+//! writer and a store of one database start from every database, as they
+//! always have; a reader of several with no record wired does not start.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use meridian_changes::databases::Databases;
+use meridian_changes::not_begun::{Answered, NotBegun};
+
+use crate::member::{starts_as_reader, Followed};
+use crate::{until_it_succeeds, var, wait_until, Wait};
+
+/// What this process will not have begun of `store`, where it starts so.
+pub fn not_begun(store: &'static str, databases: &Databases) -> Option<Arc<NotBegun>> {
+    let beside_a_silent_one = databases.several()
+        && starts_as_reader() == Ok(true)
+        && var(crate::record::URL_VAR).is_some();
+    beside_a_silent_one.then(|| Arc::new(NotBegun::new(store)))
+}
+
+/// How one database stands as a reader starts, in its own words.
+pub enum Stands {
+    /// It answers, at the schema this binary serves, and is seeded in the
+    /// ownership record.
+    Seeded,
+    /// It answers, and is not there yet.
+    Unseeded(String),
+    Silent(String),
+    /// It answers, its schema newer than this binary understands.
+    Ahead(String),
+}
+
+/// Waited for until each of `databases` databases that answers is at the
+/// schema this binary serves and seeded in the ownership record, and at
+/// least one is; `what` names them. One that is silent is not waited for,
+/// nor one that falls silent meanwhile. One that says its schema is newer
+/// ends the start; one that says so later is not begun.
+pub fn one_answers(
+    what: &str,
+    databases: u32,
+    stands: impl Fn(u32) -> Stands,
+) -> Result<(), String> {
+    wait_until(what, || {
+        let mut seeded = false;
+        let (mut silent, mut unseeded) = (None, None);
+        for d in 0..databases {
+            let said = |failed: String| Some(format!("database {d}: {failed}"));
+            match stands(d) {
+                Stands::Seeded => seeded = true,
+                Stands::Unseeded(failed) => unseeded = unseeded.or(said(failed)),
+                Stands::Silent(failed) => silent = silent.or(said(failed)),
+                Stands::Ahead(failed) => return Err(Wait::Refused(failed)),
+            }
+        }
+        match unseeded.or(silent.filter(|_| !seeded)) {
+            Some(failed) => Err(Wait::NotYet(failed)),
+            None => Ok(()),
+        }
+    })
+}
+
+/// Where the reader starts following from: the `heads` of those of its
+/// databases that answer, waited for until one does, the rest's items in
+/// `left`. `named` is the record's word on each item, which its stores have
+/// followed; `what` names the heads.
+pub async fn followed(
+    what: &str,
+    named: impl Fn() -> Option<BTreeMap<String, Option<u32>>> + Clone + Send + Sync + 'static,
+    heads: impl Fn(&BTreeMap<String, Option<u32>>) -> Result<Answered, String>
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+    left: &Arc<NotBegun>,
+) -> Arc<Followed> {
+    let read = move || heads(&named().ok_or("where its items are was not read yet")?);
+    let mut made = None;
+    let pause = Duration::from_secs(1);
+    until_it_succeeds(what, pause, pause, || {
+        let asked = tokio::task::block_in_place(|| {
+            Followed::from_answering(read.clone(), Arc::clone(left))
+        });
+        std::future::ready(asked.map(|followed| made = Some(followed)))
+    })
+    .await;
+    made.expect("asked until it was made")
+}
