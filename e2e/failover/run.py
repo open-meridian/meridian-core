@@ -5098,15 +5098,15 @@ def lowering_refused(s, what, asked):
 
 
 def two_groups_two_databases(s):
-    """In ha, last before the restore: two writer groups, a lowering to one
-    refused with nothing changed (PO item 103, as ruled by item 111), then a
-    database added to each store (section 15, the online conversions),
+    """In ha, last before the restore: two writer groups and the book's
+    partitions, a lowering to one refused with nothing changed (PO item 103,
+    ruled by 111), then a database added to each store (section 15),
     under the driver's load; each rollout measured, and every lease handed
     over released. The restore to a time is then across each store's two
     databases."""
     since_ns = time.time_ns()
     if not groups_upgraded(s, "ha groups raised: two writer groups in ha", 2, False,
-                           "lake.writerGroups=2", "bor.writerGroups=2"):
+                           "lake.writerGroups=2", "bor.writerGroups=2", f"bor.partitions={BOOK_PARTITIONS}"):
         return
     no_lease_lapsed(s, "ha groups raised", since_ns)
     # Lowered in ha (PO item 103, as ruled by item 111, option B): refused.
