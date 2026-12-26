@@ -44,13 +44,14 @@ use meridian_domain::v1::{
 };
 use meridian_domain::v1::{
     BarsRecordedEvent, DatasetRef, DeclineWantReply, DeclineWantRequest, EntitlementsChangedEvent,
-    ExecutionCost, Identifier, InstrumentReplacedEvent, ListBarsReply, ListBarsRequest,
-    ListDatasetsReply, ListDatasetsRequest, ListExecutionCostsReply, ListExecutionCostsRequest,
-    ListOutcomesReply, ListOutcomesRequest, ListPricesReply, ListPricesRequest, ListQuotesReply,
-    ListQuotesRequest, ListSourcePrioritiesReply, ListSourcePrioritiesRequest, ListTradesReply,
-    ListTradesRequest, MissingInstrumentDetectedEvent, MissingVenueDetectedEvent,
-    ObservationsWantedEvent, OutcomesRecordedEvent, PluginCatalogue, PluginLaunchState, PriceBasis,
-    PriceKind, PricesRecordedEvent, QuoteCharacteristic, QuotesRecordedEvent, RatesRecordedEvent,
+    ExecutionCost, Identifier, InstrumentRecord, InstrumentReplacedEvent, ListBarsReply,
+    ListBarsRequest, ListDatasetsReply, ListDatasetsRequest, ListExecutionCostsReply,
+    ListExecutionCostsRequest, ListOutcomesReply, ListOutcomesRequest, ListPricesReply,
+    ListPricesRequest, ListQuotesReply, ListQuotesRequest, ListSourcePrioritiesReply,
+    ListSourcePrioritiesRequest, ListTradesReply, ListTradesRequest,
+    MissingInstrumentDetectedEvent, MissingVenueDetectedEvent, ObservationsWantedEvent,
+    OutcomesRecordedEvent, PluginCatalogue, PluginLaunchState, PriceBasis, PriceKind,
+    PricesRecordedEvent, QuoteCharacteristic, QuotesRecordedEvent, RatesRecordedEvent,
     ReadPluginCatalogueRequest, RecordBarsRequest, RecordExecutionCostsRequest,
     RecordObservationsReply, RecordOutcomesRequest, RecordPricesRequest, RecordQuotesRequest,
     RecordTradesRequest, ResolveIdentifierReply, ResolveIdentifierRequest, ResolveInstrumentReply,
@@ -1583,6 +1584,12 @@ impl Lake {
         let Some(record) = reply.instrument.filter(|_| reply.found) else {
             return Ok(None);
         };
+        Ok(Some(self.remember(entity, &record, now)))
+    }
+
+    /// The asset class and type of `record`, remembered by `entity` as
+    /// [`Self::subject_record`] says.
+    fn remember(&self, entity: &str, record: &InstrumentRecord, now: i64) -> (i32, i32) {
         let said = (record.asset_class, record.instrument_type);
         // A type is no type's absence to wait for: an equity's or a
         // crypto asset's record has none. A provisional record, or one
@@ -1598,7 +1605,7 @@ impl Lake {
         } else {
             unsettled.insert(entity.to_string(), (said, now));
         }
-        Ok(Some(said))
+        said
     }
 
     /// The cash instrument a currency's ISO 4217 code names (W3.1, W10.5),

@@ -40,25 +40,21 @@ impl Lake {
     fn take_replaced(&self, event: InstrumentReplacedEvent) -> crate::store::Result<()> {
         let replaced = event.replaced_instrument_id;
         let record = event.instrument.unwrap_or_default();
-        let said = (record.asset_class, record.instrument_type);
-        let stays = record.instrument_id;
-        if replaced.is_empty() || stays.is_empty() || replaced == stays {
+        let stays = &record.instrument_id;
+        if replaced.is_empty() || stays.is_empty() || replaced == *stays {
             return Ok(());
         }
         // Dated when the lake took it, never `replaced_at_ns`: the time is
         // the control change's commit time too, which a replacement listed a
         // month late would otherwise put before the changes it follows. No
         // read goes by it.
+        let now = self.clock.now_ns();
         let kept = if self.keeps() {
-            let now = self.clock.now_ns();
-            self.store.keep_alias(&replaced, &stays, now)
+            self.store.keep_alias(&replaced, stays, now)
         } else {
             Ok(())
         };
-        let mut unsettled = self.unsettled.lock().expect("unsettled poisoned");
-        unsettled.remove(&stays);
-        drop(unsettled);
-        self.held.lock().expect("held poisoned").insert(stays, said);
+        self.remember(stays, &record, now);
         kept
     }
 

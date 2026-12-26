@@ -40,6 +40,7 @@ const QUOTES: &str = "finra-1:ats_quotes";
 pub(crate) struct Harness {
     pub(crate) bus: Arc<Bus>,
     pub(crate) lake: Arc<Lake>,
+    pub(crate) clock: Arc<ManualClock>,
 }
 
 /// The lake over a stand-in instrument store holding the bond, the pool and
@@ -95,9 +96,9 @@ pub(crate) fn harness(configuration: EntitlementsChangedEvent) -> Harness {
         ))
     });
     let store = Arc::new(crate::MemoryStore::new());
-    let lake = service::serve(bus.clone(), store, clock);
+    let lake = service::serve(bus.clone(), store, clock.clone());
     lake.configured(&configuration);
-    Harness { bus, lake }
+    Harness { bus, lake, clock }
 }
 
 /// A dataset of `instance` serving `types`, kept, its day UTC; `reader`
@@ -634,6 +635,37 @@ fn record_factors(
     .map(|reply| (reply.recorded, reply.restated, reply.unchanged))
 }
 
+/// A pool listed as the record that stays before its class was in force: its
+/// completion is asked for again, as a record first met on a row is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replacements_record_completed_later_takes_its_factors() {
+    use meridian_domain::v1::{InstrumentReplacedEvent, ListReplacementsReply};
+    let h = harness(factor_configuration());
+    h.bus.serve(service::LIST_REPLACEMENTS, |_| {
+        let event = InstrumentReplacedEvent {
+            replaced_instrument_id: "LCL-POOL".into(),
+            instrument: Some(InstrumentRecord {
+                instrument_id: POOL.into(),
+                ..Default::default()
+            }),
+            sequence: 1,
+            ..Default::default()
+        };
+        let reply = ListReplacementsReply {
+            replacements: vec![event],
+            sequence: 1,
+        };
+        let kind = "meridian.v1.ListReplacementsReply";
+        Ok((kind.into(), reply.encode_to_vec()))
+    });
+    tokio::task::block_in_place(|| h.lake.keep_listed());
+    let row = || vec![factor(POOL, "202610", "0.83102210", "2026-11-25")];
+    let refused = record_factors(&h, row()).unwrap_err();
+    assert!(refused.contains(POOL), "no pool yet: {refused}");
+    h.clock.advance(16 * 1_000_000_000);
+    assert_eq!(record_factors(&h, row()), Ok((1, 0, 0)));
+}
+
 fn list_factors(
     h: &Harness,
     request: meridian_domain::v1::ListFactorsRequest,
@@ -933,7 +965,7 @@ async fn a_pool_completed_after_its_factor_was_refused_takes_its_factor_without_
         clock.clone(),
     );
     lake.configured(&factor_configuration());
-    let h = Harness { bus, lake };
+    let h = Harness { bus, lake, clock };
 
     let refused = record_factors(
         &h,
@@ -952,7 +984,7 @@ async fn a_pool_completed_after_its_factor_was_refused_takes_its_factor_without_
     assert!(again.contains("no pool or REMIC class"), "{again}");
     assert_eq!(asked.load(Ordering::SeqCst), 1);
     // After it, asked again: the pool's factor is recorded, no restart.
-    clock.advance(16 * 1_000_000_000);
+    h.clock.advance(16 * 1_000_000_000);
     assert_eq!(
         record_factors(
             &h,
