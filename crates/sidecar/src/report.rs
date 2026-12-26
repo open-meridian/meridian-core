@@ -103,7 +103,8 @@ impl Sidecar {
 
     /// The venue facts this plugin sent that the book keeps naming no
     /// account and nothing has placed since (W11.13): its book of no
-    /// account, read as a core reader, every page.
+    /// account, which the book answers a plugin with its own facts of alone,
+    /// every page, one with none too.
     async fn unplaced_in_the_book(&self) -> Result<u64, String> {
         let mut count = 0u64;
         let mut cursor = String::new();

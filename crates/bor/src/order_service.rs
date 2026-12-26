@@ -1467,39 +1467,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
 
     let reading = store.clone();
     bus.serve(LIST_ORDERS, move |envelope| {
-        let request: ListOrdersRequest = decode(&envelope, "meridian.v1.ListOrdersRequest")?;
-        let page = reading
-            .orders(&OrdersRead {
-                scope: crate::service::orders_scope_of(&envelope, &request.account_id),
-                account_id: request.account_id.clone(),
-                since: mark_of(request.since.as_ref()),
-                limit: page_limit(
-                    request.page_size,
-                    bounds::LIST_ORDERS_REQUEST_PAGE_SIZE_RANGE,
-                ),
-                cursor: request.cursor.clone(),
-                // Contract v23 (W11.17): only the executions in the state
-                // asked for, filtered where the page is made.
-                execution_state: request.execution_state,
-            })
-            .map_err(|failed| failed.on_the_bus())?;
-        let mut reply = ListOrdersReply {
-            orders: page.orders,
-            watermark: Some(crate::store::watermark_for(
-                reading.as_ref(),
-                &request.account_id,
-                &page.as_of,
-            )),
-            next_cursor: page.next_cursor,
-            placements: page.placements,
-            executions: page.executions,
-            unplaced_facts: page.unplaced,
-        };
-        meridian_domain::money::fill_known(&mut reply);
-        Ok((
-            "meridian.v1.ListOrdersReply".to_string(),
-            reply.encode_to_vec(),
-        ))
+        orders_listed(reading.as_ref(), &envelope)
     });
 
     let reading = store.clone();
@@ -1764,4 +1732,58 @@ pub fn backfill_waits(bus: &Bus, store: &dyn Store) -> Result<usize, String> {
         }
     }
     Ok(recorded)
+}
+
+/// A page of the orders a request reads, and what the book keeps of no
+/// account where it reads those.
+pub(crate) fn orders_listed(
+    reading: &dyn Store,
+    envelope: &meridian_bus::Envelope,
+) -> meridian_bus::HandlerReply {
+    let request: ListOrdersRequest = decode(envelope, "meridian.v1.ListOrdersRequest")?;
+    let (scope, own) = crate::service::orders_scope_of(envelope, &request.account_id);
+    let mut page = reading
+        .orders(&OrdersRead {
+            scope,
+            account_id: request.account_id.clone(),
+            since: mark_of(request.since.as_ref()),
+            limit: page_limit(
+                request.page_size,
+                bounds::LIST_ORDERS_REQUEST_PAGE_SIZE_RANGE,
+            ),
+            cursor: request.cursor.clone(),
+            // Contract v23 (W11.17): only the executions in the state
+            // asked for, filtered where the page is made.
+            execution_state: request.execution_state,
+        })
+        .map_err(|failed| failed.on_the_bus())?;
+    // Held to one plugin's own facts, a page may hold none; its cursor goes
+    // on all the same.
+    if let Some(own) = own {
+        page.orders.clear();
+        page.placements.clear();
+        page.executions.clear();
+        page.unplaced.retain(|fact| {
+            fact.raw_record
+                .as_ref()
+                .is_some_and(|raw| raw.instance_id == own)
+        });
+    }
+    let mut reply = ListOrdersReply {
+        orders: page.orders,
+        watermark: Some(crate::store::watermark_for(
+            reading,
+            &request.account_id,
+            &page.as_of,
+        )),
+        next_cursor: page.next_cursor,
+        placements: page.placements,
+        executions: page.executions,
+        unplaced_facts: page.unplaced,
+    };
+    meridian_domain::money::fill_known(&mut reply);
+    Ok((
+        "meridian.v1.ListOrdersReply".to_string(),
+        reply.encode_to_vec(),
+    ))
 }

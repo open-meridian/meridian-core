@@ -243,15 +243,24 @@ pub fn scope_of(envelope: &Envelope) -> Scope {
     }
 }
 
-/// Whose read of the orders in `named` a query is: [`scope_of`]'s, but for
-/// the book of no account.
-pub(crate) fn orders_scope_of(envelope: &Envelope, named: &str) -> Scope {
-    let unscoped = |meta: &meridian_bus::MessageMeta| !meta.account_scope_applies;
-    // INTERIM(v32): a sidecar counts its plugin's facts kept unplaced by reading the book of no account with no scope stamped, so there alone a plugin's unscoped read is answered as a component's, every plugin's unplaced facts in it, until the read is given a scope of its own
-    if named == crate::store::NO_ACCOUNT && envelope.meta.as_ref().is_some_and(unscoped) {
-        return Scope::Everything;
+/// Whose read of the orders in `named` a query is, and the one plugin whose
+/// facts it is answered with, where it is held to one: a plugin's unscoped
+/// read of the book of no account, by which its sidecar counts those of its
+/// own the book keeps unplaced. Any other is [`scope_of`]'s.
+pub(crate) fn orders_scope_of(envelope: &Envelope, named: &str) -> (Scope, Option<String>) {
+    use meridian_bus::sender::{verified, Class, Verified};
+    let scoped = envelope
+        .meta
+        .as_ref()
+        .is_some_and(|meta| meta.account_scope_applies);
+    match verified() {
+        Verified::Sender(sender)
+            if !scoped && named == crate::store::NO_ACCOUNT && sender.class == Class::Plugin =>
+        {
+            (Scope::Everything, Some(sender.name))
+        }
+        _ => (scope_of(envelope), None),
     }
-    scope_of(envelope)
 }
 
 /// What a command knows beside its body, from its envelope.

@@ -4488,14 +4488,87 @@ fn a_plugins_read_with_no_scope_stamped_reads_no_account() {
     assert_eq!(read("kraken-1"), nothing);
     assert_eq!(read("dashboard-1"), Scope::Everything);
 
-    // The sidecar's own count of its unplaced facts is still answered, and
-    // nothing else read with it.
+    // The sidecar's own count of its unplaced facts is still answered, held
+    // to its plugin's, and nothing else read with it.
     let orders = |name: &str, named: &str| {
         within(of(name), || crate::service::orders_scope_of(&asked, named))
     };
     let unplaced = crate::store::NO_ACCOUNT;
-    assert_eq!(orders("kraken-1", unplaced), Scope::Everything);
-    assert_eq!(orders("kraken-1", ""), nothing);
+    let own = Some("kraken-1".to_string());
+    assert_eq!(orders("kraken-1", unplaced), (Scope::Everything, own));
+    assert_eq!(orders("kraken-1", ""), (nothing, None));
+    assert_eq!(orders("dashboard-1", unplaced), (Scope::Everything, None));
+}
+
+/// M5 3.5: a plugin's unscoped read of the book of no account is answered
+/// with the facts it sent itself and no other plugin's, on every page, the
+/// cursor going on past those with none; and what its sidecar counts there
+/// is what it counted in the whole book.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plugins_unscoped_read_of_no_account_holds_its_own_facts_alone() {
+    use meridian_bus::sender::{class_of, within, Sender, Verified};
+    let w = wired();
+    let mut own = Vec::new();
+    for (n, sent_by) in ["fix-2", "fix-1", "fix-2", "fix-1"].iter().enumerate() {
+        let mut unmapped = fill("PLC-01JAF0R5N8M0000000000ZZZZ", "1", &format!("U:{n}"));
+        unmapped.account_id = String::new();
+        unmapped
+            .raw_record
+            .get_or_insert_with(Default::default)
+            .instance_id = sent_by.to_string();
+        let kept = execute(&w, &unmapped).await.unwrap().unplaced.unwrap();
+        if *sent_by == "fix-1" {
+            own.push(kept.unplaced_id);
+        }
+    }
+    own.sort();
+    let read = |name: &str| {
+        let asker = Verified::Sender(Sender {
+            name: name.into(),
+            class: class_of(name),
+        });
+        let mut pages: Vec<Vec<meridian_domain::v1::UnplacedFact>> = Vec::new();
+        let mut cursor = String::new();
+        loop {
+            let asked = meridian_bus::Envelope {
+                meta: Some(Default::default()),
+                payload_type: "meridian.v1.ListOrdersRequest".into(),
+                payload: ListOrdersRequest {
+                    account_id: crate::store::NO_ACCOUNT.into(),
+                    page_size: 1,
+                    cursor,
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            };
+            let (_, page) = within(asker.clone(), || {
+                crate::order_service::orders_listed(w.store.as_ref(), &asked)
+            })
+            .unwrap();
+            let page = ListOrdersReply::decode(&page[..]).unwrap();
+            pages.push(page.unplaced_facts);
+            cursor = page.next_cursor;
+            if cursor.is_empty() {
+                return pages;
+            }
+        }
+    };
+    let ids = |pages: Vec<Vec<meridian_domain::v1::UnplacedFact>>, of: &str| {
+        let mut ids: Vec<String> = pages
+            .into_iter()
+            .flatten()
+            .filter(|fact| of.is_empty() || fact.raw_record.as_ref().unwrap().instance_id == of)
+            .map(|fact| fact.unplaced_id)
+            .collect();
+        ids.sort();
+        ids
+    };
+    let pages = read("fix-1");
+    assert!(pages.len() >= 4, "every page, those with none too");
+    assert_eq!(ids(pages, ""), own, "its own and no other's");
+    assert_eq!(ids(read("dashboard"), "fix-1"), own, "the figure it was");
+    assert_eq!(ids(read("dashboard"), "").len(), 4, "a component's: whole");
+    assert!(ids(read("fix-3"), "").is_empty());
 }
 
 /// M5 3.4, step 6: a placement's `ems` is the instance that sends it, said
