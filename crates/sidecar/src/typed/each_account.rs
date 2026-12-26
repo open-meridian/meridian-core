@@ -6,9 +6,11 @@
 //!
 //! How a call ends whose parts end apart (M5 5.4): one part whose outcome is
 //! not known makes the call not known, since a refusal would say that nothing
-//! was recorded; else the refusal of the account named first answers it, with
-//! no retry-after where another part was recorded. The same key sent again
-//! completes either: a part recorded before is answered as it was.
+//! was recorded; else the refusal of the account named first answers it. The
+//! same key sent again completes either: a part recorded before is found by it
+//! and answered as it was, so a refusal keeps its retry-after. A call with an
+//! empty key is not found again, so where another part of it was recorded the
+//! refusal carries no retry-after.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -126,6 +128,10 @@ async fn each(
     let wait = Duration::from_nanos(bus.deadline_from(0).max(0) as u64);
     let until = meridian_clock::moment() + wait;
     let stamp = Arc::new(stamp.clone());
+    // Every part carries the call's own key.
+    let found_again = parts
+        .iter()
+        .all(|part| !part.request.idempotency_key.is_empty());
     let mut waiting = parts.into_iter().enumerate();
     let mut asking = JoinSet::new();
     let mut answered = Vec::new();
@@ -169,7 +175,7 @@ async fn each(
         }
     }
     if let Some((_, _, answer)) = ended.into_iter().min_by_key(|(how, n, _)| (*how, *n)) {
-        return Err(match answered.is_empty() {
+        return Err(match answered.is_empty() || found_again {
             true => answer,
             false => recorded_in_part(answer),
         });

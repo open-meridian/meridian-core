@@ -7,8 +7,8 @@ use meridian_bus::routing::{self, asked};
 use meridian_bus::{refusal_status_retrying, refusal_with_status, RefusalStatus};
 use tonic::{Code, Status};
 
-use super::each_account::{owned, propose, recorded, retry_after, scope, served, Ends};
-use super::each_account::{CALL, FIVE_S, PROPOSE};
+use super::each_account::{owned, propose, propose_keyed, recorded, retry_after, scope, served};
+use super::each_account::{Ends, CALL, FIVE_S, PROPOSE};
 
 /// The plugin's call of one account, its member ending it with `detail`.
 async fn refused_with(detail: String) -> Status {
@@ -70,15 +70,15 @@ async fn a_request_that_may_have_been_recorded_carries_no_retry_after() {
     assert_eq!(retry_after(&said), 0);
 }
 
-/// A call asked as a request for each account, one's part recorded and the
-/// other's held out: the call was recorded in part, so it is not marked.
-/// With no part recorded it is.
+/// A call asked as a request for each account, with no idempotency key, one's
+/// part recorded and the other's held out: sent again, the part recorded would
+/// be recorded twice, so it is not marked. With no part recorded it is.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_call_recorded_in_part_carries_no_retry_after() {
     let (sidecar, book) = served(&scope(&["A", "B"]), FIVE_S).await;
     let held_out = || Ends::Refused(routing::held_out(PROPOSE, "g1"));
     book.lock().unwrap().ends.insert("A".into(), held_out());
-    let said = propose(&sidecar, &CALL).await.unwrap_err();
+    let said = propose_keyed(&sidecar, &CALL, "").await.unwrap_err();
     assert_eq!(recorded(&book), owned(&[("B", "i-0"), ("B", "i-2")]));
     assert_eq!((said.code(), retry_after(&said)), (Code::Unavailable, 0));
 
@@ -86,7 +86,37 @@ async fn a_call_recorded_in_part_carries_no_retry_after() {
     for account in ["A", "B"] {
         book.lock().unwrap().ends.insert(account.into(), held_out());
     }
-    let said = propose(&sidecar, &CALL).await.unwrap_err();
+    let said = propose_keyed(&sidecar, &CALL, "").await.unwrap_err();
     assert_eq!(recorded(&book), owned(&[]));
     assert_eq!((said.code(), retry_after(&said)), (Code::Unavailable, 1));
+}
+
+/// The same call with a key: the part recorded is found again by it, so the
+/// whole call is safe to send again, and is marked. Sent again it is answered
+/// whole, and nothing is recorded twice. One whose part's outcome is not known
+/// is still not known, and carries none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_with_a_key_recorded_in_part_keeps_its_refusals_retry_after() {
+    let (sidecar, book) = served(&scope(&["A", "B"]), FIVE_S).await;
+    let held_out = Ends::Refused(routing::held_out(PROPOSE, "g1"));
+    book.lock().unwrap().ends.insert("A".into(), held_out);
+    let said = propose(&sidecar, &CALL).await.unwrap_err();
+    assert_eq!(recorded(&book), owned(&[("B", "i-0"), ("B", "i-2")]));
+    assert_eq!((said.code(), retry_after(&said)), (Code::Unavailable, 1));
+    book.lock().unwrap().ends.clear();
+    assert_eq!(propose(&sidecar, &CALL).await.unwrap(), owned(&CALL));
+    let once = owned(&[("A", "i-1"), ("B", "i-0"), ("B", "i-2")]);
+    assert_eq!(recorded(&book), once);
+
+    let wait = std::time::Duration::from_millis(300);
+    let (sidecar, book) = served(&scope(&["A", "B"]), wait).await;
+    let held_out = Ends::Refused(routing::held_out(PROPOSE, "g1"));
+    let ends = [("A", held_out), ("B", Ends::RecordedAndGone)];
+    let ends = ends.map(|(account, end)| (account.to_string(), end));
+    book.lock().unwrap().ends.extend(ends);
+    let said = propose(&sidecar, &CALL).await.unwrap_err();
+    assert_eq!(
+        (said.code(), retry_after(&said)),
+        (Code::DeadlineExceeded, 0)
+    );
 }

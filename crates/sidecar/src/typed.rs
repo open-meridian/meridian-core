@@ -1603,9 +1603,9 @@ fn refused_with(
 }
 
 /// `refused` without its retry-after, where it names no reason: what a call
-/// recorded in part ends with, since an SDK asks again what is marked and
-/// the mark says that nothing was recorded. A reason's own figure is the
-/// contract's, and stays.
+/// with no idempotency key ends with once recorded in part, since an SDK asks
+/// again what is marked and the part recorded would be recorded twice. A
+/// reason's own figure is the contract's, and stays.
 pub(crate) fn recorded_in_part(refused: Status) -> Status {
     let said = refused
         .metadata()
