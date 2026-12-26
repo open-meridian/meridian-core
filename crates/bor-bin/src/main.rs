@@ -81,8 +81,9 @@ fn run() -> Result<(), String> {
             if let Some(serving) = var("MERIDIAN_SERVING_DATABASE_URL") {
                 meridian_member::provision::provision_brought(&serving, &url)?;
             }
-            // From before the ownership record: refused before anything is
-            // applied to it.
+            // From before the ownership record: refused before any of its
+            // schema is applied. After it is provisioned, which makes the
+            // database this reads and its login where they are not there.
             meridian_member::before_the_record::refused(
                 "the book's database",
                 &url,

@@ -98,3 +98,32 @@ fn a_schema_at_an_older_version_or_none_is_not_ahead() {
         assert_eq!(versioned(&mut admin, 0), own, "{older}");
     }
 }
+
+/// The version is the last thing a `migrate` leaves: one that fails after
+/// its files are applied, at what an older release held, is not finished,
+/// and a start says so until one is.
+#[test]
+fn a_migrate_that_failed_after_its_files_leaves_no_version_to_start_on() {
+    let (url, store) = change_log::isolated();
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    versioned(&mut admin, -1);
+    admin
+        .batch_execute(
+            "SET session_replication_role = replica;
+             INSERT INTO instrument (instrument_id, asset_class, version, valid_from_ns, record_time_ns)
+             VALUES ('held-by-an-older-release', 'equity', 1, 1, 1);
+             ALTER TABLE instrument ADD CONSTRAINT kept CHECK (asset_class = 'equity') NOT VALID;",
+        )
+        .unwrap();
+    store
+        .migrate(&meridian_clock::SystemClock)
+        .expect_err("the class is not rewritten");
+    store
+        .verify()
+        .expect_err("a start on a migrate not finished");
+    admin
+        .batch_execute("ALTER TABLE instrument DROP CONSTRAINT kept")
+        .unwrap();
+    store.migrate(&meridian_clock::SystemClock).unwrap();
+    store.verify().expect("finished");
+}

@@ -339,7 +339,6 @@ impl PostgresStore {
             .and_then(|_| schema_version::begin(&mut *conn))
             .and_then(|()| apply_schema(&mut *conn, SCHEMA))
             .and_then(|()| CHANGES.install(&mut *conn).map_err(unavailable))
-            .and_then(|()| schema_version::set(&mut *conn))
             .and_then(|()| Self::classes_to_the_enum(&mut conn, clock))
             .and_then(|()| Self::sources_from_before_v10(&mut conn, clock));
 
@@ -362,7 +361,9 @@ impl PostgresStore {
                  security from the start; each says so in its history"
             );
         }
-        Ok(())
+        // Last: a start serves on it, so what is left undone is not served.
+        // Outside the lock too, since it is never lowered.
+        schema_version::set(&mut *self.conn()?)
     }
 
     /// The asset class was free text until the enum
