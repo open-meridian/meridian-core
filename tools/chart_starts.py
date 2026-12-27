@@ -358,8 +358,27 @@ def self_test() -> int:
     expect("so is one that does not answer", decided([leader], "0", "") == "none")
     expect("what Patroni says is pending is asked of it as before",
            decided([dict(leader, pending_restart=True)], "0", old) == "restart")
-    expect("the loop gives `decide` what the server runs on and the chart's settings",
-           '"${here:-0}" "${runs}" "${PATRONI_DYNAMIC}"' in text)
+    # Against the cluster's settings as Patroni holds them at that pass, never
+    # the pod's own: in a roll a member not yet replaced has the old
+    # release's, and has restarted onto the new.
+    expect("the loop gives `decide` what the server runs on and the settings Patroni holds now",
+           'held=$(api config 2>/dev/null || true)' in text and '"${here:-0}" "${runs}" "${held}"' in text)
+    low = "max_connections=107 max_locks_per_transaction=256 "
+    expect("a member where Patroni's settings are not answered is left alone, and still decides",
+           subprocess.run([sys.executable, "-c", decide, "d-0", "0", old, ""], text=True, capture_output=True,
+                          input=json.dumps({"members": [leader]})).stdout.strip() == "none")
+    expect("and what Patroni says is pending is still asked of it there",
+           subprocess.run([sys.executable, "-c", decide, "d-0", "0", old, ""], text=True, capture_output=True,
+                          input=json.dumps({"members": [dict(leader, pending_restart=True)]})).stdout.strip()
+           == "restart")
+    # Unchanged by what the server runs on: a member Patroni says is pending
+    # decides as it did, whichever way its server differs or not.
+    pending = [dict(leader, pending_restart=True), dict(standby, pending_restart=True)]
+    expect("a leader Patroni says is pending waits for its pending standby, differing or not",
+           decided(pending, "0", old).startswith("wait: the leader, after each standby")
+           and decided(pending, "0", old) == decided(pending, "0", low))
+    expect("and hands over as Patroni's own pending, never whatever",
+           decided([dict(leader, pending_restart=True), standby], "0", old) == "switchover")
 
     for name in wrong:
         print(f"chart_starts self-test FAILED: {name}", file=sys.stderr)

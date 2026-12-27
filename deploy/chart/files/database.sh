@@ -103,19 +103,26 @@ trap 'kill -TERM "$pid" 2>/dev/null; wait "$pid"; exit $?' TERM INT
         # (4.0.6, postgresql/config.py reload_config), and is given the same
         # settings no second time. So neither says pending, for good, of a
         # server started on the old ones a moment before. A server running
-        # on another value than the chart gives of a setting read only at
-        # start is pending here too, whatever either says.
+        # on another value of a setting read only at start than the
+        # cluster holds now is pending here too, whatever either says: than
+        # Patroni's dynamic settings as its API gives them at each pass,
+        # never than this pod's own (PATRONI_DYNAMIC), which in a roll is
+        # the old release's on every member not yet replaced, long after it
+        # restarted onto the new.
         decide='
 import json, sys
 me = sys.argv[1]
 members = json.load(sys.stdin).get("members", [])
 here = len(sys.argv) > 2 and sys.argv[2] not in ("", "0")
 # What this server runs on ("name=value ...", nothing where it does not
-# answer) against the dynamic settings the chart gives, of the same names.
-if len(sys.argv) > 4:
+# answer) against the dynamic settings the cluster holds now, of the same
+# names (Patroni, asked for its /config; nothing where it does not answer).
+try:
     given = json.loads(sys.argv[4]).get("postgresql", {}).get("parameters", {})
     runs = dict(pair.split("=", 1) for pair in sys.argv[3].split() if "=" in pair)
     here = here or any(name in given and str(given[name]) != value for name, value in runs.items())
+except (IndexError, ValueError, AttributeError):
+    pass
 mine = next((m for m in members if m.get("name") == me), None)
 if not mine or not (mine.get("pending_restart") or here):
     print("none"); sys.exit()
@@ -161,11 +168,13 @@ else:
           here=$(psql -X -At -h /var/run/postgresql -U postgres -d postgres \
             -c 'select count(*) from pg_settings where pending_restart' 2>/dev/null || echo 0)
           # And the two settings read only at start that the chart gives,
-          # as this server runs on them.
+          # as this server runs on them, and the cluster's dynamic settings
+          # as Patroni holds them now.
           runs=$(psql -X -At -h /var/run/postgresql -U postgres -d postgres \
             -c "select name || '=' || setting from pg_settings where name in ('max_connections', 'max_locks_per_transaction')" \
             2>/dev/null | tr '\n' ' ' || true)
-          said=$(api cluster 2>/dev/null | python3 -c "$decide" "${PATRONI_NAME}" "${here:-0}" "${runs}" "${PATRONI_DYNAMIC}" 2>/dev/null) || continue
+          held=$(api config 2>/dev/null || true)
+          said=$(api cluster 2>/dev/null | python3 -c "$decide" "${PATRONI_NAME}" "${here:-0}" "${runs}" "${held}" 2>/dev/null) || continue
           case "$said" in
           *-whatever)
             if [ -n "$whatever" ]; then continue; fi
