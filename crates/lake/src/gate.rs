@@ -33,13 +33,17 @@
 //! behind it, or they would hold the writes back for nothing.
 //! A write it has no room for, and retention or the scrub, lets those that
 //! fit the share go for one look's interval, then holds its turn again until
-//! its next look.
+//! its next look. Retention lets none go from one [`WAIT`] before its wait's
+//! last interval, so what it let in has that long to end; what is asked
+//! meanwhile waits no longer than its own wait.
 //!
 //! Retention, refused by the budget at each look, goes at the end of its
 //! wait all the same, alone, where it and the server's other sessions stay
 //! within twice the budget, which is what the table holds past the 64 a
 //! connection: refused each round, rows would stay past their licence's
-//! retention. The scrub, which no licence asks for, never does: its run ends
+//! retention. It still is where a transaction of the member runs longer than
+//! a [`WAIT`] into that end: the round is said at ERROR, and the next, an
+//! hour later, asks again. The scrub, which no licence asks for, never does: its run ends
 //! there, and a later one goes on from the digests it filled in.
 //!
 //! One dataset's read past the whole budget is refused before anything of it
@@ -60,6 +64,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use meridian_budget::WAIT;
 use meridian_clock::Deadline;
 
 /// The locks a statement takes on a month's table it reads: the table's and
@@ -155,8 +160,8 @@ struct Waiting {
     /// Upkeep's: when the last interval of its wait begins.
     last: Option<Deadline>,
     /// Upkeep's or the scrub's, where its server had no room for it: until
-    /// when it lets those that fit the share go, never into that last
-    /// interval.
+    /// when it lets those that fit the share go, for retention never past
+    /// one [`WAIT`] before that last interval.
     gives_way: Option<Deadline>,
 }
 
@@ -280,11 +285,14 @@ impl Counts {
     }
 
     /// The first read is upkeep or the scrub, its server with no room: as
-    /// [`Self::write_gives_way`], up to its wait's last interval.
+    /// [`Self::write_gives_way`], retention up to one [`WAIT`] before its
+    /// wait's last interval.
     fn upkeep_gives_way(&mut self) {
         if let Some(first) = self.reads.front_mut() {
-            let to_its_last = first.last.map_or(LOOKS_EVERY, |last| last.left());
-            first.gives_way = Some(Deadline::after(to_its_last.min(LOOKS_EVERY)));
+            let still = first
+                .last
+                .map_or(LOOKS_EVERY, |last| last.left().saturating_sub(WAIT));
+            first.gives_way = Some(Deadline::after(still.min(LOOKS_EVERY)));
         }
     }
 }
@@ -1152,6 +1160,7 @@ mod tests {
     /// Retention or the scrub on a server that stays full: what fits the
     /// share enters within a few looks, reads that keep coming too, and it
     /// has its look between them; retention goes at the end of its wait.
+    /// They stop asking where retention stops giving way.
     #[test]
     fn upkeep_its_server_has_no_room_for_lets_those_that_fit_the_share_go() {
         for asks in [Asks::Upkeep, Asks::Scrub] {
@@ -1161,18 +1170,19 @@ mod tests {
                 looks.fetch_add(1, Ordering::Relaxed);
                 Ok::<u64, &str>(held.load(Ordering::Relaxed))
             };
-            let (gate, asked, ended) = (&gate, &asked, &AtomicBool::new(false));
+            let (gate, asked) = (&gate, &asked);
+            let last_let_in = WAIT + 6 * LOOKS_EVERY;
+            let end = Deadline::after(AGES + last_let_in);
             std::thread::scope(|s| {
                 s.spawn(move || {
-                    let place = gate.enter(asks, 200, Deadline::after(AGES), asked);
-                    ended.store(true, Ordering::Relaxed);
+                    let place = gate.enter(asks, 200, end, asked);
                     let at_the_end = asks == Asks::Upkeep;
                     assert_eq!(place.is_ok(), at_the_end, "{asks:?}: retention's own turn");
                 });
                 waits_for(gate, 1);
                 for narrow in [Asks::Read, Asks::Read, Asks::Write] {
                     s.spawn(move || {
-                        while !ended.load(Ordering::Relaxed) {
+                        while end.left() > last_let_in {
                             let end = Deadline::after(4 * LOOKS_EVERY);
                             let place = gate.enter(narrow, 10, end, nobody);
                             std::thread::sleep(Duration::from_millis(5));
@@ -1186,6 +1196,45 @@ mod tests {
             assert!(looks > 3, "{asks:?}: {looks} looks");
             assert_eq!(gate.in_flight(), (0, 0));
         }
+    }
+
+    /// Narrow reads that keep coming and run ten looks' intervals each, in
+    /// real time: those it let in have ended as its last interval begins,
+    /// and it goes. The reads it holds back wait no longer than they would.
+    #[test]
+    fn retention_goes_at_its_waits_end_however_long_the_reads_it_let_in_run() {
+        let (gate, held) = beside(301);
+        let asked = || Ok::<u64, &str>(held.load(Ordering::Relaxed));
+        let (gate, ended, ran) = (&gate, &AtomicBool::new(false), &AtomicU64::new(0));
+        std::thread::scope(|s| {
+            let retention = s.spawn(move || {
+                let end = Deadline::after(2 * WAIT + 5 * LOOKS_EVERY);
+                let place = gate.enter(Asks::Upkeep, 200, end, asked);
+                ended.store(true, Ordering::Relaxed);
+                place.map(|place| place.locks)
+            });
+            waits_for(gate, 1);
+            for after in 0..3 {
+                s.spawn(move || {
+                    std::thread::sleep(after * 3 * LOOKS_EVERY);
+                    while !ended.load(Ordering::Relaxed) {
+                        let asked = std::time::Instant::now();
+                        if let Ok(place) = gate.enter(Asks::Read, 10, Deadline::after(WAIT), nobody)
+                        {
+                            ran.fetch_add(1, Ordering::Relaxed);
+                            std::thread::sleep(10 * LOOKS_EVERY);
+                            drop(place);
+                        } else {
+                            let waited = asked.elapsed();
+                            assert!(waited < WAIT + 2 * LOOKS_EVERY, "{waited:?}");
+                        }
+                    }
+                });
+            }
+            assert_eq!(retention.join().unwrap(), Ok(200));
+        });
+        assert!(ran.load(Ordering::Relaxed) > 3, "reads went meanwhile");
+        assert_eq!(gate.in_flight(), (0, 0));
     }
 
     /// The look of its wait's last interval that fails is that failure, not
