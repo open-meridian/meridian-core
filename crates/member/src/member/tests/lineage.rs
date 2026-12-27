@@ -504,6 +504,52 @@ async fn a_reader_begun_in_a_moves_window_looks_at_its_next_page_whatever_its_ep
     assert_eq!((reader.asked(), reader.resets()), (asked + 1, 1));
 }
 
+/// The readers' review, F4: the target's rows do not answer this reader while
+/// its writer publishes. The first page has them asked, which decides
+/// nothing; the pages after it go to the writer and ask nothing, and a tick
+/// decides once they answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_look_that_did_not_decide_a_let_go_row_leaves_it_to_the_tick() {
+    let record = Record::of(&[("P0", 90)]);
+    record.shape(|shape| shape.epoch = 5);
+    let reader = begun_in_a_moves_window(&record).await;
+    reader.rows.refused.store(true, Ordering::SeqCst);
+    let asked = reader.asked();
+    for next in 91..=95 {
+        record.head("P0", next);
+        meridian_changes::publish(&reader.bus, "book", next - 1, &[written(&record, next, 5)]);
+        until("its page applied", || {
+            reader.changes().last() == Some(&next)
+        })
+        .await;
+    }
+    let looks = reader.asked() - asked;
+    assert!(looks <= 2, "one look and a tick's at most, not {looks}");
+    assert_eq!(reader.stands(), at(1, 6, 95), "nothing decided");
+    reader.rows.refused.store(false, Ordering::SeqCst);
+    reader.stands_at(at(1, 5, 95)).await;
+}
+
+/// So does one whose row was read, let go still, for a late page of the
+/// move's source: the open is found with no page more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_let_go_row_left_to_the_tick_is_decided_with_no_page_more() {
+    let record = Record::of(&[("P0", 90)]);
+    record.shape(|shape| shape.epoch = 6);
+    let start = Head {
+        let_go: true,
+        ..at(1, 6, 90)
+    };
+    let reader = Reader::of(&record, Some((1, 6)), start, |_| {}).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let asked = reader.asked();
+    meridian_changes::publish(&reader.bus, "book", 89, &[written(&record, 90, 6)]);
+    until("the late page's look", || reader.asked() > asked).await;
+    *reader.rows.token.lock().unwrap() = Some((1, 5));
+    reader.rows.closed.store(false, Ordering::SeqCst);
+    reader.stands_at(at(1, 5, 90)).await;
+}
+
 /// The same found by the tick, with no page: the writer's epoch rose.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_epoch_risen_reads_back_a_partition_whose_row_says_no_token() {

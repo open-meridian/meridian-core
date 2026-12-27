@@ -36,8 +36,9 @@ pub struct Followed {
     at: Mutex<HashMap<String, Head>>,
     /// Those that stand at a row let go, no owner's row read since: that
     /// row's token says nothing of who owns the partition now, and an open
-    /// may be under one no higher.
-    at_let_go: Mutex<BTreeSet<String>>,
+    /// may be under one no higher. With each, whether a look its page brought
+    /// decided nothing, and it is left to the tick's.
+    at_let_go: Mutex<BTreeMap<String, bool>>,
     /// Whether its store's heads say tokens: one has.
     says_tokens: AtomicBool,
     /// What it begins as its databases answer; none where it began whole.
@@ -94,10 +95,10 @@ impl Followed {
     }
 
     fn at(mut start: HashMap<String, Head>, beginning: Option<Beginning>) -> Self {
-        let mut at_let_go = BTreeSet::new();
+        let mut at_let_go = BTreeMap::new();
         for (item, at) in &mut start {
             if std::mem::take(&mut at.let_go) {
-                at_let_go.insert(item.clone());
+                at_let_go.insert(item.clone(), false);
             }
         }
         Self {
@@ -199,7 +200,7 @@ impl Followed {
         match head.let_go {
             true => {
                 let mut at = self.at_let_go.lock().expect("at let go poisoned");
-                at.insert(partition.to_string());
+                at.insert(partition.to_string(), false);
             }
             false => self.decided(partition),
         }
@@ -213,11 +214,25 @@ impl Followed {
         at.insert(partition.to_string(), head);
     }
 
-    /// Whether `partition` stands at a row let go, and no owner's row was
-    /// read since.
-    pub(super) fn at_let_go(&self, partition: &str) -> bool {
+    /// Whether `partition` stands at a row let go, no owner's row read since;
+    /// and if so, whether it is left to the tick's look.
+    pub(super) fn at_let_go(&self, partition: &str) -> Option<bool> {
         let at = self.at_let_go.lock().expect("at let go poisoned");
-        at.contains(partition)
+        at.get(partition).copied()
+    }
+
+    /// The look a page of `partition` brought read no owner's row of it:
+    /// where it stands at a row let go, the tick looks from now on.
+    pub(super) fn leave_to_the_tick(&self, partition: &str) {
+        let mut at = self.at_let_go.lock().expect("at let go poisoned");
+        at.entry(partition.to_string())
+            .and_modify(|left| *left = true);
+    }
+
+    /// Whether any partition is left so.
+    pub(super) fn leaves_any(&self) -> bool {
+        let at = self.at_let_go.lock().expect("at let go poisoned");
+        at.values().any(|left| *left)
     }
 
     /// The owner's row of `partition` was read, and it stands under its token.

@@ -2411,6 +2411,9 @@ async fn follow_tail(
                            said().set_partitions(at.keys().cloned().collect());
                            continue;
                        }
+                       if let Some(following) = looks {
+                           following.followed.leave_to_the_tick(&partition);
+                       }
                        if rises {
                            unchecked.insert(partition.clone());
                        }
@@ -2552,7 +2555,9 @@ async fn follow_tail(
                                to_look |= !unchecked.is_empty();
                                // A page the chain refused may be of a record restored under the
                                // epoch it had, unsaid: where each token stands, no more is owed.
-                               let refused = gaps.values().any(|gap| gap.warned == Some(true));
+                               // Nor of one left to this tick, but where its look moves it.
+                               let refused = gaps.values().any(|gap| gap.warned == Some(true))
+                                   || following.as_ref().is_some_and(|f| f.followed.leaves_any());
                                let mut rows = None;
                                if let Some(following) = tokens.filter(|_| (to_look || refused) && !held_on_purpose()) {
                                    let since = behind_since(&gaps, &at, [unanswered_since, unchecked_since]);

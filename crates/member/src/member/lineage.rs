@@ -68,7 +68,8 @@ impl Following {
     /// first heard, of one at an epoch above that said or last applied, and,
     /// whatever its epoch, of one that stands at a row let go: a move's open
     /// takes its group's epoch in the target, which where the move goes by no
-    /// record is held above nothing of the source's.
+    /// record is held above nothing of the source's. Not where such a look
+    /// decided nothing: that one is the tick's to look for, until a look does.
     pub(super) fn asks_rows(
         &self,
         partition: &str,
@@ -78,7 +79,10 @@ impl Following {
         let stands = self.followed.stands(partition);
         let rises = |at: Head| page_epoch > at.epoch.max(applied.map_or(0, |last| last.1));
         self.followed.says_tokens()
-            && (self.followed.at_let_go(partition) || stands.is_none_or(rises))
+            && match self.followed.at_let_go(partition) {
+                Some(left) => !left,
+                None => stands.is_none_or(rises),
+            }
     }
 
     /// Whether a page of `partition` whose lowest epoch is `page_epoch` is
