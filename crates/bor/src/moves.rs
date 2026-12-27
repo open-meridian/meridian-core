@@ -283,7 +283,7 @@ pub fn finish_move(
     ctx: &Context,
     request: &meridian_domain::v1::MoveAccountRequest,
 ) -> Result<meridian_domain::v1::AccountMoved> {
-    moved_by(bus, store, ctx, request, None, &mut false)
+    moved_by(bus, store, ctx, request, None, &mut None)
 }
 
 /// The move, from wherever it stands: closed where it was not, opened where
@@ -387,13 +387,69 @@ fn aborted(
 /// to, and its writer opens it; otherwise the control group's sweep opens
 /// it ([`finish_opens`]). An act of this process's own is answered as
 /// before.
-fn owed_after(account: &str, target: &str, failed: StoreError) -> StoreError {
+///
+/// The account's journal is read again first, since `failed` may be how a
+/// move finished meanwhile ends here: the open of this request's own
+/// `close` found there, the move is answered as made while the account is
+/// in `target`, and once it has been moved since, the answer is final: an
+/// asker that repeats by itself never makes again a move undone since. A
+/// journal that is not answered changes nothing.
+fn owed_after(
+    store: &dyn crate::store::Store,
+    (account, target): (&str, &str),
+    close: &str,
+    failed: StoreError,
+) -> Result<meridian_domain::v1::AccountMoved> {
     if !meridian_bus::routing::asked::delivered() {
-        return failed;
+        return Err(failed);
     }
-    StoreError::Held(format!(
+    let journal = store.journal(account).unwrap_or_default();
+    if let Some(opened) = open_of(&journal, account, close) {
+        let now = match standing(&journal, target) {
+            Standing::In(partition) if partition == target => {
+                settle(store, account);
+                return Ok(opened);
+            }
+            Standing::In(partition) => Some(format!("it is in {partition}")),
+            // Closed for `target` again: owed as the first was.
+            Standing::Between(moved) if moved.to_partition == target => None,
+            Standing::Between(moved) => Some(format!(
+                "it is closed for a move from {} to {}",
+                moved.from_partition, moved.to_partition
+            )),
+        };
+        if let Some(now) = now {
+            return Err(StoreError::Precondition {
+                field: "account_id",
+                words: format!(
+                    "account {account} was closed for its move to {target} and opened there, and \
+                     has been moved since: {now}. This request does nothing more; ask for a move \
+                     again if one is still wanted"
+                ),
+            });
+        }
+    }
+    Err(StoreError::Held(format!(
         "account {account} is closed for its move to {target}, and what follows its close, its \
          open there first, is not finished ({failed}): ask again in a moment"
+    )))
+}
+
+/// The open `journal` holds of the close entered under the key `close`.
+fn open_of(
+    journal: &[crate::journal::Entry],
+    account: &str,
+    close: &str,
+) -> Option<meridian_domain::v1::AccountMoved> {
+    let entered = |key: &str| {
+        let entry = journal.iter().rev().find(|e| e.idempotency_key == key)?;
+        crate::journal::moved_of(entry)
+    };
+    let closed = entered(close)?;
+    entered(&open_key(
+        account,
+        &closed.from_partition,
+        closed.closing_sequence,
     ))
 }
 
@@ -488,11 +544,17 @@ pub fn move_account_with(
     request: &meridian_domain::v1::MoveAccountRequest,
     settings: &meridian_changes::moves::Settings,
 ) -> Result<meridian_domain::v1::AccountMoved> {
-    let mut closed_here = false;
+    let mut closed_here = None;
     let moved = moved_by(bus, store, ctx, request, Some(settings), &mut closed_here);
-    moved.map_err(|failed| match closed_here {
-        true => owed_after(&request.account_id, &request.target_partition, failed),
-        false => failed,
+    moved.or_else(|failed| match closed_here {
+        Some(close) => {
+            let asked = (
+                request.account_id.as_str(),
+                request.target_partition.as_str(),
+            );
+            owed_after(store, asked, &close, failed)
+        }
+        None => Err(failed),
     })
 }
 
@@ -507,8 +569,8 @@ fn no_open_owed(account: &str, target: &str, partition: &str) -> StoreError {
     }
 }
 
-/// [`move_account_with`]'s work, `closed_here` set the moment this request's
-/// own act has closed the account. With no `settings` it closes nothing
+/// [`move_account_with`]'s work, `closed_here` set to the close's key the
+/// moment this request's own act has closed the account. With no `settings` it closes nothing
 /// ([`finish_move`]).
 fn moved_by(
     bus: &meridian_bus::Bus,
@@ -516,7 +578,7 @@ fn moved_by(
     ctx: &Context,
     request: &meridian_domain::v1::MoveAccountRequest,
     settings: Option<&meridian_changes::moves::Settings>,
-    closed_here: &mut bool,
+    closed_here: &mut Option<String>,
 ) -> Result<meridian_domain::v1::AccountMoved> {
     use meridian_domain::v1::MoveAbortCause;
     let account = request.account_id.as_str();
@@ -709,7 +771,7 @@ fn moved_by(
                     other => break other?,
                 }
             };
-            *closed_here = true;
+            *closed_here = Some(key.clone());
             let entry = match acted {
                 crate::store::Acted::Committed(decided) => {
                     crate::service::announce(bus, &decided, None, None);
@@ -767,7 +829,8 @@ fn moved_by(
         // or switched it: nothing hands it on (M5 5.3), so its new partition's writer is asked for the open
         // here, the lane of the refused act let go.
         Err(StoreError::NotOwned { partition, group })
-            if (*closed_here || switched_here) && meridian_bus::routing::asked::delivered() =>
+            if (closed_here.is_some() || switched_here)
+                && meridian_bus::routing::asked::delivered() =>
         {
             match opened_by_its_writer(bus, store, (&partition, group), ctx, request) {
                 Some(opened) => return Ok(opened),

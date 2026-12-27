@@ -199,6 +199,7 @@ async fn a_switch_asked_for_after_its_account_moved_on_and_back_never_moves_its_
         ["first-placement", "AccountMoved", "AccountMoved"],
         "switched there and back, and never again; the late one: {late:?}"
     );
+    assert!(late.is_err_and(|words| words.contains("has been moved since: it is in")));
     assert_eq!(
         blocking(|| held_in(&h, &account)).as_deref(),
         Some(from.as_str())
