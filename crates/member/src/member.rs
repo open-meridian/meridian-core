@@ -39,7 +39,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use meridian_bus::Bus;
+use meridian_bus::{read_after::Head, Bus};
 use prost::Message as _;
 
 use crate::lease::{Elector, KubeLeases, Leases, Settings, Standing};
@@ -2451,9 +2451,9 @@ async fn follow(
                            let mut behind = Behind {
         at: &mut at, applied: &mut applied, chains: &mut chains, gaps: &mut gaps, unchecked: &mut unchecked, unchecked_since: &mut unchecked_since, tail: &mut tail };
                            let rows = minding(since, bound, following.look(&bus, domain, &mut behind)).await;
-                           looked = rows.as_ref().is_some_and(|rows| rows.heads.contains_key(&partition));
+                           looked = rows.as_ref().is_some_and(|rows| rows.decided(&partition));
                            // Other partitions' rows unread: the next tick reads them.
-                           to_look |= !looked || !rows.is_some_and(|rows| rows.whole);
+                           to_look |= !rows.is_some_and(|rows| rows.whole && rows.heads.contains_key(&partition));
                        }
                        // The rows are read after the page was heard: what the record
                        // holds of it is at or below them.
@@ -2581,8 +2581,8 @@ async fn follow(
                                // partition held is read back before it is followed
                                // further.
                                // Where the store's heads say tokens, its rows are read
-                               // first, at any other epoch and before a read-back: they
-                               // decide, and the epoch alone marks nothing.
+                               // first, at any other epoch and before a read-back: one
+                               // that says a token decides, whatever the epoch.
                                let rose = control_epoch.is_some_and(|seen| epoch > seen);
                                let tokens = following.as_ref().filter(|f| f.followed.says_tokens());
                                to_look |= control_epoch.is_some_and(|seen| epoch != seen);
@@ -2601,8 +2601,8 @@ async fn follow(
                                    to_look &= rows.as_ref().is_none_or(|rows| !rows.whole);
                                }
                                if rose {
-                                   let read = |p: &String| rows.as_ref().is_some_and(|rows| rows.heads.contains_key(p));
-                                   unchecked.extend(at.keys().filter(|p| !read(p)).cloned());
+                                   let decided = |p: &String| rows.as_ref().is_some_and(|rows| rows.decided(p));
+                                   unchecked.extend(at.keys().filter(|p| !decided(p)).cloned());
                                }
                                control_epoch = Some(epoch);
                                // A partition left to read back took nothing from
@@ -3163,7 +3163,7 @@ async fn reconcile(
         unchecked_since,
         ..
     } = behind;
-    for (partition, head) in heads {
+    for (partition, Head { sequence: head, .. }) in heads {
         // A gap ends at the record's head at the latest: a page past it was
         // lost with the record's tail (review-c5c-ci1 M1).
         Gap::ends_at(gaps, &partition, head);

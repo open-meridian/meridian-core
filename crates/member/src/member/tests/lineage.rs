@@ -19,6 +19,9 @@ struct Rows {
     record: Arc<Record>,
     token: Mutex<Option<(u32, u64)>>,
     others: HashMap<String, (u32, u64)>,
+    /// Where another database let P0 go: a head there that says no token, 0
+    /// where there is none.
+    let_go: AtomicU64,
     asked: AtomicU64,
     refused: AtomicBool,
     /// Done once, as the rows are read and before the reader has them.
@@ -42,7 +45,14 @@ impl Position for Rows {
             let row = at(token.0, token.1, heads[&partition]);
             (partition, row)
         };
-        Ok(others.chain([("P0".to_string(), first)]).map(row).collect())
+        let let_go = at(0, 0, self.let_go.load(Ordering::SeqCst));
+        let owned = others.chain([("P0".to_string(), first)]).map(row);
+        // One head a partition over its databases, as the book reads them.
+        let merged = owned.map(|(p, head)| match p == "P0" {
+            true => (p, head.later(let_go)),
+            false => (p, head),
+        });
+        Ok(merged.collect())
     }
 
     fn all_heads(&self) -> Option<Result<HashMap<String, u64>, String>> {
@@ -99,6 +109,7 @@ impl Reader {
             others: (others.iter())
                 .map(|(p, at)| (p.to_string(), (at.generation, at.epoch)))
                 .collect(),
+            let_go: AtomicU64::new(0),
             asked: AtomicU64::new(0),
             refused: AtomicBool::new(false),
             then: Mutex::new(Some(Box::new(move || then(&publishes)))),
@@ -318,6 +329,109 @@ async fn a_row_that_cannot_be_read_leaves_the_old_token_until_it_is() {
     *reader.rows.token.lock().unwrap() = Some((1, 6));
     reader.rows.refused.store(false, Ordering::SeqCst);
     reader.stands_at(at(1, 6, 91)).await;
+    assert_eq!(reader.resets(), 1);
+}
+
+/// A record whose owner's failover lost 86 to 90 of P0, then took 86 again
+/// under epoch 7, another database's let-go row of it still at 90; and a
+/// reader that stood at (1,6,90), 90 applied where it `applied` any.
+async fn beside_a_let_go_row(applied: bool) -> (Arc<Record>, Reader) {
+    let record = Record::of(&[("P0", 90)]);
+    record.shape(|shape| (shape.lost_from, shape.epoch) = (86, 6));
+    let start = at(1, 6, if applied { 89 } else { 90 });
+    let reader = Reader::of(&record, Some((1, 6)), start, |_| {}).await;
+    if applied {
+        let page = [record.change("P0", 90)];
+        meridian_changes::publish(&reader.bus, "book", 89, &page);
+        reader.stands_at(at(1, 6, 90)).await;
+        assert_eq!(reader.changes(), [90]);
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    reader.rows.let_go.store(90, Ordering::SeqCst);
+    *reader.rows.token.lock().unwrap() = Some((1, 7));
+    record.lose("P0", 86, 7);
+    record.head("P0", 86);
+    (record, reader)
+}
+
+/// CTO 1227b, A1: the row read says no token, so it decides nothing, and the
+/// page of the higher epoch has what was applied read back, as in a store
+/// whose heads say none. The rows are not read again for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_that_says_no_token_leaves_a_lost_tail_to_the_read_back() {
+    let (record, reader) = beside_a_let_go_row(true).await;
+    let stale = Change {
+        digest: vec![9; 32],
+        ..written(&record, 87, 6)
+    };
+    let asked = reader.asked();
+    meridian_changes::publish(&reader.bus, "book", 85, &[written(&record, 86, 7)]);
+    // Under the token last said: a mark of the owner's is not reached by it.
+    reader.stands_at(at(1, 6, 86)).await;
+    // Dropped and held from the record's head, 86 loaded as it is read.
+    assert_eq!((reader.changes(), reader.resets()), (vec![90], 1));
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    assert_eq!(
+        reader.asked(),
+        asked + 1,
+        "the let-go row brings no more reads"
+    );
+
+    // The deposed owner's page of what was lost does not follow on.
+    meridian_changes::publish(&reader.bus, "book", 86, &[stale]);
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert_eq!(reader.changes(), [90]);
+    // Every page after is followed; past the let-go row, the owner's token is
+    // said once a read naming it finds the reader behind.
+    for next in 87..=91 {
+        record.head("P0", next);
+        meridian_changes::publish(&reader.bus, "book", next - 1, &[written(&record, next, 7)]);
+        reader.stands_at(at(1, 6, next)).await;
+    }
+    assert_eq!(reader.changes(), [90, 87, 88, 89, 90, 91]);
+    // 92's page is lost; and no commit told on this bus reaches it.
+    record.head("P0", 92);
+    let naming = meridian_pb::v1::Watermark {
+        partitions: vec![meridian_pb::v1::PartitionSequence {
+            partition: "P0".into(),
+            sequence: 92,
+            epoch: 7,
+            generation: 1,
+        }],
+    };
+    let bus = reader.bus.clone();
+    let hold = move || {
+        let topic = "platform.book.query.list-orders";
+        bus.reads_after().hold(topic, &naming)
+    };
+    let held = tokio::task::spawn_blocking(hold).await.unwrap();
+    assert_eq!(held, Ok(meridian_bus::read_after::Held::FromPrimary));
+    reader.stands_at(at(1, 7, 92)).await;
+}
+
+/// The same found by the tick, with no page: the writer's epoch rose.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_epoch_risen_reads_back_a_partition_whose_row_says_no_token() {
+    let (record, reader) = beside_a_let_go_row(true).await;
+    record.shape(|shape| shape.control_epoch = 7);
+    reader.stands_at(at(1, 6, 86)).await;
+    assert_eq!(reader.resets(), 1);
+    let asked = reader.asked();
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    assert!(reader.asked() <= asked + 1, "read at every tick");
+}
+
+/// With nothing applied since its start, a page below where it stands says
+/// nothing, as in a store whose heads say no token: the writer's risen epoch
+/// has it read back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reader_that_applied_nothing_reads_back_as_the_epoch_rises() {
+    let (record, reader) = beside_a_let_go_row(false).await;
+    meridian_changes::publish(&reader.bus, "book", 85, &[written(&record, 86, 7)]);
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert_eq!((reader.stands(), reader.resets()), (at(1, 6, 90), 0));
+    record.shape(|shape| shape.control_epoch = 7);
+    reader.stands_at(at(1, 6, 86)).await;
     assert_eq!(reader.resets(), 1);
 }
 

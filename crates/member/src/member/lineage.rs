@@ -8,7 +8,7 @@
 //! ([`Following::look`]): no page or read-back moves a token, since an epoch
 //! may be minted again after a restore. Any other follower reads back the
 //! change it last applied ([`Lineage::read_back`]), as one does whose rows
-//! could not be read, under its old token.
+//! could not be read or say no token, under its old token.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -43,11 +43,20 @@ impl Tail {
 /// The primary's rows as a look read them.
 pub(super) struct Looked {
     /// Each partition's head.
-    pub(super) heads: HashMap<String, u64>,
+    pub(super) heads: HashMap<String, Head>,
     /// Whether they are of every partition begun.
     pub(super) whole: bool,
     /// Whether one said another token, its partition held from it.
     pub(super) moved: bool,
+}
+
+impl Looked {
+    /// Whether the row of `partition` said its owner's token, and so decided
+    /// what is held of it. One that says none, as a row another database let
+    /// go, decides nothing: what was applied is read back.
+    pub(super) fn decided(&self, partition: &str) -> bool {
+        self.heads.get(partition).is_some_and(|row| row.epoch != 0)
+    }
 }
 
 impl Following {
@@ -120,9 +129,8 @@ impl Following {
                 moved = true;
             }
         }
-        let heads = rows.into_iter().map(|(p, row)| (p, row.sequence));
         Some(Looked {
-            heads: heads.collect(),
+            heads: rows,
             whole,
             moved,
         })
