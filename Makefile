@@ -4341,6 +4341,10 @@ chart-check:
 	@# A store's counts lowered (decided 2026-12-23): refused in ha, and with
 	@# several databases in every profile (tools/chart_counts.py).
 	@$(PY) tools/chart_counts.py .chart-scratch $(HELM_TEMPLATE)
+	@# Each store and the conductor reads its own broker login, no pod reads
+	@# the shared one, and the chart sets a password for every user the
+	@# broker's configuration names (tools/chart_broker_logins.py).
+	@$(PY) tools/chart_broker_logins.py $(HELM_TEMPLATE)
 	@# Step 3d, stage B (section 6.3; MERIDIAN_BOR_PARTITIONS ruled
 	@# 2026-11-13): bor.partitions, 1 by default, told to every bor member
 	@# and the migrate Job, which makes the partitions' head rows; 0 and 65

@@ -95,7 +95,7 @@ spec:
               valueFrom:
                 secretKeyRef:
                   name: {{ include "meridian-runtime.brokerSecret" $ }}
-                  key: {{ include "meridian-runtime.runtimeBrokerKey" (dict "Values" .Values "key" .Values.broker.borKey) }}
+                  key: {{ if .Values.broker.existingSecret }}{{ .Values.broker.borKey }}{{ else }}bor{{ end }}
             {{- include "meridian-runtime.readyEnv" . | nindent 12 }}
             {{- with (include "meridian-runtime.internalTlsEnv" .) }}{{ . | nindent 12 }}{{- end }}
             {{- with (include "meridian-runtime.databaseCaEnv" .) }}{{ . | nindent 12 }}{{- end }}
