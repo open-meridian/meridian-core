@@ -2577,6 +2577,9 @@ async fn follow(
                                let tokens = following.as_ref().filter(|f| f.followed.says_tokens());
                                to_look |= control_epoch.is_some_and(|seen| epoch != seen);
                                to_look |= !unchecked.is_empty();
+                               // A page the chain refused may be of a record restored
+                               // under the epoch it had, which no answer says.
+                               to_look |= gaps.values().any(|gap| gap.warned == Some(true));
                                let mut rows = None;
                                if let Some(following) = tokens.filter(|_| to_look && !held_on_purpose()) {
                                    let since = behind_since(&gaps, &at, [unanswered_since, unchecked_since]);

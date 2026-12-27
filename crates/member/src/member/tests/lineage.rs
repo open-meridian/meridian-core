@@ -374,3 +374,34 @@ async fn a_page_lost_with_the_tail_a_look_subscribed_to_again_is_read() {
     })
     .await;
 }
+
+/// A restore the reader was heard answering through minted the epoch again,
+/// and wrote past where the reader stands: no answer and no page's epoch says
+/// so, and what the record took does not follow on from what was applied. The
+/// rows are asked, once a tick while a page is so refused, and it starts
+/// again from the new generation's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_the_chain_refuses_has_the_rows_asked() {
+    let record = Record::of(&[("P0", 89)]);
+    let reader = Reader::of(&record, Some((1, 2)), at(1, 2, 89), |_| {}).await;
+    record.head("P0", 90);
+    meridian_changes::publish(&reader.bus, "book", 89, &[written(&record, 90, 2)]);
+    reader.stands_at(at(1, 2, 90)).await;
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let asked = reader.asked();
+
+    // Refused though its token stands, as a change corrupt is.
+    record.lose("P0", 86, 2);
+    record.head("P0", 91);
+    let page: Vec<Change> = (86..=91).map(|at| written(&record, at, 2)).collect();
+    meridian_changes::publish(&reader.bus, "book", 85, &page);
+    tokio::time::sleep(Duration::from_millis(3_500)).await;
+    let looks = reader.asked() - asked;
+    assert!((1..=5).contains(&looks), "once a tick: {looks}");
+    assert_eq!((reader.stands(), reader.resets()), (at(1, 2, 90), 0));
+    assert!(said().lag_ms() > 0, "behind while it is refused");
+
+    *reader.rows.token.lock().unwrap() = Some((2, 2));
+    reader.stands_at(at(2, 2, 91)).await;
+    assert_eq!((reader.resets(), reader.changes()), (1, vec![90]));
+}

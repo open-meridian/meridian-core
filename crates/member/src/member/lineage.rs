@@ -132,7 +132,7 @@ impl Following {
     /// Whether `partition`, read to a change of a higher epoch, is under the
     /// token its row says, as far as the row can be read: where it is not, a
     /// look holds it from the row before anything more is applied.
-    // INTERIM(v33): a restore that mints the same epoch again is seen only at a reconcile, until `ReadChangesReply` says its generation
+    // INTERIM(v33): a restore that mints the same epoch again is seen only at a reconcile, or once the chain refuses a page after it, a read naming no mark answered from what the record lost until then; ended by `ReadChangesReply` saying its generation
     pub(super) async fn under_its_token(&self, partition: &str) -> bool {
         if !self.followed.says_tokens() {
             return true;
