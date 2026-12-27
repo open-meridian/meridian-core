@@ -663,8 +663,8 @@ spec:
             - postgres
             - -c
             - max_connections={{ include "meridian-runtime.databaseMaxConnections" . }}
-            # Its lock table sized for reads over a long history
-            # (databaseMaxLocks), not by Postgres's 64.
+            # Its lock table sized for reads over a long history, by the
+            # profile (databaseMaxLocks), not by Postgres's 64.
             - -c
             - max_locks_per_transaction={{ include "meridian-runtime.databaseMaxLocks" . }}
             {{- if $archive }}

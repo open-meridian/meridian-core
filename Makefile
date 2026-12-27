@@ -4702,8 +4702,8 @@ chart-check:
 		|| { echo "chart-check FAILED: the tolerant database is not given max_connections=107, the count of what the chart deploys" >&2; exit 1; }; \
 	echo "$$plain" | grep -A1 "name: MERIDIAN_PREFLIGHT_DATABASE_MAX_CONNECTIONS" | grep -q 'value: "107"' \
 		|| { echo "chart-check FAILED: the preflight does not judge the tolerant database's memory by its 107 connections" >&2; exit 1; }; \
-	echo "$$plain" | grep -A1 "name: MERIDIAN_PREFLIGHT_DATABASE_MAX_LOCKS" | grep -q 'value: "512"' \
-		|| { echo "chart-check FAILED: the preflight does not judge the tolerant database's memory by its 512 locks a transaction" >&2; exit 1; }; \
+	echo "$$plain" | grep -A1 "name: MERIDIAN_PREFLIGHT_DATABASE_MAX_LOCKS" | grep -q 'value: "256"' \
+		|| { echo "chart-check FAILED: the preflight does not judge the tolerant database's memory by its 256 locks a transaction" >&2; exit 1; }; \
 	$(HELM_TEMPLATE) check deploy/chart $$base --set lake.writerGroups=2 --set lake.databases=2 --show-only templates/preflight-job.yaml 2>/dev/null \
 		| grep -A1 "name: MERIDIAN_LAKE_DATABASES" | grep -q 'value: "2"' \
 		|| { echo "chart-check FAILED: the preflight is not told the lake is on 2 databases, so it cannot say the second's months were not counted" >&2; exit 1; }; \
@@ -4712,6 +4712,8 @@ chart-check:
 		|| { echo "chart-check FAILED: the ha database is not given max_connections: 303 under Patroni" >&2; exit 1; }; \
 	echo "$$patroni" | grep -q 'max_connections\\":303' \
 		|| { echo "chart-check FAILED: the ha database's members do not hold Patroni's max_connections to 303" >&2; exit 1; }; \
+	echo "$$patroni" | grep -A1 "name: MERIDIAN_PREFLIGHT_DATABASE_MAX_LOCKS" | grep -q 'value: "512"' \
+		|| { echo "chart-check FAILED: the preflight does not judge the ha database's memory by its 512 locks a transaction" >&2; exit 1; }; \
 	echo "$$patroni" | grep -A1 "name: MERIDIAN_PREFLIGHT_DATABASE_MEMORY" | grep -q 'value: "1792Mi"' \
 		|| { echo "chart-check FAILED: the preflight does not judge the ha database's memory against its 1792Mi" >&2; exit 1; }; \
 	echo "$$patroni" | grep -q "^ *memory: 1792Mi$$" \
@@ -4724,13 +4726,13 @@ chart-check:
 		|| { echo "chart-check FAILED: a max_connections below what the pods hold was refused without saying how many: $$said" >&2; exit 1; }; \
 	$(HELM_TEMPLATE) check deploy/chart $$base --set database.brought.maxConnections=300 2>/dev/null | grep -q -- "- max_connections=300$$" \
 		|| { echo "chart-check FAILED: database.brought.maxConnections=300 is not what the database is given" >&2; exit 1; }
-	@# Its max_locks_per_transaction: 512, given to the server alone and
-	@# under Patroni; raised by value, and one set below 512 refused, saying
-	@# what to do.
+	@# Its max_locks_per_transaction by the profile: 256 given to the server
+	@# alone, 512 to ha's under Patroni; raised by value, and one set below
+	@# its profile's refused, naming the profile and what to do.
 	@base="--set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check"; \
 	ha="--set resilience.profile=ha --set key.generate=false --set key.existingSecret=k"; \
-	$(HELM_TEMPLATE) check deploy/chart $$base 2>/dev/null | grep -q -- "- max_locks_per_transaction=512$$" \
-		|| { echo "chart-check FAILED: the tolerant database is not given max_locks_per_transaction=512" >&2; exit 1; }; \
+	$(HELM_TEMPLATE) check deploy/chart $$base 2>/dev/null | grep -q -- "- max_locks_per_transaction=256$$" \
+		|| { echo "chart-check FAILED: the tolerant database is not given max_locks_per_transaction=256" >&2; exit 1; }; \
 	patroni="$$($(HELM_TEMPLATE) check deploy/chart $$base $$ha 2>/dev/null)"; \
 	echo "$$patroni" | grep -q "^ *max_locks_per_transaction: 512$$" \
 		|| { echo "chart-check FAILED: the ha database is not given max_locks_per_transaction: 512 under Patroni" >&2; exit 1; }; \
@@ -4738,12 +4740,16 @@ chart-check:
 		|| { echo "chart-check FAILED: the ha database's members do not hold Patroni's max_locks_per_transaction to 512" >&2; exit 1; }; \
 	$(HELM_TEMPLATE) check deploy/chart $$base --set database.brought.maxLocksPerTransaction=1024 2>/dev/null | grep -q -- "- max_locks_per_transaction=1024$$" \
 		|| { echo "chart-check FAILED: database.brought.maxLocksPerTransaction=1024 is not what the database is given" >&2; exit 1; }; \
-	for low in 511 0 many; do \
-		said="$$($(HELM_TEMPLATE) check deploy/chart $$base --set database.brought.maxLocksPerTransaction=$$low 2>&1 >/dev/null)" \
-			&& { echo "chart-check FAILED: database.brought.maxLocksPerTransaction=$$low rendered, below 512" >&2; exit 1; }; \
-		echo "$$said" | grep -q "maxLocksPerTransaction is $$low" && echo "$$said" | grep -q "Leave it empty for 512, or set it to more" \
-			|| { echo "chart-check FAILED: maxLocksPerTransaction=$$low was refused without saying what to do: $$said" >&2; exit 1; }; \
-	done; true
+	refused() { \
+		profile=$$1; least=$$2; low=$$3; shift 3; \
+		said="$$($(HELM_TEMPLATE) check deploy/chart $$base "$$@" --set database.brought.maxLocksPerTransaction=$$low 2>&1 >/dev/null)" \
+			&& { echo "chart-check FAILED: database.brought.maxLocksPerTransaction=$$low rendered under $$profile, below its $$least" >&2; exit 1; }; \
+		echo "$$said" | grep -q "maxLocksPerTransaction is $$low, and $$least is the least under the $$profile profile" \
+			&& echo "$$said" | grep -q "Leave it empty for $$least, or set it to more" \
+			|| { echo "chart-check FAILED: maxLocksPerTransaction=$$low was refused under $$profile without saying what to do: $$said" >&2; exit 1; }; \
+	}; \
+	for low in 255 0 many; do refused tolerant 256 $$low; done; \
+	for low in 511 256; do refused ha 512 $$low $$ha; done
 	@# And the migration told it beside the connections, which it waits for
 	@# the restarted server by. Read in the chart's text: a render has no
 	@# database running, so it gives the migration neither.

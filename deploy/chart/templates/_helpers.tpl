@@ -1638,19 +1638,21 @@ found as connections refused while the new pods start. Takes the chart.
 {{- end -}}
 
 {{/*
-The brought database's max_locks_per_transaction: 512, since a read locks
-each month of history it covers, and at Postgres's own 64 one read of a long
-history filled the table every session shares and failed the others' writes.
-database.brought.maxLocksPerTransaction raises it; one below 512 is refused
-here. Takes the chart.
+The brought database's max_locks_per_transaction by the profile, 256
+tolerant and 512 ha, since a read locks each month of history it covers, and
+at Postgres's own 64 one read of a long history filled the table every
+session shares and failed the others' writes. Tolerant's is the smaller for
+its memory's sake; ha's holds longer histories read beside writes.
+database.brought.maxLocksPerTransaction raises it; one below the profile's
+is refused here. Takes the chart.
 */}}
 {{- define "meridian-runtime.databaseMaxLocks" -}}
-{{- $least := 512 -}}
+{{- $least := int (include "meridian-runtime.byProfile" (dict "top" . "value" nil "tolerant" 256 "ha" 512)) -}}
 {{- $set := index .Values.database.brought "maxLocksPerTransaction" -}}
 {{- if or (kindIs "invalid" $set) (eq (toString $set) "") -}}
 {{- $least -}}
 {{- else if lt (int $set) $least -}}
-{{- fail (printf "database.brought.maxLocksPerTransaction is %v, and %d is the least: with fewer, one read of a long history can fill the database's lock table and fail other sessions' writes. Leave it empty for %d, or set it to more." $set $least $least) -}}
+{{- fail (printf "database.brought.maxLocksPerTransaction is %v, and %d is the least under the %s profile: with fewer, one read of a long history can fill the database's lock table and fail other sessions' writes. Leave it empty for %d, or set it to more." $set $least (include "meridian-runtime.profile" .) $least) -}}
 {{- else -}}
 {{- int $set -}}
 {{- end -}}

@@ -135,11 +135,12 @@ database:
     # room, 1792Mi at 303, or the limit above where that is more.
     # maxConnections:
     # Its max_locks_per_transaction, which sizes the lock table every session
-    # shares: 512. A read locks each month of history it covers. Raise it
-    # where such reads are refused because the lock table is full; below 512
-    # is refused. The preflight counts it: 416 bytes for each lock, for each
-    # connection and 22 processes of the server's own, 27 MiB tolerant and 67
-    # ha. Changing it restarts the database once.
+    # shares: 256 tolerant, 512 ha. A read locks each month of history it
+    # covers. Raise it where such reads are refused, or told to ask again,
+    # because the lock table is full; below the profile's is refused. The
+    # preflight counts it: 416 bytes for each lock, for each connection and
+    # 22 processes of the server's own, 14 MiB tolerant and 67 ha. Changing
+    # it restarts the database once.
     # maxLocksPerTransaction:
     # The image the members run under Patroni: postgres:16-alpine's server
     # with Patroni and pgBackRest (deploy/database). Once a database has run
