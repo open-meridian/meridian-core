@@ -6,9 +6,10 @@
 
 use meridian_bus::LoginAnswer;
 
+use super::super::asked::{verdict, NotTaking, NOT_READY_LOGIN_REFUSED, NOT_READY_NO_CONNECTION};
 use super::super::refused::REFUSED_AT_THE_LOGIN;
 use super::super::SERVING_ON;
-use super::refused::{a_writer_watched, holder, Broker, SECOND};
+use super::refused::{a_broker, a_standby_looking, a_writer_watched, holder, Broker, SECOND};
 use super::*;
 
 /// The member's connection is lost and a server refuses its login since;
@@ -134,4 +135,52 @@ async fn a_writer_told_to_stop_is_not_stepped_down_by_a_refused_login() {
         assert!(downs.lock().unwrap().is_empty(), "{named}");
         assert_eq!(holder(&api), Some("bor-a_1".into()), "{named}");
     }
+}
+
+/// A standby whose login is refused says so, at warn, once of each loss,
+/// by the loop that says its verdict; the word is gone with a connection
+/// made. It takes no free Lease throughout, as with no connection at all.
+#[tokio::test(start_paused = true)]
+async fn a_standby_whose_login_is_refused_says_so_once_and_takes_nothing() {
+    let logged = Warned::default();
+    let _logging = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer({
+                let logged = logged.clone();
+                move || logged.clone()
+            })
+            .finish(),
+    );
+    let (broker, bus) = a_broker("login-standby");
+    let seen = Arc::new(Asked::asking(&bus, "book"));
+    let api = Unreliable::default();
+    let _looking = a_standby_looking(&api, "bor-b_1", &seen);
+    tokio::spawn(verdict(Arc::clone(&bus), "book", Arc::clone(&seen)));
+    for losses in 1..=2 {
+        broker.lost.store(true, Ordering::SeqCst);
+        tokio::time::sleep(33 * SECOND / 10).await;
+        assert_eq!(logged.count(NOT_READY_NO_CONNECTION), losses);
+        assert_eq!(logged.count(NOT_READY_LOGIN_REFUSED), losses - 1);
+        refused_at_the_login(&broker, LoginAnswer::Refused);
+        // Between two of its asks, a second apart: as the bus says it.
+        tokio::time::sleep(3 * SECOND / 10).await;
+        assert_eq!(logged.count(NOT_READY_LOGIN_REFUSED), losses);
+        tokio::time::sleep(94 * SECOND / 10).await;
+        assert_eq!(seen.not_taking(), Some(NotTaking::NoConnection));
+        assert!(!seen.is_ready());
+        assert_eq!(logged.count(NOT_READY_LOGIN_REFUSED), losses, "said once");
+        assert_eq!(logged.count(NOT_READY_NO_CONNECTION), losses);
+        assert_eq!(holder(&api), None, "the free Lease is not taken");
+        // At a server that takes the login, and refuses its asks.
+        broker.made_again(0, true);
+        tokio::time::sleep(3 * SECOND).await;
+        assert_eq!(logged.count(NOT_READY_LOGIN_REFUSED), losses);
+    }
+    let said = String::from_utf8_lossy(&logged.0.lock().unwrap()).into_owned();
+    assert!(said
+        .lines()
+        .filter(|line| line.contains(NOT_READY_LOGIN_REFUSED))
+        .all(|line| line.contains(" WARN ")));
 }
