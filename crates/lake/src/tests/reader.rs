@@ -767,6 +767,7 @@ async fn a_row_a_querys_mark_counts_is_in_its_answer() {
     let late = Observation::Price(Box::new(day("d6", "2026-10-06")));
     as_its_heads_are_asked(&h, DAILY, late);
     let request = meridian_domain::v1::QueryLakeRequest {
+        instance_id: "reporting-1".into(),
         kind: "prices".into(),
         subjects: vec![SubjectRef {
             entity_id: BTC.into(),

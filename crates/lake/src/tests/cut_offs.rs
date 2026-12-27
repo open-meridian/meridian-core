@@ -156,6 +156,7 @@ async fn a_readers_later_page_says_no_assessment_made_since_its_first() {
 fn queried(h: &Harness, as_of_ns: i64) -> (usize, bool, u64) {
     crate::reader::begin();
     let request = meridian_domain::v1::QueryLakeRequest {
+        instance_id: "reporting-1".into(),
         kind: "prices".into(),
         subjects: vec![SubjectRef {
             entity_id: BTC.into(),

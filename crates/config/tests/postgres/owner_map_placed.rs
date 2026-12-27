@@ -150,7 +150,7 @@ fn who_read_the_map_reads_the_seats_too_and_nobody_else() {
     let mut record = client(&url);
     let tag = unique();
     let (schema, reads, other) = (
-        format!("before_50_{tag}"),
+        format!("before_51_{tag}"),
         format!("map_reads_{tag}"),
         format!("map_other_{tag}"),
     );
@@ -163,7 +163,7 @@ fn who_read_the_map_reads_the_seats_too_and_nobody_else() {
     let versions = meridian_changes::scratch::OWNERSHIP_RECORD;
     let at = versions
         .iter()
-        .position(|(version, _)| *version == 50)
+        .position(|(version, _)| *version == 51)
         .expect("the migration");
     for (version, sql) in &versions[..at] {
         record
@@ -201,4 +201,46 @@ fn who_read_the_map_reads_the_seats_too_and_nobody_else() {
         .unwrap();
     let both = ["ownership_map_items", "ownership_map_seats"].map(|f| (reads.clone(), f.into()));
     assert_eq!(may, both);
+}
+
+/// The account's switch of migration 0048, which names the newest change
+/// its move read, beside the map: once made, the account is answered its
+/// new partition's entry, and the map's position stays, since no listing
+/// shows an account. One refused, the account changed since, leaves the
+/// answer.
+#[test]
+fn an_account_switched_by_its_newest_change_is_answered_where_it_went() {
+    use meridian_changes::account;
+    let (url, store, mut record) = mapped("map_account_switched");
+    let holder = mover(&mut record, "bor-0", (None, 4));
+    account::place(&mut record, "ACC-1", "P0").unwrap();
+    let position = read(&mut record, None, &all()).unwrap().position;
+    let open = crate::assignment::opener(&url);
+    let newest = || account::last_change(&mut client(&url), "ACC-1").unwrap();
+    let switch = |from: &str, to: &str, read: Option<i64>| {
+        account::move_to(&Default::default(), &open, "ACC-1", from, to, &holder, read)
+    };
+    let held = || {
+        let request = ReadOwnerMapRequest {
+            store: "bor".into(),
+            account_id: "ACC-1".into(),
+            ..Default::default()
+        };
+        let entries = asks(&store, request).unwrap();
+        assert_eq!(entries.len(), 1);
+        (entries[0].item.clone(), entries[0].owner_segment.clone())
+    };
+    let entry = |item: &str, owner: &str| (item.to_string(), owner.to_string());
+    assert_eq!(held(), entry("P0", "g0"));
+    let placed = newest();
+    assert_eq!(switch("P0", "P1", placed).unwrap(), "P1");
+    assert_eq!(held(), entry("P1", "g0"));
+    assert!(
+        switch("P1", "P2", placed).is_err(),
+        "changed since it was read"
+    );
+    assert_eq!(held(), entry("P1", "g0"));
+    assert_eq!(switch("P1", "P2", newest()).unwrap(), "P2");
+    assert_eq!(held(), entry("P2", "g1"));
+    assert_eq!(read(&mut record, None, &all()).unwrap().position, position);
 }
