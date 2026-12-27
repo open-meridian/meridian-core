@@ -453,3 +453,64 @@ async fn a_writer_that_answers_no_read_is_asked_once_a_tick_for_a_partition() {
         .await;
     }
 }
+
+/// P0 refused under a token that stands, as a change corrupt is, and two
+/// partitions whose rows are ahead while the writer answers no read of
+/// theirs. The refused one is read once a tick and warned of once; the look
+/// it asks for is no reason to read every partition behind, 5 s each, the
+/// tail held meanwhile.
+#[test]
+fn a_refused_page_brings_no_read_of_another_partition() {
+    let warned = Warned::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .with_writer({
+            let warned = warned.clone();
+            move || warned.clone()
+        });
+    let dispatch = tracing::Dispatch::new(subscriber.finish());
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .on_thread_start(move || std::mem::forget(tracing::dispatcher::set_default(&dispatch)))
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let record = Record::of(&[("P0", 89), ("P1", 90), ("P2", 90), ("P3", 90)]);
+        let beside = ["P1", "P2", "P3"].map(|partition| (partition, at(1, 2, 90)));
+        let reader = Reader::beside(&record, Some((1, 2)), at(1, 2, 89), &beside, |_| {}).await;
+        for (partition, sequence) in [("P0", 90), ("P3", 91)] {
+            record.head(partition, sequence);
+            let page = [record.change(partition, sequence)];
+            meridian_changes::publish(&reader.bus, "book", sequence - 1, &page);
+        }
+        reader.stands_at(at(1, 2, 90)).await;
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+
+        record.shape(|shape| shape.hang = ["P1", "P2"].map(String::from).into());
+        record.head("P1", 91);
+        record.head("P2", 91);
+        // Every partition's chain is another from here on: P3's as it was.
+        let next = record.change("P3", 92);
+        record.lose("P0", 86, 2);
+        record.head("P0", 91);
+        let before = reader.read().len();
+        let page: Vec<Change> = (86..=91).map(|at| written(&record, at, 2)).collect();
+        meridian_changes::publish(&reader.bus, "book", 85, &page);
+        tokio::time::sleep(Duration::from_millis(2_500)).await;
+
+        record.head("P3", 92);
+        meridian_changes::publish(&reader.bus, "book", 91, &[next]);
+        let began = Instant::now();
+        while reader.stands_in("P3") != at(1, 2, 92) {
+            assert!(began.elapsed() < Duration::from_secs(5), "the tail held");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(2_000)).await;
+        let read = reader.read().split_off(before);
+        assert!(read.iter().all(|(of, _)| of == "P0"), "{read:?}");
+        assert!((3..=7).contains(&read.len()), "once a tick: {read:?}");
+        assert_eq!(warned.count("could not be read"), 1);
+        assert!(said().lag_ms() > 0, "behind while it is refused");
+    });
+}

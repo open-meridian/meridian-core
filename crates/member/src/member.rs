@@ -51,7 +51,7 @@ mod standing;
 
 pub use followed::{starts_as_reader, Followed};
 pub use lineage::DROPPED;
-use lineage::{applied_of, holds, Applied, Lineage, Tail, DIVERGED, LINEAGE, REFUSED};
+use lineage::{applied_of, holds, Applied, Lineage, Looked, Tail, DIVERGED, LINEAGE, REFUSED};
 use standing::StandingBy;
 
 /// The exit a member steps down with: its pod's restart brings it back as
@@ -2445,11 +2445,10 @@ async fn follow(
                            let mut behind = Behind {
         at: &mut at, applied: &mut applied, chains: &mut chains, gaps: &mut gaps, unchecked: &mut unchecked, unchecked_since: &mut unchecked_since, tail: &mut tail };
                            let rows = minding(since, bound, following.look(&bus, domain, &mut behind)).await;
-                           looked = rows.as_ref().is_some_and(|(rows, _)| rows.contains_key(&partition));
-                           // Other partitions' rows unread, or their pages gone
-                           // with a tail subscribed to again: the next tick
-                           // reconciles.
-                           let whole = matches!(rows, Some((_, true)));
+                           looked = rows.as_ref().is_some_and(|rows| rows.heads.contains_key(&partition));
+                           // Other partitions' rows unread, or their pages gone with a
+                           // tail subscribed to again: the next tick reconciles.
+                           let whole = rows.is_some_and(|rows| rows.whole);
                            to_look |= !looked || !whole || tail.generation != under;
                        }
                        // The rows are read after the page was heard: what the record
@@ -2577,27 +2576,28 @@ async fn follow(
                                // database timeline (contract v30, stage C): every
                                // partition held is read back before it is followed
                                // further.
-                               // Where the store's heads say tokens, its rows are
-                               // read first, at any other epoch and before a
-                               // read-back: they decide, and the epoch alone marks
-                               // nothing.
+                               // Where the store's heads say tokens, its rows are read
+                               // first, at any other epoch and before a read-back: they
+                               // decide, and the epoch alone marks nothing.
                                let rose = control_epoch.is_some_and(|seen| epoch > seen);
                                let tokens = following.as_ref().filter(|f| f.followed.says_tokens());
                                to_look |= control_epoch.is_some_and(|seen| epoch != seen);
                                to_look |= !unchecked.is_empty();
-                               // A page the chain refused may be of a record restored
-                               // under the epoch it had, which no answer says.
-                               to_look |= gaps.values().any(|gap| gap.warned == Some(true));
+                               // A page the chain refused may be of a record restored under the
+                               // epoch it had, unsaid: where each token stands, no more is owed.
+                               let refused = gaps.values().any(|gap| gap.warned == Some(true));
                                let mut rows = None;
-                               if let Some(following) = tokens.filter(|_| to_look && !held_on_purpose()) {
-                                   let since = behind_since(&gaps, &at, [unanswered_since, unchecked_since]);
+                               if let Some(following) = tokens.filter(|_| (to_look || refused) && !held_on_purpose()) {
+                                   let (under, since) = (tail.generation, behind_since(&gaps, &at, [unanswered_since, unchecked_since]));
                                    let mut behind = Behind {
         at: &mut at, applied: &mut applied, chains: &mut chains, gaps: &mut gaps, unchecked: &mut unchecked, unchecked_since: &mut unchecked_since, tail: &mut tail };
                                    rows = minding(since, bound, following.look(&bus, domain, &mut behind)).await;
-                                   to_look = !matches!(rows, Some((_, true)));
+                                   to_look |= tail.generation != under || rows.as_ref().is_some_and(|rows| rows.moved);
+                                   rows = rows.filter(|_| to_look);
+                                   to_look &= rows.as_ref().is_none_or(|rows| !rows.whole);
                                }
                                if rose {
-                                   let read = |p: &String| rows.as_ref().is_some_and(|(rows, _)| rows.contains_key(p));
+                                   let read = |p: &String| rows.as_ref().is_some_and(|rows| rows.heads.contains_key(p));
                                    unchecked.extend(at.keys().filter(|p| !read(p)).cloned());
                                }
                                control_epoch = Some(epoch);
@@ -2607,7 +2607,7 @@ async fn follow(
                                // committed before this follower first asked it: a
                                // reader reconciles once they are read back.
                                let read_back = !unchecked.is_empty();
-                               rows = rows.filter(|(_, whole)| *whole && !read_back);
+                               rows = rows.filter(|rows| rows.whole && !read_back);
                                if read_back {
                                    unchecked_since.get_or_insert_with(Instant::now);
                                    let since = behind_since(&gaps, &at, [unanswered_since, unchecked_since]);
@@ -3129,14 +3129,14 @@ async fn reconcile(
     domain: &'static str,
     following: &Following,
     behind_from: Instant,
-    rows: Option<(HashMap<String, u64>, bool)>,
+    rows: Option<Looked>,
     behind: &mut Behind<'_>,
 ) -> bool {
     let rows = match rows {
         None => following.look(bus, domain, behind).await,
         rows => rows,
     };
-    let Some((heads, whole)) = rows else {
+    let Some(Looked { heads, whole, .. }) = rows else {
         return false;
     };
     let Behind {

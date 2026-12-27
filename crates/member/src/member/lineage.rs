@@ -40,6 +40,16 @@ impl Tail {
     }
 }
 
+/// The primary's rows as a look read them.
+pub(super) struct Looked {
+    /// Each partition's head.
+    pub(super) heads: HashMap<String, u64>,
+    /// Whether they are of every partition begun.
+    pub(super) whole: bool,
+    /// Whether one said another token, its partition held from it.
+    pub(super) moved: bool,
+}
+
 impl Following {
     /// Whether its partitions' rows are asked before `page_epoch`'s page of
     /// `partition` is handled: in a store whose heads say tokens, of one
@@ -83,7 +93,7 @@ impl Following {
         bus: &Bus,
         domain: &'static str,
         behind: &mut Behind<'_>,
-    ) -> Option<(HashMap<String, u64>, bool)> {
+    ) -> Option<Looked> {
         let (mut rows, mut whole) = self
             .heads(domain, behind.at, behind.gaps, behind.unchecked)
             .await?;
@@ -102,14 +112,20 @@ impl Following {
                 .heads(domain, behind.at, behind.gaps, behind.unchecked)
                 .await?;
         }
+        let mut moved = false;
         for (partition, row) in &rows {
             let said = self.followed.stands(partition).unwrap_or_default();
             if row.epoch != 0 && (row.generation, row.epoch) != (said.generation, said.epoch) {
                 self.hold_from(domain, partition, *row, behind);
+                moved = true;
             }
         }
-        let rows = rows.into_iter().map(|(p, row)| (p, row.sequence));
-        Some((rows.collect(), whole))
+        let heads = rows.into_iter().map(|(p, row)| (p, row.sequence));
+        Some(Looked {
+            heads: heads.collect(),
+            whole,
+            moved,
+        })
     }
 
     /// `partition` held from `row`, its head as read: nothing of it kept.
