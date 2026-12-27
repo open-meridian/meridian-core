@@ -486,6 +486,7 @@ impl Reads {
     }
 
     /// This process committed `partition` of `domain` to `sequence`.
+    // INTERIM(v33): a commit is told with its epoch and no generation, so it is kept by its sequence alone, and a member that committed past a mark of a later token, in a tail since lost, answers the read naming it with no look at the record, until it forgets what it committed as it finds its database's new timeline; until a commit is told under its whole token
     pub fn committed(&self, domain: &str, partition: &str, sequence: u64) {
         let mut committed = self.committed.lock().expect("committed poisoned");
         raise(

@@ -96,6 +96,7 @@ pub fn attributes_cursor(record: &AccountAttributes) -> String {
 
 /// Whether a record's last change is above the watermark a read is since: a
 /// partition the watermark does not name is read from its start.
+// INTERIM(v33): a `since` is compared by its sequences alone, so after a failover or a restore that lost a tail, one taken before it leaves out the records written at the sequences taken again, and nothing says so; until a caller sends its token and an older one reads the partition from its start
 pub fn above(last_change: Option<&JournalRef>, since: &Mark) -> bool {
     let Some(change) = last_change else {
         return false;
@@ -105,6 +106,7 @@ pub fn above(last_change: Option<&JournalRef>, since: &Mark) -> bool {
 
 /// A page of records already in key order and within the read: the first
 /// `limit`, and the cursor of the last when more follow.
+// INTERIM(v33): a cursor carries a record's key and no head, so a page made after a restore, or after a takeover that lost records, is answered from the record as it then is and may repeat a row or leave one out; the token in its watermark, another than the first page's, is all that says so; until a cursor carries the token it was read under
 pub fn paged<T>(
     records: Vec<T>,
     limit: usize,
@@ -129,6 +131,7 @@ pub fn paged<T>(
 /// What a replayed read answers as of: `at` where it names one, its sequences
 /// alone, since the token it names is the asker's word and not this record's;
 /// else the heads, read before what is replayed.
+// INTERIM(v33): analytics names an `at` by its sequences and no token, so after a restore, or a takeover that lost a tail, a past book asked for at one is answered from the records written at the sequences taken again, as if it were the book of then; until it names the token and an older one is refused
 fn as_of(store: &dyn Store, at: Option<&Mark>) -> Result<Mark> {
     let heads = store.heads()?;
     let Some(at) = at else { return Ok(heads) };
