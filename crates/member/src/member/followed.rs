@@ -401,12 +401,18 @@ impl Following {
                     || at.contains_key(partition)
                     || self.followed.holds(partition)
             };
-            if !waiting.contains(partition) && !left.leave(partition, silent, begun) {
-                if whole {
-                    tracing::warn!(domain, partition, database = silent.database, failed = %silent.why, "a database did not answer to reconcile with");
-                }
-                whole = false;
+            if waiting.contains(partition) {
+                continue;
             }
+            if left.leave(partition, silent, begun) {
+                // Read before it was placed, it may be held empty here.
+                self.apply.reset(partition);
+                continue;
+            }
+            if whole {
+                tracing::warn!(domain, partition, database = silent.database, failed = %silent.why, "a database did not answer to reconcile with");
+            }
+            whole = false;
         }
         Some((heads, whole && taken))
     }
