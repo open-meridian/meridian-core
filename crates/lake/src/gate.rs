@@ -467,7 +467,7 @@ impl Gate {
                 let spent = end.left().is_zero();
                 let last = asks == Asks::Upkeep && end.left() <= LOOKS_EVERY;
                 let hold = match held() {
-                    Err(_) if spent || last => {
+                    Err(_) if spent => {
                         return Err(match others {
                             Some(others) => NoRoom::Server(others, budget),
                             None => NoRoom::Share(self.counts().in_flight, share),
@@ -1186,6 +1186,21 @@ mod tests {
             assert!(looks > 3, "{asks:?}: {looks} looks");
             assert_eq!(gate.in_flight(), (0, 0));
         }
+    }
+
+    /// The look of its wait's last interval that fails is that failure, not
+    /// a table the others fill.
+    #[test]
+    fn upkeep_whose_last_look_fails_says_the_failure() {
+        let (gate, _) = beside(0);
+        let end = Deadline::after(4 * LOOKS_EVERY);
+        let refused = gate.enter(Asks::Upkeep, 200, end, || match end.left() {
+            left if left <= LOOKS_EVERY => Err("the database is silent"),
+            _ => Ok(301),
+        });
+        let silent = NoRoom::Unasked("the database is silent");
+        assert_eq!(refused.unwrap_err(), silent);
+        assert_eq!(gate.in_flight(), (0, 0));
     }
 
     #[test]
