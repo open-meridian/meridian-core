@@ -588,6 +588,7 @@ impl Mover {
             // Its head let go at the close as the copy's last commit left
             // it, or its accounts are not known to be there (4.2 step 3):
             // an earlier copy's, let go since, keeps its close.
+            // INTERIM(v33): the finish of a stopped move chains the target from 0 while neither side is served; ended when the chain is taken on from what the target already held and verified, as the switch does
             to.heads_held()?
                 .get(partition)
                 .filter(|held| held.let_go && held.whole && held.sequence == closing)

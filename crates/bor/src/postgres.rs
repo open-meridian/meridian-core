@@ -6931,6 +6931,7 @@ impl PostgresStore {
                 tip.held
             )));
         }
+        // INTERIM(v33): after an undone move, writes to the partition are refused, retryably, for as long as its whole chain takes here; ended by a ruling on whether a reopen after a compare that differed still takes the chain, the scrub records and holds nothing
         match self.chain_of(partition, 0, &[], tip.head)? {
             Ok(digest) if digest == tip.head_digest => {}
             Ok(_) => {
