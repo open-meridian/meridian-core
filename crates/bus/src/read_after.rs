@@ -71,6 +71,13 @@ impl Head {
     /// another database let go: by the token and then the sequence. Where one
     /// says no token, as a head that only points to another database, the
     /// higher sequence, and the one that says a token of two equal.
+    ///
+    /// Of two heads, and no more. Folded over three with one that says no
+    /// token among them, the answer depends on their order: (1,5,100),
+    /// (1,6,85) and (0,0,90) give (0,0,90), or (1,5,100) with the last two
+    /// merged first. A partition has three in a store of three databases or
+    /// more, where it moved twice, and it takes a tail lost by its owner too.
+    /// Merging those right takes every head at once.
     pub fn later(self, other: Head) -> Head {
         match other.reached(&self) && (!self.reached(&other) || other.epoch != 0) {
             true => other,
