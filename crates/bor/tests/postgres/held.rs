@@ -437,6 +437,56 @@ async fn a_read_after_an_entry_the_held_book_has_not_taken_is_the_stores() {
     blocking(move || drop((bus, store, writer, beside, first, url)));
 }
 
+/// A book read for a mark is held at that mark's token, and is behind one
+/// of a later token whatever its sequence: the record lost a tail and took
+/// those sequences again. Before, 1,000 passed the later owner's 3. Another
+/// member's entry stands for the later owner's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_book_is_behind_a_mark_of_a_later_token_at_a_lower_sequence() {
+    let (url, first) = blocking(isolated);
+    let broker = broker();
+    let (bus, store, writer) = blocking(|| held_member(&url, None, &broker));
+    let beside = blocking(|| held_member(&url, None, &self::broker()));
+    let account = unique("ACC-HELD-TOKEN");
+    open(&bus, &account, "INS-AAPL").await;
+    write_once(&bus, &account, 1).await.unwrap();
+    let partition = blocking(|| store.partition_now(&account)).unwrap().unwrap();
+    // Read while the record's head row says the same mark, and only then.
+    let read = |epoch: u64, sequence: i64| {
+        let row = "UPDATE book_partition_head SET generation = $1, epoch = $2, sequence = $3 \
+                   WHERE partition = $4";
+        let put = |(generation, epoch, sequence): (i32, i64, i64)| {
+            let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+            let is =
+                "SELECT generation, epoch, sequence FROM book_partition_head WHERE partition = $1";
+            let was = admin.query_one(is, &[&partition]).unwrap();
+            (admin.execute(row, &[&generation, &epoch, &sequence, &partition])).unwrap();
+            (was.get(0), was.get(1), was.get(2))
+        };
+        let was = blocking(|| put((1, epoch as i64, sequence)));
+        let mark = meridian_pb::v1::PartitionSequence {
+            partition: partition.clone(),
+            generation: 1,
+            epoch,
+            sequence: sequence as u64,
+        };
+        let read = read_marked(&bus, &writer, &account, Some(mark));
+        blocking(|| put(was));
+        read
+    };
+    let (held, _) = in_store(&url, &store, &account, &partition);
+    assert_eq!(read(5, 1_000), held);
+    write_once(&beside.0, &account, 2).await.unwrap();
+    assert_eq!(read(5, 1_000), held, "the book held has reached it");
+    let (all, at) = in_store(&url, &store, &account, &partition);
+    assert_eq!((all.len(), read(6, at)), (held.len() + 1, all.clone()));
+
+    // Held at the later token now, past every mark of the one before.
+    write_once(&beside.0, &account, 3).await.unwrap();
+    assert_eq!((read(6, at), read(5, 1_000)), (all.clone(), all));
+    blocking(move || drop((bus, store, writer, beside, first, url)));
+}
+
 /// An act answered by a failure may have landed: the book held is dropped,
 /// and the next read is the store's. Before, it went on answering without
 /// the entry. Another member's entry stands for the one that landed.
@@ -476,13 +526,22 @@ fn read_after(
     account: &str,
     after: Option<(&str, i64)>,
 ) -> Vec<String> {
-    use meridian_pb::v1::{PartitionSequence, Watermark};
+    use meridian_pb::v1::PartitionSequence;
     let named = after.map(|(partition, sequence)| PartitionSequence {
         partition: partition.to_string(),
         sequence: sequence as u64,
         ..Default::default()
     });
-    let asked = Watermark {
+    read_marked(bus, writer, account, named)
+}
+
+fn read_marked(
+    bus: &Bus,
+    writer: &Writer,
+    account: &str,
+    named: Option<meridian_pb::v1::PartitionSequence>,
+) -> Vec<String> {
+    let asked = meridian_pb::v1::Watermark {
         partitions: named.into_iter().collect(),
     };
     let topic = meridian_bor::service::LIST_LIFECYCLE_EVENTS;
