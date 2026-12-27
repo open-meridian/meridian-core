@@ -5,6 +5,7 @@ use meridian_changes::{Change, ChangeLog, Page, ReadChangesReply, ReadError};
 use super::*;
 
 mod followed;
+mod lineage;
 mod standing;
 
 /// A writer's log of one partition, `P0`, whose head the test moves.
@@ -267,7 +268,7 @@ async fn a_reader_holds_what_the_primary_holds_as_soon_as_its_writer_answers() {
     });
     let member = Member::reader_of("bor", "book", Duration::from_secs(5));
     // Started knowing nothing of P0.
-    let followed = crate::member::Followed::from_heads([]);
+    let followed = crate::member::Followed::from_heads::<u64>([]);
     member
         .read(&bus, followed.clone(), applied.clone(), Arc::new(heads))
         .unwrap();
@@ -305,7 +306,7 @@ async fn an_instrument_reader_started_before_its_writer_served_catches_up() {
     let primary = LogHeads::listing(log.clone(), &["P0", meridian_changes::CONTROL]);
     let member = Member::reader_of("instrument", "reference", Duration::from_secs(5));
     // Started knowing nothing, as the instrument reader starts.
-    let followed = crate::member::Followed::from_heads([]);
+    let followed = crate::member::Followed::from_heads::<u64>([]);
     member
         .read(&bus, followed.clone(), applied.clone(), Arc::new(primary))
         .unwrap();

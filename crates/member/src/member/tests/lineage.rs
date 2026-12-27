@@ -1,0 +1,239 @@
+//! A reader of a store whose heads say their owner's token (M2 section 5),
+//! through a restore, a raise, and a deposed writer.
+
+use meridian_bus::read_after::{Head, Position};
+
+use super::*;
+
+fn at(generation: u32, epoch: u64, sequence: u64) -> Head {
+    Head {
+        generation,
+        epoch,
+        sequence,
+    }
+}
+
+/// The primary's rows of P0: its record's head under `token`, or, with none,
+/// as a store whose heads say none.
+struct Rows {
+    record: Arc<Record>,
+    token: Mutex<Option<(u32, u64)>>,
+    asked: AtomicU64,
+    refused: AtomicBool,
+    /// Done once, as the rows are read and before the reader has them.
+    then: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl Position for Rows {
+    fn heads(&self, partitions: &[String]) -> Result<HashMap<String, u64>, String> {
+        let heads = self.heads_under_tokens(partitions)?;
+        Ok(heads.into_iter().map(|(p, at)| (p, at.sequence)).collect())
+    }
+
+    fn heads_under_tokens(&self, _: &[String]) -> Result<HashMap<String, Head>, String> {
+        if self.refused.load(Ordering::SeqCst) {
+            return Err("the database does not answer".into());
+        }
+        let (generation, epoch) = self.token.lock().unwrap().unwrap_or_default();
+        let head = self.record.shape.lock().unwrap().heads["P0"];
+        Ok([("P0".to_string(), at(generation, epoch, head))].into())
+    }
+
+    fn all_heads(&self) -> Option<Result<HashMap<String, u64>, String>> {
+        Some(self.heads(&[]))
+    }
+
+    fn all_heads_under_tokens(&self) -> Option<Result<HashMap<String, Head>, String>> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        let rows = self.heads_under_tokens(&[]);
+        if let Some(then) = self.then.lock().unwrap().take() {
+            then();
+        }
+        Some(rows)
+    }
+}
+
+struct Reader {
+    bus: Arc<Bus>,
+    rows: Arc<Rows>,
+    followed: Arc<Followed>,
+    applied: Arc<Applied>,
+}
+
+impl Reader {
+    /// A reader that stands at `start`, its writer not asked yet; `then` is
+    /// done as it first reads the rows, given its bus.
+    async fn of(
+        record: &Arc<Record>,
+        token: Option<(u32, u64)>,
+        start: Head,
+        then: impl FnOnce(&Bus) + Send + 'static,
+    ) -> Self {
+        let bus = Arc::new(Bus::single(
+            "member-test-tokens",
+            Arc::new(meridian_bus::MemoryBackend::new()),
+            Arc::new(meridian_clock::SystemClock),
+        ));
+        let domain = record.domain();
+        let publishes = bus.clone();
+        let rows = Arc::new(Rows {
+            record: record.clone(),
+            token: Mutex::new(token),
+            asked: AtomicU64::new(0),
+            refused: AtomicBool::new(false),
+            then: Mutex::new(Some(Box::new(move || then(&publishes)))),
+        });
+        let applied = Arc::new(Applied::default());
+        let followed = Followed::from_heads([("P0".to_string(), start)]);
+        meridian_changes::serve(&bus, domain, record.clone());
+        Member::reader_of("bor", domain, Duration::from_secs(5))
+            .read(&bus, followed.clone(), applied.clone(), rows.clone())
+            .unwrap();
+        let reader = Self {
+            bus,
+            rows,
+            followed,
+            applied,
+        };
+        until("the rows read once", || reader.asked() > 0).await;
+        reader
+    }
+
+    fn asked(&self) -> u64 {
+        self.rows.asked.load(Ordering::SeqCst)
+    }
+
+    fn stands(&self) -> Head {
+        self.followed.heads_under_tokens(&["P0".into()]).unwrap()["P0"]
+    }
+
+    fn resets(&self) -> usize {
+        self.applied.resets.lock().unwrap().len()
+    }
+
+    async fn stands_at(&self, head: Head) {
+        until(&format!("P0 at {head}"), || self.stands() == head).await;
+    }
+}
+
+/// `sequence` of P0 as an owner at `epoch` wrote it.
+fn written(record: &Record, sequence: u64, epoch: u64) -> Change {
+    Change {
+        epoch,
+        ..record.change("P0", sequence)
+    }
+}
+
+/// CTO 1226v, break 1: a restore lost 91 to 100, and the new take minted the
+/// lost epoch again; the old pages were still in the reader's buffer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_buffered_before_a_restore_is_never_followed_under_its_generation() {
+    let record = Record::of(&[("P0", 90)]);
+    let old: Vec<Change> = (91..=100).map(|s| written(&record, s, 5)).collect();
+    let buffered = move |bus: &Bus| meridian_changes::publish(bus, "book", 90, &old);
+    let reader = Reader::of(&record, Some((2, 5)), at(1, 5, 90), buffered).await;
+    reader.stands_at(at(2, 5, 90)).await;
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert_eq!(reader.stands(), at(2, 5, 90));
+    assert_eq!(reader.resets(), 1);
+
+    // What the restored record takes next is heard on the new subscription.
+    record.head("P0", 91);
+    meridian_changes::publish(&reader.bus, "book", 90, &[written(&record, 91, 5)]);
+    reader.stands_at(at(2, 5, 91)).await;
+}
+
+/// The reader, behind the record's 100 under an older token, says it reached
+/// `session` only once it holds 100, from the row.
+async fn is_reached_only_from_the_row(token: (u32, u64), session: Head) {
+    let record = Record::of(&[("P0", 100)]);
+    let reader = Reader::of(&record, Some(token), at(1, 5, 85), |_| {}).await;
+    until("the session's place reached", || {
+        let stands = reader.stands();
+        assert!(!stands.reached(&session) || stands.sequence >= 100);
+        stands.reached(&session)
+    })
+    .await;
+    assert_eq!(reader.stands(), at(token.0, token.1, 100));
+    assert_eq!(
+        reader.resets(),
+        1,
+        "what it held under the old token is dropped"
+    );
+}
+
+/// CTO 1226v, break 2: a restore that lost nothing, the epoch minted again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_that_lost_nothing_is_said_only_with_all_the_record_holds() {
+    is_reached_only_from_the_row((2, 5), at(1, 5, 100)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_raise_that_lost_nothing_is_said_only_with_all_the_record_holds() {
+    is_reached_only_from_the_row((1, 6), at(1, 5, 100)).await;
+}
+
+/// A deposed writer publishes, after the look, a page the record lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deposed_writers_page_after_the_look_is_never_applied() {
+    let record = Record::of(&[("P0", 90)]);
+    let reader = Reader::of(&record, Some((1, 6)), at(1, 5, 90), |_| {}).await;
+    reader.stands_at(at(1, 6, 90)).await;
+    meridian_changes::publish(&reader.bus, "book", 90, &[written(&record, 91, 5)]);
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert_eq!(reader.stands(), at(1, 6, 90));
+
+    record.head("P0", 91);
+    meridian_changes::publish(&reader.bus, "book", 90, &[written(&record, 91, 6)]);
+    reader.stands_at(at(1, 6, 91)).await;
+}
+
+/// The writer and one deposed answer by turns: each change of the epoch has
+/// the rows read, and nothing is dropped.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_epoch_that_goes_up_and_down_resets_nothing_whose_token_stands() {
+    let record = Record::of(&[("P0", 90)]);
+    let reader = Reader::of(&record, Some((1, 6)), at(1, 6, 90), |_| {}).await;
+    for epoch in [5, 6, 5] {
+        let asked = reader.asked();
+        record.shape(|shape| shape.control_epoch = epoch);
+        until("the rows read again", || reader.asked() > asked).await;
+    }
+    assert_eq!((reader.stands(), reader.resets()), (at(1, 6, 90), 0));
+}
+
+/// The rows unread, it follows on as one whose store says no token does,
+/// under the token it said; and takes the row's once it is read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_that_cannot_be_read_leaves_the_old_token_until_it_is() {
+    let record = Record::of(&[("P0", 90)]);
+    let reader = Reader::of(&record, Some((1, 5)), at(1, 5, 90), |_| {}).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    reader.rows.refused.store(true, Ordering::SeqCst);
+    record.head("P0", 91);
+    meridian_changes::publish(&reader.bus, "book", 90, &[written(&record, 91, 6)]);
+    reader.stands_at(at(1, 5, 91)).await;
+    assert_eq!(reader.resets(), 0);
+
+    *reader.rows.token.lock().unwrap() = Some((1, 6));
+    reader.rows.refused.store(false, Ordering::SeqCst);
+    reader.stands_at(at(1, 6, 91)).await;
+    assert_eq!(reader.resets(), 1);
+}
+
+/// The lake's heads say no token: its rows are read as it reconciles, once at
+/// the start and once after the epoch rose, and nothing held is dropped.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reader_whose_stores_heads_say_no_token_reads_back_as_before() {
+    let record = Record::of(&[("P0", 90)]);
+    record.shape(|shape| shape.lake = true);
+    let reader = Reader::of(&record, None, 90.into(), |_| {}).await;
+    record.shape(|shape| shape.control_epoch = 1);
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert_eq!(reader.asked(), 1, "an epoch gone down asks nothing");
+    record.shape(|shape| shape.control_epoch = 3);
+    until("reconciled after the read-back", || reader.asked() == 2).await;
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert_eq!((reader.asked(), reader.stands()), (2, 90.into()));
+    assert_eq!(reader.resets(), 0);
+}

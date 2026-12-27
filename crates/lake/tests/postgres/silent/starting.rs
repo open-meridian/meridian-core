@@ -68,7 +68,7 @@ fn a_database_is_read_by_a_starting_reader_once_it_answers_verified_and_seeded()
     // A reader already running reads it as before (M2 2.5).
     let running = PostgresStore::heads_to_reconcile(&stores, &named).unwrap();
     assert!(running.silent.is_empty(), "{running:?}");
-    assert!(running.heads.contains_key(&near) && running.heads[&far] > 0);
+    assert!(running.heads.contains_key(&near) && running.heads[&far].sequence > 0);
     version(-1);
     let head = "UPDATE lake_change_head SET sequence = $1 WHERE partition = 'control'";
     for (d, at) in [(0, 7i64), (1, 9)] {
@@ -77,8 +77,8 @@ fn a_database_is_read_by_a_starting_reader_once_it_answers_verified_and_seeded()
     }
     let answered = read();
     assert!(answered.silent.is_empty(), "{answered:?}");
-    assert!(answered.heads[&near] > 0 && answered.heads[&far] > 0);
-    assert_eq!(answered.control, Some(7), "database 0's");
+    assert!(answered.heads[&near].sequence > 0 && answered.heads[&far].sequence > 0);
+    assert_eq!(answered.control, Some(7.into()), "database 0's");
     assert!(!answered.heads.contains_key("control"), "{answered:?}");
 }
 

@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+use meridian_bus::read_after::Head;
 use meridian_changes::answering::Sessions;
 use meridian_changes::not_begun::{self, Answered, NoneServes, Withheld};
 
@@ -44,14 +45,14 @@ impl PostgresStore {
     ) -> std::result::Result<Answered, NoneServes> {
         Self::heads_answering(databases, named, |store| {
             let heads = store.heads().map_err(|failed| failed.to_string())?;
-            Ok(heads.into_iter().map(|(p, at)| (p, at.sequence)).collect())
+            Ok(heads.into_iter().collect())
         })
     }
 
     fn heads_answering(
         databases: &[Arc<Self>],
         named: &BTreeMap<String, Option<u32>>,
-        ask: impl Fn(&Self) -> std::result::Result<HashMap<String, u64>, Withheld> + Sync,
+        ask: impl Fn(&Self) -> std::result::Result<HashMap<String, Head>, Withheld> + Sync,
     ) -> std::result::Result<Answered, NoneServes> {
         let answered = not_begun::heads_answering(named, databases.len() as u32, |d| {
             ask(&databases[d as usize])
@@ -73,12 +74,13 @@ impl PostgresStore {
     pub fn seeded(&self) -> Result<u64> {
         self.verify()?;
         let head = self.control_stamped()?;
-        head.ok_or_else(|| StoreError::Unavailable(UNSEEDED.into()))
+        let head = head.ok_or_else(|| StoreError::Unavailable(UNSEEDED.into()))?;
+        Ok(head.sequence)
     }
 
     /// Its heads, where it is [`Self::seeded`]. `control`'s among them, read
     /// first: a reader begun from it reads what was committed since.
-    fn heads_to_serve(&self) -> std::result::Result<HashMap<String, u64>, Withheld> {
+    fn heads_to_serve(&self) -> std::result::Result<HashMap<String, Head>, Withheld> {
         let silent = |failed: StoreError| Withheld::Silent(failed.to_string());
         let applied = self.applied().map_err(silent)?;
         // Newer, older or none: it answered, and waiting is not what it needs.
@@ -87,8 +89,7 @@ impl PostgresStore {
         let head = head.ok_or_else(|| Withheld::Refused(UNSEEDED.into()))?;
         let control = (meridian_changes::CONTROL.to_string(), head);
         let heads = self.heads().map_err(silent)?;
-        let heads = heads.into_iter().map(|(p, at)| (p, at.sequence));
-        Ok(heads.chain([control]).collect())
+        Ok(heads.into_iter().chain([control]).collect())
     }
 
     /// Whether the migrate has stamped the record's generation on this
@@ -103,15 +104,19 @@ impl PostgresStore {
     }
 
     /// `control`'s head here, or none until it is [`Self::stamped`].
-    fn control_stamped(&self) -> Result<Option<u64>> {
+    fn control_stamped(&self) -> Result<Option<Head>> {
         let mut conn = self.pool.get().map_err(unavailable)?;
         let head = conn
             .query_one(
-                "SELECT sequence, generation FROM book_partition_head WHERE partition = 'control'",
+                "SELECT sequence, generation, epoch FROM book_partition_head WHERE partition = 'control'",
                 &[],
             )
             .map_err(unavailable)?;
-        let stamped = head.get::<_, i32>(1) > 0;
-        Ok(stamped.then(|| head.get::<_, i64>(0).max(0) as u64))
+        let head = Head {
+            sequence: head.get::<_, i64>(0).max(0) as u64,
+            generation: head.get::<_, i32>(1).max(0) as u32,
+            epoch: head.get::<_, i64>(2).max(0) as u64,
+        };
+        Ok((head.generation > 0).then_some(head))
     }
 }

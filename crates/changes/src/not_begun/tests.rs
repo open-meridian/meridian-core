@@ -4,12 +4,15 @@ fn named(items: &[(&str, Option<u32>)]) -> BTreeMap<String, Option<u32>> {
     items.iter().map(|(i, d)| (i.to_string(), *d)).collect()
 }
 
-fn heads(items: &[(&str, u64)]) -> HashMap<String, u64> {
-    items.iter().map(|(i, h)| (i.to_string(), *h)).collect()
+fn heads(items: &[(&str, u64)]) -> HashMap<String, Head> {
+    let heads = items.iter().map(|(i, h)| (i.to_string(), (*h).into()));
+    heads.collect()
 }
 
 /// Asked, database 1 does not answer; 0 and 2 answer what `held` says.
-fn one_silent(held: [&[(&str, u64)]; 2]) -> impl Fn(u32) -> Result<HashMap<String, u64>, Withheld> {
+fn one_silent(
+    held: [&[(&str, u64)]; 2],
+) -> impl Fn(u32) -> Result<HashMap<String, Head>, Withheld> {
     let [zero, two] = held.map(heads);
     move |database| match database {
         0 => Ok(zero.clone()),
@@ -35,7 +38,7 @@ fn a_silent_databases_items_are_named_and_a_head_a_move_left_elsewhere_is_not_th
         heads(&[("A", 4), ("C", 5)]),
         "each answering database's, the furthest where a move left two"
     );
-    assert_eq!(answered.control, Some(9), "said apart from the rest");
+    assert_eq!(answered.control, Some(9.into()), "said apart from the rest");
     assert_eq!(silent(&answered), [("B", 1)]);
     assert_eq!(&*answered.silent["B"].why, "no route to it");
 }
@@ -63,7 +66,7 @@ fn control_waits_for_database_0_alone() {
 #[test]
 fn every_database_silent_is_the_first_ones_failure() {
     let ask = |database: u32| Err(format!("{database} is silent").into());
-    let failed = heads_answering(&named(&[("A", Some(1))]), 2, ask).unwrap_err();
+    let failed = heads_answering::<u64>(&named(&[("A", Some(1))]), 2, ask).unwrap_err();
     assert_eq!(failed.why, "0 is silent");
     assert_eq!(failed.unheard, Some([0, 1].into()));
 }
@@ -137,9 +140,9 @@ fn an_item_is_begun_at_the_head_read_with_the_furthest_page_let_go_before() {
     };
     let mut begun = Vec::new();
     assert_eq!(waiting.begin(&answered, |item| begun.push(item)), 1);
-    let at = |item: &str, head, heard| Begun {
+    let at = |item: &str, head: u64, heard| Begun {
         item: item.into(),
-        head,
+        head: head.into(),
         heard,
     };
     assert_eq!(
@@ -162,4 +165,19 @@ fn an_item_begun_is_not_left_again() {
     };
     assert!(!waiting.leave("A", &silent, || true));
     assert!(waiting.is_empty());
+}
+
+/// Two databases' heads of one item: the later token's, whatever its sequence.
+#[test]
+fn an_item_in_two_databases_is_at_the_head_of_the_later_token() {
+    let at = |generation, epoch, sequence| Head {
+        generation,
+        epoch,
+        sequence,
+    };
+    let answered = heads_answering(&named(&[("A", Some(1))]), 2, |database| {
+        let head = [at(1, 5, 100), at(2, 5, 90)][database as usize];
+        Ok([("A".to_string(), head)].into())
+    });
+    assert_eq!(answered.unwrap().heads["A"], at(2, 5, 90));
 }

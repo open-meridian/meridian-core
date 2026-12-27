@@ -67,6 +67,17 @@ impl Head {
         }
     }
 
+    /// The later of two heads of one partition, its owner's and the copy
+    /// another database let go: by the token and then the sequence. Where one
+    /// says no token, as a head that only points to another database, the
+    /// higher sequence, and the one that says a token of two equal.
+    pub fn later(self, other: Head) -> Head {
+        match other.reached(&self) && (!self.reached(&other) || other.epoch != 0) {
+            true => other,
+            false => self,
+        }
+    }
+
     /// Where a session that stood here stands once it has seen `seen`: at
     /// the later of the two. Which of them is later is not known where one
     /// says no token and the other's sequence is not past it: it stands at
@@ -135,6 +146,13 @@ pub trait Position: Send + Sync {
     fn all_heads(&self) -> Option<Result<HashMap<String, u64>, String>> {
         None
     }
+
+    /// The same, each under its owner's token where the store says it, read
+    /// with the head: what a reader takes its token from.
+    fn all_heads_under_tokens(&self) -> Option<Result<HashMap<String, Head>, String>> {
+        let heads = self.all_heads()?;
+        Some(heads.map(|all| all.into_iter().map(|(p, at)| (p, at.into())).collect()))
+    }
 }
 
 /// A position read whole -- every partition's head in one look, as a store's
@@ -185,8 +203,13 @@ where
     }
 
     fn all_heads(&self) -> Option<Result<HashMap<String, u64>, String>> {
-        let sequences = |(p, at): (String, H)| (p, at.into().sequence);
-        Some((self.all)().map(|all| all.into_iter().map(sequences).collect()))
+        let heads = self.all_heads_under_tokens()?;
+        Some(heads.map(|all| all.into_iter().map(|(p, at)| (p, at.sequence)).collect()))
+    }
+
+    fn all_heads_under_tokens(&self) -> Option<Result<HashMap<String, Head>, String>> {
+        let heads = (self.all)();
+        Some(heads.map(|all| all.into_iter().map(|(p, at)| (p, at.into())).collect()))
     }
 }
 

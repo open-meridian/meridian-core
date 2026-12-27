@@ -458,7 +458,6 @@ fn run() -> Result<(), String> {
                             .map_err(|failed| {
                                 format!("the book's heads could not be read: {failed}")
                             })?;
-                    let start = start.into_iter().map(|(p, at)| (p, at.sequence));
                     meridian_member::member::Followed::from_heads(start)
                 }
                 // Of the databases that answer; the rest is begun by the
@@ -477,12 +476,7 @@ fn run() -> Result<(), String> {
                 record.clone(),
                 replica,
                 books_bound,
-                Arc::new(move || {
-                    // Its sequences alone: under which token it applied them
-                    // is not kept yet, and is never guessed from the head.
-                    let applied = applied.heads().into_iter();
-                    applied.map(|(p, at)| (p, at.into())).collect()
-                }),
+                Arc::new(move || applied.standing().into_iter().collect()),
             ));
             meridian_bor::service::serve(bus.clone(), reading.clone(), clock());
             member.read(

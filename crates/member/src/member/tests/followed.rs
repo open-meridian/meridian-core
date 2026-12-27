@@ -447,7 +447,7 @@ async fn a_partition_placed_in_a_silent_database_since_is_left_to_begin_too() {
         .heads("book", &mut at, &mut gaps, &mut BTreeSet::new())
         .await
         .unwrap();
-    assert!(whole && heads == [("P0".to_string(), 2)].into());
+    assert!(whole && heads == [("P0".to_string(), 2.into())].into());
     assert!(left.refuses("P1").is_some());
 }
 
@@ -546,7 +546,7 @@ async fn a_reconcile_takes_no_position_a_start_would_not() {
         .await
         .unwrap();
     assert!(
-        whole && heads == [("P0".to_string(), 2)].into(),
+        whole && heads == [("P0".to_string(), 2.into())].into(),
         "{heads:?}"
     );
     assert!(left.is_empty());
@@ -555,7 +555,7 @@ async fn a_reconcile_takes_no_position_a_start_would_not() {
         .heads("book", &mut at, &mut gaps, &mut BTreeSet::new())
         .await
         .unwrap();
-    assert_eq!(heads.get("P1"), Some(&7));
+    assert_eq!(heads.get("P1"), Some(&7.into()));
 }
 
 /// The reconcile finds P1, placed since, and its database falls silent before
@@ -626,7 +626,7 @@ async fn an_item_found_in_a_database_that_falls_silent_is_not_taken_for_a_refuse
                 .await
                 .unwrap();
             assert_eq!(all, whole, "{said}");
-            assert_eq!(heads, [("P0".to_string(), 2)].into(), "{said}");
+            assert_eq!(heads, [("P0".to_string(), 2.into())].into(), "{said}");
         }
         assert_eq!((of(refused), of(silent)), warnings, "{said}");
     }
@@ -635,7 +635,7 @@ async fn an_item_found_in_a_database_that_falls_silent_is_not_taken_for_a_refuse
         .heads("book", &mut at, &mut gaps, &mut BTreeSet::new())
         .await
         .unwrap();
-    assert!(all && heads.get("P1") == Some(&7), "{heads:?}");
+    assert!(all && heads.get("P1") == Some(&7.into()), "{heads:?}");
 }
 
 /// A reader with no record wired, or of one database: every head it starts

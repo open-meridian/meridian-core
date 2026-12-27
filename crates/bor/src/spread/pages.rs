@@ -47,16 +47,13 @@ impl Filled for OrdersPage {
     }
 }
 
-/// Each partition at the later of its two heads, by its token and then its
-/// sequence: its owner's, and the copy another database let go. Where one
-/// says no token, as a head that only points to another database, the higher
-/// sequence, and the one that says a token of two equal.
+/// Each partition at the later of its two heads ([`Head::later`]).
+///
+/// [`Head::later`]: meridian_bus::read_after::Head::later
 pub(super) fn merge_mark(into: &mut Mark, from: Mark) {
     for (partition, head) in from {
         let at = into.entry(partition).or_insert(head);
-        if head.reached(at) && (!at.reached(&head) || head.epoch != 0) {
-            *at = head;
-        }
+        *at = at.later(head);
     }
 }
 
