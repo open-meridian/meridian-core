@@ -154,22 +154,33 @@ impl Spread {
                 true => StoreError::Held(words),
                 false => StoreError::Unavailable(words),
             });
-        })
+        })?
     }
 
     /// One try of [`Self::placed_first_held`]: in the record first, where it
     /// is wired (M2 4.5). Its answer is the `partition`, the first
     /// placement's where it was placed already, and the book's row is made in
-    /// that partition's database, with its journal.
+    /// that partition's database, with its journal. Placed since by
+    /// another act and moved, its newest change by the record no first
+    /// placement: nothing here is waited for, and the inner refusal says so
+    /// at once, the act itself to find the account where it is.
     fn placed_first_now(
         &self,
         account_id: &str,
         key: &str,
         partition: &mut String,
-    ) -> Result<String> {
-        self.served(partition)?;
-        *partition = self.own().placed_in_record(account_id, partition)?;
-        self.placed_first_in(account_id, key, partition)
+    ) -> Result<Result<String>> {
+        if let Err(unserved) = self.served(partition) {
+            // Placed since by another act, it may have moved off it.
+            if !matches!(self.placement_needed(account_id), Ok(false)) {
+                return Err(unserved);
+            }
+        }
+        *partition = match self.own().placed_in_record(account_id, partition) {
+            Err(moved @ StoreError::Held(_)) => return Ok(Err(moved)),
+            placed => placed?,
+        };
+        self.placed_first_in(account_id, key, partition).map(Ok)
     }
 
     /// `partition`'s item served here, else refused by name, its database

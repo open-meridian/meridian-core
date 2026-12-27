@@ -552,7 +552,15 @@ impl Store for Writer {
         // owner label, read from the conductor once, at its creation.
         if self.inner.placement_needed(account_id)? {
             let key = self.placement_key(account_id)?;
-            self.inner.place_first(account_id, &key)?;
+            let until = meridian_clock::steady_moment() + crate::moves::hold_now();
+            match self.inner.place_first(account_id, &key) {
+                // Placed and moved by another act since it was asked: the
+                // act below finds it where it is. Not asked past the hold.
+                Err(crate::store::StoreError::Held(_))
+                    if meridian_clock::steady_moment() < crate::moves::held_until(until)
+                        && matches!(self.inner.placement_needed(account_id), Ok(false)) => {}
+                placed => drop(placed?),
+            }
         }
         let timelines = self.books().timelines;
         // Over one database, what this act confirms if committed; over

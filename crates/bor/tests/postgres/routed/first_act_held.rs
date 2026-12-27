@@ -322,3 +322,58 @@ async fn a_first_act_of_the_books_own_is_held_from_its_partitions_let_go() {
         assert_eq!(rows_of(&h, &first), [None, None], "no row in the book");
     });
 }
+
+/// Placed and moved by another act while this one's placement is in the
+/// conductor's hands: the act finds the account where it is by now, and is
+/// written there, or names its owner. Before, it waited out its hold for an
+/// open already made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_first_act_whose_account_was_placed_and_moved_meanwhile_finds_it() {
+    for (group, to) in [(1, partition_of(1, 0)), (0, partition_of(0, 1))] {
+        let h = Arc::new(blocking(two_databases));
+        let partition = partition_of(0, 0);
+        assert_ne!(partition, to);
+        let account = never_placed("ACC-S11-MEANWHILE", &partition);
+        let writer = writer_of(&h.zero, &account);
+        let runtime = tokio::runtime::Handle::current();
+        let held = meridian_domain::v1::Accounts {
+            accounts: vec![meridian_domain::v1::AccountRecord {
+                account_id: account.clone(),
+                ..Default::default()
+            }],
+        };
+        let (moving, moved, there) = (Arc::downgrade(&h), account.clone(), to.clone());
+        let asked_once = std::sync::atomic::AtomicBool::new(false);
+        h.zero
+            .0
+            .serve(meridian_bor::store::READ_ACCOUNTS, move |_| {
+                if !asked_once.swap(true, Ordering::SeqCst) {
+                    let h = moving.upgrade().expect("held by the test");
+                    let (_, spread) = &h.zero;
+                    Store::place_first(spread.as_ref(), &moved, &moved).unwrap();
+                    seats::act_once(spread.as_ref(), &moved).unwrap();
+                    let by_request = super::super::super::placing::moved_by_request;
+                    runtime.block_on(by_request(&h, 0, &moved, &there))?;
+                }
+                Ok(("meridian.v1.Accounts".into(), held.encode_to_vec()))
+            });
+        blocking(move || {
+            let routed = token_of(&h, &partition);
+            let asked = Instant::now();
+            let until = Some(asked + Duration::from_secs(20));
+            let answered = meridian_bus::read_after::within_deadline(until, || {
+                act_routed(&writer, 0, (&partition, &account), routed)
+            });
+            match group {
+                0 => assert_eq!(answered, Ok(())),
+                _ => {
+                    let said = facts_of(&answered.unwrap_err());
+                    assert_eq!((said.owner_segment.as_str(), said.item), ("g1", to.clone()));
+                }
+            }
+            let mut rows = [None, None];
+            rows[group] = Some(to);
+            assert_eq!(rows_of(&h, &account), rows);
+        });
+    }
+}
