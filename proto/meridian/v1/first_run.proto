@@ -4,8 +4,10 @@
 // Derived from workflow W7 (installing a deployment and its first run). Every
 // message here traces to a matrix row; see matrix/matrix.tsv.
 //
-// The governing idea: the dashboard asks and the first-run Job acts, and
-// nothing keeps the Job's rights once first run ends (decisions/016). Every
+// The governing idea: the dashboard asks and the first-run Job acts, and the
+// Job gives up its rights once the configuration is applied, or where it finds
+// one applied already (decisions/016). A rollback, or an upgrade that fails
+// part-way, can leave them bound until a later upgrade or rollback. Every
 // credential crosses the bus sealed to the Job's in-memory key, so the broker
 // and every other participant see only ciphertext. None of this reaches the
 // platform.

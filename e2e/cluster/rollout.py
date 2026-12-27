@@ -39,6 +39,9 @@ import sys
 import time
 
 import moved as ruled_moved
+from broker_logins import by_its_own_login
+from refusals import (DISCONNECTED, LOGIN_REFUSED, REFUSED_AT_THE_LOGIN, of_a_login, on_its_connection,
+                      said_of_a_login)
 from rolls import REFUSED_BY_THE_BROKER, SCHEMA_AHEAD, STEPPED_DOWN
 
 
@@ -164,24 +167,11 @@ SCHEMAS_SQL = (
 # of its (crates/bus/src/nats/refused.rs): it serves once a connection it
 # makes after is at a server that holds them.
 BROKER_REFUSED = "the broker refused a subscription"
-# What a broker client says as its connection is lost: a refusal said before
-# the pod's last is of an earlier connection, and no reason (the review of
-# PR 254's merge, F4). Not "event: connected": in ha the lake's writer, of
-# either release, opens a second client for its write-ahead stream once it
-# has subscribed (crates/lake-bin/src/main.rs, write_ahead_on), which says
-# its own, and a refusal just before it was read as an earlier connection's
-# (the review of 2026-12-23, F7). Either client's loss ends the refusal:
-# that can turn a run red, never green.
-DISCONNECTED = "event: disconnected"
-
 
 def refused_on_its_connection(lines):
-    """Whether `lines`, a pod's log in order, say BROKER_REFUSED with no
-    DISCONNECTED after: refused on the connection the pod has now. A pod
-    refused once, disconnected, connected again and then not ready for
-    another cause is not held to the refusal."""
-    last = max((at for at, line in enumerate(lines) if DISCONNECTED in line), default=-1)
-    return any(BROKER_REFUSED in line for line in lines[last + 1:])
+    """Whether a pod's log says BROKER_REFUSED on the connection it has now. One refused once, disconnected, connected
+    again and then not ready for another cause is not held to the refusal."""
+    return any(BROKER_REFUSED in line for line in on_its_connection(lines))
 
 
 # How many lines of a kept copy's present connection are kept (rollback_read):
@@ -200,7 +190,10 @@ def request_topics(contract):
 def granted_whole(permissions, topics):
     """Those of `topics` a broker's permissions (its configuration's text)
     name as a whole subject, nothing after the topic: the four-token
-    grammar's grants."""
+    grammar's grants. Not those of the login the stores shared until each had
+    its own: a broker that has both keeps it for the release before."""
+    if "{ user: bor," in permissions:
+        permissions = "\n".join(line for line in permissions.splitlines() if "{ user: runtime," not in line)
     return [topic for topic in topics if f'"{topic}"' in permissions]
 
 
@@ -492,10 +485,10 @@ def refused_as_ruled(moved, deployments, statefulsets, pods, ours, said, ruled=N
 
     One pod of the upgraded release may be not ready beside them, one a
     Deployment: the writer its rollout kept, refused by the rolled-back
-    broker on two connections and stepped down (M2 4.1.2; the decisions
-    log, 2026-12-23, "third round") -- Running, restarted exactly once,
-    ended with STEPPED_DOWN and saying REFUSED_BY_THE_BROKER before it
-    did. It is a standby its server refuses until its Deployment removes
+    broker on two connections, or at a login of its own, and stepped down
+    (M2 4.1.2; the decisions log, 2026-12-23, "third round") -- Running,
+    restarted exactly once, ended with STEPPED_DOWN and saying its cause
+    before it did (REFUSED_BY_THE_BROKER, or REFUSED_AT_THE_LOGIN). It is a standby its server refuses until its Deployment removes
     it.
 
     `across`, a moved store whose component is in `leased` (those that
@@ -510,9 +503,9 @@ def refused_as_ruled(moved, deployments, statefulsets, pods, ours, said, ruled=N
     excused = {ruled[store] for store in moved}
     silent = excused & set(leased) if across else set()
 
-    def now_said(who):
+    def now_said(who, workload):
         lines = said.get(who, "").rpartition(ruled_moved.AGAIN)[2].splitlines()
-        return lines[max((at for at, line in enumerate(lines) if DISCONNECTED in line), default=-1) + 1:]
+        return said_of_a_login(lines, workload) if by_its_own_login(workload) else on_its_connection(lines)
 
     def component(item):
         return item["metadata"].get("labels", {}).get("meridian.dev/component")
@@ -534,7 +527,8 @@ def refused_as_ruled(moved, deployments, statefulsets, pods, ours, said, ruled=N
         # own words, ready or not (moved.py).
         kept = [p for p in live(component(own)) if on_ours(p) and set(waits) & silent]
         faults, stepped = [why for p in kept for why in ruled_moved.refused_not_waiting(
-            p["metadata"]["name"], p.get("status", {}).get("phase"), *ended(p)[::-1], now_said(p["metadata"]["name"]))], []
+            p["metadata"]["name"], p.get("status", {}).get("phase"), *ended(p)[::-1], now_said(p["metadata"]["name"], component(own)))], []
+        cause = REFUSED_AT_THE_LOGIN if by_its_own_login(component(own)) else REFUSED_BY_THE_BROKER
         still = unfinished([own], [])
         unready = [p for p in live(component(own)) if not pod_ready(p) and p not in kept]
         if not still or not unready:
@@ -542,7 +536,7 @@ def refused_as_ruled(moved, deployments, statefulsets, pods, ours, said, ruled=N
         for pod in unready:
             who, (exits, restarts) = pod["metadata"]["name"], ended(pod)
             if (on_ours(pod) and not waits and not stepped and pod.get("status", {}).get("phase") == "Running"
-                    and restarts == 1 and set(exits) == {STEPPED_DOWN} and REFUSED_BY_THE_BROKER in said.get(who, "")):
+                    and restarts == 1 and set(exits) == {STEPPED_DOWN} and cause in said.get(who, "")):
                 stepped.append(who)
             elif on_ours(pod) or pod.get("status", {}).get("phase") != "Running":
                 faults.append(f"{who}: not ready, {pod.get('status', {}).get('phase')}, on the "
@@ -585,9 +579,9 @@ def refused_as_ruled(moved, deployments, statefulsets, pods, ours, said, ruled=N
             if status.get("readyReplicas", 0):
                 left.append(f"{name}: {status['readyReplicas']} ready; none wanted while it waits for the raise")
         elif workload.removesuffix(READER) in silent:
-            left += ruled_moved.kept_as_ruled(name, [
+            left += ruled_moved.kept_as_ruled(name, workload, [
                 (p["metadata"]["name"], pod_ready(p), p.get("status", {}).get("phase"), ended(p)[1], ended(p)[0],
-                 said.get(p["metadata"]["name"], "").rpartition(ruled_moved.AGAIN)[0], now_said(p["metadata"]["name"]))
+                 said.get(p["metadata"]["name"], "").rpartition(ruled_moved.AGAIN)[0], now_said(p["metadata"]["name"], workload))
                 for p in kept], leased=workload in silent)
         elif status.get("readyReplicas", 0) != kept_wanted or not all(pod_ready(p) for p in kept):
             left.append(f"{name}: {status.get('readyReplicas', 0)} ready; {kept_wanted} wanted, each copy still on "
@@ -736,11 +730,12 @@ def rollback_read(namespace, release, moved, ours, excused=(), unraised=(), run=
         if (workload in silent | refused and not pod["metadata"].get("deletionTimestamp")
                 and ours in [c.get("image") for c in pod.get("spec", {}).get("containers", [])]):
             # A kept copy the rolled-back broker refuses: what it said before
-            # it last ended, and this run of it from its last connection on.
+            # it last ended, and this run of it from its last connection on
+            # (of a login of its own, from its loss: `of_a_login`).
             name, lines = pod["metadata"]["name"], logs(pod["metadata"]["name"]).splitlines()
             since = max((at for at, line in enumerate(lines) if DISCONNECTED in line), default=-1)
-            said[name] = "\n".join([logs(name, "--previous", "--tail=40"), ruled_moved.AGAIN,
-                                    *lines[max(since, 0):][:KEPT_LINES]])
+            now = of_a_login(lines, workload) if by_its_own_login(workload) else lines[max(since, 0):]
+            said[name] = "\n".join([logs(name, "--previous", "--tail=40"), ruled_moved.AGAIN, *now[:KEPT_LINES]])
         elif (workload in workloads and ours not in [c.get("image") for c in pod.get("spec", {}).get("containers", [])]
                 or workload in waiting):
             name = pod["metadata"]["name"]
@@ -1162,11 +1157,11 @@ def rollback_settled(namespace, release, moved, ours, seconds, every=5, read=rol
 
 def refusal_said(said):
     """Each refused pod's line saying SCHEMA_AHEAD, `pod: line`, once, and
-    the first of each pod's saying BROKER_REFUSED."""
+    the first of each pod's saying BROKER_REFUSED, and LOGIN_REFUSED."""
     return sorted({f"{pod}: {line.strip()[:300]}" for pod, lines in said.items() for line in lines.splitlines()
                    if SCHEMA_AHEAD in line}
-                  | {f"{pod}: {next(line for line in lines.splitlines() if BROKER_REFUSED in line).strip()[:300]}"
-                     for pod, lines in said.items() if BROKER_REFUSED in lines})
+                  | {f"{pod}: {next(line for line in lines.splitlines() if words in line).strip()[:300]}"
+                     for pod, lines in said.items() for words in (BROKER_REFUSED, LOGIN_REFUSED) if words in lines})
 
 
 def waited_only_for(told, names):

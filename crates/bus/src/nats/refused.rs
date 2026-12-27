@@ -59,6 +59,8 @@ pub(super) struct Refused {
     /// the connection now, by the library's count of them. None until then,
     /// read as connection 0, on which nothing is subscribed.
     statistics: OnceLock<Arc<async_nats::Statistics>>,
+    /// The user it signs in as, for what its log says.
+    user: String,
     /// The connection counted on, and the refusals said on it.
     counted: Mutex<Counted>,
     /// What tells whether the library's queue of events may have been full.
@@ -99,9 +101,34 @@ struct Counted {
     /// The publishes refused on it: the subject each named, or none, and
     /// how many times it was said.
     publishes: HashMap<Option<String>, u64>,
+    /// Whether a server refused the login since it was lost.
+    login: bool,
 }
 
 impl Refused {
+    /// The refusals of a client that signs in as `user`.
+    pub(super) fn signing_in_as(user: &str) -> Self {
+        Self {
+            user: user.to_string(),
+            ..Self::default()
+        }
+    }
+
+    /// A server refused the login, no connection made since the last was
+    /// lost. Whether it is the first since, which is when our own line says
+    /// it.
+    pub(super) fn login(&self) -> bool {
+        let now = self.connection();
+        let mut counted = self.counted();
+        if counted.connection != now {
+            *counted = Counted {
+                connection: now,
+                ..Counted::default()
+            };
+        }
+        !std::mem::replace(&mut counted.login, true)
+    }
+
     /// Read the connection from `statistics` from here on.
     pub(super) fn of(&self, statistics: Arc<async_nats::Statistics>) {
         let _ = self.statistics.set(statistics);
@@ -169,6 +196,7 @@ impl Refused {
             subscriptions,
             publishes,
             lost: false,
+            login: counted.connection == connection && counted.login,
         }
     }
 
@@ -377,6 +405,11 @@ impl Refused {
                         "the broker refused a publish: said once for this subject on this \
                          connection, and counted each time"
                     );
+                }
+            }
+            async_nats::Event::ClientError(error) if super::login::refused(error) => {
+                if self.login() {
+                    super::login::say(&self.user);
                 }
             }
             async_nats::Event::Connected | async_nats::Event::Disconnected => self.renewed(),
@@ -632,6 +665,34 @@ mod tests {
         refused.heard(&server_said(&said));
         refused.heard(&async_nats::Event::Disconnected);
         assert_eq!(refused.now(topic).publishes, 0, "lost: let go");
+    }
+
+    /// A login refused is counted from the client's word for it alone, said
+    /// once, and gone with any connection made, its events read or not; a
+    /// server that is not there is no refusal.
+    #[test]
+    fn a_refused_login_is_counted_until_a_connection_is_made() {
+        let (refused, statistics) = watched();
+        let topic = "platform.book.internal.read-changes";
+        let failed = |kind: async_nats::ConnectErrorKind| {
+            async_nats::Event::ClientError(async_nats::ClientError::Other(kind.to_string()))
+        };
+        refused.heard(&async_nats::Event::Disconnected);
+        refused.heard(&failed(async_nats::ConnectErrorKind::Io));
+        refused.heard(&failed(async_nats::ConnectErrorKind::TimedOut));
+        assert!(!refused.now(topic).login, "nothing there is no refusal");
+        let violation = failed(async_nats::ConnectErrorKind::AuthorizationViolation);
+        refused.heard(&violation);
+        assert!(refused.now(topic).login);
+        assert!(!refused.login(), "the first was said");
+        refused.heard(&failed(async_nats::ConnectErrorKind::Io));
+        assert!(refused.now(topic).login, "none made since");
+        statistics.connects.fetch_add(1, Ordering::Relaxed);
+        assert!(!refused.now(topic).login, "made, its event not read");
+        refused.heard(&async_nats::Event::Connected);
+        refused.heard(&async_nats::Event::Disconnected);
+        assert!(!refused.now(topic).login, "lost again, and not refused yet");
+        assert!(refused.login(), "said again for the loss after");
     }
 
     /// Our own line is said once a subject and connection, however often

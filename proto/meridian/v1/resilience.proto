@@ -389,7 +389,8 @@ enum OwnerMapEntryState {
 // account's entry is only looked up, never listed.
 message ReadOwnerMapRequest {
   // The map position the asker holds; the reply holds each entry changed
-  // after it. 0 asks from the first.
+  // after it. 0 asks from the first. Compared with the record's only under an
+  // equal generation.
   uint64 after_map_position = 1;
   // One item looked up alone: its store and item. Empty reads the entries
   // changed after `after_map_position`.
@@ -399,14 +400,16 @@ message ReadOwnerMapRequest {
   // the partition that holds it.
   string account_id = 4;
   // The generation `after_map_position` was read under: the reply's
-  // `generation` that gave it. Compared for equality, never order: one that
-  // differs from the record's, or 0, is answered whole, from the first entry.
+  // `generation` that gave it. The position is compared only where this
+  // equals the record's. 0, or one below the record's, is answered whole,
+  // from the first entry. One above the record's, beside a position, is
+  // refused: a generation only rises, so the record read is the one behind.
   uint32 after_generation = 5;
   // `next_cursor` of the answer before; empty for none. Opaque: names the
   // last entry told of the next position told to this asker, never a count.
   // Good only with the position and generation of the answer that gave it:
-  // under another generation the read is answered whole; with another
-  // position it is refused.
+  // under a generation below the record's the read is answered whole; with
+  // another position it is refused.
   string cursor = 6;
 }
 

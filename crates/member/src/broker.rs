@@ -19,9 +19,11 @@
 
 use std::collections::BTreeSet;
 
-use meridian_bus::{inbox, write_ahead};
+use meridian_bus::{inbox, sender::RUNTIME_COMPONENTS, write_ahead};
 use meridian_grants::broker_tables as tables;
 use meridian_grants::Contract;
+
+mod runtime_32_0;
 
 /// Where a reply lands: each user's own inboxes, `_INBOX.<user>.`, which its
 /// client makes its inboxes under (v31a, item 2; [`inbox`]). A caller hears
@@ -47,12 +49,34 @@ fn has_inbox(contract: &Contract, component: &str) -> bool {
 /// What a credential is, for the inboxes it answers on.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Answering {
-    /// The runtime's credential, which answers every other.
+    /// The login 32.0's stores share, while a deployment rolls.
     Runtime,
     /// A component's own credential, or a component instance's.
     Core,
     /// A plugin instance's, which answers none.
     Plugin,
+}
+
+/// Each request row's askers and answerers: the contract's own rows, and the
+/// internal ones ([`tables::INTERNAL`]), where a component also granted the
+/// row asks and never answers.
+fn request_rows(contract: &Contract) -> impl Iterator<Item = (Vec<&str>, Vec<&str>)> {
+    fn named(column: &[String]) -> Vec<&str> {
+        column.iter().map(String::as_str).collect()
+    }
+    let public = contract
+        .requests()
+        .map(|(asking, serving)| (named(asking), named(serving)));
+    let internal = tables::INTERNAL
+        .iter()
+        .filter(|row| meridian_bus::routing::request_row(row.topic).is_some())
+        .map(|row| {
+            (
+                [row.publisher, row.also_granted].concat(),
+                row.subscriber.to_vec(),
+            )
+        });
+    public.chain(internal)
 }
 
 /// Each credential's publish, never subscribe, on the inboxes of those it
@@ -64,15 +88,15 @@ enum Answering {
 ///   dashboard's, the launcher's) -- gets `_INBOX.<asker>.>` for every
 ///   credential the contract allows to send a request it serves: each
 ///   command or query row whose subscriber column names it, every
-///   credential its publisher column names. From those two columns alone,
+///   credential its publisher column names, the internal rows' among them
+///   (the lake's shard raise at the book, say). From those columns alone,
 ///   never from the rendered grants: a component topic is granted publish
 ///   and subscribe alike, which would read every holder as answering every
 ///   other.
-/// - The runtime's credential answers every one of them already, so it gets
-///   every other credential's that has one: the lake's writer also answers a write it
-///   took from the write-ahead stream on the inbox the write named (W10.4),
-///   carried there by no request, and answers only an inbox of the instance
-///   whose subject the write came on (`meridian_lake::write_ahead`).
+/// - The login 32.0's stores share ([`runtime_32_0`]) gets the four stores'
+///   and each data plugin's: an old lake writer answers a write it took from
+///   the write-ahead stream on the inbox the write named (W10.4), carried
+///   there by no request.
 /// - A plugin credential gets none: no plugin publishes into another's
 ///   inboxes.
 ///
@@ -101,7 +125,7 @@ pub fn answer_grants(contract: &Contract, instances: &[Instance], users: &mut [U
             if user == tables::RUNTIME_CREDENTIAL {
                 return Some((
                     Answering::Runtime,
-                    tables::RUNTIME_COMPONENTS.map(String::from).to_vec(),
+                    RUNTIME_COMPONENTS.map(String::from).to_vec(),
                 ));
             }
             if tables::OWN_CREDENTIAL.contains(&user) {
@@ -119,19 +143,19 @@ pub fn answer_grants(contract: &Contract, instances: &[Instance], users: &mut [U
             }
         })
         .collect();
-    let named = |index: usize, column: &[String]| {
+    let named = |index: usize, column: &[&str]| {
         held[index]
             .as_ref()
-            .is_some_and(|(_, names)| names.iter().any(|name| column.contains(name)))
+            .is_some_and(|(_, names)| names.iter().any(|name| column.contains(&name.as_str())))
     };
     let kind = |index: usize| held[index].as_ref().map(|(kind, _)| *kind);
     // Whom each core credential answers: by index into `users`.
     let mut askers: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); users.len()];
-    for (asking, serving) in contract.requests() {
+    for (asking, serving) in request_rows(contract) {
         let sending: Vec<usize> = (0..users.len())
-            .filter(|&index| named(index, asking))
+            .filter(|&index| named(index, &asking))
             .collect();
-        for responder in (0..users.len()).filter(|&index| named(index, serving)) {
+        for responder in (0..users.len()).filter(|&index| named(index, &serving)) {
             if kind(responder) == Some(Answering::Core) {
                 askers[responder].extend(&sending);
             }
@@ -142,11 +166,18 @@ pub fn answer_grants(contract: &Contract, instances: &[Instance], users: &mut [U
         .iter()
         .map(|user| Some(own_inbox(&user.user)).filter(|own| user.subscribe.contains(own)))
         .collect();
+    // Whom an old store may owe an answer: the stores, and a plugin whose
+    // write it takes from the stream.
+    let kept: Vec<bool> = (0..users.len())
+        .map(|index| {
+            RUNTIME_COMPONENTS.contains(&users[index].user.as_str()) || named(index, &["data"])
+        })
+        .collect();
     for (index, user) in users.iter_mut().enumerate() {
         let theirs = (0..inboxes.len()).filter(|&other| {
             other != index
                 && match kind(index) {
-                    Some(Answering::Runtime) => true,
+                    Some(Answering::Runtime) => kept[other],
                     Some(Answering::Core) => askers[index].contains(&other),
                     Some(Answering::Plugin) | None => false,
                 }
@@ -165,10 +196,12 @@ pub fn answer_grants(contract: &Contract, instances: &[Instance], users: &mut [U
 /// to the datasets it is entitled to alone (contract v18, W10.1).
 const DATASET: &str = "{dataset}";
 
+/// The segment an owner map entry's announcement names its scope by (bundle
+/// 32.1): the entry's dataset, or its store where it is of none.
+const SCOPE: &str = "{scope}";
+
 /// A request row's grant in the six-token form (M5 4.1, 4.2): published
-/// under `sender` alone -- the credential's own name, or for the runtime's
-/// shared credential each of its components' (Q2, condition 1) -- to any
-/// owner; heard from any sender, to any owner. Exact-length with `*`, never
+/// under `sender` alone -- the credential's own name -- to any owner; heard from any sender, to any owner. Exact-length with `*`, never
 /// `>`. A row whose own last token addressed its writer group is granted
 /// without it, the owner segment carrying the group (4.3,
 /// [`meridian_bus::routing::request_row`]). Every other row as it is.
@@ -240,12 +273,12 @@ fn jetstream_subjects(components: &[&str]) -> Vec<String> {
 fn own_credential_note(component: &str) -> String {
     match component {
         "first-run" => format!(
-            "{component}, its own credential rather than the runtime's: \
+            "{component}, its own credential: \
              what the wizard seals reaches it and nothing else."
         ),
         _ => format!(
-            "{component}, its own credential rather than the runtime's: \
-             its own column in the contract, and nothing the runtime's components share."
+            "{component}, its own credential: \
+             its own column in the contract, and nothing another component's holds."
         ),
     }
 }
@@ -261,6 +294,10 @@ pub enum Instance {
         /// The datasets it is entitled to (contract v18): the only dataset
         /// subjects it may subscribe to.
         datasets: Vec<String>,
+        /// The datasets it declares and writes, whose owners it asks: with
+        /// `datasets` and its roles' stores, the scopes of the owner map it
+        /// may hear change (bundle 32.1). No right on a dataset's own rows.
+        declared: Vec<String>,
     },
     Component {
         instance_id: String,
@@ -274,21 +311,24 @@ impl Instance {
             instance_id: instance_id.into(),
             roles: roles.iter().map(|role| role.to_string()).collect(),
             datasets: Vec::new(),
+            declared: Vec::new(),
         }
     }
 
     /// The same plugin, entitled to these datasets.
-    pub fn with_datasets(self, entitled: Vec<String>) -> Self {
-        match self {
-            Instance::Plugin {
-                instance_id, roles, ..
-            } => Instance::Plugin {
-                instance_id,
-                roles,
-                datasets: entitled,
-            },
-            component => component,
+    pub fn with_datasets(mut self, entitled: Vec<String>) -> Self {
+        if let Instance::Plugin { datasets, .. } = &mut self {
+            *datasets = entitled;
         }
+        self
+    }
+
+    /// The same plugin, declaring these datasets.
+    pub fn with_declared(mut self, its_own: Vec<String>) -> Self {
+        if let Instance::Plugin { declared, .. } = &mut self {
+            *declared = its_own;
+        }
+        self
     }
 
     pub fn component(instance_id: impl Into<String>, component: impl Into<String>) -> Self {
@@ -335,15 +375,49 @@ pub struct User {
 /// `*` is one segment in both. `**` is a tail of one or more, which is `>`,
 /// and the grammar already restricts it to the tail, so this cannot produce a
 /// subject meaning something else.
-fn subject(pattern: &str) -> String {
-    let pattern = &pattern.replace(DATASET, "*");
-    if pattern == "**" {
-        return ">".to_string();
+///
+/// A placeholder still in it is refused: the broker reads `{...}` as the
+/// segment's own letters, so the grant would be of a subject nobody sends.
+fn subject(pattern: &str) -> Result<String, String> {
+    if pattern.contains(['{', '}']) {
+        return Err(format!(
+            "`{pattern}` holds a placeholder no value is known for here"
+        ));
     }
-    match pattern.strip_suffix(".**") {
+    if pattern == "**" {
+        return Ok(">".to_string());
+    }
+    Ok(match pattern.strip_suffix(".**") {
         Some(head) => format!("{head}.>"),
         None => pattern.to_string(),
+    })
+}
+
+/// [`subject`], on every dataset's and every scope's: a component's.
+fn on_every(pattern: &str) -> Result<String, String> {
+    subject(&pattern.replace(DATASET, "*").replace(SCOPE, "*"))
+}
+
+/// The subjects of a row a plugin hears: a row naming a dataset on each it is
+/// entitled to, one naming a scope on each scope it asks by, and on no other.
+fn on_its_own(
+    pattern: &str,
+    datasets: &[String],
+    scopes: &BTreeSet<&str>,
+) -> Result<Vec<String>, String> {
+    let on = |placeholder: &str, values: &mut dyn Iterator<Item = &str>| {
+        values
+            .filter(|value| dataset_reads(value))
+            .map(|value| subject(&pattern.replace(placeholder, value)))
+            .collect()
+    };
+    if pattern.contains(DATASET) {
+        return on(DATASET, &mut datasets.iter().map(String::as_str));
     }
+    if pattern.contains(SCOPE) {
+        return on(SCOPE, &mut scopes.iter().copied());
+    }
+    Ok(vec![subject(pattern)?])
 }
 
 /// The instance's own version of a topic it publishes.
@@ -371,29 +445,23 @@ fn component_subjects(
     contract: &Contract,
     names: &[&str],
     sender: Option<&str>,
-) -> (Vec<String>, Vec<String>) {
+) -> Result<(Vec<String>, Vec<String>), String> {
     let mut publish = BTreeSet::new();
     let mut subscribe = BTreeSet::new();
     for name in names {
         let grants = contract.component(name);
         let named = sender.unwrap_or(name);
-        publish.extend(
-            grants
-                .publish
-                .iter()
-                .map(|topic| sent_as(subject(topic), named)),
-        );
-        subscribe.extend(
-            grants
-                .subscribe
-                .iter()
-                .map(|topic| heard_from_any(subject(topic))),
-        );
+        for topic in &grants.publish {
+            publish.insert(sent_as(on_every(topic)?, named));
+        }
+        for topic in &grants.subscribe {
+            subscribe.insert(heard_from_any(on_every(topic)?));
+        }
     }
-    (
+    Ok((
         publish.into_iter().collect(),
         subscribe.into_iter().collect(),
-    )
+    ))
 }
 
 /// What one plugin instance may publish and subscribe to: its roles' topics,
@@ -406,17 +474,21 @@ pub fn permissions_for(
     roles: &[String],
     instance_id: &str,
 ) -> Result<(Vec<String>, Vec<String>), String> {
-    permissions_entitled(contract, roles, instance_id, &[])
+    permissions_entitled(contract, roles, instance_id, &[], &[])
 }
 
 /// [`permissions_for`], with the datasets the instance is entitled to
 /// (contract v18, W10.1): a row naming a dataset in its topic is granted on
-/// each of those datasets' subjects, and on no other.
+/// each of those datasets' subjects, and on no other. And with those it
+/// declares: a row naming a scope is granted on each scope the conductor
+/// answers it the owner map for -- the stores its roles ask, the lake always,
+/// and both kinds of dataset -- and on no other.
 pub fn permissions_entitled(
     contract: &Contract,
     roles: &[String],
     instance_id: &str,
     datasets: &[String],
+    declared: &[String],
 ) -> Result<(Vec<String>, Vec<String>), String> {
     let granted = contract.grants_for(roles)?;
     let sidecar = contract.component("sidecar");
@@ -424,7 +496,7 @@ pub fn permissions_entitled(
     let mut subscribe = BTreeSet::new();
     for topic in granted.publish.iter().chain(&sidecar.publish) {
         publish.insert(sent_as(
-            subject(&scoped(topic, instance_id, roles)),
+            subject(&scoped(topic, instance_id, roles))?,
             instance_id,
         ));
     }
@@ -441,14 +513,14 @@ pub fn permissions_entitled(
             write_ahead::instance_subjects(instance_id)
         ));
     }
+    let mut scopes: BTreeSet<&str> = meridian_grants::role_stores(roles);
+    scopes.extend(datasets.iter().chain(declared).map(String::as_str));
     for topic in granted.subscribe.iter().chain(&sidecar.subscribe) {
-        if topic.contains(DATASET) {
-            for dataset in datasets.iter().filter(|d| dataset_reads(d)) {
-                subscribe.insert(heard_from_any(subject(&topic.replace(DATASET, dataset))));
-            }
-            continue;
-        }
-        subscribe.insert(heard_from_any(subject(topic)));
+        subscribe.extend(
+            on_its_own(topic, datasets, &scopes)?
+                .into_iter()
+                .map(heard_from_any),
+        );
     }
     Ok((
         publish.into_iter().collect(),
@@ -480,7 +552,7 @@ pub fn users(contract: &Contract, instances: &[Instance]) -> Result<Vec<User>, S
     let mut users = Vec::new();
 
     for component in tables::OWN_CREDENTIAL {
-        let (mut publish, mut subscribe) = component_subjects(contract, &[component], None);
+        let (mut publish, mut subscribe) = component_subjects(contract, &[component], None)?;
         if publish.is_empty() && subscribe.is_empty() {
             continue;
         }
@@ -501,23 +573,20 @@ pub fn users(contract: &Contract, instances: &[Instance]) -> Result<Vec<User>, S
         });
     }
 
-    // INTERIM(v32): the runtime's shared credential may send a request under any of its four components' sender segments (lake, bor, conductor, street), so a store's sender check does not hold between those four, and it may name any client and scope on the analytics relay, until v32.8 splits the credential (M5 3.2)
     let runtime = tables::RUNTIME_CREDENTIAL;
-    let (mut publish, mut subscribe) =
-        component_subjects(contract, &tables::RUNTIME_COMPONENTS, None);
-    let (internal_published, internal_subscribed) =
-        internal_subjects(&tables::RUNTIME_COMPONENTS, None);
-    publish.extend(internal_published);
-    subscribe.extend(internal_subscribed);
-    publish.extend(jetstream_subjects(&tables::RUNTIME_COMPONENTS));
-    publish.push(own_inbox(runtime));
-    subscribe.push(own_inbox(runtime));
+    let kept = |topics: &[&str]| -> Vec<String> {
+        topics
+            .iter()
+            .map(|topic| topic.to_string())
+            .chain([own_inbox(runtime)])
+            .collect()
+    };
     users.push(User {
         user: runtime.to_string(),
         password: Password::Env(variable(runtime)),
-        publish,
-        subscribe,
-        note: "The runtime's components, from the contract's own columns.".to_string(),
+        publish: kept(&runtime_32_0::PUBLISHED),
+        subscribe: kept(&runtime_32_0::SUBSCRIBED),
+        note: "The login the stores of 32.0 share, kept while a deployment rolls.".to_string(),
     });
 
     for instance in instances {
@@ -543,9 +612,11 @@ pub fn instance_user(
             instance_id,
             roles,
             datasets,
+            declared,
         } => {
-            let (publish, subscribe) = permissions_entitled(contract, roles, instance_id, datasets)
-                .map_err(|refusal| format!("{instance_id} is launched with {refusal}"))?;
+            let (publish, subscribe) =
+                permissions_entitled(contract, roles, instance_id, datasets, declared)
+                    .map_err(|refusal| format!("{instance_id} is launched with {refusal}"))?;
             let held = if roles.is_empty() {
                 "no role, so no topics but its sidecar's own".to_string()
             } else {
@@ -568,7 +639,7 @@ pub fn instance_user(
                 ));
             }
             let (mut publish, mut subscribe) =
-                component_subjects(contract, &[component], Some(instance_id));
+                component_subjects(contract, &[component], Some(instance_id))?;
             // Its component's internal rows, as the `component-instance`
             // class's internal-rows rule says (contract 32, row 28): a
             // dashboard replica's own row; the launcher has none. A request
@@ -651,6 +722,18 @@ fn list(subjects: &[String]) -> String {
 #[cfg(test)]
 #[path = "broker/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "broker/kept_runtime_test.rs"]
+mod kept_runtime;
+
+#[cfg(test)]
+#[path = "broker/scopes.rs"]
+mod scopes;
+
+#[cfg(test)]
+#[path = "broker/stores.rs"]
+mod stores;
 
 #[cfg(test)]
 #[path = "broker/rows_32.rs"]

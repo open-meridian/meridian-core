@@ -967,7 +967,27 @@ pub struct Refusals {
     /// lost and the next is not made yet. Nothing is refused on none, and
     /// nothing is taken either.
     pub lost: bool,
+    /// Whether a server has refused the member's login since the connection
+    /// counted on was lost, none made since. One server's word at one
+    /// moment, never a verdict: [`Backend::login_refused`] asks each.
+    pub login: bool,
 }
+
+/// What the broker's servers answer a member's login, each asked at once
+/// ([`Backend::login_refused`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginAnswer {
+    /// At least one answered, and every one that answered refused it.
+    Refused,
+    /// One took it, or answered something other than a refusal of it.
+    NotRefused,
+    /// None answered: down, not found or not heard in time. No verdict.
+    NoAnswer,
+}
+
+/// The answer of [`Backend::login_refused`].
+pub type LoginAsked<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = LoginAnswer> + Send + 'a>>;
 
 /// A transport the bus can route onto.
 ///
@@ -1174,6 +1194,16 @@ pub trait Backend: Send + Sync {
     /// Defaulted to nothing: a backend with no wire has no connection.
     fn reconnect(&self) -> Settled<'_> {
         Box::pin(async { Ok(()) })
+    }
+
+    /// Every server of the broker this member knows asked at once whether it
+    /// takes the member's login, each on a connection of its own dropped as
+    /// it is made: one round, on purpose (M2 4.1.2). The connection the
+    /// member has, or is making again, is not touched.
+    ///
+    /// Defaulted to no verdict: a backend with no wire has no server.
+    fn login_refused(&self) -> LoginAsked<'_> {
+        Box::pin(async { LoginAnswer::NoAnswer })
     }
 
     /// Leave what `what` names, from now on (step 3d, stage T's review,

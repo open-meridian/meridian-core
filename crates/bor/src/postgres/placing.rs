@@ -1163,9 +1163,11 @@ impl PostgresStore {
     /// never opens at another group's partition. The record names the
     /// target only after the mover's copy was compared with the source's
     /// close (steps 3-4), and says the sequence it closed at: the head is
-    /// opened there, and only where it is let go here exactly there, as the
-    /// copy's last commit left it, its own chain compared with its last
-    /// entry's digest, no other database asked: a silent one holds no open.
+    /// opened there, and only where it is let go here exactly there and
+    /// marked whole, as the copy's last commit left it, its digest its last
+    /// entry's, no other database asked: a silent one holds no open. Its
+    /// chain is not taken again: where the move copied, the mover compared
+    /// it under the hold.
     /// Any other head let go -- its row keeping no close, or let go past it
     /// -- is refused, to be asked again, and nothing is written: whether it
     /// is a move undone (4.2, Abort) or one the record lost is the mover's
@@ -1234,20 +1236,21 @@ impl PostgresStore {
             );
             return Err(self.hold_as_found(partition, read, found.as_ref(), words));
         }
-        let chained = tip.held >= tip.head
-            && self.chain_of(partition, 0, &[], tip.held)?.ok().as_ref() == Some(&tip.held_digest);
-        if !chained {
-            let words = meridian_changes::not_served(
-                partition,
-                &format!(
-                    "its head in book database {here}, where the record names it, is let go, and \
-                     the entries held there do not chain to its last at sequence {}: unserved \
-                     until it is reconciled",
-                    tip.held
-                ),
-            );
-            return Err(self.hold_as_found(partition, read, found.as_ref(), words));
-        }
+        // No chain is taken here. Where the move copied, the mover took the
+        // target's again to this close under the source's hold and compared
+        // it with the source's digest before the commit that set the mark,
+        // and what a failover loses of that copy is its end, never its
+        // middle. Taken from 0 it grew with the partition inside its first
+        // write's hold (section 6.8; PR CI 52089942902). A move between two
+        // groups in one database copies nothing and compares only the last
+        // entry's digest: no chain is taken on that path, at the switch or
+        // here. Given up here: an entry altered or missing in the middle
+        // after that commit. The scrub names it, within `scrub.intervalDays`;
+        // it records a finding and holds nothing. An altered one is found
+        // sooner, when its account is replayed; a missing one is not found
+        // by the replay. As in a partition that never moved. That the
+        // head's digest is its last entry's is asked under the head's lock
+        // ([`Self::open_under`]).
         let epoch = self.open_under(
             partition,
             tip.held,

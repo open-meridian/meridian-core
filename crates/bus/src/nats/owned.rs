@@ -12,9 +12,8 @@ use tokio::sync::watch;
 const NO_USER: &str = "anonymous";
 
 pub(super) struct Owned {
-    /// Its sender segment: the credential's user name, or for the four
-    /// components sharing the runtime's credential, the component's
-    /// ([`crate::Bus::send_as`]; Q2, condition 1).
+    /// Its sender segment: the user its URL names, until it is told the name
+    /// of the component it is ([`crate::Bus::send_as`]).
     sender: Arc<RwLock<String>>,
     /// Whether its connection names a credential, read once from its URL:
     /// never from the name it is told to send as (M5 3.4, step 3).
@@ -121,8 +120,8 @@ impl Owned {
     }
 }
 
-/// The user a broker URL names, `nats://user:password@host`.
-fn user_in(url: &str) -> Option<String> {
+/// The user a client of a broker URL presents, `nats://user:password@host`.
+pub fn user_in(url: &str) -> Option<String> {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     let (credential, _) = rest.rsplit_once('@')?;
     let user = credential
@@ -131,9 +130,35 @@ fn user_in(url: &str) -> Option<String> {
     (!user.is_empty()).then(|| user.to_string())
 }
 
+/// Whether a broker URL can be read two ways: more than one at sign, and a
+/// comma before the last. `nats://a:pw@h1,nats://a:pw@h2` is a credential on
+/// each server to who wrote it; a client reads one credential, up to the last
+/// at sign, and a password `pw@h1,nats://a:pw`. The two can't be told apart.
+pub fn reads_two_ways(url: &str) -> bool {
+    url.rsplit_once('@')
+        .is_some_and(|(before, _)| before.contains('@') && before.contains(','))
+}
+
 #[cfg(test)]
 mod owned_tests {
     use super::*;
+
+    #[test]
+    fn a_url_reads_two_ways_by_an_at_sign_and_a_comma_before_its_last_at_sign() {
+        for (url, user, two_ways) in [
+            ("nats://lake:pw@h1:4222,h2:4222", Some("lake"), false),
+            ("nats://lake:p@s@h1,h2", Some("lake"), false),
+            ("nats://lake:p,w@h1,h2", Some("lake"), false),
+            ("nats://h1:4222,h2:4222", None, false),
+            ("nats://lake:pw@h1,nats://lake:pw@h2", Some("lake"), true),
+            ("nats://lake:pw@h1,lake@h2", Some("lake"), true),
+            ("nats://lake:p@s,w@h1", Some("lake"), true),
+            ("nats://lake:p,w@s@h1", Some("lake"), true),
+        ] {
+            assert_eq!(user_in(url).as_deref(), user, "{url}");
+            assert_eq!(reads_two_ways(url), two_ways, "{url}");
+        }
+    }
 
     #[test]
     fn a_client_sends_as_its_credentials_user_until_told_its_component() {

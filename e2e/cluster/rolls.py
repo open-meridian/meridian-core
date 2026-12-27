@@ -73,7 +73,9 @@ import subprocess
 import threading
 import time
 
+from broker_logins import by_its_own_login
 from ended_ahead import SCHEMA_AHEAD, UNRETRIEVABLE, ended_ahead, judged_in  # noqa: F401 (rollout.py reads SCHEMA_AHEAD here)
+from refusals import AT_THE_LOGIN, NO_CONNECTION, REFUSED_AT_THE_LOGIN, at_its_first_connection, login_refused, placed_in_a_roll
 from rolls_published import Published
 
 DELETION_COST = "controller.kubernetes.io/pod-deletion-cost"
@@ -125,8 +127,9 @@ WORDS = {
     "not ready, the broker refused its ask on this connection": REFUSED,
     # A refused tail moves the connection as a refused ask does.
     "not ready, the broker refused its change log's tail on this connection": REFUSED,
+    AT_THE_LOGIN: REFUSED,
     "not ready, nothing asked yet on this connection": SETTLING,
-    "not ready, it has no connection to the broker now": SETTLING,
+    NO_CONNECTION: SETTLING,
     # A tail not settled yet, and the instant between the ask's answer and
     # the tail's on each connection.
     "not ready, the broker does not hold its change log's tail yet": SETTLING,
@@ -629,10 +632,11 @@ def restarts_as_ruled(roll, leased, ours, full, across=False, refusing=(), publi
     component) on this checkout's image (`ours`) may step down, and more
     than once: each of its exits is judged by itself. It is by one, ended
     with STEPPED_DOWN (two between two looks are a fault, its words giving
-    the looks' gap), saying REFUSED_BY_THE_BROKER before it ended; the
+    the looks' gap), saying its cause before it ended, REFUSED_BY_THE_BROKER,
+    or REFUSED_AT_THE_LOGIN of a store with a login of its own; the
     roll saw that pod hold its store's Lease since its exit before; its
     last lines show the broker refusing it on both connections
-    (`refused_twice`), or do not reach back that far, which is said; and a
+    (`refused_twice`), or its login (`login_refused`), or do not reach back that far, which is said; and a
     store has no more of them than the broker had servers at the roll's
     start. It held the Lease where a look saw it, or a takeover record of
     its is unspent since its exit before (`took`, kept of a held store by
@@ -695,7 +699,9 @@ def restarts_as_ruled(roll, leased, ours, full, across=False, refusing=(), publi
                       if member == who and spent.get(who, 0) < at <= event["at"])  # after its exit before, and unspent
         how = ("" if who in held else "by its takeover record, no look having seen it hold the Lease, " if took
                else "by its own words that it gave the Lease up, " if any(GIVEN_UP in line for line in event["said"]) else None)
-        shown = refused_twice(event["said"])
+        login = by_its_own_login(component)
+        cause = REFUSED_AT_THE_LOGIN if login else REFUSED_BY_THE_BROKER
+        shown = login_refused(event["said"], len(event["said"]) < BEFORE, component) if login else refused_twice(event["said"])
         why = None
         if not across:
             why = "no container restarts in this roll"
@@ -704,13 +710,14 @@ def restarts_as_ruled(roll, leased, ours, full, across=False, refusing=(), publi
         elif event["by"] != 1 or event["exit"] != STEPPED_DOWN:
             why = (f"one exit with {STEPPED_DOWN} wanted" + (f", {event['by']} seen between two looks "
                    f"{event['at'] - event.get('after', event['at']):.1f}s apart" if event["by"] != 1 else ""))
-        elif not any(REFUSED_BY_THE_BROKER in line for line in event["said"]):
-            why = f"it did not say \"{REFUSED_BY_THE_BROKER}\" before it ended"
+        elif not any(cause in line for line in event["said"]):
+            why = f"it did not say \"{cause}\" before it ended"
         elif how is None:
             why = ("the roll did not see it hold its store's Lease" + (" since its step-down before" if since else "")
                    + f", no takeover record of its is left, and it did not say \"{GIVEN_UP}\"")
         elif shown is False:
-            why = "its log, whole, does not show the broker refusing it before and after it made its connection again"
+            why = ("its log does not show the broker refusing its login where it is read (refusals.login_refused)" if login else
+                   "its log, whole, does not show the broker refusing it before and after it made its connection again")
         elif stepped.get(component, 0) >= servers:
             why = f"{stepped.get(component, 0)} step-down(s) of the {component} already, and the broker has {servers} server(s)"
         if why:
@@ -718,9 +725,9 @@ def restarts_as_ruled(roll, leased, ours, full, across=False, refusing=(), publi
             continue
         stepped[component], last[who] = stepped.get(component, 0) + 1, event["at"]
         spent[who] = took[0] if who not in held and took else max(spent.get(who, 0), event.get("after", event["at"]))
-        allowed.append(f"{ended}, saying \"{REFUSED_BY_THE_BROKER}\": the {component}'s writer, stepped down, "
+        allowed.append(f"{ended}, saying \"{cause}\": the {component}'s writer, stepped down, "
                        f"step-down {stepped[component]} of at most {servers}, {how}"
-                       + ("the broker's refusal shown on both its connections" if shown
+                       + (f"the broker's refusal shown {'of its login' if login else 'on both its connections'}" if shown
                           else f"its last {BEFORE} lines not reaching back to the refusals"))
     return faults, allowed
 
@@ -764,13 +771,14 @@ def longest_refused(roll, leased, ours):
     its first word of a refusal on a connection to its first word on the
     next -- and how many such spells ended in the lines the watch kept.
     None where none did. A spell that ended on its own connection, or that
-    no later word ends, is not one."""
+    no later word ends, is not one, nor is a login refused (AT_THE_LOGIN)."""
     spells = []
     for who, lines in sorted(roll["standby"].items()):
         pod, since = roll["pods"].get(who, {}), None
         if pod.get("component") not in leased or ours not in pod.get("images", []):
             continue
-        for at, kind, _, on in of_readiness(words(lines)):
+        for at, kind, text, on in of_readiness(words(lines)):
+            kind = SETTLING if text == AT_THE_LOGIN else kind
             if since and on != since[1]:
                 spells.append((at - since[0], who, since[0]))
             if since is None and kind == REFUSED:
@@ -878,14 +886,13 @@ def held_up(said, start, end, rolled, turned=False, counted=None):
 def standing_from(readiness, began):
     """`(when, which)`: from when a copy there and not ready at a roll's
     first look (`began`) is timed, by its words of its readiness before it
-    (`of_readiness`); nothing where it said none by then. The first word of
-    its last stretch not ready; or its last word, where that is "ready" and
-    its pod is not. What it said before is the roll before's, judged there.
-    Where no "ready" comes before the stretch in the lines read, its oldest
-    word, and said so: the tail may not reach the stretch's start."""
+    (`of_readiness`); that look where it said none by then. The first word of
+    its last stretch not ready; or its last word, where that is "ready" and its pod is not.
+    What it said before is the roll before's, judged there. Where no "ready" comes before the stretch in the
+    lines read, its oldest word, and said so: the tail may not reach the stretch's start."""
     before = [said for said in readiness if said[0] <= began]
     if not before:
-        return None
+        return began, "the first look, with no word of its readiness by then"
     if before[-1][1] == READY:
         return before[-1][0], "its last word \"ready\" and its pod not"
     stretch = []
@@ -924,12 +931,15 @@ def slow_to_be_ready(roll, leased, ours, full, asking=None, nobody=()):
             continue
         lease, mine = f"{full}-{pod['component']}", [e for e in roll["events"] if e["who"] == who]
         said = words(roll["standby"].get(who, []))
-        readiness = of_readiness(said)
+        readiness = placed_in_a_roll(of_readiness(said), roll.get("tried", began), SETTLING)
         if asking is not None and pod["component"] not in asking and said:
             readiness = [(said[0][0], READY, "standing by, which is its being ready", "")]
         there = roll["first"]["pods"].get(who)
         made = next((e["at"] for e in mine if e["what"] == "made"), began)
-        stood = standing_from(readiness, began) if there else None
+        stood = standing_from(readiness, began) if there and not there["ready"] else None
+        if stood and stood[0] == began:
+            log = [(said_at(line), line) for *_, line in roll["words"].get(who, ())]
+            readiness = at_its_first_connection(readiness, log, roll.get("tried", began), REFUSED, SETTLING)
         spells = [] if there and there["ready"] else [(stood[0] if stood else said[0][0] if said else made, made, False)]
         for event in (e for e in mine if e["what"] == "not ready" and not e["going"]):
             # From the first word of the turn, said before the look saw it.
@@ -1164,6 +1174,7 @@ class Watch:
     def look(self):
         """One look, its changes kept: False where the cluster did not answer."""
         at = self.clock()
+        self.roll.setdefault("tried", at)
         pods = self.asked("get", "pods", "-l", f"app.kubernetes.io/instance={self.release}", "-o", "json")
         leases = self.asked("get", "leases", "-o", "json")
         try:
@@ -1406,7 +1417,7 @@ class Rolls:
             s.note(f"{what}: allowed, in the second upgrade after a rollback across a migration alone: {line}")
         s.check(not faults, f"{what}: no container of the runtime restarted"
                 + (f", but a writer the rolled-back broker refused, each time ended with {STEPPED_DOWN} saying "
-                   f"\"{REFUSED_BY_THE_BROKER}\" after the watch saw it hold its Lease: {len(allowed)} step-down(s) "
+                   f"\"{REFUSED_BY_THE_BROKER}\", or \"{REFUSED_AT_THE_LOGIN}\", after the watch saw it hold its Lease: {len(allowed)} step-down(s) "
                    f"({'; '.join(allowed) or 'none stepped down'})"
                    if across else "") + (f"; not as ruled: {'; '.join(faults)}" if faults else ""))
         revision, succeeded, failed = jobs_as_ruled(roll, there, self.ours, self.full, published,

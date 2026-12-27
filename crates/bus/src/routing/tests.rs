@@ -35,7 +35,6 @@ fn a_request_subject_is_its_topic_and_the_sender_and_owner_six_tokens_always() {
         "platform.book.internal.raise-shard",
         "platform.book.internal.command",
         "platform.lake.internal.record",
-        "platform.lake.internal.read-from-writer",
     ] {
         let subject = request_subject(internal, "bor", "r0").unwrap();
         assert_eq!(subject.split('.').count(), 6, "{subject}");
@@ -46,6 +45,8 @@ fn a_request_subject_is_its_topic_and_the_sender_and_owner_six_tokens_always() {
         "platform.analytics.internal.members",
         "platform.analytics.internal.compute-unit",
         "platform.analytics.internal.standing.m-1",
+        // A row bundle 32.1 took away is no request row of core's.
+        "platform.lake.internal.read-from-writer",
     ] {
         assert_eq!(request_subject(kept, "x", "g0").unwrap(), kept);
     }

@@ -821,18 +821,18 @@ async fn the_analytics_units_topic_is_the_analytics_credentials_alone() {
     // An internal row of the contract (platform.analytics.internal.compute-unit,
     // publisher and subscriber analytics), granted from the generated broker
     // tables: another component's credential may not publish it -- the
-    // instrument store's, nor the runtime's, which holds most internal rows --
+    // instrument store's, nor the lake's, which serves analytics --
     // nor a plugin's hear it, and the analytics component's may do both.
     let topic = "platform.analytics.internal.compute-unit";
     let analytics = raw("MERIDIAN_TEST_BROKER_URL_ANALYTICS").await;
     let instrument = raw("MERIDIAN_TEST_BROKER_URL_INSTRUMENT").await;
-    let runtime = raw("MERIDIAN_TEST_BROKER_URL_RUNTIME").await;
+    let lake = raw("MERIDIAN_TEST_BROKER_URL_LAKE").await;
     let custody = raw("MERIDIAN_TEST_BROKER_URL_CUSTODY").await;
 
     assert_eq!(
-        carried(&[(&instrument, topic), (&runtime, topic), (&analytics, topic)]).await,
+        carried(&[(&instrument, topic), (&lake, topic), (&analytics, topic)]).await,
         [false, false, true],
-        "the instrument store's or the runtime's credential published the analytics \
+        "the instrument store's or the lake's credential published the analytics \
          units' topic, or the analytics component's was refused it"
     );
     assert!(
@@ -850,11 +850,11 @@ async fn the_lakes_write_ahead_subjects_take_a_data_plugins_own_publish_alone() 
     // The lake's write-ahead row (pass 1's S-2: publisher sidecar, subscriber
     // none), granted to a data plugin's credential on its own instance's
     // subjects alone: not on another's, not to a plugin without the data
-    // role on its own, and not to the runtime's, which reads the stream
+    // role on its own, and not to the lake's, which reads the stream
     // through JetStream's API and holds no subscription on its subjects.
     let data = raw("MERIDIAN_TEST_BROKER_URL_DATA").await;
     let custody = raw("MERIDIAN_TEST_BROKER_URL_CUSTODY").await;
-    let runtime = raw("MERIDIAN_TEST_BROKER_URL_RUNTIME").await;
+    let lake = raw("MERIDIAN_TEST_BROKER_URL_LAKE").await;
     let own = "platform.lake.internal.write-ahead.data-test-1.x";
 
     assert_eq!(
@@ -864,26 +864,23 @@ async fn the_lakes_write_ahead_subjects_take_a_data_plugins_own_publish_alone() 
                 &custody,
                 "platform.lake.internal.write-ahead.custody-test-1.x"
             ),
-            (&runtime, own),
+            (&lake, own),
             (&data, own),
-            (
-                &runtime,
-                "$JS.API.CONSUMER.MSG.NEXT.LAKE_WRITE_AHEAD.reader"
-            ),
+            (&lake, "$JS.API.CONSUMER.MSG.NEXT.LAKE_WRITE_AHEAD.reader"),
         ])
         .await,
         [false, false, false, true, true],
         "refused: a data plugin on another instance's subject, a plugin without \
-         the data role on its own, the runtime on a data plugin's; carried: the \
-         data plugin on its own, and the runtime's pull from the stream"
+         the data role on its own, the lake on a data plugin's; carried: the \
+         data plugin on its own, and the lake's pull from the stream"
     );
     // Heard on the stream's whole subject space, the data plugin publishing
     // on its own subject: the harness's credential, which may hear anything,
     // is the control.
     let every = "platform.lake.internal.write-ahead.>";
     assert!(
-        !hears_from(&runtime, every, &data, own).await,
-        "the runtime's credential heard a data plugin's write-ahead subject"
+        !hears_from(&lake, every, &data, own).await,
+        "the lake's credential heard a data plugin's write-ahead subject"
     );
     let listening = raw("MERIDIAN_TEST_BROKER_URL").await;
     assert!(
@@ -898,6 +895,21 @@ async fn the_lakes_write_ahead_subjects_take_a_data_plugins_own_publish_alone() 
 // role, because the contract writes the instance segment as a wildcard. The
 // launch identity decision — a plugin is told who it is and never says so —
 // means nothing at the broker unless the credential says it too.
+
+/// The variable naming `store`'s own credential at the test broker.
+fn store_url(store: &str) -> String {
+    format!("MERIDIAN_TEST_BROKER_URL_{}", store.to_uppercase())
+}
+
+/// The test broker as one of the four stores, on its own credential.
+async fn as_a_store(store: &str) -> NatsBackend {
+    let variable = store_url(store);
+    let url = std::env::var(&variable)
+        .unwrap_or_else(|_| panic!("{variable} is not set; run `make test-broker`."));
+    NatsBackend::connect(&url)
+        .await
+        .unwrap_or_else(|failed| panic!("could not reach the test broker as {store}: {failed}"))
+}
 
 async fn as_custody_two() -> NatsBackend {
     let url = std::env::var("MERIDIAN_TEST_BROKER_URL_CUSTODY_TWO")
@@ -958,16 +970,12 @@ async fn an_instance_cannot_publish_as_another_instance_of_its_role() {
 }
 
 #[tokio::test]
-async fn the_runtimes_components_may_only_touch_their_own_topics() {
+async fn a_store_may_only_touch_its_own_topics() {
     // Derived from the registry's publisher and subscriber columns, vendored
     // here by meridian-design. A component that may publish anything can
     // publish as a plugin, and the boundary would hold everywhere except at
     // the thing most able to ignore it.
-    let url = std::env::var("MERIDIAN_TEST_BROKER_URL_RUNTIME")
-        .expect("MERIDIAN_TEST_BROKER_URL_RUNTIME is not set; run `make test-broker`.");
-    let runtime = NatsBackend::connect(&url)
-        .await
-        .expect("could not reach the test broker as the runtime");
+    let street = as_a_store("street").await;
     let listening = backend().await;
 
     // The registry says the street publishes this one. (Not one of the
@@ -984,9 +992,9 @@ async fn the_runtimes_components_may_only_touch_their_own_topics() {
 
     let mine = mark("component-own");
     let theirs = mark("component-as-plugin");
-    runtime.publish(its_own, envelope(&mine)).unwrap();
+    street.publish(its_own, envelope(&mine)).unwrap();
     // As the street, the component that serves it.
-    runtime
+    street
         .publish(&request_on(a_plugins, "street"), envelope(&theirs))
         .unwrap();
 
@@ -1076,28 +1084,32 @@ async fn a_request_goes_on_its_tail_and_an_owner_is_answered_by_its_servers_alon
     ask("any").await.expect("`any` is still served");
 }
 
-/// Q2, condition 1: the runtime's shared credential sends a request under
-/// each of its four components' names, never under its own.
+/// M5 3.2: a store's credential sends a request under its own name, never
+/// another store's nor the name the four once shared.
 #[tokio::test]
-async fn the_runtimes_credential_sends_a_request_as_its_components_and_not_as_itself() {
-    let row = "platform.config.query.read-plugin-catalogue";
+async fn a_stores_credential_sends_a_request_as_itself_alone() {
+    let row = "platform.reference.query.resolve-instrument";
     let listening = raw("MERIDIAN_TEST_BROKER_URL").await;
     let mut heard_as = listening.subscribe(format!("{row}.>")).await.unwrap();
+    listening.flush().await.unwrap();
     settle().await;
-    let runtime = raw("MERIDIAN_TEST_BROKER_URL_RUNTIME").await;
-    for sender in ["runtime", "lake"] {
-        runtime
-            .publish(format!("{row}.{sender}.any"), sender.into())
-            .await
-            .unwrap();
+    let stores = ["bor", "conductor", "lake", "street"];
+    for store in stores {
+        let own = raw(&store_url(store)).await;
+        for sender in stores.into_iter().chain(["runtime", "instrument"]) {
+            let said = format!("{store} as {sender}");
+            own.publish(format!("{row}.{sender}.any"), said.into())
+                .await
+                .unwrap();
+        }
+        own.flush().await.unwrap();
+        assert_eq!(
+            subject_seen(&mut heard_as).await.as_deref(),
+            Some(format!("{row}.{store}.any").as_str()),
+            "{store} sent as another, or not as itself"
+        );
+        assert_eq!(subject_seen(&mut heard_as).await, None, "{store}");
     }
-    runtime.flush().await.unwrap();
-    assert_eq!(
-        subject_seen(&mut heard_as).await.as_deref(),
-        Some(format!("{row}.lake.any").as_str()),
-        "the runtime's credential sent as itself, or not as the lake"
-    );
-    assert_eq!(subject_seen(&mut heard_as).await, None);
 }
 
 /// T24 (M5 7.5): a v31 member's request on its bare four-token topic is
@@ -1112,7 +1124,7 @@ async fn a_four_token_request_is_delivered_to_nobody() {
     listening.flush().await.unwrap();
     settle().await;
     for variable in [
-        "MERIDIAN_TEST_BROKER_URL_RUNTIME",
+        "MERIDIAN_TEST_BROKER_URL_LAKE",
         "MERIDIAN_TEST_BROKER_URL_INSTRUMENT",
     ] {
         let asking = raw(variable).await;
@@ -1125,13 +1137,12 @@ async fn a_four_token_request_is_delivered_to_nobody() {
         );
     }
     // The same credential's six-token request is: the refusal is the form's.
-    let runtime = raw("MERIDIAN_TEST_BROKER_URL_RUNTIME").await;
+    let lake = raw("MERIDIAN_TEST_BROKER_URL_LAKE").await;
     let new = mark("a-six-token-request");
-    runtime
-        .publish(request_on(row, "lake"), new.clone().into())
+    lake.publish(request_on(row, "lake"), new.clone().into())
         .await
         .unwrap();
-    runtime.flush().await.unwrap();
+    lake.flush().await.unwrap();
     assert!(
         heard(&mut tailed, &new).await,
         "the six-token request was refused"
@@ -1139,22 +1150,23 @@ async fn a_four_token_request_is_delivered_to_nobody() {
 }
 
 /// M5 4.3: a store's shard raise takes the sender, its writer group
-/// addressed in the owner segment. The runtime's credential asks it as the
-/// lake on six tokens, and its five-token form, the group at the row's own
+/// addressed in the owner segment. The lake asks it on its own credential
+/// on six tokens, and its five-token form, the group at the row's own
 /// tail, reaches nobody; a group's member hears its own group's raises.
 #[tokio::test]
 async fn a_shard_raise_is_asked_of_its_group_on_six_tokens_and_never_on_five() {
-    let runtime = raw("MERIDIAN_TEST_BROKER_URL_RUNTIME").await;
-    for domain in ["lake", "book"] {
+    let lake = raw("MERIDIAN_TEST_BROKER_URL_LAKE").await;
+    for (domain, store) in [("lake", "lake"), ("book", "bor")] {
+        let member = raw(&store_url(store)).await;
         let row = format!("platform.{domain}.internal.raise-shard");
         let (five, six) = (format!("{row}.1"), format!("{row}.lake.g1"));
         assert_eq!(
-            carried(&[(&runtime, &five), (&runtime, &six)]).await,
+            carried(&[(&lake, &five), (&lake, &six)]).await,
             [false, true],
             "{domain}: the five-token raise carried, or the six-token one refused"
         );
         assert!(
-            hears_from(&runtime, &format!("{row}.*.g1"), &runtime, &six).await,
+            hears_from(&member, &format!("{row}.*.g1"), &lake, &six).await,
             "{domain}: group 1's member was refused its own group's raises"
         );
     }
@@ -1189,27 +1201,25 @@ async fn a_group_s_raise_is_answered_by_that_group_alone_never_the_askers_own() 
 }
 
 #[tokio::test]
-async fn the_lake_asks_the_list_of_replacements_on_the_runtimes_credential() {
-    // Contract 32, row 27: the lake joins list-replacements' publishers, and
-    // the right lands on the runtime's shared credential until the
-    // credential split. A broker running the generated permissions admits it,
-    // on the request's six tokens under the lake's sender (M5 4.1).
+async fn the_lake_asks_the_list_of_replacements_on_its_own_credential() {
+    // Contract 32, row 27: the lake joins list-replacements' publishers. A
+    // broker running the generated permissions admits it, on the request's
+    // six tokens under the lake's sender (M5 4.1).
     let asked = "platform.reference.query.list-replacements";
     let listening = raw("MERIDIAN_TEST_BROKER_URL").await;
     let mut heard_as = listening.subscribe(format!("{asked}.>")).await.unwrap();
     listening.flush().await.unwrap();
     settle().await;
 
-    let runtime = raw("MERIDIAN_TEST_BROKER_URL_RUNTIME").await;
+    let lake = raw("MERIDIAN_TEST_BROKER_URL_LAKE").await;
     let mine = mark("lake-asks-replacements");
-    runtime
-        .publish(request_on(asked, "lake"), mine.clone().into())
+    lake.publish(request_on(asked, "lake"), mine.clone().into())
         .await
         .unwrap();
-    runtime.flush().await.unwrap();
+    lake.flush().await.unwrap();
     assert!(
         heard(&mut heard_as, &mine).await,
-        "the runtime's credential was refused list-replacements"
+        "the lake's credential was refused list-replacements"
     );
 }
 
@@ -1287,8 +1297,8 @@ async fn a_credential_cannot_publish_into_another_credentials_inbox() {
 
 /// Every credential this file connects as, for the inbox matrices: the
 /// harness's plugins, its component instances, the own-credential
-/// components and the runtime.
-const CREDENTIALS: [(&str, &str); 8] = [
+/// components, the four stores among them.
+const CREDENTIALS: [(&str, &str); 11] = [
     ("custody-test-1", "MERIDIAN_TEST_BROKER_URL_CUSTODY"),
     ("custody-test-2", "MERIDIAN_TEST_BROKER_URL_CUSTODY_TWO"),
     ("reference-1", "MERIDIAN_TEST_BROKER_URL_REFERENCE"),
@@ -1296,7 +1306,10 @@ const CREDENTIALS: [(&str, &str); 8] = [
     ("launcher-1", "MERIDIAN_TEST_BROKER_URL_LAUNCHER"),
     ("instrument", "MERIDIAN_TEST_BROKER_URL_INSTRUMENT"),
     ("analytics", "MERIDIAN_TEST_BROKER_URL_ANALYTICS"),
-    ("runtime", "MERIDIAN_TEST_BROKER_URL_RUNTIME"),
+    ("bor", "MERIDIAN_TEST_BROKER_URL_BOR"),
+    ("conductor", "MERIDIAN_TEST_BROKER_URL_CONDUCTOR"),
+    ("lake", "MERIDIAN_TEST_BROKER_URL_LAKE"),
+    ("street", "MERIDIAN_TEST_BROKER_URL_STREET"),
 ];
 
 /// Into `owner`'s inbox, a message no request carried from each of
@@ -1335,21 +1348,18 @@ async fn carried_into(
 /// v31a, item 2 as restated 2026-11-20 (the proposal on answers refused
 /// across a broker reload, option A, approved by consensus), as the broker
 /// carries it: into a credential's inbox, a message no request carried is
-/// carried from the runtime's, which answers every credential, and from
-/// each core credential serving a request the owner may send, by the
+/// carried from each core credential serving a request the owner may send, by the
 /// contract's request rows -- and refused from every other. So:
 ///
 /// - custody-test-2's: the dashboard's (every sidecar files a ticket), the
-///   instrument store's (custody computes a date) and the analytics
-///   component's (every sidecar renews its jobs);
-/// - the dashboard's: the instrument store's and the analytics component's,
-///   which it asks;
-/// - the instrument store's: the runtime's alone, as it asks only the
-///   runtime's components;
-/// - the runtime's: the instrument store's, the dashboard's and the
-///   launcher's, which its components ask -- and not the analytics
-///   component's, which holds the lake's change log as the lake does and
-///   answers no request of the runtime's.
+///   instrument store's (custody computes a date), the analytics component's
+///   (every sidecar renews its jobs) and each store's;
+/// - the dashboard's: every component's it asks, each store's among them;
+/// - the instrument store's: the conductor's and the lake's alone;
+/// - each store's own: those of the components it asks -- the lake's shard
+///   raise at the book among them, no public row -- and no other store's; and
+///   not the analytics component's, which holds the lake's change log as the
+///   lake does and answers no request of a store's.
 #[tokio::test]
 async fn a_core_credential_publishes_into_another_inbox_only_where_that_one_may_ask_it() {
     let listening = raw("MERIDIAN_TEST_BROKER_URL").await;
@@ -1357,26 +1367,32 @@ async fn a_core_credential_publishes_into_another_inbox_only_where_that_one_may_
     for (name, variable) in CREDENTIALS {
         clients.push((name, raw(variable).await));
     }
-    let answering: [(&str, &[&str]); 4] = [
+    let stores = ["bor", "conductor", "lake", "street"];
+    let answers_both = [&["dashboard-1", "instrument", "analytics"], &stores[..]].concat();
+    let answering = [
         (
             "custody-test-2",
-            &[
-                "custody-test-2",
-                "dashboard-1",
+            [&["custody-test-2"], &answers_both[..]].concat(),
+        ),
+        ("dashboard-1", answers_both),
+        ("instrument", vec!["instrument", "conductor", "lake"]),
+        ("bor", vec!["bor", "conductor", "instrument", "lake"]),
+        (
+            "conductor",
+            vec![
+                "bor",
+                "conductor",
                 "instrument",
-                "analytics",
-                "runtime",
+                "lake",
+                "launcher-1",
+                "street",
             ],
         ),
         (
-            "dashboard-1",
-            &["dashboard-1", "instrument", "analytics", "runtime"],
+            "lake",
+            vec!["bor", "conductor", "dashboard-1", "instrument", "lake"],
         ),
-        ("instrument", &["instrument", "runtime"]),
-        (
-            "runtime",
-            &["dashboard-1", "launcher-1", "instrument", "runtime"],
-        ),
+        ("street", vec!["instrument", "street"]),
     ];
     for (owner, expected) in answering {
         let carried = carried_into(&listening, owner, &clients).await;
@@ -1388,7 +1404,7 @@ async fn a_core_credential_publishes_into_another_inbox_only_where_that_one_may_
 }
 
 /// v31a, item 2: no plugin credential publishes into any other's inboxes,
-/// the runtime's and the components' among them: each is carried into its
+/// the stores' and the other components' among them: each is carried into its
 /// own alone.
 #[tokio::test]
 async fn no_plugin_credential_publishes_into_another_credentials_inbox() {
@@ -1429,7 +1445,7 @@ async fn in_flight(
     use futures_util::StreamExt;
     // A request row goes on its six tokens, under the sender its grant
     // names (M5 4.1); an event on its topic.
-    let request = topic.contains(".command.") || topic.contains(".query.");
+    let request = meridian_bus::routing::takes_tail(topic);
     let (sent_on, heard_on) = if request {
         (request_on(topic, sender), format!("{topic}.*.any"))
     } else {
@@ -1490,22 +1506,25 @@ impl InFlight {
 ///   (every sidecar files one), answers it after;
 /// - the launcher, delivered the conductor's create-plugin before the
 ///   reload -- the reload that launch itself makes, which the answer races
-///   -- answers it after, on the runtime's inbox;
+///   -- answers it after, on the conductor's inbox;
+/// - each store delivered another component's request on an internal row
+///   answers it after: the book the lake and analytics, the lake and the
+///   street the conductor;
 /// - and a plugin's answer is still refused, as documented and expected: no
 ///   plugin publishes into another's inboxes, so custody-test-1, delivered
-///   a request of the runtime's on a subject it hears, has no right to
+///   a request of the conductor's on a subject it hears, has no right to
 ///   answer it once the reload has emptied its reply entries. No plugin
 ///   serves a request in the contract today.
 ///
 /// Run by `make test-broker`, alone, with the reload made from outside while
-/// it waits: once the three requests are delivered it says `RELOAD-NOW` and
+/// it waits: once the requests are delivered it says `RELOAD-NOW` and
 /// waits for the broker's `config_load_time` to change, then answers. The
 /// configuration it reloads must change the users (a launch adds one); a
 /// reload of the same file registers nobody again.
 #[tokio::test]
 #[ignore = "run by make test-broker's reload step, which reloads the broker while it waits"]
 async fn answers_in_flight_across_a_configuration_reload() {
-    let runtime = raw("MERIDIAN_TEST_BROKER_URL_RUNTIME").await;
+    let conductor = raw(&store_url("conductor")).await;
     let custody = raw("MERIDIAN_TEST_BROKER_URL_CUSTODY").await;
     let ticket = in_flight(
         &custody,
@@ -1515,19 +1534,39 @@ async fn answers_in_flight_across_a_configuration_reload() {
     )
     .await;
     let launch = in_flight(
-        &runtime,
-        ("runtime", "conductor"),
+        &conductor,
+        ("conductor", "conductor"),
         raw("MERIDIAN_TEST_BROKER_URL_LAUNCHER").await,
         "platform.deployment.command.create-plugin",
     )
     .await;
     let plugins = in_flight(
-        &runtime,
-        ("runtime", "runtime"),
+        &conductor,
+        ("conductor", "conductor"),
         custody.clone(),
         "platform.config.event.plugin-configuration-changed",
     )
     .await;
+    // The four a store is asked on an internal row: the lake's shard raise
+    // and analytics' read at the book, the conductor's reads at the lake and
+    // the street. No public row names any pair of them but analytics and the
+    // book.
+    let mut stores = Vec::new();
+    for (asker, answerer, row) in [
+        ("lake", "bor", "platform.book.internal.raise-shard"),
+        ("analytics", "bor", "platform.book.internal.read-changes"),
+        ("conductor", "lake", "platform.lake.internal.read-changes"),
+        (
+            "conductor",
+            "street",
+            "platform.street.internal.read-changes",
+        ),
+    ] {
+        let asking = raw(&store_url(asker)).await;
+        let answering = raw(&store_url(answerer)).await;
+        let flying = in_flight(&asking, (asker, asker), answering, row).await;
+        stores.push((format!("{answerer} to {asker}"), flying));
+    }
     let loaded = |varz: &str| said_text(varz, "config_load_time");
     let before = loaded(&monitored("/varz").await).expect("config_load_time");
     println!("RELOAD-NOW");
@@ -1552,31 +1591,32 @@ async fn answers_in_flight_across_a_configuration_reload() {
         answered,
         [true, true, false],
         "after a configuration reload: the dashboard's answer to custody-test-1, the \
-         launcher's create-plugin answer to the runtime, a plugin's answer to the runtime"
+         launcher's create-plugin answer to the conductor, a plugin's answer to the conductor"
     );
+    let mut refused = Vec::new();
+    for (pair, flying) in stores {
+        if !flying.answered().await {
+            refused.push(pair);
+        }
+    }
+    assert_eq!(refused, Vec::<String>::new(), "refused after the reload");
 }
 
 #[tokio::test]
 async fn an_answer_reaches_its_caller_on_the_callers_own_inbox() {
     // Asked as custody-test-1 on what every sidecar asks, answered by the
-    // runtime's credential: the caller's client makes its inbox under its
-    // own prefix, `_INBOX.custody-test-1`, and the runtime answers on it by
-    // name, its grant publishing into every credential's inboxes, not
-    // through the broker's allow_responses.
+    // conductor's credential: the caller's client makes its inbox under its
+    // own prefix, `_INBOX.custody-test-1`, and the conductor answers on it by
+    // name, its grant publishing into the inboxes of those who may ask it,
+    // not through the broker's allow_responses.
     let asking = Bus::single(
         "custody-test-1",
         Arc::new(as_custody().await),
         Arc::new(meridian_clock::SystemClock),
     );
-    let runtime = NatsBackend::connect(
-        &std::env::var("MERIDIAN_TEST_BROKER_URL_RUNTIME")
-            .expect("MERIDIAN_TEST_BROKER_URL_RUNTIME is not set; run `make test-broker`."),
-    )
-    .await
-    .expect("could not reach the test broker as the runtime");
     let answering = Bus::single(
         "conductor",
-        Arc::new(runtime),
+        Arc::new(as_a_store("conductor").await),
         Arc::new(meridian_clock::SystemClock),
     );
     let topic = "platform.config.query.read-plugin-configuration";
@@ -1619,15 +1659,9 @@ async fn a_handler_knows_the_credential_that_asked_and_hears_no_other_name() {
         as_named("custody-test-1").await,
         as_named("custody-test-2").await,
     );
-    let runtime = NatsBackend::connect(
-        &std::env::var("MERIDIAN_TEST_BROKER_URL_RUNTIME")
-            .expect("MERIDIAN_TEST_BROKER_URL_RUNTIME is not set; run `make test-broker`."),
-    )
-    .await
-    .expect("could not reach the test broker as the runtime");
     let answering = Bus::single(
         "conductor",
-        Arc::new(runtime),
+        Arc::new(as_a_store("conductor").await),
         Arc::new(meridian_clock::SystemClock),
     );
     // Every sidecar asks it, and the conductor answers it; no other test
@@ -1683,15 +1717,9 @@ async fn a_handler_knows_the_credential_that_asked_and_hears_no_other_name() {
 async fn a_take_shard_sent_on_another_credentials_inbox_is_not_asked_as_it() {
     use meridian_bus::sender::{self, Dropped, Verified};
     let forging = raw("MERIDIAN_TEST_BROKER_URL_CUSTODY").await;
-    let runtime = NatsBackend::connect(
-        &std::env::var("MERIDIAN_TEST_BROKER_URL_RUNTIME")
-            .expect("MERIDIAN_TEST_BROKER_URL_RUNTIME is not set; run `make test-broker`."),
-    )
-    .await
-    .expect("could not reach the test broker as the runtime");
     let answering = Bus::single(
         "lake",
-        Arc::new(runtime),
+        Arc::new(as_a_store("lake").await),
         Arc::new(meridian_clock::SystemClock),
     );
     // Every sidecar may send it, and the lake answers it; no other test here
@@ -1773,6 +1801,10 @@ async fn only_the_dashboard_may_publish_an_access_change() {
     for credential in [
         "MERIDIAN_TEST_BROKER_URL_CUSTODY",
         "MERIDIAN_TEST_BROKER_URL_REFERENCE",
+        "MERIDIAN_TEST_BROKER_URL_BOR",
+        "MERIDIAN_TEST_BROKER_URL_CONDUCTOR",
+        "MERIDIAN_TEST_BROKER_URL_LAKE",
+        "MERIDIAN_TEST_BROKER_URL_STREET",
         "MERIDIAN_TEST_BROKER_URL_RUNTIME",
         "MERIDIAN_TEST_BROKER_URL_INSTRUMENT",
         "MERIDIAN_TEST_BROKER_URL_ANALYTICS",
@@ -1829,6 +1861,10 @@ async fn only_the_dashboard_may_subscribe_to_the_access_changed_announcement() {
         "MERIDIAN_TEST_BROKER_URL_CUSTODY",
         "MERIDIAN_TEST_BROKER_URL_CUSTODY_TWO",
         "MERIDIAN_TEST_BROKER_URL_REFERENCE",
+        "MERIDIAN_TEST_BROKER_URL_BOR",
+        "MERIDIAN_TEST_BROKER_URL_CONDUCTOR",
+        "MERIDIAN_TEST_BROKER_URL_LAKE",
+        "MERIDIAN_TEST_BROKER_URL_STREET",
         "MERIDIAN_TEST_BROKER_URL_RUNTIME",
         "MERIDIAN_TEST_BROKER_URL_INSTRUMENT",
         "MERIDIAN_TEST_BROKER_URL_ANALYTICS",
@@ -1846,7 +1882,7 @@ async fn only_the_dashboard_may_subscribe_to_the_access_changed_announcement() {
     dashboard.flush().await.unwrap();
     settle().await;
 
-    let conductor = raw("MERIDIAN_TEST_BROKER_URL_RUNTIME").await;
+    let conductor = raw("MERIDIAN_TEST_BROKER_URL_CONDUCTOR").await;
     let sent = mark("access-changed");
     conductor.publish(topic, sent.clone().into()).await.unwrap();
     conductor.flush().await.unwrap();
@@ -1867,18 +1903,13 @@ async fn only_the_dashboard_may_subscribe_to_the_access_changed_announcement() {
 async fn the_instrument_store_asks_for_the_plugin_catalogue_with_its_own_credential() {
     // Contract v20 (the product owner, 2026-10-11): the instrument store reads
     // the launch records by its own column in the contract, with a credential
-    // of its own; the runtime's shared one no longer carries its topics.
+    // of its own; no other store's carries its topics.
     let url = std::env::var("MERIDIAN_TEST_BROKER_URL_INSTRUMENT")
         .expect("MERIDIAN_TEST_BROKER_URL_INSTRUMENT is not set; run `make test-broker`.");
     let instrument = NatsBackend::connect(&url)
         .await
         .expect("could not reach the test broker as the instrument store");
-    let runtime = NatsBackend::connect(
-        &std::env::var("MERIDIAN_TEST_BROKER_URL_RUNTIME")
-            .expect("MERIDIAN_TEST_BROKER_URL_RUNTIME is not set; run `make test-broker`."),
-    )
-    .await
-    .expect("could not reach the test broker as the runtime");
+    let street_store = as_a_store("street").await;
     let listening = backend().await;
 
     let catalogue = "platform.config.query.read-plugin-catalogue";
@@ -1898,11 +1929,13 @@ async fn the_instrument_store_asks_for_the_plugin_catalogue_with_its_own_credent
         arrived(&mut asked, &ask).await,
         "the instrument store was refused the plugin catalogue with its own credential"
     );
-    let not_runtime = mark("runtime-as-instrument");
-    runtime.publish(applied, envelope(&not_runtime)).unwrap();
+    let not_instrument = mark("street-as-instrument");
+    street_store
+        .publish(applied, envelope(&not_instrument))
+        .unwrap();
     assert!(
-        !arrived(&mut heard, &not_runtime).await,
-        "the runtime's shared credential published the instrument store's topic"
+        !arrived(&mut heard, &not_instrument).await,
+        "the street's credential published the instrument store's topic"
     );
     let not_street = mark("instrument-as-street");
     instrument.publish(street, envelope(&not_street)).unwrap();
@@ -3434,6 +3467,8 @@ fn cluster_as(user: &str) -> String {
 
 #[path = "nats/answered.rs"]
 mod answered;
+#[path = "nats/login_refused.rs"]
+mod login_refused;
 #[path = "nats/named_owner.rs"]
 mod named_owner;
 #[path = "nats/refused_publish.rs"]

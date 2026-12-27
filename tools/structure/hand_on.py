@@ -9,7 +9,8 @@ A name another thing also has is matched by its call or its path: the group
 commits' and the sidecar's own `hand_on` are not the bus's. `crates/sim` ships
 nothing and models designs not taken, so it is not read. Neither is the grants
 table, generated from the contract: a retired topic's row leaves it with the
-contract's."""
+contract's. Nor is the list of what 32.0's shared login held, kept until v33:
+grants, which pass nothing on."""
 
 from __future__ import annotations
 
@@ -20,7 +21,7 @@ from typing import NamedTuple
 from .common import MARKER, text_of
 from .rust import shipped_files
 
-NOT_READ = ("crates/sim/", "crates/grants/src/broker_tables.rs")
+NOT_READ = ("crates/sim/", "crates/grants/src/broker_tables.rs", "crates/member/src/broker/runtime_32_0.rs")
 BUS, LAKE = "crates/bus/src/", "crates/lake/src/"
 
 
@@ -39,8 +40,7 @@ NAMES = (
     Name("the bus's `hand_on`", re.compile(r"\bfn\s+hand_on\b"), under=BUS),
     Name("`named_by_the_record`", re.compile(r"\bnamed_by_the_record\b")),
     Name("a mover's open handed on", re.compile(r"\b(?:opens_handed_on|handing_opens|serve_opens)\b")),
-    Name("the lake's `read-from-writer` topic", re.compile(r"\bread-from-writer\b"),
-         (BUS + "routing.rs",), "contract 32.1"),
+    Name("the lake's `read-from-writer` topic", re.compile(r"\bread-from-writer\b")),
     Name("a store's hand-on mark (`owners::hand_to`, `hand_to_named`, `answered_here`, `handed`)",
          re.compile(r"\bhand_to(?:_named)?\b|\bNOT_THIS_GROUPS\b"
                     r"|\bowners::(?:\{[^}]*\b)?(?:answered_here|handed)\b"),
@@ -88,4 +88,25 @@ def check_hand_on(root: Path, names: tuple[Name, ...] = NAMES) -> list[str]:
                                 "tools/structure/hand_on.py")
     for (path, ends), said in sorted(unmarked.items()):
         failures.append(f"hand-on: {path} holds {said}, with no `INTERIM(vNN): <the hand-on, until {ends}>` in it")
+    return failures
+
+
+# T20: the sender a reply inbox told, ended by the verified sender (M5 3.4),
+# and the four stores on one login, ended by a login each (3.2): no row of the
+# register is of either again. The shared login's own row stays while it does.
+SENDER_FILES = ("crates/bus/src/inbox.rs", "crates/bus/tests/nats.rs", "crates/config/src/tests.rs",
+                "crates/lake/src/tests/shards.rs")
+SENDER_SAID = re.compile(r"\breply-inbox\b|_INBOX\.runtime\b")
+SHARED_LOGIN = "crates/member/src/broker/runtime_32_0.rs"
+
+
+def check_sender_rows(root: Path, cfg: dict) -> list[str]:
+    register = cfg["interims_register"]
+    rows = [line.split("\t", 2) for line in (text_of(root, register) or "").splitlines() if line.count("\t") >= 2]
+    failures = [f"T20: {register} holds {place}'s \"{said[:80]}\": who sent a request is read from the subject the "
+                "broker delivered, and each store has its own login (M5 3.2, 3.4)" for _, place, said in rows
+                if place.rsplit(":", 1)[0] in SENDER_FILES or SENDER_SAID.search(said)]
+    if not any(place.rsplit(":", 1)[0] == SHARED_LOGIN and "`runtime`" in said for _, place, said in rows):
+        failures.append(f"T20: {register} holds no row for {SHARED_LOGIN}: where the login `runtime` has gone, this "
+                        "check's half of it goes too")
     return failures

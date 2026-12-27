@@ -9,10 +9,12 @@ import os
 import re
 import sqlite3
 import sys
+from unittest import mock
 
 import ended_ahead_self_test
 import moved_self_test
 import rolls_lapsed_self_test
+import rolls_login_self_test
 import rolls_self_test
 import rolls_times_self_test
 
@@ -94,6 +96,17 @@ def across_the_grammar_each_unready_pod_is_held_to_a_named_reason(holds):
     judged(False, "an upgraded pod ended with 1", pods=served + [stepped(exit_code=1), back("instrument")], said=both)
     judged(False, "an upgraded pod that ended with 75 not saying why",
            pods=served + [stepped(), back("instrument")], said={"instrument-old-x": refusal})
+    # A store that signs in as itself is refused at its login, and says that cause.
+    seats = [workload("launcher", 2, 2, 2, strategy=SURGE), workload("instrument", 2, 2, 2, strategy=SURGE),
+             workload("dashboard", 2, 2, 2, strategy=NO_SURGE), workload("conductor", 2, 1, 1, total=3, strategy=SURGE)]
+    pod = stepped()
+    pod["metadata"] = {"name": "conductor-new-a", "labels": {"meridian.dev/component": "conductor"}}
+    for want, said_so in ((True, cause.replace("subscriptions", "login")), (False, cause)):
+        judged(want, f"the conductor's kept writer stepped down, saying {said_so}", deployments=seats,
+               pods=[back("launcher", True), back("instrument", True), back("dashboard", True), pod, back("conductor")],
+               said={"conductor-old-x": refusal, "conductor-new-a": said_so})
+    judged(False, "the instrument store's kept writer saying a refused login's cause",
+           pods=served + [stepped(), back("instrument")], said={**both, "instrument-new-a": cause.replace("subscriptions", "login")})
     judged(False, "a pod of the upgraded release not ready",
            pods=served + [copy("instrument-new-a", "instrument", ours, False), back("instrument")])
     judged(False, "a refused pod that is not Running", pods=served + kept("instrument")
@@ -161,6 +174,9 @@ def across_the_grammar_each_unready_pod_is_held_to_a_named_reason(holds):
           f"the wait ends held to its reasons, nothing moved ({ended!r}, {left}, {asked})")
     holds(refusal_said({"instrument-old-x": f"{refusal}\n{refusal} again"}) == [f"instrument-old-x: {refusal}"], True,
           "and a refused pod's first line saying so is kept to be said")
+    login = "ERROR meridian_bus::nats::login: the broker refused this member's login user=\"conductor\""
+    holds(refusal_said({"conductor-new-a": f"INFO up\n{login}\n{login} again"}) == [f"conductor-new-a: {login}"], True,
+          "and so is one whose login was refused")
 
     class Answered:
         def __init__(self, stdout):
@@ -1344,9 +1360,13 @@ def self_test():
           "a broker server not ready is said, and no time given for the last")
     across_the_grammar_each_unready_pod_is_held_to_a_named_reason(holds)
     a_restarted_containers_last_words_are_read_at_the_check(holds)
-    rolls_self_test.self_test(holds)
-    rolls_times_self_test.self_test(holds)
+    # The stores of these cases are refused what they ask on a connection, as
+    # the instrument store is; rolls_login_self_test.py has the refused login.
+    with mock.patch.object(rolls_self_test.rolls, "by_its_own_login", lambda component: False):
+        rolls_self_test.self_test(holds)
+        rolls_times_self_test.self_test(holds)
     rolls_lapsed_self_test.self_test(holds)
+    rolls_login_self_test.self_test(holds)
     ended_ahead_self_test.self_test(holds)
     moved_self_test.self_test(holds)
     for line in failed:

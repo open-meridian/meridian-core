@@ -17,7 +17,7 @@ use meridian_pb::v1::RegisterRequest;
 use meridian_sidecar::{owner_map, Identity, Sidecar};
 use prost::Message;
 
-use super::as_the_runtime::{held, runtime_bus};
+use super::as_a_store::{held, store_bus};
 use super::asks_the_lake::{answers, lake_member, the_record, the_writer_with_no_reader_left};
 use super::by_the_conductor::once_the_conductor_answers;
 
@@ -101,7 +101,7 @@ fn answer_past_a_lowering(request: &ReadOwnerMapRequest) -> ReadOwnerMapReply {
 
 /// What a plugin may write, which its sidecar holds it to.
 async fn configured() -> Bus {
-    let configuring = runtime_bus("configuring", "conductor").await;
+    let configuring = store_bus("configuring", "conductor").await;
     configuring.serve(READ_CONFIGURATION, |_| {
         let configuration = PluginConfiguration {
             plugin_instance_id: "operations-test-1".into(),
@@ -119,7 +119,7 @@ async fn configured() -> Bus {
 /// The book's writer of `group`, a stand-in, and where it was asked to
 /// record each break.
 async fn the_book(name: &str, group: u32) -> (Bus, Arc<Mutex<Vec<String>>>) {
-    let book = runtime_bus(name, "bor").await;
+    let book = store_bus(name, "bor").await;
     let heard = Arc::new(Mutex::new(Vec::new()));
     let hearing = Arc::clone(&heard);
     book.serve(RECORD_BREAK, move |_| {

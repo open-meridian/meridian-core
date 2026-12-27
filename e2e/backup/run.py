@@ -275,6 +275,7 @@ def held():
         "dashboard public keys": digest(keys),
         "database passwords": digest(secret(f"{FULL}-database-passwords")),
         "broker credentials": digest(secret(f"{FULL}-broker")),
+        "the stores' broker credentials": digest(secret(f"{FULL}-broker-stores")),
     }
 
 

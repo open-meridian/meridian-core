@@ -18,7 +18,7 @@ use meridian_bus::routing::ANY;
 use meridian_bus::{Backend as _, Bus, BusError, Envelope, NatsBackend};
 use meridian_changes::groups::Groups;
 
-use super::as_the_runtime::{held, runtime_bus};
+use super::as_a_store::{held, store_bus};
 use super::what_answers::{answered_at, asked_as_tests, asker, is_no_change_log};
 
 /// The lake's rows the contract gives to its readers.
@@ -40,7 +40,7 @@ async fn each_member_of_the_lake_answers_its_own_owner_values_and_no_others() {
     let none = BTreeSet::new();
 
     // Writer group 1's writer: what it registers, at g1 alone.
-    let first = Arc::new(runtime_bus("lake", "lake").await);
+    let first = Arc::new(store_bus("lake", "lake").await);
     first.serve_only(|topic| {
         let split = topic == meridian_lake::service::SPLIT_PARTITION;
         (meridian_lake::service::is_record_write(topic) || split) && is_no_change_log(topic)
@@ -62,7 +62,7 @@ async fn each_member_of_the_lake_answers_its_own_owner_values_and_no_others() {
     }
 
     // A reader of both groups' databases: the readers' rows, at each.
-    let reading = Arc::new(runtime_bus("lake", "lake").await);
+    let reading = Arc::new(store_bus("lake", "lake").await);
     reading.serve_only(|topic| meridian_bus::read_after::is_read(topic) && is_no_change_log(topic));
     let _reading =
         meridian_lake::service::serve(Arc::clone(&reading), lake_store(), meridian_member::clock());
@@ -78,7 +78,7 @@ async fn each_member_of_the_lake_answers_its_own_owner_values_and_no_others() {
 
     // Group 0's writer: at g0 every row it answers `any`, and the readers'
     // rows at r0, with no reader left to answer them.
-    let zero = Arc::new(runtime_bus("lake", "lake").await);
+    let zero = Arc::new(store_bus("lake", "lake").await);
     zero.serve_only(is_no_change_log);
     let _zero = meridian_lake::service::serve_grouped(
         Arc::clone(&zero),

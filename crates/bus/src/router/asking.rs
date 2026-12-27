@@ -179,9 +179,16 @@ impl Bus {
         self.backend_for(topic).reconnect().await
     }
 
-    /// Send as `sender` from now on (M5 4.1): the component's name where
-    /// its credential is the runtime's shared one (Q2, condition 1), else
-    /// the credential's user, which the bus takes from its URL by itself.
+    /// What every server of the broker `topic` is routed to answers this
+    /// member's login, asked at once
+    /// ([`crate::backend::Backend::login_refused`]).
+    pub async fn login_refused(&self, topic: &str) -> crate::backend::LoginAnswer {
+        self.backend_for(topic).login_refused().await
+    }
+
+    /// Send as `sender` from now on (M5 4.1): the component's name, which
+    /// a store's own login is too (M5 section 9); without this call, the
+    /// credential's user, which the bus takes from its URL by itself.
     pub fn send_as(&self, sender: &str) -> Result<(), String> {
         if !routing::is_sender(sender) {
             return Err(format!("{sender:?} cannot stand as a sender segment"));

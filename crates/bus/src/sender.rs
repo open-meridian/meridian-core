@@ -68,14 +68,13 @@ pub use streamed::Streamed;
 /// The deployment's own components, as the contract names them.
 pub use crate::bus_tables::COMPONENTS;
 
-/// The runtime's credential: no component's name, and one of the
+/// The login 32.0's stores share: no component's name, and one of the
 /// deployment's own.
-// INTERIM(v32): the runtime's credential, shared by four components, is classed a component by a name of its own beside the contract's, until B3 part 3 gives each its own credential (M5 3.2)
+// INTERIM(v33): the login `runtime`, which 32.0's stores share, is classed a component by a name of its own beside the contract's, until v33 drops that login
 const RUNTIME: &str = "runtime";
 
-/// The components sharing the runtime's credential, whose client makes its
-/// inboxes under `_INBOX.runtime.` (`meridian_grants::broker_tables::
-/// RUNTIME_COMPONENTS`).
+/// The four stores, which at 32.0 share one login, whose client makes its
+/// inboxes under `_INBOX.runtime.`.
 pub const RUNTIME_COMPONENTS: [&str; 4] = ["bor", "conductor", "lake", "street"];
 
 /// What a request's sender is (step 4).
@@ -400,11 +399,7 @@ const STANDING: &str = "platform.analytics.internal.standing.*";
 const ANALYTICS: &str = "analytics";
 
 fn answered_to_its_own(sender: &str, reply: &str) -> bool {
-    if crate::inbox::owner(reply) == Some(sender) {
-        return true;
-    }
-    // INTERIM(v32): the four components sharing the runtime's credential ask on its inboxes, `_INBOX.runtime.`, so a reply subject under that prefix is accepted for any of their four sender segments, and the check does not tell them apart, until B3 part 3 gives each its own credential (M5 3.2)
-    RUNTIME_COMPONENTS.contains(&sender) && crate::inbox::owner(reply) == Some("runtime")
+    crate::inbox::owner(reply) == Some(sender)
 }
 
 /// Whether `topic` is the row a lake member hands a write on by, to its
@@ -896,54 +891,38 @@ mod tests {
         .is_ok());
     }
 
-    /// Step 3 under the runtime's shared credential, until part 3: its four
-    /// components ask on its inboxes, and no other sender may.
+    /// Step 3 beside the login 32.0's stores share: one of the four asks on
+    /// its own inboxes, and a reply under that login's is another's.
     #[test]
-    fn the_runtimes_components_are_answered_on_its_inboxes() {
+    fn a_store_is_not_answered_on_the_shared_logins_inboxes() {
         for component in RUNTIME_COMPONENTS {
-            assert!(check(
-                &sent(component, "any"),
-                TAKE,
-                "any",
-                "_INBOX.runtime.a.1",
-                true
-            )
-            .is_ok());
+            let asked = |reply: &str| check(&sent(component, "any"), TAKE, "any", reply, true);
+            assert!(asked(&format!("_INBOX.{component}.a.1")).is_ok());
+            assert_eq!(
+                asked("_INBOX.runtime.a.1"),
+                Err(Dropped::Reply),
+                "{component}"
+            );
         }
+    }
+
+    /// The hand-on's pass keeps its first asker's reply subject, on the
+    /// lake's record row alone, until A2: the book hands nothing on, so a
+    /// reply subject of another's is dropped there.
+    #[test]
+    fn a_request_handed_on_keeps_its_first_askers_reply() {
+        let record = crate::owners::INTERNAL_RECORD;
+        let command = "platform.book.internal.command";
         assert_eq!(
             check(
-                &sent("instrument", "any"),
-                TAKE,
+                &format!("{command}.bor.any"),
+                command,
                 "any",
-                "_INBOX.runtime.a.1",
+                "_INBOX.custody-test-1.x",
                 true
             ),
             Err(Dropped::Reply)
         );
-    }
-
-    /// The hand-on's pass keeps its first asker's reply subject, on the
-    /// lake's record row alone, until A2: the book hands nothing on, nor
-    /// does a reader, so a reply subject of another's is dropped there.
-    #[test]
-    fn a_request_handed_on_keeps_its_first_askers_reply() {
-        let record = crate::owners::INTERNAL_RECORD;
-        for (row, by) in [
-            ("platform.book.internal.command", "bor"),
-            ("platform.lake.internal.read-from-writer", "lake"),
-        ] {
-            assert_eq!(
-                check(
-                    &format!("{row}.{by}.any"),
-                    row,
-                    "any",
-                    "_INBOX.custody-test-1.x",
-                    true
-                ),
-                Err(Dropped::Reply),
-                "{row}"
-            );
-        }
         assert!(check(
             &format!("{record}.lake.any"),
             record,
@@ -990,15 +969,15 @@ mod tests {
         assert_eq!(dropped_from("member-1", Dropped::Reply), before);
     }
 
-    /// A store's shard raise takes the sender (4.3): the lake's, on the
-    /// runtime's inbox, is verified as the lake; an inbox not its own, or
+    /// A store's shard raise takes the sender (4.3): the lake's, on its
+    /// own inbox, is verified as the lake; an inbox not its own, or
     /// the five-token form, is dropped.
     #[test]
     fn a_shard_raise_is_checked_as_its_sender_on_its_six_tokens() {
         let topic = "platform.book.internal.raise-shard";
         let asked = format!("{topic}.lake.g1");
         assert_eq!(
-            check(&asked, topic, "g1", "_INBOX.runtime.x", true),
+            check(&asked, topic, "g1", "_INBOX.lake.x", true),
             Ok(Verified::Sender(Sender {
                 name: "lake".into(),
                 class: Class::Component,
@@ -1009,7 +988,7 @@ mod tests {
             Err(Dropped::Reply)
         );
         assert_eq!(
-            check(&format!("{topic}.1"), topic, "g1", "_INBOX.runtime.x", true),
+            check(&format!("{topic}.1"), topic, "g1", "_INBOX.lake.x", true),
             Err(Dropped::Unparsed)
         );
     }
@@ -1034,7 +1013,6 @@ mod tests {
             ("config", "read-changes", "conductor"),
             ("lake", "raise-shard", "lake"),
             ("lake", "read-changes", "lake"),
-            ("lake", "read-from-writer", "lake"),
             ("lake", "record", "lake"),
             ("reference", "read-changes", "instrument"),
             ("street", "read-changes", "street"),
@@ -1117,7 +1095,7 @@ mod tests {
             held += 1;
         }
         assert_eq!(exempt, [crate::owners::INTERNAL_RECORD]);
-        assert_eq!(held, crate::bus_tables::REQUESTS.len() + 9);
+        assert_eq!(held, crate::bus_tables::REQUESTS.len() + 8);
         // The analytics relay's row, the credential being analytics'.
         let standing = "platform.analytics.internal.standing.member-1";
         assert_eq!(

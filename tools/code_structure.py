@@ -140,6 +140,9 @@ T5  No member of a store hands a request on (M5 section 9): the names that
     did are absent from shipped code, and those the lake's write of rows
     still uses are in the files structure/hand_on.py lists alone, each with
     an INTERIM(vNN): reason saying what ends it.
+T20 The register holds no row of the interims M5 section 9 ended, the sender
+    read from a reply inbox and the stores' shared inboxes, and holds the
+    login `runtime`'s while that login is kept.
     Baselines and allowlists change only in a commit with a
     `Baseline-Change:` trailer saying why, and a ratchet's baseline only goes
     down.
@@ -157,7 +160,7 @@ from structure.baselines import check_baselines
 from structure.conformance import check_conformance
 from structure.blocking import check_blocking
 from structure.failing_first import branch_of, check_failing_first, queue_branch
-from structure.hand_on import check_hand_on
+from structure.hand_on import check_hand_on, check_sender_rows
 from structure.interims import check_interims
 from structure.licences import check_licences
 from structure.pins import check_pins
@@ -229,7 +232,7 @@ def main(argv: list[str]) -> int:
     elif command == "write-paths":
         found = check_write_paths(root, cfg)
     elif command == "hand-on":
-        found = check_hand_on(root)
+        found = check_hand_on(root) + check_sender_rows(root, cfg)
     elif command == "baselines":
         if "--base" not in argv:
             return 2

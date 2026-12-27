@@ -2612,25 +2612,6 @@
       "interim": null,
       "kind": "event",
       "message": [
-        "OwnerMapChangedEvent"
-      ],
-      "publisher": [
-        "conductor"
-      ],
-      "publisher_scoped": false,
-      "queue_group": null,
-      "subject_form": "event",
-      "subscriber": [
-        "sidecar"
-      ],
-      "topic": "platform.config.event.owner-map-changed"
-    },
-    {
-      "also_granted": null,
-      "delivery": null,
-      "interim": null,
-      "kind": "event",
-      "message": [
         "SignInRecord"
       ],
       "publisher": [
@@ -3293,6 +3274,27 @@
         "conductor"
       ],
       "topic": "platform.config.query.read-venue-catalogue"
+    },
+    {
+      "also_granted": null,
+      "delivery": null,
+      "interim": null,
+      "kind": "event",
+      "message": [
+        "OwnerMapChangedEvent"
+      ],
+      "publisher": [
+        "conductor"
+      ],
+      "publisher_scoped": false,
+      "queue_group": null,
+      "subject_form": "event",
+      "subscriber": [
+        "sidecar",
+        "dashboard",
+        "analytics"
+      ],
+      "topic": "platform.config.{scope}.event.owner-map-changed"
     },
     {
       "also_granted": null,
@@ -4147,23 +4149,7 @@
     {
       "also_granted": [],
       "delivery": null,
-      "interim": null,
-      "kind": "query",
-      "publisher": [
-        "lake"
-      ],
-      "publisher_scoped": false,
-      "queue_group": "lake",
-      "subject_form": "internal",
-      "subscriber": [
-        "lake"
-      ],
-      "topic": "platform.lake.internal.read-from-writer"
-    },
-    {
-      "also_granted": [],
-      "delivery": null,
-      "interim": null,
+      "interim": "INTERIM(v32)",
       "kind": "command",
       "publisher": [
         "lake"

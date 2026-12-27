@@ -5,13 +5,13 @@ use std::sync::Arc;
 
 use meridian_bus::routing::ANY;
 
-use super::as_the_runtime::{held, runtime_bus};
+use super::as_a_store::{held, store_bus};
 use super::what_answers::{answered_at, asker, is_no_change_log};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_books_writer_answers_at_its_groups_owner_value_every_row_it_serves() {
     let asker = asker().await;
-    let book = Arc::new(runtime_bus("bor", "bor").await);
+    let book = Arc::new(store_bus("bor", "bor").await);
     book.serve_only(is_no_change_log);
     meridian_bor::service::serve(
         Arc::clone(&book),

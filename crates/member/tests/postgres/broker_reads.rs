@@ -13,8 +13,8 @@ use std::time::Duration;
 use meridian_bus::{Bus, NatsBackend};
 use prost::Message as _;
 
-#[path = "../at_a_broker/as_the_runtime.rs"]
-mod as_the_runtime;
+#[path = "../at_a_broker/as_a_store.rs"]
+mod as_a_store;
 mod asks;
 #[path = "../at_a_broker/asks_the_lake.rs"]
 mod asks_the_lake;
@@ -24,7 +24,7 @@ mod owners;
 #[path = "../at_a_broker/what_answers.rs"]
 mod what_answers;
 
-use as_the_runtime::runtime_bus;
+use as_a_store::store_bus;
 
 /// One page of `domain`'s control partition: `changes` after sequence 0,
 /// nothing after.
@@ -91,8 +91,7 @@ fn asks(heard: &Arc<Mutex<BTreeMap<&'static str, Arc<AtomicUsize>>>>, domain: &s
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_book_and_the_conductor_read_other_stores_change_logs_as_themselves() {
-    // The runtime's four stores' change logs, each served as its own
-    // component; the instrument store's by its own credential.
+    // Each store's change log, served on that store's own credential.
     let mut servers = BTreeMap::new();
     for (domain, component) in [
         ("lake", "lake"),
@@ -102,7 +101,7 @@ async fn the_book_and_the_conductor_read_other_stores_change_logs_as_themselves(
     ] {
         servers.insert(
             domain,
-            runtime_bus(&format!("{component}-serving"), component).await,
+            store_bus(&format!("{component}-serving"), component).await,
         );
     }
     let heard = serve_logs(
@@ -132,7 +131,7 @@ async fn the_book_and_the_conductor_read_other_stores_change_logs_as_themselves(
 
     // The book raises its plugin shard fences to the lake's records of the
     // takes (review c5a H1), asking as bor, as bor-bin's bus does.
-    let book = runtime_bus("bor-1", "bor").await;
+    let book = store_bus("bor-1", "bor").await;
     let epochs = meridian_member::shards::recorded_epochs(&book)
         .await
         .expect("the book read the lake's records of the takes");
@@ -141,7 +140,7 @@ async fn the_book_and_the_conductor_read_other_stores_change_logs_as_themselves(
     // The conductor's Resilience history reads every store's control
     // partition, asking as the conductor: the lake's, the book's and the
     // street's are granted (row 32), and its own config's.
-    let conductor = runtime_bus("conductor-1", "conductor").await;
+    let conductor = store_bus("conductor-1", "conductor").await;
     let before: BTreeMap<&str, usize> = ["lake", "book", "street", "config"]
         .into_iter()
         .map(|domain| (domain, asks(&heard, domain)))
@@ -161,9 +160,9 @@ async fn the_book_and_the_conductor_read_other_stores_change_logs_as_themselves(
     // Granting it is a separate proposal; this assertion changes with it.
     assert_eq!(reference_asked.load(Ordering::SeqCst), 0);
 
-    // No asker beyond the row's: the runtime asking the lake's log as the
-    // street is refused, and nothing reaches the lake.
-    let street = runtime_bus("street-1", "street").await;
+    // No asker beyond the row's: the street asking the lake's log is
+    // refused, and nothing reaches the lake.
+    let street = store_bus("street-1", "street").await;
     let was = asks(&heard, "lake");
     let refused = street
         .call(

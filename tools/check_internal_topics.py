@@ -38,6 +38,9 @@ SOURCES = "crates"
 SEGMENT = r"[A-Za-z0-9_{}*>:?-]+"
 INTERNAL_LITERAL = re.compile(rf"platform\.[a-z0-9{{}}_-]+\.internal(?:\.{SEGMENT})+")
 TEST_DIR_NAMES = {"tests"}
+# What 32.0's shared login held, granted from that list until v33 and used by
+# no code of core's.
+NOT_USED = "crates/member/src/broker/runtime_32_0.rs"
 RS_TEST_FILE = re.compile(r"\A(?:.+_test|test_.+|tests)\.rs\Z")
 # `#[cfg(test)]` and `#[cfg(all(test, ...))]`, never `#[cfg(not(test))]`.
 RUST_CFG_TEST = re.compile(r"#\[\s*cfg\s*\((?P<body>[^\]]*)\)\s*\]")
@@ -145,7 +148,8 @@ def live_code(text: str) -> str:
 
 
 def is_test_file(path: pathlib.Path) -> bool:
-    return any(part in TEST_DIR_NAMES for part in path.parts) or bool(RS_TEST_FILE.match(path.name))
+    return (any(part in TEST_DIR_NAMES for part in path.parts) or bool(RS_TEST_FILE.match(path.name))
+            or path.as_posix().endswith(NOT_USED))
 
 
 def internal_rows(topics: pathlib.Path) -> list[str]:

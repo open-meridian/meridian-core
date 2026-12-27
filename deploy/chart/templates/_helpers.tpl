@@ -1166,19 +1166,10 @@ migrate-url
 {{- .Values.broker.existingSecret | default (printf "%s-broker" (include "meridian-runtime.fullname" .)) -}}
 {{- end -}}
 
-{{- define "meridian-runtime.runtimeBrokerKey" -}}
-{{- /*
-  Which key in the broker Secret the stores and the conductor read.
-
-  They share one credential, because the registry gives them one set of
-  topics: the generator writes it as `runtime`. An administrator naming their
-  own Secret keeps naming their own keys.
-*/ -}}
-{{- if .Values.broker.existingSecret -}}
-{{- .key -}}
-{{- else -}}
-runtime
-{{- end -}}
+{{- define "meridian-runtime.brokerStoresSecret" -}}
+{{- /* Where a store or the conductor reads its own: the chart's are in a
+       Secret of their own, which a rollback leaves whole (broker.yaml). */ -}}
+{{- .Values.broker.existingSecret | default (printf "%s-broker-stores" (include "meridian-runtime.fullname" .)) -}}
 {{- end -}}
 
 {{- define "meridian-runtime.databaseSecret" -}}

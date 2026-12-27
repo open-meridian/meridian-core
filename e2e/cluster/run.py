@@ -31,6 +31,7 @@ import rollout
 import staying
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools"))
+import broker_logins  # noqa: E402
 import chart_restricted  # noqa: E402
 
 # What home's header shows a deployment admin and nobody else: the gear to
@@ -1354,7 +1355,9 @@ spec:
         schemas = schemas_now()
         across = across_the_grammar(s)
         floor_found(schemas)
+        logins = broker_logins_held(s)
         upgraded(s)
+        logins.upgraded()
         kept_by_the_first_upgrade(s, held)
         owned_after_the_upgrade(s, owned)
         if backed is not None:
@@ -1386,8 +1389,9 @@ spec:
             f"after the upgrade {who} signs in, and is still a deployment admin: {status}",
         )
         rolled_back(s)
+        logins.upgraded_over_itself()
         not_walked_again(s)
-        rolled_back_to_published(s, settled, owned, schemas, session, across)
+        rolled_back_to_published(s, settled, owned, schemas, session, across, logins)
         return verdict(s)
 
     if WAY_IN["by"] == "password":
@@ -2725,13 +2729,6 @@ def applied(instance):
     return [owner for owner in owners(instance) if owner.startswith("Apply:")]
 
 
-def digests(data):
-    """Each key of a Secret's data with a digest of its value, never the value."""
-    import hashlib
-
-    return {key: hashlib.sha256(str(value).encode()).hexdigest() for key, value in (data or {}).items()}
-
-
 def rendered_for(helm):
     """The launched plugins' Secret as this checkout's chart renders it for
     an upgrade `helm` would make, nothing changed: a server dry run, which
@@ -2762,7 +2759,7 @@ def rendered_for(helm):
                     break
                 key, _, value = line.strip().partition(": ")
                 data[key] = value.strip("'\"")
-        return digests(data), ""
+        return broker_logins.digests(data), ""
     return None, f"its manifest states no Secret {LAUNCHED_SECRET}"
 
 
@@ -2846,7 +2843,7 @@ def co_owned(s):
 
     if HELM_3:
         stated, why = rendered_for(HELM_3)
-        now = digests(json.loads(kubectl("get", "secret", LAUNCHED_SECRET, "-o", "json")).get("data"))
+        now = broker_logins.digests(json.loads(kubectl("get", "secret", LAUNCHED_SECRET, "-o", "json")).get("data"))
         s.check(
             stated is not None and len(now) == 4 and stated == now,
             f"for {run(HELM_3, 'version', '--short')}, whose merge deletes what a manifest stops stating, "
@@ -2887,7 +2884,7 @@ def stated_over(helm, release, namespace, values):
                     break
                 key, _, value = line.strip().partition(": ")
                 data[key] = value.strip("'\"")
-        return digests(data), ""
+        return broker_logins.digests(data), ""
     return None, f"its manifest states no Secret {name}"
 
 
@@ -2950,7 +2947,7 @@ def told_by_helms_own_entry(s):
     def asked(case, expected):
         stated, why = stated_over(HELM, release, namespace, values)
         s.check(
-            stated is not None and stated == digests(expected),
+            stated is not None and stated == broker_logins.digests(expected),
             f"{case}, this chart states {'every key as held' if expected else 'no key'} for a Helm 4: "
             + (f"{sorted(stated)} of {sorted(held)}, the Secret's entries {entries()}"
                if stated is not None else f"not rendered ({why})"),
@@ -3441,7 +3438,22 @@ def not_walked_again(s):
             f"the upgrade, {first and first['seconds']}s, within one readiness period ({second and second['period']}s)")
 
 
-def rolled_back_to_published(s, settled, before, schemas, session, across=False):
+def broker_logins_held(s):
+    """The stores' broker logins, held over this run (broker_logins.py)."""
+    def connections():
+        local, forward = forwarded(f"{FULL}-broker-0", 8222)
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{local}{broker_logins.CONNECTIONS}", timeout=10) as said:
+                return [json.loads(said.read())]
+        finally:
+            forward.kill()
+    return broker_logins.Logins(
+        s, kubectl, connections, lambda: json.loads(kubectl(
+            "get", "pods", "-l", f"app.kubernetes.io/instance={RELEASE}", "-o", "json"))["items"], f"{FULL}-broker",
+        run(HELM, "version", "--short"))
+
+
+def rolled_back_to_published(s, settled, before, schemas, session, across=False, logins=None):
     """The way back, and up again. Rolled
     back over this checkout's chart to the published chart's revision, as
     `meridian rollback-deployment` runs it: its pods run as the published
@@ -3469,6 +3481,7 @@ def rolled_back_to_published(s, settled, before, schemas, session, across=False)
         return
     floor_held(s, "after the upgrade", written=True)
     images_on_every_node(s, "before the rollback")
+    ahead = broker_logins.Ahead(s, kubectl, apply, psql, f"{FULL}-broker", f"{FULL}-bor")
     back = subprocess.run([HELM, "rollback", RELEASE, str(settled), "--namespace", NAMESPACE, "--timeout", "10m"],
                           capture_output=True, text=True, errors="replace")
     s.check(back.returncode == 0, f"rolled back to the published chart's revision {settled}"
@@ -3477,6 +3490,7 @@ def rolled_back_to_published(s, settled, before, schemas, session, across=False)
         return
     rolled_back_as_ruled(s, "rolled back to the published chart", moved, across=across)
     floor_held(s, "rolled back", rolled_back=True)
+    logins.rolled_back()
     # Across a config migration the published release's conductor refuses it,
     # and with one copy none serves (as ruled): its user, its key and the
     # enrolment marker are read again after the second upgrade. The same
@@ -3519,6 +3533,7 @@ def rolled_back_to_published(s, settled, before, schemas, session, across=False)
         s.check(marker.split("\n")[-1:] == [f"{PUBLISHED_USERS['conductor']} 600"],
                 f"rolled back: the enrolment marker written again by {PUBLISHED_USERS['conductor']}, 0600 ({marker})")
 
+    ahead.shown()
     repository, _, tag = IMAGE.rpartition(":")
     images_on_every_node(s, "before the second upgrade")
     again = subprocess.run([HELM, "upgrade", RELEASE, CHART, "--namespace", NAMESPACE, "--reset-then-reuse-values",
@@ -3529,6 +3544,7 @@ def rolled_back_to_published(s, settled, before, schemas, session, across=False)
     if again.returncode != 0:
         return
     rolled_out(s, "upgraded again")
+    logins.upgraded_again()
     floor_held(s, "upgraded again, the floor adopted")
     if moved:
         migrated_nothing(s, "upgraded again", moved)

@@ -347,6 +347,7 @@ impl PostgresStore {
             ))
         };
         // Asked no more once it has not answered: each ask waits as long.
+        // INTERIM(v33): this look's session with the ownership record is opened with no bound of its own, so where the record's server takes the connection and never answers, the look, and a write that waits on it, is held for as long as that lasts (seen with a test's opener; the shipped one by reading); ended by the proposal for M2 4.1.1(d), which bounds a take on such a server
         let mut record = (placing.open)().map_err(|failed| silent(&failed));
         // One group's take names no dataset begun since the seed, which may
         // be every one: their rows are read together.

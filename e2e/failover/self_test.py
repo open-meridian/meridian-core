@@ -1480,6 +1480,8 @@ from self_test_second_database import (  # noqa: E402,F401
     TheClassAsksForItsArrangement,
     TheSecondDatabaseIsHeldToEachOfTheTen,
 )
+from self_test_broker_logins import TheStoresBrokerLogins  # noqa: E402,F401
+from self_test_upgrade_answers import HowLongAComponentWentUnanswered, TheAskingThread, WhatIsAsked  # noqa: E402,F401
 # A move's writes and its key sent again, one planted fault for each assertion.
 from self_test_one_outcome import (  # noqa: E402,F401
     ABrokersServerLost, AFrozenHoldersShareEnds, AKeyIsFoundWhereItsAccountMoved, EveryWriteOfAMoveEndsInOneOutcome, TheDriverSaysHowEachWriteEnded)

@@ -7,6 +7,9 @@
 //! the mover never opens at another group's partition.
 
 use super::*;
+
+#[path = "moved_in/unchained.rs"]
+mod unchained;
 use meridian_bor::partition_moves::{Asked, Ended};
 use meridian_bor::store::StoreError;
 use meridian_changes::assignment::{self, Assigned, Item};

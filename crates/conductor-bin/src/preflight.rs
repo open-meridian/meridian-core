@@ -36,6 +36,8 @@
 //! - **Plugins:** the launched instances, each keeping the sidecar it runs
 //!   until relaunched: one launched before per-credential inboxes is
 //!   blocked, since this release's broker refuses its inboxes (INTERIM(v33)).
+//! - **Broker logins:** where the broker is the administrator's own, that each
+//!   store's key in its Secret holds that store's own login.
 //! - **Backups:** the newest backup's age.
 
 use std::path::Path;
@@ -45,6 +47,9 @@ use meridian_member::quantity;
 use meridian_member::reach::with_causes;
 use prost::Message;
 use serde_json::{json, Value};
+
+mod broker_logins;
+use broker_logins::{judge_broker_logins, BrokerLogin};
 
 /// A check's answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -832,6 +837,9 @@ pub struct Inputs {
     pub backup_configured: bool,
     /// The launched plugins' sidecars, where the chart read them.
     pub sidecars: Option<Sidecars>,
+    /// The stores' keys in the administrator's own broker Secret; none where
+    /// the chart brings the broker, and makes their logins itself.
+    pub broker_logins: Vec<BrokerLogin>,
     pub now_ns: i64,
     /// How long, in all, a database is waited for before it is said not to
     /// answer: [`DATABASE_WAITS_AT_MOST`] from the chart's hook; nothing, one
@@ -884,6 +892,7 @@ impl Inputs {
                 var("MERIDIAN_PREFLIGHT_SIDECARS_READ").is_some(),
                 var("MERIDIAN_PREFLIGHT_LAUNCHED_SIDECARS"),
             ),
+            broker_logins: broker_logins::read(var),
             now_ns,
             database_waits_at_most: DATABASE_WAITS_AT_MOST,
         }
@@ -1060,6 +1069,7 @@ fn setting_bytes(client: &mut postgres::Client, name: &str) -> Option<u64> {
 /// answer within [`Inputs::database_waits_at_most`] blocks, saying why.
 pub fn run(inputs: &Inputs) -> Vec<Finding> {
     let mut findings = Vec::new();
+    findings.extend(judge_broker_logins(&inputs.broker_logins));
     // One limit for every store: most share one database, and one that is
     // not there is waited for once, not once a store.
     let deadline = Instant::now() + inputs.database_waits_at_most;

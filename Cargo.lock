@@ -2402,7 +2402,9 @@ dependencies = [
  "meridian-config",
  "meridian-domain",
  "meridian-first-run",
+ "meridian-grants",
  "meridian-member",
+ "meridian-pb",
  "prost 0.13.5",
  "serde_json",
  "tokio",
@@ -2445,7 +2447,7 @@ dependencies = [
 [[package]]
 name = "meridian-pb"
 version = "0.1.0"
-source = "git+https://github.com/open-meridian/meridian-schema.git?rev=cf9f4cffc6a2168994445c1ce67c0bb1028a5869#cf9f4cffc6a2168994445c1ce67c0bb1028a5869"
+source = "git+https://github.com/open-meridian/meridian-schema.git?rev=d2593254fa7f639717437784d4049001219b2b95#d2593254fa7f639717437784d4049001219b2b95"
 dependencies = [
  "prost 0.13.5",
  "tonic",

@@ -10079,7 +10079,10 @@ pub struct EntryMeta {
     /// ISO 8601: the business date it stands for.
     #[prost(string, tag = "6")]
     pub effective_date: ::prost::alloc::string::String,
-    /// The control partition's sequence in force (decisions/024's note).
+    /// The control partition's sequence in force: for an act an instruction can
+    /// refuse, the one its gate read; for any other, the latest the member had
+    /// read, lower than the one in force only while the control partition's
+    /// database did not answer.
     #[prost(uint64, tag = "7")]
     pub control_sequence: u64,
     /// Each instrument it names, with the reference record's version in force
@@ -16511,6 +16514,14 @@ pub enum AlertKind {
     BookingHeld = 2,
     /// `compliance`'s own, through RaiseAlert.
     Compliance = 3,
+    /// A later fact or withdrawal the book recorded whole, where what earlier
+    /// acts put on the account's lots could not all be stated again: an
+    /// adjustment no longer on its lot, or on it again, or a withdrawal recorded
+    /// without the acts since applied again. Raised by the book, its reason
+    /// naming what a person has to look at. Acknowledged by `compliance` for a
+    /// person; the book never clears it, so where no compliance plugin runs it
+    /// stays raised. Bundle 32.1.
+    RestatementIncomplete = 4,
 }
 impl AlertKind {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -16523,6 +16534,7 @@ impl AlertKind {
             Self::ErrorAccountBooking => "ALERT_KIND_ERROR_ACCOUNT_BOOKING",
             Self::BookingHeld => "ALERT_KIND_BOOKING_HELD",
             Self::Compliance => "ALERT_KIND_COMPLIANCE",
+            Self::RestatementIncomplete => "ALERT_KIND_RESTATEMENT_INCOMPLETE",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -16532,6 +16544,7 @@ impl AlertKind {
             "ALERT_KIND_ERROR_ACCOUNT_BOOKING" => Some(Self::ErrorAccountBooking),
             "ALERT_KIND_BOOKING_HELD" => Some(Self::BookingHeld),
             "ALERT_KIND_COMPLIANCE" => Some(Self::Compliance),
+            "ALERT_KIND_RESTATEMENT_INCOMPLETE" => Some(Self::RestatementIncomplete),
             _ => None,
         }
     }
@@ -26035,7 +26048,8 @@ pub struct OwnerMapEntry {
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ReadOwnerMapRequest {
     /// The map position the asker holds; the reply holds each entry changed
-    /// after it. 0 asks from the first.
+    /// after it. 0 asks from the first. Compared with the record's only under an
+    /// equal generation.
     #[prost(uint64, tag = "1")]
     pub after_map_position: u64,
     /// One item looked up alone: its store and item. Empty reads the entries
@@ -26049,15 +26063,17 @@ pub struct ReadOwnerMapRequest {
     #[prost(string, tag = "4")]
     pub account_id: ::prost::alloc::string::String,
     /// The generation `after_map_position` was read under: the reply's
-    /// `generation` that gave it. Compared for equality, never order: one that
-    /// differs from the record's, or 0, is answered whole, from the first entry.
+    /// `generation` that gave it. The position is compared only where this
+    /// equals the record's. 0, or one below the record's, is answered whole,
+    /// from the first entry. One above the record's, beside a position, is
+    /// refused: a generation only rises, so the record read is the one behind.
     #[prost(uint32, tag = "5")]
     pub after_generation: u32,
     /// `next_cursor` of the answer before; empty for none. Opaque: names the
     /// last entry told of the next position told to this asker, never a count.
     /// Good only with the position and generation of the answer that gave it:
-    /// under another generation the read is answered whole; with another
-    /// position it is refused.
+    /// under a generation below the record's the read is answered whole; with
+    /// another position it is refused.
     #[prost(string, tag = "6")]
     pub cursor: ::prost::alloc::string::String,
 }

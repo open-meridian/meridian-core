@@ -169,8 +169,10 @@ import chart_restricted  # noqa: E402
 # Whether a release's workloads rolled out, judged as the CLI judges it: the
 # cluster harness's, shared. Appended: e2e/cluster holds a run.py of its own.
 sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "cluster"))
+import broker_logins  # noqa: E402
 import rollout  # noqa: E402
 import rolls  # noqa: E402
+import upgrade_answers  # noqa: E402
 CLUSTER = os.environ.get("E2E_K3D_CLUSTER", "meridian-e2e")
 ADMIN = "local|alice"
 ZONES = ["zone-a", "zone-b", "zone-c"]
@@ -7775,6 +7777,9 @@ class Dashboard:
     # How many times a request whose forward ended is sent again, each on a
     # forward made anew.
     RESENDS = 2
+    # How long a forward is waited for until the dashboard answers over it,
+    # and one request over it.
+    FORWARD_SECONDS, ANSWER_SECONDS = 120, 60
 
     def __init__(self):
         import socket
@@ -7805,7 +7810,7 @@ class Dashboard:
                 return self.sent("GET", "/sign-in")[0] == 200
             except (OSError, http.client.HTTPException):
                 return False
-        if happens(answers, 120, every=1):
+        if happens(answers, self.FORWARD_SECONDS, every=1):
             return True
         self.close()
         return False
@@ -7872,7 +7877,7 @@ class Dashboard:
         elif self.cookies:
             request.add_header("Cookie", "; ".join(f"{k}={v}" for k, v in self.cookies.items()))
         try:
-            response = urllib.request.build_opener(NoRedirect).open(request, timeout=60)
+            response = urllib.request.build_opener(NoRedirect).open(request, timeout=self.ANSWER_SECONDS)
             status, raw, headers = response.status, response.read(), response.headers
         except urllib.error.HTTPError as refused:
             status, raw, headers = refused.code, refused.read(), refused.headers
@@ -7991,6 +7996,94 @@ class Dashboard:
             "name": ADMIN.split("|", 1)[1], "password": ADMIN_PASSWORD})
         if status != 303:
             raise SystemExit(f"she was not signed in: {status}")
+
+
+class DashboardAsked(Dashboard):
+    """The dashboard asked once, waited for a few seconds at most."""
+    RESENDS = 0
+    FORWARD_SECONDS, ANSWER_SECONDS = 5, 10
+
+
+def of_this_release(component):
+    """The component's running pods, those on its own image of this
+    checkout (`upgrade_answers.own_image`) and the others, by name."""
+    ours, theirs = [], []
+    for pod in pods(component):
+        images = {c["image"] for c in pod["spec"]["containers"]}
+        (ours if upgrade_answers.own_image(component, IMAGE, NODE_IMAGES) in images else theirs).append(pod["metadata"]["name"])
+    return ours, theirs
+
+
+def answered_by_this_release(component):
+    """One ask of `answering`, of each pod of this release in turn."""
+    ours, theirs = of_this_release(component)
+    for name in ours:
+        if answering(component, avoid=[*theirs, *(n for n in ours if n != name)]):
+            return True, name, ""
+    return False, "", f"{len(ours)} pods of this release, none answered"
+
+
+def signed_in_at_this_release():
+    """One sign-in at the dashboard, once each of its running pods is of this
+    release: a forward does not say which pod it landed on."""
+    ours, theirs = of_this_release("dashboard")
+    if theirs or not ours:
+        return False, "", f"{len(theirs)} pods of the published release still running, {len(ours)} of this one"
+    asked = DashboardAsked()
+    try:
+        asked.sign_in()
+    except SystemExit as refused:
+        # 503 is the dashboard's answer where the conductor gave it none.
+        return False, "", f"{refused}" + (", for the conductor's sake" if str(refused).endswith(": 503") else "")
+    finally:
+        asked.close()
+    return True, ours[0] if len(ours) == 1 else "", ""
+
+
+def refused_nothing_on_its_connection(s):
+    """No pod of this release logged a refusal by the broker that stands: of its login, or on its connection."""
+    def log(who):
+        done = kubectl("logs", who[0], "-c", who[1], check=False)
+        return done.stdout.decode(errors="replace") if done.returncode == 0 else None
+    said = json.loads(out("get", "pods", "-l", f"app.kubernetes.io/instance={RELEASE}", "-o", "json"))["items"]
+    faults, read = broker_logins.refusal_faults(
+        said, lambda component: upgrade_answers.own_image(component, IMAGE, NODE_IMAGES), log)
+    s.check(not faults, f"after: the broker refuses no pod of this release its login, or anything on its connection, by the logs of "
+            f"{read} containers" + (f" ({len(faults)}: {'; '.join(faults[:10])})" if faults else ""))
+
+
+# How long four components go unanswered in the ha upgrade (upgrade_answers.py).
+ANSWERS = upgrade_answers.Asking({
+    "instrument": lambda: answered_by_this_release("instrument"), "dashboard": signed_in_at_this_release,
+    "launcher": lambda: answered_by_this_release("launcher")})
+
+
+def answers_said(s, roll):
+    """The asking ended, and each component's first answer kept with the run's figures."""
+    kept = ANSWERS.stop()
+    try:
+        ours = {name for component in ("instrument", "dashboard", "launcher", "analytics-coordinator")
+                for name in of_this_release(component)[0]}
+        for line in upgrade_answers.told(kept, roll, rolls.brokers_rolled_at(roll, IMAGE, back=False),
+                                         standing_lines(), standing_holder, ours):
+            figure(f"the upgrade: {line}")
+        s.note("after: how long four components went unanswered is with the run's figures")
+    except (Exception, SystemExit) as error:  # noqa: BLE001  (a time not read never ends the run)
+        s.note(f"after: how long each component went unanswered could not be read: {error!r}")
+
+
+def standing_by_this_release(s):
+    """The standing driver's job, held through the upgrade, is held after it
+    by a coordinator of this release, within a coordinator's own limit."""
+    found = {}
+
+    def held():
+        jobs = standing_held()
+        found.update(job=jobs[-1] if jobs else "", pod=standing_holder(jobs[-1]) if jobs else "")
+        return found["pod"] in of_this_release("analytics-coordinator")[0]
+    ok = happens(held, STANDING_BACK, every=2)
+    s.check(ok, "after: the standing job is held by a coordinator of this release ("
+            f"{found.get('job') or 'no job'} by {found.get('pod') or 'none'})" + ("" if ok else f": {coordinators_said()}"))
 
 
 def database_pod(store, d):
@@ -9067,6 +9160,15 @@ def release_images():
     return images
 
 
+def broker_logins_held(s):
+    """The stores' broker logins, held over this run (broker_logins.py)."""
+    return broker_logins.Logins(
+        s, out, lambda: [broker_restart.frozen.read(sys.modules[__name__], server, broker_logins.CONNECTIONS)
+                         for server in broker_servers()],
+        lambda: json.loads(out("get", "pods", "-l", f"app.kubernetes.io/instance={RELEASE}", "-o", "json"))["items"],
+        f"{FULL}-broker", run("helm", "version", "--short").stdout.decode())
+
+
 def going_pods():
     """The pods of the namespace being deleted, each `pod (template hash)`."""
     said = json.loads(out("get", "pods", "-o", "json"))["items"]
@@ -9492,6 +9594,7 @@ def upgraded_from_published(s):
               if said != "unread"), ""))
     s.note(f"before: {granted}: the rollback {'crosses' if across else 'does not cross'} the bus's grammar change")
 
+    logins = broker_logins_held(s)
     print("U: upgraded in place to this checkout's chart and images", flush=True)
     schemas = schemas_now()
     if rollout.floor_carried(CHART):
@@ -9501,6 +9604,7 @@ def upgraded_from_published(s):
     repository, _, tag = IMAGE.rpartition(":")
     images_on_every_node(s, "before the upgrade")
     ROLLS.begin(s, "the upgrade")
+    ANSWERS.start()
     with HookLog("preflight") as preflight:
         upgraded = upgrade(f"image.repository={repository}", f"image.tag={tag}",
                            f"database.brought.patroniImage={POSTGRES_IMAGE}")
@@ -9520,6 +9624,7 @@ def upgraded_from_published(s):
         ROLLS.end(s, "the upgrade", upgrade=True)
         raise SystemExit("the deployment did not settle after the upgrade")
     upgrade_rolled_out(s, "the upgrade")
+    roll = ROLLS.watch.roll
     ROLLS.end(s, "the upgrade", upgrade=True)
     # A rollout is finished by its workloads' counts while a pod it replaced
     # is still going, and the API server judges every pod in the namespace,
@@ -9539,6 +9644,10 @@ def upgraded_from_published(s):
     s.check(not stale, f"after: no container runs a published image ({'; '.join(stale[:4]) or 'none'})")
     s.check(chart_restricted.cluster(NAMESPACE, FULL) == 0,
             "after: every pod the API server would refuse at Pod Security's restricted level is one the exceptions list")
+    logins.upgraded()
+    answers_said(s, roll)
+    standing_by_this_release(s)
+    refused_nothing_on_its_connection(s)
 
     # This checkout's chart runs each as its own user, the kubelet giving
     # the volume the pod's group, and Patroni's start leaving PGDATA at 0700.
@@ -9614,7 +9723,7 @@ def upgraded_from_published(s):
     s.check(not any(gone.values()), "after: every order, placement and price acknowledged before the upgrade "
             "is kept (" + ", ".join(f"{k} {len(acked[k])}, {len(v)} lost" for k, v in sorted(gone.items())) + ")")
 
-    rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, base_nats, across)
+    rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, base_nats, across, logins)
 
 
 # Each path's mode, user:group, size, time last changed and name, a line each.
@@ -9897,7 +10006,7 @@ def on_the_checkouts_nats(s, when, servers):
             + ", ".join(f"{k}: {image}, says {running}" for k, (image, running) in sorted(said.items())) + ")")
 
 
-def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, base_nats, across=False):
+def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, base_nats, across=False, logins=None):
     """The way back. Rolled back to the published chart's revision, whose
     pods run as they ran before the upgrade (`base_users`, by component):
     every member ready and every workload of the release rolled out, the
@@ -10040,6 +10149,7 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, b
         session_read(s, dash, "rolled back")
     happens(lambda: not going_pods(), 300, every=5)
     ROLLS.end(s, "the rollback", across=across, but=held, broker=not one_way)
+    logins.rolled_back()
     # Across the grammar change the conductor's rollout may stand stalled, a
     # copy of each release running: its users are read after the second
     # upgrade, as a held workload's are.
@@ -10149,6 +10259,7 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, b
         raise SystemExit("the deployment did not settle after the second upgrade")
     upgrade_rolled_out(s, "the second upgrade")
     ROLLS.end(s, "the second upgrade", upgrade=True)
+    logins.upgraded_again()
     floor_held(s, "upgraded again, the floor adopted")
     if happens(lambda: not going_pods(), 300, every=5):
         shape_marked("ha")
@@ -10790,6 +10901,8 @@ def main():
             upgraded_from_published(s)
         except SystemExit as stopped:
             s.check(False, f"the upgrade from the published chart: {stopped}")
+        finally:
+            ANSWERS.stop()
         if DRIVEN:
             try:
                 driver_rpo_held(s, "the whole run")

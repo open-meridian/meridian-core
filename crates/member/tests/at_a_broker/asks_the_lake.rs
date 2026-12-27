@@ -12,12 +12,12 @@ use meridian_bus::routing::asked;
 use meridian_bus::Bus;
 use meridian_domain::v1::{OwnerMapEntry, ReadOwnerMapReply, StoreShape};
 
-use super::as_the_runtime::{held, runtime_bus};
+use super::as_a_store::{held, store_bus};
 
 /// A member of the lake, answering `topic` at `any` until it serves an
 /// owner value as well.
 pub async fn lake_member(name: &'static str, topic: &str) -> Bus {
-    let bus = runtime_bus(name, "lake").await;
+    let bus = store_bus(name, "lake").await;
     bus.serve(topic, move |_| {
         let owner = asked::now().map_or("any".to_string(), |asked| asked.owner);
         Ok(("said".to_string(), format!("{name} at {owner}").into()))

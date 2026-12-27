@@ -22,11 +22,11 @@
     },
     {
       "component": "bor",
-      "credential": "runtime",
+      "credential": "bor",
       "domain": [
         "book"
       ],
-      "interim": "INTERIM(v32)",
+      "interim": null,
       "jetstream": [],
       "kubernetes_service_account": [
         "{fullname}-member",
@@ -45,14 +45,14 @@
     },
     {
       "component": "conductor",
-      "credential": "runtime",
+      "credential": "conductor",
       "domain": [
         "analytics",
         "config",
         "deployment",
         "reference"
       ],
-      "interim": "INTERIM(v32)",
+      "interim": null,
       "jetstream": [],
       "kubernetes_service_account": [
         "{fullname}-conductor"
@@ -98,11 +98,11 @@
     },
     {
       "component": "lake",
-      "credential": "runtime",
+      "credential": "lake",
       "domain": [
         "lake"
       ],
-      "interim": "INTERIM(v32)",
+      "interim": null,
       "jetstream": [
         "$JS.API.STREAM.INFO.LAKE_WRITE_AHEAD",
         "$JS.API.STREAM.CREATE.LAKE_WRITE_AHEAD",
@@ -143,11 +143,11 @@
     },
     {
       "component": "street",
-      "credential": "runtime",
+      "credential": "street",
       "domain": [
         "street"
       ],
-      "interim": "INTERIM(v32)",
+      "interim": null,
       "jetstream": [],
       "kubernetes_service_account": [
         "{fullname}-member",

@@ -175,6 +175,11 @@ pub(crate) const NOT_READY_NOT_ASKED: &str =
     "a standby: not ready, nothing asked yet on this connection";
 pub(crate) const NOT_READY_NO_CONNECTION: &str =
     "a standby: not ready, it has no connection to the broker now";
+/// And in its place while a server has refused its login since that
+/// connection was lost: said once of a loss, the servers that are only down
+/// tried between.
+pub(crate) const NOT_READY_LOGIN_REFUSED: &str =
+    "a standby: not ready, the broker refuses its login";
 pub(crate) const NOT_READY_TAIL: &str =
     "a standby: not ready, the broker does not hold its change log's tail yet";
 /// And while the record answers a count that is not its own
@@ -225,6 +230,15 @@ impl Asked {
         match &self.asks {
             Some((bus, topic, _)) => bus.refused(topic),
             None => Refusals::default(),
+        }
+    }
+
+    /// What the broker's servers answer of this member's login, each asked
+    /// now on a connection of its own, in 2 s at most.
+    pub(crate) async fn login_refused(&self) -> meridian_bus::LoginAnswer {
+        match &self.asks {
+            Some((bus, topic, _)) => bus.login_refused(topic).await,
+            None => meridian_bus::LoginAnswer::NoAnswer,
         }
     }
 
@@ -293,7 +307,12 @@ impl Asked {
     fn judged(&self) -> (Option<NotTaking>, &'static str) {
         let now = self.refusals();
         if now.lost {
-            return (Some(NotTaking::NoConnection), NOT_READY_NO_CONNECTION);
+            let why = if now.login {
+                NOT_READY_LOGIN_REFUSED
+            } else {
+                NOT_READY_NO_CONNECTION
+            };
+            return (Some(NotTaking::NoConnection), why);
         }
         let on = now.connection;
         let tail_refused = self.tail_refused_on(on);
@@ -427,7 +446,7 @@ impl Asked {
     // INTERIM(v33): neither `meridian status` nor `doctor` names a store whose Lease is free because no member has a connection to the broker ("no writer: no member has a connection to the broker"); the member's log and its readiness reason say it, until the CLI's next release
     // INTERIM(v33): a standby beside a live writer of its own release that has stopped answering reads ready, its lag reported and not judged; a roll then replaces the frozen writer (DL 2026-12-23, third round)
     // INTERIM(v33): a standby's readiness reads its store's database only at its start: one that loses that database later reads ready, and takes the Lease, until its seat take is not made for it (M2 4.1.1(a), (d)); it then tries again and gives the Lease back after one lease duration (`taking.rs`)
-    // INTERIM(v33): a writer with no connection to the broker, its database and the API server still answering, keeps its Lease: nothing is refused on no connection (refused.rs), and a standby with a connection cannot take a Lease that is held; ruled nowhere, a proposal is owed (DL 2026-12-23, "PR 254, a standby's verdict on a task of its own", 6)
+    // INTERIM(v33): a writer with no connection to the broker, its database and the API server still answering and no server refusing its login, keeps its Lease: nothing is refused on no connection (refused.rs), and a standby with a connection cannot take a Lease that is held; ruled nowhere, a proposal is owed (DL 2026-12-23, "PR 254, a standby's verdict on a task of its own", 6)
     pub(crate) fn ready(&self) -> bool {
         let connection = self.refusals().connection;
         let (not_taking, why) = self.judged();
@@ -442,7 +461,12 @@ impl Asked {
         said.ready = [READY, READY_NOT_READ, READY_NO_COUNT].contains(&why);
         if said.logged != Some((why, connection)) {
             said.logged = Some((why, connection));
-            if why == NOT_READY_REFUSED || why == NOT_READY_TAIL_REFUSED {
+            let refused = [
+                NOT_READY_REFUSED,
+                NOT_READY_TAIL_REFUSED,
+                NOT_READY_LOGIN_REFUSED,
+            ];
+            if refused.contains(&why) {
                 tracing::warn!(connection, "{why}");
             } else {
                 tracing::info!(connection, "{why}");
@@ -560,7 +584,8 @@ pub(crate) async fn verdict(bus: Arc<Bus>, domain: &'static str, seen: Arc<Asked
             }
             _ = read.tick() => {
                 let now = seen.refusals();
-                if (now.connection, now.lost) == (on.connection, on.lost) {
+                let said = |of: &Refusals| (of.connection, of.lost, of.login);
+                if said(&now) == said(&on) {
                     continue;
                 }
                 if now.connection != on.connection {

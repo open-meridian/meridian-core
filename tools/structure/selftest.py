@@ -20,7 +20,7 @@ from .shellouts import check_shellouts
 from .size import check_size
 from .transactions import check_transactions
 from .conformance import check_conformance
-from .hand_on import NAMES, check_hand_on
+from .hand_on import NAMES, check_hand_on, check_sender_rows
 from .write_paths import check_write_paths
 
 
@@ -1087,6 +1087,17 @@ def self_test() -> int:
         write("crates/h/src/h.rs", "fn f() {}\n")
         expect("T5: a listed file that no longer holds the name fails",
                any("no longer holds" in f for f in check_hand_on(root, kept)))
+
+        # T20: the register, by what it held of the interim identity and holds of the login `runtime`.
+        login = "v33\tcrates/member/src/broker/runtime_32_0.rs\tthe login `runtime` is kept until v33\n"
+        for planted, holds in ((login, True), ("", False),
+                               (login + "v32\tcrates/bus/src/inbox.rs\tthe credential that asked\n", False),
+                               (login + "v32\tcrates/lake/src/tests/shards.rs\tdeleted with the reply-inbox check.\n", False),
+                               (login + "v32\tcrates/bus/src/sender.rs\tthe four ask on `_INBOX.runtime.`\n", False),
+                               (login + "v32\tcrates/bus/src/nats.rs\tthe lake's hand-on, until A2\n", True)):
+            write("tools/interims.tsv", planted)
+            expect(f"T20: a register of {planted.splitlines()[1:] or planted!r} {'holds' if holds else 'fails'}",
+                   (check_sender_rows(root, cfg) == []) == holds)
 
     for name in failed:
         print(f"FAIL  {name}", file=sys.stderr)
