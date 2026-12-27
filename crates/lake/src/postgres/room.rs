@@ -50,15 +50,26 @@ const EVERY_MONTH: &str = "SELECT count(*) FROM pg_inherits m
        JOIN pg_inherits r ON r.inhrelid = m.inhparent
       WHERE r.inhparent = 'lake_row'::regclass";
 
-/// Whether a row's range may be one no row of `lake_partition` names: a
-/// range's table none does, or the release before's table, whose rows are of
-/// any, while it is still converted.
-const A_RANGE_UNNAMED: &str = "SELECT to_regclass('lake_row_legacy') IS NOT NULL OR EXISTS (
-     SELECT c.relname::text FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid
+/// The bound of each table of `lake_row` that no row of `lake_partition`
+/// names: a range's, made and not opened yet or its record gone, or the
+/// release before's, which holds rows of any, while it is still converted.
+const RANGES_UNNAMED: &str = "SELECT pg_get_expr(c.relpartbound, c.oid)
+       FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid
       WHERE i.inhparent = 'lake_row'::regclass
-     EXCEPT
-     SELECT 'lake_row_' || left(encode(sha256(convert_to(p.dataset, 'UTF8')), 'hex'), 16)
-       FROM lake_partition p)";
+        AND c.relname::text NOT IN (
+            SELECT 'lake_row_' || left(encode(sha256(convert_to(p.dataset, 'UTF8')), 'hex'), 16)
+              FROM lake_partition p)
+     UNION ALL SELECT 'DEFAULT' WHERE to_regclass('lake_row_legacy') IS NOT NULL";
+
+/// Whether a table of `lake_row` with this bound could hold a row of
+/// `dataset`: a range's is made for its ID alone (`lake_make_range`), which
+/// names its dataset; one read any other way could.
+fn may_hold(bound: Option<&str>, dataset: &str) -> bool {
+    bound
+        .and_then(|bound| bound.strip_prefix("FOR VALUES IN ('")?.strip_suffix("')"))
+        .filter(|range| !range.contains('\''))
+        .is_none_or(|range| crate::range::is_of(range, dataset))
+}
 
 /// The datasets ($1) once each, in the order the database keeps their rows in.
 const IN_ITS_ORDER: &str = "SELECT d.id FROM unnest($1::text[]) AS d(id)
@@ -507,14 +518,14 @@ impl PostgresStore {
     /// it locks: its own, each with every month kept of it here, whichever
     /// database answers for it; or none, and every month of the lake, where
     /// one of its rows may be of a range that nothing names
-    /// ([`A_RANGE_UNNAMED`]).
+    /// ([`RANGES_UNNAMED`], [`may_hold`]).
     pub(super) fn ranges_of_it(
         &self,
         client: &mut impl GenericClient,
         dataset: &str,
     ) -> Result<(Option<Vec<String>>, u64)> {
-        let unnamed = client.query_one(A_RANGE_UNNAMED, &[]);
-        if unnamed.map_err(unavailable)?.get(0) {
+        let unnamed = client.query(RANGES_UNNAMED, &[]).map_err(unavailable)?;
+        if unnamed.iter().any(|table| may_hold(table.get(0), dataset)) {
             let months = client.query_one(EVERY_MONTH, &[]).map_err(unavailable)?;
             return Ok((None, months.get::<_, i64>(0) as u64));
         }

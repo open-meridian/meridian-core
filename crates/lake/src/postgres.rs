@@ -5044,8 +5044,9 @@ impl Store for PostgresStore {
             .map_err(unavailable)?;
             }
             // A move copies a range here without the dataset's lock: one that
-            // came since the ranges were named was not looked at above.
-            if self.ranges_of_it(&mut **tx, dataset)?.0 != named {
+            // came since the ranges were named was not looked at above. Where
+            // none was named, every range was.
+            if named.is_some() && self.ranges_of_it(&mut **tx, dataset)?.0 != named {
                 return Err(StoreError::Held(format!(
                     "dataset {dataset}: a range of it came as its rows were removed: none is, \
                      and the next round removes them"

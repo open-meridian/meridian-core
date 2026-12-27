@@ -26,10 +26,27 @@ fn keeps(a: &Across, other: &str) -> Vec<Vec<String>> {
     a.urls.iter().map(of).collect()
 }
 
+/// A range's table, as a move's copy makes it before the range is opened.
+const MAKES_A_RANGE: &str = "SELECT lake_make_range($1)";
+
+/// Once a round of retention waits for a record of a range that is held: its
+/// ranges named, and nothing removed yet.
+fn until_it_stops(looks: &mut postgres::Client) {
+    let end = Deadline::after(Duration::from_secs(10));
+    let sql = "SELECT 1 FROM pg_stat_activity
+                WHERE datname = current_database() AND wait_event_type = 'Lock'
+                  AND query LIKE '%FROM lake_partition%FOR UPDATE%'";
+    while looks.query_opt(sql, &[]).unwrap().is_none() {
+        assert!(!end.left().is_zero(), "the round never stopped");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// A dataset split in two, its lower half moved to the second database and
 /// its copy left in the first, another dataset beside it, and what each
 /// group's retention removed of rows recorded before 2,000. `unnamed`: with a
-/// range's table no record names, so its statements name none, as they did.
+/// table of a range of it no record names, so its statements name none, as
+/// they did.
 fn after_retention(unnamed: bool) -> (Vec<u64>, Vec<Vec<String>>) {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let _on = runtime.enter();
@@ -62,9 +79,8 @@ fn after_retention(unnamed: bool) -> (Vec<u64>, Vec<Vec<String>>) {
     if unnamed {
         for url in &a.urls {
             let mut raw = postgres::Client::connect(url, postgres::NoTls).unwrap();
-            let sql = "CREATE TABLE lake_row_unnamed PARTITION OF lake_row
-                       FOR VALUES IN ('nobody')";
-            raw.batch_execute(sql).unwrap();
+            let range = format!("{}/0000-0000", a.dataset);
+            raw.execute(MAKES_A_RANGE, &[&range]).unwrap();
         }
     }
     let of = |kept: &[Vec<String>], start: &str| -> Vec<String> {
@@ -189,17 +205,7 @@ fn a_range_copied_in_as_rows_are_removed_takes_the_round_back() {
         let (store, dataset) = (Arc::clone(&a.ones[1]), a.dataset.clone());
         std::thread::spawn(move || retains(&store, &dataset))
     };
-    let mut stopped = || {
-        let sql = "SELECT 1 FROM pg_stat_activity
-                    WHERE datname = current_database() AND wait_event_type = 'Lock'
-                      AND query LIKE '%FROM lake_partition%FOR UPDATE%'";
-        looks.query_opt(sql, &[]).unwrap().is_some()
-    };
-    let end = Deadline::after(Duration::from_secs(10));
-    while !stopped() {
-        assert!(!end.left().is_zero(), "the round never stopped");
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    until_it_stops(&mut looks);
     moves(&upper);
     let kept = keeps(&a, "no other");
     let of = |kept: &[Vec<String>], key: &str| -> Vec<String> {
@@ -222,6 +228,56 @@ fn a_range_copied_in_as_rows_are_removed_takes_the_round_back() {
     for gone in ["|l0|", "|split-l|", "|h0|"] {
         assert_eq!(of(&kept, gone), Vec::<String>::new());
     }
+}
+
+/// A round of retention of `lake`'s first dataset, `meanwhile` run once it
+/// has named its ranges and removed nothing yet.
+fn a_round_with(
+    lake: &Lake,
+    meanwhile: impl FnOnce(&mut postgres::Client),
+) -> Result<u64, StoreError> {
+    let dataset = lake.datasets[0].clone();
+    let (mut holder, mut other) = (lake.raw(), lake.raw());
+    let mut held = holder.transaction().unwrap();
+    let sql = "SELECT 1 FROM lake_partition WHERE dataset = $1 FOR UPDATE";
+    assert_eq!(held.execute(sql, &[&dataset]).unwrap(), 1);
+    let store = lake.member(2);
+    let round = std::thread::spawn(move || store.remove_before(&dataset, 2, "a test's", 3));
+    until_it_stops(&mut other);
+    meanwhile(&mut other);
+    held.rollback().unwrap();
+    round.join().unwrap()
+}
+
+/// A move of another dataset makes its range's table, and later its record,
+/// each committed alone: neither is a range of this dataset, and its round's
+/// work stands. A table made of this one's is.
+#[test]
+fn a_range_of_another_dataset_takes_no_round_back() {
+    let made = |range: String| {
+        move |raw: &mut postgres::Client| {
+            raw.execute(MAKES_A_RANGE, &[&range]).unwrap();
+        }
+    };
+    let lake = Lake::of(2);
+    let upper = |of: usize| format!("{}/8000-ffff", lake.datasets[of]);
+    assert_eq!(a_round_with(&lake, made(upper(1))).unwrap(), 1, "copied");
+    let lake = Lake::of(2);
+    let (other, upper) = (&lake.datasets[1], format!("{}/8000-ffff", lake.datasets[1]));
+    made(upper.clone())(&mut lake.raw());
+    let opened = |raw: &mut postgres::Client| {
+        let sql = "INSERT INTO lake_partition
+                   SELECT (jsonb_populate_record(p, jsonb_build_object('dataset', $1::text))).*
+                     FROM lake_partition p WHERE dataset = $2";
+        assert_eq!(raw.execute(sql, &[&upper, other]).unwrap(), 1);
+    };
+    assert_eq!(a_round_with(&lake, opened).unwrap(), 1, "opened");
+    let lake = Lake::of(2);
+    let its = format!("{}/8000-ffff", lake.datasets[0]);
+    let said = a_round_with(&lake, made(its)).unwrap_err();
+    assert!(matches!(said, StoreError::Held(_)), "{said:?}");
+    let named = format!("dataset {}: a range of it came", lake.datasets[0]);
+    assert!(said.to_string().contains(&named), "{said}");
 }
 
 /// What a round removes, the rows left of its dataset and the other, and the
