@@ -34,7 +34,8 @@
 //! A write it has no room for, and retention or the scrub, lets those that
 //! fit the share go for one look's interval, then holds its turn again until
 //! its next look. Retention lets none go from one [`WAIT`] before its wait's
-//! last interval, nor a write ahead of it by its order, so what came in has
+//! last interval, nor a write ahead of it by its order, nor one asked after
+//! it that a transaction asked before it gives way to, so what came in has
 //! that long to end; what is asked meanwhile waits no longer than its own
 //! wait.
 //!
@@ -169,7 +170,11 @@ struct Waiting {
 
 impl Waiting {
     fn keeps_its_order(&self) -> bool {
-        self.over.left().is_zero() || self.holds.is_some_and(|holds| holds.left().is_zero())
+        self.over.left().is_zero() || self.holds_now()
+    }
+
+    fn holds_now(&self) -> bool {
+        self.holds.is_some_and(|holds| holds.left().is_zero())
     }
 
     fn gives_way(&self) -> bool {
@@ -232,23 +237,28 @@ impl Counts {
     /// Whose turn it is: the first write's, but where a read asked before it
     /// keeps its order. While that write gives way, or upkeep whose turn it
     /// is, its server having no room for it, the first's of those that fit
-    /// the member's `share`.
+    /// the member's `share`, none asked after upkeep that holds.
     fn next(&self, share: u64) -> Option<u64> {
-        let next = self.first_of(u64::MAX);
+        let next = self.first_of(u64::MAX, u64::MAX);
         let write = self.writes.front().filter(|write| write.gives_way());
         let upkeep = self.reads.front().filter(|read| read.gives_way());
         let refused = [write.map(|its| its.ticket), upkeep.map(|its| its.ticket)];
         match refused.contains(&next) {
-            true => self.first_of(share),
+            true => {
+                let holds = self.reads.iter().find(|read| read.holds_now());
+                self.first_of(share, holds.map_or(u64::MAX, |its| its.ticket))
+            }
             false => next,
         }
     }
 
-    /// The first of those that ask for no more than `widest`.
-    fn first_of(&self, widest: u64) -> Option<u64> {
-        let write = self.writes.iter().find(|write| write.locks <= widest);
+    /// The first of those asked before the ticket `until` for no more than
+    /// `widest`.
+    fn first_of(&self, widest: u64, until: u64) -> Option<u64> {
+        let among = |ticket, locks| ticket < until && locks <= widest;
+        let write = (self.writes.iter()).find(|its| among(its.ticket, its.locks));
         let write = write.map(|write| write.ticket);
-        let mut reads = self.reads.iter().filter(|read| read.locks <= widest);
+        let mut reads = self.reads.iter().filter(|its| among(its.ticket, its.locks));
         let read = reads.clone().next().map(|read| read.ticket);
         let writes_turn = write.is_some_and(|write| {
             let mut before_it = reads.by_ref().take_while(|read| read.ticket < write);
@@ -1266,6 +1276,40 @@ mod tests {
             let ahead = gate.enter(Asks::Write, 10, soon(), nobody);
             assert_eq!(ahead.map(drop), Err(NoRoom::Share(0, 100)), "as it holds");
             assert_eq!(retention.join().unwrap().map(|place| place.locks), Ok(200));
+        });
+        assert_eq!(gate.in_flight(), (0, 0));
+    }
+
+    /// Nor one a scrub asked before it gives way to, its server refusing
+    /// both: that lets go those asked before retention alone.
+    #[test]
+    fn retention_that_holds_is_not_passed_by_what_a_scrub_before_it_lets_go() {
+        let (gate, held) = beside(301);
+        let asked = || Ok::<u64, &str>(held.load(Ordering::Relaxed));
+        let holds_from = 9 * LOOKS_EVERY;
+        let upkeep = |asks| {
+            let end = Deadline::after(holds_from + WAIT + LOOKS_EVERY);
+            gate.enter(asks, 200, end, asked).map(|place| place.locks)
+        };
+        let write = || {
+            let end = Deadline::after(4 * LOOKS_EVERY);
+            gate.enter(Asks::Write, 10, end, nobody)
+                .map(|place| place.locks)
+        };
+        std::thread::scope(|s| {
+            let scrub = s.spawn(|| upkeep(Asks::Scrub));
+            waits_for(&gate, 1);
+            std::thread::sleep(2 * LOOKS_EVERY);
+            let retention = s.spawn(|| upkeep(Asks::Upkeep));
+            waits_for(&gate, 2);
+            assert_eq!(write(), Ok(10), "before it holds");
+            std::thread::sleep(holds_from + LOOKS_EVERY);
+            let asked_at = std::time::Instant::now();
+            assert_eq!(write(), Err(NoRoom::Share(0, 100)), "as it holds");
+            let waited = asked_at.elapsed();
+            assert!(waited < 6 * LOOKS_EVERY, "{waited:?}");
+            assert_eq!(scrub.join().unwrap(), Err(NoRoom::Server(301, 400)));
+            assert_eq!(retention.join().unwrap(), Ok(200));
         });
         assert_eq!(gate.in_flight(), (0, 0));
     }
