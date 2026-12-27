@@ -2,6 +2,9 @@
 //! opened by that group's writer, from the record: when it is first asked
 //! for an item of it, a write or a read, or by its follower's loop.
 
+#[path = "first_act_held.rs"]
+mod first_act_held;
+
 use std::time::{Duration, Instant};
 
 use meridian_bor::partition_moves::Ended;

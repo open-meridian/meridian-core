@@ -8,6 +8,7 @@ use super::shares::Found;
 use super::Spread;
 use crate::postgres::{answering_naming, Answered, NotOpened, PostgresStore, Share};
 use crate::store::{Result, Store, StoreError, CONTROL_PARTITION};
+use meridian_bus::routing::asked;
 
 /// What the account's rows, beside its partition's head, say of an answer.
 enum Placed {
@@ -118,6 +119,66 @@ impl Spread {
         })
     }
 
+    /// `account_id` placed first, by `key`, under the hold an act of an
+    /// account placed there is under ([`Store::act_stamped`]; M5 5.3): its
+    /// partition let go, or not opened yet, is waited for within it, each
+    /// try from a fresh look, and past it the act is to be asked again.
+    pub(super) fn placed_first_held(&self, account_id: &str, key: &str) -> Result<String> {
+        let mut partition = crate::store::placement_of(key, self.partition_count());
+        let mut raised_again = false;
+        crate::moves::holding(crate::moves::hold_now(), || loop {
+            // What an earlier try was refused for is not this one's.
+            asked::forget();
+            let words = match self.placed_first_now(account_id, key, &mut partition) {
+                Err(StoreError::Unavailable(words)) if meridian_changes::is_not_served(&words) => {
+                    words
+                }
+                placed => return placed,
+            };
+            // Whose it is, before why it is not served here: a partition
+            // that left this member's group is "not the owner". Its head is
+            // asked only where a move holds it, never one in a database that
+            // may be silent (E3). A record not read names no owner.
+            let moving = meridian_changes::moves::is_opened_not_yet(&words);
+            match self.asked_at(&partition).looked_at(&partition, moving) {
+                Err(StoreError::NotOwned { group, .. }) if group == self.groups.mine() => {}
+                Err(refused) if refused.names_an_owner() => return Err(refused),
+                _ => {}
+            }
+            // Its database raised again, once an act.
+            if !std::mem::replace(&mut raised_again, true) && self.raise_again()? {
+                continue;
+            }
+            self.route_again(&partition);
+            return Err(match moving {
+                true => StoreError::Held(words),
+                false => StoreError::Unavailable(words),
+            });
+        })
+    }
+
+    /// One try of [`Self::placed_first_held`]: in the record first, where it
+    /// is wired (M2 4.5). Its answer is the `partition`, the first
+    /// placement's where it was placed already, and the book's row is made in
+    /// that partition's database, with its journal.
+    fn placed_first_now(
+        &self,
+        account_id: &str,
+        key: &str,
+        partition: &mut String,
+    ) -> Result<String> {
+        self.served(partition)?;
+        *partition = self.own().placed_in_record(account_id, partition)?;
+        self.placed_first_in(account_id, key, partition)
+    }
+
+    /// `partition`'s item served here, else refused by name, its database
+    /// never waited on (E3).
+    fn served(&self, partition: &str) -> Result<()> {
+        let store = self.database(self.of(partition));
+        store.serves(partition).map_err(StoreError::Unavailable)
+    }
+
     /// `account_id`'s first row in the book, in `partition`, where the
     /// record placed it ([`PostgresStore::place_first_at`]). That partition
     /// is found first as an act of an account placed there finds it, and no
@@ -126,13 +187,7 @@ impl Spread {
     /// 5.3); this one's, moved here and not opened yet, is opened from the
     /// record (M2 4.2 step 5). Its head let go here all the same is read in
     /// the record again: whose it is by now, else to be asked again.
-    pub(super) fn placed_first_in(
-        &self,
-        account_id: &str,
-        key: &str,
-        partition: &str,
-        served: impl Fn(&str) -> Result<()>,
-    ) -> Result<String> {
+    fn placed_first_in(&self, account_id: &str, key: &str, partition: &str) -> Result<String> {
         let wired = self.own().looks_up_in_record();
         if wired {
             match self.asked_at(partition).looked_at(partition, false) {
@@ -142,7 +197,7 @@ impl Spread {
                 }
                 looked => looked?,
             }
-            served(partition)?;
+            self.served(partition)?;
             self.database(self.of(partition)).opens_first(partition)?;
         }
         let store = self.database(self.of(partition));
