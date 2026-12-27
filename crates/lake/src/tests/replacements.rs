@@ -378,7 +378,7 @@ async fn a_range_read_is_answered_by_the_first_dataset_holding_a_replaced_record
 }
 
 /// What `run` warns of on this thread, each its message and its fields.
-fn warned(run: impl FnOnce()) -> Vec<String> {
+pub(super) fn warned(run: impl FnOnce()) -> Vec<String> {
     #[derive(Clone, Default)]
     struct Said(Arc<Mutex<Vec<String>>>);
     struct Line(String);

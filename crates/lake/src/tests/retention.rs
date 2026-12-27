@@ -57,3 +57,35 @@ async fn a_round_of_retention_runs_once_the_configuration_is_heard() {
     }
     assert_eq!(store.removals().unwrap().len(), 1);
 }
+
+/// A lake that hears no configuration says each hour that its retention has
+/// not begun and since when, and no more once one is heard.
+#[test]
+fn retention_that_has_not_begun_is_said_each_hour() {
+    let clock = Arc::new(ManualClock::at(NOW));
+    let backend = Arc::new(MemoryBackend::new());
+    let bus = Arc::new(Bus::single("lake-1", backend, clock.clone()));
+    let lake = Lake::new(bus, Arc::new(MemoryStore::new()), clock);
+    // Its hours are the runtime's, passed at once.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    let said_in = |hours: u32| {
+        let hours = hours * service::RETENTION_EVERY + Duration::from_secs(60);
+        let said = super::replacements::warned(|| {
+            let rounds = service::keep_to_retention(Arc::clone(&lake));
+            let ended = runtime.block_on(async { tokio::time::timeout(hours, rounds).await });
+            assert!(ended.is_err(), "its rounds go on");
+        });
+        said.iter()
+            .filter(|line| line.contains("retention has not begun"))
+            .inspect(|line| assert!(line.contains(&format!("since_ns={NOW}")), "{line}"))
+            .count()
+    };
+    assert_eq!(said_in(0), 0);
+    assert_eq!(said_in(3), 3);
+    lake.configured(&licensed(1));
+    assert_eq!(said_in(3), 0);
+}

@@ -4611,6 +4611,7 @@ impl Lake {
         }
         let now = self.clock.now_ns();
         let config = self.config();
+        // INTERIM(v33): A dataset whose plugin is stopped has left the configuration, so its rows past their licence's retention stay for as long as it is stopped. Ended by a ruling on retention for a stopped plugin's datasets.
         for dataset in config.datasets.keys() {
             // Read again as its rows are about to go: each may wait its turn
             // for as long as its store waits, and a licence lengthened or
@@ -9147,30 +9148,36 @@ pub fn serve_grouped(
             counting.log_trades_recorded(TRADES_LOGGED_EVERY);
         }
     });
-    let keeping = Arc::clone(&lake);
-    tokio::spawn(async move {
-        if keeping.reads_only {
-            return;
-        }
-        // The first round is the configuration's to begin, as it is heard.
-        tracing::info!("retention waits for the data configuration: no row is removed before it");
-        if keeping
-            .heard
-            .subscribe()
-            .wait_for(|heard| *heard)
-            .await
-            .is_err()
-        {
-            return;
-        }
-        let mut every = tokio::time::interval(RETENTION_EVERY);
-        loop {
-            every.tick().await;
-            let lake = Arc::clone(&keeping);
-            let _ = tokio::task::spawn_blocking(move || lake.apply_retention()).await;
-        }
-    });
+    if !lake.reads_only {
+        tokio::spawn(keep_to_retention(Arc::clone(&lake)));
+    }
     lake
+}
+
+/// Retention's rounds, one each [`RETENTION_EVERY`]. The first is the
+/// configuration's to begin, as it is heard; until then each hour says so.
+pub(crate) async fn keep_to_retention(keeping: Arc<Lake>) {
+    tracing::info!("retention waits for the data configuration: no row is removed before it");
+    let since_ns = keeping.clock.now_ns();
+    let mut heard = keeping.heard.subscribe();
+    let mut every = tokio::time::interval(RETENTION_EVERY);
+    every.tick().await;
+    loop {
+        tokio::select! {
+            _ = heard.wait_for(|heard| *heard) => break,
+            _ = every.tick() => tracing::warn!(
+                since_ns,
+                "retention has not begun: no row is removed until the conductor's data \
+                 configuration is heard, and none was since this lake started"
+            ),
+        }
+    }
+    every.reset_immediately();
+    loop {
+        every.tick().await;
+        let lake = Arc::clone(&keeping);
+        let _ = tokio::task::spawn_blocking(move || lake.apply_retention()).await;
+    }
 }
 
 impl Lake {
