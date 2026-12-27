@@ -12024,6 +12024,9 @@ async fn a_batch_held_by_a_switch_is_refused_before_its_caller_stops_waiting() {
         refusal.contains(&overloaded) && meridian_bus::refusal_retry_after(&refusal).is_some(),
         "OVERLOADED with a retry-after: {refusal}"
     );
+    // A part of it may be in another of the lake's databases.
+    assert!(refusal.contains("not all recorded yet"), "{refusal}");
+    assert!(!refusal.contains("nothing of it"), "{refusal}");
 }
 
 /// A write split across two writer groups, in ha (step 3d; spec 6.7): the

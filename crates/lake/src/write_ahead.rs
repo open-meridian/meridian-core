@@ -500,8 +500,9 @@ impl Writer {
     /// The answers of a batch a move's switch held past the hold, or past
     /// the earliest of its callers' waits (spec 6.8; review c5r M2): each
     /// write this group answers refused OVERLOADED with a retry-after, as
-    /// a held write is. Nothing of it was committed and the stream keeps
-    /// it: taken again, its rows are committed then, and its plugin's
+    /// a held write is. It is not all recorded, though a part of it in
+    /// another of the lake's databases may be, and the stream keeps it:
+    /// taken again, its other rows are committed then, and its plugin's
     /// retry finds them unchanged.
     pub fn held_refusals(&self, batch: &[Taken]) -> Answers {
         self.answered(batch)
@@ -511,8 +512,9 @@ impl Writer {
                     Err(meridian_bus::refusal_retrying(
                         meridian_pb::v1::RefusalReason::Overloaded as i32,
                         meridian_changes::moves::HELD_RETRY_SECONDS,
-                        "a range of this write is held by a move's switch past the hold or its \
-                         caller's wait: nothing of it is committed yet; ask again",
+                        "this write is held, by a move's switch or for room in its database, \
+                         past the hold or its caller's wait: it is not all recorded yet; ask \
+                         again",
                     )),
                 )
             })
