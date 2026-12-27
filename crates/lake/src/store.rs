@@ -1348,7 +1348,8 @@ pub trait Store: Send + Sync {
     /// the removal (decisions/031). `past` says which they are, asked once
     /// the removal has its place and holds the dataset, right before the
     /// rows go: a licence that changed as it waited keeps what it now keeps.
-    /// None: nothing is removed.
+    /// None: nothing is removed. Asked again before the removal is committed:
+    /// one that came to keep more takes it back, for the next round.
     fn remove_past(
         &self,
         dataset: &str,

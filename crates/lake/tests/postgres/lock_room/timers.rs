@@ -217,6 +217,35 @@ fn retention_keeps_what_a_licence_changed_as_it_waited_keeps() {
     }
 }
 
+/// A licence lengthened, or set to keep for ever, as the rows go takes the
+/// round back; one shortened meanwhile leaves what the round took gone.
+#[test]
+fn retention_keeps_what_a_licence_changed_as_its_rows_went_keeps() {
+    let lake = Lake::of(1);
+    let dataset = &lake.datasets[0][..];
+    let store = lake.member(2);
+    for (then, removed) in [(None, 0), (Some(1), 0), (Some(3), 1)] {
+        let asked = std::cell::Cell::new(0);
+        let past = || {
+            let before = if asked.replace(asked.get() + 1) == 0 {
+                Some(2)
+            } else {
+                then
+            };
+            before.map(|recorded_before_ns| meridian_lake::store::Past {
+                recorded_before_ns,
+                why: "a test's".into(),
+            })
+        };
+        let round = store.remove_past(dataset, &past, 3);
+        assert_eq!(asked.get(), 2, "{then:?}");
+        let removals = store.removals().unwrap();
+        let its = removals.iter().filter(|of| of.dataset == dataset);
+        assert_eq!(its.count(), removed, "{then:?}: {round:?}");
+        assert_eq!(round.is_ok(), removed == 1, "{then:?}: {round:?}");
+    }
+}
+
 /// The scrub reads and writes every month the lake keeps, on a store of its
 /// own beside its member's: it waits its turn at the member's gate, holding
 /// nothing. Refused room by its time, the round ends in the words of a full

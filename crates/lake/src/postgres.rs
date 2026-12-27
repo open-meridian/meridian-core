@@ -5063,6 +5063,15 @@ impl Store for PostgresStore {
                      and the next round removes them"
                 )));
             }
+            // And the licence as it is now: a large dataset's rows are long
+            // in going, and one that came to keep more meanwhile keeps them.
+            let still = |now: crate::store::Past| now.recorded_before_ns >= recorded_before_ns;
+            if removed > 0 && !past().is_some_and(still) {
+                return Err(StoreError::Held(format!(
+                    "dataset {dataset}: its licence came to keep more as its rows were removed: \
+                     none is, and the next round removes what it does not keep"
+                )));
+            }
             Ok(removed)
         })
     }
