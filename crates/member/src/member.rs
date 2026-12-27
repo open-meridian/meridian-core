@@ -2344,6 +2344,8 @@ async fn follow_tail(
     // Whether the writer has answered yet: a reader reconciles with the
     // primary the first time it does, and again after each time it did not.
     let mut answered = false;
+    // Reads held for a token alone, which no page may come to say.
+    let prompts = (following.as_ref()).map(|_| bus.reads_after().prompts().follow(domain));
     let mut ask = tokio::time::interval(ASK_EVERY);
     // A tick held past the next by a read waits a second after it, never a
     // burst of the ticks missed meanwhile (review-c5i M2): reset as the held
@@ -2519,6 +2521,14 @@ async fn follow_tail(
                        }
                        said().set_partitions(at.keys().cloned().collect());
                    }
+                   () = async { prompts.as_ref().expect("a reader's").notified().await }, if prompts.is_some() => {
+                       let Some(following) = &following else { continue };
+                       let since = behind_since(&gaps, &at, [unanswered_since, unchecked_since]);
+                       let mut behind = Behind {
+        at: &mut at, applied: &mut applied, chains: &mut chains, gaps: &mut gaps, unchecked: &mut unchecked, unchecked_since: &mut unchecked_since, tail: &mut tail };
+                       minding(since, bound, judged, following.look_as_asked(&bus, domain, &mut behind)).await;
+                       said().set_partitions(at.keys().cloned().collect());
+                   }
                    _ = ask.tick() => {
                        let ticked = Instant::now();
                        if let Some(following) = &following {
@@ -2535,7 +2545,10 @@ async fn follow_tail(
                                // that says a token decides, whatever the epoch.
                                let rose = control_epoch.is_some_and(|seen| epoch > seen);
                                let tokens = following.as_ref().filter(|f| f.followed.says_tokens());
-                               to_look |= control_epoch.is_some_and(|seen| epoch != seen);
+                               if control_epoch.is_some_and(|seen| epoch != seen) {
+                                   to_look = true;
+                                   bus.reads_after().prompts().epoch_changed(domain);
+                               }
                                to_look |= !unchecked.is_empty();
                                // A page the chain refused may be of a record restored under the
                                // epoch it had, unsaid: where each token stands, no more is owed.

@@ -5,6 +5,8 @@ use meridian_bus::read_after::{Head, Position};
 
 use super::*;
 
+mod prompted;
+
 fn at(generation: u32, epoch: u64, sequence: u64) -> Head {
     Head {
         generation,

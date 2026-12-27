@@ -5,10 +5,12 @@
 //! A reader of a store whose heads say a token, as the book's do, asks the
 //! head rows. Where a partition's whole token is another than the one said of
 //! it, what is held of it is dropped, and it stands at the row as read
-//! ([`Following::look`]): no page or read-back moves a token, since an epoch
-//! may be minted again after a restore. Any other follower reads back the
-//! change it last applied ([`Lineage::read_back`]), as one does whose rows
-//! could not be read or say no token, under its old token.
+//! ([`Following::look`]): no page, read-back or read held here moves a token,
+//! since an epoch may be minted again after a restore; a read held for a token
+//! alone only has the rows looked at ([`Following::look_as_asked`]). Any
+//! other follower reads back the change it last applied
+//! ([`Lineage::read_back`]), as one does whose rows could not be read or say
+//! no token, under its old token.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -97,12 +99,42 @@ impl Following {
             || (self.followed.says_tokens() && applied.is_none())
     }
 
+    /// The rows looked at now, for the reads held for a token above the one
+    /// their partition stands under, where a look since they asked has not
+    /// answered them. The token held is the row's as ever, never the one a
+    /// read named.
+    pub(super) async fn look_as_asked(
+        &self,
+        bus: &Bus,
+        domain: &'static str,
+        behind: &mut Behind<'_>,
+    ) {
+        let prompts = bus.reads_after().prompts();
+        if !super::held_on_purpose() && prompts.awaited(domain, &self.followed.standing()) {
+            self.look(bus, domain, behind).await;
+        }
+    }
+
+    /// The rows looked at ([`Self::look_at_rows`]), and what the reads held
+    /// for a token asked by its end answered with it.
+    pub(super) async fn look(
+        &self,
+        bus: &Bus,
+        domain: &'static str,
+        behind: &mut Behind<'_>,
+    ) -> Option<Looked> {
+        let looked = self.look_at_rows(bus, domain, behind).await;
+        let rows = looked.as_ref().map(|looked| &looked.heads);
+        bus.reads_after().prompts().looked(domain, rows);
+        looked
+    }
+
     /// The primary's heads, as [`Self::heads`] reads them, each partition
     /// whose owner's row says another token than the one said of it held from that
     /// row: what is held of it dropped. Where they are of another generation,
     /// the tail is subscribed to again first and the rows read after, so no
     /// page heard before is applied, and none after the rows is missed.
-    pub(super) async fn look(
+    async fn look_at_rows(
         &self,
         bus: &Bus,
         domain: &'static str,

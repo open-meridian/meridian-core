@@ -15,7 +15,9 @@
 //! has not reached waits for it, up to the member's bound (its
 //! `<store>.readyLagMs`) or the call's remaining deadline less [`MARGIN`],
 //! whichever is sooner, so the caller is told the answer or the refusal and
-//! never runs out its own deadline. Where the wait ends behind it:
+//! never runs out its own deadline. One behind by its partition's token alone
+//! has a reader's follower look at the store's rows meanwhile ([`Prompts`]).
+//! Where the wait ends behind it:
 //!
 //! - a **reader** member answers from the store's primary database (its
 //!   primary's position kept by [`Reads::keep_primary`]), the handler told
@@ -38,6 +40,10 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use meridian_pb::v1::{PartitionSequence, Watermark};
+
+mod prompts;
+
+pub use prompts::Prompts;
 
 /// How far a partition is, or is asked to be: a sequence, under the token of
 /// the partition's owner when it was reached (M2 section 5, rule 1), its
@@ -502,6 +508,7 @@ pub struct Reads {
     /// member's record is behind its primary there, and stays so where the
     /// partition is not written again.
     left_behind: Mutex<HashMap<String, Instant>>,
+    prompts: Prompts,
 }
 
 impl Default for Reads {
@@ -515,6 +522,7 @@ impl Default for Reads {
             waiting: AtomicUsize::new(0),
             session: RwLock::new(None),
             left_behind: Mutex::new(HashMap::new()),
+            prompts: Prompts::default(),
         }
     }
 }
@@ -592,6 +600,12 @@ impl Reads {
             .remove(domain)
     }
 
+    /// What the reads held here for their partition's token alone ask of
+    /// the member's follower: to look at the rows now.
+    pub fn prompts(&self) -> &Prompts {
+        &self.prompts
+    }
+
     pub fn set_session(&self, session: Arc<dyn Session>) {
         *self.session.write().expect("session poisoned") = Some(session);
     }
@@ -642,6 +656,7 @@ impl Reads {
         if still.is_empty() {
             return Ok(Held::Here);
         }
+        self.prompts.held(domain, &still);
         // Behind: wait the bound, or what the call's deadline leaves less
         // the margin, whichever is sooner (ruled 2026-11-10).
         let bound = self.bound();

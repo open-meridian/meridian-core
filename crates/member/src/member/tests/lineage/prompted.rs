@@ -1,0 +1,149 @@
+//! A read held for its partition's token alone has the rows looked at (M2
+//! section 5, rule 2): at once, once for a token, and never by its own word.
+
+use std::sync::mpsc;
+
+use meridian_bus::read_after::{watermark_of, Held};
+
+use super::*;
+
+/// Longer than any wait here that is not a fault, and than a tick.
+const BOUND: Duration = Duration::from_secs(5);
+
+/// A reader at `start` whose rows were read once, its bound `bound`.
+async fn reading(record: &Arc<Record>, start: Head, bound: Duration) -> Reader {
+    let token = Some((start.generation, start.epoch));
+    let reader = Reader::of(record, token, start, |_| {}).await;
+    // Its first reconcile done: what looks after it is what these ask of.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    reader.bus.reads_after().set_bound(bound);
+    reader
+}
+
+impl Reader {
+    /// A read naming P0 at `named`, held on a thread of its own as a
+    /// handler's is: how it was held, and for how long.
+    async fn read_naming(&self, named: Head) -> (Result<Held, String>, Duration) {
+        let bus = self.bus.clone();
+        let topic = format!("platform.{}.query.list", self.rows.record.domain());
+        let asked = watermark_of(&HashMap::from([("P0".to_string(), named)]));
+        let held = move || {
+            let began = Instant::now();
+            (bus.reads_after().hold(&topic, &asked), began.elapsed())
+        };
+        tokio::task::spawn_blocking(held).await.unwrap()
+    }
+
+    fn raise(&self, epoch: u64) {
+        *self.rows.token.lock().unwrap() = Some((1, epoch));
+    }
+}
+
+/// The review of the readers' start, finding 3: a takeover, or a move, that
+/// lost nothing raises an idle partition's row and nothing else -- no page,
+/// `control`'s epoch as it was. A session answered by the primary meanwhile
+/// names the new token, and its next read waited out its bound here. Five of
+/// them within a second and a half: none waits for a tick, a second apart.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_naming_a_raise_that_lost_nothing_is_answered_here_at_once() {
+    let record = Record::of(&[("P0", 90)]);
+    let reader = reading(&record, at(1, 5, 90), BOUND).await;
+    let (asked, mut waited) = (reader.asked(), Duration::ZERO);
+    for epoch in 6..11 {
+        reader.raise(epoch);
+        let (held, took) = reader.read_naming(at(1, epoch, 90)).await;
+        assert_eq!(held, Ok(Held::Here), "epoch {epoch}, after {took:?}");
+        assert_eq!(reader.stands(), at(1, epoch, 90));
+        waited += took;
+    }
+    assert!(waited < Duration::from_millis(1_500), "waited {waited:?}");
+    assert_eq!(reader.asked() - asked, 5, "one look for each raise");
+}
+
+/// A mark of a token no row has -- another record's, or a row's let go or
+/// lost -- starts one look and no more, however many reads name it, and the
+/// reader never stands under it. Each waits its bound, as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_no_row_has_is_looked_for_once() {
+    let record = Record::of(&[("P0", 90)]);
+    let reader = reading(&record, at(1, 5, 90), Duration::from_millis(200)).await;
+    let asked = reader.asked();
+    for _ in 0..4 {
+        let (held, took) = reader.read_naming(at(1, 9, 90)).await;
+        assert!(held.unwrap_err().contains("behind read_after"));
+        assert!(took >= Duration::from_millis(200), "{took:?}");
+    }
+    assert_eq!(reader.asked() - asked, 1);
+    assert_eq!((reader.stands(), reader.resets()), (at(1, 5, 90), 0));
+
+    // Another token is another question; and its look, which reads P0's row
+    // raised, ends what was remembered of the row before.
+    reader.raise(6);
+    assert_eq!(reader.read_naming(at(1, 6, 90)).await.0, Ok(Held::Here));
+    let asked = reader.asked();
+    for _ in 0..2 {
+        reader.read_naming(at(1, 9, 90)).await.0.unwrap_err();
+    }
+    assert_eq!(reader.asked() - asked, 1, "once more, of another row");
+
+    // As another epoch of `control` does, whose own look is the first.
+    record.shape(|shape| shape.control_epoch += 1);
+    until("the tick's look", || reader.asked() - asked == 2).await;
+    for _ in 0..2 {
+        reader.read_naming(at(1, 9, 90)).await.0.unwrap_err();
+    }
+    assert_eq!(reader.asked() - asked, 3, "once more, of another epoch");
+    assert_eq!(reader.stands(), at(1, 6, 90));
+}
+
+/// A read that comes while the rows are read joins that look: it starts none
+/// of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_that_comes_during_a_look_joins_it() {
+    let record = Record::of(&[("P0", 90)]);
+    let reader = reading(&record, at(1, 5, 90), Duration::from_millis(600)).await;
+    let asked = reader.asked();
+    let (looking, looked) = mpsc::channel();
+    *reader.rows.then.lock().unwrap() = Some(Box::new(move || {
+        looking.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+    }));
+    let first = reader.read_naming(at(1, 8, 90));
+    let second = async {
+        let began = move || looked.recv_timeout(BOUND);
+        let began = tokio::task::spawn_blocking(began).await.unwrap();
+        began.expect("the first read starts a look");
+        reader.read_naming(at(1, 9, 90)).await
+    };
+    let (first, second) = tokio::join!(first, second);
+    assert!(first.0.is_err() && second.0.is_err());
+    assert_eq!(reader.asked() - asked, 1);
+}
+
+/// Rows that cannot be read show nothing: the reads that name the token wait
+/// their bound and ask nothing more of a database that does not answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn rows_that_cannot_be_read_are_not_asked_again_for_each_read() {
+    let record = Record::of(&[("P0", 90)]);
+    let reader = reading(&record, at(1, 5, 90), Duration::from_millis(200)).await;
+    let asked = reader.asked();
+    reader.raise(6);
+    reader.rows.refused.store(true, Ordering::SeqCst);
+    for _ in 0..3 {
+        reader.read_naming(at(1, 6, 90)).await.0.unwrap_err();
+    }
+    assert_eq!(reader.asked() - asked, 1);
+    assert_eq!(reader.stands(), at(1, 5, 90));
+}
+
+/// A read behind by its sequence too waits for the page: no look.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_behind_by_its_sequence_starts_no_look() {
+    let record = Record::of(&[("P0", 90)]);
+    let reader = reading(&record, at(1, 5, 90), Duration::from_millis(200)).await;
+    let asked = reader.asked();
+    for named in [at(1, 5, 91), at(1, 6, 91)] {
+        reader.read_naming(named).await.0.unwrap_err();
+    }
+    assert_eq!(reader.asked() - asked, 0);
+}
