@@ -521,6 +521,8 @@ fn a_head_a_failover_brought_back_at_the_token_is_never_written_away_from_a_sile
     );
     drop(silence);
     assert_eq!(away.rows(), [1, 3]);
+    // The retake kept for this process holds the record past this test's end.
+    away.record.drop_now();
 }
 
 /// An open range the record holds no row of is raised here unasked, so this
