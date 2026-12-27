@@ -6,7 +6,8 @@ use super::super::routed::hold_ended;
 use super::super::silent::{run, Swept};
 use super::*;
 use meridian_bor::moves::MOVE_ACCOUNT;
-use meridian_bus::routing::asked;
+use meridian_bus::routing::asked::{self, Asked};
+use meridian_bus::routing::{is_ownership_refusal, Token};
 use meridian_changes::moves::points;
 use meridian_changes::scratch::silence::Silence;
 use meridian_domain::v1::AccountMoved;
@@ -18,6 +19,17 @@ const WAITS: Duration = Duration::from_secs(5);
 /// A move of `account` to `to` under `message_id`, delivered on `any` to
 /// group `group`'s member, its caller waiting `waits`.
 fn delivered(
+    h: &TwoDatabases,
+    group: u32,
+    asked: (&str, &str),
+    message_id: &str,
+    waits: Duration,
+) -> Result<AccountMoved, String> {
+    asked::within_any(|| moving(h, group, asked, message_id, waits))
+}
+
+/// [`delivered`]'s request, as the caller says it is delivered.
+fn moving(
     h: &TwoDatabases,
     group: u32,
     (account, to): (&str, &str),
@@ -41,10 +53,8 @@ fn delivered(
         idempotency_key: String::new(),
     };
     meridian_bus::read_after::within_deadline(Some(Instant::now() + waits), || {
-        asked::within_any(|| {
-            meridian_bor::moves::move_account(&bus, book.as_ref(), &ctx, &request)
-                .map_err(|failed| failed.on_the_bus())
-        })
+        meridian_bor::moves::move_account(&bus, book.as_ref(), &ctx, &request)
+            .map_err(|failed| failed.on_the_bus())
     })
 }
 
@@ -224,6 +234,97 @@ async fn a_move_sent_again_under_its_message_id_is_answered_as_it_was_first() {
         assert_eq!(ask(), Ok(moved), "as it was first");
         assert_eq!(moves_of(&h, &account), 4, "nothing entered");
         assert_eq!(held_in(&h, &account), Some(from.clone()));
+    });
+    blocking(move || drop(h));
+}
+
+/// M5 5.3, 5.4: a request that finds the account closed and switched already,
+/// at a member of its new partition's group whose seat another has taken, is
+/// told so as any act there is, addressed or on `any`: its asker asks the
+/// owner. Before, it was told to ask again, and never of whom.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_move_found_closed_at_a_lost_seat_is_told_its_owner() {
+    let h = blocking(two_databases);
+    let (from, to) = (partition_of(0, 0), partition_of(1, 0));
+    let account = accounts_in("ACC-LATE-SEAT", &from, 1, &h.zero.0, h.zero.1.as_ref())
+        .await
+        .remove(0);
+    blocking(|| {
+        let point = "book.account.switched";
+        points::arm(
+            point,
+            &account,
+            Arc::new(|_| Err("its member stopped".into())),
+        );
+        let stopped = delivered(&h, 0, (&account, &to), &unique("seat-first"), WAITS);
+        points::disarm(point, &account);
+        assert!(stopped.is_err(), "stopped after its switch");
+        let next = moved_in::next_member(&h, 1);
+        let taken = moved_in::token_in(&next.takes().expect("group 1's seat taken"), &to);
+        let token = Token::new(taken.generation, taken.epoch);
+        let ask = || moving(&h, 1, (&account, &to), &unique("seat-late"), WAITS);
+        let refused = asked::within(Asked::new("g1", &[token.routed(&to)]), ask).unwrap_err();
+        assert!(is_ownership_refusal(&refused), "addressed: {refused}");
+        let Some(meridian_pb::v1::refusal_facts::Kind::Ownership(said)) =
+            meridian_bus::refusal_facts(&refused).and_then(|facts| facts.kind)
+        else {
+            panic!("no ownership facts: {refused}");
+        };
+        assert_eq!((said.item, said.owner_segment), (to.clone(), "g1".into()));
+        let refused = asked::within_any(ask).unwrap_err();
+        assert!(is_ownership_refusal(&refused), "on any: {refused}");
+    });
+    blocking(move || drop(h));
+}
+
+/// M5 5.5: a request that finds the account closed, switches it and asks its
+/// new partition's writer itself, which answers nothing, is told to ask again
+/// in a moment. Before, it was told that writer's name, to ask it once more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_move_that_switched_a_standing_close_is_never_told_not_the_owner() {
+    let h = blocking(two_databases);
+    let (from, to) = (partition_of(0, 0), partition_of(1, 0));
+    let account = accounts_in("ACC-LATE-SWITCHES", &from, 1, &h.zero.0, h.zero.1.as_ref())
+        .await
+        .remove(0);
+    stopped_after_its_close(&h, 0, &account, &from, &to).await;
+    let asked = (MOVE_ACCOUNT.to_string(), 1);
+    let serving = h.broker.groups.lock().unwrap().remove(&asked);
+    assert!(serving.is_some(), "group 1 answered what it was asked");
+    let waits = Duration::from_secs(3);
+    let (answered, took) = blocking(|| {
+        let began = Instant::now();
+        let answered = delivered(&h, 0, (&account, &to), &unique("switches"), waits);
+        (answered, began.elapsed())
+    });
+    let refused = answered.unwrap_err();
+    hold_ended(&refused);
+    assert!(took < waits, "answered after {took:?}: {refused}");
+    assert_eq!(blocking(|| held_in(&h, &account)), Some(to), "switched");
+    blocking(move || drop(h));
+}
+
+/// A move sent again under its own message ID, the account moved on to a
+/// third partition since: answered as it was first by that partition's
+/// writer, and nothing is entered. Before, its second close met the book's
+/// one entry a message, and it was refused in the database's words.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_move_sent_again_is_answered_as_it_was_first_from_a_third_partition() {
+    let h = blocking(two_databases);
+    let (from, to, third) = (partition_of(0, 0), partition_of(1, 0), partition_of(0, 1));
+    assert_ne!(from, third);
+    let account = accounts_in("ACC-LATE-THIRD", &from, 1, &h.zero.0, h.zero.1.as_ref())
+        .await
+        .remove(0);
+    let first = unique("third");
+    blocking(|| {
+        let ask = || delivered(&h, 0, (&account, &to), &first, WAITS);
+        let moved = ask().expect("moved");
+        delivered(&h, 1, (&account, &third), &unique("third-on"), WAITS).expect("moved on");
+        assert_eq!(moves_of(&h, &account), 4);
+        assert_eq!(ask(), Ok(moved), "as it was first");
+        assert_eq!(moves_of(&h, &account), 4, "nothing entered");
+        assert_eq!(held_in(&h, &account), Some(third.clone()));
     });
     blocking(move || drop(h));
 }

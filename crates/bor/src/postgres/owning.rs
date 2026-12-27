@@ -49,6 +49,20 @@ fn not_the_owner(said: asked::OwnershipFacts, words: String) -> StoreError {
 }
 
 impl StoreError {
+    /// Whether this is a refusal about ownership, by its kind: the item is
+    /// another's to write, its owner named or not, or this writer is fenced
+    /// (M5 5.3, 5.4).
+    pub(crate) fn is_about_ownership(&self) -> bool {
+        use meridian_pb::v1::refusal_facts::Kind;
+        match self {
+            StoreError::NotOwned { .. } | StoreError::Fenced(_) => true,
+            StoreError::RefusedWithFacts { facts, .. } => {
+                matches!(facts.kind, Some(Kind::Ownership(_)))
+            }
+            _ => false,
+        }
+    }
+
     /// Whether this is an ownership refusal that names the owner: what a
     /// routed command is answered where the record was read, and not
     /// where it was not (M5 5.3, "the owner where known").
@@ -253,5 +267,32 @@ impl PostgresStore {
         let viewed = self.groups.owner(&partition);
         let named = self.groups.naming(row.as_ref());
         asked::note(facts(&partition, held, named, Some(viewed)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Told by its kind, whether the owner is known or not; no other refusal
+    /// with facts, nor one to be asked again, whatever its words.
+    #[test]
+    fn a_refusal_about_ownership_is_told_by_its_kind() {
+        let unknown = facts("P1", None, None, None);
+        assert!(unknown.owner_segment.is_empty(), "{unknown:?}");
+        let refused = not_the_owner(unknown, "its owner is not known".into());
+        assert!(refused.is_about_ownership() && !refused.names_an_owner());
+        let not_owned = StoreError::NotOwned {
+            partition: "P1".into(),
+            group: 1,
+        };
+        assert!(not_owned.is_about_ownership());
+        let other = StoreError::RefusedWithFacts {
+            reason: meridian_pb::v1::RefusalReason::TradingInstruction,
+            facts: Box::default(),
+            words: "not the owner".into(),
+        };
+        assert!(!other.is_about_ownership());
+        assert!(!StoreError::Held("not the owner".into()).is_about_ownership());
     }
 }

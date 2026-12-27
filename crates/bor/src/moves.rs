@@ -394,7 +394,9 @@ fn aborted(
 /// made while the account is in `target`, and once it has been moved since,
 /// the answer is final: an asker that repeats by itself never makes again a
 /// move undone since. A journal not answered in that time, or a close not
-/// read back, leaves the open not known, and it is said so.
+/// read back, leaves the open not known, and it is said so. Where the wait
+/// for the new partition's writer took all the time there was, the journal is
+/// not read again, and the open is said not known.
 fn owed_after(
     store: &dyn crate::store::Store,
     (account, target): (&str, &str),
@@ -465,6 +467,26 @@ fn open_of(
     crate::journal::moved_of(entry)
 }
 
+/// The open `journal` holds of the close the request of `message_id` made of
+/// `account` for `target`: the move it asks for, made already.
+fn made_under(
+    journal: &[crate::journal::Entry],
+    account: &str,
+    target: &str,
+    message_id: &str,
+) -> Option<meridian_domain::v1::AccountMoved> {
+    if message_id.is_empty() {
+        return None;
+    }
+    let own = journal
+        .iter()
+        .filter(|entry| entry.message_id == message_id);
+    let close = own
+        .filter_map(crate::journal::moved_of)
+        .find(|moved| moved.to_partition == target && moved.opening_sequence == 0)?;
+    open_of(journal, account, &close)
+}
+
 /// How long a request may still take to be answered, as of now: to its
 /// deadline less `ANSWER_BACK`, the bus's default wait where it names none.
 fn left_to_answer(bus: &meridian_bus::Bus, ctx: &Context) -> std::time::Duration {
@@ -483,6 +505,8 @@ fn left_to_answer(bus: &meridian_bus::Bus, ctx: &Context) -> std::time::Duration
 struct Close {
     /// Whether this request's own act made it.
     here: bool,
+    /// Whether this request switched its row in the ownership record.
+    switched: bool,
     /// The close that stands, once read: where from, and its number there.
     moved: Option<meridian_domain::v1::AccountMoved>,
 }
@@ -572,10 +596,14 @@ pub fn move_account_with(
     let mut close = Close::default();
     let moved = moved_by(bus, store, ctx, request, Some(settings), &mut close);
     moved.or_else(|failed| {
-        // Another request's close, whose open is another group's to make:
-        // its writer is named, for this one to be asked of it.
-        let elsewhere = !close.here && matches!(failed, StoreError::NotOwned { .. });
-        if elsewhere || !(close.here || close.moved.is_some()) {
+        // Another request's close, its row switched by another's too: a
+        // refusal about ownership goes out as it was, for its asker to ask
+        // the owner (M5 5.4). One that closed or switched it has recorded a
+        // part of the move, and asked another group's writer for its open
+        // itself: never told "not the owner".
+        let own = close.here || close.switched;
+        let elsewhere = !own && failed.is_about_ownership();
+        if elsewhere || !(own || close.moved.is_some()) {
             return Err(failed);
         }
         let asked = (
@@ -658,6 +686,12 @@ fn moved_by(
     // partition's writer's, which its open's act checks.
     if let Standing::In(partition) = &standing {
         holding(hold_now(), || store.answers_as_routed(partition))?;
+    }
+    // Sent again under its own message ID, its move made: answered as it was
+    // first, wherever the account has been moved since.
+    if let Some(opened) = made_under(&journal, account, target, &ctx.message_id) {
+        settle(store, account);
+        return Ok(opened);
     }
     let closed = match standing {
         Standing::Between(moved) if moved.to_partition != target => {
@@ -813,8 +847,8 @@ fn moved_by(
                     crate::service::announce(bus, &decided, None, None);
                     decided.entry
                 }
-                // Sent again under its own message ID, it is answered as it
-                // was first, wherever the account has been moved since.
+                // Closed by this same request, delivered twice at once, since
+                // the journal was read: it goes on from that close.
                 crate::store::Acted::Duplicate(_) => store
                     .journal(account)?
                     .into_iter()
@@ -841,9 +875,8 @@ fn moved_by(
     // paragraph): never for a close opened already -- a re-sent request
     // after the account moved on and back would move the record's row
     // again; opened since this read the journal, the record refuses it.
-    let mut switched_here = false;
     if !journal.iter().any(|entry| entry.idempotency_key == key) {
-        switched_here =
+        found.switched =
             store.switch_account(account, &closed.from_partition, &closed.to_partition, read)?;
     }
     // A member stopped between the switch and the open leaves the record
@@ -868,7 +901,7 @@ fn moved_by(
         // or switched it: nothing hands it on (M5 5.3), so its new partition's writer is asked for the open
         // here, the lane of the refused act let go.
         Err(StoreError::NotOwned { partition, group })
-            if (found.here || switched_here) && meridian_bus::routing::asked::delivered() =>
+            if (found.here || found.switched) && meridian_bus::routing::asked::delivered() =>
         {
             match opened_by_its_writer(bus, store, (&partition, group), ctx, request) {
                 Some(opened) => return Ok(opened),
