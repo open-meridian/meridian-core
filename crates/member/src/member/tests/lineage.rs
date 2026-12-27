@@ -100,7 +100,8 @@ impl Reader {
     }
 
     /// The same, standing in `others` too at their rows' own heads. One that
-    /// starts at a let-go row has that row beside it from then on.
+    /// starts at a let-go row has that row beside it from then on; its
+    /// owner's is let go too where that row says a token, its move's source.
     async fn beside(
         record: &Arc<Record>,
         token: Option<(u32, u64)>,
@@ -122,7 +123,7 @@ impl Reader {
                 .map(|(p, at)| (p.to_string(), (at.generation, at.epoch)))
                 .collect(),
             let_go: AtomicU64::new(start.sequence * u64::from(start.let_go)),
-            closed: AtomicBool::new(false),
+            closed: AtomicBool::new(start.let_go && start.epoch != 0),
             asked: AtomicU64::new(0),
             refused: AtomicBool::new(false),
             then: Mutex::new(Some(Box::new(move || then(&publishes)))),
@@ -461,6 +462,44 @@ async fn a_reader_begun_from_a_let_go_row_is_held_from_its_owners() {
     meridian_changes::publish(&reader.bus, "book", 85, &[written(&record, 86, 7)]);
     reader.stands_at(at(1, 7, 86)).await;
     assert!(reader.resets() > 0, "what it held of P0 is dropped");
+}
+
+/// A reader begun at (1,6,90), from the row of a move's source between its
+/// close and its open, and the target then `opened` it under (1,5): its
+/// group's epoch there, which nothing holds above the source's.
+async fn begun_in_a_moves_window(record: &Arc<Record>) -> Reader {
+    let start = Head {
+        let_go: true,
+        ..at(1, 6, 90)
+    };
+    let reader = Reader::of(record, Some((1, 6)), start, |_| {}).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!((reader.stands(), reader.resets()), (at(1, 6, 90), 0));
+    *reader.rows.token.lock().unwrap() = Some((1, 5));
+    reader.rows.closed.store(false, Ordering::SeqCst);
+    record.head("P0", 91);
+    reader
+}
+
+/// CTO 1227m, the token: a page of the target's epoch, not above the closing
+/// one, has the rows read, and the reader is held from the owner's. Without,
+/// it applied the new owner's changes while it said the source's token. The
+/// rows are asked no more once an owner's decided.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reader_begun_in_a_moves_window_looks_at_its_next_page_whatever_its_epoch() {
+    let record = Record::of(&[("P0", 90)]);
+    record.shape(|shape| shape.epoch = 5);
+    let reader = begun_in_a_moves_window(&record).await;
+    let asked = reader.asked();
+    meridian_changes::publish(&reader.bus, "book", 90, &[written(&record, 91, 5)]);
+    reader.stands_at(at(1, 5, 91)).await;
+    assert_eq!((reader.asked(), reader.resets()), (asked + 1, 1));
+    for next in 92..=94 {
+        record.head("P0", next);
+        meridian_changes::publish(&reader.bus, "book", next - 1, &[written(&record, next, 5)]);
+        reader.stands_at(at(1, 5, next)).await;
+    }
+    assert_eq!((reader.asked(), reader.resets()), (asked + 1, 1));
 }
 
 /// The same found by the tick, with no page: the writer's epoch rose.

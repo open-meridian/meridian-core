@@ -203,8 +203,9 @@ fn of_one_item(place: Option<u32>, rows: [Option<Head>; 3]) -> Head {
 
 /// From a move's close to its open every row of an item is let go: its head
 /// is where the record places it, its move's source, never an older copy's
-/// that stands past that since a tail was lost, and it says no token. The
-/// highest only where the record places it nowhere, or no row is there.
+/// that stands past that since a tail was lost, under the token that row was
+/// closed under. The highest, under none, only where the record places it
+/// nowhere, or no row is there.
 #[test]
 fn an_item_let_go_everywhere_is_at_the_head_where_the_record_places_it() {
     let (source, target, older) = (let_go(1, 7, 85), let_go(1, 0, 85), let_go(1, 5, 90));
@@ -213,7 +214,7 @@ fn an_item_let_go_everywhere_is_at_the_head_where_the_record_places_it() {
         (1, [older, source, target]),
         (2, [target, older, source]),
     ] {
-        assert_eq!(of_one_item(Some(place), rows.map(Some)), let_go(0, 0, 85));
+        assert_eq!(of_one_item(Some(place), rows.map(Some)), source);
         assert_eq!(of_one_item(None, rows.map(Some)), let_go(0, 0, 90));
     }
     let unseen = of_one_item(Some(0), [None, Some(target), Some(older)]);
@@ -241,5 +242,5 @@ fn an_item_only_let_go_beside_a_silent_database_is_left_to_begin() {
     // Its move's source, by the record: all there is of it, and taken.
     let answered = heads_answering(&named(&[("A", Some(0))]), 3, ask).unwrap();
     assert_eq!(silent(&answered), []);
-    assert_eq!(answered.heads["A"], let_go(0, 0, 90));
+    assert_eq!(answered.heads["A"], let_go(1, 0, 90));
 }

@@ -63,7 +63,10 @@ impl Looked {
 impl Following {
     /// Whether its partitions' rows are asked before `page_epoch`'s page of
     /// `partition` is handled: in a store whose heads say tokens, of one
-    /// first heard, and of one at an epoch above that said or last applied.
+    /// first heard, of one at an epoch above that said or last applied, and,
+    /// whatever its epoch, of one that stands at a row let go: a move's open
+    /// takes its group's epoch in the target, which where the move goes by no
+    /// record is held above nothing of the source's.
     pub(super) fn asks_rows(
         &self,
         partition: &str,
@@ -71,8 +74,9 @@ impl Following {
         applied: Option<&Applied>,
     ) -> bool {
         let stands = self.followed.stands(partition);
+        let rises = |at: Head| page_epoch > at.epoch.max(applied.map_or(0, |last| last.1));
         self.followed.says_tokens()
-            && stands.is_none_or(|at| page_epoch > at.epoch.max(applied.map_or(0, |last| last.1)))
+            && (self.followed.at_let_go(partition) || stands.is_none_or(rises))
     }
 
     /// Whether a page of `partition` whose lowest epoch is `page_epoch` is
@@ -125,7 +129,12 @@ impl Following {
         let mut moved = false;
         for (partition, row) in &rows {
             let said = self.followed.stands(partition).unwrap_or_default();
-            if row.is_an_owners() && (row.generation, row.epoch) != (said.generation, said.epoch) {
+            if !row.is_an_owners() {
+                continue;
+            }
+            if (row.generation, row.epoch) == (said.generation, said.epoch) {
+                self.followed.decided(partition);
+            } else {
                 self.hold_from(domain, partition, *row, behind);
                 moved = true;
             }

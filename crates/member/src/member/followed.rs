@@ -34,6 +34,10 @@ type Read = Arc<dyn Fn() -> Result<Answered, NoneServes> + Send + Sync>;
 /// from a page (`super::lineage`).
 pub struct Followed {
     at: Mutex<HashMap<String, Head>>,
+    /// Those that stand at a row let go, no owner's row read since: that
+    /// row's token says nothing of who owns the partition now, and an open
+    /// may be under one no higher.
+    at_let_go: Mutex<BTreeSet<String>>,
     /// Whether its store's heads say tokens: one has.
     says_tokens: AtomicBool,
     /// What it begins as its databases answer; none where it began whole.
@@ -90,10 +94,14 @@ impl Followed {
     }
 
     fn at(mut start: HashMap<String, Head>, beginning: Option<Beginning>) -> Self {
-        for at in start.values_mut() {
-            at.let_go = false;
+        let mut at_let_go = BTreeSet::new();
+        for (item, at) in &mut start {
+            if std::mem::take(&mut at.let_go) {
+                at_let_go.insert(item.clone());
+            }
         }
         Self {
+            at_let_go: Mutex::new(at_let_go),
             says_tokens: AtomicBool::new(start.values().any(|at| at.epoch != 0)),
             at: Mutex::new(start),
             beginning,
@@ -185,8 +193,16 @@ impl Followed {
 
     /// `partition` begun or reset at `head`, its head as the store's row said
     /// it: the one way a token comes to be said. That the row was let go is
-    /// the row's, and no word of where this reader stands.
+    /// no word of where this reader stands, and is kept beside it
+    /// ([`Self::at_let_go`]).
     pub(super) fn say(&self, partition: &str, head: Head) {
+        match head.let_go {
+            true => {
+                let mut at = self.at_let_go.lock().expect("at let go poisoned");
+                at.insert(partition.to_string());
+            }
+            false => self.decided(partition),
+        }
         let head = Head {
             let_go: false,
             ..head
@@ -195,6 +211,19 @@ impl Followed {
             .fetch_or(head.epoch != 0, Ordering::Relaxed);
         let mut at = self.at.lock().expect("followed poisoned");
         at.insert(partition.to_string(), head);
+    }
+
+    /// Whether `partition` stands at a row let go, and no owner's row was
+    /// read since.
+    pub(super) fn at_let_go(&self, partition: &str) -> bool {
+        let at = self.at_let_go.lock().expect("at let go poisoned");
+        at.contains(partition)
+    }
+
+    /// The owner's row of `partition` was read, and it stands under its token.
+    pub(super) fn decided(&self, partition: &str) {
+        let mut at = self.at_let_go.lock().expect("at let go poisoned");
+        at.remove(partition);
     }
 
     pub(super) fn says_tokens(&self) -> bool {

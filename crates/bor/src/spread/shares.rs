@@ -61,16 +61,14 @@ impl Look {
     /// writes it, as read before the page, where the databases the page came
     /// to hold only rows of it let go: one may stand past its owner's, which
     /// a read naming it then waits for in vain. Let go there too, from its
-    /// move's close to its open, it is marked under no token.
+    /// move's close to its open, it is marked under the token it was closed
+    /// under.
     fn marks(&self, mark: &mut Mark) {
         for (partition, at) in mark.iter_mut().filter(|(_, at)| at.let_go) {
             let its = self.heads.iter().find_map(|heads| heads.get(partition));
             // None there, as in a database that never began it: the copy's.
             if let Some(its) = its.filter(|its| **its != Head::default()) {
-                *at = match its.let_go {
-                    true => its.later(*its),
-                    false => *its,
-                };
+                *at = *its;
             }
         }
     }

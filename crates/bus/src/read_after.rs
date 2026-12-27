@@ -97,9 +97,11 @@ impl Head {
     /// Each item's head over the `databases` that answered, by number, in
     /// any order: the one its owner's row gives ([`Self::later`]). Where
     /// every row of it is let go, as from a move's close to its open, that of
-    /// the database the record names for it (`named`), its move's source, or
-    /// the highest where that gives none; under no token either way, so it
-    /// decides nothing. The one place several databases' heads are merged.
+    /// the database the record names for it (`named`), its move's source,
+    /// under the token it was closed under; or the highest under no token
+    /// where that gives none. Let go either way, so it decides nothing
+    /// ([`Self::is_an_owners`]). The one place several databases' heads are
+    /// merged.
     pub fn over<H>(
         databases: impl IntoIterator<Item = (u32, H)>,
         named: impl Fn(&str) -> Option<u32>,
@@ -119,8 +121,8 @@ impl Head {
             }
         }
         for (item, at) in heads.iter_mut().filter(|(_, at)| at.let_go) {
-            let sequence = placed.get(item).unwrap_or(at).sequence;
-            *at = Self::closed_at(sequence);
+            let unnamed = Self::closed_at(at.sequence);
+            *at = placed.remove(item).unwrap_or(unnamed);
         }
         heads
     }
@@ -960,6 +962,33 @@ mod tests {
         for head in merged([copies[0], let_go(at(1, 6, 85)), copies[1]]) {
             assert_eq!(head, let_go(100.into()));
         }
+    }
+
+    /// Each row let go: the one the record names keeps the token it was
+    /// closed under, in any order of the databases, and is still let go. None
+    /// named, or no row of it there, the furthest under no token.
+    #[test]
+    fn a_let_go_row_the_record_names_keeps_its_token() {
+        let let_go = |head: Head| Head {
+            let_go: true,
+            ..head
+        };
+        let (source, older) = (let_go(at(1, 6, 85)), let_go(at(1, 5, 90)));
+        for databases in [[(0, source), (1, older)], [(1, older), (0, source)]] {
+            let over = |named: Option<u32>| {
+                let held = databases.map(|(d, head)| (d, [("P0".to_string(), head)]));
+                Head::over(held, |_| named)["P0"]
+            };
+            assert_eq!(over(Some(0)), source);
+            assert!(!over(Some(0)).is_an_owners(), "it decides nothing");
+            assert_eq!(over(Some(1)), older);
+            for unnamed in [None, Some(2)] {
+                assert_eq!(over(unnamed), let_go(90.into()));
+            }
+        }
+        let alone = |named| Head::over([(0, [("P0".to_string(), source)])], |_| named)["P0"];
+        assert_eq!(alone(Some(0)), source);
+        assert_eq!(alone(None), let_go(85.into()));
     }
 
     /// A member that says its heads under their tokens.

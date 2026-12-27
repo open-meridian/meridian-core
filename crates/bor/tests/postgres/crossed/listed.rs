@@ -220,7 +220,7 @@ async fn every_page_of_the_instructions_says_controls_head() {
 /// its owner stands since a failover lost its tail. No page that stops
 /// before the owner's database marks it there, nor do the heads merged. With
 /// its owner's row let go too, from a move's close to its open, it is still
-/// named: where the record places it, under no token.
+/// named: where the record places it, under the token it was closed under.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_partition_is_marked_at_its_owners_head_though_a_let_go_row_is_past_it() {
     use meridian_bus::read_after::Head;
@@ -256,10 +256,10 @@ async fn a_partition_is_marked_at_its_owners_head_though_a_let_go_row_is_past_it
 
     set(1, "state = 'let-go'");
     let closed = Head {
-        sequence: its.sequence,
         let_go: true,
-        ..Head::default()
+        ..its
     };
+    assert_eq!(marked(), closed, "a page of the first database alone");
     assert_eq!(blocking(|| h.zero.1.heads()).unwrap()[&away], closed);
     blocking(move || drop(h));
 }

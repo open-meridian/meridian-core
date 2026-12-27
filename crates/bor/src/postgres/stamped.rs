@@ -13,7 +13,7 @@ use crate::store::{Mark, Result, StoreError};
 
 /// Every partition's head here, as a mark names it: a let-go row's too, said
 /// to be one ([`Head::let_go`]), since one not named is behind every mark.
-// INTERIM(v33): from a move's close to its open every row of a partition is let go, and over several databases its head says no token: a reader that heard neither the raise nor a page of an owner whose failover lost a tail just before the close keeps what was lost until its first look after the open, and a mark made meanwhile is compared by its sequence alone (by reading, no test); ended by the row the record places it at saying the token it was closed under
+// INTERIM(v33): from a move's close to its open every row of a partition is let go and decides nothing: a reader that heard neither the raise nor a page of an owner whose failover lost a tail just before the close keeps what was lost until its first look after the open, and answers from it a read naming no mark; and over several databases with no record to name the source's row, a mark made meanwhile is compared by its sequence alone (by reading, no test); ended by a ruling on whether the let-go row the record names holds a reader that stands under a lower token
 pub(super) fn heads_of(client: &mut impl GenericClient) -> Result<Mark> {
     Ok(client
         .query(&format!("SELECT {HEAD} FROM book_partition_head"), &[])
@@ -234,5 +234,26 @@ mod tests {
         assert_eq!(opened, (Some(at(1, 6, 100)), false));
         let both = noted(&[(0, closed), (1, let_go(at(1, 0, 90)))]);
         assert_eq!(both, (Some(let_go(at(0, 0, 90))), false));
+    }
+
+    /// Every row let go, from a move's close to its open: the source's, read
+    /// alone, is marked under the token it was closed under. Beside another
+    /// database's copy of it, whichever is read first, the lower sequence
+    /// under none: which of the two is the source's is not known here.
+    #[test]
+    fn a_closed_partitions_row_read_alone_is_marked_under_its_token() {
+        let let_go = |head: Head| Head {
+            let_go: true,
+            ..head
+        };
+        let source = let_go(at(1, 6, 90));
+        let alone = noted(&[(0, source), (0, let_go(at(1, 6, 90)))]);
+        assert_eq!(alone, (Some(source), false));
+        for copy in [at(0, 0, 90), at(1, 0, 90), at(1, 5, 95)].map(let_go) {
+            for snapshots in [[(0, source), (1, copy)], [(1, copy), (0, source)]] {
+                let marked = (Some(let_go(90.into())), false);
+                assert_eq!(noted(&snapshots), marked, "{copy:?}");
+            }
+        }
     }
 }
