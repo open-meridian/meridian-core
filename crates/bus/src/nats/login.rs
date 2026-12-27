@@ -40,10 +40,8 @@ pub(super) fn refused(error: &ClientError) -> bool {
 }
 
 /// The user `url` signs in as; empty where it names none.
-pub(super) fn user_in(url: &str) -> &str {
-    let (_, rest) = url.split_once("://").unwrap_or(("", url));
-    rest.rsplit_once('@')
-        .map_or("", |(login, _)| login.split(':').next().unwrap_or(""))
+pub(super) fn user_in(url: &str) -> String {
+    super::user_in(url).unwrap_or_default()
 }
 
 /// What a first connection to `url` came to. A login refused is said once
@@ -68,7 +66,7 @@ pub(super) fn first(
             ) =>
         {
             if held.insert(whose) {
-                say(user_in(url));
+                say(&user_in(url));
             }
         }
         Err(_) => {}

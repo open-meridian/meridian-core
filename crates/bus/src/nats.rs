@@ -228,7 +228,7 @@ impl NatsBackend {
         let (options, address) = credential_in(url);
         let listening = Arc::new(Listening::default());
         let dropped = Arc::new(AtomicU64::new(0));
-        let refused = Arc::new(refused::Refused::signing_in_as(login::user_in(url)));
+        let refused = Arc::new(refused::Refused::signing_in_as(&login::user_in(url)));
         let options = options.event_callback({
             let (listening, dropped) = (Arc::clone(&listening), Arc::clone(&dropped));
             let refused = Arc::clone(&refused);
