@@ -749,6 +749,7 @@ impl Bus {
             refusing,
         );
         let handler = crate::routing::asked::on_any(handler);
+        // INTERIM(v33): the queue group on the wire is the instance's name, where the contract's `queue_group` column names the component, so the broker's grant pins no group (M5 3.2) and a component's login may hear its own requests outside the group, until the bus offers the contract's
         self.backend_for(topic)
             .serve_routed(topic, &self.instance_id, handler, route);
     }

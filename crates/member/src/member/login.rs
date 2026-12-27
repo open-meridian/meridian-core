@@ -12,6 +12,7 @@ const URL_VAR: &str = "MERIDIAN_BROKER_URL";
 /// Whether `url`'s login is `component`'s own in `release`. A URL naming no
 /// user is let pass: it presents no login, and a broker that wants one
 /// refuses it itself.
+// INTERIM(v33): a URL naming no user passes here, so a store on a broker whose `no_auth_user` is `runtime` signs in as that login unseen, until the bus asks the broker at the start which user the connection is
 pub fn is_its_own(component: &str, url: &str, release: Option<&str>) -> bool {
     users_in(url)
         .iter()
