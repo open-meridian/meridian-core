@@ -170,7 +170,7 @@ impl Following {
                 continue;
             }
             if (row.generation, row.epoch) == (said.generation, said.epoch) {
-                self.followed.decided(partition);
+                self.followed.decided(partition, row.sequence);
             } else {
                 self.hold_from(domain, partition, *row, behind);
                 moved = true;
@@ -334,7 +334,7 @@ impl Lineage<'_> {
             );
             if let Some(following) = self.following {
                 following.apply.reset(&partition);
-                following.followed.set(&partition, head);
+                following.followed.set(&partition, head, &None);
             }
             chains.remove(&partition);
             applied.remove(&partition);

@@ -5,6 +5,7 @@ use meridian_bus::read_after::{Head, Position};
 
 use super::*;
 
+mod marked;
 mod prompted;
 
 fn at(generation: u32, epoch: u64, sequence: u64) -> Head {
@@ -334,7 +335,8 @@ async fn an_epoch_that_goes_up_and_down_resets_nothing_whose_token_stands() {
 }
 
 /// The rows unread, it follows on as one whose store says no token does,
-/// under the token it said; and takes the row's once it is read.
+/// under the token it said, its marks saying none; and takes the row's once
+/// it is read.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_row_that_cannot_be_read_leaves_the_old_token_until_it_is() {
     let record = Record::of(&[("P0", 90)]);
@@ -344,12 +346,12 @@ async fn a_row_that_cannot_be_read_leaves_the_old_token_until_it_is() {
     record.head("P0", 91);
     meridian_changes::publish(&reader.bus, "book", 90, &[written(&record, 91, 6)]);
     reader.stands_at(at(1, 5, 91)).await;
-    assert_eq!(reader.resets(), 0);
+    assert_eq!((reader.mark(), reader.resets()), (91.into(), 0));
 
     *reader.rows.token.lock().unwrap() = Some((1, 6));
     reader.rows.refused.store(false, Ordering::SeqCst);
     reader.stands_at(at(1, 6, 91)).await;
-    assert_eq!(reader.resets(), 1);
+    assert_eq!((reader.mark(), reader.resets()), (at(1, 6, 91), 1));
 }
 
 /// A record whose owner's failover lost 86 to 90 of P0, then took 86 again

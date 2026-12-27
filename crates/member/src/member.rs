@@ -36,7 +36,7 @@
 //! the standby. Whatever it believed in between, the epoch refused its
 //! commits: the lease is liveness, the epoch the fence.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -2463,6 +2463,7 @@ async fn follow_tail(
                                continue;
                            }
                        }
+                       let mut epochs = Some(BTreeSet::new());
                        match at.get(&partition).copied() {
                            None => {
                                // Its changes before this page never followed: what
@@ -2471,6 +2472,7 @@ async fn follow_tail(
                                    following.apply.reset(&partition);
                                }
                                at.insert(partition.clone(), page.head);
+                               epochs = None;
                            }
                            Some(held) if page.head <= held => {}
                            Some(held) if page.after_sequence == held && !unheld => {
@@ -2481,6 +2483,7 @@ async fn follow_tail(
                                    applied.insert(partition.clone(), applied_of(last));
                                }
                                at.insert(partition.clone(), page.head);
+                               epochs = Some(page.changes.iter().map(|c| c.epoch).collect());
                            }
                            Some(held) => {
                                // A page missed, or one the record may not hold: read from the writer.
@@ -2520,7 +2523,7 @@ async fn follow_tail(
                            }
                        }
                        if let (Some(following), Some(head)) = (&following, at.get(&partition)) {
-                           following.followed.set(&partition, *head);
+                           following.followed.set(&partition, *head, &epochs);
                        }
                        said().set_partitions(at.keys().cloned().collect());
                    }
@@ -2923,7 +2926,7 @@ async fn read_again(
     };
     if let Some(following) = following {
         following.apply.reset(partition);
-        following.followed.set(partition, head);
+        following.followed.set(partition, head, &None);
     }
     behind.chains.remove(partition);
     behind.applied.remove(partition);
@@ -2948,7 +2951,7 @@ async fn read_gap(
     behind: &mut Behind<'_>,
 ) -> bool {
     let last = behind.applied.get(partition).cloned();
-    let (reached, read) = catch_up(
+    let (mut reached, read) = catch_up(
         bus,
         domain,
         partition,
@@ -3024,6 +3027,7 @@ async fn read_gap(
             behind.chains.remove(partition);
             behind.applied.remove(partition);
             behind.at.insert(partition.to_string(), heard);
+            reached.epochs = None;
             behind.gaps.remove(partition);
         }
         Err(failed) => Gap::failed(
@@ -3035,7 +3039,7 @@ async fn read_gap(
         ),
     }
     if let (Some(following), Some(head)) = (following, behind.at.get(partition)) {
-        following.followed.set(partition, *head);
+        following.followed.set(partition, *head, &reached.epochs);
     }
     answered
 }
@@ -3105,7 +3109,7 @@ async fn reconcile(
         if unchecked.contains(&partition) {
             continue;
         }
-        let reached = match at.get(&partition).copied() {
+        let (reached, epochs) = match at.get(&partition).copied() {
             Some(held) if held == head => continue,
             // The record lost what the partition stands on, and the epoch may
             // show no rise: this follower's first ask came after it. The heads
@@ -3132,12 +3136,12 @@ async fn reconcile(
                     applied.insert(partition.clone(), last);
                 }
                 match read {
-                    Ok(()) => reached.head.max(held),
+                    Ok(()) => (reached.head.max(held), reached.epochs),
                     Err(failed) if meridian_changes::is_behind(&failed) => {
                         following.apply.reset(&partition);
                         chains.remove(&partition);
                         applied.remove(&partition);
-                        head
+                        (head, None)
                     }
                     // The record no longer holds what it applied: the
                     // read-back decides first, held as far as it was read
@@ -3148,7 +3152,7 @@ async fn reconcile(
                         if !progressed {
                             continue;
                         }
-                        reached.head
+                        (reached.head, reached.epochs)
                     }
                     // Held as far as it was read and applied, and a gap to
                     // the primary's head, behind since `behind_from`: read
@@ -3166,7 +3170,7 @@ async fn reconcile(
                         if !progressed {
                             continue;
                         }
-                        reached.head
+                        (reached.head, reached.epochs)
                     }
                 }
             }
@@ -3174,11 +3178,11 @@ async fn reconcile(
                 following.apply.reset(&partition);
                 chains.remove(&partition);
                 applied.remove(&partition);
-                head
+                (head, None)
             }
         };
         at.insert(partition.clone(), reached);
-        following.followed.set(&partition, reached);
+        following.followed.set(&partition, reached, &epochs);
     }
     said().set_partitions(at.keys().cloned().collect());
     whole
@@ -3240,10 +3244,11 @@ fn verified(
 }
 
 /// How far a catch-up came: where the partition stands, and the change it
-/// last applied, where it applied any.
+/// last applied, where it applied any, with the epochs of all it did.
 struct Reached {
     head: u64,
     last: Option<Applied>,
+    epochs: followed::Epochs,
 }
 
 /// Read a partition's changes after `from` from the writer, page by page,
@@ -3277,6 +3282,7 @@ async fn catch_up(
     let mut reached = Reached {
         head: from,
         last: None,
+        epochs: Some(BTreeSet::new()),
     };
     let read = read_to_head(
         bus,
@@ -3371,12 +3377,17 @@ async fn read_to_head(
         }
         after = next;
         known = known.max(rising);
+        let epochs = page.changes.iter().map(|change| change.epoch);
+        reached.epochs.get_or_insert_default().extend(epochs);
         if let Some(change) = page.changes.last() {
             reached.head = after;
             reached.last = Some(applied_of(change));
         }
         if page.changes.is_empty() || after >= page.head {
             reached.head = after.max(page.head);
+            if reached.head > after {
+                reached.epochs = None;
+            }
             return Ok(());
         }
     }
