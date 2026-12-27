@@ -6,7 +6,7 @@ use meridian_changes::not_begun::{heads_answering, Answered, NoneServes, NotBegu
 
 use meridian_changes::CONTROL;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
 
@@ -28,6 +28,8 @@ struct Databases {
     names_control: bool,
     /// The token its heads say: none unless given.
     token: Mutex<(u32, u64)>,
+    /// The token of a P2 in database 0 beside P0, where it holds one.
+    beside: Mutex<Option<(u32, u64)>>,
     /// Done once, after the next look read the heads and before it has them.
     then: Mutex<Option<Then>>,
 }
@@ -58,6 +60,7 @@ impl Databases {
             asked: AtomicU64::new(0),
             names_control: false,
             token: Mutex::default(),
+            beside: Mutex::default(),
             then: Mutex::default(),
         }
     }
@@ -85,9 +88,11 @@ impl Databases {
         serves: impl Fn(u32) -> Result<(), Withheld> + Sync,
     ) -> Result<Answered, NoneServes> {
         self.asked.fetch_add(1, Ordering::SeqCst);
-        let named = [("P0".to_string(), Some(0)), ("P1".to_string(), Some(1))].into();
+        let mut named: BTreeMap<_, _> =
+            [("P0".to_string(), Some(0)), ("P1".to_string(), Some(1))].into();
         let every = self.record.shape.lock().unwrap().heads.clone();
-        let (generation, epoch) = *self.token.lock().unwrap();
+        let (token, beside) = (*self.token.lock().unwrap(), *self.beside.lock().unwrap());
+        named.extend(beside.map(|_| ("P2".to_string(), Some(0))));
         let answered = heads_answering(&named, 2, |database| {
             if database == self.which && self.silent.load(Ordering::SeqCst) {
                 return Err("no route to it".into());
@@ -95,13 +100,17 @@ impl Databases {
             serves(database)?;
             let its = format!("P{database}");
             let mut held = every.clone();
-            held.retain(|item, _| *item == its || (database == 0 && item == CONTROL));
-            let head = |sequence| Head {
-                generation,
-                epoch,
-                sequence,
-            };
-            let held = held.into_iter().map(|(item, at)| (item, head(at)));
+            let too = |item: &str| item == CONTROL || (item == "P2" && beside.is_some());
+            held.retain(|item, _| *item == its || (database == 0 && too(item)));
+            let held = held.into_iter().map(|(item, sequence)| {
+                let (generation, epoch) = beside.filter(|_| item == "P2").unwrap_or(token);
+                let head = Head {
+                    generation,
+                    epoch,
+                    sequence,
+                };
+                (item, head)
+            });
             Ok(held.collect::<HashMap<_, _>>())
         });
         // Let go of first: a reconcile reads meanwhile.
@@ -802,4 +811,51 @@ async fn a_row_a_pages_look_did_not_read_is_asked_for_again() {
     record.head("P1", 85);
     databases.silent.store(false, Ordering::SeqCst);
     until("P1 held from its row", || stands("P1") == at(85)).await;
+}
+
+/// P0's page under a later generation has the tail subscribed to again, and
+/// P2's page, buffered, goes with the old one, while the database of a third
+/// is silent. The rows that were read find it, once for that tail; the
+/// member is unready until the silent database's are read too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_lost_with_the_tail_is_read_beside_a_silent_database() {
+    let record = Record::of(&[("P0", 90), ("P1", 90), ("P2", 90)]);
+    let databases = Databases::of(&record, false);
+    *databases.token.lock().unwrap() = (1, 5);
+    *databases.beside.lock().unwrap() = Some((1, 5));
+    let (bus, followed, _) = started("member-test-remade-silent", &databases).await;
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    until("ready", ready).await;
+
+    databases.silent.store(true, Ordering::SeqCst);
+    *databases.token.lock().unwrap() = (2, 6);
+    let written = |partition: &str, epoch| Change {
+        epoch,
+        ..record.change(partition, 91)
+    };
+    let (publishes, wrote, lost) = (bus.clone(), record.clone(), written("P2", 5));
+    *databases.then.lock().unwrap() = Some(Box::new(move || {
+        wrote.head("P2", 91);
+        meridian_changes::publish(&publishes, "book", 90, &[lost]);
+    }));
+    record.head("P0", 91);
+    meridian_changes::publish(&bus, "book", 90, &[written("P0", 6)]);
+    until("P2 read to its head", || {
+        followed.heads().get("P2") == Some(&91)
+    })
+    .await;
+
+    until("unready, past its bound", || !ready()).await;
+    let asked = databases.asked.load(Ordering::SeqCst);
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_secs(3) {
+        assert!(!ready(), "ready, a database's rows unread");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let looks = databases.asked.load(Ordering::SeqCst) - asked;
+    assert!((2..=4).contains(&looks), "a look a tick alone: {looks}");
+
+    databases.silent.store(false, Ordering::SeqCst);
+    until("ready", ready).await;
+    assert_eq!(followed.heads().get("P1"), Some(&90));
 }

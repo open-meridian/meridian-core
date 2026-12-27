@@ -2386,6 +2386,9 @@ async fn follow(
     let mut unanswered_since: Option<Instant> = None;
     // The store's rows still to be read: a token may be another than said.
     let mut to_look = false;
+    // The tail's generation as last reconciled -- under another, pages went
+    // with the old tail -- and whether that was with a part of the rows.
+    let (mut reconciled_under, mut in_part) = (tail.generation, false);
     // Whether the writer has answered yet: a reader reconciles with the
     // primary the first time it does, and again after each time it did not.
     let mut answered = false;
@@ -2440,16 +2443,13 @@ async fn follow(
                        });
                        let mut looked = false;
                        if let Some(following) = looks {
-                           let under = tail.generation;
                            let since = behind_since(&gaps, &at, [unanswered_since, unchecked_since]);
                            let mut behind = Behind {
         at: &mut at, applied: &mut applied, chains: &mut chains, gaps: &mut gaps, unchecked: &mut unchecked, unchecked_since: &mut unchecked_since, tail: &mut tail };
                            let rows = minding(since, bound, following.look(&bus, domain, &mut behind)).await;
                            looked = rows.as_ref().is_some_and(|rows| rows.heads.contains_key(&partition));
-                           // Other partitions' rows unread, or their pages gone with a
-                           // tail subscribed to again: the next tick reconciles.
-                           let whole = rows.is_some_and(|rows| rows.whole);
-                           to_look |= !looked || !whole || tail.generation != under;
+                           // Other partitions' rows unread: the next tick reads them.
+                           to_look |= !looked || !rows.is_some_and(|rows| rows.whole);
                        }
                        // The rows are read after the page was heard: what the record
                        // holds of it is at or below them.
@@ -2588,11 +2588,11 @@ async fn follow(
                                let refused = gaps.values().any(|gap| gap.warned == Some(true));
                                let mut rows = None;
                                if let Some(following) = tokens.filter(|_| (to_look || refused) && !held_on_purpose()) {
-                                   let (under, since) = (tail.generation, behind_since(&gaps, &at, [unanswered_since, unchecked_since]));
+                                   let since = behind_since(&gaps, &at, [unanswered_since, unchecked_since]);
                                    let mut behind = Behind {
         at: &mut at, applied: &mut applied, chains: &mut chains, gaps: &mut gaps, unchecked: &mut unchecked, unchecked_since: &mut unchecked_since, tail: &mut tail };
                                    rows = minding(since, bound, following.look(&bus, domain, &mut behind)).await;
-                                   to_look |= tail.generation != under || rows.as_ref().is_some_and(|rows| rows.moved);
+                                   to_look |= rows.as_ref().is_some_and(|rows| rows.moved);
                                    rows = rows.filter(|_| to_look);
                                    to_look &= rows.as_ref().is_none_or(|rows| !rows.whole);
                                }
@@ -2607,7 +2607,9 @@ async fn follow(
                                // committed before this follower first asked it: a
                                // reader reconciles once they are read back.
                                let read_back = !unchecked.is_empty();
-                               rows = rows.filter(|rows| rows.whole && !read_back);
+                               let remade = tail.generation != reconciled_under;
+                               rows = rows.filter(|rows| (rows.whole || remade) && !read_back);
+                               let part = rows.as_ref().is_some_and(|rows| !rows.whole);
                                if read_back {
                                    unchecked_since.get_or_insert_with(Instant::now);
                                    let since = behind_since(&gaps, &at, [unanswered_since, unchecked_since]);
@@ -2622,7 +2624,9 @@ async fn follow(
                                if unchecked.is_empty() {
                                    unchecked_since = None;
                                }
-                               let unanswered = unanswered_since.take();
+                               // Behind until the rest are read, and reconciled then.
+                               let waits = in_part && to_look;
+                               let unanswered = if waits { None } else { unanswered_since.take() };
                                let again = unanswered.is_some() || !answered;
                                answered = true;
                                if let Some(following) = &following {
@@ -2634,7 +2638,7 @@ async fn follow(
                                    } else {
                                        bus.reads_after().left_behind(domain)
                                    };
-                                   if again || (!held && (read_back || rows.is_some())) || left_behind.is_some() {
+                                   if again || (!held && (read_back || remade || rows.is_some())) || left_behind.is_some() {
                                        // A read left behind proves the reader behind
                                        // from when that read came, which waited its
                                        // bound (review-delta A3): minded from then,
@@ -2677,6 +2681,7 @@ async fn follow(
                                            ),
                                        )
                                        .await;
+                                       (reconciled_under, in_part) = (tail.generation, part);
                                        // The primary's heads unread: the proof of
                                        // being behind carried on, as the writer's
                                        // silence is, so the lag counts it and the
@@ -2752,6 +2757,7 @@ async fn follow(
                                    tracing::warn!(domain, %failed, "the writer's change log did not answer");
                                }
                                unanswered_since.get_or_insert_with(Instant::now);
+                               in_part = false;
                            }
                        }
                        gaps.retain(|partition, gap| gap.open(at.get(partition).copied()));
