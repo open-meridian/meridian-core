@@ -31,6 +31,8 @@
 //! nothing: a write asked meanwhile goes ahead of a read as above. A read
 //! the server has no room for counts its third again, and so do the reads
 //! behind it, or they would hold the writes back for nothing.
+//! A write it has no room for lets those that fit the share go for one
+//! look's interval, then holds its turn again until its next look.
 //!
 //! One dataset's read past the whole budget is refused before anything of it
 //! is sent (`room.rs`): no wait makes it room. So is a write sent directly,
@@ -108,8 +110,25 @@ struct Counts {
     said: bool,
     said_refused: bool,
     next: u64,
-    writes: VecDeque<u64>,
+    writes: VecDeque<Writing>,
     reads: VecDeque<Waiting>,
+}
+
+/// A write that waits.
+#[derive(Debug)]
+struct Writing {
+    ticket: u64,
+    locks: u64,
+    /// Where its server had no room for it: what the server's other sessions
+    /// held, and until when it lets those that fit the share go.
+    refused: Option<(u64, Deadline)>,
+}
+
+impl Writing {
+    fn gives_way(&self) -> bool {
+        self.refused
+            .is_some_and(|(_, until)| !until.left().is_zero())
+    }
 }
 
 /// A read that waits: once `third`, a third of its whole wait, is over, no
@@ -117,6 +136,7 @@ struct Counts {
 #[derive(Debug)]
 struct Waiting {
     ticket: u64,
+    locks: u64,
     third: Duration,
     over: Deadline,
 }
@@ -152,7 +172,7 @@ impl Counts {
     }
 
     /// In its queue, for a wait until `end`: its ticket.
-    fn waits(&mut self, asks: Asks, end: Deadline) -> u64 {
+    fn waits(&mut self, asks: Asks, locks: u64, end: Deadline) -> u64 {
         let ticket = self.next;
         self.next += 1;
         match asks {
@@ -161,28 +181,63 @@ impl Counts {
                 let over = Deadline::after(third);
                 self.reads.push_back(Waiting {
                     ticket,
+                    locks,
                     third,
                     over,
                 });
             }
-            Asks::Write | Asks::Taken => self.writes.push_back(ticket),
+            Asks::Write | Asks::Taken => self.writes.push_back(Writing {
+                ticket,
+                locks,
+                refused: None,
+            }),
         }
         ticket
     }
 
-    /// Whether the first of its queue, and its queue's turn: the writes',
-    /// but where a read asked before the first of them keeps its order.
-    fn is_next(&self, asks: Asks, ticket: u64) -> bool {
-        let reads_turn = self.writes.front().is_none_or(|write| {
-            let mut before_it = self.reads.iter().take_while(|read| read.ticket < *write);
-            before_it.any(Waiting::keeps_its_order)
-        });
-        match asks {
-            Asks::Write | Asks::Taken => !reads_turn && self.writes.front() == Some(&ticket),
-            Asks::Read => {
-                reads_turn && self.reads.front().map(|first| first.ticket) == Some(ticket)
-            }
+    /// Whose turn it is: the first write's, but where a read asked before it
+    /// keeps its order. While that write gives way, its server having no
+    /// room for it, the first's of those that fit the member's `share`.
+    fn next(&self, share: u64) -> Option<u64> {
+        let next = self.first_of(u64::MAX);
+        match self.writes.front() {
+            Some(write) if next == Some(write.ticket) && write.gives_way() => self.first_of(share),
+            _ => next,
         }
+    }
+
+    /// The first of those that ask for no more than `widest`.
+    fn first_of(&self, widest: u64) -> Option<u64> {
+        let write = self.writes.iter().find(|write| write.locks <= widest);
+        let write = write.map(|write| write.ticket);
+        let mut reads = self.reads.iter().filter(|read| read.locks <= widest);
+        let read = reads.clone().next().map(|read| read.ticket);
+        let writes_turn = write.is_some_and(|write| {
+            let mut before_it = reads.by_ref().take_while(|read| read.ticket < write);
+            !before_it.any(Waiting::keeps_its_order)
+        });
+        if writes_turn {
+            write
+        } else {
+            read
+        }
+    }
+
+    /// The server's others hold `held`, which leaves the first write no
+    /// room: those that fit the share go until its next look, so a server
+    /// that stays full holds none of them back for longer than one look's
+    /// interval and what is in flight, nor the write.
+    fn write_gives_way(&mut self, ticket: u64, held: u64) {
+        let its = self.writes.iter_mut().find(|write| write.ticket == ticket);
+        if let Some(write) = its {
+            write.refused = Some((held, Deadline::after(LOOKS_EVERY)));
+        }
+    }
+
+    /// What the server's others held, where the first write found no room.
+    fn held_at_the_front(&self) -> Option<u64> {
+        let (held, _) = self.writes.front()?.refused?;
+        Some(held)
     }
 
     /// The first read's server has no room for it: it and those behind it
@@ -218,7 +273,7 @@ struct Turn<'a> {
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
         let mut counts = self.gate.counts();
-        counts.writes.retain(|waits| *waits != self.ticket);
+        counts.writes.retain(|waits| waits.ticket != self.ticket);
         counts.reads.retain(|waits| waits.ticket != self.ticket);
         // The next may have room too, or be first now.
         self.gate.changed.notify_all();
@@ -331,7 +386,7 @@ impl Gate {
                     wide: Arc::default(),
                 });
             }
-            let ticket = counts.waits(asks, end);
+            let ticket = counts.waits(asks, locks, end);
             Turn { gate: self, ticket }
         };
         // Dropped before the turn is, which counts again as it is left.
@@ -341,7 +396,7 @@ impl Gate {
             // Read at each look: a server restarted meanwhile has others.
             let (budget, share) = counts.limits().unwrap_or((u64::MAX, u64::MAX));
             let its_turn = |counts: &Counts| {
-                counts.is_next(asks, turn.ticket)
+                counts.next(share) == Some(turn.ticket)
                     && (counts.in_flight == 0 || counts.in_flight + locks <= share)
             };
             let mut came = its_turn(&counts);
@@ -376,8 +431,11 @@ impl Gate {
                 counts = self.counts();
                 let room = hold + locks <= budget;
                 came = its_turn(&counts) && room;
-                if asks == Asks::Read && !room {
-                    counts.reads_give_way();
+                if !room {
+                    match asks {
+                        Asks::Read => counts.reads_give_way(),
+                        Asks::Write | Asks::Taken => counts.write_gives_way(turn.ticket, hold),
+                    }
                     self.changed.notify_all();
                 }
             } else if locks > share {
@@ -394,6 +452,9 @@ impl Gate {
             }
             let left = end.left();
             if left.is_zero() {
+                // Nothing in flight: what held it is the server's others, by
+                // its own look or that of the write it waited behind.
+                let others = others.or_else(|| counts.held_at_the_front());
                 return Err(match others.filter(|_| counts.in_flight == 0) {
                     Some(others) => NoRoom::Server(others, budget),
                     None => NoRoom::Share(counts.in_flight, share),
@@ -953,6 +1014,50 @@ mod tests {
             });
             assert_eq!(gate.in_flight(), (0, 0));
         }
+    }
+
+    /// A direct one, and the stream's asked again as it is refused.
+    #[test]
+    fn a_write_its_server_has_no_room_for_lets_those_that_fit_the_share_go() {
+        for asks in [Asks::Write, Asks::Taken] {
+            let (gate, held) = beside(301);
+            let asked = || Ok::<u64, &str>(held.load(Ordering::Relaxed));
+            std::thread::scope(|s| {
+                let wide = s.spawn(|| {
+                    for _ in 0..2 {
+                        let end = Deadline::after(AGES);
+                        assert!(gate.enter(asks, 200, end, asked).is_err());
+                    }
+                    held.store(0, Ordering::Relaxed);
+                    gate.enter(asks, 200, long(), asked).is_ok()
+                });
+                waits_for(&gate, 1);
+                while !wide.is_finished() {
+                    for narrow in [Asks::Write, Asks::Read] {
+                        let end = Deadline::after(4 * LOOKS_EVERY);
+                        drop(gate.enter(narrow, 10, end, nobody).unwrap());
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert!(wide.join().unwrap(), "and they let it go in turn");
+            });
+            assert_eq!(gate.in_flight(), (0, 0));
+        }
+    }
+
+    #[test]
+    fn one_refused_behind_a_write_its_server_has_no_room_for_says_the_servers_count() {
+        let (gate, _) = beside(0);
+        let looks = AtomicU64::new(0);
+        let wide = gate.enter(Asks::Taken, 200, Deadline::after(4 * LOOKS_EVERY), || {
+            if looks.fetch_add(1, Ordering::Relaxed) == 1 {
+                let narrow = gate.enter(Asks::Read, 10, soon(), nobody);
+                assert_eq!(narrow.map(drop), Err(NoRoom::Server(301, 400)));
+            }
+            Ok::<_, &str>(301)
+        });
+        assert_eq!(wide.unwrap_err(), NoRoom::Server(301, 400));
+        assert!(looks.load(Ordering::Relaxed) > 1);
     }
 
     #[test]
