@@ -118,6 +118,13 @@ pub enum StoreError {
     FailedPrecondition { field: &'static str, words: String },
 }
 
+/// The rows a removal takes: those recorded before a time, and why.
+#[derive(Debug, Clone)]
+pub struct Past {
+    pub recorded_before_ns: i64,
+    pub why: String,
+}
+
 /// What a write is refused with where its rows' ranges could not be read
 /// ([`crate::service::ranges_of_rows`]).
 const RANGE_UNREAD: &str = "the ranges its rows go to could not be read";
@@ -1337,15 +1344,34 @@ pub trait Store: Send + Sync {
     /// What has been served, not kept.
     fn served(&self) -> Result<Vec<Served>>;
 
-    /// Remove a dataset's rows recorded before a time, under its licence,
-    /// and record the removal (decisions/031).
+    /// Remove the rows of a dataset its licence keeps no longer, and record
+    /// the removal (decisions/031). `past` says which they are, asked once
+    /// the removal has its place and holds the dataset, right before the
+    /// rows go: a licence that changed as it waited keeps what it now keeps.
+    /// None: nothing is removed.
+    fn remove_past(
+        &self,
+        dataset: &str,
+        past: &dyn Fn() -> Option<Past>,
+        now_ns: i64,
+    ) -> Result<u64>;
+
+    /// [`Self::remove_past`] of the rows recorded before a time.
     fn remove_before(
         &self,
         dataset: &str,
         recorded_before_ns: i64,
         why: &str,
         now_ns: i64,
-    ) -> Result<u64>;
+    ) -> Result<u64> {
+        let past = || {
+            Some(Past {
+                recorded_before_ns,
+                why: why.to_string(),
+            })
+        };
+        self.remove_past(dataset, &past, now_ns)
+    }
 
     fn removals(&self) -> Result<Vec<Removal>>;
 

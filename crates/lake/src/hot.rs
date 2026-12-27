@@ -1208,16 +1208,13 @@ impl Store for HotStore {
         )
     }
 
-    fn remove_before(
+    fn remove_past(
         &self,
         dataset: &str,
-        recorded_before_ns: i64,
-        why: &str,
+        past: &dyn Fn() -> Option<crate::store::Past>,
         now_ns: i64,
     ) -> Result<u64> {
-        let removed = self
-            .inner
-            .remove_before(dataset, recorded_before_ns, why, now_ns);
+        let removed = self.inner.remove_past(dataset, past, now_ns);
         self.evict_dataset(dataset);
         removed
     }

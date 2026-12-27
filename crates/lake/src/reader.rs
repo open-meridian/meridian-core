@@ -484,7 +484,12 @@ impl Store for ReaderStore {
         self.past(|store| store.served())
     }
 
-    fn remove_before(&self, _: &str, _: i64, _: &str, _: i64) -> Result<u64> {
+    fn remove_past(
+        &self,
+        _: &str,
+        _: &dyn Fn() -> Option<crate::store::Past>,
+        _: i64,
+    ) -> Result<u64> {
         Err(written())
     }
 

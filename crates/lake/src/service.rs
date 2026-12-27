@@ -4603,20 +4603,26 @@ impl Lake {
         let now = self.clock.now_ns();
         let config = self.config();
         for dataset in config.datasets.keys() {
-            let licence = config.licence(dataset);
+            // Read again as its rows are about to go: each may wait its turn
+            // for as long as its store waits, and a licence lengthened or
+            // set to keep for ever meanwhile keeps them.
+            let past = || {
+                let days = self.config().licence(dataset).retention_days;
+                (days != 0).then(|| crate::store::Past {
+                    recorded_before_ns: now - i64::from(days) * 86_400 * 1_000_000_000,
+                    why: format!(
+                        "retention under the dataset's licence: {days} days from when each row \
+                         was recorded"
+                    ),
+                })
+            };
             // Each writer group its own ranges', in its own database, as
             // the store's rows name them (step 3d): a dataset's ranges may
             // sit in several groups and databases.
-            if licence.retention_days == 0 || !(self.groups.several() || self.groups.owns(dataset))
-            {
+            if past().is_none() || !(self.groups.several() || self.groups.owns(dataset)) {
                 continue;
             }
-            let before = now - i64::from(licence.retention_days) * 86_400 * 1_000_000_000;
-            let why = format!(
-                "retention under the dataset's licence: {} days from when each row was recorded",
-                licence.retention_days
-            );
-            match self.store.remove_before(dataset, before, &why, now) {
+            match self.store.remove_past(dataset, &past, now) {
                 Ok(0) => {}
                 Ok(removed) => {
                     tracing::info!(dataset, removed, "rows past their retention removed")

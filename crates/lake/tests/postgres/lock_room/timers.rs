@@ -168,6 +168,48 @@ fn a_round_of_retention_refused_is_said_each_time_and_the_next_asks_again() {
     assert_eq!(removed(), 1);
 }
 
+/// A licence lengthened, or set to keep for ever, as a round of retention
+/// waits its turn: no row goes that it now keeps.
+#[test]
+fn retention_keeps_what_a_licence_changed_as_it_waited_keeps() {
+    // Never driven: the served lake's own timer makes no round beside these.
+    let runtime = tokio::runtime::Builder::new_current_thread();
+    let runtime = { runtime }.build().unwrap();
+    let _on = runtime.enter();
+    let lake = Lake::of(2);
+    let dataset = &lake.datasets[0][..];
+    let store = lake.member(4).with_waits(Duration::from_secs(20));
+    let store = Arc::new(store.with_lock_budget(16 * MONTHS));
+    let served = ha_lake(&store, "coinbase-1", dataset);
+    let licensed = |retention_days| {
+        let mut licensed = kept(&[dataset]);
+        licensed.licences = vec![meridian_pb::v1::DatasetLicence {
+            dataset: dataset.to_string(),
+            kept: true,
+            retention_days,
+            ..Default::default()
+        }];
+        served.configured(&licensed);
+    };
+    // Its row was recorded in 1970: a hundred years keep it.
+    for (days, removed) in [(0, 0), (36_500, 0), (2, 1)] {
+        licensed(1);
+        let (go, reading) = held(&store, &lake.datasets[1]);
+        std::thread::scope(|s| {
+            let round = s.spawn(|| served.apply_retention());
+            assert!(soon(|| store.locks_in_flight().2 == 1), "it never waited");
+            licensed(days);
+            go.send(()).unwrap();
+            round.join().unwrap();
+        });
+        reading.join().unwrap();
+        let removals = store.removals().unwrap();
+        let why = removals.iter().filter(|of| of.dataset == dataset);
+        let why: Vec<_> = why.map(|of| of.why.contains(": 2 days")).collect();
+        assert_eq!(why, vec![true; removed], "{days} days");
+    }
+}
+
 /// The scrub reads and writes every month the lake keeps, on a store of its
 /// own beside its member's: it waits its turn at the member's gate, holding
 /// nothing. Refused room by its time, the round ends in the words of a full

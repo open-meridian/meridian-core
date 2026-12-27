@@ -1695,15 +1695,13 @@ impl Store for Spread {
         Ok(out)
     }
 
-    fn remove_before(
+    fn remove_past(
         &self,
         dataset: &str,
-        recorded_before_ns: i64,
-        why: &str,
+        past: &dyn Fn() -> Option<crate::store::Past>,
         now_ns: i64,
     ) -> Result<u64> {
-        self.own()
-            .remove_before(dataset, recorded_before_ns, why, now_ns)
+        self.own().remove_past(dataset, past, now_ns)
     }
 
     fn removals(&self) -> Result<Vec<Removal>> {

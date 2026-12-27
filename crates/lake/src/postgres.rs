@@ -4856,11 +4856,10 @@ impl Store for PostgresStore {
             .collect())
     }
 
-    fn remove_before(
+    fn remove_past(
         &self,
         dataset: &str,
-        recorded_before_ns: i64,
-        why: &str,
+        past: &dyn Fn() -> Option<crate::store::Past>,
         now_ns: i64,
     ) -> Result<u64> {
         let several = self.groups.several();
@@ -4935,6 +4934,14 @@ impl Store for PostgresStore {
             if several && ours.is_empty() {
                 return Ok(0);
             }
+            // The licence as it is now: it may have changed as this waited.
+            let Some(crate::store::Past {
+                recorded_before_ns,
+                why,
+            }) = past()
+            else {
+                return Ok(0);
+            };
             // The rows removed, and the row keys left with no version kept: a
             // key whose later version stays is still in force at it. Each range
             // its own: its last row removed, and its keys gone where their last

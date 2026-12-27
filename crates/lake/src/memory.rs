@@ -1028,13 +1028,19 @@ impl Store for MemoryStore {
         Ok(self.lock().served.clone())
     }
 
-    fn remove_before(
+    fn remove_past(
         &self,
         dataset: &str,
-        recorded_before_ns: i64,
-        why: &str,
+        past: &dyn Fn() -> Option<crate::store::Past>,
         now_ns: i64,
     ) -> Result<u64> {
+        let Some(crate::store::Past {
+            recorded_before_ns,
+            why,
+        }) = past()
+        else {
+            return Ok(0);
+        };
         let mut held = self.lock();
         self.fenced(&mut held)?;
         let last_gone = held
