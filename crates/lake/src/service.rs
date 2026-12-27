@@ -80,6 +80,7 @@ use prost::Message;
 pub use meridian_clock::Clock;
 
 mod as_routed;
+mod configuration;
 mod filings;
 mod paged;
 mod replacements;
@@ -507,7 +508,7 @@ pub struct Lake {
     reads_only: bool,
     store: Arc<dyn Store>,
     pub(crate) clock: Arc<dyn Clock>,
-    config: RwLock<DataConfig>,
+    config: RwLock<configuration::Held>,
     wants: Mutex<Wants>,
     /// The reads waiting on each want of a dataset served, not kept (W10.7;
     /// ruling 734), by want ID: what is served for the want is handed to
@@ -1099,13 +1100,8 @@ fn subject_ref(subject: &str) -> Option<SubjectRef> {
 
 impl Lake {
     pub fn new(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) -> Arc<Lake> {
-        let config = store
-            .configuration()
-            .ok()
-            .flatten()
-            .map(|event| DataConfig::from_event(&event))
-            .unwrap_or_default();
         let reads_only = bus.reads_only();
+        let config = configuration::at_start(store.as_ref(), reads_only);
         // The switches recorded so far (W10.6): what a writer taking over
         // holds as passed over, so it records none of them again.
         let mut switches = crate::switches::Switches::default();
@@ -1327,7 +1323,7 @@ impl Lake {
         if reader == Reader::Core {
             return Ok(ListSourcePrioritiesReply { priorities });
         }
-        let config = self.config();
+        let config = self.config_read()?;
         Ok(ListSourcePrioritiesReply {
             priorities: priorities
                 .into_iter()
@@ -1458,10 +1454,6 @@ impl Lake {
     /// [`SWEEP_EVERY`]; true where it ran.
     pub fn return_freed(&self) -> bool {
         self.building.when_idle(release_to_system).is_some()
-    }
-
-    pub fn config(&self) -> DataConfig {
-        self.config.read().expect("config poisoned").clone()
     }
 
     fn ask<Q: Message, R: Message + Default>(
@@ -1938,7 +1930,7 @@ impl Lake {
             return Err("version: with one row key".into());
         }
         let reader = reader_of(envelope);
-        let config = self.config();
+        let config = self.config_read()?;
         let mut scenarios = Vec::new();
         for dataset in config.readable(&reader, DataType::Scenario) {
             // Each row as it is read, kept only where the read asks for it
@@ -4802,7 +4794,7 @@ impl Lake {
         };
         let sources = request.sources.clone().unwrap_or_default();
         paged::one_choice(&sources)?;
-        let config = self.config();
+        let config = self.config_read()?;
         // The heads first, then the cut-off and the rows (M2 section 5 rule
         // 3): a catch-up from the mark is given what is written meanwhile.
         // A later page is marked where its first was, as its cursor says.
@@ -5526,7 +5518,7 @@ impl Lake {
         }
         let window = read::Window { from, to };
         let underlying = request.underlying_id;
-        let config = self.config();
+        let config = self.config_read()?;
         let readable = config.readable(&reader_of(envelope), DataType::Series);
         let marks = crate::pages::Marks::before(self.store.as_ref(), readable.clone(), false);
         let heads = marks.of(&readable)?;
@@ -6045,7 +6037,7 @@ impl Lake {
                 request.subjects.len()
             ));
         }
-        let config = self.config();
+        let config = self.config_read()?;
         let own: Vec<String> = config
             .datasets
             .iter()
@@ -6200,7 +6192,7 @@ impl Lake {
         if request.as_of_ns < 0 {
             return Err("as_of_ns is never negative".into());
         }
-        let config = self.config();
+        let config = self.config_read()?;
         // The heads first, as [`Lake::read`] reads them.
         let named = &sources.named_datasets;
         let mut readable = config.readable(&reader, DataType::Outcome);
@@ -7297,20 +7289,6 @@ impl Lake {
         );
         self.hand_to_waiting(&request.want_id, Heard::Declined(subjects));
         Ok(DeclineWantReply {})
-    }
-
-    /// The data configuration heard, applied and kept.
-    pub fn configured(&self, event: &EntitlementsChangedEvent) {
-        *self.config.write().expect("config poisoned") = DataConfig::from_event(event);
-        self.generation
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        // A reader holds it; the writer keeps it, group 0's (step 3d).
-        if !self.keeps() {
-            return;
-        }
-        if let Err(failed) = self.store.keep_configuration(event) {
-            tracing::warn!(%failed, "the data configuration was not kept");
-        }
     }
 }
 

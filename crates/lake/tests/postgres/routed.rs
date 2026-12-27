@@ -2,7 +2,7 @@
 //! two writer groups, the record wired.
 
 #[path = "routed/on_any.rs"]
-mod on_any;
+pub(super) mod on_any;
 
 use super::moved_in::{mover, seated, taken_over, two_groups, written_by};
 use super::moves::{now, opener, record_of};

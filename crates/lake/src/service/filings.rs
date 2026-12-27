@@ -651,7 +651,7 @@ impl Lake {
         published_as_of_ns: i64,
         include_quarantined: bool,
     ) -> Result<BTreeMap<(String, String), HoldingsReport>, String> {
-        let config = self.config();
+        let config = self.config_read()?;
         let mut reports = BTreeMap::new();
         for dataset in config.readable(reader, DataType::HoldingsReport) {
             // Each report's version in force by the published-time cut,
@@ -718,7 +718,8 @@ impl Lake {
         let sources = request.sources.as_ref();
         let marks = cursor
             .is_none()
-            .then(|| self.marks_before(&reader, DataType::Holding, sources, true));
+            .then(|| self.marks_before(&reader, DataType::Holding, sources, true))
+            .transpose()?;
         // One recorded-time cut for the holdings and their reports, carried
         // by the cursor so every page reads as one.
         let as_of = match cursor {

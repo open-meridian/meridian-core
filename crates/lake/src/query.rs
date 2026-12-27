@@ -289,7 +289,7 @@ impl Lake {
         let latest = request.as_of_ns == 0
             && request.subjects.iter().all(|subject| subject.role == 0)
             && span_of(&request, kind, 0) == Ok(Span::Latest);
-        let marks = self.marks_before(&reader, kind, request.sources.as_ref(), !latest);
+        let marks = self.marks_before(&reader, kind, request.sources.as_ref(), !latest)?;
         let now = self.clock.now_ns();
         let as_of = if request.as_of_ns == 0 {
             now

@@ -484,8 +484,21 @@ fn run() -> Result<(), String> {
                 });
             }
             // What is in a database it does not run is refused by name, as a
-            // writer's is.
-            let look = move || reads.iter().try_for_each(|store| store.look_out_of_reach());
+            // writer's is. The look reads the data configuration too, where the
+            // lake below could not as it was made. That failing is not the
+            // look failing: the next would wait longer.
+            let serving: Arc<std::sync::OnceLock<Arc<meridian_lake::service::Lake>>> =
+                Arc::default();
+            let configured = Arc::clone(&serving);
+            let look = move || {
+                let looked = reads.iter().try_for_each(|store| store.look_out_of_reach());
+                if let Some(Err(failed)) =
+                    configured.get().map(|lake| lake.read_configuration_again())
+                {
+                    tracing::debug!(%failed, "the data configuration was not read yet: tried again");
+                }
+                looked
+            };
             // Where it starts following from: the primary's heads before its
             // hot layer holds anything.
             let followed = match &not_begun {
@@ -515,7 +528,11 @@ fn run() -> Result<(), String> {
                 replica,
                 Arc::new(move || applied.heads().into_iter().collect()),
             );
+            if let Some(left) = &not_begun {
+                reading.refuse_not_begun(left);
+            }
             let lake = meridian_lake::service::serve(bus.clone(), reading, clock());
+            let _ = serving.set(Arc::clone(&lake));
             lake.build_at_most(answers_at_once);
             // It reads every writer group's database, so it answers what is
             // addressed to the readers of each (M5 4.2).

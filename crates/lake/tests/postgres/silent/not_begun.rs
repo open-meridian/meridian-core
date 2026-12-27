@@ -6,14 +6,14 @@
 use super::super::moved_reads::priced;
 use super::super::moves::{item, opener, record_of};
 use super::*;
-use meridian_changes::not_begun::{NotBegun, Silent};
+use meridian_changes::not_begun::{Answered, NotBegun, Silent};
 use meridian_lake::hot::{Bounds, HotStore};
 use meridian_lake::reader::ReaderStore;
 use meridian_lake::store::When;
 
 /// A reader's two stores of `lake`, reading where its ranges are in
 /// `record`, and refusing what `left` holds.
-fn reads(lake: &Lake, record: &Scratch, left: &Arc<NotBegun>) -> Arc<Spread> {
+pub(super) fn reads(lake: &Lake, record: &Scratch, left: &Arc<NotBegun>) -> Arc<Spread> {
     let (stores, _) = lake.fresh();
     PostgresStore::all_through_record(&stores, Some((opener(record), Arc::new(|| None))));
     for store in &stores {
@@ -198,4 +198,80 @@ fn every_read_of_a_database_that_answers_and_is_not_begun_is_refused_by_name() {
     // past it.
     record.drop_now();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A plugin's own last trades of a dataset its reader has not begun, which it
+/// backfills a restart's gap from: refused by name, never an empty list, as
+/// of a dataset never written. So is its head, whoever asks; and a read's
+/// mark says which dataset it has none of. Begun, each is answered.
+#[test]
+fn a_dataset_not_begun_has_no_head_and_no_last_trade_until_it_is() {
+    let lake = Lake::new();
+    let (near, near_subject) = lake.standing_in(0, "nh-near");
+    let (far, subject) = lake.standing_in(1, "nh-far");
+    let now = SystemClock.now_ns();
+    for (url, dataset, subject) in [
+        (&lake.urls[0], &near, &near_subject),
+        (&lake.urls[1], &far, &subject),
+    ] {
+        let store = PostgresStore::connect(url, 1).unwrap();
+        let store = store.with_groups(Groups::new(0, 2).unwrap());
+        store.adopt().unwrap();
+        let row = trade(dataset, "t1", subject, now);
+        store.record(dataset, vec![row], 2_000).unwrap();
+        store.stamp_generation(1).unwrap();
+    }
+    let record = record_of("lake_nh", &far, 2, (0, 1));
+    let mut client = postgres::Client::connect(&record, postgres::NoTls).unwrap();
+    assignment::seed(&mut client, &item(&near), 0, 0, 1).unwrap();
+
+    let left = left_of(&far);
+    let primary = reads(&lake, &record, &left);
+    let applied = Arc::new(std::sync::Mutex::new(BTreeMap::from([(near.clone(), 2)])));
+    let at = Arc::clone(&applied);
+    let reader = ReaderStore::new(
+        HotStore::new(primary.clone() as Arc<dyn Store>, Bounds::DEFAULT),
+        primary.clone(),
+        None,
+        Arc::new(move || at.lock().unwrap().clone()),
+    );
+    reader.refuse_not_begun(&left);
+    let reading = super::starting::Reading::over(reader.clone());
+    let mut configuration = kept(&[&near, &far]);
+    configuration.entitlements.retain(|e| e.dataset == near);
+    reading.lake.configured(&configuration);
+    let of = [near.clone(), far.clone()];
+    let named = |why: &str| {
+        let by_name = why.contains(&far) && why.contains("database 1");
+        assert!(by_name && why.contains("ask again"), "{why}");
+    };
+
+    named(&reader.heads_of(&of).unwrap_err().to_string());
+    assert!(reader.heads_of(&of[..1]).unwrap().contains_key(&near));
+    for of_the_past in [false, true] {
+        meridian_lake::reader::marking(of_the_past);
+        let (heads, unread) = reader.heads_apart(&of);
+        assert!(heads.contains_key(&near), "{heads:?}");
+        assert_eq!(unread.keys().collect::<Vec<_>>(), [&far], "{unread:?}");
+        named(&unread[&far]);
+    }
+    let own = reading.trades("coinbase-1", &subject, None);
+    named(&own.expect_err("not begun"));
+    // What it began is served meanwhile.
+    let traded = reading.trades("reporting-1", &near_subject, Some(now));
+    assert_eq!(traded.map(|reply| reply.trades.len()), Ok(1));
+
+    let answered = Answered {
+        heads: [(far.clone(), 2.into())].into(),
+        ..Answered::default()
+    };
+    let begun = |begun: meridian_changes::not_begun::Begun| {
+        let mut applied = applied.lock().unwrap();
+        applied.insert(begun.item, begun.head.sequence);
+    };
+    assert_eq!(left.begin(&answered, begun), 0);
+    assert_eq!(reader.heads_of(&of).unwrap()[&far], 2);
+    let own = reading.trades("coinbase-1", &subject, None).unwrap();
+    assert_eq!(own.trades.len(), 1, "{own:?}");
+    record.drop_now();
 }
