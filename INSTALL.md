@@ -383,6 +383,7 @@ password; the `meridian` CLI's README goes on from there.
 | The only administrator of an account-holding deployment lost their password | Nobody else can sign in to reset it | On the platform, an owner or admin of the project uses **Issue password-reset code**. At the deployment's sign-in page, **Lost your password?** takes the code, the login and a new password |
 | The wizard's database test names a missing grant | Your roles need it | Run the statement it names, then test again |
 | "the directory did not say when this person authenticated" | Your provider returned no `auth_time` | See the table in step 7. On Entra, add it as an optional claim on the app registration; nothing in the deployment needs changing |
+| An upgrade stops at its preflight, naming `broker_logins` | Your own broker's Secret (`broker.existingSecret`) lacks a key for `bor`, `conductor`, `lake` or `street`, or one holds another login | Nothing was changed. Add those four users on your broker beside `runtime`, load each one's URL under its key, and upgrade again. Remove `runtime` at v33 |
 | `street`, `instrument` or `migrate` still in error **after** applying | They may not have retried yet | Give them two minutes. If they persist, read the message: a key named there that is still missing means the apply did not write the database Secret |
 
 ## Starting over
