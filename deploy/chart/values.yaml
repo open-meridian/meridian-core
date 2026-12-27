@@ -832,7 +832,9 @@ broker:
   # podSecurityContext.fsGroup, when set, wins.
   fsGroup: 10001
   # The keys in existingSecret's Secret, each holding one component's URL,
-  # nats://<user>:<password>@<host>:4222.
+  # nats://<user>:<password>@<host>:4222. With several servers the
+  # credential is written once, before the first:
+  # nats://<user>:<password>@<host>:4222,<host>:4222.
   instrumentKey: instrument
   # The conductor and each store sign in as themselves: the URL's user is
   # `conductor`, `street`, `bor` or `lake`. One on another login doesn't
