@@ -283,7 +283,7 @@ pub fn finish_move(
     ctx: &Context,
     request: &meridian_domain::v1::MoveAccountRequest,
 ) -> Result<meridian_domain::v1::AccountMoved> {
-    moved_by(bus, store, ctx, request, None, &mut None)
+    moved_by(bus, store, ctx, request, None, &mut Close::default())
 }
 
 /// The move, from wherever it stands: closed where it was not, opened where
@@ -388,28 +388,47 @@ fn aborted(
 /// it ([`finish_opens`]). An act of this process's own is answered as
 /// before.
 ///
-/// The account's journal is read again first, since `failed` may be how a
-/// move finished meanwhile ends here: the open of this request's own
-/// `close` found there, the move is answered as made while the account is
-/// in `target`, and once it has been moved since, the answer is final: an
-/// asker that repeats by itself never makes again a move undone since. A
-/// journal that is not answered changes nothing.
+/// The account's journal is read again first, for `left` at most, since
+/// `failed` may be how a move finished meanwhile ends here: the open of the
+/// `close` this request went on from found there, the move is answered as
+/// made while the account is in `target`, and once it has been moved since,
+/// the answer is final: an asker that repeats by itself never makes again a
+/// move undone since. A journal not answered in that time, or a close not
+/// read back, leaves the open not known, and it is said so.
 fn owed_after(
     store: &dyn crate::store::Store,
     (account, target): (&str, &str),
-    close: &str,
+    close: Option<&meridian_domain::v1::AccountMoved>,
+    left: std::time::Duration,
     failed: StoreError,
 ) -> Result<meridian_domain::v1::AccountMoved> {
     if !meridian_bus::routing::asked::delivered() {
         return Err(failed);
     }
-    let journal = store.journal(account).unwrap_or_default();
-    if let Some(opened) = open_of(&journal, account, close) {
+    let read = || match (left.is_zero(), close) {
+        (true, _) => Err("its caller's deadline left no time to read them".to_string()),
+        (_, None) => Err("its close was not read back".to_string()),
+        (false, Some(close)) => {
+            let end = meridian_clock::Deadline::after(left);
+            meridian_changes::answering::until(end, || store.journal(account))
+                .map(|journal| (open_of(&journal, account, close), journal))
+                .map_err(|unread| unread.to_string())
+        }
+    };
+    let (opened, journal) = read().map_err(|unread| {
+        tracing::warn!(
+            account_id = account, target, %unread, %failed,
+            "whether an account closed for its move was opened is not known"
+        );
+        StoreError::Held(format!(
+            "account {account}'s close for its move to {target} is recorded, and it is not known \
+             whether its open there was made ({failed}): ask again in a moment"
+        ))
+    })?;
+    if let Some(opened) = opened {
         let now = match standing(&journal, target) {
-            Standing::In(partition) if partition == target => {
-                settle(store, account);
-                return Ok(opened);
-            }
+            // What it left is let go of by the sweep ([`finish_opens`]).
+            Standing::In(partition) if partition == target => return Ok(opened),
             Standing::In(partition) => Some(format!("it is in {partition}")),
             // Closed for `target` again: owed as the first was.
             Standing::Between(moved) if moved.to_partition == target => None,
@@ -435,22 +454,37 @@ fn owed_after(
     )))
 }
 
-/// The open `journal` holds of the close entered under the key `close`.
+/// The open `journal` holds of `close`.
 fn open_of(
     journal: &[crate::journal::Entry],
     account: &str,
-    close: &str,
+    close: &meridian_domain::v1::AccountMoved,
 ) -> Option<meridian_domain::v1::AccountMoved> {
-    let entered = |key: &str| {
-        let entry = journal.iter().rev().find(|e| e.idempotency_key == key)?;
-        crate::journal::moved_of(entry)
-    };
-    let closed = entered(close)?;
-    entered(&open_key(
-        account,
-        &closed.from_partition,
-        closed.closing_sequence,
-    ))
+    let key = open_key(account, &close.from_partition, close.closing_sequence);
+    let entry = journal.iter().rev().find(|e| e.idempotency_key == key)?;
+    crate::journal::moved_of(entry)
+}
+
+/// How long a request may still take to be answered, as of now: to its
+/// deadline less `ANSWER_BACK`, the bus's default wait where it names none.
+fn left_to_answer(bus: &meridian_bus::Bus, ctx: &Context) -> std::time::Duration {
+    let now = bus.clock().now_ns();
+    let deadline_ns = match ctx.deadline_ns {
+        0 => bus.deadline_from(now),
+        named => named,
+    }
+    .saturating_sub(meridian_bus::constants::ANSWER_BACK);
+    let left = u64::try_from(deadline_ns.saturating_sub(now)).unwrap_or(0);
+    std::time::Duration::from_nanos(left)
+}
+
+/// The close a request's move goes on from.
+#[derive(Default)]
+struct Close {
+    /// Whether this request's own act made it.
+    here: bool,
+    /// The close that stands, once read: where from, and its number there.
+    moved: Option<meridian_domain::v1::AccountMoved>,
 }
 
 /// The open of an account's move asked by the book as itself (M5 3.6, row
@@ -503,25 +537,16 @@ fn opened_by_its_writer(
     ctx: &Context,
     request: &meridian_domain::v1::MoveAccountRequest,
 ) -> Option<meridian_domain::v1::AccountMoved> {
-    let now = bus.clock().now_ns();
-    let deadline_ns = match ctx.deadline_ns {
-        0 => bus.deadline_from(now),
-        named => named,
-    }
-    .saturating_sub(meridian_bus::constants::ANSWER_BACK);
-    let left = u64::try_from(deadline_ns.saturating_sub(now)).unwrap_or(0);
+    let left = left_to_answer(bus, ctx);
     let by = meridian_bus::Stamp {
         acting_for_subject: ctx.acting_for.clone(),
         acting_through_delegation: ctx.acting_through_delegation.clone(),
         acting_through_client: ctx.acting_through_client.clone(),
         ..Default::default()
     };
-    let opened = match left {
-        0 => Err("the caller's deadline left no time to ask".into()),
-        left => {
-            let within = Some(std::time::Duration::from_nanos(left));
-            ask_for_the_open(bus, store, refused, request, &by, within)
-        }
+    let opened = match left.is_zero() {
+        true => Err("the caller's deadline left no time to ask".into()),
+        false => ask_for_the_open(bus, store, refused, request, &by, Some(left)),
     };
     opened
         .inspect_err(|failed| {
@@ -544,17 +569,21 @@ pub fn move_account_with(
     request: &meridian_domain::v1::MoveAccountRequest,
     settings: &meridian_changes::moves::Settings,
 ) -> Result<meridian_domain::v1::AccountMoved> {
-    let mut closed_here = None;
-    let moved = moved_by(bus, store, ctx, request, Some(settings), &mut closed_here);
-    moved.or_else(|failed| match closed_here {
-        Some(close) => {
-            let asked = (
-                request.account_id.as_str(),
-                request.target_partition.as_str(),
-            );
-            owed_after(store, asked, &close, failed)
+    let mut close = Close::default();
+    let moved = moved_by(bus, store, ctx, request, Some(settings), &mut close);
+    moved.or_else(|failed| {
+        // Another request's close, whose open is another group's to make:
+        // its writer is named, for this one to be asked of it.
+        let elsewhere = !close.here && matches!(failed, StoreError::NotOwned { .. });
+        if elsewhere || !(close.here || close.moved.is_some()) {
+            return Err(failed);
         }
-        None => Err(failed),
+        let asked = (
+            request.account_id.as_str(),
+            request.target_partition.as_str(),
+        );
+        let left = left_to_answer(bus, ctx);
+        owed_after(store, asked, close.moved.as_ref(), left, failed)
     })
 }
 
@@ -569,16 +598,16 @@ fn no_open_owed(account: &str, target: &str, partition: &str) -> StoreError {
     }
 }
 
-/// [`move_account_with`]'s work, `closed_here` set to the close's key the
-/// moment this request's own act has closed the account. With no `settings` it closes nothing
-/// ([`finish_move`]).
+/// [`move_account_with`]'s work, `found` set to the close it goes on from:
+/// the one it found standing, or its own act's the moment that has closed
+/// the account. With no `settings` it closes nothing ([`finish_move`]).
 fn moved_by(
     bus: &meridian_bus::Bus,
     store: &dyn crate::store::Store,
     ctx: &Context,
     request: &meridian_domain::v1::MoveAccountRequest,
     settings: Option<&meridian_changes::moves::Settings>,
-    closed_here: &mut Option<String>,
+    found: &mut Close,
 ) -> Result<meridian_domain::v1::AccountMoved> {
     use meridian_domain::v1::MoveAbortCause;
     let account = request.account_id.as_str();
@@ -640,7 +669,14 @@ fn moved_by(
                 ),
             })
         }
-        Standing::Between(moved) => moved,
+        Standing::Between(moved) => {
+            // What a test arms to open the move, and undo it, before this
+            // request's switch.
+            meridian_changes::moves::points::reached("book.account.found-closed", account)
+                .map_err(StoreError::Unavailable)?;
+            found.moved = Some(moved.clone());
+            moved
+        }
         Standing::In(partition) if partition == target => {
             // Done already, by this same request: answered as it opened.
             if let Some(opened) = journal
@@ -771,12 +807,14 @@ fn moved_by(
                     other => break other?,
                 }
             };
-            *closed_here = Some(key.clone());
+            found.here = true;
             let entry = match acted {
                 crate::store::Acted::Committed(decided) => {
                     crate::service::announce(bus, &decided, None, None);
                     decided.entry
                 }
+                // Sent again under its own message ID, it is answered as it
+                // was first, wherever the account has been moved since.
                 crate::store::Acted::Duplicate(_) => store
                     .journal(account)?
                     .into_iter()
@@ -789,6 +827,7 @@ fn moved_by(
             let closed = crate::journal::moved_of(&entry).ok_or_else(|| {
                 StoreError::Unavailable("the move's close carries no move".into())
             })?;
+            found.moved = Some(closed.clone());
             meridian_changes::moves::points::reached("book.account.closed", account)
                 .map_err(StoreError::Unavailable)?;
             closed
@@ -829,8 +868,7 @@ fn moved_by(
         // or switched it: nothing hands it on (M5 5.3), so its new partition's writer is asked for the open
         // here, the lane of the refused act let go.
         Err(StoreError::NotOwned { partition, group })
-            if (closed_here.is_some() || switched_here)
-                && meridian_bus::routing::asked::delivered() =>
+            if (found.here || switched_here) && meridian_bus::routing::asked::delivered() =>
         {
             match opened_by_its_writer(bus, store, (&partition, group), ctx, request) {
                 Some(opened) => return Ok(opened),

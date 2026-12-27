@@ -1302,6 +1302,8 @@ fn with_the_record_wired_the_owners_read_on_the_timer_are_the_records() {
 mod hand_on;
 #[path = "placing/journal_read.rs"]
 mod journal_read;
+#[path = "placing/late_answer.rs"]
+mod late_answer;
 #[path = "placing/lost_switch.rs"]
 mod lost_switch;
 #[path = "placing/unopened.rs"]

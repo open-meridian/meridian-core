@@ -218,7 +218,7 @@ async fn a_row_closed_with_again_is_kept(tag: &str, back: String) {
             runtime.block_on(moved(1, &back))?;
             let stop = Arc::new(|_: &str| -> Result<(), String> { Err("stopped here".into()) });
             points::arm("book.account.switched", account, stop);
-            let stopped = runtime.block_on(moved(0, &there));
+            let stopped = runtime.block_on(super::super::asker::once(moved(0, &there)));
             points::disarm("book.account.switched", account);
             assert!(stopped.is_err(), "{stopped:?}");
             Ok(())
