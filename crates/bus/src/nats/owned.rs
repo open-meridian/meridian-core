@@ -131,9 +131,43 @@ fn user_in(url: &str) -> Option<String> {
     (!user.is_empty()).then(|| user.to_string())
 }
 
+/// Every user a broker URL names: the one a client presents, and any other
+/// that a later server of a list is written with,
+/// `nats://a:pw@h1,nats://b:pw@h2`. A client presents one credential to all
+/// of its servers, so such a list signs in as nobody it names. Empty where
+/// the URL names none.
+pub fn users_in(url: &str) -> Vec<String> {
+    let later = url
+        .split(',')
+        .skip_while(|server| !server.contains('@'))
+        .skip(1)
+        // `user:password@`: a comma and an at sign in a password are not one.
+        .filter(|server| {
+            server
+                .split_once('@')
+                .is_some_and(|(it, _)| it.contains(':'))
+        })
+        .filter_map(user_in);
+    user_in(url).into_iter().chain(later).collect()
+}
+
 #[cfg(test)]
 mod owned_tests {
     use super::*;
+
+    #[test]
+    fn a_urls_users_are_the_one_presented_and_any_a_later_server_is_written_with() {
+        for (url, users) in [
+            ("nats://lake:pw@h1:4222,h2:4222", vec!["lake"]),
+            ("nats://lake:pw@h1,nats://bor:pw@h2", vec!["lake", "bor"]),
+            ("nats://lake:pw@h1,bor:pw@h2", vec!["lake", "bor"]),
+            ("nats://lake:p,w@h1,h2", vec!["lake"]),
+            ("nats://lake:p@s,w@h1", vec!["lake"]),
+            ("nats://h1:4222,h2:4222", vec![]),
+        ] {
+            assert_eq!(users_in(url), users, "{url}");
+        }
+    }
 
     #[test]
     fn a_client_sends_as_its_credentials_user_until_told_its_component() {

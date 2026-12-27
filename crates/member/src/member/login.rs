@@ -1,0 +1,99 @@
+//! A store signs in to the broker as itself, or does not start.
+//!
+//! The broker's grants are by login (`crate::broker`), so a store on
+//! another's would be refused only what the other isn't granted, one
+//! subject at a time, after it had started.
+
+use meridian_bus::sender::{component_of, release, RUNTIME_COMPONENTS};
+use meridian_bus::users_in;
+
+const URL_VAR: &str = "MERIDIAN_BROKER_URL";
+
+/// Whether `url`'s login is `component`'s own in `release`. A URL naming no
+/// user is let pass: it presents no login, and a broker that wants one
+/// refuses it itself.
+pub fn is_its_own(component: &str, url: &str, release: Option<&str>) -> bool {
+    users_in(url)
+        .iter()
+        .all(|user| component_of(user, release) == Some(component))
+}
+
+/// Refuses a start of `component`, one of the four that shared the login
+/// `runtime`, on a broker login not its own.
+pub(super) fn refuse_anothers(component: &str) -> Result<(), String> {
+    match crate::var(URL_VAR) {
+        Some(url) if RUNTIME_COMPONENTS.contains(&component) => judged(component, &url, release()),
+        _ => Ok(()),
+    }
+}
+
+/// Said without the user found: a URL written wrongly may hold part of its
+/// password there.
+fn judged(component: &str, url: &str, release: Option<&str>) -> Result<(), String> {
+    if is_its_own(component, url, release) {
+        return Ok(());
+    }
+    Err(format!(
+        "{URL_VAR} does not sign in to the broker as `{component}`, so this member does not \
+         start: each store has a broker login of its own, and none signs in as `runtime` any \
+         more. The URL is read from the Secret `broker.existingSecret` names, at the key \
+         `broker.{component}Key` names (`{component}` by default). Add the user `{component}` \
+         on your broker and load that key with its URL, \
+         nats://{component}:<its password>@<your broker>:4222"
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_store_starts_on_its_own_broker_login_and_on_no_others() {
+        let release = Some("prod");
+        for (url, starts) in [
+            ("nats://lake:pw@h:4222", true),
+            ("nats://lake-2:pw@h:4222", true),
+            ("nats://prod-lake:pw@h:4222", true),
+            ("nats://lake:pw@h1:4222,h2:4222", true),
+            ("nats://127.0.0.1:4222", true),
+            ("nats://runtime:pw@h:4222", false),
+            ("nats://bor:pw@h:4222", false),
+            ("nats://other-lake:pw@h:4222", false),
+            ("nats://lake:pw@h1,nats://runtime:pw@h2", false),
+            ("nats://h1,nats://lake:pw@h2", false),
+        ] {
+            assert_eq!(judged("lake", url, release).is_ok(), starts, "{url}");
+        }
+    }
+
+    #[test]
+    fn the_refusal_names_the_key_to_load_and_nothing_of_the_url() {
+        let said = judged("bor", "nats://s3cret:pa55@broker.acme:4222", None).unwrap_err();
+        for word in [
+            "MERIDIAN_BROKER_URL",
+            "`broker.borKey`",
+            "(`bor` by default)",
+        ] {
+            assert!(said.contains(word), "{word} is not in: {said}");
+        }
+        for held in ["s3cret", "pa55", "acme"] {
+            assert!(!said.contains(held), "{held} is in: {said}");
+        }
+    }
+
+    /// The four, by the call each of their mains makes before it reaches the
+    /// broker; the instrument store makes it too, and is not judged here.
+    #[test]
+    fn a_member_of_the_four_is_not_made_on_another_login() {
+        std::env::set_var(URL_VAR, "nats://runtime:pw@127.0.0.1:4222");
+        let made = |component| crate::member::Member::from_env(component, None).map(|_| ());
+        let refused = RUNTIME_COMPONENTS.map(|component| (component, made(component)));
+        let instrument = made("instrument");
+        std::env::remove_var(URL_VAR);
+        for (component, refused) in refused {
+            let said = refused.expect_err(component);
+            assert!(said.contains(&format!("broker.{component}Key")), "{said}");
+        }
+        assert_eq!(instrument, Ok(()));
+    }
+}

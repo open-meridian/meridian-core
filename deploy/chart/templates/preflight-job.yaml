@@ -215,6 +215,24 @@ spec:
                   key: {{ .Values.database.key }}
                   optional: true
             {{- end }}
+            {{- if .Values.broker.existingSecret }}
+            # Your own broker's four store keys, each optional so that a
+            # missing one is said by the check, and this release's name, by
+            # which a login may be a store's. Never the chart's own broker's:
+            # its Secret gains them after this hook.
+            - name: MERIDIAN_RELEASE
+              value: {{ include "meridian-runtime.fullname" . | quote }}
+            - name: MERIDIAN_PREFLIGHT_BROKER_KEYS
+              value: {{ printf "bor=%s conductor=%s lake=%s street=%s" .Values.broker.borKey .Values.broker.conductorKey .Values.broker.lakeKey .Values.broker.streetKey | quote }}
+            {{- range $store := list "bor" "conductor" "lake" "street" }}
+            - name: MERIDIAN_PREFLIGHT_BROKER_URL_{{ upper $store }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $.Values.broker.existingSecret }}
+                  key: {{ index $.Values.broker (printf "%sKey" $store) }}
+                  optional: true
+            {{- end }}
+            {{- end }}
             {{- if .Values.database.brought.enabled }}
             # The database this chart brings, by its host as the migrate is
             # given it: the check asks of each database whether it is this

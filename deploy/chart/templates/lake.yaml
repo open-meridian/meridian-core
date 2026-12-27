@@ -109,7 +109,7 @@ spec:
               valueFrom:
                 secretKeyRef:
                   name: {{ include "meridian-runtime.brokerSecret" $ }}
-                  key: {{ include "meridian-runtime.runtimeBrokerKey" (dict "Values" .Values "key" .Values.broker.lakeKey) }}
+                  key: {{ if .Values.broker.existingSecret }}{{ .Values.broker.lakeKey }}{{ else }}lake{{ end }}
             {{- include "meridian-runtime.readyEnv" . | nindent 12 }}
             {{- /* In `ha`, the data plugins' writes taken from the write-ahead
                    stream (contract v30, stage E). */}}

@@ -72,8 +72,11 @@
 {{- /* The analytics component holds its own too (contract v26, W12), and
        the broker its own for its component report (contract 32, row 15):
        the configuration names its variable, so the broker starts only where
-       this Secret holds it. */}}
-{{- $users := list "runtime" "instrument" "analytics" "broker" }}
+       this Secret holds it. And each store and the conductor its own
+       (contract 32.1), made at the upgrade that first needs it and kept
+       after. */}}
+{{- /* INTERIM(v33): `runtime`, the login the stores and the conductor shared until contract 32.1, is kept in this Secret and on the broker: the pods of the release before use it while an upgrade replaces them, and a rollback's broker knows the four by no other; no pod of this release reads it */}}
+{{- $users := list "bor" "conductor" "lake" "street" "runtime" "instrument" "analytics" "broker" }}
 {{- if .Values.dashboard.enabled }}
 {{- $users = append $users (.Values.dashboard.brokerKey | default .Values.dashboard.instanceId) }}
 {{- $users = append $users .Values.firstRun.brokerKey }}
