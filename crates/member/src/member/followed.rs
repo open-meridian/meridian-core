@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use meridian_bus::read_after::Position;
-use meridian_changes::not_begun::{Answered, Begun, NotBegun};
+use meridian_changes::not_begun::{Answered, Begun, NoneServes, NotBegun};
 
 use super::{Following, Gap};
 
@@ -25,7 +25,7 @@ pub fn starts_as_reader() -> Result<bool, String> {
 }
 
 /// Each answering database's heads, asked now.
-type Read = Arc<dyn Fn() -> Result<Answered, String> + Send + Sync>;
+type Read = Arc<dyn Fn() -> Result<Answered, NoneServes> + Send + Sync>;
 
 /// A reader member's position: each partition's head as far as it has
 /// applied the change log, what its reads are held to.
@@ -46,6 +46,32 @@ struct Beginning {
     begun: Mutex<Vec<Begun>>,
     /// Why each database left did not answer, as last said.
     said: Mutex<BTreeMap<u32, Arc<str>>>,
+    /// What the last reconcile found and did not take, as last said.
+    not_taken: Mutex<NotTaken>,
+}
+
+/// The new items a reconcile found and a start would not take now, and
+/// whether a database fell silent before it was asked: then none is known to
+/// be refused.
+#[derive(Default, PartialEq, Eq)]
+struct NotTaken {
+    items: BTreeSet<String>,
+    unheard: bool,
+}
+
+impl Beginning {
+    /// `now` warned of where it is not what the last reconcile left.
+    fn say_not_taken(&self, domain: &str, now: NotTaken) {
+        let mut last = self.not_taken.lock().expect("not taken poisoned");
+        let items = &now.items;
+        if !items.is_empty() && *last != now {
+            match now.unheard {
+                true => tracing::warn!(domain, ?items, "found in a database that then did not answer whether a reader starts from it: asked again"),
+                false => tracing::warn!(domain, ?items, "found in a database no reader of this release starts from: not followed from its head"),
+            }
+        }
+        *last = now;
+    }
 }
 
 impl Followed {
@@ -66,11 +92,11 @@ impl Followed {
     /// reads `to_reconcile`, which asks nothing of a database but its heads:
     /// an upgrade under a running reader is not its silence.
     pub fn from_answering(
-        to_begin: impl Fn() -> Result<Answered, String> + Send + Sync + 'static,
-        to_reconcile: impl Fn() -> Result<Answered, String> + Send + Sync + 'static,
+        to_begin: impl Fn() -> Result<Answered, NoneServes> + Send + Sync + 'static,
+        to_reconcile: impl Fn() -> Result<Answered, NoneServes> + Send + Sync + 'static,
         left: Arc<NotBegun>,
     ) -> Result<Arc<Self>, String> {
-        let start = to_begin()?;
+        let start = to_begin().map_err(|none| none.why)?;
         for (item, silent) in &start.silent {
             left.leave(item, silent, || false);
         }
@@ -88,6 +114,7 @@ impl Followed {
                 left,
                 begun: Mutex::default(),
                 said: Mutex::new(why),
+                not_taken: Mutex::default(),
             }),
         }))
     }
@@ -105,7 +132,7 @@ impl Followed {
         if before == 0 {
             return Ok(());
         }
-        let answered = (beginning.to_begin)()?;
+        let answered = (beginning.to_begin)().map_err(|none| none.why)?;
         let left = beginning.left.begin(&answered, |begun| {
             // `control` has a position only in a store whose heads name it:
             // in another, the follower's alone until a page is applied.
@@ -159,34 +186,42 @@ impl Followed {
     /// since, or missed by the record as its database was not seeded -- is
     /// among them only where a start would take it now: a page of it is
     /// followed as any first heard is, and a read naming it is the primary's
-    /// until one comes.
+    /// until one comes. Where a database that said its heads then falls
+    /// silent, what it holds is not known to be refused ([`NotTaken`]).
     fn to_reconcile(
         &self,
         at: &BTreeSet<String>,
         primary: &dyn Position,
-    ) -> Result<(Answered, BTreeSet<String>), String> {
+    ) -> Result<(Answered, BTreeSet<String>, NotTaken), String> {
         let Some(beginning) = &self.beginning else {
             let heads = primary.all_heads().unwrap_or_else(|| Ok(HashMap::new()))?;
             let answered = Answered {
                 heads,
                 ..Answered::default()
             };
-            return Ok((answered, BTreeSet::new()));
+            return Ok((answered, BTreeSet::new(), NotTaken::default()));
         };
-        let mut answered = (beginning.to_reconcile)()?;
+        let mut answered = (beginning.to_reconcile)().map_err(|none| none.why)?;
         let waiting = beginning.left.names();
         let mut new: BTreeSet<String> = answered.heads.keys().cloned().collect();
         new.retain(|item| !waiting.contains(item) && !at.contains(item) && !self.holds(item));
+        let mut unheard = false;
         if !new.is_empty() {
-            let started = (beginning.to_begin)().map(|start| start.heads);
-            let taken = started.unwrap_or_default();
+            let (taken, silent) = match (beginning.to_begin)() {
+                Ok(start) => (start.heads, Some(start.unheard)),
+                Err(none) => (HashMap::new(), none.unheard),
+            };
+            // One silent to both asks held none of what the first found.
+            unheard = silent.is_none_or(|silent| !silent.is_subset(&answered.unheard));
             new.retain(|item| !taken.contains_key(item));
             answered.heads.retain(|item, _| !new.contains(item));
         }
-        if !new.is_empty() {
-            tracing::warn!(items = ?new, "found in a database no reader of this release starts from: not followed from its head");
-        }
-        Ok((answered, waiting))
+        unheard &= !new.is_empty();
+        let not_taken = NotTaken {
+            items: new,
+            unheard,
+        };
+        Ok((answered, waiting, not_taken))
     }
 }
 
@@ -257,7 +292,7 @@ impl Following {
         let read = answered
             .map_err(|failed| failed.to_string())
             .and_then(|answered| answered);
-        let (answered, waiting) = match read {
+        let (answered, waiting, not_taken) = match read {
             Ok(read) => read,
             Err(failed) => {
                 tracing::warn!(domain, %failed, "the primary's heads could not be read to reconcile with");
@@ -267,9 +302,12 @@ impl Following {
         let Answered {
             mut heads, silent, ..
         } = answered;
-        let Some(Beginning { left, .. }) = &self.followed.beginning else {
+        let Some(beginning) = &self.followed.beginning else {
             return Some((heads, true));
         };
+        let left = &beginning.left;
+        let taken = !not_taken.unheard;
+        beginning.say_not_taken(domain, not_taken);
         // One begun since it was named is still passed over, its position
         // the look's.
         self.take_begun(at, gaps, unchecked);
@@ -291,7 +329,7 @@ impl Following {
                 whole = false;
             }
         }
-        Some((heads, whole))
+        Some((heads, whole && taken))
     }
 }
 

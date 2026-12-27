@@ -2,7 +2,7 @@
 //! as it reconciles (M2 6.2): P0 is in database 0, P1 in database 1.
 
 use meridian_bus::read_after::Position;
-use meridian_changes::not_begun::{heads_answering, Answered, NotBegun};
+use meridian_changes::not_begun::{heads_answering, Answered, NoneServes, NotBegun, Withheld};
 
 use meridian_changes::CONTROL;
 
@@ -60,22 +60,27 @@ impl Databases {
     }
 
     /// What a start reads, and a look.
-    fn to_begin(&self) -> Result<Answered, String> {
+    fn to_begin(&self) -> Result<Answered, NoneServes> {
         self.read(|database| {
             if u64::from(database) < self.migrated.load(Ordering::SeqCst) {
-                return Err("its schema is newer than this binary".into());
+                return Err(Withheld::Refused(
+                    "its schema is newer than this binary".into(),
+                ));
             }
             let refuses = self.refuses.lock().unwrap().filter(|_| database == 1);
-            refuses.map_or(Ok(()), |why| Err(why.into()))
+            refuses.map_or(Ok(()), |why| Err(Withheld::Refused(why.into())))
         })
     }
 
     /// What a reconcile reads.
-    fn to_reconcile(&self) -> Result<Answered, String> {
+    fn to_reconcile(&self) -> Result<Answered, NoneServes> {
         self.read(|_| Ok(()))
     }
 
-    fn read(&self, serves: impl Fn(u32) -> Result<(), String> + Sync) -> Result<Answered, String> {
+    fn read(
+        &self,
+        serves: impl Fn(u32) -> Result<(), Withheld> + Sync,
+    ) -> Result<Answered, NoneServes> {
         self.asked.fetch_add(1, Ordering::SeqCst);
         let named = [("P0".to_string(), Some(0)), ("P1".to_string(), Some(1))].into();
         let every = self.record.shape.lock().unwrap().heads.clone();
@@ -437,7 +442,9 @@ async fn a_reconcile_takes_no_position_a_start_would_not() {
             heads_answering(&named, 2, |database| match database {
                 0 => Ok([("P0".to_string(), 2)].into()),
                 _ if !placed.load(Ordering::SeqCst) => Ok(HashMap::new()),
-                _ if starting && !seeded.load(Ordering::SeqCst) => Err("not seeded".into()),
+                _ if starting && !seeded.load(Ordering::SeqCst) => {
+                    Err(Withheld::Refused("not seeded".into()))
+                }
                 _ => Ok([("P1".to_string(), 7)].into()),
             })
         }
@@ -465,6 +472,86 @@ async fn a_reconcile_takes_no_position_a_start_would_not() {
         .await
         .unwrap();
     assert_eq!(heads.get("P1"), Some(&7));
+}
+
+/// The reconcile finds P1, placed since, and its database falls silent before
+/// it is asked whether a start would take it: that is no refusal, so the
+/// reconcile is not whole. Database 2, silent all along, held no head the
+/// reconcile found, and changes neither.
+#[tokio::test]
+async fn an_item_found_in_a_database_that_falls_silent_is_not_taken_for_a_refused_one() {
+    const SILENT: u64 = 0;
+    const REFUSES: u64 = 1;
+    const EVERY_ONE_REFUSES: u64 = 2;
+    const SERVES: u64 = 3;
+    let record = Record::of(&[("P0", 2)]);
+    let says: Arc<AtomicU64> = Arc::new(AtomicU64::new(SERVES));
+    let placed = Arc::new(AtomicBool::new(false));
+    let read = |starting: bool| {
+        let (says, placed) = (Arc::clone(&says), Arc::clone(&placed));
+        move || {
+            let named = [("P0".to_string(), Some(0)), ("P2".to_string(), Some(2))].into();
+            let says = if starting {
+                says.load(Ordering::SeqCst)
+            } else {
+                SERVES
+            };
+            heads_answering(&named, 3, |database| match database {
+                2 => Err("no route to it".into()),
+                1 if says == SILENT => Err("no route to it".into()),
+                1 if says == REFUSES => Err(Withheld::Refused("not seeded".into())),
+                _ if says == EVERY_ONE_REFUSES => Err(Withheld::Refused("not seeded".into())),
+                0 => Ok([("P0".to_string(), 2)].into()),
+                _ if !placed.load(Ordering::SeqCst) => Ok(HashMap::new()),
+                _ => Ok([("P1".to_string(), 7)].into()),
+            })
+        }
+    };
+    let left = Arc::new(NotBegun::new("bor"));
+    let following = Following {
+        followed: Followed::from_answering(read(true), read(false), left).unwrap(),
+        apply: Arc::new(Applied::default()),
+        primary: record.primary(),
+    };
+    placed.store(true, Ordering::SeqCst);
+    let warned = Warned::default();
+    let to = warned.clone();
+    let _heard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(move || to.clone())
+            .finish(),
+    );
+    let of = |why: &str| {
+        let said = String::from_utf8(warned.0.lock().unwrap().clone()).unwrap();
+        said.matches(why).count()
+    };
+    let (mut at, mut gaps) = (following.followed.heads(), HashMap::new());
+    let refused = "no reader of this release starts from";
+    let silent = "did not answer whether a reader starts from it";
+    for (said, whole, warnings) in [
+        (SILENT, false, (0, 1)),
+        (REFUSES, true, (1, 1)),
+        (EVERY_ONE_REFUSES, true, (1, 1)),
+    ] {
+        says.store(said, Ordering::SeqCst);
+        for _ in 0..3 {
+            let (heads, all) = following
+                .heads("book", &mut at, &mut gaps, &mut BTreeSet::new())
+                .await
+                .unwrap();
+            assert_eq!(all, whole, "{said}");
+            assert_eq!(heads, [("P0".to_string(), 2)].into(), "{said}");
+        }
+        assert_eq!((of(refused), of(silent)), warnings, "{said}");
+    }
+    says.store(SERVES, Ordering::SeqCst);
+    let (heads, all) = following
+        .heads("book", &mut at, &mut gaps, &mut BTreeSet::new())
+        .await
+        .unwrap();
+    assert!(all && heads.get("P1") == Some(&7), "{heads:?}");
 }
 
 /// A reader with no record wired, or of one database: every head it starts

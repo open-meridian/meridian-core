@@ -11,7 +11,7 @@ use std::time::Duration;
 use meridian_changes::answering::until;
 use meridian_changes::as_read::LISTS_WITHIN;
 use meridian_changes::databases::Databases;
-use meridian_changes::not_begun::{Answered, NotBegun};
+use meridian_changes::not_begun::{Answered, NoneServes, NotBegun};
 use meridian_clock::Deadline;
 
 use crate::member::{starts_as_reader, Followed};
@@ -95,12 +95,12 @@ pub fn begins_every_few_seconds(followed: &Arc<Followed>) {
 /// The heads of those of a store's databases that answer, asked now, and
 /// what the rest are named for in the record's word on each item.
 pub trait Heads:
-    Fn(&BTreeMap<String, Option<u32>>) -> Result<Answered, String> + Send + Sync + 'static
+    Fn(&BTreeMap<String, Option<u32>>) -> Result<Answered, NoneServes> + Send + Sync + 'static
 {
 }
 
 impl<F> Heads for F where
-    F: Fn(&BTreeMap<String, Option<u32>>) -> Result<Answered, String> + Send + Sync + 'static
+    F: Fn(&BTreeMap<String, Option<u32>>) -> Result<Answered, NoneServes> + Send + Sync + 'static
 {
 }
 

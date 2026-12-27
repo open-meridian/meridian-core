@@ -27,6 +27,45 @@ pub struct Silent {
     pub why: Arc<str>,
 }
 
+/// Why a database gave no heads. Words alone are a silence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Withheld {
+    /// It did not answer, so nothing is known of what it holds.
+    Silent(String),
+    /// It answered, and no reader of this release starts from it now: its
+    /// schema is newer, or it is not seeded.
+    Refused(String),
+}
+
+impl From<String> for Withheld {
+    fn from(why: String) -> Self {
+        Self::Silent(why)
+    }
+}
+
+impl From<&str> for Withheld {
+    fn from(why: &str) -> Self {
+        Self::Silent(why.into())
+    }
+}
+
+/// No database gave its heads: the first one's reason, and those that did
+/// not answer ([`Answered::unheard`]); none where none was asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoneServes {
+    pub why: String,
+    pub unheard: Option<BTreeSet<u32>>,
+}
+
+impl From<&str> for NoneServes {
+    fn from(why: &str) -> Self {
+        Self {
+            why: why.into(),
+            unheard: None,
+        }
+    }
+}
+
 /// What the databases that answered hold, and what the rest are named for.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Answered {
@@ -39,6 +78,9 @@ pub struct Answered {
     /// from ([`NotBegun::begin`]). It is in `heads` only where the store says
     /// so ([`Self::with_control`]).
     pub control: Option<u64>,
+    /// The databases that did not answer: one that did, and refused
+    /// ([`Withheld::Refused`]), is not among them.
+    pub unheard: BTreeSet<u32>,
 }
 
 impl Answered {
@@ -69,10 +111,11 @@ pub fn heads_answering(
     named: &BTreeMap<String, Option<u32>>,
     databases: u32,
     ask: impl Fn(u32) -> Asked + Sync,
-) -> Result<Answered, String> {
+) -> Result<Answered, NoneServes> {
     let mut heads: HashMap<String, u64> = HashMap::new();
     let mut control = None;
     let mut quiet: Vec<Silent> = Vec::new();
+    let mut unheard = BTreeSet::new();
     for (database, asked) in (0..).zip(at_the_same_time(databases, ask)) {
         match asked {
             Ok(mut held) => {
@@ -83,14 +126,23 @@ pub fn heads_answering(
                     *at = (*at).max(head);
                 }
             }
-            Err(why) => quiet.push(Silent {
-                database,
-                why: why.into(),
-            }),
+            Err(withheld) => {
+                let why = match withheld {
+                    Withheld::Refused(why) => why.into(),
+                    Withheld::Silent(why) => {
+                        unheard.insert(database);
+                        why.into()
+                    }
+                };
+                quiet.push(Silent { database, why });
+            }
         }
     }
     if let (true, Some(first)) = (quiet.len() == databases as usize, quiet.first()) {
-        return Err(first.why.to_string());
+        return Err(NoneServes {
+            why: first.why.to_string(),
+            unheard: Some(unheard),
+        });
     }
     let in_a_silent_one = |item: &str, database: Option<u32>| match database {
         Some(database) => quiet.iter().find(|silent| silent.database == database),
@@ -111,11 +163,12 @@ pub fn heads_answering(
         heads,
         silent,
         control,
+        unheard,
     })
 }
 
 /// What one database said of its heads, or why it did not.
-type Asked = Result<HashMap<String, u64>, String>;
+type Asked = Result<HashMap<String, u64>, Withheld>;
 
 /// Each database's answer, in their order. One no thread could be had to ask
 /// is one that did not answer, and so is one not heard in the time a listing
@@ -137,7 +190,7 @@ fn at_the_same_time(databases: u32, ask: impl Fn(u32) -> Asked + Sync) -> Vec<As
             Ok(asked) => asked
                 .join()
                 .unwrap_or_else(|panicked| std::panic::resume_unwind(panicked)),
-            Err(failed) => Err(format!("it could not be asked: {failed}")),
+            Err(failed) => Err(format!("it could not be asked: {failed}").into()),
         });
         answers.collect()
     })

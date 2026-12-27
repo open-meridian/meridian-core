@@ -7,10 +7,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use meridian_changes::answering::Sessions;
-use meridian_changes::not_begun::{self, Answered};
+use meridian_changes::not_begun::{self, Answered, NoneServes, Withheld};
 
 use super::{unavailable, PostgresStore};
 use crate::store::{Result, Store, StoreError};
+
+const UNSEEDED: &str = "it is not seeded in the ownership record yet";
 
 impl PostgresStore {
     /// [`Self::connect`], whether its database answers or not: each session
@@ -27,7 +29,7 @@ impl PostgresStore {
     pub fn heads_to_begin(
         databases: &[Arc<Self>],
         named: &BTreeMap<String, Option<u32>>,
-    ) -> std::result::Result<Answered, String> {
+    ) -> std::result::Result<Answered, NoneServes> {
         Self::heads_answering(databases, named, Self::heads_to_serve)
     }
 
@@ -38,19 +40,20 @@ impl PostgresStore {
     pub fn heads_to_reconcile(
         databases: &[Arc<Self>],
         named: &BTreeMap<String, Option<u32>>,
-    ) -> std::result::Result<Answered, String> {
+    ) -> std::result::Result<Answered, NoneServes> {
         Self::heads_answering(databases, named, |store| {
-            Ok(store.heads()?.into_iter().collect())
+            let heads = store.heads().map_err(|failed| failed.to_string())?;
+            Ok(heads.into_iter().collect())
         })
     }
 
     fn heads_answering(
         databases: &[Arc<Self>],
         named: &BTreeMap<String, Option<u32>>,
-        ask: impl Fn(&Self) -> Result<HashMap<String, u64>> + Sync,
-    ) -> std::result::Result<Answered, String> {
+        ask: impl Fn(&Self) -> std::result::Result<HashMap<String, u64>, Withheld> + Sync,
+    ) -> std::result::Result<Answered, NoneServes> {
         let answered = not_begun::heads_answering(named, databases.len() as u32, |d| {
-            ask(&databases[d as usize]).map_err(|failed| failed.to_string())
+            ask(&databases[d as usize])
         });
         answered.map(Answered::with_control)
     }
@@ -68,16 +71,23 @@ impl PostgresStore {
     /// book does not hold (M2 2.5 rule 1).
     pub fn seeded(&self) -> Result<u64> {
         self.verify()?;
-        self.control_stamped()?.ok_or_else(|| {
-            StoreError::Unavailable("it is not seeded in the ownership record yet".into())
-        })
+        let head = self.control_stamped()?;
+        head.ok_or_else(|| StoreError::Unavailable(UNSEEDED.into()))
     }
 
     /// Its heads, where it is [`Self::seeded`]. `control`'s among them, read
     /// first: a reader begun from it reads what was committed since.
-    fn heads_to_serve(&self) -> Result<HashMap<String, u64>> {
-        let control = (meridian_changes::CONTROL.to_string(), self.seeded()?);
-        Ok(self.heads()?.into_iter().chain([control]).collect())
+    fn heads_to_serve(&self) -> std::result::Result<HashMap<String, u64>, Withheld> {
+        let silent = |failed: StoreError| Withheld::Silent(failed.to_string());
+        self.verify().map_err(|failed| match failed {
+            StoreError::SchemaAhead(why) => Withheld::Refused(why),
+            failed => silent(failed),
+        })?;
+        let head = self.control_stamped().map_err(silent)?;
+        let head = head.ok_or_else(|| Withheld::Refused(UNSEEDED.into()))?;
+        let control = (meridian_changes::CONTROL.to_string(), head);
+        let heads = self.heads().map_err(silent)?;
+        Ok(heads.into_iter().chain([control]).collect())
     }
 
     /// Whether the migrate has stamped the record's generation on this

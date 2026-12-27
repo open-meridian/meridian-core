@@ -9,7 +9,7 @@ fn heads(items: &[(&str, u64)]) -> HashMap<String, u64> {
 }
 
 /// Asked, database 1 does not answer; 0 and 2 answer what `held` says.
-fn one_silent(held: [&[(&str, u64)]; 2]) -> impl Fn(u32) -> Result<HashMap<String, u64>, String> {
+fn one_silent(held: [&[(&str, u64)]; 2]) -> impl Fn(u32) -> Result<HashMap<String, u64>, Withheld> {
     let [zero, two] = held.map(heads);
     move |database| match database {
         0 => Ok(zero.clone()),
@@ -62,9 +62,10 @@ fn control_waits_for_database_0_alone() {
 
 #[test]
 fn every_database_silent_is_the_first_ones_failure() {
-    let ask = |database: u32| Err(format!("{database} is silent"));
+    let ask = |database: u32| Err(format!("{database} is silent").into());
     let failed = heads_answering(&named(&[("A", Some(1))]), 2, ask).unwrap_err();
-    assert_eq!(failed, "0 is silent");
+    assert_eq!(failed.why, "0 is silent");
+    assert_eq!(failed.unheard, Some([0, 1].into()));
 }
 
 /// Each of the two silent says whether the other was asked before its own
@@ -83,10 +84,10 @@ fn two_silent_databases_of_three_cost_one_wait() {
         let (_both, waited) = (asked.1)
             .wait_timeout_while(both, waited, |both| *both < 2)
             .unwrap();
-        Err(match waited.timed_out() {
+        Err(Withheld::Silent(match waited.timed_out() {
             true => "asked alone".into(),
             false => format!("{database} asked beside the other"),
-        })
+        }))
     };
     let named = named(&[("B", Some(1)), ("C", Some(2))]);
     let answered = heads_answering(&named, 3, ask).unwrap();
@@ -129,6 +130,7 @@ fn an_item_is_begun_at_the_head_read_with_the_furthest_page_let_go_before() {
         why: "still silent".into(),
     };
     let answered = Answered {
+        unheard: [1].into(),
         heads: heads(&[("A", 4), ("B", 3)]),
         silent: [("D".to_string(), still)].into(),
         control: None,
