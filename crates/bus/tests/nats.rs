@@ -3467,6 +3467,8 @@ fn cluster_as(user: &str) -> String {
 
 #[path = "nats/answered.rs"]
 mod answered;
+#[path = "nats/login_refused.rs"]
+mod login_refused;
 #[path = "nats/named_owner.rs"]
 mod named_owner;
 #[path = "nats/refused_publish.rs"]
