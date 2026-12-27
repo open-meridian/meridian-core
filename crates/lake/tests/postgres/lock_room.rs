@@ -25,6 +25,8 @@ mod runs;
 mod timers;
 #[path = "lock_room/unanswered.rs"]
 mod unanswered;
+#[path = "lock_room/ungated.rs"]
+mod ungated;
 #[path = "lock_room/waits.rs"]
 mod waits;
 #[path = "lock_room/windows.rs"]
@@ -429,6 +431,7 @@ fn a_write_past_the_whole_budget_is_refused_before_it_is_sent() {
         assert_eq!(reason, Some(Overloaded as i32), "{said}");
         assert_eq!(meridian_bus::refusal_retry_after(&said), Some(60));
         assert!(said.contains("max_locks_per_transaction"), "{said}");
+        assert!(said.contains("the ha profile"), "{said}");
     }
     assert!(!head.is_finished(), "refused, and never sent");
     head.join().unwrap();
