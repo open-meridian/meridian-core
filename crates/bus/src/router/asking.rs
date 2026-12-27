@@ -186,9 +186,9 @@ impl Bus {
         self.backend_for(topic).login_refused().await
     }
 
-    /// Send as `sender` from now on (M5 4.1): the component's name where
-    /// its credential is the runtime's shared one (Q2, condition 1), else
-    /// the credential's user, which the bus takes from its URL by itself.
+    /// Send as `sender` from now on (M5 4.1): the component's name, which
+    /// a store's own login is too (M5 section 9); without this call, the
+    /// credential's user, which the bus takes from its URL by itself.
     pub fn send_as(&self, sender: &str) -> Result<(), String> {
         if !routing::is_sender(sender) {
             return Err(format!("{sender:?} cannot stand as a sender segment"));

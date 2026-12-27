@@ -20,7 +20,10 @@
 //! refused on. Where a server has refused its login since its connection
 //! was lost, for one lease duration, every server is asked of it once
 //! more: it gives its Lease up only if one answered and each that answered
-//! refused. With one server, a reload in the very moment of that round can
+//! refused. That is 11 to 15 s from the loss to the release, by its parts:
+//! the lease duration (6 s), up to 1 s to the next look, up to 2 s of
+//! round, the drain's 5 s, which with no connection always runs out, and up
+//! to 1 s to release. With one server, a reload in the very moment of that round can
 //! refuse a right login: the writer then steps down once, nothing wrong.
 //!
 //! **Its gate is `asked.rs`'s, and neither lands without the other.** The
@@ -173,6 +176,7 @@ pub(crate) async fn while_writing<L, D>(
             continue;
         }
         tracing::warn!(component, refused_s = duration.as_secs(), "{said}");
+        // INTERIM(v33): with no connection the drain waits its whole 5 s for the word of a broker that is not there, so a writer refused at its login gives its Lease up that much later; until a drain with no connection waits for its running handlers alone
         let_go_stepping_down(&serving_on, &elector, component).await;
         if stopping() {
             return;

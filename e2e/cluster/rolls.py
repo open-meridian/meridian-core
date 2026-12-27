@@ -1417,7 +1417,7 @@ class Rolls:
             s.note(f"{what}: allowed, in the second upgrade after a rollback across a migration alone: {line}")
         s.check(not faults, f"{what}: no container of the runtime restarted"
                 + (f", but a writer the rolled-back broker refused, each time ended with {STEPPED_DOWN} saying "
-                   f"\"{REFUSED_BY_THE_BROKER}\" after the watch saw it hold its Lease: {len(allowed)} step-down(s) "
+                   f"\"{REFUSED_BY_THE_BROKER}\", or \"{REFUSED_AT_THE_LOGIN}\", after the watch saw it hold its Lease: {len(allowed)} step-down(s) "
                    f"({'; '.join(allowed) or 'none stepped down'})"
                    if across else "") + (f"; not as ruled: {'; '.join(faults)}" if faults else ""))
         revision, succeeded, failed = jobs_as_ruled(roll, there, self.ours, self.full, published,

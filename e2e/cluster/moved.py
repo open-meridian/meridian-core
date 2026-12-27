@@ -26,7 +26,7 @@ from broker_logins import by_its_own_login
 from refusals import AT_THE_LOGIN, LOGIN_REFUSED, REFUSED_AT_THE_LOGIN, TWO_CLIENTS
 from rolls import BUS_REFUSED, REFUSED, REFUSED_BY_THE_BROKER, STANDBY, STEPPED_DOWN, WORDS, brokers_rolled
 
-# INTERIM(v33): across the bus's grammar change a rollback over a leased store's migration is held to that store serving nothing: its published copy ended on the schema, a kept copy stepped down and each step-down judged by itself, no take of its Lease once the broker's last server was rolled back, every kept copy not ready and refused on its present connection, the dashboard's kept copy refused too, shown by a run for the configuration store alone; until the published chart is on the six-token grammar, when the rollback crosses nothing and a kept copy serves again
+# INTERIM(v33): across the bus's grammar change a rollback over a leased store's migration is held to that store serving nothing: its published copy ended on the schema, a kept copy stepped down and each step-down judged by itself, no take of its Lease once the broker's last server was rolled back, every kept copy not ready and refused at its login, or on its present connection for a store the rolled-back broker knows the login of, the dashboard's kept copy refused too, shown by a run for the configuration store alone; until the published chart is on the six-token grammar, when the rollback crosses nothing and a kept copy serves again
 # INTERIM(v33): while rolled back across the bus's grammar change over the configuration store's migration its published copy restarts with exit 1 naming the schema again and again, nobody holds its Lease and the dashboard cannot be used, said to the operator in deploy/chart/README.md and INSTALL.md; whether the crash loop or the refused copies file repeated notices is not checked; until the published chart is on the six-token grammar
 # INTERIM(v33): the dashboard's kept upgraded copy may stay ready while the rolled-back broker refuses it, since the readiness of a component with no seat does not look at its rights at the broker (PR CI 51739735267: ready for about ten minutes); the harness holds it to its words and does not judge its readiness; until the published chart is on the six-token grammar or a component's readiness looks at its rights
 # INTERIM(v33): "at least one kept copy stepped down" assumes a strategy that keeps every upgraded copy of the store, as a surging store's with a standby does; a moved leased store whose strategy keeps fewer is covered by no case or run; until the published chart is on the six-token grammar
@@ -56,7 +56,7 @@ def kept_as_ruled(name, component, copies, leased=True):
     on its connection. Either for the other is a fault.
 
     Each is Running, not ready -- one ready while the broker refuses it is a
-    fault -- and says the refusal on the connection it has now: a copy
+    fault -- and says its store's refusal in `now`: a copy
     silent about it is not held to it. Of a `leased` store's, a copy that
     restarted stepped down: it last ended with STEPPED_DOWN, saying
     that cause before it did, and no copy restarted any other

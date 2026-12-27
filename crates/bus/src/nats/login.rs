@@ -110,6 +110,7 @@ pub(super) async fn round(url: &str, more: Vec<String>) -> LoginAnswer {
 /// What the server at `server` answers `url`'s login, within
 /// [`OTHER_SERVER_WITHIN`]: the whole try, its name looked up and all, which
 /// the library's own time does not hold.
+// INTERIM(v33): a name that leads to several servers is asked at one address, the library ending its try at the first refusal, and an address advertised before the loss may be another broker's by then: either can make a writer step down that a server would take; until each address of a name is asked, and an advertised one only of the same cluster
 async fn asked_of(url: &str, server: &str) -> LoginAnswer {
     let (options, _) = credential_in(url);
     let trying = options
