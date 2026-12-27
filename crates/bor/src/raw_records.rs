@@ -8,8 +8,8 @@ use meridian_pb::v1::RawRecordRef;
 /// sender's own (M5 3.4, step 6), asked once the request is decoded and
 /// before anything is looked up: an unscoped read of the book of no account
 /// is answered by it. Else its refusal, naming its instance's path. One that
-/// names no instance passes, and is nobody's: a sidecar fills none on the
-/// book's requests.
+/// names no instance passes, and is nobody's: a sidecar fills its own, and
+/// one of the release before fills none.
 pub(crate) fn own_raw_record(
     envelope: &Envelope,
     path: &str,

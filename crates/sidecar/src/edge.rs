@@ -38,7 +38,9 @@
 
 use meridian_domain::v1::{
     ExternalAccountsEvent, MissingInstrumentDetectedEvent, RecordHoldingRequest,
-    RecordHoldingsStatementRequest, ResolveIdentifierRequest,
+    RecordHoldingsStatementRequest, RecordLifecycleEventRequest, RecordLocateRequest,
+    ReportChargeRequest, ReportExecutionRequest, ReportGiveUpRequest, ReportPlacementQuoteRequest,
+    ReportPlacementRequest, ReportValueDateRollRequest, ResolveIdentifierRequest,
 };
 use meridian_pb::bounds::{
     ALGORITHM_DECLARATION_DESCRIPTION_LENGTH, AS_REPORTED_CODE_LENGTH, AS_REPORTED_SCHEME_LENGTH,
@@ -71,6 +73,15 @@ const MISSING_INSTRUMENT: &str = "meridian.v1.MissingInstrumentDetectedEvent";
 const STATEMENT: &str = "meridian.v1.RecordHoldingsStatementRequest";
 const HOLDING: &str = "meridian.v1.RecordHoldingRequest";
 const RESOLVE: &str = "meridian.v1.ResolveIdentifierRequest";
+
+/// `$message` as the `$request` it is, its raw record the sender's own.
+macro_rules! own_raw_record {
+    ($message:expr, $instance:expr, $request:ty) => {{
+        let mut request = read::<$request>($message)?;
+        own_instance("raw_record", request.raw_record.as_mut(), $instance)?;
+        Some(request.encode_to_vec())
+    }};
+}
 
 /// The one value a resolve's provenance is for (contract v23, W3.1).
 const STATED_CURRENCY: &str = "stated_currency";
@@ -145,6 +156,35 @@ impl Sidecar {
                 resolve_provenance(&mut request, &instance)?;
                 Some(request.encode_to_vec())
             }
+            // The book's eight: a fact it keeps unplaced is its plugin's by
+            // this instance (M5 3.4, step 6). The key's length is not held.
+            "meridian.v1.ReportPlacementRequest" => {
+                own_raw_record!(&message, &instance, ReportPlacementRequest)
+            }
+            "meridian.v1.ReportPlacementQuoteRequest" => {
+                own_raw_record!(&message, &instance, ReportPlacementQuoteRequest)
+            }
+            "meridian.v1.ReportExecutionRequest" => {
+                own_raw_record!(&message, &instance, ReportExecutionRequest)
+            }
+            "meridian.v1.ReportChargeRequest" => {
+                own_raw_record!(&message, &instance, ReportChargeRequest)
+            }
+            "meridian.v1.ReportValueDateRollRequest" => {
+                own_raw_record!(&message, &instance, ReportValueDateRollRequest)
+            }
+            "meridian.v1.RecordLocateRequest" => {
+                own_raw_record!(&message, &instance, RecordLocateRequest)
+            }
+            "meridian.v1.ReportGiveUpRequest" => {
+                own_raw_record!(&message, &instance, ReportGiveUpRequest)
+            }
+            "meridian.v1.RecordLifecycleEventRequest" => {
+                let mut request = read::<RecordLifecycleEventRequest>(&message)?;
+                let raw = request.event.as_mut().and_then(|e| e.raw_record.as_mut());
+                own_instance("event.raw_record", raw, &instance)?;
+                Some(request.encode_to_vec())
+            }
             _ => None,
         };
         match checked {
@@ -182,12 +222,21 @@ pub(crate) fn as_reported(field: &str, value: Option<&AsReported>) -> Result<(),
     Ok(())
 }
 
-/// A raw record's reference: the sender's own instance, filled when empty.
+/// A raw record's reference: the sender's own instance, filled when empty,
+/// and its key within its length.
 pub(crate) fn own_record(
     field: &str,
-    raw: Option<&mut RawRecordRef>,
+    mut raw: Option<&mut RawRecordRef>,
     instance: &str,
 ) -> Result<(), Status> {
+    own_instance(field, raw.as_deref_mut(), instance)?;
+    raw.map_or(Ok(()), |raw| {
+        length(&format!("{field}.key"), &raw.key, RAW_RECORD_REF_KEY_LENGTH)
+    })
+}
+
+/// A raw record's instance: the sender's own, filled when empty.
+fn own_instance(field: &str, raw: Option<&mut RawRecordRef>, instance: &str) -> Result<(), Status> {
     let Some(raw) = raw else {
         return Ok(());
     };
@@ -199,7 +248,7 @@ pub(crate) fn own_record(
             raw.instance_id
         )));
     }
-    length(&format!("{field}.key"), &raw.key, RAW_RECORD_REF_KEY_LENGTH)
+    Ok(())
 }
 
 /// Each provenance: its value named, its kind one of the four, its texts
@@ -553,6 +602,9 @@ pub fn seen_refused(seen: &[NotCarriedSeen]) -> Option<String> {
     }
     None
 }
+
+#[cfg(test)]
+mod raw_records_tests;
 
 #[cfg(test)]
 mod tests {
