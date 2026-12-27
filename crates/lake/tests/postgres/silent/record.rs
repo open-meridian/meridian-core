@@ -8,7 +8,7 @@ use std::sync::mpsc;
 use super::super::identity;
 use super::super::moves::{item, mover_of, now, opener, record_of};
 use super::super::reads::{moved_away, reader};
-use super::super::split::{seeded, taken_over, wired, Held};
+use super::super::split::{seat_taken, seeded, taken_over, wired, Held};
 use super::*;
 use meridian_changes::seat::{Retake, Taken, CONTROL_SILENT};
 use meridian_changes::timeline::NOT_GOOD_HERE;
@@ -320,8 +320,9 @@ struct Away {
     /// The record takes no session while set.
     unread: Arc<AtomicBool>,
     stores: Vec<Arc<PostgresStore>>,
-    /// Its databases linked.
-    _member: Spread,
+    /// Its databases linked, and its writes' router.
+    member: Spread,
+    held: Held,
     dataset: String,
     subject: String,
 }
@@ -331,6 +332,22 @@ impl Away {
     /// database 0 where `began`, and database 0's store taken over. Its seat
     /// is taken again as `component`'s.
     fn of(component: &'static str, began: bool, placed: u32) -> Away {
+        let away = Away::recorded(component, began, |dataset| {
+            record_of(component, dataset, 2, (1, placed))
+        });
+        let (store, held) = (&away.stores[0], Some(&away.held));
+        taken_over(store, &away.record, (1, 2), "lake-1", held);
+        store.follow_timeline().unwrap();
+        away
+    }
+
+    /// The same with the record `recorded` makes for the dataset, and
+    /// nothing taken over.
+    fn recorded(
+        component: &'static str,
+        began: bool,
+        recorded: impl FnOnce(&str) -> Scratch,
+    ) -> Away {
         let lake = Lake::new();
         let groups = Groups::new(1, 2).unwrap();
         let dataset = (0..)
@@ -349,7 +366,7 @@ impl Away {
                     .unwrap();
             }
         }
-        let record = record_of(component, &dataset, 2, (1, placed));
+        let record = recorded(&dataset);
         let unread = Arc::<AtomicBool>::default();
         let (silent, answers) = (Arc::clone(&unread), opener(&record));
         let open: Arc<OpenRecord> = Arc::new(move || match silent.load(Ordering::SeqCst) {
@@ -374,15 +391,14 @@ impl Away {
                 Arc::new(store)
             })
             .collect();
-        let _member = Spread::new(stores.clone(), groups);
-        taken_over(&stores[0], &record, (1, 2), "lake-1", Some(&held));
-        stores[0].follow_timeline().unwrap();
+        let member = Spread::new(stores.clone(), groups);
         Away {
             lake,
             record,
             unread,
             stores,
-            _member,
+            member,
+            held,
             dataset,
             subject,
         }
@@ -505,4 +521,37 @@ fn a_head_a_failover_brought_back_at_the_token_is_never_written_away_from_a_sile
     );
     drop(silence);
     assert_eq!(away.rows(), [1, 3]);
+}
+
+/// An open range the record holds no row of is raised here unasked, so this
+/// store alone would write it. The member's router refuses its write, to be
+/// sent again, while the home does not say how far on it holds the range,
+/// and sends it home once it does. Database 0 is raised at all for another
+/// dataset of the group's, which the record places there.
+#[test]
+fn a_range_the_record_holds_no_row_of_is_never_written_away_from_a_silent_home() {
+    let component = "away-no-row";
+    let away = Away::recorded(component, true, |_| {
+        let another = unique("coinbase-1:placed-away");
+        record_of(component, &another, 2, (1, 0))
+    });
+    let by = seat_taken(&away.record, (1, 2), "lake-1", Some(&away.held));
+    away.member.take_over(&by).unwrap();
+    let mut asked = postgres::Client::connect(&away.record, postgres::NoTls).unwrap();
+    let recorded = assignment::now(&mut asked, &item(&away.dataset)).unwrap();
+    assert_eq!(recorded, None, "the record holds no row of it");
+    let silence = away.lake.silent(1);
+    let refused = write(&away.member, &away.dataset, &away.subject, 4);
+    drop(silence);
+    assert_eq!(away.rows(), [1, 3], "{refused:?}");
+    let refused = refused.expect_err("its home may hold it further on");
+    let words = refused.to_string();
+    assert!(
+        matches!(refused, StoreError::Unavailable(_))
+            && words.contains("is written is not known")
+            && words.contains("lake database 1"),
+        "{words}"
+    );
+    write(&away.member, &away.dataset, &away.subject, 4).expect("the home answers");
+    assert_eq!(away.rows(), [1, 4], "written at its home alone");
 }
