@@ -16,6 +16,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use meridian_bus::read_after::Head;
 use meridian_domain::v1::{
     AccountAttributes, AccountFigures, BookPosition, Break, BreakState, MarginAgreementRef,
     Watermark,
@@ -583,15 +584,16 @@ impl Scope {
     }
 }
 
-/// A watermark as the book reads one: a sequence per partition.
-pub type Mark = BTreeMap<String, u64>;
+/// A watermark as the book reads one: each partition's sequence, under its
+/// owner's token where one is said with it (M2 section 5, rule 1).
+pub type Mark = BTreeMap<String, Head>;
 
 pub fn mark_of(watermark: Option<&Watermark>) -> Option<Mark> {
     watermark.map(|watermark| {
         watermark
             .partitions
             .iter()
-            .map(|held| (held.partition.clone(), held.sequence))
+            .map(|held| (held.partition.clone(), held.into()))
             .collect()
     })
 }
@@ -621,14 +623,12 @@ pub fn watermark_of(mark: &Mark) -> Watermark {
     Watermark {
         partitions: mark
             .iter()
-            .map(
-                |(partition, sequence)| meridian_domain::v1::PartitionSequence {
-                    partition: partition.clone(),
-                    sequence: *sequence,
-                    epoch: 0,
-                    generation: 0,
-                },
-            )
+            .map(|(partition, head)| meridian_domain::v1::PartitionSequence {
+                partition: partition.clone(),
+                sequence: head.sequence,
+                epoch: head.epoch,
+                generation: head.generation,
+            })
             .collect(),
     }
 }
@@ -1158,7 +1158,7 @@ pub trait Store: Send + Sync {
             .first()
             .map(|entry| entry.partition.clone())
             .unwrap_or_else(|| FIRST_PARTITION.to_string());
-        let at = at.get(&partition).copied().unwrap_or(0);
+        let at = at.get(&partition).map_or(0, |at| at.sequence);
         crate::book::Book::as_of(account_id, &partition, &entries, Some(at), until)
     }
 
@@ -1192,7 +1192,7 @@ pub trait Store: Send + Sync {
     /// several, so an act on an item in one database never waits for
     /// another that is silent (M2 6.2; PR 257, run 51484592394).
     fn control_head(&self) -> Result<Option<u64>> {
-        Ok(self.heads()?.get(CONTROL_PARTITION).copied())
+        Ok(self.heads()?.get(CONTROL_PARTITION).map(|at| at.sequence))
     }
 
     /// Accounts holding a position, tombstones aside, under an instrument.

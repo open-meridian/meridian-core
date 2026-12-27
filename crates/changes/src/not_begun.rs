@@ -15,6 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use meridian_bus::read_after::Head;
 use meridian_clock::Deadline;
 
 use crate::answering::until;
@@ -69,15 +70,16 @@ impl From<&str> for NoneServes {
 /// What the databases that answered hold, and what the rest are named for.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Answered {
-    /// Each item's head, the furthest where a move left one in two.
-    pub heads: HashMap<String, u64>,
+    /// Each item's head under the token its store says, the later where a
+    /// move left one in two ([`Head::later`]).
+    pub heads: HashMap<String, Head>,
     /// Each item the record names in a database that did not answer: none
     /// has a head above, though a move left one in a database that did.
     pub silent: BTreeMap<String, Silent>,
     /// `control`'s head in database 0, where it says one: what it is begun
     /// from ([`NotBegun::begin`]). It is in `heads` only where the store says
     /// so ([`Self::with_control`]).
-    pub control: Option<u64>,
+    pub control: Option<Head>,
     /// The databases that did not answer: one that did, and refused
     /// ([`Withheld::Refused`]), is not among them.
     pub unheard: BTreeSet<u32>,
@@ -107,12 +109,16 @@ impl Answered {
 ///
 /// `ask` answers only for a database connected, verified and seeded: its
 /// caller's to hold.
-pub fn heads_answering(
+pub fn heads_answering<H: Into<Head>>(
     named: &BTreeMap<String, Option<u32>>,
     databases: u32,
-    ask: impl Fn(u32) -> Asked + Sync,
+    ask: impl Fn(u32) -> Result<HashMap<String, H>, Withheld> + Sync,
 ) -> Result<Answered, NoneServes> {
-    let mut heads: HashMap<String, u64> = HashMap::new();
+    let ask = |database| -> Asked {
+        let heads = ask(database)?.into_iter();
+        Ok(heads.map(|(item, head)| (item, head.into())).collect())
+    };
+    let mut heads: HashMap<String, Head> = HashMap::new();
     let mut control = None;
     let mut quiet: Vec<Silent> = Vec::new();
     let mut unheard = BTreeSet::new();
@@ -123,7 +129,7 @@ pub fn heads_answering(
                 control = control.or(its);
                 for (item, head) in held {
                     let at = heads.entry(item).or_insert(head);
-                    *at = (*at).max(head);
+                    *at = at.later(head);
                 }
             }
             Err(withheld) => {
@@ -168,7 +174,7 @@ pub fn heads_answering(
 }
 
 /// What one database said of its heads, or why it did not.
-type Asked = Result<HashMap<String, u64>, Withheld>;
+type Asked = Result<HashMap<String, Head>, Withheld>;
 
 /// Each database's answer, in their order. One no thread could be had to ask
 /// is one that did not answer, and so is one not heard in the time a listing
@@ -208,7 +214,7 @@ struct Waiting {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Begun {
     pub item: String,
-    pub head: u64,
+    pub head: Head,
     pub heard: Option<u64>,
 }
 
@@ -303,7 +309,7 @@ impl NotBegun {
                 crate::CONTROL => answered.control,
                 _ => answered.heads.get(item).copied(),
             };
-            if let Some(head) = head.or(waiting.heard.map(|_| 0)) {
+            if let Some(head) = head.or(waiting.heard.map(|_| 0.into())) {
                 position(Begun {
                     item: item.to_string(),
                     head,

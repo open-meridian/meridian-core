@@ -162,6 +162,16 @@ pub(super) fn sharing() -> bool {
     })
 }
 
+/// Whether this thread's read answers for `partition` at the database it
+/// asks: one held to no share answers for them all.
+pub(super) fn answers_for(partition: &String) -> bool {
+    WRITTEN_HERE.with(|written| {
+        let written = written.borrow();
+        let share = written.as_ref().map(|answering| &answering.share);
+        share.is_none_or(|share| share.partitions.contains(partition))
+    })
+}
+
 /// Whether a snapshot this thread's share was answered from was crossed.
 fn crossed_here() -> bool {
     WRITTEN_HERE.with(|written| {

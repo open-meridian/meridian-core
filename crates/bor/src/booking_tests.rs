@@ -1845,13 +1845,13 @@ async fn a_read_of_one_account_is_answered_at_its_own_partitions_head() {
         .unwrap(),
     );
     let heads = w.store.heads().unwrap();
-    assert!(heads["P0"] > heads["P1"], "P0 is ahead: {heads:?}");
+    assert!(!heads["P1"].reached(&heads["P0"]), "P0 is ahead: {heads:?}");
     assert_eq!(
         mine.partitions
             .iter()
             .map(|held| (held.partition.as_str(), held.sequence))
             .collect::<Vec<_>>(),
-        [("P1", heads["P1"])],
+        [("P1", heads["P1"].sequence)],
         "its own partition's head alone"
     );
     let every = read(
@@ -1951,7 +1951,7 @@ async fn a_restore_across_databases_completes_what_survives_and_reverses_what_lo
     )
     .await
     .unwrap();
-    let before_child = w.store.heads().unwrap()[&away];
+    let before_child = w.store.heads().unwrap()[&away].sequence;
     let first = book(&w, &order.order_id, &executions, allocations(), false)
         .await
         .unwrap();
@@ -1975,7 +1975,7 @@ async fn a_restore_across_databases_completes_what_survives_and_reverses_what_lo
     )
     .await
     .unwrap();
-    let before_booking = w.store.heads().unwrap()[&home];
+    let before_booking = w.store.heads().unwrap()[&home].sequence;
     let second = book(&w, &order.order_id, &executions, allocations(), false)
         .await
         .unwrap();

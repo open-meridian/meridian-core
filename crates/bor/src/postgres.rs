@@ -54,58 +54,15 @@ mod placing;
 pub(crate) use placing::ACCOUNTS_LET_GO;
 mod seed;
 mod shares;
+mod stamped;
 pub(crate) mod whole;
 pub use conservation::{conservation_is_on, conservation_once};
 pub(crate) use heads::{not_changed, past_the_count, raised_again};
 pub use seed::SeedHeld;
 pub(crate) use shares::{answering_for, answering_naming, Answered, Routed, Share};
 use shares::{sharing, text_array, written_here};
-
-thread_local! {
-    /// Whether a read on this thread is to say the heads of its own snapshot
-    /// (contract v30, stage C2; the resilience spec's section 5): a record
-    /// read on a read replica, stamped from the snapshot it answered from.
-    static STAMPING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// The heads its snapshots read, the lowest of each where it took more
-    /// than one.
-    static SNAPSHOT_HEADS: std::cell::RefCell<Option<Mark>> = const { std::cell::RefCell::new(None) };
-}
-
-/// The next reads on this thread each answer from one repeatable-read
-/// snapshot and say its partitions' head rows ([`snapshot_heads`]): a read
-/// replica's record read (contract v30, stage C2; the resilience spec's
-/// section 5). Its watermark is then exact, with no write position mapped:
-/// the head rows replicate with the entries, as the lake's do.
-pub fn stamp_from_snapshot() {
-    STAMPING.with(|stamping| stamping.set(true));
-    SNAPSHOT_HEADS.with(|heads| heads.borrow_mut().take());
-}
-
-/// The heads the reads since [`stamp_from_snapshot`] answered from, each the
-/// lowest any of them read; none where none read any. Stops the stamping.
-pub fn snapshot_heads() -> Option<Mark> {
-    STAMPING.with(|stamping| stamping.set(false));
-    SNAPSHOT_HEADS.with(|heads| heads.borrow_mut().take())
-}
-
-fn stamping() -> bool {
-    STAMPING.with(std::cell::Cell::get)
-}
-
-/// In a read's repeatable-read transaction: every partition's head row from
-/// the same snapshot the read answers from, kept for [`snapshot_heads`].
-fn note_snapshot(tx: &mut Transaction<'_>) -> Result<()> {
-    let heads = heads_of(tx)?;
-    SNAPSHOT_HEADS.with(|noted| {
-        let mut noted = noted.borrow_mut();
-        let noted = noted.get_or_insert_with(Mark::new);
-        for (partition, head) in heads {
-            let at = noted.entry(partition).or_insert(head);
-            *at = (*at).min(head);
-        }
-    });
-    Ok(())
-}
+use stamped::{heads_among, heads_of, stamping};
+pub use stamped::{snapshot_heads, stamp_from_snapshot};
 
 /// Names the schema lock: distinct from every other store's.
 const SCHEMA_LOCK: i64 = 0x626f_6f6b_0000_0001_u64 as i64;
@@ -721,7 +678,7 @@ impl PostgresStore {
         transaction::read(&mut conn, unavailable, |tx| {
             // Its heads from this snapshot, where its thread asked (stage C2).
             if stamping() {
-                note_snapshot(tx)?;
+                self.note_snapshot(tx)?;
             }
             let answer = read(tx)?;
             // And whether what it answers for was written here, from the
@@ -1256,7 +1213,7 @@ fn book_as_of_in(
         .map_err(unavailable)?
         .map(|row| row.get(0))
         .unwrap_or_else(|| FIRST_PARTITION.to_string());
-    let at = at.get(&partition).copied().unwrap_or(0);
+    let at = at.get(&partition).map_or(0, |at| at.sequence);
     let (book, entries) = match snapshot_of(client, account_id, Some(at), until)? {
         Some(kept) => {
             let tail = journal_after(client, account_id, &kept, &partition)?;
@@ -1269,28 +1226,6 @@ fn book_as_of_in(
         }
     };
     Ok((book, (entries, at)))
-}
-
-fn heads_of(client: &mut impl GenericClient) -> Result<Mark> {
-    Ok(client
-        .query("SELECT partition, sequence FROM book_partition_head", &[])
-        .map_err(unavailable)?
-        .into_iter()
-        .map(|row| (row.get::<_, String>(0), row.get::<_, i64>(1).max(0) as u64))
-        .collect())
-}
-
-/// [`heads_of`], of `partitions` alone.
-fn heads_among(client: &mut impl GenericClient, partitions: &[String]) -> Result<Mark> {
-    Ok(client
-        .query(
-            "SELECT partition, sequence FROM book_partition_head WHERE partition = ANY($1)",
-            &[&partitions],
-        )
-        .map_err(unavailable)?
-        .into_iter()
-        .map(|row| (row.get::<_, String>(0), row.get::<_, i64>(1).max(0) as u64))
-        .collect())
 }
 
 /// A 32-bit hash of a partition's name, stable across releases (FNV-1a).
@@ -2022,7 +1957,7 @@ fn scope_param(scope: &Scope) -> Option<Vec<String>> {
 fn mark_params(mark: &Mark) -> (Vec<String>, Vec<i64>) {
     (
         mark.keys().cloned().collect(),
-        mark.values().map(|sequence| *sequence as i64).collect(),
+        mark.values().map(|at| at.sequence as i64).collect(),
     )
 }
 
