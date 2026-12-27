@@ -189,6 +189,7 @@ impl Followed {
 
     /// `partition` applied to `sequence`, under the token it was said to
     /// stand under.
+    // INTERIM(v32): a reader that applies changes of a higher epoch while its partition's rows cannot be read keeps the token its row last said, and its replies' marks say that token over sequences it never wrote; a session that takes such a mark is answered by another reader that stands under the higher token at a lower sequence, without the session's own write; likewise at a let-go row whose sequence the reader reached again after a read-back; until this reader's next look reads the rows; by reading, no test; ended by a mark that says a token only where the change it ends at was written under it
     pub(super) fn set(&self, partition: &str, sequence: u64) {
         let mut at = self.at.lock().expect("followed poisoned");
         at.entry(partition.to_string()).or_default().sequence = sequence;
