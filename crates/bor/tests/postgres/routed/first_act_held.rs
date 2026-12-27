@@ -295,6 +295,30 @@ async fn a_first_act_is_written_where_its_partition_moved_home_its_member_not_to
     assert_eq!(answers, [Ok(1), Ok(1), Ok(1)], "each written there once");
 }
 
+/// The record silent as this member reads its owners again, for a partition
+/// of its group's in a database it did not know: refused as each silence of
+/// the record is, with a retry-after (M2 6.1), and no row made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_first_act_whose_owners_are_not_read_is_told_when_to_ask_again() {
+    let (h, partition, first, _) = moved_home("ACC-S11-UNREAD").await;
+    blocking(move || {
+        h.one.1.database(0).names_through_record(Arc::new(|| {
+            Err(meridian_changes::generation::Unread::Failed(
+                meridian_changes::seat::CONTROL_SILENT.into(),
+            ))
+        }));
+        let writer = writer_of(&h.one, &first);
+        let now = token_of(&h, &partition);
+        let refused = act_routed(&writer, 1, (&partition, &first), now).unwrap_err();
+        assert!(
+            refused.contains("writer groups cannot be read"),
+            "{refused}"
+        );
+        hold_ended(&refused);
+        assert_eq!(rows_of(&h, &first), [None, None], "no row in the book");
+    });
+}
+
 /// Acts of the book's own at a partition let go and not switched: held for
 /// the switch. Switched to another group, the account is still not placed and
 /// they are to be asked again, never "not the owner", which the book's own

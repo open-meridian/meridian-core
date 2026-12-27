@@ -204,7 +204,12 @@ impl Spread {
             match self.asked_at(partition).looked_at(partition, false) {
                 // In another of its group's databases than this member knew.
                 Err(StoreError::NotOwned { group, .. }) if group == self.groups.mine() => {
-                    PostgresStore::read_owners_from(&self.stores)?;
+                    PostgresStore::read_owners_from(&self.stores).map_err(
+                        |unread| match unread {
+                            StoreError::Unavailable(words) => StoreError::RecordUnread(words),
+                            unread => unread,
+                        },
+                    )?;
                 }
                 looked => looked?,
             }
