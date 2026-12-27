@@ -444,7 +444,13 @@ async fn a_writer_that_answers_no_read_is_asked_once_a_tick_for_a_partition() {
         assert_eq!(read.len(), asks, "one read a partition a tick: {asked:?}");
     }
 
-    // Read whole once the writer answers.
+    // Read whole once the writer answers, from between two reads: one begun
+    // before then takes its 5 s first.
+    until("the read under way timed out", || {
+        let hung = record.shape.lock().unwrap().hung.last().copied();
+        hung.is_none_or(|began| began.elapsed() > Duration::from_millis(5_050))
+    })
+    .await;
     record.shape(|shape| shape.hang.clear());
     for partition in ["P1", "P2"] {
         until("read to its head", || {
@@ -513,4 +519,89 @@ fn a_refused_page_brings_no_read_of_another_partition() {
         assert_eq!(warned.count("could not be read"), 1);
         assert!(said().lag_ms() > 0, "behind while it is refused");
     });
+}
+
+/// [`until`], within `seconds`: past reads that time out.
+async fn within(seconds: u64, what: &str, held: impl Fn() -> bool) {
+    let began = Instant::now();
+    while !held() {
+        let waited = began.elapsed() < Duration::from_secs(seconds);
+        assert!(waited, "{what}: not within {seconds} s");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Sixteen partitions with nothing applied since the start, a page of each,
+/// and a writer that answers no read: the first page's read holds the tail
+/// 5 s, never each partition's in turn, 80 s in all. The last page heard, of
+/// a partition that follows on, is soon handled.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_writer_that_answers_no_read_holds_the_tail_for_one_partitions() {
+    let names: Vec<String> = (1..=16).map(|each| format!("P{each}")).collect();
+    let beside: Vec<(&str, Head)> = names.iter().map(|p| (p.as_str(), at(1, 2, 90))).collect();
+    let every: Vec<(&str, u64)> = (beside.iter().map(|(p, _)| (*p, 90)))
+        .chain([("P0", 90)])
+        .collect();
+    let record = Record::of(&every);
+    let reader = Reader::beside(&record, Some((1, 2)), at(1, 2, 90), &beside, |_| {}).await;
+    let heard = |partition: &str, sequence: u64| {
+        record.head(partition, sequence);
+        let page = [record.change(partition, sequence)];
+        meridian_changes::publish(&reader.bus, "book", sequence - 1, &page);
+    };
+    heard("P0", 91);
+    reader.stands_at(at(1, 2, 91)).await;
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+
+    record.shape(|shape| shape.hang = names.iter().cloned().collect());
+    for partition in &names {
+        heard(partition, 91);
+    }
+    heard("P0", 92);
+    within(60, "the tail let go", || reader.stands() == at(1, 2, 92)).await;
+
+    // Read whole once the writer answers.
+    record.shape(|shape| shape.hang.clear());
+    for partition in &names {
+        within(20, "read to its head", || {
+            reader.stands_in(partition) == at(1, 2, 91)
+        })
+        .await;
+    }
+}
+
+/// After a read that timed out, one read the writer answers is enough for a
+/// page missed to be read as it is heard again, though another partition's
+/// reads still go unanswered: left to the ticks, each would wait for one.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_answer_of_the_writer_has_pages_missed_read_as_they_are_heard() {
+    let record = Record::of(&[("P0", 90), ("P1", 90), ("P2", 90)]);
+    let beside = [("P1", at(1, 2, 90)), ("P2", at(1, 2, 90))];
+    let reader = Reader::beside(&record, Some((1, 2)), at(1, 2, 90), &beside, |_| {}).await;
+    let heard = |partition: &str, sequence: u64| {
+        record.head(partition, sequence);
+        let page = [record.change(partition, sequence)];
+        meridian_changes::publish(&reader.bus, "book", sequence - 1, &page);
+    };
+    heard("P0", 91);
+    reader.stands_at(at(1, 2, 91)).await;
+    record.shape(|shape| shape.hang = ["P1", "P2"].map(String::from).into());
+    heard("P1", 91);
+    heard("P2", 91);
+    within(20, "both asked for", || {
+        ["P1", "P2"]
+            .iter()
+            .all(|p| reader.read().iter().any(|(of, _)| of == p))
+    })
+    .await;
+
+    record.shape(|shape| shape.hang.retain(|p| p != "P1"));
+    within(20, "P1 read", || reader.stands_in("P1") == at(1, 2, 91)).await;
+    let began = Instant::now();
+    for missed in [93, 95, 97, 99, 101] {
+        heard("P0", missed);
+        within(20, "P0 read", || reader.stands() == at(1, 2, missed)).await;
+    }
+    let took = began.elapsed();
+    assert!(took < Duration::from_secs(12), "a tick a page: {took:?}");
 }

@@ -51,7 +51,9 @@ mod standing;
 
 pub use followed::{starts_as_reader, Followed};
 pub use lineage::DROPPED;
-use lineage::{applied_of, holds, Applied, Lineage, Looked, Tail, DIVERGED, LINEAGE, REFUSED};
+use lineage::{
+    applied_of, holds, timed_out, Applied, Lineage, Looked, Tail, DIVERGED, LINEAGE, REFUSED,
+};
 use standing::StandingBy;
 
 /// The exit a member steps down with: its pod's restart brings it back as
@@ -2389,6 +2391,8 @@ async fn follow(
     // The tail's generation as last reconciled -- under another, pages went
     // with the old tail -- and whether that was with a part of the rows.
     let (mut reconciled_under, mut in_part) = (tail.generation, false);
+    // The last read a page brought timed out, and none was answered since.
+    let mut unread = false;
     // Whether the writer has answered yet: a reader reconciles with the
     // primary the first time it does, and again after each time it did not.
     let mut answered = false;
@@ -2526,17 +2530,17 @@ async fn follow(
                            }
                            Some(held) => {
                                // A page missed, or one the record may not hold: read from the writer.
-                               // With nothing applied yet, one read a partition: while
-                               // its gap is open the tick's, or a writer that answers
-                               // no read holds the tail a read's wait a page.
+                               // The tick's, once one timed out; and with nothing applied
+                               // yet, while its gap is open: a writer that answers no read
+                               // never holds the tail its wait a partition, or a page.
                                let first = unheld && !applied.contains_key(&partition);
                                let read = gaps.get(&partition).is_some_and(|gap| gap.open(Some(held)));
                                Gap::found(&mut gaps, &partition, Some(held), page.head);
-                               if first && read {
+                               if unread || (first && read) {
                                    continue;
                                }
                                let since = behind_since(&gaps, &at, [unanswered_since, unchecked_since]);
-                               minding(
+                               unread = !minding(
                                    since,
                                    bound,
                                    read_gap(
@@ -2723,7 +2727,7 @@ async fn follow(
                                            break;
                                        }
                                        let since = behind_since(&gaps, &at, [unchecked_since]);
-                                       minding(
+                                       let answered = minding(
                                            since,
                                            bound,
                                            read_again(
@@ -2745,6 +2749,7 @@ async fn follow(
                                            ),
                                        )
                                        .await;
+                                       unread &= !answered;
                                        if let Some(gap) = gaps.get_mut(&partition) {
                                            gap.tried = Some(Instant::now());
                                        }
@@ -2964,7 +2969,7 @@ async fn read_again(
     held: Option<u64>,
     to: u64,
     behind: &mut Behind<'_>,
-) {
+) -> bool {
     if let Some(held) = held {
         return read_gap(bus, domain, following, partition, held, to, behind).await;
     }
@@ -2978,7 +2983,7 @@ async fn read_again(
                 &failed,
                 "a partition first heard whose page was refused could not be held from the record's head",
             );
-            return;
+            return !timed_out(&failed);
         }
     };
     if let Some(following) = following {
@@ -2989,13 +2994,15 @@ async fn read_again(
     behind.applied.remove(partition);
     behind.gaps.remove(partition);
     behind.at.insert(partition.to_string(), head);
+    true
 }
 
 /// A gap of `partition` read from the writer, from `held` where it stands
 /// to its end, `heard` the head of the latest page heard past it: read
 /// and let go; handed to the read-back where the record no longer reaches
 /// what was applied, or the page heard; held again from `heard` past the
-/// writer's retention; or left open, to be read again.
+/// writer's retention; or left open, to be read again. Says whether the
+/// writer answered, a refusal too.
 async fn read_gap(
     bus: &Bus,
     domain: &'static str,
@@ -3004,7 +3011,7 @@ async fn read_gap(
     held: u64,
     heard: u64,
     behind: &mut Behind<'_>,
-) {
+) -> bool {
     let last = behind.applied.get(partition).cloned();
     let (reached, read) = catch_up(
         bus,
@@ -3021,6 +3028,7 @@ async fn read_gap(
         behind.applied.insert(partition.to_string(), last);
         behind.at.insert(partition.to_string(), reached.head);
     }
+    let answered = !read.as_ref().is_err_and(|failed| timed_out(failed));
     match read {
         // Held at the record's head, never at the page heard past it: where
         // the record's head is below that page, the record lost it -- a
@@ -3094,6 +3102,7 @@ async fn read_gap(
     if let (Some(following), Some(head)) = (following, behind.at.get(partition)) {
         following.followed.set(partition, *head);
     }
+    answered
 }
 
 /// A reader reconciled with its store's primary, as its writer answers it

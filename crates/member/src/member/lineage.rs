@@ -191,6 +191,12 @@ pub(super) const LINEAGE: &str = "the record no longer holds the change this mem
 /// change corrupt, said as such ([`Gap::failed`]; review-c5m2 5).
 pub(super) const REFUSED: &str = "a change did not verify";
 
+/// Whether a read `failed` for want of the writer's answer in time, in the
+/// words of `BusError::Timeout`: a handler's own refusal is an answer.
+pub(super) fn timed_out(failed: &str) -> bool {
+    failed.starts_with("call to `") && failed.contains("` timed out after ")
+}
+
 /// Changes followers of this process dropped, held past what the record
 /// holds after a database failover or restore lost them (contract v30,
 /// stage C): what `status` says of the lost committed tail.
