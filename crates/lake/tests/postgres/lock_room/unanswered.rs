@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use super::*;
 
 /// The way to `lake`'s database, by an address that loses the answer of the
-/// first commit `lost` says yes to, with its connection.
+/// first commit `lost` says yes to, with its connection. It listens until the
+/// test's process ends, so `lost` holds no lake itself: held there, its
+/// database would never be dropped.
 fn losing(lake: &Lake, lost: impl Fn() -> bool + Send + Sync + 'static) -> String {
     let (before, rest) = lake.url.split_once('@').unwrap();
     let (server, after) = rest.split_once('/').unwrap();
@@ -64,8 +66,11 @@ struct Beside {
 impl Beside {
     fn new() -> Self {
         let lake = Arc::new(Lake::of(2));
-        let (its, was_lost) = (Arc::clone(&lake), AtomicBool::new(false));
+        let (its, was_lost) = (Arc::downgrade(&lake), AtomicBool::new(false));
         let url = losing(&lake, move || {
+            let Some(its) = its.upgrade() else {
+                return false;
+            };
             if its.recorded() < 2 || was_lost.swap(true, SeqCst) {
                 return false;
             }
@@ -127,8 +132,11 @@ fn a_write_that_may_have_committed_is_not_said_held_where_its_retry_finds_no_roo
 #[test]
 fn a_write_that_may_have_committed_is_said_so_in_its_refusals_own_words() {
     let lake = Arc::new(Lake::of(1));
-    let (its, was_lost) = (Arc::clone(&lake), AtomicBool::new(false));
+    let (its, was_lost) = (Arc::downgrade(&lake), AtomicBool::new(false));
     let url = losing(&lake, move || {
+        let Some(its) = its.upgrade() else {
+            return false;
+        };
         if its.recorded() < 2 || was_lost.swap(true, SeqCst) {
             return false;
         }
