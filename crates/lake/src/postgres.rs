@@ -5220,7 +5220,7 @@ impl Store for PostgresStore {
                     if group != self.groups.mine() {
                         // A lineage's range a move copied here, read where it
                         // stays: its copies go by the same retention, with it.
-                        if !self.serves(&partition, held.get(2)) {
+                        if !self.serves(&partition, held.get(2), None) {
                             ours.push(partition);
                         }
                         continue;
@@ -6899,10 +6899,13 @@ impl PostgresStore {
 
     /// Whether `partition`'s group's home database, not this one, holds it
     /// at or past this one's head, named that group: moved home, or never
-    /// here. Once so, always so -- only a move home settles it.
+    /// here. Once so, always so -- only a move home settles it. `here` is this
+    /// database's head of it where the caller's own look read it (0 with no
+    /// row): a read holding a session asks this database for no second one,
+    /// which a pool with none left kept it waiting for, then refused.
     ///
     /// INTERIM(v32): chosen by this member's own counts and kept in `away_settled` for its life, though the ownership record is wired, so a member of other counts reckons a moved range read where it is not and its answer is refused (`Answered::where_named`); gone when `serves` takes the database from the record's row, rows part 6 (DL 2026-12-23, "A member whose counts differ")
-    fn headed_home(&self, partition: &str, group: u32) -> bool {
+    fn headed_home(&self, partition: &str, group: u32, here: Option<u64>) -> bool {
         let Some(home) = self.home_of(group) else {
             return true;
         };
@@ -6917,9 +6920,9 @@ impl PostgresStore {
         {
             return true;
         }
-        let here = match self.range_tip(partition) {
-            Ok(tip) => tip.map_or(0, |tip| tip.head),
-            Err(_) => return true,
+        let own = || Ok(self.range_tip(partition)?.map_or(0, |tip| tip.head));
+        let Ok(here) = here.map_or_else(own, Result::<u64>::Ok) else {
+            return true;
         };
         let count = self.groups.count();
         let dataset = crate::range::dataset_of(partition);
@@ -7119,7 +7122,8 @@ impl PostgresStore {
             .map(|row| self.standing_from(row))
             .collect();
         for row in &mut rows {
-            row.served = self.serves(&row.partition, row.group.map(|group| group as i32));
+            let named = row.group.map(|group| group as i32);
+            row.served = self.serves(&row.partition, named, Some(row.head));
         }
         // One with no row here is its group's by its dataset, as before.
         let answered: BTreeMap<&str, bool> = rows
@@ -7132,7 +7136,7 @@ impl PostgresStore {
                 answered
                     .get(partition.as_str())
                     .copied()
-                    .unwrap_or_else(|| self.serves(partition, None))
+                    .unwrap_or_else(|| self.serves(partition, None, Some(0)))
             })
             .cloned()
             .collect();
@@ -7152,14 +7156,15 @@ impl PostgresStore {
             })
     }
 
-    /// Whether a read here answers `partition`, its row naming `named`:
-    /// where its group writes this database.
-    fn serves(&self, partition: &str, named: Option<i32>) -> bool {
+    /// Whether a read here answers `partition`, its row naming `named` and
+    /// standing at `here` where the caller's look read it: where its group
+    /// writes this database.
+    fn serves(&self, partition: &str, named: Option<i32>, here: Option<u64>) -> bool {
         let group = self.group_named(partition, named);
         meridian_changes::databases::of_group(group, self.databases) == self.database
             // Held here, its group's home not at or past it yet: its head
             // is here (step 3d; ruled 2026-11-14).
-            || !self.headed_home(partition, group)
+            || !self.headed_home(partition, group, here)
     }
 
     /// Whether a read here answers each partition, of every dataset (step
@@ -7188,7 +7193,8 @@ impl PostgresStore {
             .map(|row| self.standing_from(row))
             .collect();
         for row in &mut rows {
-            row.served = self.serves(&row.partition, row.group.map(|group| group as i32));
+            let named = row.group.map(|group| group as i32);
+            row.served = self.serves(&row.partition, named, Some(row.head));
         }
         let served: BTreeMap<String, bool> = rows
             .iter()
@@ -7204,7 +7210,7 @@ impl PostgresStore {
             served
                 .get(partition)
                 .copied()
-                .unwrap_or_else(|| self.serves(partition, None))
+                .unwrap_or_else(|| self.serves(partition, None, Some(0)))
         }))
     }
 

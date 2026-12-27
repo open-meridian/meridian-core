@@ -211,8 +211,8 @@ impl Reading {
     }
 }
 
-/// What `ask` answers, asked again while it is told to: a database just
-/// back is still let go by the sessions that waited for it.
+/// What `ask` answers, asked again while it is told to: the reader's own
+/// loader reads beside it, and what either could not read says so.
 fn asked_again<R>(ask: impl Fn() -> Result<R, String>) -> R {
     let until = Instant::now() + Duration::from_secs(10);
     loop {
@@ -231,6 +231,34 @@ fn asked_again<R>(ask: impl Fn() -> Result<R, String>) -> R {
 /// the configuration and no event says it again.
 #[test]
 fn a_reader_started_beside_a_silent_first_database_refuses_until_it_reads_the_configuration() {
+    begun_beside_a_silent_first_database(true);
+}
+
+/// The same, its row group 0's, whose home the silent database is: the row
+/// is read where it stands once that database says it holds no more of it.
+#[test]
+fn a_reader_started_beside_its_rows_silent_home_refuses_until_it_reads_the_configuration() {
+    begun_beside_a_silent_first_database(false);
+}
+
+/// A read of a range standing away from its group's home chooses by the
+/// head its own look read: it asks its database for one session, never a
+/// second while it holds the pool's last.
+#[test]
+fn a_read_of_a_range_away_from_home_takes_one_session_of_its_database() {
+    let lake = Lake::new();
+    let (far, subject) = lake.standing_in(1, "one-session");
+    let groups = Groups::new(0, 2).unwrap();
+    let stores = (0..2u32).map(|d| {
+        let store = PostgresStore::connect(&lake.urls[d as usize], 1).unwrap();
+        Arc::new(store.with_groups(groups).with_databases(2).in_database(d))
+    });
+    let member = Spread::new(stores.collect(), groups);
+    let read = member.read(&first_day(&far, &subject)).unwrap();
+    assert_eq!(read.len(), 1, "{read:?}");
+}
+
+fn begun_beside_a_silent_first_database(at_home: bool) {
     let mut lake = Lake::new();
     let (far, subject) = lake.standing_in(1, "unread-far");
     let writers = [0, 1].map(|d: usize| {
@@ -244,10 +272,12 @@ fn a_reader_started_beside_a_silent_first_database_refuses_until_it_reads_the_co
     let listed = listed_series(&far, &subject, "s1", "2027-01-15", false);
     writers[1].record(&far, vec![listed], 2_000).unwrap();
     writers[1].stamp_generation(1).unwrap();
-    // Group 1's, whose home database 1 is: nothing of it is asked of database 0.
-    let mut admin = postgres::Client::connect(&lake.urls[1], postgres::NoTls).unwrap();
-    let its = "UPDATE lake_partition SET writer_group = 1 WHERE dataset = $1";
-    assert_eq!(admin.execute(its, &[&far]).unwrap(), 1);
+    if at_home {
+        // Group 1's, whose home database 1 is: nothing of it is asked of database 0.
+        let mut admin = postgres::Client::connect(&lake.urls[1], postgres::NoTls).unwrap();
+        let its = "UPDATE lake_partition SET writer_group = 1 WHERE dataset = $1";
+        assert_eq!(admin.execute(its, &[&far]).unwrap(), 1);
+    }
     let mut first = kept(&[&far]);
     let serves = first.datasets[0].declaration.as_mut().unwrap();
     serves.data_types.push(DataType::Series.name().into());
