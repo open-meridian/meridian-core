@@ -12,6 +12,7 @@ import sys
 
 import ended_ahead_self_test
 import moved_self_test
+import rolls_lapsed_self_test
 import rolls_self_test
 import rolls_times_self_test
 
@@ -1345,6 +1346,7 @@ def self_test():
     a_restarted_containers_last_words_are_read_at_the_check(holds)
     rolls_self_test.self_test(holds)
     rolls_times_self_test.self_test(holds)
+    rolls_lapsed_self_test.self_test(holds)
     ended_ahead_self_test.self_test(holds)
     moved_self_test.self_test(holds)
     for line in failed:
