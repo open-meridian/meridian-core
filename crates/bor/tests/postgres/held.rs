@@ -515,6 +515,7 @@ async fn no_held_book_of_lost_entries_outlives_a_timeline_a_read_met_first() {
     let (url, first) = blocking(isolated);
     let broker = broker();
     let (bus, store, writer) = blocking(|| held_member(&url, None, &broker));
+    blocking(|| store.stamp_generation(1)).unwrap();
     blocking(|| store.adopt()).unwrap();
     blocking(|| store.follow_timeline()).unwrap();
     let account = unique("ACC-HELD-FAILED-OVER");
@@ -528,11 +529,15 @@ async fn no_held_book_of_lost_entries_outlives_a_timeline_a_read_met_first() {
     // Decided by a commit here.
     blocking(|| failed_over(&url, &store, &writer, &account, written - 1));
     let (stored, at) = in_store(&url, &store, &account, &partition);
-    let epoch = store.epoch();
+    let under = blocking(|| store.heads_of(std::slice::from_ref(&partition))).unwrap()[&partition];
+    assert!(
+        under.generation > 0 && under.epoch == store.epoch(),
+        "{under}"
+    );
     let later = meridian_pb::v1::PartitionSequence {
         partition: partition.clone(),
-        generation: 0,
-        epoch,
+        generation: under.generation,
+        epoch: under.epoch,
         sequence: at as u64,
     };
     let read = read_marked(&bus, &writer, &account, Some(later));
