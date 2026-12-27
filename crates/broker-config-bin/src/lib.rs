@@ -703,16 +703,18 @@ fn instance(item: &serde_json::Value) -> Result<Instance, String> {
         .unwrap_or_default();
     // The datasets it is entitled to (contract v18), where the list names
     // them: compose and the harness write them at start and on `entitle`.
-    let datasets: Vec<String> = item["datasets"]
-        .as_array()
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|dataset| dataset.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
-    Ok(Instance::plugin(instance_id, &roles).with_datasets(datasets))
+    // And under `declared`, those it declares (bundle 32.1).
+    let listed = |key: &str| -> Vec<String> {
+        item[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|dataset| dataset.as_str().map(String::from))
+            .collect()
+    };
+    Ok(Instance::plugin(instance_id, &roles)
+        .with_datasets(listed("datasets"))
+        .with_declared(listed("declared")))
 }
 
 /// Each plugin instance's datasets as `path` names them, written into the

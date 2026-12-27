@@ -288,6 +288,10 @@ pub enum Instance {
         /// The datasets it is entitled to (contract v18): the only dataset
         /// subjects it may subscribe to.
         datasets: Vec<String>,
+        /// The datasets it declares and writes, whose owners it asks: with
+        /// `datasets` and its roles' stores, the scopes of the owner map it
+        /// may hear change (bundle 32.1). No right on a dataset's own rows.
+        declared: Vec<String>,
     },
     Component {
         instance_id: String,
@@ -301,6 +305,7 @@ impl Instance {
             instance_id: instance_id.into(),
             roles: roles.iter().map(|role| role.to_string()).collect(),
             datasets: Vec::new(),
+            declared: Vec::new(),
         }
     }
 
@@ -308,6 +313,14 @@ impl Instance {
     pub fn with_datasets(mut self, entitled: Vec<String>) -> Self {
         if let Instance::Plugin { datasets, .. } = &mut self {
             *datasets = entitled;
+        }
+        self
+    }
+
+    /// The same plugin, declaring these datasets.
+    pub fn with_declared(mut self, its_own: Vec<String>) -> Self {
+        if let Instance::Plugin { declared, .. } = &mut self {
+            *declared = its_own;
         }
         self
     }
@@ -455,18 +468,21 @@ pub fn permissions_for(
     roles: &[String],
     instance_id: &str,
 ) -> Result<(Vec<String>, Vec<String>), String> {
-    permissions_entitled(contract, roles, instance_id, &[])
+    permissions_entitled(contract, roles, instance_id, &[], &[])
 }
 
 /// [`permissions_for`], with the datasets the instance is entitled to
 /// (contract v18, W10.1): a row naming a dataset in its topic is granted on
-/// each of those datasets' subjects, and on no other; and a row naming a
-/// scope on each of theirs, and on the stores its roles ask, the lake always.
+/// each of those datasets' subjects, and on no other. And with those it
+/// declares: a row naming a scope is granted on each scope the conductor
+/// answers it the owner map for -- the stores its roles ask, the lake always,
+/// and both kinds of dataset -- and on no other.
 pub fn permissions_entitled(
     contract: &Contract,
     roles: &[String],
     instance_id: &str,
     datasets: &[String],
+    declared: &[String],
 ) -> Result<(Vec<String>, Vec<String>), String> {
     let granted = contract.grants_for(roles)?;
     let sidecar = contract.component("sidecar");
@@ -492,7 +508,7 @@ pub fn permissions_entitled(
         ));
     }
     let mut scopes: BTreeSet<&str> = meridian_grants::role_stores(roles);
-    scopes.extend(datasets.iter().map(String::as_str));
+    scopes.extend(datasets.iter().chain(declared).map(String::as_str));
     for topic in granted.subscribe.iter().chain(&sidecar.subscribe) {
         subscribe.extend(
             on_its_own(topic, datasets, &scopes)?
@@ -591,9 +607,11 @@ pub fn instance_user(
             instance_id,
             roles,
             datasets,
+            declared,
         } => {
-            let (publish, subscribe) = permissions_entitled(contract, roles, instance_id, datasets)
-                .map_err(|refusal| format!("{instance_id} is launched with {refusal}"))?;
+            let (publish, subscribe) =
+                permissions_entitled(contract, roles, instance_id, datasets, declared)
+                    .map_err(|refusal| format!("{instance_id} is launched with {refusal}"))?;
             let held = if roles.is_empty() {
                 "no role, so no topics but its sidecar's own".to_string()
             } else {

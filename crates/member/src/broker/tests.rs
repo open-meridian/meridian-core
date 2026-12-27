@@ -680,6 +680,7 @@ fn no_plugin_credential_publishes_into_another_credentials_inboxes() {
         instance_id: "every-role-2".into(),
         roles: roles.clone(),
         datasets: vec![],
+        declared: vec![],
     }];
     let hashes =
         std::collections::BTreeMap::from([("every-role-2".to_string(), "$2b$12$abc".to_string())]);

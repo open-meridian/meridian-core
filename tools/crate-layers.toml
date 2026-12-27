@@ -257,7 +257,7 @@ meridian-dashboard-sign-in = "the directory and the OIDC issuer the first run ch
 kind = "binary"
 component = "launcher"
 deps = ["meridian-bus", "meridian-clock", "meridian-domain", "meridian-first-run", "meridian-member"]
-dev = ["meridian-config"]
+dev = ["meridian-config", "meridian-grants"]
 
 [crates.meridian-analytics-bin]
 kind = "binary"

@@ -19,7 +19,8 @@ use meridian_domain::v1::{
     RemovePluginRequest,
 };
 use meridian_first_run::cluster::ApiServer;
-use meridian_launcher_bin::launched::{DATASETS_ANNOTATION, INSTANCE_LABEL, LAUNCHED_SELECTOR};
+use meridian_launcher_bin::launched::{INSTANCE_LABEL, LAUNCHED_SELECTOR};
+use meridian_launcher_bin::launcher::entitled::annotated;
 use meridian_launcher_bin::launcher::turns::{create_in_turn, remove_in_turn, Removed};
 use meridian_launcher_bin::launcher::{
     archive_account, checked, identity_of, left_of, make_shards_account, manifest,
@@ -320,8 +321,8 @@ impl Launcher {
         Ok(())
     }
 
-    /// Each launched plugin's entitled datasets written on its Deployment,
-    /// where they differ, for the broker's reconcile to grant their subjects
+    /// Each launched plugin's datasets, those it is entitled to and those it
+    /// declares, written on its Deployment where they differ, for the broker's reconcile to grant their subjects
     /// (contract v18, W10.1; approved 2026-10-10). Nothing restarts: the
     /// annotation is the Deployment's, not its pods'.
     async fn entitle(&self, event: &EntitlementsChangedEvent) -> Result<(), String> {
@@ -338,31 +339,24 @@ impl Launcher {
             ) else {
                 continue;
             };
-            let mut entitled: Vec<&str> = event
-                .entitlements
-                .iter()
-                .filter(|e| e.allowed && e.instance_id == instance)
-                .filter(|e| event.datasets.iter().any(|d| d.dataset == e.dataset))
-                .map(|e| e.dataset.as_str())
-                .collect();
-            entitled.sort();
-            entitled.dedup();
-            let wanted = entitled.join(",");
-            let held = metadata["annotations"][DATASETS_ANNOTATION]
-                .as_str()
-                .unwrap_or_default();
-            if held == wanted {
-                continue;
+            for (annotation, wanted) in annotated(event, instance) {
+                let held = metadata["annotations"][annotation]
+                    .as_str()
+                    .unwrap_or_default();
+                if held == wanted {
+                    continue;
+                }
+                self.api
+                    .annotate_deployment(name, annotation, &wanted)
+                    .await
+                    .map_err(|failed| failed.0)?;
+                tracing::info!(
+                    instance,
+                    annotation,
+                    datasets = wanted,
+                    "a plugin's datasets written"
+                );
             }
-            self.api
-                .annotate_deployment(name, DATASETS_ANNOTATION, &wanted)
-                .await
-                .map_err(|failed| failed.0)?;
-            tracing::info!(
-                instance,
-                datasets = wanted,
-                "a plugin's entitled datasets written"
-            );
         }
         Ok(())
     }

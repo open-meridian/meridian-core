@@ -29,11 +29,13 @@ fn a_launched_plugin_is_its_instance_and_the_roles_it_was_approved_with() {
                 instance_id: "reference-1".into(),
                 roles: vec![],
                 datasets: vec![],
+                declared: vec![],
             },
             Launched {
                 instance_id: "snaptrade-2".into(),
                 roles: vec!["custody".into(), "reporting".into()],
                 datasets: vec![],
+                declared: vec![],
             },
         ],
         "sorted, one per instance, and nothing that does not name one"
@@ -45,6 +47,7 @@ fn plugin(instance: &str) -> Launched {
         instance_id: instance.into(),
         roles: vec![],
         datasets: vec![],
+        declared: vec![],
     }
 }
 
@@ -147,21 +150,25 @@ fn a_launched_plugin_is_admitted_by_a_hash_and_its_roles_topics() {
             instance_id: "snaptrade-2".into(),
             roles: vec!["custody".into()],
             datasets: vec![],
+            declared: vec![],
         },
         Launched {
             instance_id: "odd-1".into(),
             roles: vec!["not-a-role".into()],
             datasets: vec![],
+            declared: vec![],
         },
         Launched {
             instance_id: "custody-test-1".into(),
             roles: vec![],
             datasets: vec![],
+            declared: vec![],
         },
         Launched {
             instance_id: "waiting-1".into(),
             roles: vec![],
             datasets: vec![],
+            declared: vec![],
         },
     ];
     let hashes = BTreeMap::from([
@@ -220,11 +227,13 @@ fn the_runtime_answers_a_launched_plugin_on_its_inboxes() {
             instance_id: "kraken-2".into(),
             roles: vec!["data".into()],
             datasets: vec![],
+            declared: vec![],
         },
         Launched {
             instance_id: "snaptrade-2".into(),
             roles: vec!["custody".into()],
             datasets: vec![],
+            declared: vec![],
         },
     ];
     let hashes = BTreeMap::from([
@@ -265,11 +274,13 @@ fn no_launched_plugin_is_rendered_with_a_side_granted_nothing() {
             instance_id: format!("{role}-2"),
             roles: vec![role.to_string()],
             datasets: vec![],
+            declared: vec![],
         })
         .chain([Launched {
             instance_id: "no-role-2".into(),
             roles: vec![],
             datasets: vec![],
+            declared: vec![],
         }])
         .collect();
     let hashes = launched
@@ -303,6 +314,7 @@ fn a_launched_plugin_is_answered_on_its_inboxes_by_the_core_credentials_it_may_a
         instance_id: "snaptrade-2".into(),
         roles: vec!["custody".into()],
         datasets: vec![],
+        declared: vec![],
     }];
     let hashes = BTreeMap::from([("snaptrade-2".to_string(), "$2b$12$def".to_string())]);
     let chart = [crate::broker::Instance::component(
@@ -406,6 +418,7 @@ fn a_launched_plugin_named_as_a_component_is_never_admitted() {
             instance_id: id.to_string(),
             roles: vec!["custody".into()],
             datasets: vec![],
+            declared: vec![],
         })
         .collect();
     let hashes: BTreeMap<String, String> = launched

@@ -123,6 +123,20 @@ fn datasets_of(snapshot: &Snapshot, instance: &str) -> BTreeSet<String> {
         .collect()
 }
 
+/// The scopes `sender` may read entries of, as an entry's change names its
+/// own ([`changed_subject`]): the stores it asks and the datasets it reads or
+/// declares, or none where it sees every dataset.
+pub fn scopes(
+    configuration: &Snapshot,
+    sender: &Verified,
+) -> Result<Option<BTreeSet<String>>, String> {
+    let scope = scope(configuration, sender)?;
+    Ok(scope.datasets.map(|mut scopes| {
+        scopes.extend(scope.stores.into_iter().map(String::from));
+        scopes
+    }))
+}
+
 /// The accounts `instance` reads, as its sidecar is told them.
 fn accounts_of(snapshot: &Snapshot, instance: &str) -> BTreeSet<String> {
     let mut read: BTreeSet<String> =

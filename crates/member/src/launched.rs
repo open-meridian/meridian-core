@@ -29,6 +29,9 @@ pub const ROLES_ANNOTATION: &str = "meridian.dev/roles";
 /// The datasets it is entitled to, comma-separated, as the launcher last
 /// heard the data configuration (contract v18, W10.1; approved 2026-10-10).
 pub const DATASETS_ANNOTATION: &str = "meridian.dev/datasets";
+/// The datasets it declares and writes, the same way: scopes of the owner map
+/// it hears change (bundle 32.1), and no right on the datasets' own rows.
+pub const DECLARED_ANNOTATION: &str = "meridian.dev/declared-datasets";
 
 /// A plugin the launcher launched: which instance, holding which roles.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,12 +39,15 @@ pub struct Launched {
     pub instance_id: String,
     pub roles: Vec<String>,
     pub datasets: Vec<String>,
+    pub declared: Vec<String>,
 }
 
 impl Launched {
     pub fn instance(&self) -> Instance {
         let roles: Vec<&str> = self.roles.iter().map(String::as_str).collect();
-        Instance::plugin(&self.instance_id, &roles).with_datasets(self.datasets.clone())
+        Instance::plugin(&self.instance_id, &roles)
+            .with_datasets(self.datasets.clone())
+            .with_declared(self.declared.clone())
     }
 }
 
@@ -70,26 +76,21 @@ pub fn from_deployments(list: &serde_json::Value) -> Vec<Launched> {
             if !is_instance(instance_id) {
                 return None;
             }
-            let roles = metadata["annotations"][ROLES_ANNOTATION]
-                .as_str()
-                .unwrap_or_default()
-                .split(',')
-                .map(str::trim)
-                .filter(|role| !role.is_empty())
-                .map(String::from)
-                .collect();
-            let datasets = metadata["annotations"][DATASETS_ANNOTATION]
-                .as_str()
-                .unwrap_or_default()
-                .split(',')
-                .map(str::trim)
-                .filter(|dataset| !dataset.is_empty())
-                .map(String::from)
-                .collect();
+            let listed = |annotation: &str| {
+                metadata["annotations"][annotation]
+                    .as_str()
+                    .unwrap_or_default()
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|named| !named.is_empty())
+                    .map(String::from)
+                    .collect()
+            };
             Some(Launched {
                 instance_id: instance_id.to_string(),
-                roles,
-                datasets,
+                roles: listed(ROLES_ANNOTATION),
+                datasets: listed(DATASETS_ANNOTATION),
+                declared: listed(DECLARED_ANNOTATION),
             })
         })
         .collect();
