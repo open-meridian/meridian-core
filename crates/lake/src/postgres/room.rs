@@ -815,12 +815,13 @@ fn too_wide(dataset: &str, asked: u64, budget: u64) -> Result<()> {
     })
 }
 
-/// A write refused before it is sent, or with nothing kept, and not for
-/// good: its caller cannot make it take fewer.
+/// A write refused before it is sent, or with its transaction taken back,
+/// and not for good: its caller cannot make it take fewer. Its request may
+/// have recorded rows of another dataset, or in another database, before.
 fn never_fits(locks: u64, budget: u64) -> StoreError {
     StoreError::PastLockBudget(format!(
         "overloaded: the write may take {locks} locks, and the database's lock table has room \
-         for {budget}: this try recorded nothing, and it may be recorded once \
+         for {budget}: this try did not record all of it, and the rest may be recorded once \
          max_locks_per_transaction is raised (database.brought.maxLocksPerTransaction where the chart brings the database)"
     ))
 }

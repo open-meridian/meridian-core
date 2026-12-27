@@ -546,7 +546,7 @@ async fn sent(
 }
 
 /// `payload`, a request to record trades, sent to a member itself.
-async fn sent_rows(
+pub(super) async fn sent_rows(
     bus: &meridian_bus::Bus,
     payload: Vec<u8>,
 ) -> Result<meridian_domain::v1::RecordObservationsReply, String> {

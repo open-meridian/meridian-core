@@ -438,6 +438,45 @@ fn a_write_past_the_whole_budget_is_refused_before_it_is_sent() {
     raised.record(dataset, row(), 2).unwrap();
 }
 
+/// A request's rows of one dataset are recorded before its rows of the next
+/// are refused for good: it is told that not all of it is recorded, never
+/// that none is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_past_the_whole_budget_does_not_deny_what_its_request_recorded() {
+    use prost::Message as _;
+    let off = tokio::task::block_in_place(|| {
+        let made = Lake::of(2);
+        let last = made.datasets.iter().max().unwrap();
+        made.made(last, MONTHS..4 * MONTHS);
+        let store = Arc::new(made.member(4).with_lock_budget(2 * A_WRITE));
+        let groups = store.groups();
+        let (bus, lake) = ha_lake_and_bus(store.clone(), groups, "coinbase-1", last);
+        let both: Vec<_> = made.datasets.iter().map(|its| &its[..]).collect();
+        lake.configured(&kept(&both));
+        OffRuntime::new((made, store, bus))
+    });
+    let (made, store, bus) = &*off;
+    let written = made.datasets.iter().map(|its| {
+        let Observation::Trade(trade) = trade(its, "w", "INS-1", FROM_NS + 1) else {
+            unreachable!()
+        };
+        *trade
+    });
+    let write = meridian_domain::v1::RecordTradesRequest {
+        trades: written.collect(),
+        want_id: String::new(),
+    };
+    let refused = super::silent::sent_rows(bus, write.encode_to_vec()).await;
+    let said = refused.expect_err("its last dataset's rows never fit");
+    let (first, last) = (made.datasets.iter().min(), made.datasets.iter().max());
+    let its = |dataset: Option<&String>| read(store, dataset.unwrap()).unwrap();
+    let now = tokio::task::block_in_place(|| (its(first), its(last)));
+    assert_eq!(now, (vec!["w".to_string()], vec!["m0".to_string()]));
+    assert!(said.contains("max_locks_per_transaction"), "{said}");
+    assert!(said.contains("did not record all of it"), "{said}");
+    assert!(!said.contains("nothing"), "{said}");
+}
+
 /// Published already, so refused it would only stop every write behind it:
 /// recorded once, in this member's own database and in another its ranges
 /// are in. The same write sent directly is refused.
