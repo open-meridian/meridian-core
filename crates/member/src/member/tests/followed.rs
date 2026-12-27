@@ -21,6 +21,8 @@ struct Databases {
     /// Those under this number answer, and no reader starts from them now:
     /// migrated past its release.
     migrated: AtomicU64,
+    /// What database 1 says to a start or a look as it answers, refusing it.
+    refuses: Mutex<Option<&'static str>>,
     asked: AtomicU64,
     /// Whether the store's heads name `control`: the book's do.
     names_control: bool,
@@ -50,6 +52,7 @@ impl Databases {
             which,
             silent: AtomicBool::new(silent),
             migrated: AtomicU64::new(0),
+            refuses: Mutex::default(),
             asked: AtomicU64::new(0),
             names_control: false,
             then: Mutex::default(),
@@ -58,12 +61,13 @@ impl Databases {
 
     /// What a start reads, and a look.
     fn to_begin(&self) -> Result<Answered, String> {
-        self.read(
-            |database| match u64::from(database) < self.migrated.load(Ordering::SeqCst) {
-                true => Err("its schema is newer than this binary".into()),
-                false => Ok(()),
-            },
-        )
+        self.read(|database| {
+            if u64::from(database) < self.migrated.load(Ordering::SeqCst) {
+                return Err("its schema is newer than this binary".into());
+            }
+            let refuses = self.refuses.lock().unwrap().filter(|_| database == 1);
+            refuses.map_or(Ok(()), |why| Err(why.into()))
+        })
     }
 
     /// What a reconcile reads.
@@ -237,6 +241,60 @@ async fn a_partition_begun_from_a_head_its_database_lost_is_held_from_the_record
     until("P1 read back", || followed.heads().get("P1") == Some(&85)).await;
     until("ready", || ready() && said().lag_ms() == 0).await;
     assert_eq!(followed.heads().get("P1"), Some(&85));
+}
+
+/// The control database is silent, so the record is not read again, and
+/// database 1 answers: where the record last said its items are is enough to
+/// begin them, and the look's failure is still what is said.
+#[test]
+fn a_database_that_answers_is_begun_while_the_control_database_does_not() {
+    let record = Record::of(&[("P0", 2), ("P1", 15)]);
+    let databases = Databases::of(&record, true);
+    let left = Arc::new(NotBegun::new("bor"));
+    let followed = databases.followed(Arc::clone(&left));
+    let unread = || Err("the ownership record does not answer".to_string());
+    let look = crate::starting::looks_and_begins(unread, &followed);
+    databases.silent.store(false, Ordering::SeqCst);
+    assert_eq!(look(), unread());
+    assert!(left.is_empty(), "{:?}", left.names());
+    assert_eq!(followed.heads().get("P1"), Some(&15));
+}
+
+/// Why a database left is still not begun is said as it changes -- silent as
+/// the reader started, then answering and refused for good -- and not at each
+/// look, every few seconds.
+#[test]
+fn why_a_database_left_is_not_begun_is_said_once_a_change() {
+    let record = Record::of(&[("P0", 2), ("P1", 15)]);
+    let databases = Databases::of(&record, true);
+    let warned = Warned::default();
+    let to = warned.clone();
+    let heard = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .with_writer(move || to.clone())
+        .finish();
+    let of = |why: &str| {
+        let said = String::from_utf8(warned.0.lock().unwrap().clone()).unwrap();
+        said.matches(why).count()
+    };
+    tracing::subscriber::with_default(heard, || {
+        let followed = databases.followed(Arc::new(NotBegun::new("bor")));
+        let look = || (0..3).for_each(|_| followed.begin().unwrap());
+        look();
+        assert_eq!(of("no route to it"), 1, "at the start");
+        *databases.refuses.lock().unwrap() = Some("a login refused");
+        databases.silent.store(false, Ordering::SeqCst);
+        look();
+        assert_eq!(of("a login refused"), 1);
+        databases.silent.store(true, Ordering::SeqCst);
+        look();
+        assert_eq!(of("no route to it"), 2, "silent again");
+        *databases.refuses.lock().unwrap() = None;
+        databases.silent.store(false, Ordering::SeqCst);
+        look();
+        assert_eq!(followed.heads().get("P1"), Some(&15));
+    });
 }
 
 /// What it holds of a partition begun may be behind while its database does

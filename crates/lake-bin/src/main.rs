@@ -472,11 +472,8 @@ fn run() -> Result<(), String> {
                 // look, once each does.
                 Some(left) => {
                     let followed = starting::followed(&every_database, left).await;
-                    let beginning = Arc::clone(&followed);
-                    meridian_member::look_every_few_seconds(move || {
-                        look()?;
-                        beginning.begin()
-                    });
+                    let look = meridian_member::starting::looks_and_begins(look, &followed);
+                    meridian_member::look_every_few_seconds(look);
                     followed
                 }
             };

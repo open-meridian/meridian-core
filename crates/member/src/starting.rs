@@ -66,6 +66,22 @@ pub fn one_answers(
     })
 }
 
+/// A reader's look: where the record says each item is, read again, and what
+/// is left begun of each database that answers.
+pub fn looks_and_begins(
+    look: impl Fn() -> Result<(), String> + Send + Sync + 'static,
+    followed: &Arc<Followed>,
+) -> impl Fn() -> Result<(), String> + Send + Sync + 'static {
+    let beginning = Arc::clone(followed);
+    move || {
+        // Begun though the look failed: where the record last said each item
+        // is, is enough for one whose database answers.
+        let looked = look();
+        let begun = beginning.begin();
+        looked.and(begun)
+    }
+}
+
 /// The heads of those of a store's databases that answer, asked now, and
 /// what the rest are named for in the record's word on each item.
 pub trait Heads:
