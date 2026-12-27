@@ -21,6 +21,31 @@ LOGIN_REFUSED = "the broker refused this member's login"
 # Why a writer refused at its login for a lease duration steps down
 # (crates/member/src/member/refused.rs, REFUSED_AT_THE_LOGIN).
 REFUSED_AT_THE_LOGIN = "the broker refuses this writer's login"
+# A standby's own words with no connection (crates/member/src/member/asked.rs).
+NO_CONNECTION = "not ready, it has no connection to the broker now"
+# Refused at its login it has no connection: the number it says is of the one
+# it lost. The refusal ends when a server that knows the login takes it.
+AT_THE_LOGIN = "not ready, the broker refuses its login"
+
+
+def placed_in_a_roll(readiness, first, settling):
+    """A standby's words of its readiness in a roll forward (`rolls.
+    of_readiness`), each refused login held as "no connection" is
+    (`settling`) but where its log shows the connection lost before the
+    roll's `first` look was tried: that one stays a refusal, until every
+    server is rolled. A loss is as early as the first word, of those just
+    before it on the same connection's number, that says there is none; one
+    not placed so is held as one in the roll, so a doubt turns red
+    (ruled 2026-12-27, B3 part 3, fix d)."""
+    held, lost = [], None
+    for at, kind, text, on in readiness:
+        if text not in (NO_CONNECTION, AT_THE_LOGIN) or not on:
+            lost = None
+        elif not lost or lost[1] != on:
+            lost = at, on
+        before = lost and lost[0] < first
+        held.append((at, settling if text == AT_THE_LOGIN and not before else kind, text, on))
+    return held
 
 
 def on_its_connection(lines):

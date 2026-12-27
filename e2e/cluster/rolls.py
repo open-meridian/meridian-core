@@ -75,7 +75,7 @@ import time
 
 from broker_logins import by_its_own_login
 from ended_ahead import SCHEMA_AHEAD, UNRETRIEVABLE, ended_ahead, judged_in  # noqa: F401 (rollout.py reads SCHEMA_AHEAD here)
-from refusals import REFUSED_AT_THE_LOGIN, login_refused
+from refusals import AT_THE_LOGIN, NO_CONNECTION, REFUSED_AT_THE_LOGIN, login_refused, placed_in_a_roll
 from rolls_published import Published
 
 DELETION_COST = "controller.kubernetes.io/pod-deletion-cost"
@@ -113,9 +113,6 @@ RUNTIME = "meridian-runtime"
 # a place in REASONS where it says why a standby could not take the seat.
 STANDBY = "a standby: "
 READY, REFUSED, SETTLING, COUNT, STANDING = "ready", "refused", "settling", "count", "standing"
-# Refused at its login it has no connection: the number it says is of the one
-# it lost. The refusal ends when a server that knows the login takes it.
-AT_THE_LOGIN = "not ready, the broker refuses its login"
 WORDS = {
     "ready, it could take the lease": READY,
     # The record not read: it stays ready and leaves a free Lease until a
@@ -132,7 +129,7 @@ WORDS = {
     "not ready, the broker refused its change log's tail on this connection": REFUSED,
     AT_THE_LOGIN: REFUSED,
     "not ready, nothing asked yet on this connection": SETTLING,
-    "not ready, it has no connection to the broker now": SETTLING,
+    NO_CONNECTION: SETTLING,
     # A tail not settled yet, and the instant between the ask's answer and
     # the tail's on each connection.
     "not ready, the broker does not hold its change log's tail yet": SETTLING,
@@ -935,7 +932,7 @@ def slow_to_be_ready(roll, leased, ours, full, asking=None, nobody=()):
             continue
         lease, mine = f"{full}-{pod['component']}", [e for e in roll["events"] if e["who"] == who]
         said = words(roll["standby"].get(who, []))
-        readiness = of_readiness(said)
+        readiness = placed_in_a_roll(of_readiness(said), roll.get("tried", began), SETTLING)
         if asking is not None and pod["component"] not in asking and said:
             readiness = [(said[0][0], READY, "standing by, which is its being ready", "")]
         there = roll["first"]["pods"].get(who)
@@ -1175,6 +1172,7 @@ class Watch:
     def look(self):
         """One look, its changes kept: False where the cluster did not answer."""
         at = self.clock()
+        self.roll.setdefault("tried", at)
         pods = self.asked("get", "pods", "-l", f"app.kubernetes.io/instance={self.release}", "-o", "json")
         leases = self.asked("get", "leases", "-o", "json")
         try:

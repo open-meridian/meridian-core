@@ -3,6 +3,8 @@ connection (the decisions log, 2026-12-26, batch 1226y, point 1): what the
 watch makes of its standby's word (rolls.py). Run by `rollout.py
 --self-test`, beside rolls_self_test.py, which is at its size."""
 
+from unittest import mock
+
 import rolls
 from rolls_self_test import CAUSE, FULL, OURS, REFUSAL, STEPPED, brokers, word
 
@@ -45,6 +47,50 @@ def a_refused_login_is_no_spell_on_a_connection(holds):
     holds(longest((1, ASK, 1), (9, FIRST, 2), (12, LOGIN, 2), (40, FIRST, 3))[1] == 1, True, "the spell before it is kept")
 
 
+def in_a_roll_forward_a_login_refused_is_held_by_when_its_connection_was_lost(holds):
+    """`slow_to_be_ready`, the roll's first look at 0: lost in the roll, as
+    "no connection" is held; refused at the first look, until every server
+    is rolled; a loss not placed, as one in the roll."""
+    who, zero = "conductor-new-b", rolls.said_at(word(0, READY))
+
+    def slow(*said, ready, rolled=48, tried=0):
+        # Ready at the first look where its last word before it says so, and seen not ready since.
+        there = [one[1] for one in said if one[0] < 0][-1:] == [READY]
+        pods = {who: {"component": "conductor", "images": [OURS], "ready": there}}
+        events = [{"at": zero + at, "what": what, "who": who, "going": False}
+                  for at, what in [(14, "not ready")] * there + [(ready, "ready")]]
+        lines = [word(*one) if len(one) == 3 else word(*one).split(" connection=")[0] for one in said]
+        roll = {"tried": zero + tried, "first": {"at": zero, "pods": pods, "holders": {}}, "last": {"at": zero + 90}, "pods": pods,
+                "standby": {who: lines}, "events": events}
+        with mock.patch.object(rolls, "brokers_rolled", lambda *_, **__: (zero + rolled, zero + rolled, [])), \
+                mock.patch.object(rolls, "counted_at", lambda *_: None), mock.patch.object(rolls, "holder_at", lambda *_: ""):
+            return rolls.slow_to_be_ready(roll, ("conductor",), OURS, FULL, nobody=("conductor",))[0]
+
+    def back(at):
+        return (at, FIRST, 4), (at + 1, READY, 4)
+    was = (-60, FIRST, 3), (-59, READY, 3)
+    lost = *was, (10, LOST, 3), (11, LOGIN, 3)
+    holds(slow(*lost, *back(30), ready=33) == [], True, "lost in this roll and refused for 20 s in all: no fault")
+    # Conductor 7kz49 of the recorded ha run, 2026-12-27: lost at 06:06:13, the first look 06:16:34, connected at +34.5 s.
+    kept = (-625, READY, 3), (-621, LOST, 3), (-620, LOGIN, 3), (34.5, FIRST, 4), (35, READY, 4)
+    holds(slow(*kept, ready=39) == [], True, "refused since before the first look, connected before the last server: no fault")
+    holds(slow((-620, LOGIN, 3), *back(34), ready=39) == [], True, "nor where the lines read begin with the refusal")
+    again = (-90, LOST, 1), (-89, LOGIN, 1), (-60, FIRST, 1), (-59, READY, 1), (10, LOST, 1), (11, LOGIN, 1)
+    for what, wanted, faults in (
+            ("lost in this roll and refused for 30 s in all", "past 22s", slow(*lost, *back(40), ready=43)),
+            ("refused at the first look and 12 s after the last server", "past 7s", slow(*kept[:3], *back(60), ready=63)),
+            ("said ready before the first look and refused after, its loss not said", "past 22s",
+             slow(*was, (2, LOGIN, 3), *back(40), ready=43)),
+            ("a refusal of no numbered connection", "past 22s", slow((-9, LOGIN), *back(40), ready=43)),
+            ("lost between the first look tried and the one answered", "past 22s",
+             slow(*was, (-3, LOST, 3), (-2, LOGIN, 3), *back(40), ready=43, tried=-5)),
+            ("a number used again by a container restarted since", "past 22s", slow(*again, *back(40), ready=43))):
+        holds(len(faults) == 1 and wanted in faults[0], True, f"planted: {what} fails ({faults})")
+    watch = rolls.Watch("ns", "fo", run=lambda *a, **k: mock.Mock(returncode=1, stdout="", stderr=""), clock=iter((5, 6)).__next__)
+    looks = [watch.look(), watch.look()]
+    holds((looks, watch.roll.get("tried")) == ([False, False], 5), True, "the first look tried is the one timed, answered or not")
+
+
 def a_step_down_says_the_refusal_of_its_own_store(holds):
     """`restarts_as_ruled`, of one exit of a writer that held its Lease."""
     login = CAUSE.replace("subscriptions", "login")
@@ -81,3 +127,4 @@ def self_test(holds):
     a_step_down_says_the_refusal_of_its_own_store(holds)
     a_refused_login_is_a_refusal_until_every_server_is_rolled(holds)
     a_refused_login_is_no_spell_on_a_connection(holds)
+    in_a_roll_forward_a_login_refused_is_held_by_when_its_connection_was_lost(holds)
