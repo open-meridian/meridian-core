@@ -60,7 +60,7 @@ use meridian_domain::v1::{EntitlementsChangedEvent, SourcePriority};
 use crate::row::{DataType, Observation};
 use crate::store::{
     invalid, Assessment, ClosedDayAmendment, Listed, Query, Recorded, Removal, Result, Served,
-    Stale, Store, StoreError, WantChange, When,
+    Stale, Store, WantChange, When,
 };
 
 mod counts;
@@ -629,17 +629,6 @@ impl HotStore {
         self.layer().taken.followed = true;
     }
 
-    /// Whether memory's places of `dataset` are known, its heads read now
-    /// where they are not: before a key of it is loaded.
-    fn begun(&self, dataset: &str) -> bool {
-        let Some(begun) = self.layer().taken.begins(dataset) else {
-            return true;
-        };
-        let (heads, unread) = self.inner.heads_apart(&[dataset.to_string()]);
-        let heads = unread.is_empty().then_some(heads);
-        self.layer().taken.begin(dataset, begun, heads)
-    }
-
     fn load_latest(&self, key: LatestKey) {
         let (dataset, code, subject) = key.clone();
         let begun = self.begun(&dataset).then_some(code).ok_or(());
@@ -711,61 +700,6 @@ impl HotStore {
         }
         let size = listed_cost(&listed);
         layer.listings.put(key, Listing { listed, from }, size);
-    }
-
-    /// One commit's batches of a dataset in the store databases `from`, in
-    /// the order they were numbered: their rows applied to what each key
-    /// holds, but those memory has already, each key then held to those
-    /// databases too, and its place moved on.
-    pub(crate) fn committed(&self, dataset: &str, parts: &[&Recorded], from: &BTreeSet<usize>) {
-        let mut layer = self.layer();
-        for done in parts {
-            let new = |at: &usize| !layer.taken.holds(dataset, done, *at);
-            let new: Vec<usize> = (0..done.rows.len()).filter(new).collect();
-            self.apply(
-                &mut layer,
-                dataset,
-                new.iter().map(|at| &done.rows[*at]),
-                from,
-            );
-        }
-        let kept = layer.taken.took(dataset, parts);
-        drop(layer);
-        if !kept {
-            self.evict_dataset(dataset);
-        }
-    }
-
-    /// The parts of one commit to `dataset` ended, each as it did, in the
-    /// store databases `from`.
-    fn ended<'a>(
-        &self,
-        dataset: &str,
-        parts: impl Iterator<Item = &'a Result<Recorded>>,
-        from: &BTreeSet<usize>,
-    ) {
-        let (mut done, mut failed) = (Vec::new(), Vec::new());
-        parts.for_each(|part| match part {
-            Ok(part) => done.push(part),
-            Err(why) => failed.push(why),
-        });
-        self.committed(dataset, &done, from);
-        for failed in failed {
-            self.unanswered(dataset, failed);
-        }
-    }
-
-    /// A write of `dataset` ended `failed`: where its answer was lost, what
-    /// it committed is not known, and nothing of it is kept in memory.
-    ///
-    /// INTERIM(v33): a write whose answer was lost and which commits only after its dataset was loaded into memory again leaves memory short of its rows, no one telling it: a latest read naming no `read_after` past them is answered without them, marked below them, so a catch-up from its mark gives them. It lasts until the write is sent again, as many later commits to the dataset as a member runs at once, or the eviction of the key or the dataset, and so has no bound in a dataset written no more; ended by comparing the dataset's place with the record's head once the write's time is over
-    fn unanswered(&self, dataset: &str, failed: &StoreError) {
-        if matches!(
-            failed,
-            StoreError::Unavailable(_) | StoreError::RecordUnread(_)
-        ) {
-            self.evict_dataset(dataset);
-        }
     }
 
     /// `rows` of a dataset applied to what each key holds, each then held to
