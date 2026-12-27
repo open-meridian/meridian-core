@@ -815,6 +815,9 @@ impl Store for Spread {
         if self.stores.len() == 1 || account_id == CONTROL_ACCOUNT {
             return self.home().journal(account_id);
         }
+        // Its partition, moved to this writer and not opened yet, is opened
+        // first, for this read as for a write.
+        self.opens_asked(&self.placed_or_first(account_id)?)?;
         if let Some(rows) = self.own().partitions_in_record()? {
             return self.journal_where_recorded(account_id, &rows);
         }
