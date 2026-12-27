@@ -72,10 +72,11 @@ class TheStoresBrokerLogins(unittest.TestCase):
     def over(self, *secrets):
         """The four checks over the Secret as each step finds it."""
         s, turns = Checks(), iter(secrets)
-        pods = [pod(store, image="theirs") for store in logins.STORES]
+        pods = [pod(store, image="ghcr.io/x/meridian-runtime:1") for store in logins.STORES]
         users = [said(**OWN), said(**dict.fromkeys(OWN, "runtime")), said(**OWN)]
         with mock.patch.object(logins.time, "sleep"):
-            each = logins.Logins(s, lambda *_: json.dumps({"data": next(turns)}), lambda: users[0], lambda: pods, "b")
+            each = logins.Logins(s, lambda *asked: json.dumps(
+                {"items": []} if "leases.coordination.k8s.io" in asked else {"data": next(turns)}), lambda: users[0], lambda: pods, "b")
             each.upgraded()
             users.pop(0)
             each.rolled_back()
@@ -89,6 +90,16 @@ class TheStoresBrokerLogins(unittest.TestCase):
         self.assertEqual(len(self.over(OLD, NEW, NEW, anew)), 1)
         self.assertEqual(len(self.over(OLD, NEW, {**OLD, "runtime": "x"}, NEW)), 1)
         self.assertEqual(len(self.over(OLD, NEW, OLD, {**NEW, "runtime-password": "x"})), 1)
+
+    def test_a_lease_is_held_by_a_pod_of_the_new_release(self):
+        def judged(holder):
+            lease = {"metadata": {"name": "bor"}, "spec": {"holderIdentity": holder, "leaseTransitions": 3}}
+            pods = [pod("bor", "new"), pod("bor", "old", image="theirs"), pod("bor", "going", going=True)]
+            return logins.seats([lease], pods, {"theirs"})
+        self.assertEqual(judged("new_1"), ({"bor": 3}, []))
+        for holder in ("old", "going", "gone"):
+            self.assertEqual(judged(f"{holder}_1")[1], [f"bor is held by {holder}"])
+        self.assertEqual(judged("")[1], ["bor is held by nobody"])
 
     def test_what_the_pod_said_is_kept_without_a_url(self):
         text = "INFO up\nWARN nats://bor:secret@broker:4222 refused\nWARN nats://bor:secret@broker:4222 refused\n"

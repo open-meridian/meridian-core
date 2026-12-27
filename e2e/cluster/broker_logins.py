@@ -94,6 +94,22 @@ def shared_faults(users, pods, theirs):
             for who in serving if users.get(who) != {SHARED}] + ([] if serving else ["no store's pod is ready"])
 
 
+def seats(leases, pods, theirs):
+    """Each Lease's changes of holder so far, and why one is not a new pod's:
+    held by nobody, by a pod gone or going, or by one on an image of
+    `theirs`, the release before's."""
+    new = {p["metadata"]["name"] for p in pods if not p["metadata"].get("deletionTimestamp")
+           and not any(c["image"] in theirs for c in p["spec"]["containers"])}
+    turns, faults = {}, []
+    for lease in leases:
+        name, spec = lease["metadata"]["name"], lease.get("spec") or {}
+        turns[name] = spec.get("leaseTransitions") or 0
+        # The holder is a process: its pod's name, then `_` and its start.
+        holder = (spec.get("holderIdentity") or "").split("_", 1)[0]
+        faults += [] if holder in new else [f"{name} is held by {holder or 'nobody'}"]
+    return turns, faults
+
+
 class Logins:
     """The checks, over a run's own `kubectl` (its text), `connections` (each
     broker server's CONNECTIONS answer) and `pods` (the release's)."""
@@ -102,8 +118,20 @@ class Logins:
         self.s, self.kubectl, self.connections, self.pods, self.secret = s, kubectl, connections, pods, secret
         self.before = held(kubectl, secret)
         self.first = None
-        self.theirs = {c["image"] for p in pods() for c in p["spec"]["containers"]}
+        self.theirs = {c["image"] for p in pods() for c in p["spec"]["containers"] if "/meridian-runtime:" in c["image"]}
+        self.turns, _ = seats(self._leases(), [], ())
         s.note(f"broker logins, before: the Secret holds {', '.join(k for k in sorted(self.before) if '-' not in k)}")
+
+    def _leases(self):
+        every = json.loads(self.kubectl("get", "leases.coordination.k8s.io", "-o", "json")).get("items") or []
+        return [lease for lease in every if "_" in ((lease.get("spec") or {}).get("holderIdentity") or "_")]
+
+    def _seated(self, when):
+        turns, faults = seats(self._leases(), self.pods(), self.theirs)
+        self.s.check(not faults, f"{when}: every Lease is held by a pod of this release"
+                     + (f" ({'; '.join(faults[:6])})" if faults else f" ({len(turns)})"))
+        self.s.note(f"{when}: seat changes in the roll: " + (", ".join(
+            f"{name} {count - self.turns.get(name, 0)}" for name, count in sorted(turns.items())) or "no Lease"))
 
     def _settles(self, judged, seconds=120):
         """`judged(users, pods)`'s faults, once none or at the end."""
@@ -125,6 +153,7 @@ class Logins:
         self.s.check(not faults, "after the upgrade every broker password held before is unchanged, and the four "
                      "stores' keys are the only ones added" + (f" ({'; '.join(faults)})" if faults else ""))
         self.each_as_itself("after the upgrade")
+        self._seated("after the upgrade")
 
     def each_as_itself(self, when):
         faults = self._settles(signed_in_faults)
