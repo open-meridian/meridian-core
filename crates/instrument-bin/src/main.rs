@@ -57,6 +57,11 @@ impl meridian_member::member::Apply for RecordsFollow {
     fn reset(&self, _: &str) {
         self.0.follow();
     }
+
+    /// Never asked: its store is in one database, and starts whole.
+    fn let_go(&self, partition: &str, _: &[meridian_changes::Change]) {
+        self.reset(partition);
+    }
 }
 
 /// The store's schema checked at a start: waited for until its migrate has

@@ -5,7 +5,9 @@
 use super::super::crossed::one::reads_of_one;
 use super::super::placing::moved_by_request;
 use super::*;
-use meridian_bor::store::StoreError;
+use meridian_bor::reader::ReaderStore;
+use meridian_bor::store::{Mark, StoreError};
+use meridian_bus::read_after::{begin_read, primary_answered_part};
 use meridian_changes::moves::points;
 
 /// A partition of group 1's the record places in database 0, database 1 --
@@ -42,6 +44,41 @@ fn each_read_naming_an_account_is_answered_while_another_database_is_silent() {
     });
     runtime.shutdown_background();
     assert!(late.is_empty(), "{late:?}");
+}
+
+/// The heads of an account's partition too, of a reader whose primary
+/// answered part of the read: asked of that partition's database alone.
+/// Before, every database's were. What the reader has applied is said of
+/// the partitions asked for and no other.
+#[test]
+fn a_readers_heads_of_a_partition_are_read_while_another_database_is_silent() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(8)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (h, _swept, account) = beside_a_silent_database("ACC-SILENT-H").await;
+        let primary = Arc::clone(&h.zero.1);
+        let asked = tokio::task::spawn_blocking(move || {
+            let partition = primary.partition_of(&account).unwrap();
+            let applied = Mark::from([(partition.clone(), 1), ("P-OTHER".to_string(), 9)]);
+            let reader =
+                ReaderStore::new(primary, None, 1 << 20, Arc::new(move || applied.clone()));
+            let asked = std::slice::from_ref(&partition);
+            begin_read();
+            let here = reader.heads_of(asked).unwrap();
+            assert_eq!(here, Mark::from([(partition.clone(), 1)]));
+            primary_answered_part();
+            let heads = reader.heads_of(asked);
+            (partition, heads)
+        });
+        let answered = tokio::time::timeout(SERVED_WITHIN, asked).await;
+        let (partition, heads) = answered.expect("within the bound").unwrap();
+        let heads = heads.expect("the partition's own database answers");
+        assert!(heads.len() == 1 && heads[&partition] > 0, "{heads:?}");
+    });
+    runtime.shutdown_background();
 }
 
 /// Its lifecycle events too, asked over the bus: marked by its partition's

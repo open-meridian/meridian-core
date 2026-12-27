@@ -79,6 +79,7 @@ impl PostgresStore {
         record: Option<(Arc<OpenRecord>, Arc<Seated>)>,
     ) {
         let Some((open, seated)) = record else {
+            // INTERIM(v33): a lake writer with no lease and one database, up while the control database's Secret is missing and no migrate has stamped its heads, writes new datasets the ownership record does not name; they go unnamed until the next migrate told that record, which names them from their heads
             return;
         };
         for store in stores {

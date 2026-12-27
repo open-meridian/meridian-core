@@ -5,6 +5,7 @@ use meridian_changes::{Change, ChangeLog, Page, ReadChangesReply, ReadError};
 use super::*;
 
 mod at_a_broker;
+mod followed;
 mod ready;
 pub(super) use ready::{count, follow_as};
 mod refused;
@@ -170,6 +171,7 @@ async fn a_catch_up_that_found_the_head_below_and_a_read_back_that_found_it_whol
 struct Applied {
     changes: Mutex<Vec<u64>>,
     resets: Mutex<Vec<String>>,
+    let_go: Mutex<Vec<u64>>,
 }
 
 impl Apply for Applied {
@@ -181,6 +183,10 @@ impl Apply for Applied {
     }
     fn reset(&self, partition: &str) {
         self.resets.lock().unwrap().push(partition.to_string());
+    }
+    fn let_go(&self, _: &str, changes: &[Change]) {
+        let sequences = changes.iter().map(|c| c.sequence);
+        self.let_go.lock().unwrap().extend(sequences);
     }
 }
 
@@ -597,6 +603,8 @@ impl ChangeLog for Record {
             }
             if partition == meridian_changes::CONTROL {
                 shape.controls += 1;
+            }
+            if partition == meridian_changes::CONTROL && !shape.heads.contains_key(partition) {
                 return Ok(ReadChangesReply {
                     head: 0,
                     epoch: shape.control_epoch,
