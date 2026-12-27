@@ -171,6 +171,9 @@ pub(crate) struct Books {
     by_use: BTreeMap<u64, String>,
     bytes: usize,
     tick: u64,
+    /// The raises on new database timelines these books are held past
+    /// ([`Books::follow_timelines`]).
+    timelines: u64,
 }
 
 impl Books {
@@ -266,6 +269,19 @@ impl Books {
         self.held.clear();
         self.by_use.clear();
         self.bytes = 0;
+    }
+
+    /// Drops every book where a store here raised its epoch on a new
+    /// database timeline since, whichever call met it (contract v30, stage
+    /// C): the record lost what a book held may hold. The raise is counted
+    /// before the look that made it settles, and every connection taken on
+    /// the new timeline waits for that: no read there comes before the count.
+    fn follow_timelines(&mut self) {
+        let raised = meridian_changes::timeline::raised();
+        if self.timelines != raised {
+            self.timelines = raised;
+            self.forget_all();
+        }
     }
 
     fn raise(&mut self, account: &str) {
@@ -453,8 +469,11 @@ impl Writer {
         self.stamped.clone()
     }
 
+    /// The books held, none of them from before a new database timeline.
     fn books(&self) -> std::sync::MutexGuard<'_, Books> {
-        self.books.lock().expect("the book's hot layer is poisoned")
+        let mut books = (self.books.lock()).expect("the book's hot layer is poisoned");
+        books.follow_timelines();
+        books
     }
 
     /// How many books it holds, and their bytes.
@@ -487,6 +506,7 @@ impl Store for Writer {
             let key = self.placement_key(account_id)?;
             self.inner.place_first(account_id, &key)?;
         }
+        let timelines = self.books().timelines;
         let acted = self.inner.act_stamped(
             account_id,
             message_id,
@@ -507,12 +527,15 @@ impl Store for Writer {
         let acted = acted?;
         if let Acted::Committed(decided) = &acted {
             // An account moving away is not held here: its next acts are
-            // another partition's, perhaps another group's (step 3d).
-            if crate::journal::closes(&decided.entry).is_some() {
-                self.books().forget(account_id);
+            // another partition's, perhaps another group's (step 3d). Nor is
+            // a book of a commit a new timeline may have lost since.
+            let mut books = self.books();
+            if crate::journal::closes(&decided.entry).is_some() || books.timelines != timelines {
+                books.forget(account_id);
             } else {
-                self.books().put_decided(decided.book.clone(), self.bound);
+                books.put_decided(decided.book.clone(), self.bound);
             }
+            drop(books);
             // Told by the store's own commit, with the epoch it committed
             // under ([`Store::on_commit`]): never here, where only the
             // writer's epoch could be read again after the commit.
@@ -630,13 +653,8 @@ impl Store for Writer {
     }
 
     fn follow_timeline(&self) -> Result<meridian_changes::timeline::Timeline> {
-        let found = self.inner.follow_timeline()?;
-        // The record lost what a book held may hold (contract v30, stage
-        // C): none is kept past it; each is read again from the record.
-        if matches!(found, meridian_changes::timeline::Timeline::Moved(_)) {
-            self.books().forget_all();
-        }
-        Ok(found)
+        // The books held go by the raise's count ([`Books::follow_timelines`]).
+        self.inner.follow_timeline()
     }
 
     fn read_changes(

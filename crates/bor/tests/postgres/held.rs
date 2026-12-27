@@ -487,6 +487,102 @@ async fn a_held_book_is_behind_a_mark_of_a_later_token_at_a_lower_sequence() {
     blocking(move || drop((bus, store, writer, beside, first, url)));
 }
 
+/// The writer's database on a new timeline that lost `account`'s entries
+/// after its `kept`-th, met by a read's look at the heads and not by the
+/// timer's: that read raised the epoch, and the timer finds nothing moved.
+fn failed_over(url: &str, store: &PostgresStore, writer: &Writer, account: &str, kept: usize) {
+    use meridian_changes::timeline::Timeline;
+    lose_tail(url, account, kept);
+    let mut admin = postgres::Client::connect(url, postgres::NoTls).unwrap();
+    let another = "UPDATE book_partition_head SET database_identity = 'another/00000001' \
+                   WHERE partition = 'control'";
+    admin.execute(another, &[]).unwrap();
+    let before = store.epoch();
+    store.known_by("another/00000001");
+    store.timeline_watch().unsettled();
+    writer.heads().unwrap();
+    assert_eq!(store.epoch(), before + 1, "raised by the read's look");
+    assert_eq!(writer.follow_timeline().unwrap(), Timeline::Same);
+}
+
+/// A book held of what a store failover lost answers no read once the epoch
+/// is raised, whichever call met the new timeline: one a commit here
+/// decided, for a read that names the later token; one a read put, naming
+/// no mark; and one whose read was under way. Before, only the timer's own
+/// look dropped them, and a read's left them all.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_held_book_of_lost_entries_outlives_a_timeline_a_read_met_first() {
+    let (url, first) = blocking(isolated);
+    let broker = broker();
+    let (bus, store, writer) = blocking(|| held_member(&url, None, &broker));
+    blocking(|| store.adopt()).unwrap();
+    blocking(|| store.follow_timeline()).unwrap();
+    let account = unique("ACC-HELD-FAILED-OVER");
+    open(&bus, &account, "INS-AAPL").await;
+    for n in 1..=3 {
+        write_once(&bus, &account, n).await.unwrap();
+    }
+    let partition = blocking(|| store.partition_now(&account)).unwrap().unwrap();
+    let written = blocking(|| entries_of(&url, &account)).len();
+
+    // Decided by a commit here.
+    blocking(|| failed_over(&url, &store, &writer, &account, written - 1));
+    let (stored, at) = in_store(&url, &store, &account, &partition);
+    let epoch = store.epoch();
+    let later = meridian_pb::v1::PartitionSequence {
+        partition: partition.clone(),
+        generation: 0,
+        epoch,
+        sequence: at as u64,
+    };
+    let read = read_marked(&bus, &writer, &account, Some(later));
+    assert_eq!(read, stored, "a commit's");
+
+    // Read, naming no mark.
+    blocking(|| writer.rebuild()).unwrap();
+    assert_eq!(read_after(&bus, &writer, &account, None), stored);
+    blocking(|| failed_over(&url, &store, &writer, &account, written - 2));
+    let (stored, _) = in_store(&url, &store, &account, &partition);
+    let read = read_after(&bus, &writer, &account, None);
+    assert_eq!(read, stored, "a read's, of no mark");
+
+    // Under way as the timeline moved: answered to its own caller, not held.
+    let (go, under_way) = parked_read(&writer, &account);
+    blocking(|| failed_over(&url, &store, &writer, &account, written - 3));
+    let (stored, _) = in_store(&url, &store, &account, &partition);
+    go.send(()).unwrap();
+    blocking(|| under_way.join()).unwrap();
+    let read = read_after(&bus, &writer, &account, None);
+    assert_eq!(read, stored, "one under way");
+
+    // Decided by a commit that a raise came beside: held at its commit by a
+    // trigger waiting on this session's lock, while the count moves.
+    blocking(|| writer.rebuild()).unwrap();
+    let mut admin = blocking(|| postgres::Client::connect(&url, postgres::NoTls)).unwrap();
+    let waits = "CREATE FUNCTION held_commit() RETURNS trigger LANGUAGE plpgsql AS $$ \
+                 BEGIN PERFORM pg_advisory_xact_lock(7107); RETURN NULL; END $$; \
+                 CREATE CONSTRAINT TRIGGER held_commit AFTER INSERT ON book_entry \
+                 DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION held_commit(); \
+                 SELECT pg_advisory_lock(7107)";
+    blocking(|| admin.batch_execute(waits)).unwrap();
+    let beside = async {
+        blocking(|| loop {
+            let waiting = "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' \
+                           AND NOT granted AND objid = 7107";
+            if admin.query_one(waiting, &[]).unwrap().get::<_, i64>(0) > 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        });
+        meridian_changes::timeline::count_raised();
+        blocking(|| admin.batch_execute("SELECT pg_advisory_unlock(7107)")).unwrap();
+    };
+    let (written, ()) = tokio::join!(write_once(&bus, &account, 4), beside);
+    written.unwrap();
+    assert_eq!(writer.held().0, 0, "one decided as the timeline moved");
+    blocking(move || drop((admin, bus, store, writer, first, url)));
+}
+
 /// An act answered by a failure may have landed: the book held is dropped,
 /// and the next read is the store's. Before, it went on answering without
 /// the entry. Another member's entry stands for the one that landed.
