@@ -52,10 +52,11 @@ pub(super) struct Looked {
 
 impl Looked {
     /// Whether the row of `partition` said its owner's token, and so decided
-    /// what is held of it. One that says none, as a row another database let
-    /// go, decides nothing: what was applied is read back.
+    /// what is held of it. One that says none, or that is let go, as every
+    /// row of it is from a move's close to its open, decides nothing: what
+    /// was applied is read back.
     pub(super) fn decided(&self, partition: &str) -> bool {
-        self.heads.get(partition).is_some_and(|row| row.epoch != 0)
+        self.heads.get(partition).is_some_and(Head::is_an_owners)
     }
 }
 
@@ -93,7 +94,7 @@ impl Following {
     }
 
     /// The primary's heads, as [`Self::heads`] reads them, each partition
-    /// whose row says another token than the one said of it held from that
+    /// whose owner's row says another token than the one said of it held from that
     /// row: what is held of it dropped. Where they are of another generation,
     /// the tail is subscribed to again first and the rows read after, so no
     /// page heard before is applied, and none after the rows is missed.
@@ -124,7 +125,7 @@ impl Following {
         let mut moved = false;
         for (partition, row) in &rows {
             let said = self.followed.stands(partition).unwrap_or_default();
-            if row.epoch != 0 && (row.generation, row.epoch) != (said.generation, said.epoch) {
+            if row.is_an_owners() && (row.generation, row.epoch) != (said.generation, said.epoch) {
                 self.hold_from(domain, partition, *row, behind);
                 moved = true;
             }
@@ -168,7 +169,7 @@ impl Following {
         };
         let said = self.followed.stands(partition).unwrap_or_default();
         rows.get(partition).is_none_or(|row| {
-            row.epoch == 0 || (row.generation, row.epoch) == (said.generation, said.epoch)
+            !row.is_an_owners() || (row.generation, row.epoch) == (said.generation, said.epoch)
         })
     }
 }

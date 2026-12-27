@@ -89,7 +89,10 @@ impl Followed {
         Arc::new(Self::at(start.collect(), None))
     }
 
-    fn at(start: HashMap<String, Head>, beginning: Option<Beginning>) -> Self {
+    fn at(mut start: HashMap<String, Head>, beginning: Option<Beginning>) -> Self {
+        for at in start.values_mut() {
+            at.let_go = false;
+        }
         Self {
             says_tokens: AtomicBool::new(start.values().any(|at| at.epoch != 0)),
             at: Mutex::new(start),
@@ -181,8 +184,13 @@ impl Followed {
     }
 
     /// `partition` begun or reset at `head`, its head as the store's row said
-    /// it: the one way a token comes to be said.
+    /// it: the one way a token comes to be said. That the row was let go is
+    /// the row's, and no word of where this reader stands.
     pub(super) fn say(&self, partition: &str, head: Head) {
+        let head = Head {
+            let_go: false,
+            ..head
+        };
         self.says_tokens
             .fetch_or(head.epoch != 0, Ordering::Relaxed);
         let mut at = self.at.lock().expect("followed poisoned");

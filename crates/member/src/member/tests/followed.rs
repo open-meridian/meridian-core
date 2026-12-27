@@ -108,6 +108,7 @@ impl Databases {
                     generation,
                     epoch,
                     sequence,
+                    ..Head::default()
                 };
                 (item, head)
             });
@@ -804,6 +805,7 @@ async fn a_row_a_pages_look_did_not_read_is_asked_for_again() {
             generation: 1,
             epoch: 6,
             sequence,
+            ..Head::default()
         };
         Some(head.to_string())
     };

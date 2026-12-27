@@ -174,10 +174,72 @@ fn an_item_in_two_databases_is_at_the_head_of_the_later_token() {
         generation,
         epoch,
         sequence,
+        ..Head::default()
     };
     let answered = heads_answering(&named(&[("A", Some(1))]), 2, |database| {
         let head = [at(1, 5, 100), at(2, 5, 90)][database as usize];
         Ok([("A".to_string(), head)].into())
     });
     assert_eq!(answered.unwrap().heads["A"], at(2, 5, 90));
+}
+
+fn let_go(generation: u32, epoch: u64, sequence: u64) -> Head {
+    Head {
+        generation,
+        epoch,
+        sequence,
+        let_go: true,
+    }
+}
+
+/// What three databases answer of one item, each its row where it has one.
+fn of_one_item(place: Option<u32>, rows: [Option<Head>; 3]) -> Head {
+    let answered = heads_answering(&named(&[("A", place)]), 3, |database| {
+        let row = rows[database as usize].map(|head| ("A".to_string(), head));
+        Ok(row.into_iter().collect::<HashMap<_, _>>())
+    });
+    answered.unwrap().heads["A"]
+}
+
+/// From a move's close to its open every row of an item is let go: its head
+/// is where the record places it, its move's source, never an older copy's
+/// that stands past that since a tail was lost, and it says no token. The
+/// highest only where the record places it nowhere, or no row is there.
+#[test]
+fn an_item_let_go_everywhere_is_at_the_head_where_the_record_places_it() {
+    let (source, target, older) = (let_go(1, 7, 85), let_go(1, 0, 85), let_go(1, 5, 90));
+    for (place, rows) in [
+        (0, [source, target, older]),
+        (1, [older, source, target]),
+        (2, [target, older, source]),
+    ] {
+        assert_eq!(of_one_item(Some(place), rows.map(Some)), let_go(0, 0, 85));
+        assert_eq!(of_one_item(None, rows.map(Some)), let_go(0, 0, 90));
+    }
+    let unseen = of_one_item(Some(0), [None, Some(target), Some(older)]);
+    assert_eq!(unseen, let_go(0, 0, 90));
+    // Open anywhere, it is there, wherever the record was read to place it.
+    let open = Head {
+        let_go: false,
+        ..source
+    };
+    assert_eq!(of_one_item(Some(2), [Some(open), None, Some(older)]), open);
+}
+
+/// Only a let-go row of it answered, and the record places it nowhere: its
+/// owner's may be in the silent database, so it is left to begin.
+#[test]
+fn an_item_only_let_go_beside_a_silent_database_is_left_to_begin() {
+    let ask = |database| match database {
+        1 => Err("no route to it".into()),
+        0 => Ok([("A".to_string(), let_go(1, 0, 90))].into()),
+        _ => Ok(HashMap::new()),
+    };
+    let answered = heads_answering(&named(&[("A", None)]), 3, ask).unwrap();
+    assert_eq!(silent(&answered), [("A", 1)]);
+    assert_eq!(answered.heads.get("A"), None);
+    // Its move's source, by the record: all there is of it, and taken.
+    let answered = heads_answering(&named(&[("A", Some(0))]), 3, ask).unwrap();
+    assert_eq!(silent(&answered), []);
+    assert_eq!(answered.heads["A"], let_go(0, 0, 90));
 }

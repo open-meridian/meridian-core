@@ -27,6 +27,7 @@ mod shares;
 
 use std::sync::Arc;
 
+use meridian_bus::read_after::Head;
 use meridian_changes::groups::Groups;
 use meridian_domain::v1::{AccountAttributes, AccountFigures, BookPosition, Break};
 
@@ -40,7 +41,7 @@ use crate::store::{
 mod taking;
 
 mod pages;
-use pages::{merge_mark, without_its_control, Filled, Reached};
+use pages::{without_its_control, Filled, Reached};
 
 /// A book member's stores, one per database, database 0 first.
 pub struct Spread {
@@ -988,13 +989,18 @@ impl Store for Spread {
     }
 
     fn heads(&self) -> Result<Mark> {
-        let mut out = Mark::new();
-        for store in &self.stores {
+        let mut each = Vec::with_capacity(self.stores.len());
+        for (database, store) in (0..).zip(&self.stores) {
             let mut heads = store.heads()?;
             without_its_control(store.database_number(), &mut heads);
-            merge_mark(&mut out, heads);
+            each.push((database, heads));
         }
-        Ok(out)
+        if let [(_, only)] = &mut each[..] {
+            return Ok(std::mem::take(only));
+        }
+        let recorded = self.own().looks_up_in_record();
+        let named = |partition: &str| recorded.then(|| self.of(partition));
+        Ok(Head::over(each, named).into_iter().collect())
     }
 
     fn heads_of(&self, partitions: &[String]) -> Result<Mark> {

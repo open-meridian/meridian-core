@@ -287,6 +287,7 @@ fn at(generation: u32, epoch: u64, sequence: u64) -> meridian_bus::read_after::H
         generation,
         epoch,
         sequence,
+        ..Default::default()
     }
 }
 

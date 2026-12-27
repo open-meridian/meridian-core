@@ -48,6 +48,11 @@ pub struct Head {
     pub generation: u32,
     pub epoch: u64,
     pub sequence: u64,
+    /// Whether the row it was read from is let go: a copy a move left in
+    /// another database, or the partition itself from its move's close to
+    /// its open. Known in the process that read the row, and while the heads
+    /// of several databases are merged; no mark, watermark or session says it.
+    pub let_go: bool,
 }
 
 impl Head {
@@ -68,20 +73,70 @@ impl Head {
     }
 
     /// The later of two heads of one partition, its owner's and the copy
-    /// another database let go: by the token and then the sequence. Where one
-    /// says no token, as a head that only points to another database, the
-    /// higher sequence, and the one that says a token of two equal.
-    ///
-    /// Right only where the head that says no token is not past its owner's.
-    /// An owner that lost a tail can stand below one: (1,7,85) and a let-go
-    /// (0,0,90) give (0,0,90). Over three the order counts too: (1,5,100),
-    /// (1,6,85) and (0,0,90) give (0,0,90), or (1,5,100) with the last two
-    /// merged first. Neither head says which is the owner's.
+    /// another database let go. The one open before one let go, whatever
+    /// their sequences: an owner that lost a tail stands below a copy made
+    /// before. Of two open, by the token and then the sequence; where one
+    /// says no token, the higher sequence, and the one that says a token of
+    /// two equal. Of two let go, neither is known to be its owner's: the
+    /// higher sequence under no token, which [`Self::over`] takes only where
+    /// the record places the partition in neither.
     pub fn later(self, other: Head) -> Head {
-        match other.reached(&self) && (!self.reached(&other) || other.epoch != 0) {
-            true => other,
-            false => self,
+        match (self.let_go, other.let_go) {
+            (false, true) => self,
+            (true, false) => other,
+            (true, true) => Self::closed_at(self.sequence.max(other.sequence)),
+            (false, false) => {
+                match other.reached(&self) && (!self.reached(&other) || other.epoch != 0) {
+                    true => other,
+                    false => self,
+                }
+            }
         }
+    }
+
+    /// Each item's head over the `databases` that answered, by number, in
+    /// any order: the one its owner's row gives ([`Self::later`]). Where
+    /// every row of it is let go, as from a move's close to its open, that of
+    /// the database the record names for it (`named`), its move's source, or
+    /// the highest where that gives none; under no token either way, so it
+    /// decides nothing. The one place several databases' heads are merged.
+    pub fn over<H>(
+        databases: impl IntoIterator<Item = (u32, H)>,
+        named: impl Fn(&str) -> Option<u32>,
+    ) -> HashMap<String, Head>
+    where
+        H: IntoIterator<Item = (String, Head)>,
+    {
+        let mut heads: HashMap<String, Head> = HashMap::new();
+        let mut placed: HashMap<String, Head> = HashMap::new();
+        for (database, held) in databases {
+            for (item, head) in held {
+                if head.let_go && named(&item) == Some(database) {
+                    placed.insert(item.clone(), head);
+                }
+                let at = heads.entry(item).or_insert(head);
+                *at = at.later(head);
+            }
+        }
+        for (item, at) in heads.iter_mut().filter(|(_, at)| at.let_go) {
+            let sequence = placed.get(item).unwrap_or(at).sequence;
+            *at = Self::closed_at(sequence);
+        }
+        heads
+    }
+
+    /// Of a row let go at `sequence`, under no token.
+    fn closed_at(sequence: u64) -> Head {
+        Head {
+            let_go: true,
+            ..sequence.into()
+        }
+    }
+
+    /// Whether it is its owner's row, under its owner's token: what a reader
+    /// holds a partition from. One let go decides nothing, whatever it says.
+    pub fn is_an_owners(&self) -> bool {
+        !self.let_go && self.epoch != 0
     }
 
     /// Where a session that stood here stands once it has seen `seen`: at
@@ -116,6 +171,7 @@ impl From<&PartitionSequence> for Head {
             generation: at.generation,
             epoch: at.epoch,
             sequence: at.sequence,
+            let_go: false,
         }
     }
 }
@@ -805,6 +861,7 @@ mod tests {
             generation,
             epoch,
             sequence,
+            ..Head::default()
         }
     }
 
@@ -859,6 +916,50 @@ mod tests {
         assert_eq!(at(0, 0, 101).having_seen(at(1, 6, 100)), at(0, 0, 101));
         assert_eq!(Head::from(7).having_seen(3.into()), 7.into());
         assert_eq!(Head::from(3).having_seen(7.into()), 7.into());
+    }
+
+    /// Every order the heads of three databases can be merged in, and the
+    /// two of them.
+    fn merged(heads: [Head; 3]) -> Vec<Head> {
+        let [a, b, c] = heads;
+        let orders = [
+            [a, b, c],
+            [a, c, b],
+            [b, a, c],
+            [b, c, a],
+            [c, a, b],
+            [c, b, a],
+        ];
+        let from_left = orders.map(|[a, b, c]| a.later(b).later(c));
+        let from_right = orders.map(|[a, b, c]| a.later(b.later(c)));
+        from_left.into_iter().chain(from_right).collect()
+    }
+
+    /// M2 section 5: an open row before any let go, whatever their sequences
+    /// and tokens and in whatever order they are merged. Before, (1,7,85)
+    /// beside a let-go (0,0,90) gave the latter, and over three the order
+    /// counted.
+    #[test]
+    fn an_open_row_is_taken_before_any_let_go_one() {
+        let let_go = |head: Head| Head {
+            let_go: true,
+            ..head
+        };
+        let owner = at(1, 7, 85);
+        for copy in [at(0, 0, 90), at(1, 0, 90), at(1, 8, 90), at(1, 6, 10)].map(let_go) {
+            assert_eq!(owner.later(copy), owner, "{copy:?}");
+            assert_eq!(copy.later(owner), owner, "{copy:?}");
+        }
+        let copies = [let_go(at(1, 5, 100)), let_go(at(0, 0, 90))];
+        for head in merged([copies[0], at(1, 6, 85), copies[1]]) {
+            assert_eq!(head, at(1, 6, 85));
+        }
+        // An owner whose store says no token yet.
+        assert_eq!(copies[0].later(7.into()), 7.into());
+        // Each let go: the furthest, under no token.
+        for head in merged([copies[0], let_go(at(1, 6, 85)), copies[1]]) {
+            assert_eq!(head, let_go(100.into()));
+        }
     }
 
     /// A member that says its heads under their tokens.

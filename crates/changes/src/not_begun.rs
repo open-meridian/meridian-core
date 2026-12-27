@@ -70,8 +70,8 @@ impl From<&str> for NoneServes {
 /// What the databases that answered hold, and what the rest are named for.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Answered {
-    /// Each item's head under the token its store says, the later where a
-    /// move left one in two ([`Head::later`]).
+    /// Each item's head under the token its store says, its owner's where a
+    /// move left a row of it in two ([`Head::over`]).
     pub heads: HashMap<String, Head>,
     /// Each item the record names in a database that did not answer: none
     /// has a head above, though a move left one in a database that did.
@@ -103,9 +103,10 @@ impl Answered {
 /// every one is, the first failure is the answer.
 ///
 /// `named` is the record's word on each item ([`crate::reach::Reach::named`]),
-/// read before this. `control` is database 0's. An item the record places
-/// nowhere yet may be in the silent one, unless a head of it answered. Its
-/// head is said apart from the rest ([`Answered::control`]).
+/// read before this. An item the record places nowhere yet may be in the
+/// silent one, unless a head of it answered that is not let go: one that is
+/// may stand past its owner's, or behind it. `control` is database 0's, its
+/// head said apart from the rest ([`Answered::control`]).
 ///
 /// `ask` answers only for a database connected, verified and seeded: its
 /// caller's to hold.
@@ -118,7 +119,7 @@ pub fn heads_answering<H: Into<Head>>(
         let heads = ask(database)?.into_iter();
         Ok(heads.map(|(item, head)| (item, head.into())).collect())
     };
-    let mut heads: HashMap<String, Head> = HashMap::new();
+    let mut answers = Vec::new();
     let mut control = None;
     let mut quiet: Vec<Silent> = Vec::new();
     let mut unheard = BTreeSet::new();
@@ -127,10 +128,7 @@ pub fn heads_answering<H: Into<Head>>(
             Ok(mut held) => {
                 let its = held.remove(crate::CONTROL).filter(|_| database == 0);
                 control = control.or(its);
-                for (item, head) in held {
-                    let at = heads.entry(item).or_insert(head);
-                    *at = at.later(head);
-                }
+                answers.push((database, held));
             }
             Err(withheld) => {
                 let why = match withheld {
@@ -150,9 +148,10 @@ pub fn heads_answering<H: Into<Head>>(
             unheard: Some(unheard),
         });
     }
+    let mut heads = Head::over(answers, |item| named.get(item).copied().flatten());
     let in_a_silent_one = |item: &str, database: Option<u32>| match database {
         Some(database) => quiet.iter().find(|silent| silent.database == database),
-        None => quiet.first().filter(|_| !heads.contains_key(item)),
+        None => (quiet.first()).filter(|_| heads.get(item).is_none_or(|head| head.let_go)),
     };
     let of_control = (crate::CONTROL, Some(0));
     let silent: BTreeMap<String, Silent> = named

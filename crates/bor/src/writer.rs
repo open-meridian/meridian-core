@@ -987,6 +987,7 @@ mod tests {
             generation: 1,
             epoch,
             sequence,
+            ..Head::default()
         };
         let book = |sequence: u64| {
             let mut book = Book::new("ACC-1", "P0");

@@ -116,6 +116,7 @@ impl PostgresStore {
             sequence: head.get::<_, i64>(0).max(0) as u64,
             generation: head.get::<_, i32>(1).max(0) as u32,
             epoch: head.get::<_, i64>(2).max(0) as u64,
+            ..Head::default()
         };
         Ok((head.generation > 0).then_some(head))
     }
