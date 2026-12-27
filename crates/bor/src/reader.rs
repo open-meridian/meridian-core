@@ -46,8 +46,8 @@ use crate::store::{
 use crate::writer::Books;
 
 /// A reader member's applied position: each partition's head as far as it
-/// has applied the writer's change log. Its sequences alone, with no token:
-/// what it applied is not told under one yet.
+/// has applied the writer's change log, under the token said of it: the one
+/// its row had as the partition was last held from it.
 pub type Applied = Arc<dyn Fn() -> Mark + Send + Sync>;
 
 /// A reader member's book: its books held over the primary, the primary,
