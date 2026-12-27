@@ -31,6 +31,8 @@ use super::super::asked::{NotTaking, NOT_READY_NO_CONNECTION, READY};
 use super::super::refused::{while_writing, REFUSED_BY_THE_BROKER};
 use super::*;
 
+mod refused_at_the_login;
+
 /// The server of the test cluster whose grants are behind the others'.
 const REFUSES: &str = "core-test-nats-a";
 const SECOND: Duration = Duration::from_secs(1);
@@ -768,6 +770,11 @@ impl Relay {
 #[test]
 #[ignore = "needs the test broker: make test-broker runs it"]
 fn a_standby_that_loses_its_connection_takes_no_free_lease_until_it_is_back_and_asked() {
+    logged(loses_its_connection);
+}
+
+/// Runs `test` on a runtime whose threads log to it alone.
+fn logged<F: std::future::Future<Output = ()>>(test: impl FnOnce(Warned) -> F) {
     let log = Warned::default();
     let dispatch = tracing::Dispatch::new(
         tracing_subscriber::fmt()
@@ -785,7 +792,7 @@ fn a_standby_that_loses_its_connection_takes_no_free_lease_until_it_is_back_and_
         .on_thread_start(move || std::mem::forget(tracing::dispatcher::set_default(&dispatch)))
         .build()
         .unwrap();
-    runtime.block_on(loses_its_connection(log));
+    runtime.block_on(test(log));
 }
 
 async fn loses_its_connection(log: Warned) {

@@ -2201,9 +2201,10 @@ test-broker: network runtime-image tests-image
 	@# server refuses takes the Lease only where it is held. Each makes
 	@# members until the client library has picked the server it needs, so
 	@# they take a minute or two; what each saw is printed (--nocapture).
-	@# The last is at the one-server broker, through a relay it stops: a
+	@# The last two go through a relay from the one-server broker: a
 	@# standby with no connection takes no free Lease until it is back and
-	@# heard.
+	@# heard; and members moved to the cluster, which does not know their
+	@# login, take nothing there, the writer giving its Lease up.
 	@$(COMPOSE_TEST) run --rm -T -e MERIDIAN_JUNIT_RUN=broker-seat tests \
 		run-tests -p meridian-member --lib -- --ignored --exact --nocapture \
 		member::tests::at_a_broker::a_writer_refused_at_one_server_and_held_at_the_next_keeps_its_lease \
@@ -2212,6 +2213,7 @@ test-broker: network runtime-image tests-image
 		member::tests::at_a_broker::a_connection_made_again_has_its_number_within_the_wait_and_a_refusal_is_counted_on_it \
 		member::tests::at_a_broker::a_standby_whose_tail_one_server_refuses_takes_the_lease_only_where_its_tail_is_held \
 		member::tests::at_a_broker::a_standby_that_loses_its_connection_takes_no_free_lease_until_it_is_back_and_asked \
+		member::tests::at_a_broker::refused_at_the_login::a_writer_whose_login_the_broker_refuses_gives_its_lease_up_and_no_standby_takes_it \
 		>.test-broker-seat.log 2>&1 \
 		|| { echo "test-broker FAILED: the seat at a real broker. The last 60 lines, and the whole of it in .test-broker-seat.log:" >&2; \
 		     tail -60 .test-broker-seat.log >&2; exit 1; }
@@ -2220,7 +2222,8 @@ test-broker: network runtime-image tests-image
 			standbys_one_server_refuses_take_no_free_lease_and_no_ask_of_theirs_reads_as_taken \
 			a_connection_made_again_has_its_number_within_the_wait_and_a_refusal_is_counted_on_it \
 			a_standby_whose_tail_one_server_refuses_takes_the_lease_only_where_its_tail_is_held \
-			a_standby_that_loses_its_connection_takes_no_free_lease_until_it_is_back_and_asked; do \
+			a_standby_that_loses_its_connection_takes_no_free_lease_until_it_is_back_and_asked \
+			a_writer_whose_login_the_broker_refuses_gives_its_lease_up_and_no_standby_takes_it; do \
 		grep -q "$$ran" .test-broker-seat.log \
 			|| { echo "test-broker FAILED: $$ran did not run (.test-broker-seat.log)" >&2; exit 1; }; \
 	done
