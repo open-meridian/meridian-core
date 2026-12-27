@@ -69,7 +69,7 @@ impl Prompts {
             return;
         };
         for (partition, wanted, at) in behind {
-            let (Some(token), Some(_)) = (wanted.token(), at.token()) else {
+            let (Some(token), true) = (wanted.token(), at.let_go || at.token().is_some()) else {
                 continue;
             };
             if at.sequence < wanted.sequence || !asked_of.insert(partition.clone()) {
@@ -89,16 +89,16 @@ impl Prompts {
     }
 
     /// Whether a read still waits for a token above the one its partition
-    /// stands under in `standing`: a look made since it asked may have
-    /// answered it.
+    /// stands under in `standing`, or for any where that is a let-go row's: a
+    /// look made since it asked may have answered it.
     pub fn awaited(&self, domain: &str, standing: &HashMap<String, Head>) -> bool {
         let mut stores = self.stores.lock().expect("prompts poisoned");
         let Some(store) = stores.get_mut(domain) else {
             return false;
         };
         for (partition, asked) in &mut store.partitions {
-            let stands = standing.get(partition).and_then(Head::token);
-            asked.waiting.retain(|token| stands < Some(*token));
+            let at = standing.get(partition).copied().unwrap_or_default();
+            (asked.waiting).retain(|token| at.let_go || at.token() < Some(*token));
         }
         (store.partitions.values()).any(|asked| !asked.waiting.is_empty())
     }
@@ -227,6 +227,24 @@ mod tests {
         look(&prompts, Some(&rows(at(5, 90))));
         for epoch in 6..9 {
             assert!(!asks(&prompts, at(epoch, 90)), "not shown: {epoch}");
+        }
+    }
+
+    /// At a row let go under (1, 6), or under no token, a read of a lower
+    /// token is asked for, and until an owner's row is stood at.
+    #[test]
+    fn a_token_below_a_let_go_rows_is_asked_for_until_an_owners_is_stood_at() {
+        for epoch in [6, 0] {
+            let prompts = Prompts::default();
+            prompts.follow("book");
+            let let_go = Head {
+                let_go: true,
+                ..at(epoch, 92)
+            };
+            let behind = [("P0".to_string(), at(5, 92), let_go)];
+            prompts.held("book", &behind, &mut BTreeSet::new());
+            assert!(prompts.awaited("book", &rows(let_go)), "epoch {epoch}");
+            assert!(!prompts.awaited("book", &rows(at(5, 92))));
         }
     }
 

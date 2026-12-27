@@ -233,3 +233,95 @@ async fn a_read_left_behind_by_its_token_alone_as_it_waits_has_the_rows_looked_a
     assert_eq!(reader.changes(), [88, 89, 90]);
     assert_eq!(reader.asked() - asked, 1);
 }
+
+/// A reader at P0's let-go row, (1,6,90), its rows still the source's; the
+/// target writes under (1,5) as it opens.
+async fn at_a_let_go_row(bound: Duration) -> (Arc<Record>, Reader) {
+    let record = Record::of(&[("P0", 90)]);
+    record.shape(|shape| shape.epoch = 5);
+    let start = Head {
+        let_go: true,
+        ..at(1, 6, 90)
+    };
+    let reader = reading(&record, start, bound).await;
+    (record, reader)
+}
+
+/// The pages of 91 and 92 as the target publishes them, each read from its
+/// writer; no look decides meanwhile.
+async fn hears_91_and_92(record: &Record, reader: &Reader) {
+    for next in [91, 92] {
+        record.head("P0", next);
+        let page = [written(record, next, 5)];
+        meridian_changes::publish(&reader.bus, "book", next - 1, &page);
+        until("its page applied", || {
+            reader.changes().last() == Some(&next)
+        })
+        .await;
+    }
+    assert_eq!(reader.stands(), at(1, 6, 92), "nothing decided");
+    // Another process's commits, though this one's bus published them.
+    reader.bus.reads_after().forget("book");
+}
+
+/// The CTO's rule of 2026-12-27: a let-go row decides nothing, a read's
+/// "reached" too. The source's token is above the target's here, and says
+/// nothing of what the target wrote: a read naming the target's waits, and
+/// goes to the primary, whether or not its pages were heard.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_let_go_rows_token_answers_no_read_of_the_targets_before_its_pages() {
+    let (record, reader) = at_a_let_go_row(Duration::from_millis(200)).await;
+    record.head("P0", 92);
+    reader.rows.closed.store(false, Ordering::SeqCst);
+    reader.raise(5);
+    let (held, took) = reader.read_naming(at(1, 5, 92)).await;
+    assert_eq!(held, Ok(Held::FromPrimary), "after {took:?}");
+    assert!(took >= Duration::from_millis(200), "{took:?}");
+}
+
+/// The same, the pages applied and the rows not answering.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_let_go_rows_token_answers_no_read_of_the_targets_after_its_pages() {
+    let (record, reader) = at_a_let_go_row(Duration::from_millis(200)).await;
+    reader.rows.refused.store(true, Ordering::SeqCst);
+    hears_91_and_92(&record, &reader).await;
+    let (held, took) = reader.read_naming(at(1, 5, 92)).await;
+    assert_ne!(held, Ok(Held::Here), "after {took:?}");
+    assert!(took >= Duration::from_millis(200), "{took:?}");
+}
+
+/// A read naming the row's own token, or none, at or below its sequence is
+/// answered at once: all it names is held.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_let_go_row_answers_a_read_of_its_own_token_and_of_none() {
+    let (_record, reader) = at_a_let_go_row(BOUND).await;
+    for named in [at(1, 6, 90), at(1, 6, 88), 90.into()] {
+        let (held, took) = reader.read_naming(named).await;
+        assert_eq!(held, Ok(Held::Here), "{named}");
+        assert!(took < Duration::from_secs(1), "{named} after {took:?}");
+    }
+    reader.bus.reads_after().set_bound(Duration::ZERO);
+    let (held, _) = reader.read_naming(at(1, 6, 91)).await;
+    assert_ne!(held, Ok(Held::Here), "past its sequence");
+}
+
+/// Its pages applied, a read naming the target's token, LOWER than the let-go
+/// row's, has the rows looked at as any held for a token alone does, and is
+/// answered here once a look reads the owner's. Asked as a tick's look has
+/// just ended, so none of those answers it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_naming_a_token_below_a_let_go_rows_has_the_rows_looked_at() {
+    let (record, reader) = at_a_let_go_row(BOUND).await;
+    hears_91_and_92(&record, &reader).await;
+    let asked = reader.asked();
+    until("a tick's look", || reader.asked() > asked).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let asked = reader.asked();
+    reader.rows.closed.store(false, Ordering::SeqCst);
+    reader.raise(5);
+    let (held, took) = reader.read_naming(at(1, 5, 92)).await;
+    assert_eq!(held, Ok(Held::Here), "after {took:?}");
+    assert!(took < Duration::from_millis(600), "{took:?}");
+    assert_eq!(reader.stands(), at(1, 5, 92), "by its owner's row");
+    assert_eq!(reader.asked() - asked, 1);
+}

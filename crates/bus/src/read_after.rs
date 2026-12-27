@@ -78,6 +78,15 @@ impl Head {
         }
     }
 
+    /// Whether a member that stands here answers a read naming `wanted`:
+    /// [`Self::reached`], but where it stands at a row let go, which decides
+    /// nothing. There it holds what a read of that row's own token, or of
+    /// none, names, and is behind any other's, higher or lower.
+    fn answers(&self, wanted: &Head) -> bool {
+        let anothers = wanted.token().is_some() && wanted.token() != self.token();
+        !(self.let_go && anothers) && self.reached(wanted)
+    }
+
     /// The later of two heads of one partition, its owner's and the copy
     /// another database let go. The one open before one let go, whatever
     /// their sequences: an owner that lost a tail stands below a copy made
@@ -463,7 +472,7 @@ pub fn watermark_of<H: Copy + Into<Head>>(at: &HashMap<String, H>) -> Watermark 
 }
 
 /// The partitions of `asked` that `heads` has not reached
-/// ([`Head::reached`]), with what is asked of each and where it is.
+/// ([`Head::answers`]), with what is asked of each and where it is.
 pub fn behind<H: Copy + Into<Head>>(
     asked: &Watermark,
     heads: &HashMap<String, H>,
@@ -476,7 +485,7 @@ pub fn behind<H: Copy + Into<Head>>(
             let at: Head = heads
                 .get(&asked.partition)
                 .map_or_else(Head::default, |at| (*at).into());
-            (!at.reached(&wanted)).then(|| (asked.partition.clone(), wanted, at))
+            (!at.answers(&wanted)).then(|| (asked.partition.clone(), wanted, at))
         })
         .collect()
 }
@@ -648,7 +657,11 @@ impl Reads {
             .map(|p| p.partition.clone())
             .collect();
         let look = |position: &Arc<dyn Position>| -> Result<Vec<(String, Head, Head)>, String> {
-            let heads = position.heads_under_tokens(&partitions)?;
+            let mut heads = position.heads_under_tokens(&partitions)?;
+            // A record itself, a writer's or the primary, is reached by its
+            // row's token, let go or not: a reader alone stands behind one.
+            let primaries = self.primaries.read().expect("primaries poisoned");
+            (heads.values_mut()).for_each(|at| at.let_go &= primaries.contains_key(domain));
             self.saw_heads(domain, &heads);
             Ok(behind(asked, &heads))
         };
@@ -720,7 +733,8 @@ impl Reads {
             .get(domain)
             .cloned();
         if let Some(primary) = primary {
-            let heads = primary.heads_under_tokens(partitions)?;
+            let mut heads = primary.heads_under_tokens(partitions)?;
+            heads.values_mut().for_each(|at| at.let_go = false);
             if behind(asked, &heads).is_empty() {
                 tracing::info!(
                     topic,
@@ -791,7 +805,7 @@ impl Reads {
         };
         asked.partitions.iter().all(|wanted| {
             held.get(&wanted.partition)
-                .is_some_and(|(head, at)| head.reached(&wanted.into()) && at.elapsed() < LOOKED_FOR)
+                .is_some_and(|(head, at)| head.answers(&wanted.into()) && at.elapsed() < LOOKED_FOR)
         })
     }
 
@@ -1056,6 +1070,36 @@ mod tests {
         // One naming no token is held to its sequence, as before.
         assert_eq!(reads.hold(topic, &mark("P0", 200)), Ok(Held::Here));
         assert!(reads.hold(topic, &mark("P0", 201)).is_err());
+    }
+
+    /// The CTO's rule of 2026-12-27. The primary, let go itself, answers what
+    /// a reader there does not; so does a writer's record, which is its own.
+    #[test]
+    fn a_reader_at_a_row_let_go_answers_a_read_of_that_rows_own_token_or_of_none() {
+        let topic = "platform.book.query.list-positions";
+        let let_go = Head {
+            let_go: true,
+            ..at(1, 6, 90)
+        };
+        let here = || Arc::new(UnderTokens(HashMap::from([("P0".to_string(), let_go)])));
+        let reads = Reads::default();
+        reads.keep("book", here());
+        reads.set_bound(Duration::from_millis(20));
+        assert_eq!(reads.hold(topic, &mark_under(1, 5, 90)), Ok(Held::Here));
+
+        let reads = Reads::default();
+        reads.keep("book", here());
+        reads.keep_primary("book", here());
+        reads.set_bound(Duration::from_millis(20));
+        // Twice: the head just seen answers no more than a look does.
+        for _ in 0..2 {
+            let held = reads.hold(topic, &mark_under(1, 5, 90));
+            assert_eq!(held, Ok(Held::FromPrimary));
+        }
+        assert!(reads.hold(topic, &mark_under(1, 7, 90)).is_err());
+        assert_eq!(reads.hold(topic, &mark_under(1, 6, 90)), Ok(Held::Here));
+        assert_eq!(reads.hold(topic, &mark("P0", 90)), Ok(Held::Here));
+        assert!(reads.hold(topic, &mark_under(1, 6, 91)).is_err());
     }
 
     #[test]

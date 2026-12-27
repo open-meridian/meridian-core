@@ -156,7 +156,11 @@ impl Reader {
     }
 
     fn stands_in(&self, partition: &str) -> Head {
-        (self.followed.heads_under_tokens(&[partition.into()])).unwrap()[partition]
+        let at = self.followed.heads_under_tokens(&[partition.into()]);
+        Head {
+            let_go: false,
+            ..at.unwrap()[partition]
+        }
     }
 
     fn resets(&self) -> usize {
