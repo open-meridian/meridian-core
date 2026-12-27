@@ -519,6 +519,25 @@ impl Writer {
             .collect()
     }
 
+    /// One write of a batch that failed, taken alone, and what it answers
+    /// where it is refused as held: nothing where the batch is of `unknown`
+    /// outcome and the lake's place is past the writer's, or could not be
+    /// read, for the write may be committed. The writer then goes on from
+    /// the lake's place.
+    pub fn take_alone(
+        &mut self,
+        write: Taken,
+        unknown: bool,
+    ) -> (Result<Answers, StoreError>, Answers) {
+        let mut held = self.held_refusals(std::slice::from_ref(&write));
+        let took = self.take(vec![write]);
+        let refused = matches!(took, Err(StoreError::Held(_)));
+        if refused && unknown && !matches!(self.taken_back(), Ok(false)) {
+            held.clear();
+        }
+        (took, held)
+    }
+
     /// Whether the store's place in the stream is no longer the one the
     /// writer holds: a move's switch took it back (spec 6.1).
     pub fn taken_back(&self) -> Result<bool, StoreError> {
@@ -1723,20 +1742,27 @@ async fn written_until_gone(
                 // writer goes on from the position the lake holds, as ever.
                 // INTERIM(v32): a write to a range this writer holds and does not serve is refused here each time it is taken, with every row written beside it to its dataset's other ranges, so nothing behind it in the stream is recorded for this writer's group, its other ranges' writes too, until that range is served again; gone when v32 takes the stream off the write path
                 (
-                    Err(StoreError::Unavailable(failed) | StoreError::Unserved(failed)),
+                    Err(failed @ (StoreError::Unavailable(_) | StoreError::Unserved(_))),
                     Some(each),
                 ) => {
+                    // Whether it may have committed, its answer lost.
+                    let mut unknown = matches!(failed, StoreError::Unavailable(_));
                     tracing::warn!(
-                        failed,
+                        %failed,
                         writes = each.len(),
                         "a batch from the write-ahead stream failed: each of its writes is tried alone"
                     );
                     let mut alone = Ok(Vec::new());
                     for write in each {
                         // Refused for it, those before it recorded.
-                        held = writer.held_refusals(std::slice::from_ref(&write));
-                        match tokio::task::block_in_place(|| writer.take(vec![write])) {
+                        let took;
+                        (took, held) =
+                            tokio::task::block_in_place(|| writer.take_alone(write, unknown));
+                        match took {
                             Ok(answers) => {
+                                // Recorded from the writer's place: the
+                                // batch was not.
+                                unknown = false;
                                 answer_when_settled(&lake, &client, &mut writer, answers).await
                             }
                             Err(failed) => {

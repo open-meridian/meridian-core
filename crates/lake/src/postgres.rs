@@ -3948,20 +3948,33 @@ impl Store for PostgresStore {
             // part that did commit is decided unchanged the second time. And
             // one of more locks than there is room for, where each may fit.
             Err(
-                StoreError::Unavailable(failed)
-                | StoreError::Unserved(failed)
-                | StoreError::PastLockBudget(failed),
+                failed @ (StoreError::Unavailable(_)
+                | StoreError::Unserved(_)
+                | StoreError::PastLockBudget(_)),
             ) => {
+                // The answer to its commit may be what was lost: a part
+                // refused before it is looked up is not known to be nowhere.
+                let unknown = matches!(failed, StoreError::Unavailable(_));
                 tracing::warn!(
                     dataset,
                     parts = each.len(),
-                    failed,
+                    %failed,
                     "a batch's transaction failed: each of its parts is tried alone"
                 );
                 each.into_iter()
                     .enumerate()
                     .map(|(at, rows)| {
                         self.record_alone(Asks::Write, dataset, rows, shard_at(shards, at), now_ns)
+                            .map_err(|refused| match refused {
+                                StoreError::Held(_) | StoreError::PastLockBudget(_) if unknown => {
+                                    StoreError::Unavailable(format!(
+                                        "the write may be recorded: its transaction failed \
+                                         ({failed}), and there was no room yet to try it again; \
+                                         ask again"
+                                    ))
+                                }
+                                refused => refused,
+                            })
                     })
                     .collect()
             }
