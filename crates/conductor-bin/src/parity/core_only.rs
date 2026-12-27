@@ -156,7 +156,8 @@ const NAMED_OTHERWISE: [(&str, &str); 6] = [
 /// listed, and leaves the list as it is.
 #[tokio::test(flavor = "multi_thread")]
 async fn every_store_refuses_a_field_core_alone_says_from_a_plugin() {
-    let clock: Arc<dyn meridian_clock::Clock> = Arc::new(meridian_clock::SystemClock);
+    let clock: Arc<dyn meridian_clock::Clock> =
+        Arc::new(meridian_clock::ManualClock::at(1_790_000_000_000_000_000));
     let bus = Arc::new(Bus::single(
         "parity-plugin-1",
         Arc::new(MemoryBackend::new()),
