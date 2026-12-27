@@ -832,14 +832,26 @@ broker:
   # nats://<user>:<password>@<host>:4222.
   instrumentKey: instrument
   # The conductor and each store sign in as themselves: the URL's user is
-  # `conductor`, `street`, `bor` or `lake`, with the permissions
-  # deploy/nats/permissions.conf gives that user. One on another login
-  # doesn't start, and an upgrade's preflight stops before anything changes.
-  # Coming from a release whose four keys held the one login `runtime`: add
-  # the four users beside it on your broker, load the four keys, then
-  # upgrade. Remove `runtime` at v33, not before: the pods being replaced
-  # still use it, and so does a rollback, once its URL is back under the
-  # four keys.
+  # `conductor`, `street`, `bor` or `lake`. One on another login doesn't
+  # start; a URL with no user isn't checked. With existingSecret set and
+  # preflight.enabled on, an upgrade's preflight reads the four keys and
+  # stops before anything changes; an install has no preflight.
+  #
+  # Coming from a release whose four keys held the one login `runtime`, in
+  # this order:
+  # 1. On your broker, load this release's deploy/nats/permissions.conf for
+  #    all users, not only these four. It adds `bor`, `conductor`, `lake` and
+  #    `street`, and keeps `runtime`, which the running stores sign in as.
+  #    From here until the upgrade has replaced every pod, requests to and
+  #    from the instrument, dashboard, analytics and plugin pods may go
+  #    unanswered: do steps 2 and 3 right after.
+  # 2. In your Secret, load the four URLs under new key names. Leave the old
+  #    keys as they are until v33: a running pod that restarts reads them.
+  # 3. Upgrade with borKey, conductorKey, lakeKey and streetKey set to the
+  #    new names, and keep them set on every later upgrade.
+  # A rollback restores the old names. Load the earlier release's permissions
+  # back on your broker with it.
+  # At v33, and not before, remove `runtime` and the old keys.
   conductorKey: conductor
   streetKey: street
   borKey: bor

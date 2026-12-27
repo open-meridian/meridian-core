@@ -37,9 +37,10 @@ fn judged(component: &str, url: &str, release: Option<&str>) -> Result<(), Strin
         "{URL_VAR} does not sign in to the broker as `{component}`, so this member does not \
          start: each store has a broker login of its own, and none signs in as `runtime` any \
          more. The URL is read from the Secret `broker.existingSecret` names, at the key \
-         `broker.{component}Key` names (`{component}` by default). Add the user `{component}` \
-         on your broker and load that key with its URL, \
-         nats://{component}:<its password>@<your broker>:4222"
+         `broker.{component}Key` names (`{component}` by default). Load \
+         nats://{component}:<its password>@<your broker>:4222 under a new key and name that key \
+         in `broker.{component}Key`: the comment above `broker.conductorKey` in the chart's \
+         values.yaml gives the whole order, your broker's permissions first"
     ))
 }
 
@@ -73,6 +74,8 @@ mod tests {
             "MERIDIAN_BROKER_URL",
             "`broker.borKey`",
             "(`bor` by default)",
+            "under a new key",
+            "above `broker.conductorKey` in the chart's values.yaml",
         ] {
             assert!(said.contains(word), "{word} is not in: {said}");
         }

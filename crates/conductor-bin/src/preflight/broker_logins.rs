@@ -59,8 +59,7 @@ pub(super) fn read(
 /// member would not start. The user found is never said, since a URL written
 /// wrongly may hold part of its password there.
 ///
-/// INTERIM(v33): the words keep `runtime` on the administrator's broker, for the
-/// members this upgrade replaces and for a rollback, and name v33 as its end.
+/// INTERIM(v33): the words keep `runtime` and the old keys, for the members this upgrade replaces and for a rollback, and name v33 as their end
 pub(super) fn judge_broker_logins(logins: &[BrokerLogin]) -> Option<Finding> {
     let faults: Vec<String> = logins
         .iter()
@@ -89,11 +88,10 @@ pub(super) fn judge_broker_logins(logins: &[BrokerLogin]) -> Option<Finding> {
         Verdict::Blocked,
         format!(
             "in the Secret `broker.existingSecret` names, {}. From this release each store signs \
-             in to the broker as itself, and does not start on another login. In this order: add \
-             the users `bor`, `conductor`, `lake` and `street` on your broker, beside `runtime`; \
-             load each one's URL into that Secret, under its own key; then upgrade. Keep \
-             `runtime` for the members this upgrade replaces and for a rollback, and remove it \
-             at v33",
+             in to the broker as itself, and does not start on another login. Load the four URLs \
+             under new keys, and leave `runtime` and the old keys as they are until v33: the \
+             comment above `broker.conductorKey` in the chart's values.yaml gives the whole \
+             order, your broker's permissions first",
             faults.join("; ")
         ),
     ))
@@ -139,8 +137,9 @@ mod tests {
         for word in [
             "`bor` (`broker.borKey`) does not sign in as `bor`",
             "`its-lake` (`broker.lakeKey`) does not sign in as `lake`",
-            "beside `runtime`",
-            "remove it at v33",
+            "under new keys",
+            "leave `runtime` and the old keys as they are until v33",
+            "above `broker.conductorKey` in the chart's values.yaml",
         ] {
             assert!(found.why.contains(word), "{word} is not in: {}", found.why);
         }
