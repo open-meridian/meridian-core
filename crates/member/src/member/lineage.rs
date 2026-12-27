@@ -116,16 +116,17 @@ impl Following {
     }
 
     /// The rows looked at ([`Self::look_at_rows`]), and what the reads held
-    /// for a token asked by its end answered with it.
+    /// for a token asked before it began answered with it.
     pub(super) async fn look(
         &self,
         bus: &Bus,
         domain: &'static str,
         behind: &mut Behind<'_>,
     ) -> Option<Looked> {
+        let prompts = bus.reads_after().prompts();
+        prompts.looks(domain);
         let looked = self.look_at_rows(bus, domain, behind).await;
-        let rows = looked.as_ref().map(|looked| &looked.heads);
-        bus.reads_after().prompts().looked(domain, rows);
+        prompts.looked(domain, looked.as_ref().map(|looked| &looked.heads));
         looked
     }
 

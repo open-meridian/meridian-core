@@ -34,7 +34,7 @@
 //! eventually consistent, its reply's watermark saying how current it is.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -656,7 +656,8 @@ impl Reads {
         if still.is_empty() {
             return Ok(Held::Here);
         }
-        self.prompts.held(domain, &still);
+        let mut asked_of = BTreeSet::new();
+        self.prompts.held(domain, &still, &mut asked_of);
         // Behind: wait the bound, or what the call's deadline leaves less
         // the margin, whichever is sooner (ruled 2026-11-10).
         let bound = self.bound();
@@ -692,6 +693,8 @@ impl Reads {
                 if still.is_empty() {
                     return Ok(Held::Here);
                 }
+                // One whose pages came since may lack its token alone now.
+                self.prompts.held(domain, &still, &mut asked_of);
             }
         }
         self.past_the_wait(topic, domain, asked, &partitions, &still, wait)
