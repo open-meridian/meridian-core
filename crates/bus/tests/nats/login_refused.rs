@@ -109,7 +109,8 @@ async fn a_refused_login_ends_the_clients_round_at_that_server() {
 
 /// A relay to the server its sender names last, the connections it carries
 /// closed as that changes: a broker started again on another configuration,
-/// as a client sees it.
+/// as a client sees it. It is the one address its client is told of
+/// ([`told_of_no_other`]).
 async fn relay(first: String) -> (String, tokio::sync::watch::Sender<String>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let at = listener.local_addr().unwrap().to_string();
@@ -121,7 +122,11 @@ async fn relay(first: String) -> (String, tokio::sync::watch::Sender<String>) {
                 let server = going.borrow_and_update().clone();
                 if let Ok(mut server) = tokio::net::TcpStream::connect(server).await {
                     tokio::select! {
-                        _ = tokio::io::copy_bidirectional(&mut client, &mut server) => {}
+                        _ = async {
+                            if told_of_no_other(&mut server, &mut client).await.is_ok() {
+                                let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                            }
+                        } => {}
                         _ = going.changed() => {}
                     }
                 }
@@ -129,6 +134,34 @@ async fn relay(first: String) -> (String, tokio::sync::watch::Sender<String>) {
         }
     });
     (at, to)
+}
+
+/// The server's first line, its INFO, handed to the client without the
+/// addresses the server advertises (`connect_urls`). The client keeps every
+/// address a server tells it, a server that refuses its login too, and
+/// tries one of all it holds at random: told of the test cluster's three,
+/// it goes round the relay to servers that never learn its login, three
+/// tries in four.
+async fn told_of_no_other(
+    server: &mut tokio::net::TcpStream,
+    client: &mut tokio::net::TcpStream,
+) -> std::io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut line = Vec::new();
+    while line.last() != Some(&b'\n') {
+        line.push(server.read_u8().await?);
+    }
+    let said = String::from_utf8_lossy(&line);
+    let mut info: serde_json::Value = said
+        .strip_prefix("INFO ")
+        .and_then(|info| serde_json::from_str(info).ok())
+        .ok_or(std::io::ErrorKind::InvalidData)?;
+    if let Some(info) = info.as_object_mut() {
+        info.remove("connect_urls");
+    }
+    client
+        .write_all(format!("INFO {info}\r\n").as_bytes())
+        .await
 }
 
 /// A connected member whose broker comes back without its user: the bus
