@@ -260,7 +260,13 @@ impl Following {
         let mut whole = true;
         for (partition, silent) in &silent {
             // Neither begun nor left: placed there since. It is left too.
-            let begun = || at.contains_key(partition) || self.followed.holds(partition);
+            // `control` never is: a start begins it or leaves it, though a
+            // store whose heads do not name it holds no position for it.
+            let begun = || {
+                partition == meridian_changes::CONTROL
+                    || at.contains_key(partition)
+                    || self.followed.holds(partition)
+            };
             if !waiting.contains(partition) && !left.leave(partition, silent, begun) {
                 if whole {
                     tracing::warn!(domain, partition, database = silent.database, failed = %silent.why, "a database did not answer to reconcile with");

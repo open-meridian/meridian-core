@@ -279,6 +279,35 @@ async fn a_running_reader_reconciles_with_databases_migrated_past_it() {
     }
 }
 
+/// The lake's reader holds no position for `control`, and database 0 silent
+/// at one reconcile is no reason to leave it: migrated past this binary by
+/// the time it answers, it could never be begun, and every read of all counts
+/// was refused until the reader was replaced.
+#[tokio::test(flavor = "multi_thread")]
+async fn control_begun_at_the_start_is_not_left_by_a_reconcile_its_database_is_silent_at() {
+    let record = Record::of(&[("P0", 2), ("P1", 15), (CONTROL, 40)]);
+    let databases = Databases::with(&record, 0, false);
+    let left = Arc::new(NotBegun::new("lake"));
+    let following = Following {
+        followed: databases.followed(Arc::clone(&left)),
+        apply: Arc::new(Applied::default()),
+        primary: record.primary(),
+    };
+    let (mut at, mut gaps) = (following.followed.heads(), HashMap::new());
+    databases.silent.store(true, Ordering::SeqCst);
+    let (_, whole) = following.heads("lake", &mut at, &mut gaps).await.unwrap();
+    assert!(!whole, "what is begun there may be behind");
+
+    databases.migrated.store(1, Ordering::SeqCst);
+    databases.silent.store(false, Ordering::SeqCst);
+    following.followed.begin().unwrap();
+    assert_eq!(left.refuses(CONTROL), None);
+    let every = ["P0", "P1", CONTROL].map(str::to_string);
+    Position::heads(&*following.followed, &every).unwrap();
+    let (_, whole) = following.heads("lake", &mut at, &mut gaps).await.unwrap();
+    assert!(whole);
+}
+
 /// P1 is in a database that answers and is not seeded, so a start leaves it
 /// out: a reconcile takes no position there, and leaves it to nobody's look,
 /// until a start would take it.
