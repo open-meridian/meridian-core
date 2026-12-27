@@ -72,7 +72,7 @@ impl Head {
     /// says no token and the other's sequence is not past it: it stands at
     /// the higher sequence and says no token then, so it is held to no less
     /// than its sequences alone would hold it to.
-    pub fn raised_by(self, seen: Head) -> Head {
+    pub fn having_seen(self, seen: Head) -> Head {
         match (self.token(), seen.token()) {
             (Some(_), Some(_)) if self.reached(&seen) => self,
             (Some(_), Some(_)) => seen,
@@ -805,21 +805,21 @@ mod tests {
     fn a_session_moves_to_a_later_token_and_guesses_none() {
         // A restore, a failover: the later token, though its sequence is
         // lower; and never back.
-        assert_eq!(at(1, 5, 100).raised_by(at(2, 1, 60)), at(2, 1, 60));
-        assert_eq!(at(2, 1, 60).raised_by(at(1, 5, 100)), at(2, 1, 60));
-        assert_eq!(at(1, 5, 100).raised_by(at(1, 5, 90)), at(1, 5, 100));
+        assert_eq!(at(1, 5, 100).having_seen(at(2, 1, 60)), at(2, 1, 60));
+        assert_eq!(at(2, 1, 60).having_seen(at(1, 5, 100)), at(2, 1, 60));
+        assert_eq!(at(1, 5, 100).having_seen(at(1, 5, 90)), at(1, 5, 100));
         // A write acknowledged at 101 says no token. It may be the next
         // owner's, so it is not taken for this one's: a copy at that owner's
         // 100 would then answer without it.
-        assert_eq!(at(1, 5, 100).raised_by(101.into()), at(0, 0, 101));
-        assert!(!at(1, 6, 100).reached(&at(1, 5, 100).raised_by(101.into())));
+        assert_eq!(at(1, 5, 100).having_seen(101.into()), at(0, 0, 101));
+        assert!(!at(1, 6, 100).reached(&at(1, 5, 100).having_seen(101.into())));
         // Nor is one at 61 passed over: it may be a restored record's.
-        assert_eq!(at(1, 5, 100).raised_by(61.into()), at(0, 0, 100));
+        assert_eq!(at(1, 5, 100).having_seen(61.into()), at(0, 0, 100));
         // An answer at or past it says the token again; one before it none.
-        assert_eq!(at(0, 0, 101).raised_by(at(1, 6, 101)), at(1, 6, 101));
-        assert_eq!(at(0, 0, 101).raised_by(at(1, 6, 100)), at(0, 0, 101));
-        assert_eq!(Head::from(7).raised_by(3.into()), 7.into());
-        assert_eq!(Head::from(3).raised_by(7.into()), 7.into());
+        assert_eq!(at(0, 0, 101).having_seen(at(1, 6, 101)), at(1, 6, 101));
+        assert_eq!(at(0, 0, 101).having_seen(at(1, 6, 100)), at(0, 0, 101));
+        assert_eq!(Head::from(7).having_seen(3.into()), 7.into());
+        assert_eq!(Head::from(3).having_seen(7.into()), 7.into());
     }
 
     /// A member that says its heads under their tokens.

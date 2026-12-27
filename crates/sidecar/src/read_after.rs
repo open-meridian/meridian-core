@@ -83,7 +83,7 @@ impl Seen {
                 *bytes += cost;
             }
             let held = store.entry(partition).or_default();
-            *held = held.raised_by(at);
+            *held = held.having_seen(at);
         }
     }
 }
