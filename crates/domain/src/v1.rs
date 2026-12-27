@@ -16511,6 +16511,14 @@ pub enum AlertKind {
     BookingHeld = 2,
     /// `compliance`'s own, through RaiseAlert.
     Compliance = 3,
+    /// A later fact or withdrawal the book recorded whole, where what earlier
+    /// acts put on the account's lots could not all be stated again: an
+    /// adjustment no longer on its lot, or on it again, or a withdrawal recorded
+    /// without the acts since applied again. Raised by the book, its reason
+    /// naming what a person has to look at. Acknowledged by `compliance` for a
+    /// person; the book never clears it, so where no compliance plugin runs it
+    /// stays raised. Bundle 32.1.
+    RestatementIncomplete = 4,
 }
 impl AlertKind {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -16523,6 +16531,7 @@ impl AlertKind {
             Self::ErrorAccountBooking => "ALERT_KIND_ERROR_ACCOUNT_BOOKING",
             Self::BookingHeld => "ALERT_KIND_BOOKING_HELD",
             Self::Compliance => "ALERT_KIND_COMPLIANCE",
+            Self::RestatementIncomplete => "ALERT_KIND_RESTATEMENT_INCOMPLETE",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -16532,6 +16541,7 @@ impl AlertKind {
             "ALERT_KIND_ERROR_ACCOUNT_BOOKING" => Some(Self::ErrorAccountBooking),
             "ALERT_KIND_BOOKING_HELD" => Some(Self::BookingHeld),
             "ALERT_KIND_COMPLIANCE" => Some(Self::Compliance),
+            "ALERT_KIND_RESTATEMENT_INCOMPLETE" => Some(Self::RestatementIncomplete),
             _ => None,
         }
     }

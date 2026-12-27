@@ -3272,6 +3272,14 @@ enum AlertKind {
   ALERT_KIND_BOOKING_HELD = 2;
   // `compliance`'s own, through RaiseAlert.
   ALERT_KIND_COMPLIANCE = 3;
+  // A later fact or withdrawal the book recorded whole, where what earlier
+  // acts put on the account's lots could not all be stated again: an
+  // adjustment no longer on its lot, or on it again, or a withdrawal recorded
+  // without the acts since applied again. Raised by the book, its reason
+  // naming what a person has to look at. Acknowledged by `compliance` for a
+  // person; the book never clears it, so where no compliance plugin runs it
+  // stays raised. Bundle 32.1.
+  ALERT_KIND_RESTATEMENT_INCOMPLETE = 4;
 }
 
 // A booking of an order's executions to their accounts (W11.27 to W11.30).
