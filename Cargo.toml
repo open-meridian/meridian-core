@@ -214,5 +214,26 @@ opt-level = 3
 [profile.test.package.stateright]
 opt-level = 3
 
+# The password exchange a session on Postgres opens with, 4,096 rounds of
+# HMAC-SHA-256 in the client. A store's tests ask the ownership record on a
+# session of its own each time, as a member does, with the opening inside
+# the 750 ms the record has to answer in; a release build hashes optimised.
+# Measured on a scratch Postgres 16 beside other work: 36 to 41 ms a session
+# at the median without this, 6 to 7 ms with it. The level alone, as above.
+[profile.test.package.sha2]
+opt-level = 3
+
+[profile.test.package.hmac]
+opt-level = 3
+
+[profile.test.package.digest]
+opt-level = 3
+
+[profile.test.package.block-buffer]
+opt-level = 3
+
+[profile.test.package.postgres-protocol]
+opt-level = 3
+
 [profile.release]
 debug = false
