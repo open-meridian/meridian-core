@@ -1358,6 +1358,7 @@ fn an_answer_from_memory_after_a_split_is_marked_at_its_children() {
     assert!(memory, "held again");
     assert_eq!(marked, lake.zero.heads_of(&of).unwrap());
     assert!(marked.len() > 1, "{marked:?}");
+    lake.record.drop_now();
 }
 
 /// Two halves number on from one close, so a row of each can hold one
@@ -1371,6 +1372,14 @@ struct Halves {
 
 /// What each of `Halves`' rows names after its own subject.
 const BOTH: &str = "INS-in-both";
+
+/// Memory's loader can hold the store, and the record's last clone, as the
+/// test ends.
+impl Drop for Halves {
+    fn drop(&mut self) {
+        self.lake.record.drop_now();
+    }
+}
 
 impl Halves {
     fn new(tag: &str) -> Self {

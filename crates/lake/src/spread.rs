@@ -1724,18 +1724,40 @@ impl Store for Spread {
     }
 
     fn keep_alias(&self, replaced: &str, stays: &str, at_ns: i64) -> Result<()> {
-        // Kept and logged in database 0, then in every other database,
-        // where rule 5 reads it in the record's own transaction; one that
-        // does not take it now is repaired by the next reconcile.
+        let alias = (replaced.to_string(), stays.to_string(), at_ns);
+        let (_, refused) = self.keep_aliases(&[alias]);
+        refused.map_or(Ok(()), Err)
+    }
+
+    fn keep_aliases(&self, aliases: &[(String, String, i64)]) -> (usize, Option<StoreError>) {
+        // Kept and logged in database 0, then those kept in every other
+        // database, where rule 5 reads them in the record's own transaction:
+        // in one ask, so a database that does not answer is waited for once.
+        // Copied as database 0 holds them: the first of a record stands
+        // there, whatever was heard of it since. What one does not take now
+        // is repaired by the next reconcile.
         // INTERIM(v32): an alias not copied into one of the databases makes routing and placement differ there until the next reconcile copies it: a row under either record of the replacement is routed by the aliases database 0 keeps and judged or placed by those of the database it is written in, so a kept row restated under the other record is refused as another record's, and a row served and not kept is placed by its own subject's hash and not its key's anchor: refused as another writer group's, or served in another range of that database; no end is ruled
-        self.home_writes()?.keep_alias(replaced, stays, at_ns)?;
-        let alias = [(replaced.to_string(), stays.to_string(), at_ns)];
+        let (kept, refused) = match self.home_writes() {
+            Ok(home) => home.keep_aliases(aliases),
+            Err(failed) => (0, Some(failed)),
+        };
+        if kept == 0 || self.stores.len() < 2 {
+            return (kept, refused);
+        }
+        let replaced: Vec<&str> = aliases[..kept].iter().map(|a| a.0.as_str()).collect();
+        let held = match self.home().alias_rows_of(&replaced) {
+            Ok(held) => held,
+            Err(failed) => {
+                tracing::warn!(aliases = kept, %failed, "aliases kept were not read to be copied into the other lake databases; the next reconcile copies them");
+                return (kept, refused);
+            }
+        };
         for (d, store) in self.stores.iter().enumerate().skip(1) {
-            if let Err(failed) = store.copy_aliases(&alias) {
-                tracing::warn!(database = d, %failed, "an alias was not copied into a lake database; the next reconcile copies it");
+            if let Err(failed) = store.copy_aliases(&held) {
+                tracing::warn!(database = d, aliases = kept, %failed, "aliases were not copied into a lake database; the next reconcile copies them");
             }
         }
-        Ok(())
+        (kept, refused)
     }
 
     fn anchors(

@@ -78,6 +78,8 @@ fn not_copied_while_the_record_does_not_say_which_it_left() {
     );
     let words = made.not_finished();
     assert!(words.contains("does not answer"), "{words}");
+    // A read given up on still waits for the record, and keeps its last clone.
+    made.record.drop_now();
 }
 
 /// No switch names one, the record keeping a close or none: copied from the

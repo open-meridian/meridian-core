@@ -137,7 +137,7 @@ async fn a_move_whose_read_of_the_partitions_is_unanswered_closes_nothing() {
             .get(0);
         let body = "AS $function$";
         assert!(answers.contains(body), "{answers}");
-        let silent = answers.replacen(body, &format!("{body} SELECT pg_sleep(3600);"), 1);
+        let silent = answers.replacen(body, &format!("{body} SELECT pg_sleep(20);"), 1);
         record.batch_execute(&silent).unwrap();
         let began = std::time::Instant::now();
         let refused = asked(&h, &member, &account, &to, "there");
@@ -150,6 +150,9 @@ async fn a_move_whose_read_of_the_partitions_is_unanswered_closes_nothing() {
         assert_eq!(account_causes(&h, &account), ["first-placement"]);
         record.batch_execute(&answers).unwrap();
         drop(member);
+        // The read given up on still sleeps, and keeps its last clone: dropped
+        // here, once its session lets go of what it reads.
+        h.record.drop_now();
     });
     blocking(move || drop(h));
 }

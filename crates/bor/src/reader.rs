@@ -102,6 +102,13 @@ impl ReaderStore {
         self.forgotten.fetch_add(1, Ordering::SeqCst);
     }
 
+    /// Changes a reader lets go, their partition's database not having
+    /// answered it yet: an account moved there since its book was held is
+    /// forgotten, and its next read refused by name.
+    pub fn let_go(&self, changes: &[meridian_changes::Change]) {
+        self.follow(changes);
+    }
+
     /// Every book dropped: a partition whose changes it did not follow.
     pub fn forget_all(&self) {
         *self.books() = Books::default();
@@ -147,6 +154,20 @@ impl ReaderStore {
         }
         primary_answered_part();
         read(self.primary.as_ref())
+    }
+
+    /// Where the read this thread answers was answered from: `heads` of the
+    /// primary, where it answered any of it; the replica's snapshot's; else
+    /// what this member has applied.
+    fn answered_at(&self, heads: impl Fn(&dyn Store) -> Result<Mark>) -> Result<Mark> {
+        if answered_by_primary() {
+            return heads(self.primary.as_ref());
+        }
+        // The record's past answered by the replica: its snapshot's heads.
+        if let Some(stamped) = replica_stamp() {
+            return Ok(stamped);
+        }
+        Ok((self.applied)())
     }
 }
 
@@ -299,14 +320,15 @@ impl Store for ReaderStore {
     /// or past the read's wait. A page read from a store carries that
     /// store's own.
     fn heads(&self) -> Result<Mark> {
-        if answered_by_primary() {
-            return self.primary.heads();
-        }
-        // The record's past answered by the replica: its snapshot's heads.
-        if let Some(stamped) = replica_stamp() {
-            return Ok(stamped);
-        }
-        Ok((self.applied)())
+        self.answered_at(|store| store.heads())
+    }
+
+    /// The same of `partitions`: the primary's asked of each one's own
+    /// database and no other, so one silent refuses only its own.
+    fn heads_of(&self, partitions: &[String]) -> Result<Mark> {
+        let mut heads = self.answered_at(|store| store.heads_of(partitions))?;
+        heads.retain(|partition, _| partitions.contains(partition));
+        Ok(heads)
     }
 
     fn accounts_holding(&self, instrument_id: &str) -> Result<Vec<String>> {

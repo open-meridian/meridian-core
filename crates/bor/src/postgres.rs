@@ -46,6 +46,7 @@ use crate::store::{
     Record, Result, Scope, Store, StoreError, CONTROL_PARTITION, FIRST_PARTITION,
 };
 
+mod answering;
 mod conservation;
 mod heads;
 mod look;
@@ -205,6 +206,11 @@ const _: () = assert!(
 
 impl PostgresStore {
     pub fn connect(url: &str, pool_size: u32) -> Result<Self> {
+        Self::over(url, pool_size, Sessions::new)
+    }
+
+    /// The store over the sessions `made` makes of its pool.
+    fn over(url: &str, pool_size: u32, made: meridian_changes::answering::Made) -> Result<Self> {
         // INTERIM(v32): no notice handler is installed, so a COMMIT whose wait for the standby was cancelled warns unseen and the entry committed here alone is acknowledged (the record-store spec's section 13, row 5), until v32 item 2's own connection driver reads it
         let config = meridian_changes::database_config(url).map_err(unavailable)?;
         let tls = meridian_changes::tls::database_tls().map_err(unavailable)?;
@@ -212,8 +218,8 @@ impl PostgresStore {
         let pool = meridian_changes::pool(pool_size).connection_customizer(Box::new(
             meridian_changes::timeline::Watching(std::sync::Arc::clone(&watch)),
         ));
-        let pool = Sessions::new(pool, config, tls, Answers::of("the book's database"))
-            .map_err(unavailable)?;
+        let pool =
+            made(pool, config, tls, Answers::of("the book's database")).map_err(unavailable)?;
         Ok(Self {
             pool,
             snapshot_interval: crate::snapshot::DEFAULT_INTERVAL,
@@ -271,25 +277,6 @@ impl PostgresStore {
     pub fn with_partitions(mut self, count: u32) -> Self {
         self.partitions = count.max(1);
         self
-    }
-
-    /// Whether the migrate has stamped the record's generation on this
-    /// database's rows ([`Self::stamp_generation`], one transaction): its
-    /// control head past generation 0. What a writer told the record waits
-    /// for before it adopts, or raises by itself, in any of its databases
-    /// (M2 2.5, 3.1; debug-245-r7): one that did at generation 0 was
-    /// refused by its own rows once the stamp landed under it. Read on a
-    /// connection as the pool gives it: a look that raises nothing.
-    pub fn stamped(&self) -> Result<bool> {
-        let mut conn = self.pool.get().map_err(unavailable)?;
-        let generation: i32 = conn
-            .query_one(
-                "SELECT generation FROM book_partition_head WHERE partition = 'control'",
-                &[],
-            )
-            .map_err(unavailable)?
-            .get(0);
-        Ok(generation > 0)
     }
 
     /// Stamp every head and writer-group row still at generation 0
@@ -438,6 +425,11 @@ impl PostgresStore {
 
     /// What a start does instead: one read, no lock.
     pub fn verify(&self) -> Result<()> {
+        migrations::verify(self.applied()?)
+    }
+
+    /// The last version applied here, or none: one read, no lock.
+    fn applied(&self) -> Result<Option<i64>> {
         let mut conn = self.conn()?;
         let exists = conn
             .query_opt(
@@ -445,16 +437,12 @@ impl PostgresStore {
                   WHERE table_schema = current_schema() AND table_name = 'book_schema_migration'",
                 &[],
             )
-            .map_err(unavailable)?
-            .is_some();
-        let applied = if exists {
-            conn.query_one("SELECT max(version) FROM book_schema_migration", &[])
-                .map_err(unavailable)?
-                .get::<_, Option<i64>>(0)
-        } else {
-            None
-        };
-        migrations::verify(applied)
+            .map_err(unavailable)?;
+        if exists.is_none() {
+            return Ok(None);
+        }
+        let last = conn.query_one("SELECT max(version) FROM book_schema_migration", &[]);
+        Ok(last.map_err(unavailable)?.get(0))
     }
 
     fn conn(&self) -> Result<Connection> {

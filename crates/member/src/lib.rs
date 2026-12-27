@@ -23,6 +23,7 @@ pub mod record;
 pub mod resilience;
 pub mod scrub;
 pub mod shards;
+pub mod starting;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};

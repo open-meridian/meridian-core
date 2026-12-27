@@ -45,8 +45,10 @@ use prost::Message as _;
 use crate::lease::{Elector, KubeLeases, Leases, Settings, Standing};
 use crate::{now_ns, var};
 
+mod followed;
 mod standing;
 
+pub use followed::{starts_as_reader, Followed};
 use standing::StandingBy;
 
 /// The exit a member steps down with: its pod's restart brings it back as
@@ -635,15 +637,7 @@ impl Member {
                 Some(settings)
             }
         };
-        let reader = match var("MERIDIAN_MEMBER_MODE").as_deref() {
-            None | Some("") => false,
-            Some("reader") => true,
-            Some(other) => {
-                return Err(format!(
-                    "MERIDIAN_MEMBER_MODE is {other:?}; \"reader\" or unset"
-                ))
-            }
-        };
+        let reader = starts_as_reader()?;
         if reader && domain.is_none() {
             return Err(format!("{component} keeps no store, and has no readers"));
         }
@@ -2248,46 +2242,11 @@ pub trait Apply: Send + Sync {
     /// Everything held of `partition` dropped: changes of it were not
     /// followed, so nothing held of it is known to be current.
     fn reset(&self, partition: &str);
-}
 
-/// A reader member's position: each partition's head as far as it has
-/// applied the change log, what its reads are held to.
-pub struct Followed {
-    at: Mutex<HashMap<String, u64>>,
-}
-
-impl Followed {
-    /// A reader's position as it starts: the primary's heads, read before
-    /// its hot layer holds anything. Made before its store, which stamps
-    /// each answer from its hot layer with it (spec section 5: a reader's
-    /// reply carries its own applied position).
-    pub fn from_heads(start: impl IntoIterator<Item = (String, u64)>) -> Arc<Self> {
-        Arc::new(Self {
-            at: Mutex::new(start.into_iter().collect()),
-        })
-    }
-
-    fn set(&self, partition: &str, head: u64) {
-        self.at
-            .lock()
-            .expect("followed poisoned")
-            .insert(partition.to_string(), head);
-    }
-
-    /// Each partition's head as applied.
-    pub fn heads(&self) -> HashMap<String, u64> {
-        self.at.lock().expect("followed poisoned").clone()
-    }
-}
-
-impl meridian_bus::read_after::Position for Followed {
-    fn heads(&self, partitions: &[String]) -> Result<HashMap<String, u64>, String> {
-        let at = self.at.lock().expect("followed poisoned");
-        Ok(partitions
-            .iter()
-            .filter_map(|partition| at.get(partition).map(|head| (partition.clone(), *head)))
-            .collect())
-    }
+    /// `changes` of `partition` let go, its database not having answered this
+    /// reader yet (M2 6.2): what they change of what is held already is
+    /// dropped. Nothing of them is recorded, and no position moves.
+    fn let_go(&self, partition: &str, changes: &[meridian_changes::Change]);
 }
 
 /// A store's position read from its change log, partition by partition: a
@@ -2455,6 +2414,16 @@ async fn follow(
                 let Some(partition) = page.changes.first().map(|c| c.partition.clone()) else {
                     continue;
                 };
+                // Let go where its database has not answered this reader yet;
+                // what was begun meanwhile is taken before the page is
+                // handled, never its position from the page.
+                if let Some(following) = &following {
+                    let held = || following.apply.let_go(&partition, &page.changes);
+                    if following.followed.let_go(&partition, page.head, held) {
+                        continue;
+                    }
+                    following.take_begun(&mut at, &mut gaps, &mut unchecked);
+                }
                 // A higher epoch than the change last applied: read back
                 // whether the record still holds what this member applied,
                 // before taking anything more of the partition.
@@ -2556,6 +2525,9 @@ async fn follow(
             }
             _ = ask.tick() => {
                 let ticked = Instant::now();
+                if let Some(following) = &following {
+                    following.take_begun(&mut at, &mut gaps, &mut unchecked);
+                }
                 match ask_writer(&bus, domain).await {
                     Ok(epoch) => {
                         // The writer's epoch rose -- a takeover, or a new
@@ -3068,8 +3040,8 @@ async fn read_gap(
 /// (review-c5c-ci1 M3: a stale one read back as kept, and the reader held
 /// what the record had lost, ready).
 ///
-/// Says whether it read the primary's heads: where it could not, nothing
-/// was reconciled, and its caller carries `behind_from` on (review c5w R1).
+/// Says whether it read the primary's heads, of every partition begun: where
+/// it could not, its caller carries `behind_from` on (review c5w R1).
 ///
 /// [`Reads::left_behind`]: meridian_bus::read_after::Reads::left_behind
 async fn reconcile(
@@ -3087,24 +3059,8 @@ async fn reconcile(
         unchecked,
         unchecked_since,
     } = behind;
-    // Read off the runtime's own threads: a store's record is read blocking
-    // (the book's and the lake's Postgres clients refuse to be driven from
-    // an async task; CI 42878357895).
-    let primary = Arc::clone(&following.primary);
-    let heads = match tokio::task::spawn_blocking(move || primary.all_heads()).await {
-        Ok(Some(heads)) => heads,
-        Ok(None) => return true,
-        Err(failed) => {
-            tracing::warn!(domain, %failed, "the primary's heads could not be read to reconcile with");
-            return false;
-        }
-    };
-    let heads = match heads {
-        Ok(heads) => heads,
-        Err(failed) => {
-            tracing::warn!(domain, %failed, "the primary's heads could not be read to reconcile with");
-            return false;
-        }
+    let Some((heads, whole)) = following.heads(domain, at, gaps, unchecked).await else {
+        return false;
     };
     for (partition, head) in heads {
         // A gap ends at the record's head at the latest: a page past it was
@@ -3114,7 +3070,15 @@ async fn reconcile(
             continue;
         }
         let reached = match at.get(&partition).copied() {
-            Some(held) if held >= head => continue,
+            Some(held) if held == head => continue,
+            // The record lost what the partition stands on, and the epoch may
+            // show no rise: this follower's first ask came after it. The heads
+            // are the primary's, read in this follower's own turn, so no page
+            // was taken meanwhile; one begun since is still `unchecked`.
+            Some(held) if held > head => {
+                hand_to_read_back(unchecked, unchecked_since, gaps, &partition);
+                continue;
+            }
             Some(held) => {
                 let last = applied.get(&partition).cloned();
                 let (reached, read) = catch_up(
@@ -3181,7 +3145,7 @@ async fn reconcile(
         following.followed.set(&partition, reached);
     }
     said().set_partitions(at.keys().cloned().collect());
-    true
+    whole
 }
 
 /// Whether a reader is held behind on purpose: TEST ONLY, by the file
@@ -3378,6 +3342,7 @@ async fn holds(
                         && meridian_changes::integrity::digest(&change.body) == *digest
                 })
         }
+        // INTERIM(v32): with nothing applied yet, a record that lost its tail and was written past where the follower stands reads as kept, until the book's token in its watermarks and the lake's stream order (A2) name the lineage
         None => reply.head >= at,
     };
     Ok((kept, reply.head))

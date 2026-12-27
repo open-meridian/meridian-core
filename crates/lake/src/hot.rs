@@ -63,6 +63,7 @@ use crate::store::{
 };
 
 mod counts;
+mod follow;
 mod taken;
 
 pub use counts::{COUNTS_BEHIND_AT_MOST, COUNT_PAUSE_FIRST};
@@ -840,50 +841,6 @@ impl HotStore {
         self.counts_changed();
     }
 
-    /// A reader member's following (contract v30, stage B): changes the
-    /// writer committed to `partition`, applied to what is held as the
-    /// writer's own commit applies them -- a dataset's rows added, anything
-    /// else that could change what its keys answer evicting the dataset --
-    /// and a closed day's amendment or an assessment, which can change any
-    /// dataset's rows, evicting everything held.
-    pub fn follow(&self, partition: &str, changes: &[meridian_changes::Change]) {
-        if partition == meridian_changes::CONTROL {
-            let amended = changes.iter().any(|change| {
-                change.kind == crate::store::CONTROL_CLOSED_DAY
-                    || change.kind == crate::store::CONTROL_ASSESSMENT
-            });
-            if amended {
-                self.evict_all();
-            }
-            return;
-        }
-        // A range's rows are its dataset's (step 3d).
-        let partition = crate::range::dataset_of(partition);
-        let mut rows = Vec::with_capacity(changes.len());
-        for change in changes {
-            // Rows served and not kept were never the record's, nor held.
-            if change.kind == "served" {
-                continue;
-            }
-            match DataType::named(&change.kind)
-                .and_then(|data_type| Observation::decode(data_type, &change.body).ok())
-            {
-                Some(row) => rows.push(row),
-                None => {
-                    self.evict_dataset(partition);
-                    return;
-                }
-            }
-        }
-        self.apply(&mut self.layer(), partition, rows.iter());
-    }
-
-    /// Everything held of a dataset dropped: a reader's partition whose
-    /// changes it did not follow.
-    pub fn forget_dataset(&self, dataset: &str) {
-        self.evict_dataset(crate::range::dataset_of(dataset));
-    }
-
     fn evict_all(&self) {
         let mut layer = self.layer();
         layer.taken.drop_all();
@@ -1388,6 +1345,10 @@ impl Store for HotStore {
 
     fn keep_alias(&self, replaced: &str, stays: &str, at_ns: i64) -> Result<()> {
         self.inner.keep_alias(replaced, stays, at_ns)
+    }
+
+    fn keep_aliases(&self, aliases: &[(String, String, i64)]) -> (usize, Option<StoreError>) {
+        self.inner.keep_aliases(aliases)
     }
 
     fn anchors(

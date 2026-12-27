@@ -46,6 +46,7 @@ use meridian_domain::v1::{
 };
 use meridian_pb::v1::ObservationMode;
 
+use crate::aliases::Asked;
 use crate::config::{DataConfig, Reader};
 use crate::row::{DataType, Observation};
 use crate::store::{invalid, Query, Store, When};
@@ -333,8 +334,8 @@ pub struct Against<'a> {
     /// What a source declined, by dataset, subject and the date or range
     /// its want asked ([`asked`]): its reason and when.
     pub declined: &'a Declined,
-    /// Each replaced record and the one that stays (W10.8).
-    pub aliases: &'a BTreeMap<String, String>,
+    /// The records asked for, with those that became them (W10.8).
+    pub asked: &'a Asked,
     pub now_ns: i64,
     /// Each dataset's latest sign of life: its source's liveness (W10.4;
     /// ruling 418), the latest over its venues, by which a default read's
@@ -899,7 +900,7 @@ impl<'a, 'b> Gather<'a, 'b> {
     }
 
     fn alias_of(&self, subject: &str) -> String {
-        alias_of(self.read, self.against, subject)
+        self.against.asked.under(subject).to_string()
     }
 
     /// One row read: narrowed, then held as its candidate.
@@ -1113,15 +1114,6 @@ fn switching(read: &Read, against: &Against<'_>) -> bool {
         && matches!(read.when, When::Latest { .. })
 }
 
-fn alias_of(read: &Read, against: &Against<'_>, subject: &str) -> String {
-    against
-        .aliases
-        .get(subject)
-        .filter(|stays| read.subjects.contains(stays))
-        .cloned()
-        .unwrap_or_else(|| subject.to_string())
-}
-
 /// Answer a read from the store, as the reader may read it: every row
 /// chosen, read whole. A paged read takes [`choose`] and reads its page's
 /// rows alone ([`rows_of`]).
@@ -1242,18 +1234,11 @@ pub fn choose(store: &dyn Store, read: &Read, against: &Against<'_>) -> Result<C
         return Ok(out);
     }
 
-    // The subjects, and the records each replaced (W10.8).
-    let mut asked: Vec<String> = read.subjects.clone();
-    for (replaced, stays) in against.aliases {
-        if read.subjects.contains(stays) && !asked.contains(replaced) {
-            asked.push(replaced.clone());
-        }
-    }
-    let alias_of = |subject: &str| -> String { alias_of(read, against, subject) };
+    let alias_of = |subject: &str| -> String { against.asked.under(subject).to_string() };
 
     let query = Query {
         datasets: candidates.clone(),
-        subjects: asked,
+        subjects: against.asked.records(),
         data_type: read.data_type,
         kinds: read.kinds.clone(),
         interval_ns: read.interval_ns,
@@ -1697,7 +1682,7 @@ pub fn with_served(
     served: BTreeMap<String, Vec<Observation>>,
 ) -> bool {
     let config = against.config;
-    let alias_of = |subject: &str| -> String { alias_of(read, against, subject) };
+    let alias_of = |subject: &str| -> String { against.asked.under(subject).to_string() };
     let mut held: BTreeSet<(String, i32)> = answered
         .rows
         .iter()

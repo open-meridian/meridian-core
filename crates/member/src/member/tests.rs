@@ -4,6 +4,7 @@ use meridian_changes::{Change, ChangeLog, Page, ReadChangesReply, ReadError};
 
 use super::*;
 
+mod followed;
 mod standing;
 
 /// A writer's log of one partition, `P0`, whose head the test moves.
@@ -160,6 +161,7 @@ async fn a_catch_up_that_found_the_head_below_and_a_read_back_that_found_it_whol
 struct Applied {
     changes: Mutex<Vec<u64>>,
     resets: Mutex<Vec<String>>,
+    let_go: Mutex<Vec<u64>>,
 }
 
 impl Apply for Applied {
@@ -171,6 +173,10 @@ impl Apply for Applied {
     }
     fn reset(&self, partition: &str) {
         self.resets.lock().unwrap().push(partition.to_string());
+    }
+    fn let_go(&self, _: &str, changes: &[Change]) {
+        let sequences = changes.iter().map(|c| c.sequence);
+        self.let_go.lock().unwrap().extend(sequences);
     }
 }
 
@@ -581,7 +587,7 @@ impl ChangeLog for Record {
                     "the database is failing over".into(),
                 ));
             }
-            if partition == meridian_changes::CONTROL {
+            if partition == "control" && !shape.heads.contains_key(partition) {
                 return Ok(ReadChangesReply {
                     head: 0,
                     epoch: shape.control_epoch,

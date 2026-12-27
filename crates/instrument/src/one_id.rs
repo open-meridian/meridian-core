@@ -14,6 +14,8 @@
 //! the deployment's name -- and what the record's sources state, offered.
 //! [`sendable`] is the one filter, and its tests name it.
 
+mod replacements;
+
 use std::collections::BTreeSet;
 
 use meridian_domain::v1::{
@@ -22,6 +24,8 @@ use meridian_domain::v1::{
     ReplacementCause, ResolveIdentifierRequest, SecurityTemplate, TemplateField,
     TemplateFieldValue,
 };
+
+pub use replacements::{list_replacements, replacement_event};
 
 use crate::record::{asked_from_wire, asset_class_name, to_wire};
 use crate::resolve::{identifier_change, window_for};
@@ -1371,48 +1375,6 @@ pub fn apply_answer(
         }
         PlatformSaid::Unreachable | PlatformSaid::NotAsked => Ok(Applied::default()),
     }
-}
-
-/// A replacement as every role hears and reads it (W3.8, W3.22): the record
-/// it became as it stands now.
-pub fn replacement_event(
-    store: &dyn Store,
-    kept: &crate::store::ReplacementKept,
-) -> Result<InstrumentReplacedEvent> {
-    let became = crate::replace::current(store, &kept.replaced_by)?;
-    let instrument = store.by_id(&became)?.map(|record| to_wire(&record));
-    Ok(InstrumentReplacedEvent {
-        replaced_instrument_id: kept.replaced_id.clone(),
-        instrument: instrument.or_else(|| {
-            Some(InstrumentRecord {
-                instrument_id: became,
-                ..Default::default()
-            })
-        }),
-        replaced_at_ns: kept.replaced_at_ns,
-        cause: kept.cause,
-        sequence: kept.sequence,
-    })
-}
-
-/// W3.22: the replacements after a sequence, at most a thousand, and the
-/// sequence read to.
-pub fn list_replacements(
-    store: &dyn Store,
-    after_sequence: i64,
-) -> Result<meridian_domain::v1::ListReplacementsReply> {
-    let kept = store.replacements_after(after_sequence.max(0), 1000)?;
-    let sequence = kept
-        .last()
-        .map(|last| last.sequence)
-        .unwrap_or(after_sequence.max(0));
-    Ok(meridian_domain::v1::ListReplacementsReply {
-        replacements: kept
-            .iter()
-            .map(|kept| replacement_event(store, kept))
-            .collect::<Result<Vec<_>>>()?,
-        sequence,
-    })
 }
 
 /// When the licence list read last was kept: a provisional record asked

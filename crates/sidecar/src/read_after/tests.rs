@@ -308,3 +308,19 @@ fn the_session_holds_at_most_its_bound() {
     let count = held.stores["lake"].len();
     assert!(count > 1000 && count < 10_000, "{count}");
 }
+
+/// A read's watermark names every partition of its store, one nothing was
+/// written to at 0: there is nothing to hold of it, and it takes no room,
+/// however many reads say so. Counted on each, the session was full after a
+/// few thousand reads and held no partition it had not seen by then, so a
+/// read after a write there named nothing and was answered from behind it.
+#[test]
+fn a_partition_at_nothing_takes_no_room_in_the_session() {
+    let seen = Seen::default();
+    for _ in 0..MOST_BYTES / PER_PARTITION {
+        seen.delivered("platform.book.event.x", "control", 0);
+    }
+    assert_eq!(seen.at.lock().unwrap().bytes, 0);
+    seen.delivered("platform.book.event.x", "P0", 5);
+    assert_eq!(seen.read_after("book"), Some(mark("P0", 5)));
+}

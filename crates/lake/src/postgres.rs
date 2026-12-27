@@ -25,6 +25,7 @@ use meridian_domain::v1::{
     EntitlementsChangedEvent, InstrumentType, ObservationsWantedEvent, SourcePriority,
 };
 
+mod answering;
 mod counted;
 mod heads;
 mod listed;
@@ -465,6 +466,11 @@ impl PostgresStore {
     }
 
     pub fn connect(url: &str, pool_size: u32) -> Result<Self> {
+        Self::over(url, pool_size, Sessions::new)
+    }
+
+    /// The store over the sessions `made` makes of its pool.
+    fn over(url: &str, pool_size: u32, made: meridian_changes::answering::Made) -> Result<Self> {
         let mut config = meridian_changes::database_config(url).map_err(unavailable)?;
         // The lake's batches commit locally, never waiting on a synchronous
         // standby (step 3b, spec section 4, question 5): its rows are
@@ -489,8 +495,8 @@ impl PostgresStore {
                 watching: meridian_changes::timeline::Watching(std::sync::Arc::clone(&watch)),
                 joined: std::sync::Arc::clone(&joined),
             }));
-        let pool = Sessions::new(pool, config, tls, Answers::of("the lake's database"))
-            .map_err(unavailable)?;
+        let pool =
+            made(pool, config, tls, Answers::of("the lake's database")).map_err(unavailable)?;
         Ok(Self {
             pool,
             joined,
@@ -546,15 +552,7 @@ impl PostgresStore {
     /// refused by its own rows once the stamp landed under it. Read on a
     /// connection as the pool gives it: a look that raises nothing.
     pub fn stamped(&self) -> Result<bool> {
-        let mut conn = self.pool.get().map_err(unavailable)?;
-        let generation: i32 = conn
-            .query_one(
-                "SELECT generation FROM lake_change_head WHERE partition = 'control'",
-                &[],
-            )
-            .map_err(unavailable)?
-            .get(0);
-        Ok(generation > 0)
+        Ok(self.control_stamped()?.is_some())
     }
 
     /// Stamp every head, range and writer-group row still at generation 0
@@ -666,6 +664,11 @@ impl PostgresStore {
 
     /// What a start does instead: one read, no lock.
     pub fn verify(&self) -> Result<()> {
+        migrations::verify(self.applied()?)
+    }
+
+    /// The last version applied here, or none: one read, no lock.
+    fn applied(&self) -> Result<Option<i64>> {
         let mut conn = self.conn()?;
         let exists = conn
             .query_opt(
@@ -673,16 +676,12 @@ impl PostgresStore {
                   WHERE table_schema = current_schema() AND table_name = 'lake_schema_migration'",
                 &[],
             )
-            .map_err(unavailable)?
-            .is_some();
-        let applied = if exists {
-            conn.query_one("SELECT max(version) FROM lake_schema_migration", &[])
-                .map_err(unavailable)?
-                .get::<_, Option<i64>>(0)
-        } else {
-            None
-        };
-        migrations::verify(applied)
+            .map_err(unavailable)?;
+        if exists.is_none() {
+            return Ok(None);
+        }
+        let last = conn.query_one("SELECT max(version) FROM lake_schema_migration", &[]);
+        Ok(last.map_err(unavailable)?.get(0))
     }
 
     fn conn(&self) -> Result<Connection> {
@@ -2765,7 +2764,7 @@ impl PostgresStore {
         let refused = crate::memory::rule_five(
             &parts,
             |row| latest.get(&key_of(row)).map(|held| held.row.clone()),
-            |was, is| crate::memory::same_record(&aliases, was, is),
+            |was, is| crate::aliases::same_record(&aliases, was, is),
         );
         // Each row's range: its key's anchor's, the first version's
         // subject's hash, held across every later version. A subject's hash
@@ -6868,6 +6867,16 @@ impl PostgresStore {
             .iter()
             .map(|row| (row.get(0), row.get(1), row.get(2)))
             .collect())
+    }
+
+    /// The alias this database keeps of each of `replaced`, as
+    /// [`Self::alias_rows`] answers it.
+    pub(crate) fn alias_rows_of(&self, replaced: &[&str]) -> Result<Vec<(String, String, i64)>> {
+        let sql = "SELECT replaced, stays, heard_at_ns FROM lake_alias WHERE replaced = ANY($1)";
+        let rows = self.conn()?.query(sql, &[&replaced]);
+        let rows = rows.map_err(unavailable)?;
+        let alias = |row: &postgres::Row| (row.get(0), row.get(1), row.get(2));
+        Ok(rows.iter().map(alias).collect())
     }
 
     /// Aliases database 0 kept, copied here where missing: answers how many

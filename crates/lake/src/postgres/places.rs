@@ -57,6 +57,7 @@ impl PostgresStore {
         let mut named: Vec<String> = places.iter().map(|(of, _, _)| of.clone()).collect();
         named.sort();
         named.dedup();
+        self.reaches_all_of(&named)?;
         let mut found: Vec<(usize, Observation)> = Vec::new();
         // None is handed on before the last run is read.
         self.in_runs(&named, &Cell::new(false), |datasets, before, at| {

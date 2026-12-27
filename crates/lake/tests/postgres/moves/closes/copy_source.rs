@@ -87,6 +87,8 @@ fn a_lost_copy_waits_for_a_record_that_does_not_say_its_source() {
         )
         .unwrap();
     served_again(&made);
+    // A read given up on still waits for the record, and keeps its last clone.
+    made.record.drop_now();
 }
 
 /// The named source is silent, and database 1 whole: nothing is copied
