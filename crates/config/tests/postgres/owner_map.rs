@@ -23,6 +23,7 @@ use meridian_pb::v1::{Catalogue, DatasetDeclaration};
 use prost::Message;
 use std::time::{Duration, Instant};
 
+// a_locked_table_is_unavailable_inside_the_askers_deadline is here.
 #[path = "owner_map_bounded.rs"]
 mod bounded;
 #[path = "owner_map_placed.rs"]
@@ -393,6 +394,8 @@ fn on_after(reply: &ReadOwnerMapReply) -> ReadOwnerMapRequest {
     }
 }
 
+// In the place of a_listing_past_one_answer_is_refused_by_name_and_never_cut:
+// such a listing is no longer refused, but read on to its last item.
 /// A listing past one answer is read on by the position and the generation
 /// each answer gives: every item once, to an answer that holds none, which
 /// says its generation as every other does.
@@ -1139,6 +1142,8 @@ fn a_position_of_another_generation_is_answered_the_whole_map() {
     }
 }
 
+// Named a_request_that_cannot_name_its_generation_is_answered_the_whole_map
+// until a request could name one.
 /// A position named with no generation is no ground for "nothing new": the
 /// map is answered whole, over a raise that took the number of the one
 /// change lost too.

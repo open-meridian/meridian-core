@@ -52,6 +52,8 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
+// The tests of who asked are there too, among them
+// a_handler_reads_the_verified_sender_while_it_answers.
 mod asked;
 mod by_id_alone;
 mod emptied;

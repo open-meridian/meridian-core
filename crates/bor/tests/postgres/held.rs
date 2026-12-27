@@ -9,6 +9,10 @@ use super::*;
 use meridian_bor::writer::Writer;
 use meridian_changes::groups::Groups;
 
+// Over several databases, in bound.rs:
+// a_book_read_from_another_database_is_held_to_that_databases_bound and
+// a_book_act_admitted_at_its_own_database_confirms_it.
+
 /// One database: a member whose books are held -- its writer over the
 /// store -- served on its own bus; where `groups` is given, over those of
 /// the database's eight partitions, its commands handed to their group's
