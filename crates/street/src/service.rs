@@ -162,6 +162,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
             "meridian.v1.RecordHoldingsStatementRequest",
         )?;
 
+        // INTERIM(v32): a plugin's write that names its account (a holdings statement, a holding, an activity, an activity's re-resolution) is held to the plugin's write scope by its sidecar alone, so one sent past the sidecar under the plugin's own credential is taken for whatever account it names, until v32 item 8's act assertion (`acting_for_assertion`) carries the scope for the street store to verify (M5 3.5)
         let request = RecordHoldingsStatementRequest::decode(&envelope.payload[..])
             .map_err(|failed| format!("undecodable statement: {failed}"))?;
         meridian_bus::sender::emptied(envelope.meta.as_ref(), &request)?;

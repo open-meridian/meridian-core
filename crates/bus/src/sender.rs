@@ -410,7 +410,7 @@ fn answered_to_its_own(sender: &str, reply: &str) -> bool {
 /// Whether `topic` is the row a lake member hands a write on by, to its
 /// owner, keeping its first asker's reply subject (`nats.rs`'s pass).
 fn handed_on(topic: &str) -> bool {
-    // INTERIM(v32): a write a lake member hands on to its owner keeps its first asker's reply subject, so on the one hand-on row (granted to the lake alone) steps 2 and 3 are not applied; and the owner's handler is given the lake as the verified sender, not the plugin that first asked, whose name its envelope still carries, checked where it first arrived, so steps 5 and 6 cannot be checked there; until A2 (v32.2) deletes the hand-on (M5 3.4 step 7, 3.6, section 9)
+    // INTERIM(v32): a write a lake member hands on to its owner keeps its first asker's reply subject, so on the one hand-on row (granted to the lake alone) steps 2 and 3 are not applied; and the owner's handler is given the lake as the verified sender, not the plugin that first asked, whose name its envelope still carries, checked where it first arrived, so step 5 cannot be checked there, and step 6 is asked by the envelope's publisher (`held_to`); until A2 (v32.2) deletes the hand-on (M5 3.4 step 7, 3.6, section 9)
     topic == crate::owners::INTERNAL_RECORD
 }
 
