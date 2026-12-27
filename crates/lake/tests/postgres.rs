@@ -6825,7 +6825,10 @@ fn databases(count: usize) -> Vec<Scratch> {
 }
 
 /// A member of writer group `group` of two, over both databases.
-fn spread(urls: &[Scratch], group: u32) -> meridian_lake::spread::Spread {
+fn spread(
+    urls: &[impl std::ops::Deref<Target = str>],
+    group: u32,
+) -> meridian_lake::spread::Spread {
     let groups = meridian_changes::groups::Groups::new(group, 2).unwrap();
     let stores = urls
         .iter()
@@ -16916,6 +16919,8 @@ mod reads;
 #[path = "postgres/removed.rs"]
 mod removed;
 
+#[path = "postgres/replacements.rs"]
+mod replacements;
 #[path = "postgres/seats.rs"]
 mod seats;
 

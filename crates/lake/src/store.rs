@@ -1402,6 +1402,17 @@ pub trait Store: Send + Sync {
     /// rows recorded under `replaced` too, never rewriting one.
     fn keep_alias(&self, replaced: &str, stays: &str, at_ns: i64) -> Result<()>;
 
+    /// Each of `aliases` kept in turn, as [`Self::keep_alias`] keeps one: how
+    /// many were, and why the next was not.
+    fn keep_aliases(&self, aliases: &[(String, String, i64)]) -> (usize, Option<StoreError>) {
+        for (kept, (replaced, stays, at_ns)) in aliases.iter().enumerate() {
+            if let Err(failed) = self.keep_alias(replaced, stays, *at_ns) {
+                return (kept, Some(failed));
+            }
+        }
+        (aliases.len(), None)
+    }
+
     /// Each replaced record and the record that stays.
     fn aliases(&self) -> Result<BTreeMap<String, String>>;
 

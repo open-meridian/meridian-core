@@ -2784,7 +2784,7 @@ impl PostgresStore {
         let refused = crate::memory::rule_five(
             &parts,
             |row| latest.get(&key_of(row)).map(|held| held.row.clone()),
-            |was, is| crate::memory::same_record(&aliases, was, is),
+            |was, is| crate::aliases::same_record(&aliases, was, is),
         );
         // Each row's range: its key's anchor's, the first version's
         // subject's hash, held across every later version. A subject's hash
@@ -7220,6 +7220,16 @@ impl PostgresStore {
             .iter()
             .map(|row| (row.get(0), row.get(1), row.get(2)))
             .collect())
+    }
+
+    /// The alias this database keeps of each of `replaced`, as
+    /// [`Self::alias_rows`] answers it.
+    pub(crate) fn alias_rows_of(&self, replaced: &[&str]) -> Result<Vec<(String, String, i64)>> {
+        let sql = "SELECT replaced, stays, heard_at_ns FROM lake_alias WHERE replaced = ANY($1)";
+        let rows = self.conn()?.query(sql, &[&replaced]);
+        let rows = rows.map_err(unavailable)?;
+        let alias = |row: &postgres::Row| (row.get(0), row.get(1), row.get(2));
+        Ok(rows.iter().map(alias).collect())
     }
 
     /// Aliases database 0 kept, copied here where missing: answers how many

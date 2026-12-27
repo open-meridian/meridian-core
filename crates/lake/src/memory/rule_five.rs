@@ -69,15 +69,3 @@ pub(crate) fn rule_five(
         })
         .collect()
 }
-
-/// Whether two subjects name one record: replaced by, or merged into, one
-/// another or one that stays, each followed through `aliases` (replaced to
-/// the one that stays) as the lake follows a placeholder's replacement. A
-/// record is replaced by one other, so two that meet stay as the same.
-pub(crate) fn same_record(aliases: &BTreeMap<String, String>, was: &str, is: &str) -> bool {
-    let followed = |from| {
-        std::iter::successors(Some(from), |at: &&str| aliases.get(*at).map(String::as_str)).take(65)
-    };
-    let of_was: Vec<&str> = followed(was).collect();
-    followed(is).any(|at| of_was.contains(&at))
-}

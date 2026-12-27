@@ -657,3 +657,47 @@ async fn a_plugin_assesses_what_it_may_read_and_its_own_datasets_alone() {
     let by: Vec<String> = kept().into_iter().map(|a| a.by_instance).collect();
     assert_eq!(by, [SIGNAL, SIGNAL, "coinbase-1", "coinbase-1"]);
 }
+
+/// A state is the row's: a read by the record that stays answers a replaced
+/// record's row with its own, and never with one of the rows beside it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_records_row_is_answered_with_its_own_state() {
+    let h = with_signal();
+    let records = [("k-1", LOCAL), ("k-2", AAPL), ("k-3", BTC)];
+    let rows = records.map(|(key, subject)| close("coinbase-1", key, subject, "2026-10-07", "1"));
+    record(&h, "coinbase-1", rows.into(), "").unwrap();
+    for step in [[LOCAL, AAPL], [AAPL, BTC]] {
+        h.store.keep_alias(step[0], step[1], NOW).unwrap();
+    }
+    let states = |marked: &[&str]| {
+        let answer = try_read(&h, named("coinbase-1:daily", true), 0, "2026-10-07").unwrap();
+        let mut rows: Vec<_> = answer
+            .rows
+            .iter()
+            .map(|row| {
+                let of = (row.meta().row_key.clone(), row.subject().to_string());
+                (of, quality_of(row))
+            })
+            .collect();
+        rows.sort();
+        let expected = records.map(|(key, subject)| {
+            let mark = (
+                QualityState::Invalid as i32,
+                vec![QualityReason::PriceOutlier as i32],
+            );
+            let mark = if marked.contains(&key) {
+                mark
+            } else {
+                Default::default()
+            };
+            ((key.to_string(), subject.to_string()), mark)
+        });
+        assert_eq!(rows, expected, "marked {marked:?}");
+    };
+    states(&[]);
+    for marked in [&["k-3"][..], &["k-1", "k-3"]] {
+        let mark = assessment(marked[0], 1, QualityState::Invalid);
+        assert_eq!(assess(&h, SIGNAL, vec![mark]).unwrap(), 1);
+        states(marked);
+    }
+}
