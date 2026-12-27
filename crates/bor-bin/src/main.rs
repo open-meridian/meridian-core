@@ -464,8 +464,8 @@ fn run() -> Result<(), String> {
                 // look, once each does.
                 Some(left) => {
                     let followed = starting::followed(&every_database, left).await;
-                    let look = meridian_member::starting::looks_and_begins(look, &followed);
                     meridian_member::look_every_few_seconds(look);
+                    meridian_member::starting::begins_every_few_seconds(&followed);
                     followed
                 }
             };

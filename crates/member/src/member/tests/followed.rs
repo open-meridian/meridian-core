@@ -243,19 +243,27 @@ async fn a_partition_begun_from_a_head_its_database_lost_is_held_from_the_record
     assert_eq!(followed.heads().get("P1"), Some(&85));
 }
 
-/// The control database is silent, so the record is not read again, and
-/// database 1 answers: where the record last said its items are is enough to
-/// begin them, and the look's failure is still what is said.
-#[test]
-fn a_database_that_answers_is_begun_while_the_control_database_does_not() {
+/// The control database is silent, so every look fails and is tried again ever
+/// later, up to a minute: where the record last said its items are is enough
+/// to begin database 1's as it answers, at the pace of every begin.
+#[tokio::test(start_paused = true)]
+async fn a_database_that_answers_is_begun_while_the_control_database_does_not() {
     let record = Record::of(&[("P0", 2), ("P1", 15)]);
     let databases = Databases::of(&record, true);
     let left = Arc::new(NotBegun::new("bor"));
     let followed = databases.followed(Arc::clone(&left));
     let unread = || Err("the ownership record does not answer".to_string());
-    let look = crate::starting::looks_and_begins(unread, &followed);
+    let begins = Arc::clone(&followed);
+    tokio::task::spawn_blocking(move || {
+        crate::look_every_few_seconds(unread);
+        crate::starting::begins_every_few_seconds(&begins);
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_secs(192)).await;
+    assert!(!left.is_empty());
     databases.silent.store(false, Ordering::SeqCst);
-    assert_eq!(look(), unread());
+    tokio::time::sleep(Duration::from_millis(5_100)).await;
     assert!(left.is_empty(), "{:?}", left.names());
     assert_eq!(followed.heads().get("P1"), Some(&15));
 }

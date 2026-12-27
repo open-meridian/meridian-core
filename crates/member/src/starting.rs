@@ -15,7 +15,7 @@ use meridian_changes::not_begun::{Answered, NotBegun};
 use meridian_clock::Deadline;
 
 use crate::member::{starts_as_reader, Followed};
-use crate::{until_it_succeeds, var, wait_until, Wait};
+use crate::{background, until_it_succeeds, var, wait_until, Wait};
 
 /// What this process will not have begun of `store`, where it starts so.
 pub fn not_begun(store: &'static str, databases: &Databases) -> Option<Arc<NotBegun>> {
@@ -66,20 +66,30 @@ pub fn one_answers(
     })
 }
 
-/// A reader's look: where the record says each item is, read again, and what
-/// is left begun of each database that answers.
-pub fn looks_and_begins(
-    look: impl Fn() -> Result<(), String> + Send + Sync + 'static,
-    followed: &Arc<Followed>,
-) -> impl Fn() -> Result<(), String> + Send + Sync + 'static {
-    let beginning = Arc::clone(followed);
-    move || {
-        // Begun though the look failed: where the record last said each item
-        // is, is enough for one whose database answers.
-        let looked = look();
-        let begun = beginning.begin();
-        looked.and(begun)
-    }
+/// What is left begun of each database that answers ([`Followed::begin`]),
+/// asked now and every five seconds until the serving ends. A loop of its own
+/// beside the look's, at one pace: where the record last said each item is, is
+/// enough for one whose database answers, so a look that fails, and waits
+/// longer each time, holds up no begin, nor one that fails a look. The first
+/// failure of a run of them is warned of.
+pub fn begins_every_few_seconds(followed: &Arc<Followed>) {
+    let followed = Arc::clone(followed);
+    background(async move {
+        let mut failing = false;
+        loop {
+            let beginning = Arc::clone(&followed);
+            let begun = tokio::task::spawn_blocking(move || beginning.begin()).await;
+            let begun = begun.unwrap_or_else(|failed| Err(failed.to_string()));
+            const WHAT: &str = "what a reader has not begun could not be begun: tried again";
+            match &begun {
+                Err(failed) if failing => tracing::debug!(%failed, "{WHAT}"),
+                Err(failed) => tracing::warn!(%failed, "{WHAT}"),
+                Ok(()) => {}
+            }
+            failing = begun.is_err();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    });
 }
 
 /// The heads of those of a store's databases that answer, asked now, and
