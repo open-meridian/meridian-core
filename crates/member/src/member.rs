@@ -3070,7 +3070,15 @@ async fn reconcile(
             continue;
         }
         let reached = match at.get(&partition).copied() {
-            Some(held) if held >= head => continue,
+            Some(held) if held == head => continue,
+            // The record lost what the partition stands on, and the epoch may
+            // show no rise: this follower's first ask came after it. The heads
+            // are the primary's, read in this follower's own turn, so no page
+            // was taken meanwhile; one begun since is still `unchecked`.
+            Some(held) if held > head => {
+                hand_to_read_back(unchecked, unchecked_since, gaps, &partition);
+                continue;
+            }
             Some(held) => {
                 let last = applied.get(&partition).cloned();
                 let (reached, read) = catch_up(
@@ -3334,6 +3342,7 @@ async fn holds(
                         && meridian_changes::integrity::digest(&change.body) == *digest
                 })
         }
+        // INTERIM(v32): with nothing applied yet, a record that lost its tail and was written past where the follower stands reads as kept, until the book's token in its watermarks and the lake's stream order (A2) name the lineage
         None => reply.head >= at,
     };
     Ok((kept, reply.head))

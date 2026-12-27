@@ -150,6 +150,7 @@ v32	crates/member/src/broker/rows_32.rs	the generator grants the broker's own cr
 v32	crates/member/src/floor.rs	said in the member's log alone, while `meridian status` shows ready counts, until the CLI's next release prints it for each pod that waits
 v32	crates/member/src/lib.rs	this Job write waits unbounded on a strict quorum with both standbys down
 v32	crates/member/src/lib.rs	this Job write waits unbounded on a strict quorum with both standbys down
+v32	crates/member/src/member.rs	with nothing applied yet, a record that lost its tail and was written past where the follower stands reads as kept, until the book's token in its watermarks and the lake's stream order (A2) name the lineage
 v32	crates/member/src/provision.rs	this Job write waits unbounded on a strict quorum with both standbys down
 v32	crates/member/tests/postgres/database_rights.rs	F14, each login's connection limit from its connections row lands at v32.8"]
 v32	crates/member/tests/postgres/database_rights.rs	F14, per-login database rights in place of the serving role's land at v32.8"]

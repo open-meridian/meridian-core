@@ -118,6 +118,20 @@ async fn started(
     name: &str,
     databases: &Arc<Databases>,
 ) -> (Arc<Bus>, Arc<Followed>, Arc<Applied>) {
+    started_from(
+        name,
+        databases,
+        databases.followed(Arc::new(NotBegun::new("bor"))),
+    )
+    .await
+}
+
+/// [`started`], from `followed`.
+async fn started_from(
+    name: &str,
+    databases: &Arc<Databases>,
+    followed: Arc<Followed>,
+) -> (Arc<Bus>, Arc<Followed>, Arc<Applied>) {
     let bus = Arc::new(Bus::single(
         name,
         Arc::new(meridian_bus::MemoryBackend::new()),
@@ -125,7 +139,6 @@ async fn started(
     ));
     let record = &databases.record;
     meridian_changes::serve(&bus, record.domain(), record.clone());
-    let followed = databases.followed(Arc::new(NotBegun::new("bor")));
     let applied = Arc::new(Applied::default());
     Member::reader_of("bor", record.domain(), Duration::from_secs(1))
         .read(&bus, followed.clone(), applied.clone(), record.primary())
@@ -246,6 +259,35 @@ async fn a_partition_begun_from_a_head_its_database_lost_is_held_from_the_record
     until("P1 read back", || followed.heads().get("P1") == Some(&85)).await;
     until("ready", || ready() && said().lag_ms() == 0).await;
     assert_eq!(followed.heads().get("P1"), Some(&85));
+}
+
+/// The record is cut from 100 to 85 under a new epoch after a reader read its
+/// heads and before it first asks: no rise is seen, the epoch it hears being
+/// the first. Left at 100, it passed over what the record commits in place of
+/// what it lost, and answered from it.
+async fn a_start_from_a_head_the_record_lost(name: &str, several: bool) {
+    let record = Record::of(&[("P0", 2), ("P1", 100)]);
+    let databases = Databases::of(&record, false);
+    let followed = match several {
+        true => databases.followed(Arc::new(NotBegun::new("bor"))),
+        false => Followed::from_heads([("P0".to_string(), 2), ("P1".to_string(), 100)]),
+    };
+    record.head("P1", 85);
+    record.shape.lock().unwrap().control_epoch += 1;
+    let (_bus, followed, applied) = started_from(name, &databases, followed).await;
+    until("P1 read back", || followed.heads().get("P1") == Some(&85)).await;
+    assert_eq!(*applied.resets.lock().unwrap(), ["P1"]);
+    until("ready", || ready() && said().lag_ms() == 0).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reader_started_from_a_head_the_record_lost_is_held_from_the_records() {
+    a_start_from_a_head_the_record_lost("member-test-start-lost", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reader_of_several_started_from_a_head_the_record_lost_is_held_from_the_records() {
+    a_start_from_a_head_the_record_lost("member-test-start-lost-several", true).await;
 }
 
 /// The control database is silent, so every look fails and is tried again ever
