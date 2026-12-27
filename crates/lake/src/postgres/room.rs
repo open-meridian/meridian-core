@@ -492,8 +492,9 @@ impl PostgresStore {
     }
 
     /// A session to remove `dataset`'s rows on, and its place: for the lake's
-    /// own timer, which no caller waits on, so it takes a read's turn, behind
-    /// every write, and what it is refused its next round does.
+    /// own timer, which no caller waits on, so it takes a read's turn: behind
+    /// the writes asked before it, and behind later ones for a third of its
+    /// wait at most. What it is refused its next round does.
     pub(super) fn conn_to_remove(&self, dataset: &str) -> Result<(Place, Connection)> {
         let end = self.given_up_at();
         if self.joined.gate().share().is_none() {
