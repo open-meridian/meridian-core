@@ -1523,9 +1523,9 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
                 cursor: request.cursor.clone(),
             })
             .map_err(|failed| failed.on_the_bus())?;
-        // The control partition's head in the read's as_of: the invariant the
-        // product owner kept (2026-10-12).
-        let control_sequence = page.as_of.get(CONTROL_PARTITION).copied().unwrap_or(0);
+        // The control partition's head in the read's as_of (PO, 2026-10-12).
+        let control = page.as_of.get(CONTROL_PARTITION);
+        let control_sequence = control.map_or(0, |at| at.sequence);
         Ok((
             "meridian.v1.ListTradingInstructionsReply".to_string(),
             ListTradingInstructionsReply {

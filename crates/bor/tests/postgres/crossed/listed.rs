@@ -112,3 +112,105 @@ async fn a_later_page_is_refused_by_name_while_the_record_does_not_answer() {
     assert_eq!(page(&h, &cursor).unwrap().0, [second]);
     blocking(move || drop(h));
 }
+
+/// Every database keeps a `control` row, and the first's alone is the
+/// record's. The second's, raised to a later token first, is no head of
+/// `control`: not of the heads merged, a listing's mark or one account's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn control_is_marked_at_the_first_databases_head_alone() {
+    use meridian_bor::store::{InstructionsRead, CONTROL_PARTITION};
+    use meridian_bus::read_after::Head;
+    let (h, _, second, _) = one_in_each().await;
+    let at = |epoch, sequence| Head {
+        generation: 1,
+        epoch,
+        sequence,
+    };
+    let row = "UPDATE book_partition_head SET generation = 1, epoch = $1, sequence = $2 \
+               WHERE partition = 'control'";
+    blocking(|| {
+        for (url, head) in h.urls.iter().zip([at(6, 500), at(7, 0)]) {
+            let mut admin = postgres::Client::connect(url, postgres::NoTls).unwrap();
+            let (epoch, sequence) = (head.epoch as i64, head.sequence as i64);
+            assert_eq!(admin.execute(row, &[&epoch, &sequence]).unwrap(), 1);
+        }
+    });
+    let spread = &h.zero.1;
+    let heads = blocking(|| spread.heads()).unwrap();
+    assert_eq!(heads[CONTROL_PARTITION], at(6, 500), "the heads merged");
+    let read = InstructionsRead {
+        since: None,
+        limit: 100,
+        cursor: String::new(),
+    };
+    let listed = blocking(|| spread.instructions(&read)).unwrap().as_of;
+    assert_eq!(listed[CONTROL_PARTITION], at(6, 500), "a listing's");
+    let read = AttributesRead {
+        scope: Scope::Everything,
+        account_id: second,
+        since: None,
+        limit: 1,
+        cursor: String::new(),
+    };
+    let one = blocking(|| spread.attributes(&read)).unwrap().as_of;
+    assert_eq!(one.get(CONTROL_PARTITION), None, "the second database's");
+    blocking(move || drop(h));
+}
+
+/// Every page of a listing of the trading instructions says `control`'s head,
+/// in its watermark and as `control_sequence`, though the first database has
+/// given all of its own by then: a caller that keeps the last page's took it
+/// for 0, and never let a lifted instruction go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn every_page_of_the_instructions_says_controls_head() {
+    use meridian_bor::order_service::{LIST_TRADING_INSTRUCTIONS, SET_TRADING_INSTRUCTION};
+    use meridian_bor::store::CONTROL_PARTITION;
+    let (h, _, second, _) = one_in_each().await;
+    let by_instance = TradingInstructionTarget {
+        instance_id: unique("plugin"),
+        ..Default::default()
+    };
+    let by_account = TradingInstructionTarget {
+        account_id: second,
+        ..Default::default()
+    };
+    for ((bus, _), target) in [(&h.zero, by_instance), (&h.one, by_account)] {
+        let set = SetTradingInstructionRequest {
+            target: Some(target),
+            value: TradingInstructionValue::Pause as i32,
+            reason: "pause".into(),
+            setter_level: SetterLevel::DeploymentAdmin as i32,
+            idempotency_key: String::new(),
+        };
+        send_order(bus, SET_TRADING_INSTRUCTION, &set, Some(PERSON), None)
+            .await
+            .unwrap();
+    }
+    let control = [CONTROL_PARTITION.to_string()];
+    let head = blocking(|| h.zero.1.database(0).heads_of(&control)).unwrap()[CONTROL_PARTITION];
+    assert!(head.sequence > 0 && head.epoch > 0, "{head}");
+    let (mut pages, mut cursor) = (Vec::new(), String::new());
+    loop {
+        let read = ListTradingInstructionsRequest {
+            page_size: 1,
+            cursor,
+            ..Default::default()
+        };
+        let given = send_order(&h.zero.0, LIST_TRADING_INSTRUCTIONS, &read, None, None).await;
+        let page = ListTradingInstructionsReply::decode(&given.unwrap()[..]).unwrap();
+        let mark = page.watermark.unwrap_or_default().partitions;
+        let marked = mark.iter().find(|at| at.partition == CONTROL_PARTITION);
+        pages.push((
+            page.control_sequence,
+            marked.map(|at| (at.epoch, at.sequence)),
+        ));
+        cursor = page.next_cursor;
+        if cursor.is_empty() {
+            break;
+        }
+    }
+    assert!(pages.len() > 1, "{pages:?}");
+    let every = (head.sequence, Some((head.epoch, head.sequence)));
+    assert!(pages.iter().all(|page| *page == every), "{head}: {pages:?}");
+    blocking(move || drop(h));
+}

@@ -2,8 +2,8 @@
 //! W4.4; spec/a-deployment-scales-out-and-fails-over-by-configuration
 //! section 5; approved 2026-11-09 and 2026-11-10).
 //!
-//! The highest sequence this instance has seen on each of a store's
-//! partitions -- from its acknowledged writes, the deliveries passed on to
+//! How far this instance has seen each of a store's partitions, under its
+//! owner's token where an answer says it ([`Head`]) -- from its acknowledged writes, the deliveries passed on to
 //! its plugin and the watermark each of its reads was answered at -- named
 //! on each read it asks of that store as `MessageMeta.read_after`. The
 //! plugin sets nothing: read-your-writes and monotonic reads hold for the
@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use meridian_bus::read_after::{domain_of, is_read, raise, watermark_of, Session};
+use meridian_bus::read_after::{domain_of, is_read, watermark_of, Head, Session};
 use meridian_bus::Bus;
 use meridian_domain::v1 as domain;
 use meridian_pb::v1::Watermark;
@@ -43,7 +43,7 @@ pub struct Seen {
 
 #[derive(Default)]
 struct Held {
-    stores: HashMap<String, HashMap<String, u64>>,
+    stores: HashMap<String, HashMap<String, Head>>,
     bytes: usize,
 }
 
@@ -56,16 +56,16 @@ impl Seen {
         seen
     }
 
-    fn saw(&self, domain: &str, seen: Vec<(String, u64)>) {
+    fn saw(&self, domain: &str, seen: Vec<(String, Head)>) {
         if seen.is_empty() {
             return;
         }
         let mut held = self.at.lock().expect("session poisoned");
         let Held { stores, bytes } = &mut *held;
         let store = stores.entry(domain.to_string()).or_default();
-        for (partition, sequence) in seen {
+        for (partition, at) in seen {
             // Nothing written there, or none named: nothing to hold of it.
-            if partition.is_empty() || sequence == 0 {
+            if partition.is_empty() || at.sequence == 0 {
                 continue;
             }
             if !store.contains_key(&partition) {
@@ -82,7 +82,8 @@ impl Seen {
                 }
                 *bytes += cost;
             }
-            raise(store, [(partition, sequence)]);
+            let held = store.entry(partition).or_default();
+            *held = held.having_seen(at);
         }
     }
 }
@@ -112,32 +113,28 @@ impl Session for Seen {
 
     fn delivered(&self, topic: &str, partition: &str, sequence: u64) {
         if let Some(domain) = domain_of(topic) {
-            self.saw(domain, vec![(partition.to_string(), sequence)]);
+            self.saw(domain, vec![(partition.to_string(), sequence.into())]);
         }
     }
 }
 
 /// Where an acknowledged write's answer says it was committed: the lake's
 /// watermark over the batch's datasets, or a book or street change's
-/// journal reference. Nothing for an answer that names neither.
-pub fn acknowledged(payload_type: &str, payload: &[u8]) -> Vec<(String, u64)> {
+/// journal reference, which says no owner's token. Nothing for an answer that
+/// names neither.
+pub fn acknowledged(payload_type: &str, payload: &[u8]) -> Vec<(String, Head)> {
     macro_rules! journal_of {
         ($($reply:ident),* $(,)?) => {
             match payload_type {
                 $(concat!("meridian.v1.", stringify!($reply)) => domain::$reply::decode(payload)
                     .ok()
                     .and_then(|reply| reply.journal)
-                    .map(|journal| vec![(journal.partition, journal.sequence)])
+                    .map(|journal| vec![(journal.partition, journal.sequence.into())])
                     .unwrap_or_default(),)*
                 "meridian.v1.RecordObservationsReply" => domain::RecordObservationsReply::decode(payload)
                     .ok()
                     .and_then(|reply| reply.watermark)
-                    .map(|mark| {
-                        mark.partitions
-                            .into_iter()
-                            .map(|at| (at.partition, at.sequence))
-                            .collect()
-                    })
+                    .map(heads_in)
                     .unwrap_or_default(),
                 _ => Vec::new(),
             }
@@ -198,7 +195,7 @@ const ANSWERED_AT: &[(&str, u32)] = &[
 /// The watermark a read's reply says it was answered at, read from its one
 /// field and every other field skipped, so a page of rows is not decoded
 /// twice. Nothing for a reply that carries none.
-pub fn answered_at(payload_type: &str, payload: &[u8]) -> Vec<(String, u64)> {
+pub fn answered_at(payload_type: &str, payload: &[u8]) -> Vec<(String, Head)> {
     let Some(tag) = payload_type
         .strip_prefix("meridian.v1.")
         .and_then(|name| ANSWERED_AT.iter().find(|(reply, _)| *reply == name))
@@ -206,14 +203,12 @@ pub fn answered_at(payload_type: &str, payload: &[u8]) -> Vec<(String, u64)> {
     else {
         return Vec::new();
     };
-    watermark_in(payload, tag)
-        .map(|mark| {
-            mark.partitions
-                .into_iter()
-                .map(|at| (at.partition, at.sequence))
-                .collect()
-        })
-        .unwrap_or_default()
+    watermark_in(payload, tag).map(heads_in).unwrap_or_default()
+}
+
+fn heads_in(mark: Watermark) -> Vec<(String, Head)> {
+    let parts = mark.partitions.iter();
+    parts.map(|at| (at.partition.clone(), at.into())).collect()
 }
 
 fn watermark_in(mut payload: &[u8], tag: u32) -> Option<Watermark> {

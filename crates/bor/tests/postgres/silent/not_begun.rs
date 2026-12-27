@@ -165,7 +165,7 @@ fn pages(book: &dyn Store, scope: &Scope, account: &str) -> Vec<(&'static str, S
 fn reads_naming(book: &dyn Store, account: &str) -> Vec<(&'static str, Said)> {
     let mut out = pages(book, &Scope::Everything, account);
     let whole: Mark = (0..8)
-        .map(|n| (partition_named(n), u64::MAX >> 1))
+        .map(|n| (partition_named(n), (u64::MAX >> 1).into()))
         .collect();
     let entries = |book: meridian_bor::book::Book| book.entries.len();
     out.extend([

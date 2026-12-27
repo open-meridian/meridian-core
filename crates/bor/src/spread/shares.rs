@@ -10,6 +10,8 @@ use meridian_changes::{ReadChangesReply, ReadError};
 
 use super::{Filled, Reached, Spread};
 use crate::postgres::{answering_for, Answered, PostgresStore, Routed, Share};
+use meridian_bus::read_after::Head;
+
 use crate::store::{Expiring, Mark, Result, Store, StoreError, CONTROL_PARTITION};
 
 /// Partitions a read found by the heads after its map sent it wrong, each
@@ -98,7 +100,10 @@ impl Spread {
         // Read before the accounts' rows are: a move made since either is
         // past them.
         for (store, partitions) in self.stores.iter().zip(&written) {
-            let mut begun: Mark = partitions.iter().map(|named| (named.clone(), 0)).collect();
+            let mut begun: Mark = partitions
+                .iter()
+                .map(|named| (named.clone(), Head::default()))
+                .collect();
             super::merge_mark(&mut begun, store.heads_of(partitions)?);
             heads.push(begun);
         }
@@ -214,7 +219,7 @@ impl Spread {
 
     /// `partitions`' heads where this member's map sends a read of each,
     /// and those not open there as routed.
-    fn heads_routed(&self, partitions: &[String]) -> Result<(Mark, Vec<String>)> {
+    pub(super) fn heads_routed(&self, partitions: &[String]) -> Result<(Mark, Vec<String>)> {
         let mut heads = Mark::new();
         let mut shares: BTreeMap<u32, Share> = BTreeMap::new();
         for partition in partitions {
@@ -519,6 +524,11 @@ impl Spread {
         limit: usize,
         read: impl Fn(&PostgresStore, &str, usize) -> Result<P>,
     ) -> Result<P> {
+        let read = |store: &PostgresStore, cursor: &str, limit: usize| {
+            let mut page = read(store, cursor, limit)?;
+            super::without_its_control(store.database_number(), page.as_of());
+            Ok(page)
+        };
         if !account_id.is_empty() {
             return self.read_held(account_id, |store| read(store, cursor, limit));
         }

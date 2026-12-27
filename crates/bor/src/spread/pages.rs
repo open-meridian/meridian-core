@@ -2,13 +2,14 @@
 //! in turn (step 3d; section 6.4): what a page is filled with, and the
 //! cursor naming the database it reached.
 
-use crate::store::{Mark, OrdersPage, Page, Result, StoreError};
+use crate::store::{Mark, OrdersPage, Page, Result, StoreError, CONTROL_PARTITION};
 
 /// A page some read answers, filled from one database after another.
 pub(super) trait Filled: Default {
     fn len(&self) -> usize;
     fn cursor(&self) -> &str;
     fn set_cursor(&mut self, cursor: String);
+    fn as_of(&mut self) -> &mut Mark;
     fn take(&mut self, other: Self);
 }
 
@@ -21,6 +22,9 @@ impl<T: Default> Filled for Page<T> {
     }
     fn set_cursor(&mut self, cursor: String) {
         self.next_cursor = cursor;
+    }
+    fn as_of(&mut self) -> &mut Mark {
+        &mut self.as_of
     }
     fn take(&mut self, other: Self) {
         self.records.extend(other.records);
@@ -38,6 +42,9 @@ impl Filled for OrdersPage {
     fn set_cursor(&mut self, cursor: String) {
         self.next_cursor = cursor;
     }
+    fn as_of(&mut self) -> &mut Mark {
+        &mut self.as_of
+    }
     fn take(&mut self, other: Self) {
         self.orders.extend(other.orders);
         self.placements.extend(other.placements);
@@ -47,10 +54,21 @@ impl Filled for OrdersPage {
     }
 }
 
+/// The heads `database` answered, without its `control` where it is not the
+/// first's: its row there is a writer group's own epoch, with no record.
+pub(super) fn without_its_control(database: u32, heads: &mut Mark) {
+    if database != 0 {
+        heads.remove(CONTROL_PARTITION);
+    }
+}
+
+/// Each partition at the later of its two heads ([`Head::later`]).
+///
+/// [`Head::later`]: meridian_bus::read_after::Head::later
 pub(super) fn merge_mark(into: &mut Mark, from: Mark) {
     for (partition, head) in from {
         let at = into.entry(partition).or_insert(head);
-        *at = (*at).max(head);
+        *at = at.later(head);
     }
 }
 
@@ -92,7 +110,32 @@ impl Reached {
 
 #[cfg(test)]
 mod tests {
+    use meridian_bus::read_after::Head;
+
     use super::*;
+
+    /// A partition's owner in one database and a copy let go in another: the
+    /// owner's head, though the copy went further on in a tail the owner
+    /// lost, and though the copy only points to it and says no token.
+    #[test]
+    fn a_partition_in_two_databases_is_marked_at_its_owners_head() {
+        let at = |epoch, sequence| Head {
+            generation: 1,
+            epoch,
+            sequence,
+        };
+        let merged = |a: Head, b: Head| {
+            let one = |head| Mark::from([("P0".to_string(), head)]);
+            let mut into = one(a);
+            merge_mark(&mut into, one(b));
+            into["P0"]
+        };
+        for (copy, owner) in [(at(5, 100), at(6, 85)), (at(0, 85), at(6, 85))] {
+            assert_eq!(merged(copy, owner), owner);
+            assert_eq!(merged(owner, copy), owner);
+        }
+        assert_eq!(merged(Head::from(7), Head::from(9)), Head::from(9));
+    }
 
     #[test]
     fn a_fanned_cursor_names_its_database_and_what_its_first_page_was_read_by() {
