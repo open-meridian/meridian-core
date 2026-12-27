@@ -172,6 +172,7 @@ sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "
 import broker_logins  # noqa: E402
 import rollout  # noqa: E402
 import rolls  # noqa: E402
+import upgrade_answers  # noqa: E402
 CLUSTER = os.environ.get("E2E_K3D_CLUSTER", "meridian-e2e")
 ADMIN = "local|alice"
 ZONES = ["zone-a", "zone-b", "zone-c"]
@@ -7776,6 +7777,9 @@ class Dashboard:
     # How many times a request whose forward ended is sent again, each on a
     # forward made anew.
     RESENDS = 2
+    # How long a forward is waited for until the dashboard answers over it,
+    # and one request over it.
+    FORWARD_SECONDS, ANSWER_SECONDS = 120, 60
 
     def __init__(self):
         import socket
@@ -7806,7 +7810,7 @@ class Dashboard:
                 return self.sent("GET", "/sign-in")[0] == 200
             except (OSError, http.client.HTTPException):
                 return False
-        if happens(answers, 120, every=1):
+        if happens(answers, self.FORWARD_SECONDS, every=1):
             return True
         self.close()
         return False
@@ -7873,7 +7877,7 @@ class Dashboard:
         elif self.cookies:
             request.add_header("Cookie", "; ".join(f"{k}={v}" for k, v in self.cookies.items()))
         try:
-            response = urllib.request.build_opener(NoRedirect).open(request, timeout=60)
+            response = urllib.request.build_opener(NoRedirect).open(request, timeout=self.ANSWER_SECONDS)
             status, raw, headers = response.status, response.read(), response.headers
         except urllib.error.HTTPError as refused:
             status, raw, headers = refused.code, refused.read(), refused.headers
@@ -7992,6 +7996,67 @@ class Dashboard:
             "name": ADMIN.split("|", 1)[1], "password": ADMIN_PASSWORD})
         if status != 303:
             raise SystemExit(f"she was not signed in: {status}")
+
+
+class DashboardAsked(Dashboard):
+    """The dashboard asked once, waited for a few seconds at most."""
+    RESENDS = 0
+    FORWARD_SECONDS, ANSWER_SECONDS = 5, 10
+
+
+def of_this_release(component):
+    """The component's running pods, those on this checkout's image and the
+    others, by name."""
+    ours, theirs = [], []
+    for pod in pods(component):
+        images = {c["image"] for c in pod["spec"]["containers"]}
+        (ours if IMAGE in images else theirs).append(pod["metadata"]["name"])
+    return ours, theirs
+
+
+def answered_by_this_release(component):
+    """One ask of `answering`, of each pod of this release in turn."""
+    ours, theirs = of_this_release(component)
+    for name in ours:
+        if answering(component, avoid=[*theirs, *(n for n in ours if n != name)]):
+            return True, name, ""
+    return False, "", f"{len(ours)} pods of this release, none answered"
+
+
+def signed_in_at_this_release():
+    """One sign-in at the dashboard, once each of its running pods is of this
+    release: a forward does not say which pod it landed on."""
+    ours, theirs = of_this_release("dashboard")
+    if theirs or not ours:
+        return False, "", f"{len(theirs)} pods of the published release still running, {len(ours)} of this one"
+    asked = DashboardAsked()
+    try:
+        asked.sign_in()
+    except SystemExit as refused:
+        # 503 is the dashboard's answer where the conductor gave it none.
+        return False, "", f"{refused}" + (", for the conductor's sake" if str(refused).endswith(": 503") else "")
+    finally:
+        asked.close()
+    return True, ours[0] if len(ours) == 1 else "", ""
+
+
+# How long four components go unanswered in the ha upgrade (upgrade_answers.py).
+ANSWERS = upgrade_answers.Asking({
+    "instrument": lambda: answered_by_this_release("instrument"), "dashboard": signed_in_at_this_release,
+    "launcher": lambda: answered_by_this_release("launcher")})
+
+
+def answers_said(s, roll):
+    """The asking ended, and each component's first answer said, as notes."""
+    kept = ANSWERS.stop()
+    try:
+        ours = {name for component in ("instrument", "dashboard", "launcher", "analytics-coordinator")
+                for name in of_this_release(component)[0]}
+        for line in upgrade_answers.told(kept, roll, rolls.brokers_rolled_at(roll, IMAGE, back=False),
+                                         standing_lines(), standing_holder, ours):
+            s.note(f"after: {line}")
+    except (Exception, SystemExit) as error:  # noqa: BLE001  (a time not read never ends the run)
+        s.note(f"after: how long each component went unanswered could not be read: {error!r}")
 
 
 def database_pod(store, d):
@@ -9512,6 +9577,7 @@ def upgraded_from_published(s):
     repository, _, tag = IMAGE.rpartition(":")
     images_on_every_node(s, "before the upgrade")
     ROLLS.begin(s, "the upgrade")
+    ANSWERS.start()
     with HookLog("preflight") as preflight:
         upgraded = upgrade(f"image.repository={repository}", f"image.tag={tag}",
                            f"database.brought.patroniImage={POSTGRES_IMAGE}")
@@ -9531,6 +9597,7 @@ def upgraded_from_published(s):
         ROLLS.end(s, "the upgrade", upgrade=True)
         raise SystemExit("the deployment did not settle after the upgrade")
     upgrade_rolled_out(s, "the upgrade")
+    roll = ROLLS.watch.roll
     ROLLS.end(s, "the upgrade", upgrade=True)
     # A rollout is finished by its workloads' counts while a pod it replaced
     # is still going, and the API server judges every pod in the namespace,
@@ -9551,6 +9618,7 @@ def upgraded_from_published(s):
     s.check(chart_restricted.cluster(NAMESPACE, FULL) == 0,
             "after: every pod the API server would refuse at Pod Security's restricted level is one the exceptions list")
     logins.upgraded()
+    answers_said(s, roll)
 
     # This checkout's chart runs each as its own user, the kubelet giving
     # the volume the pod's group, and Patroni's start leaving PGDATA at 0700.
@@ -10804,6 +10872,8 @@ def main():
             upgraded_from_published(s)
         except SystemExit as stopped:
             s.check(False, f"the upgrade from the published chart: {stopped}")
+        finally:
+            ANSWERS.stop()
         if DRIVEN:
             try:
                 driver_rpo_held(s, "the whole run")
