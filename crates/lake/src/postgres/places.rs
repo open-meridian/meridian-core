@@ -60,14 +60,19 @@ impl PostgresStore {
         self.reaches_all_of(&named)?;
         let mut found: Vec<(usize, Observation)> = Vec::new();
         // None is handed on before the last run is read.
-        self.in_runs(&named, &Cell::new(false), |datasets, before, at| {
-            let its = places.iter().enumerate();
-            let its: Vec<_> = its
-                .filter(|(_, (of, _, _))| datasets.contains(of))
-                .collect();
-            found.extend(self.rows_of_run(data_type, &its, as_of_ns, datasets, before, at)?);
-            Ok(())
-        })?;
+        self.in_runs(
+            &named,
+            room::EVERY_MONTH_KEPT,
+            &Cell::new(false),
+            |datasets, before, at| {
+                let its = places.iter().enumerate();
+                let its: Vec<_> = its
+                    .filter(|(_, (of, _, _))| datasets.contains(of))
+                    .collect();
+                found.extend(self.rows_of_run(data_type, &its, as_of_ns, datasets, before, at)?);
+                Ok(())
+            },
+        )?;
         found.sort_by_key(|(at, _)| *at);
         Ok(found.into_iter().map(|(_, row)| row).collect())
     }

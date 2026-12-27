@@ -398,6 +398,7 @@ impl Gate {
                     asks,
                     locks,
                     wide: Arc::default(),
+                    window: u64::MAX,
                 });
             }
             let ticket = counts.waits(asks, locks, end);
@@ -469,6 +470,7 @@ impl Gate {
                     asks,
                     locks,
                     wide: Arc::new(AtomicBool::new(locks > share)),
+                    window: u64::MAX,
                 });
             }
             let left = end.left();
@@ -629,6 +631,8 @@ pub(crate) struct Place {
     locks: u64,
     /// Whether it passed the member's share.
     wide: Arc<AtomicBool>,
+    /// The most months of a range its transaction reads: its window's.
+    window: u64,
 }
 
 impl Place {
@@ -639,7 +643,18 @@ impl Place {
             asks: Asks::Read,
             locks: 0,
             wide: Arc::default(),
+            window: u64::MAX,
         }
+    }
+
+    /// Of a transaction that reads `window` months of a range at most.
+    pub(crate) fn by_window(mut self, window: u64) -> Self {
+        self.window = window;
+        self
+    }
+
+    pub(crate) fn window(&self) -> u64 {
+        self.window
     }
 
     /// Whether its transaction passed the member's share, as known by the

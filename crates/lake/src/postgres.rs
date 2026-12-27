@@ -4616,19 +4616,24 @@ impl Store for PostgresStore {
         let mut out = Vec::new();
         // None is handed on before the last run is read. `LISTING` fixes no
         // order, so neither do its runs, one after the other.
-        self.in_runs(datasets, &Cell::new(false), |datasets, before, at| {
-            let (mut place, mut conn) = at;
-            let mut tx = reads::begun(&mut conn, datasets, before)?;
-            let partitions = self.served_partitions(&mut tx, datasets, &mut place)?;
-            let rows = tx
-                .query(LISTING, &[&datasets, &subjects, &cut_off, &partitions])
-                .map_err(unavailable)?;
-            tx.commit().map_err(unavailable)?;
-            for row in rows {
-                out.extend(listed_at(&row)?);
-            }
-            Ok(())
-        })?;
+        self.in_runs(
+            datasets,
+            room::EVERY_MONTH_KEPT,
+            &Cell::new(false),
+            |datasets, before, at| {
+                let (mut place, mut conn) = at;
+                let mut tx = reads::begun(&mut conn, datasets, before)?;
+                let partitions = self.served_partitions(&mut tx, datasets, &mut place)?;
+                let rows = tx
+                    .query(LISTING, &[&datasets, &subjects, &cut_off, &partitions])
+                    .map_err(unavailable)?;
+                tx.commit().map_err(unavailable)?;
+                for row in rows {
+                    out.extend(listed_at(&row)?);
+                }
+                Ok(())
+            },
+        )?;
         Ok(out)
     }
 

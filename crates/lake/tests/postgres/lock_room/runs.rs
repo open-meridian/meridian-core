@@ -40,7 +40,7 @@ pub(super) fn of_all(lake: &Lake, latest_only: bool) -> Query {
 
 /// What each row of `query` was of, its dataset and key, and its price; and
 /// the most locks counted as one was handed on.
-fn answered(store: &PostgresStore, query: &Query) -> (Vec<(String, String, i64)>, u64) {
+pub(super) fn answered(store: &PostgresStore, query: &Query) -> (Vec<(String, String, i64)>, u64) {
     let (mut found, mut most) = (Vec::new(), 0);
     store
         .read_each(query, &mut |row| {

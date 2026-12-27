@@ -35,8 +35,9 @@
 //! A member holds its reads and writes to its share of that table
 //! ([`crate::gate`], v32): one of the *range* class is counted at 14 a month
 //! of its ranges (16 where it writes) before it is begun, and waits its turn
-//! where there is no room; a read by a window of over a year is counted as
-//! its ranges are. One of the *lake* class is counted at every month the lake
+//! where there is no room; a read by its window at the window's months of
+//! each, once that passes thirteen months of one range (182 locks, the most
+//! a year is). One of the *lake* class is counted at every month the lake
 //! keeps. Past the share, either goes alone. KNOWN GAP: nothing here that no
 //! caller waits on is counted but retention and the scrub, which wait their
 //! turn (v32): the backfills, a page converted, and a move's statements are
@@ -47,6 +48,10 @@
 //! - A write to a dataset with held ranges looks its rows up before it asks
 //!   for its place (`recorded_by`). While `lake_latest` does not hold every
 //!   key, that look may read every month of the dataset, counted at none.
+//! - A read by its window that is within thirteen months of one range is
+//!   counted at none, by the ranges this member knows of without asking: a
+//!   dataset split since, or not yet known, is counted as one range where
+//!   its window is short.
 //! - Months made in a write's transaction are counted as made before it
 //!   commits: a write on another thread that counts by them meanwhile may ask
 //!   for too few, by the eight a transaction makes at most. A read counts
@@ -139,6 +144,19 @@ impl Month {
         let days = (i128::from(valid_from_ns)).div_euclid(NS_PER_DAY) as i64;
         let (year, month, _) = civil_from_days(days);
         Month { year, month }
+    }
+
+    /// How many months hold a valid time from `from_ns` up to `until_ns`, not
+    /// in it: the tables of each range a read by that window locks.
+    pub(crate) fn in_window(from_ns: i64, until_ns: i64) -> u64 {
+        let nth = |ns: i64| {
+            let Month { year, month } = Month::of(ns);
+            year * 12 + i64::from(month)
+        };
+        if until_ns <= from_ns {
+            return 0;
+        }
+        (nth(until_ns - 1) - nth(from_ns) + 1) as u64
     }
 
     #[cfg(test)]
@@ -407,6 +425,22 @@ pub fn analyse_month(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_is_of_the_months_it_touches() {
+        let at = |year, month, day| days_from_civil(year, month, day) * NS_PER_DAY as i64;
+        let of = Month::in_window;
+        assert_eq!(of(at(2026, 11, 13), at(2026, 11, 14)), 1);
+        assert_eq!(of(at(2026, 11, 1), at(2026, 12, 1)), 1, "not the next");
+        assert_eq!(of(at(2026, 11, 1), at(2026, 12, 1) + 1), 2);
+        assert_eq!(of(at(2026, 11, 30), at(2027, 1, 2)), 3);
+        // 366 days: thirteen months, wherever they begin.
+        assert_eq!(of(at(2026, 1, 31), at(2027, 2, 1)), 13);
+        assert_eq!(of(at(2026, 1, 1), at(2027, 1, 2)), 13);
+        assert_eq!(of(-1, 1), 2, "either side of 1970");
+        assert_eq!((of(5, 5), of(5, 4)), (0, 0));
+        assert_eq!(of(i64::MIN, i64::MAX), 584 * 12 + 8);
+    }
 
     #[test]
     fn a_month_holds_its_valid_times_and_its_bounds_meet_the_next() {

@@ -31,8 +31,12 @@ use crate::row::Observation;
 /// no one transaction reads.
 const EVERY_MONTH_KEPT_FOR: Duration = Duration::from_secs(60);
 
-/// The longest window whose months are read uncounted: a year.
-pub(super) const FEW_MONTHS_NS: i64 = 366 * 86_400 * 1_000_000_000;
+/// The most months, of its ranges together, a read by its window locks
+/// uncounted: those a year of one range touches.
+const FEW_MONTHS: u64 = 13;
+
+/// The window of a read that has none: every month its ranges keep.
+pub(super) const EVERY_MONTH_KEPT: u64 = u64::MAX;
 
 /// Every partition of the datasets ($1), open and closed, with the months'
 /// tables each has.
@@ -110,6 +114,13 @@ impl Months {
             known.remove(crate::range::dataset_of(partition));
         }
     }
+}
+
+/// The locks of a read of `window` months at most of each of `ranges`, each
+/// with the months it keeps.
+fn locks_to_read(ranges: &BTreeMap<String, u64>, window: u64) -> u64 {
+    let months = ranges.values().map(|kept| window.min(*kept));
+    months.sum::<u64>() * A_MONTH_READ
 }
 
 /// What one write's transaction may lock, across its datasets.
@@ -380,6 +391,16 @@ impl PostgresStore {
         Ok((place, conn))
     }
 
+    /// Whether a read of `window` months of each of `datasets`' ranges is of
+    /// too few to be counted, by the ranges known by now: nothing is asked,
+    /// and a dataset of none known is taken for one range.
+    pub(super) fn reads_few(&self, datasets: &[String], window: u64) -> bool {
+        let known = self.months.of();
+        let ranges = |of: &String| known.get(of).map_or(1, |its| its.len().max(1) as u64);
+        let named: BTreeSet<&String> = datasets.iter().collect();
+        window.saturating_mul(named.into_iter().map(ranges).sum()) <= FEW_MONTHS
+    }
+
     /// The months of each of `datasets`' ranges, read where one is not known.
     fn months_known(
         &self,
@@ -420,7 +441,7 @@ impl PostgresStore {
     /// before the read's session is taken.
     pub(super) fn conn_to_read(&self, datasets: &[String]) -> Result<(Place, Connection)> {
         let end = Waits::of_this_request().begin(self.given_up_at())?;
-        self.conn_for(datasets, end, too_wide)
+        self.conn_for(datasets, EVERY_MONTH_KEPT, end, too_wide)
     }
 
     /// [`Self::conn_to_read`] for a statement that names `partition` alone:
@@ -441,13 +462,14 @@ impl PostgresStore {
         self.conn_at(place, end)
     }
 
-    /// `datasets` in the runs a read of them is made in, where one
-    /// transaction would pass the member's share: each of as many as the
+    /// `datasets` in the runs a read of `window` months of each of their
+    /// ranges is made in, where one transaction would pass the member's share: each of as many as the
     /// share has room for, one past it going alone, and none in two. One
     /// past the budget by itself is refused before any is read.
     pub(super) fn runs_to_read(
         &self,
         datasets: &[String],
+        window: u64,
         end: Deadline,
     ) -> Result<Option<Vec<Vec<String>>>> {
         let gate = self.gate(end)?;
@@ -455,7 +477,7 @@ impl PostgresStore {
             return Ok(None);
         };
         let known = self.months_known(datasets, end)?;
-        let locks_of = |dataset: &String| known[dataset].values().sum::<u64>() * A_MONTH_READ;
+        let locks_of = |dataset: &String| locks_to_read(&known[dataset], window);
         for dataset in datasets {
             too_wide(dataset, locks_of(dataset), budget)?;
         }
@@ -490,11 +512,12 @@ impl PostgresStore {
     pub(super) fn conn_to_read_run(
         &self,
         run: &[String],
+        window: u64,
         end: Deadline,
         handed: bool,
     ) -> Result<(Place, Connection)> {
         let locks = Cell::new(0);
-        self.conn_for(run, end, |dataset, its, budget| {
+        self.conn_for(run, window, end, |dataset, its, budget| {
             if !handed {
                 too_wide(dataset, its, budget)?;
             }
@@ -510,25 +533,27 @@ impl PostgresStore {
     /// the row it names: past the budget it goes alone, as a write does.
     pub(super) fn conn_to_read_its_own(&self, dataset: &str) -> Result<(Place, Connection)> {
         let dataset = [dataset.to_string()];
-        self.conn_for(&dataset, self.given_up_at(), |_, _, _| Ok(()))
+        let end = self.given_up_at();
+        self.conn_for(&dataset, EVERY_MONTH_KEPT, end, |_, _, _| Ok(()))
     }
 
     /// `holds` is asked of each dataset, with its locks and the budget.
     fn conn_for(
         &self,
         datasets: &[String],
+        window: u64,
         end: Deadline,
         holds: impl Fn(&str, u64, u64) -> Result<()>,
     ) -> Result<(Place, Connection)> {
         let mut locks = 0;
         if let Some(budget) = self.gate(end)?.budget() {
             for (dataset, months) in self.months_known(datasets, end)? {
-                let its = months.values().sum::<u64>() * A_MONTH_READ;
+                let its = locks_to_read(&months, window);
                 holds(&dataset, its, budget)?;
                 locks += its;
             }
         }
-        let place = self.room(Asks::Read, locks, end)?;
+        let place = self.room(Asks::Read, locks, end)?.by_window(window);
         self.conn_at(place, end)
     }
 
@@ -643,7 +668,7 @@ impl PostgresStore {
         found: &BTreeMap<String, u64>,
     ) -> Result<()> {
         self.know(datasets, found);
-        let locks = found.values().sum::<u64>() * A_MONTH_READ;
+        let locks = locks_to_read(found, place.window());
         match place.grows_to(locks, || held_by_others(client))? {
             true => Ok(()),
             false => Err(no_room(Asks::Read, &grown(locks))),
@@ -779,7 +804,7 @@ fn too_wide(dataset: &str, asked: u64, budget: u64) -> Result<()> {
             kind: Some(Kind::TooWide(facts)),
         },
         format!(
-            "dataset {dataset}: a read of its whole history may take {asked} locks, and the \
+            "dataset {dataset}: this read of it may take {asked} locks, and the \
              database's lock table has room for {budget}: raise max_locks_per_transaction \
              (database.brought.maxLocksPerTransaction where the chart brings the database)"
         ),

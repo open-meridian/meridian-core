@@ -27,6 +27,8 @@ mod timers;
 mod unanswered;
 #[path = "lock_room/waits.rs"]
 mod waits;
+#[path = "lock_room/windows.rs"]
+mod windows;
 
 /// The months of a dataset here, and the locks a read of them and a write
 /// beside them are counted at.

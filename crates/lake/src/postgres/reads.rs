@@ -18,6 +18,7 @@ use std::cell::Cell;
 
 use super::*;
 use crate::gate::Place;
+use crate::leaves::Month;
 
 /// The heads a whole read answers from, where a transaction of it is a run.
 pub(super) type Before<'a> = Option<&'a BTreeMap<String, u64>>;
@@ -45,10 +46,14 @@ impl PostgresStore {
         query: &Query,
         each: &mut dyn FnMut(Observation) -> Result<()>,
     ) -> Result<()> {
-        let waits = room::Waits::of_this_request();
+        let mut window = room::EVERY_MONTH_KEPT;
         if let When::Range { from_ns, until_ns } = &query.when {
+            if *until_ns != 0 {
+                window = Month::in_window(*from_ns, *until_ns);
+            }
             // Its window names its months, and they are few.
-            if *until_ns != 0 && until_ns.saturating_sub(*from_ns) <= room::FEW_MONTHS_NS {
+            if self.reads_few(&query.datasets, window) {
+                let waits = room::Waits::of_this_request();
                 let conn = self.conn_by(waits.begin(self.given_up_at())?)?;
                 waits.none_for_room();
                 let at = (Place::uncounted(), conn);
@@ -57,7 +62,7 @@ impl PostgresStore {
         }
         let handed = Cell::new(false);
         let mut run = query.clone();
-        self.in_runs(&query.datasets, &handed, |datasets, before, at| {
+        self.in_runs(&query.datasets, window, &handed, |datasets, before, at| {
             run.datasets = datasets.to_vec();
             self.read_run(&run, before, at, &mut |row| {
                 handed.set(true);
@@ -67,7 +72,8 @@ impl PostgresStore {
     }
 
     /// `read` of `datasets`, whole or a run at a time, in as many
-    /// transactions as the member's share asks for: each is given the
+    /// transactions as the member's share asks for, counted at `window`
+    /// months of each range: each is given the
     /// datasets it reads, the heads the whole read answers from where it is
     /// a run of one ([`begun`]), and its place and session. `handed`:
     /// whether a row of it was handed on by then, never where its caller
@@ -75,19 +81,20 @@ impl PostgresStore {
     pub(super) fn in_runs(
         &self,
         datasets: &[String],
+        window: u64,
         handed: &Cell<bool>,
         mut read: impl FnMut(&[String], Before<'_>, (Place, Connection)) -> Result<()>,
     ) -> Result<()> {
         let waits = room::Waits::of_this_request();
         let end = waits.begin(self.given_up_at())?;
-        let Some(runs) = self.runs_to_read(datasets, end)? else {
-            let at = self.conn_to_read_run(datasets, end, false)?;
+        let Some(runs) = self.runs_to_read(datasets, window, end)? else {
+            let at = self.conn_to_read_run(datasets, window, end, false)?;
             return read(datasets, None, at);
         };
         let heads = self.heads_before(datasets, waits.end(end)?)?;
         for run in runs {
             let end = waits.end(self.given_up_at())?;
-            let at = self.conn_to_read_run(&run, end, handed.get())?;
+            let at = self.conn_to_read_run(&run, window, end, handed.get())?;
             read(&run, Some(&heads), at)?;
         }
         Ok(())
