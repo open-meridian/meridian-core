@@ -42,6 +42,13 @@
 //! A5); every act here carries a key. Also a synchronous commit lost by a
 //! failover (I7), a silent database, the control database's failures
 //! ([`crate::record`]), a frozen member (`routing`), and reads.
+//! Also left out: a commit in progress when a deadline passes, a let-go
+//! starts or a re-send arrives, since look, commit and answer are one instant
+//! here (the head's row lock holds it, and the stores' Postgres tests check
+//! it); an account's move between partitions (M2 4.5), whose tokens do not
+//! compare across items (the cluster runs check it); and a second member in a
+//! group, refusing for a seat taken from it, which `routing` has, without
+//! keys or moves.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
