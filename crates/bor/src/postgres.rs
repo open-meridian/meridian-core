@@ -5791,6 +5791,11 @@ impl PostgresStore {
         previous: &[u8],
         upto: u64,
     ) -> Result<std::result::Result<Vec<u8>, String>> {
+        if after == 0 {
+            // A partition's whole chain: what grows with it (a test counts).
+            meridian_changes::moves::points::reached("book.chain.whole", partition)
+                .map_err(StoreError::Unavailable)?;
+        }
         let mut conn = self.conn()?;
         let mut at = after;
         let mut digest = previous.to_vec();
