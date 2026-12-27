@@ -914,8 +914,8 @@ fn the_compiled_in_contract_generates() {
 }
 
 /// Contract v18, W10.1 (approved 2026-10-10): a reader subscribes to the
-/// dataset subjects it is entitled to and no other; the lake, with the
-/// runtime's credential, publishes on every dataset's.
+/// dataset subjects it is entitled to and no other; the lake, with
+/// its own credential, publishes on every dataset's.
 #[test]
 fn a_reader_is_granted_the_subjects_of_the_datasets_it_is_entitled_to_alone() {
     let contract = Contract::parse(

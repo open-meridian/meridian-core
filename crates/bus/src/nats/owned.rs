@@ -12,9 +12,8 @@ use tokio::sync::watch;
 const NO_USER: &str = "anonymous";
 
 pub(super) struct Owned {
-    /// Its sender segment: the credential's user name, or for the four
-    /// components sharing the runtime's credential, the component's
-    /// ([`crate::Bus::send_as`]; Q2, condition 1).
+    /// Its sender segment: the user its URL names, until it is told the name
+    /// of the component it is ([`crate::Bus::send_as`]).
     sender: Arc<RwLock<String>>,
     /// Whether its connection names a credential, read once from its URL:
     /// never from the name it is told to send as (M5 3.4, step 3).

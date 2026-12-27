@@ -314,8 +314,8 @@ fn run() -> Result<(), String> {
         // Its working budget (stage M), less the hot layer's bound.
         meridian_member::install_budget("bor", books_bound as u64)?;
         let bus = bus_from_env(&instance_id).await?;
-        // Its requests' sender segment is its component's name: the runtime's
-        // credential is shared by four (M5 4.1; Q2, condition 1).
+        // Its requests' sender segment is its component's name (M5 4.1), on
+        // a broker URL that names no user too.
         bus.send_as("bor")?;
         // What it asks a store for goes to its owner, by the owners read in
         // the control database by its own login (M5 5.1), a reader member's

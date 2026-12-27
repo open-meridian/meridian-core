@@ -8,9 +8,10 @@
 //! `_INBOX.<user>.`, and the broker grants each user that prefix alone.
 //!
 //! A responder answers whoever asked on the asker's inbox, granted it by
-//! name, publish alone: the runtime's credential every other's, and each
-//! other core credential those of the credentials that may send it a
-//! request (`meridian_member::broker::answer_grants`). No plugin's
+//! name, publish alone: each core credential those of the credentials that
+//! may send it a request, and the login 32.0's stores share those of the
+//! four stores and of the data plugins
+//! (`meridian_member::broker::answer_grants`). No plugin's
 //! credential publishes into another's. The broker's `allow_responses`,
 //! one answer to the reply subject of each request delivered whatever the
 //! grants, is the fallback alone: a configuration reload forgets it.
