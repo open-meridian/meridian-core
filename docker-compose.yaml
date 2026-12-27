@@ -881,7 +881,7 @@ services:
       MERIDIAN_ENROLMENT_CODE: ENR-E2E-FIRST-RUN
       MERIDIAN_KEY_PATH: /var/lib/meridian/key.pem
       MERIDIAN_BROKER_URL: nats://runtime:runtime-dev-only@nats:4222
-      MERIDIAN_INSTANCE_ID: conductor-first-run
+      MERIDIAN_INSTANCE_ID: conductor-1
       RUST_LOG: ${RUST_LOG:-info}
     depends_on:
       nats:

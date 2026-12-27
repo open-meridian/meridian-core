@@ -6,6 +6,8 @@
 //! against what `meridian_bus::bus_tables` gives, so the two stay in step.
 //! Each place pass 1 has a line is named in the test that covers it.
 
+mod core_only;
+
 use std::collections::BTreeSet;
 
 use meridian_bus::bus_tables::{REQUESTS, STAMPED};
@@ -405,11 +407,12 @@ fn each_requests_routing_key_is_its_stores_owner_closure() {
 /// (`from = instance`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Held {
-    /// Refused where it is not the sender: the store's compare.
+    /// Refused where a plugin's request names another than its sender: the
+    /// store's call of `meridian_bus::sender::stamped`, the one compare.
     Compared,
     /// Never read: the store takes the sender from the envelope.
     SenderTaken,
-    /// Read as sent, compared with nothing.
+    /// Read as sent, compared with nothing: an event's alone.
     Unchecked,
 }
 
@@ -418,7 +421,7 @@ const LAKE_SERVICE: &str = include_str!("../../lake/src/service.rs");
 const LAKE_QUERY: &str = include_str!("../../lake/src/query.rs");
 const CONFIG_SERVICE: &str = include_str!("../../config/src/service.rs");
 const CONFIG_CONNECTIVITY: &str = include_str!("../../config/src/connectivity.rs");
-const BOOK_ORDERS: &str = include_str!("../../bor/src/order_decide.rs");
+const BOOK_ORDERS: &str = include_str!("../../bor/src/order_service.rs");
 const LATENCY: &str = include_str!("../../dashboard-admin/src/latency.rs");
 const ANALYTICS: &str = include_str!("../../analytics/src/service.rs");
 const EVENT_GROUPS: &str = include_str!("../../instrument/src/event_groups.rs");
@@ -429,11 +432,10 @@ const STAMPED_HELD: [(&str, &str, Held, &str, &str, &str); 14] = [
     (
         "meridian.v1.CreatePlacementRequest",
         "ems_instance_id",
-        Held::Unchecked,
+        Held::Compared,
         BOOK_ORDERS,
-        "bor/src/order_decide.rs",
-        "let ems = if request.ems_instance_id.is_empty() { ctx.instance_id.clone() } else { \
-         request.ems_instance_id.clone() };",
+        "bor/src/order_service.rs",
+        "stamped( envelope.meta.as_ref(), || \"ems_instance_id\".to_string(), Field::Instance(&request.ems_instance_id), )?;",
     ),
     (
         "meridian.v1.DatasetLiveness",
@@ -457,16 +459,15 @@ const STAMPED_HELD: [(&str, &str, Held, &str, &str, &str); 14] = [
         Held::Compared,
         CONFIG_SERVICE,
         "config/src/service.rs",
-        "if publisher(envelope) != request.plugin_instance_id {",
+        "stamped( envelope.meta.as_ref(), || \"plugin_instance_id\".to_string(), Field::Instance(&request.plugin_instance_id), )?;",
     ),
     (
         "meridian.v1.MapVenueAccountRequest",
         "ems_instance_id",
-        Held::SenderTaken,
+        Held::Compared,
         CONFIG_SERVICE,
         "config/src/service.rs",
-        "|cx, request: meridian_domain::v1::MapVenueAccountRequest, envelope| { \
-         let ems = publisher(envelope);",
+        "stamped( envelope.meta.as_ref(), || \"ems_instance_id\".to_string(), Field::Instance(&request.ems_instance_id), )?;",
     ),
     (
         "meridian.v1.MissingInstrumentDetectedEvent",
@@ -489,20 +490,18 @@ const STAMPED_HELD: [(&str, &str, Held, &str, &str, &str); 14] = [
     (
         "meridian.v1.AnswerPriceBatchRequest",
         "pricing_instance_id",
-        Held::Unchecked,
+        Held::Compared,
         ANALYTICS,
         "analytics/src/service.rs",
-        "let answering = if reply.pricing_instance_id.is_empty() { sender } else { \
-         reply.pricing_instance_id.clone() };",
+        "stamped( envelope.meta.as_ref(), || \"pricing_instance_id\".to_string(), Field::Instance(&reply.pricing_instance_id), )?;",
     ),
     (
         "meridian.v1.QualityAssessment",
         "assessed_by_instance_id",
-        Held::Unchecked,
+        Held::Compared,
         LAKE_SERVICE,
         "lake/src/service.rs",
-        "by_instance: if assessment.assessed_by_instance_id.is_empty() { instance.clone() } else { \
-         assessment.assessed_by_instance_id.clone() },",
+        "stamped( envelope.meta.as_ref(), || format!(\"assessments[{i}].assessed_by_instance_id\"), Field::Instance(&assessment.assessed_by_instance_id), )?;",
     ),
     (
         "meridian.v1.QueryLakeRequest",
@@ -510,15 +509,15 @@ const STAMPED_HELD: [(&str, &str, Held, &str, &str, &str); 14] = [
         Held::Compared,
         LAKE_QUERY,
         "lake/src/query.rs",
-        "if !request.instance_id.is_empty() && request.instance_id != own {",
+        "stamped( envelope.meta.as_ref(), || \"instance_id\".to_string(), Field::Instance(&request.instance_id), )?;",
     ),
     (
         "meridian.v1.ReportEventGroupRequest",
         "publisher_instance_id",
-        Held::Unchecked,
+        Held::Compared,
         EVENT_GROUPS,
         "instrument/src/event_groups.rs",
-        "offer_bounds(store, member, bound, &request.publisher_instance_id, now_ns)?;",
+        "stamped( envelope.meta.as_ref(), || \"publisher_instance_id\".to_string(), Field::Instance(&request.publisher_instance_id), )?;",
     ),
     (
         "meridian.v1.Source",
@@ -526,7 +525,7 @@ const STAMPED_HELD: [(&str, &str, Held, &str, &str, &str); 14] = [
         Held::Compared,
         LAKE_SERVICE,
         "lake/src/service.rs",
-        "if source.instance_id != instance {",
+        "stamped( envelope.meta.as_ref(), || format!(\"{at}.meta.source.instance_id\"), Field::Instance(&source.instance_id), )?;",
     ),
     (
         // Contract 32 (M5 3.4 step 6; owed since 31, M5 section 13 item 11).
@@ -535,7 +534,7 @@ const STAMPED_HELD: [(&str, &str, Held, &str, &str, &str); 14] = [
         Held::Compared,
         LAKE_SERVICE,
         "lake/src/service.rs",
-        "if request.instance.is_empty() || request.instance != meta.publisher_instance_id {",
+        "stamped( Some(&meta), || \"instance\".to_string(), Field::Instance(&request.instance), )?;",
     ),
     (
         "meridian.v1.VenueCatalogueEvent",
@@ -568,7 +567,18 @@ fn each_stamped_instance_field_is_held_by_its_store() {
         "the stamped instance fields and the stores' citations"
     );
 
-    for (message, field, _, file, name, line) in STAMPED_HELD {
+    for (message, field, held, file, name, line) in STAMPED_HELD {
+        // T4: a request's field is held by the one function, and nothing
+        // but an event's is left to be read as sent.
+        assert_eq!(
+            held == Held::Compared,
+            line.starts_with("stamped( "),
+            "{message}.{field}: held by sender::stamped"
+        );
+        assert!(
+            held == Held::Compared || !message.ends_with("Request"),
+            "{message}.{field}: a request's field no store holds to its sender"
+        );
         assert!(
             holds(file, line),
             "{message}.{field}: {name} no longer holds {line:?}"
@@ -581,31 +591,20 @@ fn each_stamped_instance_field_is_held_by_its_store() {
     let sender_taken = [
         ("meridian.v1.DatasetLiveness", "instance_id"),
         ("meridian.v1.LatencySnapshot", "instance_id"),
-        ("meridian.v1.MapVenueAccountRequest", "ems_instance_id"),
         ("meridian.v1.VenueCatalogueEvent", "publisher_instance_id"),
     ];
-    // and reads these as sent, with no compare. Each is a security-relevant
-    // known gap until v32.3 compares it with its sender:
-    // INTERIM(v32): CreatePlacementRequest.ems_instance_id, security gap to v32.3
-    // INTERIM(v32): MissingInstrumentDetectedEvent.publisher_instance_id, security gap to v32.3
-    // INTERIM(v32): MissingVenueDetectedEvent.publisher_instance_id, security gap to v32.3
-    // INTERIM(v32): AnswerPriceBatchRequest.pricing_instance_id, security gap to v32.3
-    // INTERIM(v32): QualityAssessment.assessed_by_instance_id, security gap to v32.3
-    // INTERIM(v32): ReportEventGroupRequest.publisher_instance_id, security gap to v32.3
+    // and reads these as sent, with no compare: an event passes no sender
+    // check yet, and the stage that gives it one ends both lines (ruling Q5
+    // of v32.3's part 2).
+    // INTERIM(v32): MissingInstrumentDetectedEvent.publisher_instance_id, security gap to the events' stage of v32.3
+    // INTERIM(v32): MissingVenueDetectedEvent.publisher_instance_id, security gap to the events' stage of v32.3
     let unchecked = [
-        ("meridian.v1.CreatePlacementRequest", "ems_instance_id"),
         (
             "meridian.v1.MissingInstrumentDetectedEvent",
             "publisher_instance_id",
         ),
         (
             "meridian.v1.MissingVenueDetectedEvent",
-            "publisher_instance_id",
-        ),
-        ("meridian.v1.AnswerPriceBatchRequest", "pricing_instance_id"),
-        ("meridian.v1.QualityAssessment", "assessed_by_instance_id"),
-        (
-            "meridian.v1.ReportEventGroupRequest",
             "publisher_instance_id",
         ),
     ];
@@ -627,18 +626,24 @@ fn each_stamped_instance_field_is_held_by_its_store() {
         "pass 1: compared with nothing"
     );
 
-    // Every store compare of a payload field with the sending instance: the
-    // three cited above, and the lake's take of a shard, in the stamped
-    // table from contract 32 so the generated check holds it as the rest.
+    // Every request's field, held to its sender by its store.
     let compared = of(Held::Compared);
     assert_eq!(
         compared,
         [
+            ("meridian.v1.CreatePlacementRequest", "ems_instance_id"),
             (
                 "meridian.v1.LinkExternalAccountRequest",
                 "plugin_instance_id"
             ),
+            ("meridian.v1.MapVenueAccountRequest", "ems_instance_id"),
+            ("meridian.v1.AnswerPriceBatchRequest", "pricing_instance_id"),
+            ("meridian.v1.QualityAssessment", "assessed_by_instance_id"),
             ("meridian.v1.QueryLakeRequest", "instance_id"),
+            (
+                "meridian.v1.ReportEventGroupRequest",
+                "publisher_instance_id"
+            ),
             ("meridian.v1.Source", "instance_id"),
             ("meridian.v1.TakeShardRequest", "instance"),
         ],

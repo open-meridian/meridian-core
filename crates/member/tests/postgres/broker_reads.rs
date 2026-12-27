@@ -132,7 +132,7 @@ async fn the_book_and_the_conductor_read_other_stores_change_logs_as_themselves(
 
     // The book raises its plugin shard fences to the lake's records of the
     // takes (review c5a H1), asking as bor, as bor-bin's bus does.
-    let book = runtime_bus("bor-asking", "bor").await;
+    let book = runtime_bus("bor-1", "bor").await;
     let epochs = meridian_member::shards::recorded_epochs(&book)
         .await
         .expect("the book read the lake's records of the takes");
@@ -141,7 +141,7 @@ async fn the_book_and_the_conductor_read_other_stores_change_logs_as_themselves(
     // The conductor's Resilience history reads every store's control
     // partition, asking as the conductor: the lake's, the book's and the
     // street's are granted (row 32), and its own config's.
-    let conductor = runtime_bus("conductor-asking", "conductor").await;
+    let conductor = runtime_bus("conductor-1", "conductor").await;
     let before: BTreeMap<&str, usize> = ["lake", "book", "street", "config"]
         .into_iter()
         .map(|domain| (domain, asks(&heard, domain)))
@@ -163,7 +163,7 @@ async fn the_book_and_the_conductor_read_other_stores_change_logs_as_themselves(
 
     // No asker beyond the row's: the runtime asking the lake's log as the
     // street is refused, and nothing reaches the lake.
-    let street = runtime_bus("street-asking", "street").await;
+    let street = runtime_bus("street-1", "street").await;
     let was = asks(&heard, "lake");
     let refused = street
         .call(

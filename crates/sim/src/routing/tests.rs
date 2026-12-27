@@ -5,7 +5,7 @@ use super::hosts::run;
 use super::*;
 
 /// M5 as written: every path these name is taken in the fast tier.
-const PATHS: [&str; 18] = [
+const PATHS: [&str; 21] = [
     "answered",
     "held answers",
     "held answers after the raise, no rule-5 signal yet: cut off",
@@ -13,6 +13,7 @@ const PATHS: [&str; 18] = [
     "not the owner",
     "fenced",
     "a routed token above its own",
+    "learnt from the record",
     "no responders",
     "woken on a stale view",
     "window commits",
@@ -20,6 +21,8 @@ const PATHS: [&str; 18] = [
     "dropped on the Lease",
     "dropped on the feed",
     "dropped on a routed token above",
+    "head read past the bound",
+    "dropped on the seat's head",
     "a lower token named",
     "map gaps",
     "lagging map reads",
@@ -37,21 +40,41 @@ fn fast_tier() {
     }
 }
 
-/// The known gap's woken route (DL 2026-12-08): a member woken from a
-/// freeze answering from its held copy before its first Lease or feed
-/// read. None of the fast tier's 32 seeds takes it (43 of the first 500
-/// do), so one directed seed holds it: seed 32, the first that does (9
-/// answers). A change to the freeze or the waking order that loses the
-/// route turns this red.
+/// A member woken from a freeze, its seat taken and raised, before its
+/// first Lease or feed read. Every freeze drawn outlasts the bound, so it
+/// reads its seat's head and answers nothing from memory. None of the fast
+/// tier's 32 seeds takes the route (43 of the first 500 do), so one
+/// directed seed holds it: seed 32, the first that does. A change to the
+/// freeze or the waking order that loses the route turns this red.
 const WOKEN_SEED: u64 = 32;
+
+/// The first seed whose writer, cut off to the end, is read past
+/// the bound: 9 of the first 1,000 are.
+const CUT_OFF_SEED: u64 = 356;
 
 #[test]
 fn woken_route() {
-    let path = "held answers after the raise, no rule-5 signal yet: woken";
     let outcome = run(Design::Record, WOKEN_SEED);
     assert!(outcome.broken.is_empty(), "{:?}", outcome.broken);
-    let n = outcome.counts.get(path).copied().unwrap_or(0);
-    assert!(n > 0, "{path}: 0 at seed {WOKEN_SEED}");
+    let count = |path: &str| outcome.counts.get(path).copied().unwrap_or(0);
+    let path = "dropped on the seat's head, woken";
+    assert!(count(path) > 0, "{path}: 0 at seed {WOKEN_SEED}");
+    let path = "held answers after the raise, no rule-5 signal yet: woken";
+    assert_eq!(count(path), 0, "{path} at seed {WOKEN_SEED}");
+}
+
+/// A planted variant that the fast tier's seeds do not reach: red on
+/// `kind` for `by` at each directed seed.
+fn planted_at(design: Design, seeds: &[u64], kind: &str, by: &str) {
+    let prefix = format!("{kind}:");
+    for seed in seeds {
+        let broken = run(design, *seed).broken;
+        let first = broken
+            .iter()
+            .find(|b| b.starts_with(&prefix) && b.contains(by))
+            .unwrap_or_else(|| panic!("{design:?}: {kind} never broke at seed {seed}"));
+        eprintln!("routing {design:?}: red at seed {seed}: {first}");
+    }
 }
 
 /// A planted variant, seed by seed until it breaks `kind` (and `count`,
@@ -171,12 +194,20 @@ fn keeps_held_copy() {
 
 #[test]
 fn keeps_copy_on_lease() {
-    planted_by(
+    // The bound cuts most of these off first: 8 of the first 500 seeds
+    // still answer inside it, seed 76 the first.
+    planted_at(
         Design::KeepsCopyOnLease,
+        &[76],
         "held-after-drop",
         "dropped on the Lease",
-        None,
     );
+}
+
+/// The routed token is the asker's word: only the record's row is learnt.
+#[test]
+fn learns_routed() {
+    planted(Design::LearnsRouted, "token-not-answered", None);
 }
 
 #[test]
@@ -192,6 +223,13 @@ fn keeps_copy_routed_above() {
 #[test]
 fn stale_fold() {
     planted(Design::StaleFold, "fold-missing-commit", None);
+}
+
+#[test]
+fn past_bound() {
+    for (seed, route) in [(WOKEN_SEED, "a0, woken"), (CUT_OFF_SEED, "a0, cut off")] {
+        planted_at(Design::PastBound, &[seed], "held-past-bound", route);
+    }
 }
 
 #[test]

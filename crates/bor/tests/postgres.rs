@@ -1048,6 +1048,7 @@ async fn an_order_reaches_its_fill_through_postgres_and_a_rebuild_reproduces_its
             &bus,
             CREATE_PLACEMENT,
             &CreatePlacementRequest {
+                ems_instance_id: bus.instance_id().to_string(),
                 order_id: order.order_id.clone(),
                 connectivity_instance_id: "operations-test-1".into(),
                 quantity: d("10"),
@@ -1100,7 +1101,7 @@ async fn an_order_reaches_its_fill_through_postgres_and_a_rebuild_reproduces_its
                 venue_execution_id: unique("astray"),
                 venue_account_code: "UNMAPPED-1".into(),
                 raw_record: Some(meridian_pb::v1::RawRecordRef {
-                    instance_id: "fix-1".into(),
+                    instance_id: "operations-test-1".into(),
                     key: "orders/astray".into(),
                 }),
                 kind: ExecutionKind::VenueReported as i32,
@@ -1298,6 +1299,7 @@ async fn a_charge_reported_again_under_its_key_is_recorded_once_in_postgres() {
             &bus,
             CREATE_PLACEMENT,
             &CreatePlacementRequest {
+                ems_instance_id: bus.instance_id().to_string(),
                 order_id: order.order_id.clone(),
                 connectivity_instance_id: "operations-test-1".into(),
                 quantity: d("10"),
@@ -1620,6 +1622,7 @@ async fn a_bust_of_a_correction_leaves_none_in_postgres() {
             &bus,
             CREATE_PLACEMENT,
             &CreatePlacementRequest {
+                ems_instance_id: bus.instance_id().to_string(),
                 order_id: order.order_id.clone(),
                 connectivity_instance_id: "operations-test-1".into(),
                 quantity: d("10"),

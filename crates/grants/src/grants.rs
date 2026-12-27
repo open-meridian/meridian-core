@@ -530,17 +530,21 @@ platform.config.command.file-ticket\tcommand\tcustody,operations\tdashboard
 
     /// The bus reads a sender's class from its own list of the components
     /// (M5 3.4, step 4), since this crate depends on it: the list is the
-    /// contract's components and the runtime's credential, no more and no
-    /// fewer, and the runtime's components are the contract's.
+    /// contract's components, no more and no fewer, the runtime's credential
+    /// is a component's beside it, and the runtime's components are the
+    /// contract's.
     #[test]
     fn the_buses_components_are_the_contracts() {
         use crate::broker_tables as tables;
         let mut contract: Vec<&str> = tables::COMPONENTS.to_vec();
-        contract.push(tables::RUNTIME_CREDENTIAL);
         contract.sort_unstable();
         let mut bus = meridian_bus::sender::COMPONENTS.to_vec();
         bus.sort_unstable();
         assert_eq!(bus, contract);
+        assert_eq!(
+            meridian_bus::sender::class_of(tables::RUNTIME_CREDENTIAL),
+            meridian_bus::sender::Class::Component
+        );
         let mut runtime = tables::RUNTIME_COMPONENTS.to_vec();
         runtime.sort_unstable();
         assert_eq!(meridian_bus::sender::RUNTIME_COMPONENTS.to_vec(), runtime);

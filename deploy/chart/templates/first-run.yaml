@@ -159,6 +159,8 @@ spec:
             capabilities:
               drop: [ALL]
           env:
+            - name: MERIDIAN_RELEASE
+              value: {{ include "meridian-runtime.fullname" $ | quote }}
             - name: MERIDIAN_INSTANCE_ID
               value: first-run
             # Its own broker credential, not the runtime's: what the wizard

@@ -1480,6 +1480,9 @@ from self_test_second_database import (  # noqa: E402,F401
     TheClassAsksForItsArrangement,
     TheSecondDatabaseIsHeldToEachOfTheTen,
 )
+# A move's writes and its key sent again, one planted fault for each assertion.
+from self_test_one_outcome import (  # noqa: E402,F401
+    ABrokersServerLost, AFrozenHoldersShareEnds, AKeyIsFoundWhereItsAccountMoved, EveryWriteOfAMoveEndsInOneOutcome, TheDriverSaysHowEachWriteEnded)
 
 
 if __name__ == "__main__":

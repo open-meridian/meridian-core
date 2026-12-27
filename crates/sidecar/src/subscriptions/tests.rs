@@ -339,6 +339,26 @@ async fn a_chains_quotes_in_its_window_are_delivered_naming_the_subscription_mas
     );
 }
 
+/// A series key's validity is core's alone to say: a plugin's is cleared
+/// from the want its sidecar renews, as the typed operations clear it.
+#[tokio::test]
+async fn a_renewed_wants_series_keys_carry_no_validity_of_the_plugins() {
+    let w = world().await;
+    let _stream = stream_of(&w.sidecar, &["QuotesRecorded"]).await;
+    let mut asked = chain("view-1");
+    (asked.all_series, asked.expiration_from, asked.expiration_to) = Default::default();
+    asked.series_keys = vec![plugin::Identifier {
+        scheme: "occ_osi".into(),
+        value: NOV.into(),
+        valid_from_ns: 5,
+        valid_until_ns: 6,
+        ..Default::default()
+    }];
+    w.sidecar.subscribe(Request::new(asked)).await.unwrap();
+    let renewed = w.renewals.lock().unwrap().clone();
+    assert_eq!(renewed[0].wants[0].series_keys, [osi(NOV)]);
+}
+
 #[tokio::test]
 async fn a_series_listed_later_in_the_window_is_heard_from_then() {
     let w = world().await;

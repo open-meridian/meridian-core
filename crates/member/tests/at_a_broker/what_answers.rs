@@ -19,17 +19,25 @@ pub async fn asker() -> NatsBackend {
     NatsBackend::connect(&url).await.unwrap()
 }
 
+/// What a request of `topic` sent on [`asker`]'s credential says of itself:
+/// that credential, `tests`, as its publisher, and its topic, or the sender
+/// check refuses it before any handler (M5 3.4, step 2).
+pub fn asked_as_tests(topic: &str, message_id: String) -> Option<MessageMeta> {
+    Some(MessageMeta {
+        message_id,
+        publisher_instance_id: "tests".to_string(),
+        topic: topic.to_string(),
+        ..Default::default()
+    })
+}
+
 /// The rows of `store` answered at `owner`: an answer or a refusal, not "no
 /// responders".
 pub async fn answered_at(asker: &NatsBackend, store: &str, owner: &str) -> BTreeSet<&'static str> {
     let mut answered = BTreeSet::new();
     for row in REQUESTS.iter().filter(|row| row.queue_group == Some(store)) {
         let envelope = Envelope {
-            meta: Some(MessageMeta {
-                message_id: row.name.to_string(),
-                topic: row.topic.to_string(),
-                ..Default::default()
-            }),
+            meta: asked_as_tests(row.topic, row.name.to_string()),
             ..Default::default()
         };
         let asked = asker.request_to(row.topic, owner, envelope, Duration::from_secs(5));

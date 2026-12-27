@@ -19,6 +19,7 @@ doc = false
 test = false
 
 [dependencies]
+meridian-bus = { path = "../bus" }
 meridian-member = { path = "../member" }
 meridian-grants = { path = "../grants" }
 meridian-first-run = { path = "../first-run" }

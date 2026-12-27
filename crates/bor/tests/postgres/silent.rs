@@ -410,6 +410,7 @@ pub(super) async fn call_placed(
         bus,
         CREATE_PLACEMENT,
         &CreatePlacementRequest {
+            ems_instance_id: bus.instance_id().to_string(),
             order_id: order.order_id.clone(),
             connectivity_instance_id: bus.instance_id().to_string(),
             quantity: d("1"),

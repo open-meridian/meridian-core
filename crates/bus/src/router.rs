@@ -178,12 +178,38 @@ fn expired(topic: &str, caller: &str) -> String {
     )
 }
 
+/// What a lake member answers a write handed to it with ([`Bus::hand_writes_on`]):
+/// its public topic's own handler, never handed on again.
+fn handed_on(handlers: Arc<RwLock<HashMap<String, Handler>>>, writes: Serves) -> Handler {
+    Arc::new(move |envelope: Envelope| {
+        let topic = envelope
+            .meta
+            .as_ref()
+            .map(|meta| meta.topic.clone())
+            .unwrap_or_default();
+        if !writes(&topic) {
+            return Err(format!(
+                "{topic:?} is no write of this store: only a write is handed on"
+            ));
+        }
+        let handler = handlers
+            .read()
+            .expect("handler lock poisoned")
+            .get(&topic)
+            .cloned()
+            .ok_or_else(|| format!("{topic:?} is not served here"))?;
+        crate::owners::arriving();
+        crate::sender::handed_here(|| handler(envelope))
+    })
+}
+
 /// Admit a request on `topic` at this process's gate and budget, and run
 /// `handler` on the blocking pool within its reservation; refused for load,
 /// with its retry-after, where it waited its while (section 10a).
 ///
 /// `asker` is who asked it, as the sender check read its subject (M5 3.4),
-/// given to its handler through [`crate::sender::verified`].
+/// given to its handler through [`crate::sender::verified`]; a refusal the
+/// handler makes of it is counted as `counted` says.
 ///
 /// Its answer, and whether the shed line cancelled it while it ran (section
 /// 10a's last line).
@@ -193,6 +219,7 @@ pub(crate) async fn admitted(
     handler: Handler,
     deadline: Option<std::time::Instant>,
     asker: crate::sender::Verified,
+    counted: crate::sender::Counted,
 ) -> (
     std::result::Result<HandlerReply, tokio::task::JoinError>,
     bool,
@@ -233,7 +260,7 @@ pub(crate) async fn admitted(
             let reservation = meridian_budget::Handle::clone(&admitted.reservation);
             let answered = tokio::task::spawn_blocking(move || {
                 admitted.within(|| {
-                    crate::sender::within(asker, || {
+                    crate::sender::answered_for(asker, counted, || {
                         crate::read_after::within_deadline(deadline, || handler(envelope))
                     })
                 })
@@ -762,27 +789,7 @@ impl Bus {
             backend: Arc::clone(self.backend_for(internal)),
             timeout: self.default_timeout,
         });
-        let handlers = Arc::clone(&self.handlers);
-        let handed_on: Handler = Arc::new(move |envelope: Envelope| {
-            let topic = envelope
-                .meta
-                .as_ref()
-                .map(|meta| meta.topic.clone())
-                .unwrap_or_default();
-            if !writes(&topic) {
-                return Err(format!(
-                    "{topic:?} is no write of this store: only a write is handed on"
-                ));
-            }
-            let handler = handlers
-                .read()
-                .expect("handler lock poisoned")
-                .get(&topic)
-                .cloned()
-                .ok_or_else(|| format!("{topic:?} is not served here"))?;
-            crate::owners::arriving();
-            handler(envelope)
-        });
+        let handed_on = handed_on(Arc::clone(&self.handlers), writes);
         self.backend_for(internal).serve_group(
             internal,
             &format!("{}.group-{group}", self.instance_id),
@@ -1349,6 +1356,7 @@ mod expired_tests {
             handler,
             Some(gone),
             crate::sender::Verified::Here,
+            crate::sender::Counted::default(),
         )
         .await
         .0
@@ -1360,6 +1368,49 @@ mod expired_tests {
             meridian_budget::process().accounting().refused,
             refused_before
         );
+    }
+}
+
+#[cfg(test)]
+mod handed_here_tests {
+    use super::*;
+    use crate::sender::{asked_by, within, Class, Sender, Verified};
+
+    /// The INTERIM of `sender::handed_on`, until A2 (v32.2): a write a lake
+    /// member hands to its owner comes under the lake's credential, and its
+    /// handler still finds who first asked in its envelope; any other
+    /// request under the lake's is the lake's own.
+    #[test]
+    fn a_handed_writes_first_asker_is_read_from_its_envelope_until_a2() {
+        const RECORD: &str = "platform.lake.command.record-execution-costs";
+        let answer: Handler = Arc::new(|envelope| {
+            let analytics = asked_by("analytics", envelope.meta.as_ref());
+            Ok((analytics.to_string(), Vec::new()))
+        });
+        let handlers = Arc::new(RwLock::new(HashMap::from([(
+            RECORD.to_string(),
+            answer.clone(),
+        )])));
+        let handed = handed_on(handlers, Arc::new(|topic| topic == RECORD));
+        let ask = |handler: &Handler, publisher: &str| {
+            let lake = Verified::Sender(Sender {
+                name: "lake-1".into(),
+                class: Class::Component,
+            });
+            let envelope = Envelope {
+                meta: Some(crate::MessageMeta {
+                    topic: RECORD.into(),
+                    publisher_instance_id: publisher.into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            within(lake, || handler(envelope)).expect("answered").0
+        };
+        assert_eq!(ask(&handed, "analytics-1"), "true");
+        assert_eq!(ask(&handed, "reporting-1"), "false");
+        assert_eq!(ask(&answer, "analytics-1"), "false", "handed no longer");
+        crate::owners::take_arriving();
     }
 }
 

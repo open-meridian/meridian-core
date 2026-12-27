@@ -430,7 +430,10 @@ async fn a_signals_assessment_is_its_own_record_raising_the_rows_effective_state
     let stranger = assess(
         &h,
         "reporting-2",
-        vec![assessment("BTC:2026-10-07", 1, QualityState::Invalid)],
+        vec![QualityAssessment {
+            assessed_by_instance_id: "reporting-2".into(),
+            ..assessment("BTC:2026-10-07", 1, QualityState::Invalid)
+        }],
     )
     .unwrap_err();
     assert_eq!(fields_of(&stranger), vec!["assessments[0].row_key"]);
@@ -558,4 +561,99 @@ async fn a_republish_whose_only_change_is_its_quality_state_is_a_restatement() {
     .unwrap();
     assert_eq!(tally(flagged), (0, 1, 0));
     assert_eq!(quality_counts(&h), (0, 1, 0));
+}
+
+/// M5 3.4, step 6: an assessment is its sender's own, and one naming
+/// another plugin is refused, its batch recorded in no part.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_assessment_naming_another_plugin_is_refused_and_none_of_its_batch_kept() {
+    let h = with_signal();
+    record(
+        &h,
+        "coinbase-1",
+        vec![close(
+            "coinbase-1",
+            "BTC:2026-10-07",
+            BTC,
+            "2026-10-07",
+            "1",
+        )],
+        "",
+    )
+    .unwrap();
+    let mine = assessment("BTC:2026-10-07", 1, QualityState::Suspicious);
+    for named in ["signal-9", ""] {
+        let forged = QualityAssessment {
+            assessed_by_instance_id: named.into(),
+            ..mine.clone()
+        };
+        let refused = assess(&h, SIGNAL, vec![mine.clone(), forged]).unwrap_err();
+        assert_eq!(
+            meridian_bus::read_refusal(&refused).map(|(reason, _)| reason),
+            Some(meridian_pb::v1::RefusalReason::SenderMismatch as i32),
+            "{refused}"
+        );
+        assert_eq!(
+            meridian_bus::refusal_fields(&refused),
+            ["assessments[1].assessed_by_instance_id"]
+        );
+    }
+    let kept = tokio::task::block_in_place(|| h.store.assessments().unwrap());
+    assert!(kept.is_empty(), "{kept:?}");
+}
+
+/// M5 3.5: a plugin's assessments are held to what it may read, whether or
+/// not its envelope says a scope applies, and to the datasets it declares
+/// itself, which need no entitlement.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plugin_assesses_what_it_may_read_and_its_own_datasets_alone() {
+    use meridian_bus::sender::{class_of, within, Sender, Verified};
+    let h = with_signal();
+    record(
+        &h,
+        "coinbase-1",
+        vec![close(
+            "coinbase-1",
+            "BTC:2026-10-07",
+            BTC,
+            "2026-10-07",
+            "1",
+        )],
+        "",
+    )
+    .unwrap();
+    let assessed = |by: &str, scoped: bool, state: QualityState| {
+        let request = RecordQualityAssessmentsRequest {
+            assessments: vec![QualityAssessment {
+                assessed_by_instance_id: by.into(),
+                ..assessment("BTC:2026-10-07", 1, state)
+            }],
+        };
+        let asked = Verified::Sender(Sender {
+            name: by.into(),
+            class: class_of(by),
+        });
+        tokio::task::block_in_place(|| {
+            within(asked, || {
+                h.lake
+                    .record_quality_assessments(request, &envelope(by, scoped, ""))
+            })
+        })
+    };
+    for scoped in [false, true] {
+        let refused = assessed("signal-2", scoped, QualityState::Suspicious).unwrap_err();
+        assert_eq!(fields_of(&refused), ["assessments[0].row_key"], "{scoped}");
+        assert!(refused.contains("that this plugin may read"), "{refused}");
+    }
+    let kept = || tokio::task::block_in_place(|| h.store.assessments().unwrap());
+    assert!(kept().is_empty(), "{:?}", kept());
+    // Entitled to it; and entitled to nothing, the dataset its own.
+    for by in [SIGNAL, "coinbase-1"] {
+        for scoped in [false, true] {
+            let reply = assessed(by, scoped, QualityState::Suspicious).unwrap();
+            assert_eq!(reply.recorded, 1, "{by} {scoped}");
+        }
+    }
+    let by: Vec<String> = kept().into_iter().map(|a| a.by_instance).collect();
+    assert_eq!(by, [SIGNAL, SIGNAL, "coinbase-1", "coinbase-1"]);
 }

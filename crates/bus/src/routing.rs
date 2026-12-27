@@ -139,7 +139,7 @@ pub fn request_subject(topic: &str, sender: &str, owner: &str) -> Result<String,
 
 /// The subject a member serves `topic` on for the owner value `owner`:
 /// every sender, that owner (4.2); its topic where it takes no tail.
-// INTERIM(v32): a member reads a request's sender segment, reply subject and class (M5 3.4 steps 1, 3 and 4) but not yet that its envelope agrees, its core-only fields or its stamped fields (steps 2, 5 and 6), so its scope is still taken from what the envelope says rather than the credential that published it, until B3 part 2 places them (the sender, then its grant, then ownership); B2 and B3 reach main with no release and no dev upgrade between (Q2, condition 4)
+// INTERIM(v32): a plugin's read is answered within the accounts its envelope says, which its sidecar stamps and nothing signs, so one sent past the sidecar under the plugin's own credential is answered for whatever scope it says, until v32 item 8's act assertion (`acting_for_assertion`) carries the scope for a store to verify (M5 3.5); B2 and B3 reach main with no release and no dev upgrade between (Q2, condition 4)
 pub fn served_subject(topic: &str, owner: &str) -> String {
     if takes_tail(topic) {
         format!("{topic}.*.{owner}")

@@ -46,6 +46,7 @@ use meridian_pb::bounds;
 use prost::Message;
 
 use crate::decide::{self, Context, Made, RecordSays};
+use crate::raw_records::own_raw_record;
 use crate::store::{
     mark_of, page_limit, Acted, AttributesRead, BreaksRead, Decided, FiguresRead, PositionsRead,
     Scope, Store, StoreError,
@@ -237,11 +238,29 @@ pub const SWEEP_EVERY: Duration = Duration::from_secs(15 * 60);
 
 /// Whose read a query is (W4.11).
 pub fn scope_of(envelope: &Envelope) -> Scope {
-    match envelope.meta.as_ref() {
-        Some(meta) if meta.account_scope_applies => {
-            Scope::Within(meta.account_scope.iter().cloned().collect())
+    match meridian_bus::sender::account_scope(envelope.meta.as_ref()) {
+        Some(scope) => Scope::Within(scope.iter().cloned().collect()),
+        None => Scope::Everything,
+    }
+}
+
+/// Whose read of the orders in `named` a query is, and the one plugin whose
+/// facts it is answered with, where it is held to one: a plugin's unscoped
+/// read of the book of no account, by which its sidecar counts those of its
+/// own the book keeps unplaced. Any other is [`scope_of`]'s.
+pub(crate) fn orders_scope_of(envelope: &Envelope, named: &str) -> (Scope, Option<String>) {
+    use meridian_bus::sender::{verified, Class, Verified};
+    let scoped = envelope
+        .meta
+        .as_ref()
+        .is_some_and(|meta| meta.account_scope_applies);
+    match verified() {
+        Verified::Sender(sender)
+            if !scoped && named == crate::store::NO_ACCOUNT && sender.class == Class::Plugin =>
+        {
+            (Scope::Everything, Some(sender.name))
         }
-        _ => Scope::Everything,
+        _ => (scope_of(envelope), None),
     }
 }
 
@@ -301,8 +320,12 @@ fn expect(arrived: &str, wanted: &str) -> Result<(), String> {
     Err(format!("expected {wanted}, got {arrived}"))
 }
 
+/// A request's message, `wanted` its type: a plugin's command naming its
+/// record by ID alone only with the write scope it is held to.
 pub(crate) fn decode<M: Message + Default>(envelope: &Envelope, wanted: &str) -> Result<M, String> {
     expect(&envelope.payload_type, wanted)?;
+    // INTERIM(v32): a plugin's command that names its account, a venue's report included, is held to the plugin's write scope by its sidecar alone, so one sent past the sidecar under the plugin's own credential is taken for whatever account it names, and one naming its record by ID alone for whatever scope it says, until v32 item 8's act assertion (`acting_for_assertion`) carries the scope for the book to verify (M5 3.5)
+    meridian_bus::sender::scoped(envelope.meta.as_ref(), wanted)?;
     M::decode(&envelope.payload[..]).map_err(|failed| format!("undecodable {wanted}: {failed}"))
 }
 
@@ -762,6 +785,8 @@ fn serve_lifecycle(bus: &Arc<Bus>, store: &Arc<dyn Store>, clock: &Arc<dyn Clock
         bus.serve(RECORD_LIFECYCLE_EVENT, move |envelope| {
             let request: RecordLifecycleEventRequest =
                 decode(&envelope, "meridian.v1.RecordLifecycleEventRequest")?;
+            let raw = request.event.as_ref().and_then(|e| e.raw_record.as_ref());
+            own_raw_record(&envelope, "event.raw_record", raw)?;
             let event = request.event.clone().unwrap_or_default();
             crate::cash::ensure_blocking(
                 &bus2,
@@ -868,8 +893,9 @@ fn serve_lifecycle(bus: &Arc<Bus>, store: &Arc<dyn Store>, clock: &Arc<dyn Clock
             let mut ctx = context_of(&envelope, clock.as_ref());
             // The account holding the proposal: among the sender's scope, or
             // every account for a core component.
-            let accounts: Vec<String> = match &ctx.account_scope {
-                Some(scope) => scope.iter().cloned().collect(),
+            let scope = meridian_bus::sender::account_scope(envelope.meta.as_ref());
+            let accounts: Vec<String> = match scope {
+                Some(scope) => scope.to_vec(),
                 None => store.accounts().map_err(|failed| failed.on_the_bus())?,
             };
             let mut holder = None;
@@ -1085,6 +1111,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
         let (bus2, store, clock) = (bus.clone(), store.clone(), clock.clone());
         bus.serve(RECORD_BREAK, move |envelope| {
             let request: RecordBreakRequest = decode(&envelope, "meridian.v1.RecordBreakRequest")?;
+            meridian_bus::sender::emptied(envelope.meta.as_ref(), &request)?;
             crate::cash::ensure_blocking(
                 &bus2,
                 &store,
@@ -1113,6 +1140,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
         bus.serve(RECORD_ACCOUNT_FIGURES, move |envelope| {
             let request: RecordAccountFiguresRequest =
                 decode(&envelope, "meridian.v1.RecordAccountFiguresRequest")?;
+            meridian_bus::sender::emptied(envelope.meta.as_ref(), &request)?;
             crate::cash::ensure_blocking(
                 &bus2,
                 &store,

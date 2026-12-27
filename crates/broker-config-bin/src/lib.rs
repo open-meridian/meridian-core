@@ -43,7 +43,8 @@ const HEADER: &str = "\
 max_payload: 1MB
 
 # A client that stops answering -- a frozen machine, a paused process -- is
-# dropped within about 6 s: pinged every 2 s, and let go after two pings
+# dropped 6 to 8 s after its last word: looked at every 2 s, pinged once it
+# has said nothing for 2 s, and let go at the look that finds two pings
 # unanswered (step 3b). Until then the broker still hands it its share of a
 # queue group's requests, which a frozen writer never answers, while the
 # standby that took its lease serves the rest. The broker's own default
@@ -222,6 +223,12 @@ mod serve {
     /// Hashes made once per password: bcrypt is slow on purpose.
     type Hashes = BTreeMap<(String, String), String>;
 
+    /// The names never a launched plugin's, under the release the chart tells
+    /// this process; under none where it is told none, as under Compose.
+    fn reserved(chart: &[Instance]) -> launched::Reserved<'static> {
+        launched::Reserved::of(Contract::embedded(), chart, meridian_bus::sender::release())
+    }
+
     /// The launched plugins' credentials put right, and the configuration
     /// admitting them.
     async fn reconciled(
@@ -239,7 +246,9 @@ mod serve {
             .secret_text(&args.secret)
             .await
             .map_err(|failed| failed.0)?;
-        let reconciled = launched::reconcile(&launched, &held, &args.broker, launched::mint);
+        let reserved = reserved(chart);
+        let reconciled =
+            launched::reconcile(&launched, &reserved, &held, &args.broker, launched::mint);
         if !reconciled.changes.is_empty() {
             api.patch_secret_text(&args.secret, &reconciled.changes)
                 .await
@@ -271,6 +280,7 @@ mod serve {
             &header(args),
             Contract::embedded(),
             chart,
+            &reserved,
             &launched,
             &by_instance,
         )?;
@@ -339,6 +349,7 @@ mod serve {
                     &header(&args),
                     Contract::embedded(),
                     &cluster.chart,
+                    &reserved(&cluster.chart),
                     &[],
                     &BTreeMap::new(),
                 )?

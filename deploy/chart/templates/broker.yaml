@@ -494,6 +494,9 @@ spec:
             - secretRef:
                 name: {{ $name }}-passwords
           env:
+            # Whose components' names a launched plugin may never take.
+            - name: MERIDIAN_RELEASE
+              value: {{ include "meridian-runtime.fullname" $ | quote }}
             - name: RUST_LOG
               value: {{ .Values.logLevel | quote }}
             {{- with (include "meridian-runtime.telemetryEnv" .) }}{{ . | nindent 12 }}{{- end }}

@@ -33,6 +33,7 @@ pub use meridian_bus::owners::{
     is_record_write, INTERNAL_RECORD, RECORD_LIVENESS, RECORD_QUALITY_ASSESSMENTS, SPLIT_PARTITION,
     TAKE_SHARD,
 };
+use meridian_bus::sender::{emptied, stamped, Field};
 use meridian_bus::{refusal_with_status, Bus, Envelope, RefusalStatus, ASK_AGAIN_NS};
 pub use meridian_bus::{REDELIVER_STANDING_NS, SWEEP_EVERY};
 use meridian_domain::date::Date;
@@ -82,7 +83,7 @@ mod filings;
 
 use crate::config::{DataConfig, Reader};
 use crate::read::{self, Against, Read};
-use crate::row::{DataType, Observation};
+use crate::row::{DataType, Observation, Rows};
 use crate::store::{rank, Assessment, Query, Store, WantChange, WantChangeKind, When};
 
 pub const RECORD_PRICES: &str = "platform.lake.command.record-prices";
@@ -640,7 +641,7 @@ impl meridian_changes::ChangeLog for LakeLog {
     }
 }
 
-/// The analytics component's instance where nothing names another (W12.2).
+/// The analytics component, as the contract names it (W12.2).
 pub const ANALYTICS: &str = "analytics";
 
 /// Ruling 957 (b): glibc's free memory handed back to the system, as every
@@ -649,40 +650,29 @@ fn release_to_system() {
     meridian_budget::sweep::release_to_system();
 }
 
-static ANALYTICS_INSTANCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-
-/// Name the analytics component's instance, every copy of it: the one
-/// publisher whose `on_behalf_of_instance_id` the lake reads. Set once, by
-/// the lake's process at start, from what the chart says; [`ANALYTICS`]
-/// otherwise.
-pub fn reads_for_analytics(instance: &str) {
-    let _ = ANALYTICS_INSTANCE.set(instance.to_string());
-}
-
-fn analytics_instance() -> &'static str {
-    ANALYTICS_INSTANCE
-        .get()
-        .map(String::as_str)
-        .unwrap_or(ANALYTICS)
+/// Whether the analytics component itself asked: the one whose
+/// `on_behalf_of_instance_id` the lake reads, and whose execution costs it
+/// records.
+fn analytics_asked(envelope: &Envelope) -> bool {
+    meridian_bus::sender::asked_by(ANALYTICS, envelope.meta.as_ref())
 }
 
 pub(crate) fn reader_of(envelope: &Envelope) -> Reader {
-    match envelope.meta.as_ref() {
+    let meta = envelope.meta.as_ref();
+    // A component's own, reading as itself: a plugin's read is a plugin's
+    // whether or not it says a scope applies (M5 3.5).
+    if meridian_bus::sender::account_scope(meta).is_none() {
+        return Reader::Core;
+    }
+    match meta {
         // A job's read (contract v26, W12.2): within the client's
         // entitlements and its role's kinds, never the component's own.
-        Some(meta)
-            if meta.account_scope_applies
-                && meta.publisher_instance_id == analytics_instance()
-                && !meta.on_behalf_of_instance_id.is_empty() =>
-        {
+        Some(meta) if !meta.on_behalf_of_instance_id.is_empty() && analytics_asked(envelope) => {
             Reader::Plugin(meta.on_behalf_of_instance_id.clone())
         }
         // A sidecar never sets the field, and from anyone else it is
         // ignored: the reader is the publisher.
-        Some(meta) if meta.account_scope_applies => {
-            Reader::Plugin(meta.publisher_instance_id.clone())
-        }
-        _ => Reader::Core,
+        _ => Reader::Plugin(publisher(envelope)),
     }
 }
 
@@ -1977,6 +1967,8 @@ impl Lake {
         rows: Vec<Observation>,
         envelope: &Envelope,
     ) -> Result<BTreeMap<String, Vec<Observation>>, String> {
+        // The whole batch, before any row of it is read.
+        emptied(envelope.meta.as_ref(), &Rows { field, rows: &rows })?;
         let instance = publisher(envelope);
         let config = self.config();
         let sent_at = envelope.meta.as_ref().map_or(0, |m| m.published_at_ns);
@@ -1987,13 +1979,11 @@ impl Lake {
             let data_type = row.data_type();
             let meta = row.meta().clone();
             let source = meta.source.clone().unwrap_or_default();
-            if source.instance_id != instance {
-                return Err(meridian_bus::refusal_naming(
-                    meridian_pb::v1::RefusalReason::SenderMismatch as i32,
-                    &[format!("{at}.meta.source.instance_id")],
-                    format!("{at}.meta.source.instance_id is not the instance recording it"),
-                ));
-            }
+            stamped(
+                envelope.meta.as_ref(),
+                || format!("{at}.meta.source.instance_id"),
+                Field::Instance(&source.instance_id),
+            )?;
             if !(1..=128).contains(&meta.row_key.chars().count()) {
                 return Err(format!("{at}.meta.row_key is 1 to 128 characters"));
             }
@@ -3062,6 +3052,7 @@ impl Lake {
             want_id: String,
             shard: Option<crate::store::ShardStamp>,
             envelope: Envelope,
+            asked: meridian_bus::sender::Streamed,
             /// Each dataset the lake keeps, its part of the batch and how
             /// many rows are in it.
             kept: Vec<(String, usize, usize)>,
@@ -3095,13 +3086,11 @@ impl Lake {
                 shard_of(&write.envelope).map(|stamp| self.in_stream(stamp, write.sequence));
             let prepared =
                 rows_of(&write.topic, &write.envelope).and_then(|(field, rows, want)| {
+                    // Its publisher first: every check after goes by it.
+                    write.asked.agrees(write.envelope.meta.as_ref())?;
                     let keys = row_keys(&rows);
-                    Ok((
-                        self.prepared(field, rows, &write.envelope)?,
-                        want,
-                        field,
-                        keys,
-                    ))
+                    let prepared = || self.prepared(field, rows, &write.envelope);
+                    Ok((write.asked.within(prepared)?, want, field, keys))
                 });
             let (by_dataset, want_id, field, keys) = match prepared {
                 Ok(prepared) => prepared,
@@ -3121,6 +3110,7 @@ impl Lake {
                 want_id,
                 shard: shard.clone(),
                 envelope: write.envelope,
+                asked: write.asked,
                 kept: Vec::new(),
                 unkept: Vec::new(),
                 field,
@@ -3277,7 +3267,8 @@ impl Lake {
                 if let Some(refused) = refused {
                     return Err(refused);
                 }
-                let reply = self.answered(said, &write.want_id, &write.envelope, now)?;
+                let answer = || self.answered(said, &write.want_id, &write.envelope, now);
+                let reply = write.asked.within(answer)?;
                 Ok((
                     "meridian.v1.RecordObservationsReply".to_string(),
                     reply.encode_to_vec(),
@@ -3708,7 +3699,7 @@ impl Lake {
                 words,
             )
         };
-        if publisher(envelope) != analytics_instance() {
+        if !analytics_asked(envelope) {
             return Err(meridian_bus::refusal_with_status(
                 meridian_bus::RefusalStatus::PermissionDenied,
                 &[],
@@ -3808,8 +3799,8 @@ impl Lake {
         if request.account_id.is_empty() {
             return Err(invalid("account_id", "a read names one account"));
         }
-        if let Some(meta) = envelope.meta.as_ref() {
-            if meta.account_scope_applies && !meta.account_scope.contains(&request.account_id) {
+        if let Some(scope) = meridian_bus::sender::account_scope(envelope.meta.as_ref()) {
+            if !scope.contains(&request.account_id) {
                 return Err(meridian_bus::refusal_with_status(
                     meridian_bus::RefusalStatus::PermissionDenied,
                     &["account_id".to_string()],
@@ -6323,13 +6314,11 @@ impl Lake {
                  a sidecar takes its own instance's shards alone",
             ));
         }
-        if request.instance.is_empty() || request.instance != meta.publisher_instance_id {
-            return Err(meridian_bus::refusal_naming(
-                meridian_pb::v1::RefusalReason::SenderMismatch as i32,
-                &["instance".to_string()],
-                "instance: a sidecar takes its own instance's shards alone",
-            ));
-        }
+        stamped(
+            Some(&meta),
+            || "instance".to_string(),
+            Field::Instance(&request.instance),
+        )?;
         if request.holder.is_empty() {
             return Err(refusal_with_status(
                 RefusalStatus::InvalidArgument,
@@ -6366,7 +6355,8 @@ impl Lake {
             admit: self.stream_place()?,
         };
         let took = meridian_domain::v1::ShardTookOver {
-            instance: request.instance,
+            // The sender's, whoever it is: a component takes no other's.
+            instance: meta.publisher_instance_id,
             shard: request.shard,
             epoch: 0,
             holder: request.holder,
@@ -6820,8 +6810,9 @@ impl Lake {
     /// escalate: one lower than the row's effective state -- the highest of
     /// its own and every assessment of it, those earlier in the batch
     /// included -- is refused naming its `state`; one naming a row or
-    /// version the lake does not hold, or one the plugin may not read, its
-    /// `row_key`. Recorded whole or refused naming the item and field.
+    /// version the lake does not hold, or one the plugin may not read and
+    /// whose dataset it does not declare, its `row_key`. Recorded whole or
+    /// refused naming the item and field.
     pub(crate) fn record_quality_assessments(
         &self,
         request: RecordQualityAssessmentsRequest,
@@ -6841,6 +6832,13 @@ impl Lake {
                     bound.most
                 ),
             ));
+        }
+        for (i, assessment) in request.assessments.iter().enumerate() {
+            stamped(
+                envelope.meta.as_ref(),
+                || format!("assessments[{i}].assessed_by_instance_id"),
+                Field::Instance(&assessment.assessed_by_instance_id),
+            )?;
         }
         let reader = reader_of(envelope);
         let config = self.config();
@@ -6913,6 +6911,9 @@ impl Lake {
                     })?,
                 )
             };
+            // A dataset the plugin declares itself needs no entitlement.
+            let own = matches!(&reader, Reader::Plugin(name)
+                if config.declared_by(&assessment.dataset, name));
             let rows: Vec<Observation> = self
                 .store
                 .row_version(&assessment.dataset, &assessment.row_key, assessment.version)
@@ -6920,7 +6921,7 @@ impl Lake {
                 .into_iter()
                 .filter(|row| kind.is_none_or(|kind| row.data_type() == kind))
                 .filter(|row| {
-                    config
+                    own || config
                         .readable(&reader, row.data_type())
                         .contains(&assessment.dataset)
                 })
@@ -6957,12 +6958,8 @@ impl Lake {
                     version: assessment.version,
                     state: assessment.state,
                     reasons: assessment.reasons.clone(),
-                    // Stamped by the sidecar; the publisher where it is not.
-                    by_instance: if assessment.assessed_by_instance_id.is_empty() {
-                        instance.clone()
-                    } else {
-                        assessment.assessed_by_instance_id.clone()
-                    },
+                    // Its sender's, as its own field was held to say.
+                    by_instance: instance.clone(),
                     at_ns: now,
                 });
             }
@@ -8362,7 +8359,10 @@ pub fn serve_grouped(
             "meridian.v1.ListSeriesRequest",
             "meridian.v1.ListSeriesReply",
         ),
-        |lake, request: ListSeriesRequest, envelope| lake.list_series(request, envelope),
+        |lake, request: ListSeriesRequest, envelope| {
+            emptied(envelope.meta.as_ref(), &request)?;
+            lake.list_series(request, envelope)
+        },
     );
     serve_on(
         &bus,
@@ -8403,7 +8403,10 @@ pub fn serve_grouped(
             "meridian.v1.ListStatisticsRequest",
             "meridian.v1.ListStatisticsReply",
         ),
-        |lake, request: ListStatisticsRequest, envelope| lake.list_statistics(request, envelope),
+        |lake, request: ListStatisticsRequest, envelope| {
+            emptied(envelope.meta.as_ref(), &request)?;
+            lake.list_statistics(request, envelope)
+        },
     );
     // Contract v28, the filings slice (W10.4 to W10.6): declared corporate
     // actions, published unconflated and read by subject, kind and date.
@@ -8621,6 +8624,7 @@ pub fn serve_grouped(
             "meridian.v1.ListTradesReply",
         ),
         |lake, request: ListTradesRequest, envelope| {
+            emptied(envelope.meta.as_ref(), &request)?;
             // Contract v20 (W10.6): a data plugin's own last trades, for the
             // restart's backfill.
             if request.latest_recorded {
@@ -8688,6 +8692,7 @@ pub fn serve_grouped(
             "meridian.v1.ListQuotesReply",
         ),
         |lake, request: ListQuotesRequest, envelope| {
+            emptied(envelope.meta.as_ref(), &request)?;
             // Contract v28, amended 2026-10-28 (ruling 821): its window and
             // fields.
             let (window, fields) = targeted(
@@ -8983,7 +8988,10 @@ pub fn serve_grouped(
             "meridian.v1.RenewWantsRequest",
             "meridian.v1.RenewWantsReply",
         ),
-        |lake, request: RenewWantsRequest, envelope| lake.renew_wants(request, envelope),
+        |lake, request: RenewWantsRequest, envelope| {
+            emptied(envelope.meta.as_ref(), &request)?;
+            lake.renew_wants(request, envelope)
+        },
     );
     for operation in NOT_SERVED {
         bus.serve_not_yet(operation);

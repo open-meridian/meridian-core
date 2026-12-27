@@ -83,6 +83,7 @@ mod bounded_tests {
                     handler,
                     None,
                     crate::sender::Verified::Here,
+                    crate::sender::Counted::default(),
                 )
                 .await
                 .0

@@ -6,21 +6,38 @@ what this checkout's have: a writer whose database connection is cut while a
 pod of the database's set is replaced ends, where this checkout's stands
 by; its lake makes its write-ahead stream's connection once, after its take,
 and ends where a broker server is away for its roll, where this checkout's
-waits for it before it asks for the Lease (CI run 51675426015); and its
+waits for it before it asks for the Lease (CI run 51675426015); its
 three start-up Jobs find no grant after a rollback, where this checkout's
-hooks make one (CI run 51541545223). Nothing in the checkout
+hooks make one (CI run 51541545223); and a writer renews no Lease while its
+seat take runs, so one a change of the database's primary holds past the
+Lease's duration is refused its seat by the standby that took the Lease as
+lapsed, and ends, where this checkout's renews from its take (69be7063; CI
+run 52049036432). Four fixes the release lacks. Nothing in the checkout
 under test can mend a published image, so these are allowed, and only these
-(the decisions log, 2026-12-24):
+(the decisions log, 2026-12-24, and 2026-12-26, "CONSENSUS 1226x"; a
+further end of the published release goes to a proposal, not to a term
+here):
 
 - by version: the published chart is LACKING or older. A newer one is red
   here until this file is deleted or LACKING raised, by a person who has
-  checked that the release lacks the fix. A version not known is red;
+  checked that the release lacks each of the four fixes. A version not
+  known is red;
 - a store's writer, each restart proved from the error it ended on
   (`ended_on`), never an earlier one it recovered from: exit 1 after it said
   it holds the Lease, its binary's own last error the database's connection
   cut or refused (CUT); or exit 75 after it took its own seat, its member's
   last error that it was fenced (FENCED); where the watch saw a pod of the
   database's set replaced in that roll, and no more a store than those;
+- a store's writer whose Lease lapsed under its seat take (`Published.lapsed`),
+  counted with those: exit 1, its binary's own last error the record's
+  refusal of its seat for another member's since its read (DEPOSED); after
+  its last word that it holds the Lease, no seat of its own; its word that
+  it gives its Lease back a Lease's duration or more after that one, and
+  between the two the database's connection cut or a new timeline; the
+  member named another pod of its store, which the look that saw the restart
+  sees holding the Lease, and whose own word that it holds the Lease, where
+  read, is a Lease's duration or more after this one's -- under it is two
+  holders inside one Lease, a fault; not read, the allowed line says so;
 - the lake's writer, proved the same way: exit 1 after it said it holds the
   Lease, its binary's own last error its write-ahead stream's broker
   (STREAM); where the watch saw a server of the broker replaced in that
@@ -34,15 +51,26 @@ Nothing of this checkout's image is asked here. rolls.py holds each other
 restart to its rules, and prints each allowed one with its line.
 """
 
+import calendar
 import re
 
-# INTERIM(v32): restarts of the published release are allowed in the ha upgrade run, to chart 0.1.1011, whose release lacks the fixes; red by itself once a newer chart is the published one, and this file goes then
+# INTERIM(v32): restarts of the published release are allowed in the ha upgrade run, to chart 0.1.1011, whose release lacks the four fixes; red by itself once a newer chart is the published one, and this file goes then
 # The last published chart whose release lacks them. A chart's version is its
 # CI run's number (.github/workflows/publish.yaml).
 LACKING = "0.1.1011"
 HOLDS = "this member holds the lease"
 CUT = re.compile(r"57P01|57P03|the connect to |error connecting to server")
 SEATED = "took the seat through the ownership record"
+# Its seat take refused for another's since its read, as the record words it
+# (crates/config/migrations/0044: "now, not the <holder>@<epoch> this take
+# read"), never a re-take's refusal (crates/changes/src/seat.rs, "not this
+# member's"); then its member's word of it, and its store's of a timeline.
+DEPOSED = re.compile(r"took nothing: its seat (\S+) was not taken through the ownership record: seat take refused: "
+                     r"the seat \1 is ([^\s_]+)_[0-9a-f]+@\d+ now, not the \S+@\d+ this take read; another took it")
+GAVE_BACK = "its seat take was refused: giving its lease back"
+TIMELINE = "reached the database on a new timeline"
+# A Lease's duration, in seconds, as the chart sets it (deploy/chart/values.yaml).
+LASTS = 6.0
 FENCED = re.compile(r"stepping down: .*why=\"(another member .*holds the lease|the store's epoch is \d+, past|"
                     r".*was fenced)")
 # The lake's own words, then what the bus says of a client not made: the
@@ -61,6 +89,13 @@ TIMES = re.compile(r"(?:\d{4}-\d\d-\d\dT\S+Z ?){1,2} *")
 SAID = re.compile(r"(TRACE|DEBUG|INFO|WARN|ERROR) +(?:([\w:]+): )?")
 # What the database says of an error, on lines of their own after it.
 DETAIL = ("DETAIL: ", "HINT: ")
+
+
+def when(line):
+    """When a log line was said, by the time kubectl puts before it, in
+    seconds as the watch's clock counts them; none where it has none."""
+    stamp = re.match(r"(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(\.\d+)?Z ", line)
+    return stamp and calendar.timegm(tuple(int(part) for part in stamp.groups()[:6])) + float(stamp.group(7) or 0)
 
 
 def numbers(version):
@@ -117,15 +152,61 @@ class Published:
     pods the watch saw replaced in it, of the database's set and of the
     broker's, `stores` the components whose writer it is for, `away` whether
     the watch saw a server of the broker gone or not ready when a log line
-    was said. `allowed` is each one allowed, for the log."""
+    was said. `seen` is what the watch saw of the roll's other pods, for a
+    Lease lapsed under a seat take: `(pods, said, held)`, the roll's record
+    of each pod by name, a pod's last lines, and who the look at a time saw
+    hold a component's Lease. `allowed` is each one allowed, for the log."""
 
-    def __init__(self, version, replaced, stores, away):
-        self.version, self.replaced, self.stores, self.away = version, replaced, stores, away
+    def __init__(self, version, replaced, stores, away, seen=None):
+        self.version, self.replaced, self.stores, self.away, self.seen = version, replaced, stores, away, seen
         self.allowed, self.count = [], {}
+
+    def lapsed(self, component, event):
+        """`(the error, why it is a fault, what is said of it)` of a
+        published writer that ended on the record's refusal of its seat for
+        another member's (DEPOSED): no error where it ended another way,
+        and no fault where each term holds (the module's words)."""
+        before, who, error = ended_on(event["said"])
+        named = DEPOSED.search(error)
+        if event["exit"] != 1 or who != f"meridian_{component}" or not named:
+            return "", "", ""
+        held = max((at for at, line in enumerate(before) if HOLDS in line), default=None)
+        after = before[held + 1:] if held is not None else []
+        gave = next((at for at, line in enumerate(after) if GAVE_BACK in line), None)
+        if held is None or gave is None or any(SEATED in line for line in after):
+            return error, "it did not say it held the Lease, then took no seat and gave its Lease back, before it", ""
+        took, back, ended = when(before[held]), when(after[gave]), when(event["said"][len(before)])
+        if None in (took, back, ended):
+            return error, "its lines carry no time, so its Lease is not shown to have lapsed", ""
+        if back - took < LASTS:
+            return error, (f"it was refused {back - took:.1f}s after it took the Lease, inside the Lease's {LASTS:.0f}s: "
+                           "two holders in one Lease"), ""
+        if not any(CUT.search(line) or TIMELINE in line for line in after[:gave]):
+            return error, "between its take and the refusal it said nothing of the database cut or on a new timeline", ""
+        other = named.group(2)
+        pods, said, holder = self.seen or ({}, None, None)
+        if other == event["who"] or pods.get(other, {}).get("component") != component:
+            return error, f"{other}, the member the record named, is not another pod of the {component}", ""
+        if holder is None or event["at"] < ended:
+            return error, "no look after it ended saw who held the Lease", ""
+        if holder(component, event["at"]) != other:
+            return error, (f"the look that saw it restarted saw {holder(component, event['at']) or 'nobody'} hold the "
+                           f"Lease, not {other}, the member the record named"), ""
+        theirs = [when(line) for line in said(other) if HOLDS in line]
+        theirs = [at for at in theirs if at is not None and took < at <= ended]
+        if theirs and theirs[0] - took < LASTS:
+            return error, (f"{other} said it held the Lease {theirs[0] - took:.1f}s after this one did, inside the "
+                           f"Lease's {LASTS:.0f}s: two holders in one Lease"), ""
+        return error, "", (f"; its Lease lapsed unrenewed under its seat take: refused {back - took:.1f}s after it took "
+                           f"it, " + (f"{other} saying it held the Lease {theirs[0] - took:.1f}s after" if theirs
+                                      else f"{other}'s own word that it held the Lease not read"))
 
     def restart(self, component, event):
         """Why a published member's restart is a fault; nothing where allowed."""
         whose, shown = proof(component, event)
+        error, lapse, said = ("", "", "") if shown else self.lapsed(component, event)
+        if error and not lapse:
+            whose, shown = "database", error
         had, most = self.count.get((component, whose), 0), len(self.replaced.get(whose, ()))
         detail = shown.partition(ADDRESSES)[2] if whose == "broker" else ""
         why = lapsed(self.version)
@@ -133,10 +214,13 @@ class Published:
             why = "the published release's allowance is for a store's writer only"
         elif not why and event["by"] != 1:
             why = "one exit at a time is allowed of the published release: only the last one's words can be read"
+        elif not why and lapse:
+            why = f"its seat take was refused for another member's, and its Lease is not shown to have lapsed under it: {lapse}"
         elif not why and not shown:
             why = ("the error it ended on is not shown to be the database cutting it off after it took the Lease "
                    "(exit 1), nor its being fenced after its own seat (exit 75), nor the lake's write-ahead stream's "
-                   "broker not reached after it took the Lease (exit 1)")
+                   "broker not reached after it took the Lease (exit 1), nor the record's refusal of its seat for "
+                   "another member's since its read (exit 1)")
         elif not why and not most:
             why = f"the watch saw no pod of the {whose}'s set replaced in this roll"
         elif not why and had >= most:
@@ -147,7 +231,7 @@ class Published:
             why = "the watch saw no broker server gone or not ready when it ended"
         if not why:
             self.count[component, whose] = had + 1
-            told = ""
+            told = said
             if whose == "broker":
                 told = f"; its cause: {detail[:300]}" if detail else (
                     "; its cause is cut in the log, so a refused credential would read the same")

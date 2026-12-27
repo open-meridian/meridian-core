@@ -16,6 +16,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use meridian_bus::sender::{stamped, Field};
 use meridian_bus::{refusal_with_status, Envelope, RefusalStatus};
 use meridian_domain::date::Date;
 use meridian_domain::lake;
@@ -223,13 +224,11 @@ impl Lake {
     ) -> Result<QueryLakeReply, String> {
         let reader = match reader_of(envelope) {
             Reader::Plugin(own) => {
-                if !request.instance_id.is_empty() && request.instance_id != own {
-                    return Err(meridian_bus::refusal_naming(
-                        meridian_pb::v1::RefusalReason::SenderMismatch as i32,
-                        &["instance_id".to_string()],
-                        "instance_id: a plugin queries as itself",
-                    ));
-                }
+                stamped(
+                    envelope.meta.as_ref(),
+                    || "instance_id".to_string(),
+                    Field::Instance(&request.instance_id),
+                )?;
                 Reader::Plugin(own)
             }
             Reader::Core => {

@@ -228,6 +228,22 @@ pub enum Observation {
     Factor(Box<Factor>),
 }
 
+/// A batch's rows as its request carries them, in its list `field`.
+pub(crate) struct Rows<'a> {
+    pub(crate) field: &'a str,
+    pub(crate) rows: &'a [Observation],
+}
+
+impl meridian_bus::sender::Emptied for Rows<'_> {
+    fn set(&self) -> Option<String> {
+        let mut rows = self.rows.iter().enumerate();
+        rows.find_map(|(i, row)| {
+            let path = row.meta().set()?;
+            Some(format!("{}[{i}].meta.{path}", self.field))
+        })
+    }
+}
+
 impl Observation {
     /// The heap a boxed row's message takes beside its pointer (ruling
     /// 959); 0 for a row held inline.

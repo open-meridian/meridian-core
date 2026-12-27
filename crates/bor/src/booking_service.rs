@@ -41,6 +41,7 @@ use crate::children_owed::Owed;
 use crate::decide::{Context, Made};
 use crate::prior_reads::order_records;
 pub use crate::prior_reads::{agent_orders_demo_only, local_record_orders};
+use crate::raw_records::own_raw_record;
 use crate::service::{command_store, context_of, decode, references, scope_of, Clock};
 use crate::store::{
     mark_of, page_limit, Acted, AlertsRead, AttributesRead, BookingsRead, Decided, Record, Scope,
@@ -1029,6 +1030,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
         bus.serve(REPORT_GIVE_UP, move |envelope| {
             let request: ReportGiveUpRequest =
                 decode(&envelope, "meridian.v1.ReportGiveUpRequest")?;
+            own_raw_record(&envelope, "raw_record", request.raw_record.as_ref())?;
             let ctx = context_of(&envelope, clock.as_ref());
             // A give-up naming no execution the book holds is kept as an
             // unplaced fact, the report whole in its own arm, naming no

@@ -222,6 +222,8 @@ spec:
               value: {{ $top.Values.deployment.id | quote }}
             - name: MERIDIAN_SIDECAR_ADDRESS
               value: {{ $top.Values.sidecar.address | quote }}
+            - name: MERIDIAN_RELEASE
+              value: {{ include "meridian-runtime.fullname" $top | quote }}
             - name: MERIDIAN_INSTANCE_ID
               value: sidecar-{{ .instance }}
             {{/*

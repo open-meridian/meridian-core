@@ -1940,6 +1940,7 @@ name = "meridian-broker-config-bin"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "meridian-bus",
  "meridian-first-run",
  "meridian-grants",
  "meridian-member",
@@ -2038,6 +2039,7 @@ version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
  "libc",
+ "meridian-analytics",
  "meridian-analytics-engine",
  "meridian-bor",
  "meridian-bor-migrations",

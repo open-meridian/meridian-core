@@ -548,8 +548,15 @@ fn want_of(open: &Open) -> Option<RenewedWant> {
     })
 }
 
+/// A plugin's series key as the domain's, without its validity, which core
+/// alone says: a wants request carries it, and the typed operations clear
+/// theirs the same way.
 fn domain_identifier(identifier: &plugin::Identifier) -> Identifier {
-    Identifier::decode(&identifier.encode_to_vec()[..]).unwrap_or_default()
+    Identifier {
+        valid_from_ns: 0,
+        valid_until_ns: 0,
+        ..Identifier::decode(&identifier.encode_to_vec()[..]).unwrap_or_default()
+    }
 }
 
 fn refused(sidecar: &Sidecar, status: Status) -> Status {

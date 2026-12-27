@@ -45,6 +45,17 @@ fn envelope(deployment: &str) -> Envelope {
     }
 }
 
+/// A request of `topic` sent on [`backend`]'s credential, as its asker's bus
+/// stamps it: naming that credential as its publisher, and its topic, or the
+/// sender check refuses it (M5 3.4, step 2).
+fn request_of(topic: &str, id: &str) -> Envelope {
+    let mut asked = envelope(id);
+    let meta = asked.meta.as_mut().unwrap();
+    meta.publisher_instance_id = user_of("MERIDIAN_TEST_BROKER_URL");
+    meta.topic = topic.to_string();
+    asked
+}
+
 /// Subscriptions at a broker are established asynchronously, so a publish that
 /// races the subscribe is lost rather than delayed: at-most-once is the rule
 /// here too.
@@ -188,9 +199,15 @@ async fn bus(instance: &str) -> Bus {
     )
 }
 
+/// A bus that asks, under the name its credential holds: a request naming
+/// another is refused (M5 3.4, step 2). An answerer's name is its own.
+async fn asker() -> Bus {
+    bus(&user_of("MERIDIAN_TEST_BROKER_URL")).await
+}
+
 #[tokio::test]
 async fn a_call_is_answered_by_a_handler_in_another_process() {
-    let asking = bus("asking").await;
+    let asking = asker().await;
     let answering = bus("answering").await;
     let topic = topic("query.how-many");
 
@@ -216,7 +233,7 @@ async fn nothing_serving_is_distinct_from_nobody_answering() {
     // The caller's whole diagnosis. One is a deployment missing a component,
     // the other is a component that is too slow or gone, and a transport that
     // reported them alike would send somebody to read the wrong logs.
-    let asking = bus("asking-alone").await;
+    let asking = asker().await;
     let unserved = topic("query.nobody-serves-this");
 
     let refused = asking
@@ -260,7 +277,7 @@ async fn a_caller_waits_as_long_as_it_asked_to_and_no_less() {
     // ten seconds in, while the first-run Job carried on and finished. Found
     // on the first fresh cluster, where starting the database the wizard
     // chose takes longer than ten seconds; a warm one had always been quicker.
-    let asking = bus("asking-patiently").await;
+    let asking = asker().await;
     let answering = bus("answering-in-eleven").await;
     let topic = topic("query.slower-than-ten-seconds");
     answering.serve(&topic, |_| {
@@ -284,7 +301,7 @@ async fn a_caller_waits_as_long_as_it_asked_to_and_no_less() {
 
 #[tokio::test]
 async fn a_refusal_crosses_with_its_reason() {
-    let asking = bus("asking-refused").await;
+    let asking = asker().await;
     let answering = bus("answering-refused").await;
     let topic = topic("query.refused");
 
@@ -311,7 +328,7 @@ async fn a_refusal_crosses_with_its_reason() {
 async fn a_refusal_crosses_with_its_facts() {
     use meridian_pb::v1::{refusal_facts::Kind, DelegationRequiredFacts, RefusalFacts};
 
-    let asking = bus("asking-facts").await;
+    let asking = asker().await;
     let answering = bus("answering-facts").await;
     let topic = topic("command.refused-facts");
     let facts = RefusalFacts {
@@ -359,7 +376,7 @@ async fn a_refusal_crosses_with_its_facts() {
 /// writer's refusal its caller waited 19.7 s for).
 #[tokio::test]
 async fn a_refusal_of_several_lines_crosses_on_one() {
-    let asking = bus("asking-lines").await;
+    let asking = asker().await;
     let answering = bus("answering-lines").await;
     let topic = topic("query.refused-lines");
 
@@ -1014,7 +1031,7 @@ async fn a_request_goes_on_its_tail_and_an_owner_is_answered_by_its_servers_alon
     settle().await;
 
     // Unrouted, to `any`, under the asking credential's own user.
-    let asking = bus("asking-owned").await;
+    let asking = asker().await;
     asking
         .call(&topic, "meridian.test.Question", vec![], None, None)
         .await
@@ -1029,7 +1046,7 @@ async fn a_request_goes_on_its_tail_and_an_owner_is_answered_by_its_servers_alon
         let (asker, topic) = (&asker, topic.clone());
         async move {
             asker
-                .request_to(&topic, to, envelope(to), Duration::from_secs(2))
+                .request_to(&topic, to, request_of(&topic, to), Duration::from_secs(2))
                 .await
         }
     };
@@ -1153,7 +1170,7 @@ async fn a_group_s_raise_is_answered_by_that_group_alone_never_the_askers_own() 
         |by: &'static str| move |_| -> meridian_bus::HandlerReply { Ok((by.to_string(), vec![])) };
     let one = bus("raising-g1").await;
     one.serve_for(&row, "g1", answer("g1"));
-    let asking = bus("raising-g0").await;
+    let asking = asker().await;
     asking.serve_for(&row, "g0", answer("g0"));
     settle().await;
 
@@ -1165,7 +1182,7 @@ async fn a_group_s_raise_is_answered_by_that_group_alone_never_the_askers_own() 
     assert!(matches!(unserved, BusError::NoHandler(_)), "{unserved:?}");
     let any = backend()
         .await
-        .request_to(&row, "any", envelope("any"), Duration::from_secs(2))
+        .request_to(&row, "any", request_of(&row, "any"), Duration::from_secs(2))
         .await
         .expect_err("a group's raise is served to `any` by nobody");
     assert!(matches!(any, BusError::NoHandler(_)), "{any:?}");
@@ -1590,11 +1607,17 @@ async fn an_answer_reaches_its_caller_on_the_callers_own_inbox() {
 /// sender segment of the subject it was delivered on, which the broker
 /// binds -- whatever sender the bus or the request names.
 #[tokio::test]
-async fn a_handler_knows_the_credential_that_asked_by_its_subject() {
-    let asking = Bus::single(
-        "custody-test-2",
-        Arc::new(as_custody().await),
-        Arc::new(meridian_clock::SystemClock),
+async fn a_handler_knows_the_credential_that_asked_and_hears_no_other_name() {
+    let as_named = |name: &'static str| async move {
+        Bus::single(
+            name,
+            Arc::new(as_custody().await),
+            Arc::new(meridian_clock::SystemClock),
+        )
+    };
+    let (asking, forging) = (
+        as_named("custody-test-1").await,
+        as_named("custody-test-2").await,
     );
     let runtime = NatsBackend::connect(
         &std::env::var("MERIDIAN_TEST_BROKER_URL_RUNTIME")
@@ -1622,12 +1645,29 @@ async fn a_handler_knows_the_credential_that_asked_by_its_subject() {
     });
     settle().await;
 
-    // The bus names itself custody-test-2; its credential is custody-test-1's.
     let (_, payload) = asking
         .call(topic, "meridian.test.Question", Vec::new(), None, None)
         .await
         .expect("answered");
     assert_eq!(String::from_utf8_lossy(&payload), "custody-test-1");
+
+    // T1 at a real broker: a bus that names itself custody-test-2 on
+    // custody-test-1's credential is refused before the handler, and told
+    // which field.
+    let refused = forging
+        .call(topic, "meridian.test.Question", Vec::new(), None, None)
+        .await;
+    let Err(BusError::HandlerFailed { detail, .. }) = refused else {
+        panic!("another instance's name was answered: {refused:?}");
+    };
+    assert_eq!(
+        meridian_bus::read_refusal(&detail).map(|(reason, _)| reason),
+        Some(meridian_pb::v1::RefusalReason::SenderMismatch as i32)
+    );
+    assert_eq!(
+        meridian_bus::refusal_fields(&detail),
+        ["publisher_instance_id"]
+    );
 }
 
 /// The review of v31a-core-2, F1(c); M5 T14 and T17: the broker checks no
@@ -1667,7 +1707,8 @@ async fn a_take_shard_sent_on_another_credentials_inbox_is_not_asked_as_it() {
     let take = Envelope {
         meta: Some(MessageMeta {
             message_id: mark("forged-take"),
-            publisher_instance_id: "custody-test-2".into(),
+            publisher_instance_id: "custody-test-1".into(),
+            topic: topic.into(),
             ..Default::default()
         }),
         payload_type: "meridian.v1.TakeShardRequest".into(),
@@ -1905,7 +1946,11 @@ async fn an_answer_is_announced_only_once_it_has_reached_the_broker() {
     );
 
     let answer = asking
-        .request(&subject, envelope("ask"), Duration::from_secs(5))
+        .request(
+            &subject,
+            request_of(&subject, "ask"),
+            Duration::from_secs(5),
+        )
         .await
         .expect("the handler answered");
     assert_eq!(answer.payload, b"answered");
@@ -2073,7 +2118,7 @@ async fn two_copies_of_a_component_share_its_work_and_others_still_hear_each() {
 async fn a_request_is_answered_once_by_one_copy_of_the_component() {
     // Every copy serving a topic is one group: the request is handled once,
     // not once per copy with the extra answers thrown away.
-    let asking = bus("asking").await;
+    let asking = asker().await;
     let first = bus("conductor").await;
     let second = bus("conductor").await;
     let topic = topic("query.once");
@@ -2144,7 +2189,7 @@ async fn an_answer_past_the_brokers_limit_is_refused_naming_its_topic_and_size()
     // seconds for an answer that was never sent. Now the caller is told at
     // once, and why.
     use prost::Message as _;
-    let asking = bus("asking-for-too-much").await;
+    let asking = asker().await;
     let answering = bus("answering-too-much").await;
     let topic = topic("query.read-plugin-catalogue");
     let catalogue = a_catalogue_past_a_mebibyte().encode_to_vec();
@@ -2208,7 +2253,7 @@ async fn an_answer_past_the_brokers_limit_is_refused_naming_its_topic_and_size()
 
 #[tokio::test]
 async fn a_question_past_the_brokers_limit_is_refused_before_it_is_sent() {
-    let asking = bus("asking-too-much").await;
+    let asking = asker().await;
     let topic = topic("query.too-large-to-ask");
     let refused = asking
         .call(
@@ -3189,7 +3234,7 @@ async fn a_write_another_group_owns_is_passed_to_it_and_answered_by_it() {
         members.push(member);
     }
     settle().await;
-    let asking = bus("asking").await;
+    let asking = asker().await;
     let (before, _, _) = meridian_bus::owners::handed_on();
     for n in 0..20u32 {
         let (_, payload) = asking
@@ -3257,7 +3302,8 @@ async fn a_passed_write_keeps_its_callers_identity_and_wait() {
         members.push(member);
     }
     settle().await;
-    let asking = bus("asking-plugin-1").await;
+    let caller = user_of("MERIDIAN_TEST_BROKER_URL");
+    let asking = asker().await;
     for n in 0..20u32 {
         asking
             .call_for(
@@ -3277,7 +3323,7 @@ async fn a_passed_write_keeps_its_callers_identity_and_wait() {
     );
     for (group, publisher, person) in seen.lock().unwrap().drain(..) {
         assert_eq!(group, 1);
-        assert_eq!(publisher, "asking-plugin-1", "the caller's own publisher");
+        assert_eq!(publisher, caller, "the caller's own publisher");
         assert_eq!(person, "https://directory.example.org|8812", "and person");
     }
 
@@ -3322,7 +3368,7 @@ async fn a_passed_write_keeps_its_callers_identity_and_wait() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_call_made_once_subscribed_returns_is_never_told_nothing_serves() {
     for round in 0..25 {
-        let asking = bus("asking-at-once").await;
+        let asking = asker().await;
         let answering = bus("answering-at-once").await;
         let topics: Vec<String> = (0..40).map(|_| topic("query.at-once")).collect();
         for topic in &topics {
@@ -3473,13 +3519,10 @@ async fn a_member_one_server_refused_is_subscribed_once_at_a_server_that_grants(
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     // The member's connection names a credential, so it answers a request
-    // only on its asker's own inbox (M5 3.4, step 3): its caller asks under
-    // a credential too, the cluster's `anyone`, not with none.
-    let caller = bus_at(
-        "asking-moved",
-        &b.replacen("://", "://anyone:anyone-dev-only@", 1),
-    )
-    .await;
+    // only on its asker's own inbox, naming that credential (M5 3.4, steps 2
+    // and 3): its caller asks under one too, the cluster's `anyone`.
+    let anyone = b.replacen("://", "://anyone:anyone-dev-only@", 1);
+    let caller = bus_at("anyone", &anyone).await;
     for topic in &topics {
         let answered = caller
             .call(topic, "meridian.test.Question", vec![], None, None)
@@ -3698,7 +3741,7 @@ async fn a_writer_told_to_stop_hands_every_write_on_and_its_handler_never_runs()
         bus.subscribed().await.expect("subscribed");
         members.push(bus);
     }
-    let asking = bus("asking").await;
+    let asking = asker().await;
     let ask = |topic: String, n: u32| {
         let asking = &asking;
         async move {
@@ -3787,7 +3830,7 @@ async fn a_writer_fenced_while_it_serves_on_refuses_every_request_to_be_asked_ag
         });
     }
     old.subscribed().await.expect("subscribed");
-    let asking = bus("asking").await;
+    let asking = asker().await;
     let ask = |topic: String| {
         let asking = &asking;
         async move {
@@ -3883,7 +3926,7 @@ async fn a_writer_handing_every_write_on_fenced_while_it_serves_on_refuses_at_on
     assert!(old.stop_writing_here(|_| false));
     old.refuse_from_here();
     settle().await;
-    let asking = bus("asking").await;
+    let asking = asker().await;
     for _ in 0..5 {
         let began = std::time::Instant::now();
         let answered = asking
@@ -3957,7 +4000,7 @@ async fn a_write_whose_owner_was_being_decided_at_the_fence_is_refused_not_passe
     old.subscribed().await.expect("subscribed");
     new.subscribed().await.expect("subscribed");
     settle().await;
-    let asking = bus("asking").await;
+    let asking = asker().await;
     let asked = {
         let write = write.clone();
         tokio::spawn(async move {

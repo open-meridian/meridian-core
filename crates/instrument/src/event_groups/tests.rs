@@ -383,3 +383,53 @@ fn a_members_bounds_are_offered_on_its_record_and_never_in_force() {
     assert_eq!(offered.instance_id, "data-kalshi-1");
     assert!(store.by_id("LCL-B").unwrap().unwrap().offers.is_empty());
 }
+
+/// M5 3.4, step 6: a group is reported by its sender, and a report naming
+/// another plugin is refused with no group kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_naming_another_plugin_is_refused_and_no_group_kept() {
+    let store = Arc::new(MemoryStore::new());
+    held(&store, "INS-1");
+    held(&store, "INS-2");
+    let clock = Arc::new(meridian_clock::ManualClock::at(NOW));
+    let bus = Arc::new(Bus::single(
+        "data-kalshi-1",
+        Arc::new(meridian_bus::MemoryBackend::new()),
+        clock.clone(),
+    ));
+    serve(
+        &bus,
+        store.clone(),
+        clock,
+        Arc::new(Mutex::new(())),
+        Arc::new(Platform::default()),
+    );
+    let ask = |named: &str| {
+        let request = ReportEventGroupRequest {
+            publisher_instance_id: named.into(),
+            ..reported(&["INS-1", "INS-2"], EventGroupFlag::True)
+        };
+        bus.call(
+            REPORT_EVENT_GROUP,
+            "meridian.v1.ReportEventGroupRequest",
+            request.encode_to_vec(),
+            None,
+            None,
+        )
+    };
+    for named in ["data-kalshi-2", ""] {
+        let refused = ask(named).await.unwrap_err().to_string();
+        let at = refused.find("[refusal-reason").expect("a reason");
+        assert_eq!(
+            meridian_bus::read_refusal(&refused[at..]).map(|(reason, _)| reason),
+            Some(meridian_pb::v1::RefusalReason::SenderMismatch as i32),
+            "{refused}"
+        );
+        assert_eq!(
+            meridian_bus::refusal_fields(&refused[at..]),
+            ["publisher_instance_id"]
+        );
+    }
+    assert!(store.event_groups().unwrap().is_empty());
+    ask("data-kalshi-1").await.unwrap();
+}

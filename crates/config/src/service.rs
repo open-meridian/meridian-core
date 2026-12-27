@@ -64,6 +64,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
+use meridian_bus::sender::{stamped, Field};
 use meridian_bus::{Bus, Envelope};
 use meridian_domain::setting_table;
 use meridian_domain::v1::{
@@ -1302,38 +1303,19 @@ pub(crate) fn delegation(envelope: &Envelope) -> String {
         .unwrap_or_default()
 }
 
-/// The book's instance where nothing names another: its default as the
-/// conductor's is `conductor-1`.
-pub const BOOK: &str = "bor-1";
+/// The book, as the contract names its component.
+pub const BOOK: &str = "bor";
 
-static BOOK_INSTANCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-
-/// Name the book's instance, every member of it: the one publisher whose
-/// unscoped read of the accounts is answered in full (ListAccounts).
-/// Set once, by the conductor's process at start; [`BOOK`] otherwise.
-pub fn reads_for_book(instance: &str) {
-    let _ = BOOK_INSTANCE.set(instance.to_string());
-}
-
-/// The book's instance beside a conductor's: the chart names both
-/// `<release>-<component>`, so `<release>-conductor`'s book is
-/// `<release>-bor`; none where the conductor's name says no component.
-pub fn book_beside(conductor: &str) -> Option<String> {
-    conductor
-        .rsplit_once("conductor")
-        .map(|(head, tail)| format!("{head}bor{tail}"))
-}
-
-/// Whether a read is the book's as itself: published by the book's
-/// instance, for nobody and with no plugin's scope.
+/// Whether a read is the book's as itself: its verified sender the book
+/// ([`meridian_bus::sender::asked_by`]), for nobody and with no plugin's
+/// scope.
 fn book_reading(envelope: &Envelope) -> bool {
-    let book = BOOK_INSTANCE.get().map(String::as_str).unwrap_or(BOOK);
-    envelope.meta.as_ref().is_some_and(|meta| {
-        meta.publisher_instance_id == book
-            && !meta.account_scope_applies
-            && meta.acting_for_subject.is_empty()
-            && meta.acting_through_delegation.is_empty()
-    })
+    meridian_bus::sender::asked_by(BOOK, envelope.meta.as_ref())
+        && envelope.meta.as_ref().is_some_and(|meta| {
+            !meta.account_scope_applies
+                && meta.acting_for_subject.is_empty()
+                && meta.acting_through_delegation.is_empty()
+        })
 }
 
 /// The plugin a sidecar's ask for its configuration is for: the instance it
@@ -2605,16 +2587,11 @@ pub fn serve_with(
                     words,
                 )
             })?;
-            if publisher(envelope) != request.plugin_instance_id {
-                return Err(meridian_bus::refusal_naming(
-                    meridian_pb::v1::RefusalReason::SenderMismatch as i32,
-                    &["plugin_instance_id".to_string()],
-                    format!(
-                        "a plugin links only its own external accounts, and this names {}",
-                        request.plugin_instance_id
-                    ),
-                ));
-            }
+            stamped(
+                envelope.meta.as_ref(),
+                || "plugin_instance_id".to_string(),
+                Field::Instance(&request.plugin_instance_id),
+            )?;
             let before = cx.snapshot()?;
             // INTERIM(v32): replaced by v32.8's conductor check, with
             // delegation (the second review of v31a-core-2, finding 7).
@@ -2708,9 +2685,8 @@ pub fn serve_with(
             // The book reading as itself, to place a new account by its
             // owner label (step 3d; matrix row ListAccounts,
             // W6.39, ruled 2026-11-13): every account's record, as held. Told
-            // by the bus identity it arrived on -- the publisher the bus
-            // stamps, which a plugin never sets, its sidecar stamping its own
-            // instance -- never by what the request leaves out.
+            // by the credential that sent it, never by what the request
+            // leaves out.
             if book_reading(envelope) {
                 let snapshot = cx.snapshot()?;
                 return Ok(Accounts {
@@ -3161,6 +3137,11 @@ pub fn serve_with(
             "meridian.v1.VenueAccountMap",
         ),
         |cx, request: meridian_domain::v1::MapVenueAccountRequest, envelope| {
+            stamped(
+                envelope.meta.as_ref(),
+                || "ems_instance_id".to_string(),
+                Field::Instance(&request.ems_instance_id),
+            )?;
             let ems = publisher(envelope);
             let before = cx.snapshot()?;
             let author = author(envelope);

@@ -35,6 +35,7 @@ use tokio::sync::mpsc;
 use tokio::sync::Notify;
 
 use crate::backend::{Answer, Backend, BusError, Delivery, DropCount, Handler, Subscription};
+use crate::sender::Admitted;
 use crate::topic;
 
 mod address;
@@ -1241,30 +1242,36 @@ impl NatsBackend {
                 };
                 let unanswered = unanswered.delivered();
 
-                // The sender check (M5 3.4, steps 1, 3 and 4), before anything
-                // else is done with the request: a dropped one is counted there.
-                let Some(asked_by) = crate::sender::admit(
+                // A hand-off addressed to another writer group (step 3d):
+                // its own member answers it, so this one leaves it be, unread.
+                let addressed = writer_group.map(|mine| (mine, crate::owners::addressed(&message)));
+                if addressed.is_some_and(|(mine, said)| said.is_some_and(|said| said != mine)) {
+                    continue;
+                }
+
+                // The sender check (M5 3.4, steps 1 to 4), before anything
+                // else is done with the request: one that fails it is counted
+                // there, and its handler never run. Its envelope is read
+                // there, once.
+                let passed = message.payload.clone();
+                let (asked_by, asked) = match crate::sender::admit(
                     message.subject.as_str(),
                     &subject,
                     &owner,
                     reply_to.as_str(),
+                    message.payload.clone(),
                     bound,
                     clock.get(),
-                ) else {
-                    continue;
-                };
-
-                // A hand-off addressed to another writer group (step 3d):
-                // its own member answers it, so this one leaves it be.
-                if let Some(mine) = writer_group {
-                    let addressed = message
-                        .headers
-                        .as_ref()
-                        .and_then(|headers| headers.get(crate::owners::WRITER_GROUP_HEADER))
-                        .and_then(|said| said.to_string().parse::<u32>().ok());
-                    if addressed != Some(mine) {
+                ) {
+                    Admitted::Asked(asked_by, asked) => (asked_by, asked),
+                    Admitted::Refused(detail) => {
+                        tokio::spawn(owned::refuse(client.clone(), reply_to, detail, unanswered));
                         continue;
                     }
+                    Admitted::Left => continue,
+                };
+                if addressed.is_some_and(|(_, said)| said.is_none()) {
+                    continue;
                 }
 
                 // When its caller stops waiting, from what it said as it
@@ -1276,15 +1283,7 @@ impl NatsBackend {
                     .and_then(|said| said.to_string().parse::<u64>().ok())
                     .map(|ms| std::time::Instant::now() + Duration::from_millis(ms));
 
-                let passed = message.payload.clone();
-                let asked = match Envelope::decode(message.payload) {
-                    Ok(envelope) => envelope,
-                    Err(failed) => {
-                        tracing::warn!(topic = subject, %failed, "undecodable request");
-                        continue;
-                    }
-                };
-
+                let counted = crate::sender::Counted::of(bound, clock.get());
                 let handler = Arc::clone(&handler);
                 let client = client.clone();
                 let topic = subject.clone();
@@ -1375,7 +1374,7 @@ impl NatsBackend {
                         }
                     }
                     let (answered, shed) = crate::router::admitted(
-                        &topic, asked, handler, deadline, asked_by,
+                        &topic, asked, handler, deadline, asked_by, counted,
                     )
                     .await;
 

@@ -26,6 +26,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use meridian_bus::sender::{stamped, Field};
 use meridian_bus::Bus;
 use meridian_domain::v1::{
     AskPlatformForEventGroupReply, AskPlatformForEventGroupRequest, EscalateEventGroupReply,
@@ -541,6 +542,11 @@ pub fn serve(
         bus.serve(REPORT_EVENT_GROUP, move |envelope| {
             let request: ReportEventGroupRequest =
                 decode(&envelope, "meridian.v1.ReportEventGroupRequest")?;
+            stamped(
+                envelope.meta.as_ref(),
+                || "publisher_instance_id".to_string(),
+                Field::Instance(&request.publisher_instance_id),
+            )?;
             let now_ns = clock.now_ns();
             let reported = {
                 let _held = writing.lock().map_err(|_| "the write lock is poisoned")?;
