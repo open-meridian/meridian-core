@@ -275,7 +275,7 @@ async fn a_database_that_answers_is_begun_while_the_control_database_does_not() 
 
 /// Why a database left is still not begun is said as it changes -- silent as
 /// the reader started, then answering and refused for good -- and not at each
-/// look, every few seconds.
+/// look, every few seconds, nor again of one it was said of already.
 #[test]
 fn why_a_database_left_is_not_begun_is_said_once_a_change() {
     let record = Record::of(&[("P0", 2), ("P1", 15)]);
@@ -302,11 +302,53 @@ fn why_a_database_left_is_not_begun_is_said_once_a_change() {
         assert_eq!(of("a login refused"), 1);
         databases.silent.store(true, Ordering::SeqCst);
         look();
-        assert_eq!(of("no route to it"), 2, "silent again");
+        assert_eq!(of("no route to it"), 1, "silent again: said of it before");
         *databases.refuses.lock().unwrap() = None;
         databases.silent.store(false, Ordering::SeqCst);
         look();
         assert_eq!(followed.heads().get("P1"), Some(&15));
+    });
+}
+
+/// Two reasons that take turns, as a pool's words with and without the cause
+/// do, are each said once, until what is left there is begun.
+#[test]
+fn reasons_that_take_turns_are_each_said_once_until_the_database_is_begun() {
+    let record = Record::of(&[("P0", 2), ("P1", 15)]);
+    let databases = Databases::of(&record, true);
+    let warned = Warned::default();
+    let to = warned.clone();
+    let heard = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .with_writer(move || to.clone())
+        .finish();
+    let of = |why: &str| {
+        let said = String::from_utf8(warned.0.lock().unwrap().clone()).unwrap();
+        said.matches(why).count()
+    };
+    tracing::subscriber::with_default(heard, || {
+        let left = Arc::new(NotBegun::new("bor"));
+        let followed = databases.followed(Arc::clone(&left));
+        *databases.refuses.lock().unwrap() = Some("a login refused");
+        for look in 0..6 {
+            databases.silent.store(look % 2 == 1, Ordering::SeqCst);
+            followed.begin().unwrap();
+        }
+        assert_eq!((of("no route to it"), of("a login refused")), (1, 1));
+
+        *databases.refuses.lock().unwrap() = None;
+        databases.silent.store(false, Ordering::SeqCst);
+        followed.begin().unwrap();
+        assert!(left.is_empty());
+        let since = meridian_changes::not_begun::Silent {
+            database: 1,
+            why: "no route to it".into(),
+        };
+        left.leave("P1", &since, || false);
+        databases.silent.store(true, Ordering::SeqCst);
+        followed.begin().unwrap();
+        assert_eq!(of("no route to it"), 2, "left again since it was begun");
     });
 }
 

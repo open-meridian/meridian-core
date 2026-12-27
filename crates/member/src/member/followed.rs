@@ -44,8 +44,8 @@ struct Beginning {
     left: Arc<NotBegun>,
     /// Begun by the look, and not yet taken by the follower.
     begun: Mutex<Vec<Begun>>,
-    /// Why each database left did not answer, as last said.
-    said: Mutex<BTreeMap<u32, Arc<str>>>,
+    /// Each reason said of each database left, until it is begun.
+    said: Mutex<BTreeMap<u32, BTreeSet<Arc<str>>>>,
     /// What the last reconcile found and did not take, as last said.
     not_taken: Mutex<NotTaken>,
 }
@@ -103,7 +103,7 @@ impl Followed {
         let why = say(
             &start,
             &left.names(),
-            &BTreeMap::new(),
+            BTreeMap::new(),
             "a reader starts without what a silent database holds",
         );
         Ok(Arc::new(Self {
@@ -122,8 +122,8 @@ impl Followed {
     /// Begin what is left of a database that answers now: looked every few
     /// seconds, off the follower's thread, which a silent database would
     /// hold. Asks nothing where nothing is left. Its reads answer from the
-    /// head read; a page let go past it is the follower's to read. Why a
-    /// database is still left is said as it changes, not at each look.
+    /// head read; a page let go past it is the follower's to read. A reason a
+    /// database is still left is said once, until it is begun.
     pub fn begin(&self) -> Result<(), String> {
         let Some(beginning) = &self.beginning else {
             return Ok(());
@@ -149,7 +149,7 @@ impl Followed {
         *said = say(
             &answered,
             &beginning.left.names(),
-            &said,
+            std::mem::take(&mut *said),
             "what a database holds is still not begun by a reader",
         );
         Ok(())
@@ -334,13 +334,14 @@ impl Following {
 }
 
 /// Why each database that did not answer holds back what is `left` of it:
-/// `what` warned of each whose reason is not the one said `before`.
+/// `what` warned of each whose reason is none of those `said` of it. Answers
+/// those said by now, of each still left.
 fn say(
     answered: &Answered,
     left: &BTreeSet<String>,
-    before: &BTreeMap<u32, Arc<str>>,
+    mut said: BTreeMap<u32, BTreeSet<Arc<str>>>,
     what: &str,
-) -> BTreeMap<u32, Arc<str>> {
+) -> BTreeMap<u32, BTreeSet<Arc<str>>> {
     let mut silent: BTreeMap<u32, (usize, &Arc<str>)> = BTreeMap::new();
     for (_, held) in answered
         .silent
@@ -349,12 +350,11 @@ fn say(
     {
         silent.entry(held.database).or_insert((0, &held.why)).0 += 1;
     }
-    for (database, (items, failed)) in &silent {
-        if before.get(database) != Some(*failed) {
+    said.retain(|database, _| silent.contains_key(database));
+    for (database, (items, failed)) in silent {
+        if said.entry(database).or_default().insert(Arc::clone(failed)) {
             tracing::warn!(database, items, %failed, "{what}");
         }
     }
-    let said = silent.into_iter();
-    said.map(|(database, (_, why))| (database, Arc::clone(why)))
-        .collect()
+    said
 }
