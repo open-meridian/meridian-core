@@ -168,9 +168,11 @@ fn the_lakes_months_are_counted_before_the_migration_locks_them() {
     let (verdict, why) = judged(&given);
     assert_eq!(verdict, Verdict::Warning, "{why}");
     assert!(why.contains("2 months"), "{why}");
-    given.max_locks = Some(3);
+    // The server's own 22 processes have their places too: 23, for the 28
+    // the two months take to be read.
+    (given.max_connections, given.max_locks) = (Some(1), Some(1));
     assert_eq!(judged(&given).0, Verdict::Blocked, "past the whole table");
-    given.max_locks = Some(68);
+    (given.max_connections, given.max_locks) = (Some(10), Some(68));
     assert_eq!(judged(&given).0, Verdict::Ready);
     // Another's own: what the chart gives its own database says nothing.
     given.max_locks = Some(64);
