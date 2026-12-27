@@ -89,3 +89,24 @@ def check_hand_on(root: Path, names: tuple[Name, ...] = NAMES) -> list[str]:
     for (path, ends), said in sorted(unmarked.items()):
         failures.append(f"hand-on: {path} holds {said}, with no `INTERIM(vNN): <the hand-on, until {ends}>` in it")
     return failures
+
+
+# T20: the sender a reply inbox told, ended by the verified sender (M5 3.4),
+# and the four stores on one login, ended by a login each (3.2): no row of the
+# register is of either again. The shared login's own row stays while it does.
+SENDER_FILES = ("crates/bus/src/inbox.rs", "crates/bus/tests/nats.rs", "crates/config/src/tests.rs",
+                "crates/lake/src/tests/shards.rs")
+SENDER_SAID = re.compile(r"\breply-inbox\b|_INBOX\.runtime\b")
+SHARED_LOGIN = "crates/member/src/broker/runtime_32_0.rs"
+
+
+def check_sender_rows(root: Path, cfg: dict) -> list[str]:
+    register = cfg["interims_register"]
+    rows = [line.split("\t", 2) for line in (text_of(root, register) or "").splitlines() if line.count("\t") >= 2]
+    failures = [f"T20: {register} holds {place}'s \"{said[:80]}\": who sent a request is read from the subject the "
+                "broker delivered, and each store has its own login (M5 3.2, 3.4)" for _, place, said in rows
+                if place.rsplit(":", 1)[0] in SENDER_FILES or SENDER_SAID.search(said)]
+    if not any(place.rsplit(":", 1)[0] == SHARED_LOGIN and "`runtime`" in said for _, place, said in rows):
+        failures.append(f"T20: {register} holds no row for {SHARED_LOGIN}: where the login `runtime` has gone, this "
+                        "check's half of it goes too")
+    return failures
