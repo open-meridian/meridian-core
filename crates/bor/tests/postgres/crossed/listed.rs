@@ -97,7 +97,7 @@ async fn a_later_page_is_refused_by_name_while_the_record_does_not_answer() {
     renamed("changes_after_away", "ownership_changes_after");
     assert_eq!(given, [first]);
     assert!(
-        matches!(&refused, Err(StoreError::Unavailable(why)) if why.contains("control database")),
+        matches!(&refused, Err(StoreError::RecordUnread(why)) if why.contains("control database")),
         "{refused:?}"
     );
     let (bus, spread) = &h.zero;

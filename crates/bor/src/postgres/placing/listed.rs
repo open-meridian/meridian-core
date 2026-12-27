@@ -55,7 +55,7 @@ impl PostgresStore {
             }
         });
         changed.map_err(|words| {
-            StoreError::Unavailable(format!(
+            StoreError::RecordUnread(format!(
                 "whether the book moved since the listing's first page cannot be read from the \
                  record, in the control database: {words}: ask again"
             ))

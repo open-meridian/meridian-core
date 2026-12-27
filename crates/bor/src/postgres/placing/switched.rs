@@ -15,7 +15,7 @@ impl PostgresStore {
         placing
             .asked(move |mut client| meridian_changes::account::last_change(&mut client, &account))
             .map_err(|words| {
-                StoreError::Unavailable(format!(
+                StoreError::RecordUnread(format!(
                     "account {account_id}'s newest change in the record cannot be read: {words}: \
                      ask again"
                 ))
@@ -37,6 +37,7 @@ impl PostgresStore {
     /// opened: it is left for a person. A record that does not answer
     /// refuses, naming the control database, and the move's open is not
     /// made by it.
+    ///
     /// Whether this call made the switch.
     ///
     /// `read` is the account's newest change as the move read it before the

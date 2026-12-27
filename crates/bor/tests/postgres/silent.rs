@@ -51,10 +51,10 @@ fn a_database_on_another_host_is_reached_through_the_listener_at_its_own_address
 /// never dropped, their sessions never answering, so the last clone of
 /// each database's and the record's `Scratch` never is, and the run left
 /// them behind (PO 65; `check-store-leftovers`).
-struct Swept(Vec<Scratch>);
+pub(super) struct Swept(Vec<Scratch>);
 
 impl Swept {
-    fn after(h: &TwoDatabases) -> Swept {
+    pub(super) fn after(h: &TwoDatabases) -> Swept {
         Swept(h.urls.iter().chain([&h.record]).cloned().collect())
     }
 }
@@ -990,7 +990,7 @@ async fn unrecorded_beside_a_gone_database() -> Result<(), String> {
 }
 
 /// A fixture's body run on a runtime of its own, as each test here is.
-fn run(body: impl std::future::Future<Output = Result<(), String>>) {
+pub(super) fn run(body: impl std::future::Future<Output = Result<(), String>>) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(8)
         .enable_all()
