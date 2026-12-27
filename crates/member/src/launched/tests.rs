@@ -48,6 +48,11 @@ fn plugin(instance: &str) -> Launched {
     }
 }
 
+/// The names reserved where the process is told no release.
+fn no_release(chart: &[Instance]) -> Reserved<'static> {
+    Reserved::of(meridian_grants::Contract::embedded(), chart, None)
+}
+
 #[test]
 fn a_plugin_that_appears_is_given_a_credential_and_one_that_is_held_is_kept() {
     let held = BTreeMap::from([
@@ -59,6 +64,7 @@ fn a_plugin_that_appears_is_given_a_credential_and_one_that_is_held_is_kept() {
     ]);
     let minted = reconcile(
         &[plugin("kept-1"), plugin("new-1")],
+        &no_release(&[]),
         &held,
         "broker:4222",
         || "Minted".into(),
@@ -94,6 +100,7 @@ fn a_plugin_that_has_gone_is_taken_out_whole() {
     ]);
     let reconciled = reconcile(
         &[plugin("stays-1")],
+        &no_release(&[]),
         &held,
         "broker:4222",
         || unreachable!(),
@@ -108,7 +115,13 @@ fn a_plugin_that_has_gone_is_taken_out_whole() {
 fn a_connection_string_that_does_not_match_its_password_is_written_again() {
     // The broker's address moved, or the string was lost: the password stays.
     let held = BTreeMap::from([(password_key("p-1"), "P".to_string())]);
-    let reconciled = reconcile(&[plugin("p-1")], &held, "broker:4222", || unreachable!());
+    let reconciled = reconcile(
+        &[plugin("p-1")],
+        &no_release(&[]),
+        &held,
+        "broker:4222",
+        || unreachable!(),
+    );
     assert_eq!(
         reconciled.changes,
         BTreeMap::from([(url_key("p-1"), Some("nats://p-1:P@broker:4222".into()))])
@@ -157,7 +170,15 @@ fn a_launched_plugin_is_admitted_by_a_hash_and_its_roles_topics() {
         ("custody-test-1".to_string(), "$2b$12$ghi".to_string()),
     ]);
     let chart = [Instance::plugin("custody-test-1", &["custody"])];
-    let (written, left_out) = configuration("", contract, &chart, &launched, &hashes).unwrap();
+    let (written, left_out) = configuration(
+        "",
+        contract,
+        &chart,
+        &no_release(&chart),
+        &launched,
+        &hashes,
+    )
+    .unwrap();
 
     let line = written
         .lines()
@@ -210,7 +231,8 @@ fn the_runtime_answers_a_launched_plugin_on_its_inboxes() {
         ("kraken-2".to_string(), "$2b$12$abc".to_string()),
         ("snaptrade-2".to_string(), "$2b$12$def".to_string()),
     ]);
-    let (written, _) = configuration("", contract, &[], &launched, &hashes).unwrap();
+    let (written, _) =
+        configuration("", contract, &[], &no_release(&[]), &launched, &hashes).unwrap();
     let runtime = written
         .lines()
         .find(|line| line.contains("user: runtime,"))
@@ -254,7 +276,8 @@ fn no_launched_plugin_is_rendered_with_a_side_granted_nothing() {
         .iter()
         .map(|plugin| (plugin.instance_id.clone(), "$2b$12$abc".to_string()))
         .collect::<BTreeMap<_, _>>();
-    let (written, left_out) = configuration("", contract, &[], &launched, &hashes).unwrap();
+    let (written, left_out) =
+        configuration("", contract, &[], &no_release(&[]), &launched, &hashes).unwrap();
     assert_eq!(left_out, Vec::<String>::new());
     for plugin in &launched {
         let line = written
@@ -286,7 +309,15 @@ fn a_launched_plugin_is_answered_on_its_inboxes_by_the_core_credentials_it_may_a
         "dashboard-1",
         "dashboard",
     )];
-    let (written, _) = configuration("", contract, &chart, &launched, &hashes).unwrap();
+    let (written, _) = configuration(
+        "",
+        contract,
+        &chart,
+        &no_release(&chart),
+        &launched,
+        &hashes,
+    )
+    .unwrap();
     let publish = |user: &str| {
         written
             .lines()
@@ -383,7 +414,15 @@ fn a_launched_plugin_named_as_a_component_is_never_admitted() {
         .collect();
     // The chart names the release's dashboard `acme-dashboard`.
     let chart = [Instance::component("acme-dashboard", "dashboard")];
-    let (written, left_out) = configuration("", contract, &chart, &launched, &hashes).unwrap();
+    let (written, left_out) = configuration(
+        "",
+        contract,
+        &chart,
+        &no_release(&chart),
+        &launched,
+        &hashes,
+    )
+    .unwrap();
     for id in reserved {
         // The runtime's own user is there, once: never a second.
         let users = written.matches(&format!("user: {id},")).count();
@@ -396,4 +435,62 @@ fn a_launched_plugin_named_as_a_component_is_never_admitted() {
         );
     }
     assert!(written.contains("user: snaptrade-2,"), "{written}");
+}
+
+/// By the chart's defaults no instance carries the release's name
+/// (`dashboard-1`, `launcher-1`), so the process is told it: a Deployment
+/// named `<release>-<component>` is left out by name, nothing is minted for
+/// it, and a credential already held for one is taken out.
+#[test]
+fn a_launched_name_reserved_by_the_release_told_is_left_out_and_nothing_minted() {
+    let contract = meridian_grants::Contract::embedded();
+    let chart = [
+        Instance::component("dashboard-1", "dashboard"),
+        Instance::component("launcher-1", "launcher"),
+    ];
+    let reserved = Reserved::of(contract, &chart, Some("meridian-runtime"));
+    let launched = [
+        plugin("meridian-runtime-bor"),
+        plugin("meridian-runtime-lake"),
+        plugin("sample-fx"),
+    ];
+    let held = BTreeMap::from([
+        (password_key("meridian-runtime-lake"), "Held".to_string()),
+        (url_key("meridian-runtime-lake"), "nats://held".to_string()),
+    ]);
+    let minted = reconcile(&launched, &reserved, &held, "broker:4222", || {
+        "Minted".into()
+    });
+    assert_eq!(
+        minted.passwords,
+        BTreeMap::from([("sample-fx".to_string(), "Minted".to_string())])
+    );
+    assert_eq!(
+        minted.changes,
+        BTreeMap::from([
+            (password_key("meridian-runtime-lake"), None),
+            (url_key("meridian-runtime-lake"), None),
+            (password_key("sample-fx"), Some("Minted".into())),
+            (
+                url_key("sample-fx"),
+                Some("nats://sample-fx:Minted@broker:4222".into())
+            ),
+        ])
+    );
+
+    let hashes = launched
+        .iter()
+        .map(|plugin| (plugin.instance_id.clone(), "$2b$12$abc".to_string()))
+        .collect();
+    let (written, left_out) =
+        configuration("", contract, &chart, &reserved, &launched, &hashes).unwrap();
+    assert_eq!(
+        left_out,
+        [
+            "meridian-runtime-bor is a name the deployment's own components send under",
+            "meridian-runtime-lake is a name the deployment's own components send under",
+        ]
+    );
+    assert!(!written.contains("user: meridian-runtime-"), "{written}");
+    assert!(written.contains("user: sample-fx,"), "{written}");
 }

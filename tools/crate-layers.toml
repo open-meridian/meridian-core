@@ -242,7 +242,7 @@ dev = ["meridian-access", "meridian-budget", "meridian-bus", "meridian-changes",
 # The broker's configuration: a binary, no component's.
 [crates.meridian-broker-config-bin]
 kind = "binary"
-deps = ["meridian-first-run", "meridian-grants", "meridian-member"]
+deps = ["meridian-bus", "meridian-first-run", "meridian-grants", "meridian-member"]
 
 [crates.meridian-first-run-bin]
 kind = "binary"

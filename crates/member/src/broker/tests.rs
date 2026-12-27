@@ -666,9 +666,15 @@ fn no_plugin_credential_publishes_into_another_credentials_inboxes() {
     }];
     let hashes =
         std::collections::BTreeMap::from([("every-role-2".to_string(), "$2b$12$abc".to_string())]);
-    let (written, left_out) =
-        crate::launched::configuration("", Contract::embedded(), &chart, &launched, &hashes)
-            .expect("generates");
+    let (written, left_out) = crate::launched::configuration(
+        "",
+        Contract::embedded(),
+        &chart,
+        &crate::launched::Reserved::of(Contract::embedded(), &chart, None),
+        &launched,
+        &hashes,
+    )
+    .expect("generates");
     assert!(left_out.is_empty(), "{left_out:?}");
     let mut plugins: Vec<String> = chart
         .iter()

@@ -118,10 +118,13 @@ pub struct Reconciled {
 }
 
 /// Credentials for exactly the plugins launched: those held kept, one made
-/// for each that has none, and each for a plugin that has gone taken out.
-/// `broker` is where a sidecar reaches the broker, `host:port`.
+/// for each that has none, and each for a plugin that has gone taken out. One
+/// launched under a `reserved` name is no plugin: nothing is minted for it,
+/// and one held is taken out. `broker` is where a sidecar reaches the broker,
+/// `host:port`.
 pub fn reconcile(
     launched: &[Launched],
+    reserved: &Reserved<'_>,
     held: &BTreeMap<String, String>,
     broker: &str,
     mut mint: impl FnMut() -> String,
@@ -129,6 +132,9 @@ pub fn reconcile(
     let mut reconciled = Reconciled::default();
     for plugin in launched {
         let instance = &plugin.instance_id;
+        if reserved.holds(instance) {
+            continue;
+        }
         let password = match held.get(&password_key(instance)) {
             Some(password) if !password.is_empty() => password.clone(),
             _ => {
@@ -166,6 +172,7 @@ pub fn configuration(
     header: &str,
     contract: &meridian_grants::Contract,
     chart: &[Instance],
+    reserved: &Reserved<'_>,
     launched: &[Launched],
     hashes: &BTreeMap<String, String>,
 ) -> Result<(String, Vec<String>), String> {
@@ -173,10 +180,9 @@ pub fn configuration(
     let mut admitted = users(contract, chart)?;
     let mut instances = chart.to_vec();
     let mut left_out = Vec::new();
-    let releases = releases(chart);
     for plugin in launched {
         let id = &plugin.instance_id;
-        if is_reserved(contract, &releases, id) {
+        if reserved.holds(id) {
             left_out.push(format!(
                 "{id} is a name the deployment's own components send under"
             ));
@@ -204,6 +210,58 @@ pub fn configuration(
     Ok((rendered(header, &admitted), left_out))
 }
 
+/// The names the deployment's own components send under, so never a launched
+/// plugin's (M5 3.2, T22: "the broker's configuration process mints nothing
+/// for one", the broker, not the launcher, being the boundary): a component's
+/// name, the runtime's and the book's, `<release>-<component>` and
+/// `<component>-<n>`. The launcher refuses the same names (meridian-config's
+/// `is_reserved`).
+pub struct Reserved<'a> {
+    contract: &'a meridian_grants::Contract,
+    releases: Vec<String>,
+}
+
+impl<'a> Reserved<'a> {
+    /// Under `release`, the deployment's own, where the process is told it
+    /// (`meridian_bus::sender::release`), and any release the chart's
+    /// component instances are named under.
+    pub fn of(
+        contract: &'a meridian_grants::Contract,
+        chart: &[Instance],
+        release: Option<&str>,
+    ) -> Self {
+        Self {
+            contract,
+            releases: releases(chart)
+                .into_iter()
+                .chain(release.map(String::from))
+                .collect(),
+        }
+    }
+
+    fn holds(&self, id: &str) -> bool {
+        use meridian_grants::broker_tables as tables;
+        let component = |name: &str| {
+            self.contract.is_component(name)
+                || tables::RUNTIME_COMPONENTS.contains(&name)
+                || tables::OWN_CREDENTIAL.contains(&name)
+        };
+        if id == tables::RUNTIME_CREDENTIAL || id == "book" || component(id) {
+            return true;
+        }
+        if self.releases.iter().any(|release| {
+            id.strip_prefix(release.as_str())
+                .and_then(|rest| rest.strip_prefix('-'))
+                .is_some_and(component)
+        }) {
+            return true;
+        }
+        id.rsplit_once('-').is_some_and(|(head, tail)| {
+            !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) && component(head)
+        })
+    }
+}
+
 /// The releases the chart's component instances are named under:
 /// `<release>-<component>`.
 fn releases(chart: &[Instance]) -> Vec<String> {
@@ -221,34 +279,6 @@ fn releases(chart: &[Instance]) -> Vec<String> {
             Instance::Plugin { .. } => None,
         })
         .collect()
-}
-
-/// Whether `id` is a name the deployment's own components send under, so
-/// never a launched plugin's (M5 3.2, T22: "the broker's configuration
-/// process mints nothing for one", the broker, not the launcher, being the
-/// boundary): a component's name, the runtime's and the book's,
-/// `<release>-<component>` and `<component>-<n>`. The launcher refuses the
-/// same names (meridian-config's `is_reserved`).
-fn is_reserved(contract: &meridian_grants::Contract, releases: &[String], id: &str) -> bool {
-    use meridian_grants::broker_tables as tables;
-    let component = |name: &str| {
-        contract.is_component(name)
-            || tables::RUNTIME_COMPONENTS.contains(&name)
-            || tables::OWN_CREDENTIAL.contains(&name)
-    };
-    if id == tables::RUNTIME_CREDENTIAL || id == "book" || component(id) {
-        return true;
-    }
-    if releases.iter().any(|release| {
-        id.strip_prefix(release.as_str())
-            .and_then(|rest| rest.strip_prefix('-'))
-            .is_some_and(component)
-    }) {
-        return true;
-    }
-    id.rsplit_once('-').is_some_and(|(head, tail)| {
-        !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) && component(head)
-    })
 }
 
 /// The bcrypt cost a launched plugin's password is hashed at: bcrypt's

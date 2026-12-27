@@ -1940,6 +1940,7 @@ name = "meridian-broker-config-bin"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "meridian-bus",
  "meridian-first-run",
  "meridian-grants",
  "meridian-member",

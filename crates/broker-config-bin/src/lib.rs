@@ -222,6 +222,12 @@ mod serve {
     /// Hashes made once per password: bcrypt is slow on purpose.
     type Hashes = BTreeMap<(String, String), String>;
 
+    /// The names never a launched plugin's, under the release the chart tells
+    /// this process; under none where it is told none, as under Compose.
+    fn reserved(chart: &[Instance]) -> launched::Reserved<'static> {
+        launched::Reserved::of(Contract::embedded(), chart, meridian_bus::sender::release())
+    }
+
     /// The launched plugins' credentials put right, and the configuration
     /// admitting them.
     async fn reconciled(
@@ -239,7 +245,9 @@ mod serve {
             .secret_text(&args.secret)
             .await
             .map_err(|failed| failed.0)?;
-        let reconciled = launched::reconcile(&launched, &held, &args.broker, launched::mint);
+        let reserved = reserved(chart);
+        let reconciled =
+            launched::reconcile(&launched, &reserved, &held, &args.broker, launched::mint);
         if !reconciled.changes.is_empty() {
             api.patch_secret_text(&args.secret, &reconciled.changes)
                 .await
@@ -271,6 +279,7 @@ mod serve {
             &header(args),
             Contract::embedded(),
             chart,
+            &reserved,
             &launched,
             &by_instance,
         )?;
@@ -339,6 +348,7 @@ mod serve {
                     &header(&args),
                     Contract::embedded(),
                     &cluster.chart,
+                    &reserved(&cluster.chart),
                     &[],
                     &BTreeMap::new(),
                 )?
