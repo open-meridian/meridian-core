@@ -22,7 +22,9 @@ checks it had: one on one grammar, and a store that did not move. `rollout.py --
 import calendar
 import time
 
-from rolls import BUS_REFUSED, REFUSED, REFUSED_BY_THE_BROKER, STANDBY, STEPPED_DOWN, WORDS, brokers_rolled
+from broker_logins import by_its_own_login
+from refusals import LOGIN_REFUSED, REFUSED_AT_THE_LOGIN
+from rolls import AT_THE_LOGIN, BUS_REFUSED, REFUSED, REFUSED_BY_THE_BROKER, STANDBY, STEPPED_DOWN, WORDS, brokers_rolled
 
 # INTERIM(v33): across the bus's grammar change a rollback over a leased store's migration is held to that store serving nothing: its published copy ended on the schema, a kept copy stepped down and each step-down judged by itself, no take of its Lease once the broker's last server was rolled back, every kept copy not ready and refused on its present connection, the dashboard's kept copy refused too, shown by a run for the configuration store alone; until the published chart is on the six-token grammar, when the rollback crosses nothing and a kept copy serves again
 # INTERIM(v33): while rolled back across the bus's grammar change over the configuration store's migration its published copy restarts with exit 1 naming the schema again and again, nobody holds its Lease and the dashboard cannot be used, said to the operator in deploy/chart/README.md and INSTALL.md; whether the crash loop or the refused copies file repeated notices is not checked; until the published chart is on the six-token grammar
@@ -34,40 +36,50 @@ from rolls import BUS_REFUSED, REFUSED, REFUSED_BY_THE_BROKER, STANDBY, STEPPED_
 AGAIN = "== this run of its container =="
 # What a kept copy of a leased store says of the broker's refusal: the bus's
 # line of a refused subscription or publish, or its own word as a standby.
-REFUSED_NOW = BUS_REFUSED + tuple(STANDBY + word for word, kind in WORDS.items() if kind == REFUSED)
+REFUSED_NOW = BUS_REFUSED + tuple(STANDBY + word for word, kind in WORDS.items() if kind == REFUSED and word != AT_THE_LOGIN)
+# And one with a login of its own, which the release before does not know:
+# it is refused at its login, on no connection.
+LOGIN_REFUSED_NOW = (LOGIN_REFUSED, STANDBY + AT_THE_LOGIN)
 
 
-def kept_as_ruled(name, copies, leased=True):
+def kept_as_ruled(name, component, copies, leased=True):
     """Why the copies a stalled rollout kept of a moved store's Deployment
-    `name` are not as ruled; nothing where they are. `copies` is one
+    `name`, `component`'s, are not as ruled; nothing where they are. `copies` is one
     `(pod, ready, phase, restarts, exits, before, now)` each: `before` what
     its container said before it last ended, `now` its lines on the
     connection it has (after its last loss of one).
+
+    The refusal and the step-down's cause are its store's: of its login, for
+    one that signs in as itself (`by_its_own_login`), else of what it asks
+    on its connection. Either for the other is a fault.
 
     Each is Running, not ready -- one ready while the broker refuses it is a
     fault -- and says the refusal on the connection it has now: a copy
     silent about it is not held to it. Of a `leased` store's, a copy that
     restarted stepped down: it last ended with STEPPED_DOWN, saying
-    REFUSED_BY_THE_BROKER before it did, and no copy restarted any other
+    that cause before it did, and no copy restarted any other
     way; at least one did, its writer. How many, each after a take the
     watch saw, and no more than the broker has servers, is the watch's to
     hold and print (rolls.restarts_as_ruled). A reader's (`leased` false)
     never restarts, and says the bus's own line."""
     left, stepped = [], []
-    words = REFUSED_NOW if leased else BUS_REFUSED[:1]
+    login = by_its_own_login(component)
+    words = (LOGIN_REFUSED_NOW if login else REFUSED_NOW)[:None if leased else 1]
+    cause, where = ((REFUSED_AT_THE_LOGIN, "refused its login since its last connection") if login else
+                    (REFUSED_BY_THE_BROKER, "refused it on the connection it has now"))
     for pod, ready, phase, restarts, exits, before, now in copies:
         if ready:
             left.append(f"{pod}: ready on the upgraded release while the rolled-back broker refuses it; not ready wanted")
         if phase != "Running":
             left.append(f"{pod}: {phase}; Running wanted")
         if not any(word in line for line in now for word in words):
-            left.append(f"{pod}: it has not said the broker refused it on the connection it has now")
-        if leased and restarts >= 1 and set(exits) == {STEPPED_DOWN} and REFUSED_BY_THE_BROKER in before:
+            left.append(f"{pod}: it has not said the broker {where}")
+        if leased and restarts >= 1 and set(exits) == {STEPPED_DOWN} and cause in before:
             stepped.append(pod)
         elif restarts or exits:
             left.append(f"{pod}: restarted {restarts} times, ended with {exits}; "
                         + (f"only a step-down wanted, ended with {STEPPED_DOWN}, saying "
-                           f"\"{REFUSED_BY_THE_BROKER}\"" if leased else "a reader never restarted wanted"))
+                           f"\"{cause}\"" if leased else "a reader never restarted wanted"))
     if leased and copies and not stepped:
         left.append(f"{name}: none of its kept copies stepped down; at least one wanted, its writer")
     return left

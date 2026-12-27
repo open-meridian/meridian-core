@@ -9,6 +9,7 @@ import os
 import re
 import sqlite3
 import sys
+from unittest import mock
 
 import ended_ahead_self_test
 import moved_self_test
@@ -1345,8 +1346,11 @@ def self_test():
           "a broker server not ready is said, and no time given for the last")
     across_the_grammar_each_unready_pod_is_held_to_a_named_reason(holds)
     a_restarted_containers_last_words_are_read_at_the_check(holds)
-    rolls_self_test.self_test(holds)
-    rolls_times_self_test.self_test(holds)
+    # The stores of these cases are refused what they ask on a connection, as
+    # the instrument store is; rolls_login_self_test.py has the refused login.
+    with mock.patch.object(rolls_self_test.rolls, "by_its_own_login", lambda component: False):
+        rolls_self_test.self_test(holds)
+        rolls_times_self_test.self_test(holds)
     rolls_lapsed_self_test.self_test(holds)
     rolls_login_self_test.self_test(holds)
     ended_ahead_self_test.self_test(holds)

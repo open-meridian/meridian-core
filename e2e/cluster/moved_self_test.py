@@ -13,10 +13,25 @@ from rollout import (BROKER_REFUSED, DISCONNECTED, NO_SURGE, SCHEMA_AHEAD, SURGE
 
 OURS, THEIRS = "meridian-runtime:local", "ghcr.io/open-meridian/meridian-runtime:6bd95d0"
 AHEAD = f"ERROR the configuration store's database is at schema version 46, which is {SCHEMA_AHEAD} (44)"
-CAUSE = 'ERROR stepping down: this member no longer writes why="the broker refuses this writer\'s subscriptions"'
+CAUSE = 'ERROR stepping down: this member no longer writes why="the broker refuses this writer\'s login"'
 BUS = f'ERROR meridian_bus::nats::refused: {BROKER_REFUSED} error=Permissions Violation'
-STANDBY = "WARN a standby: not ready, the broker refused its ask on this connection connection=78"
+LOGIN = 'ERROR meridian_bus::nats::login: the broker refused this member\'s login user="conductor"'
+STANDBY = "WARN a standby: not ready, the broker refuses its login connection=78"
+ASKED = "WARN a standby: not ready, the broker refused its ask on this connection connection=78"
 LOST = f"INFO async_nats: {DISCONNECTED}"
+
+
+def a_store_on_a_login_the_broker_knows(holds):
+    """The instrument store keeps its login over a rollback: it is refused
+    what it asks on a connection, and a word of its login is no such one."""
+    asked = CAUSE.replace("login", "subscriptions")
+
+    def left(before, *now):
+        return moved.kept_as_ruled("instrument", "instrument", [
+            ("new-a", False, "Running", 1, [75], before, [BUS]), ("new-b", False, "Running", 0, [], "", list(now))])
+    holds(not left(asked, ASKED) and not left(asked, BUS), True, "the instrument store refused on its connection passes")
+    for before, now in ((CAUSE, ASKED), (asked, STANDBY), (asked, LOGIN)):
+        holds(bool(left(before, now)), True, f"planted: the instrument store saying {before} and {now} fails")
 
 
 def workload(component, *args, **kwargs):
@@ -49,7 +64,7 @@ def met():
                      copy("conductor-old-x", THEIRS, False, 2, 1), copy("dashboard-new-a", OURS, False),
                      copy("dashboard-old-x", THEIRS, False), copy("launcher-old-x", THEIRS, True),
                      copy("launcher-old-y", THEIRS, True)],
-            "said": {"conductor-new-a": f"{BUS}\n{CAUSE}\n{moved.AGAIN}\n{LOST}\n{BUS}\n{STANDBY}",
+            "said": {"conductor-new-a": f"{LOST}\n{LOGIN}\n{CAUSE}\n{moved.AGAIN}\n{LOGIN}",
                      "conductor-new-b": f"{moved.AGAIN}\n{LOST}\n{STANDBY}",
                      "conductor-old-x": AHEAD, "dashboard-new-a": f"{moved.AGAIN}\n{LOST}\n{BUS}",
                      "dashboard-old-x": "WARN the access records could not be read"}}
@@ -74,7 +89,13 @@ def a_moved_leased_store_rolled_back_across_the_grammar_serves_nothing(holds, ju
     # What must stay a fault, each by itself.
     judged(False, "a kept copy silent about its refusal on the connection it has now",
            said=said(conductor_new_b=f"{moved.AGAIN}\n{STANDBY}\n{LOST}\nINFO connected"))
-    judged(False, "a kept copy whose refusal was its container's before", said=said(conductor_new_b=f"{BUS}\n{moved.AGAIN}"))
+    judged(False, "a kept copy whose refusal was its container's before", said=said(conductor_new_b=f"{LOGIN}\n{moved.AGAIN}"))
+    for what, words in (("the bus's line", BUS), ("a standby's word", ASKED)):
+        judged(False, f"a store that signs in as itself saying {what} of a refusal on a connection, and none of its login",
+               said=said(conductor_new_b=f"{moved.AGAIN}\n{LOST}\n{words}"))
+    judged(False, "its step-down saying the cause of a refused subscription",
+           said=said(conductor_new_a=f"{LOGIN}\n{CAUSE.replace('login', 'subscriptions')}\n{moved.AGAIN}\n{LOGIN}"))
+    a_store_on_a_login_the_broker_knows(holds)
     judged(False, "a standby ready while refused", pods=pods(**{"conductor-new-b": copy("conductor-new-b", OURS, True)}))
     # Each step-down is judged by itself, not counted to one (the decisions
     # log, 2026-12-25, "Part 3a's harness after its second red round", 2):
@@ -112,12 +133,12 @@ def a_moved_leased_store_rolled_back_across_the_grammar_serves_nothing(holds, ju
                                    lake["deployments"][2]]}
     reader = copy("lake-reader-new-a", OURS, False)
     judged(True, "the lake's, a kept reader refused on its connection", moved_stores=("lake",),
-           **{**two, "pods": lake["pods"] + [reader], "said": {**lake["said"], "lake-reader-new-a": f"{moved.AGAIN}\n{BUS}"}})
+           **{**two, "pods": lake["pods"] + [reader], "said": {**lake["said"], "lake-reader-new-a": f"{moved.AGAIN}\n{LOGIN}"}})
     judged(False, "the lake's, a kept reader saying only a standby's word", moved_stores=("lake",),
            **{**two, "pods": lake["pods"] + [reader], "said": {**lake["said"], "lake-reader-new-a": f"{moved.AGAIN}\n{STANDBY}"}})
     judged(False, "the lake's, a kept reader restarted", moved_stores=("lake",),
            **{**two, "pods": lake["pods"] + [copy("lake-reader-new-a", OURS, False, 1, 75)],
-              "said": {**lake["said"], "lake-reader-new-a": f"{CAUSE}\n{moved.AGAIN}\n{BUS}"}})
+              "said": {**lake["said"], "lake-reader-new-a": f"{CAUSE}\n{moved.AGAIN}\n{LOGIN}"}})
 
 
 def a_kept_copys_words_are_read_from_its_last_connection(holds):
@@ -325,7 +346,7 @@ def a_held_stores_takeovers_are_read_again_just_before_the_second_upgrade(holds)
 
 def self_test(holds):
     holds(moved.BUS_REFUSED[0] == BROKER_REFUSED, True, "the bus's line of a refused subscription is rollout.py's")
-    holds(STANDBY.split("WARN ")[1].split(" connection=")[0] in moved.REFUSED_NOW, True,
+    holds(STANDBY.split("WARN ")[1].split(" connection=")[0] in moved.LOGIN_REFUSED_NOW, True,
           "a standby's own word of a refused ask is one a kept copy is held to")
     a_moved_leased_store_rolled_back_across_the_grammar_serves_nothing(holds)
     a_kept_copys_words_are_read_from_its_last_connection(holds)

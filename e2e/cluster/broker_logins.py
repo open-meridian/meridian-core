@@ -12,7 +12,7 @@ import json
 import re
 import time
 
-from rollout import on_its_connection
+from refusals import on_its_connection
 
 STORES = ("bor", "conductor", "lake", "street")
 # The login the four shared until contract 32.1, kept for the release before (tools/interims.tsv).
@@ -21,6 +21,12 @@ CONNECTIONS = "/connz?auth=true&limit=4096"
 PASSWORD = "-password"
 # The four stores' logins are in a Secret of their own, named after the broker's, which no release before states.
 STORES_SECRET = "-stores"
+
+
+def by_its_own_login(component):
+    """Whether a component, or a store's reader, signs in to the broker as
+    its store: a release before 32.1 does not know the login."""
+    return component.removesuffix("-reader") in STORES
 
 
 def digests(data):
@@ -119,7 +125,7 @@ def seats(leases, pods, theirs):
 
 def refusals_on_its_connection(text):
     """The broker's permission refusals a pod logged on the connection it has
-    now (rollout.py's DISCONNECTED says why not since `event: connected`)."""
+    now (refusals.py's DISCONNECTED says why not since `event: connected`)."""
     said = [(line, line.lower().find("permissions violation")) for line in on_its_connection(text.splitlines())]
     return [line[at:at + 200].strip() for line, at in said if at >= 0]
 

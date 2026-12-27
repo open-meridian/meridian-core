@@ -4,7 +4,7 @@ watch makes of its standby's word (rolls.py). Run by `rollout.py
 --self-test`, beside rolls_self_test.py, which is at its size."""
 
 import rolls
-from rolls_self_test import OURS, word
+from rolls_self_test import CAUSE, FULL, OURS, REFUSAL, STEPPED, brokers, word
 
 LOGIN = "not ready, the broker refuses its login"
 LOST = "not ready, it has no connection to the broker now"
@@ -45,6 +45,35 @@ def a_refused_login_is_no_spell_on_a_connection(holds):
     holds(longest((1, ASK, 1), (9, FIRST, 2), (12, LOGIN, 2), (40, FIRST, 3))[1] == 1, True, "the spell before it is kept")
 
 
+def a_step_down_says_the_refusal_of_its_own_store(holds):
+    """`restarts_as_ruled`, of one exit of a writer that held its Lease."""
+    login = CAUSE.replace("subscriptions", "login")
+    lost, refused = "INFO async_nats: event: disconnected", "ERROR meridian_bus::nats::login: the broker refused this member's login"
+
+    def judged(component, *said, exit_=75):
+        who = f"{component}-new-w"
+        event = {"what": "restarted", "runtime": True, "who": who, "container": component, "by": 1, "exit": exit_,
+                 "at": 20, "after": 19, "count": 1, "said": list(said)}
+        pods = {name["metadata"]["name"]: {"component": "broker", "images": [OURS]} for name in brokers()}
+        return rolls.restarts_as_ruled(
+            {"looks": 2, "events": [event], "pods": {who: {"component": component, "images": [OURS]}},
+             "first": {"pods": pods, "holders": {f"{FULL}-{component}": who}, "at": 1}},
+            ("conductor", "instrument"), OURS, FULL, across=True)
+    faults, allowed = judged("conductor", lost, refused, login)
+    holds(faults == [] and "shown of its login" in allowed[0], True, f"a refused login's step-down passes ({faults})")
+    holds(judged("instrument", *STEPPED)[0] == [], True, "a store refused on its connections steps down as before")
+    for what, component, said in (("no refused login in its log", "conductor", [login]),
+                                  ("a refusal before its last loss alone", "conductor", [refused, lost, login]),
+                                  ("the other cause", "conductor", [lost, refused, CAUSE]),
+                                  ("a refusal on its connections alone", "conductor", [*STEPPED[:-1], login]),
+                                  ("a login's words", "instrument", [lost, refused, login]),
+                                  ("a login's refusal and its own cause", "instrument", [lost, refused, CAUSE])):
+        holds(len(judged(component, *said)[0]) == 1, True, f"planted: the {component}'s step-down with {what} fails")
+    holds(len(judged("conductor", lost, refused, login, exit_=1)[0]) == 1, True, "planted: any other exit fails")
+    holds(rolls.login_refused([REFUSAL], whole=False) is None, True, "lines not reaching the loss show nothing")
+
+
 def self_test(holds):
+    a_step_down_says_the_refusal_of_its_own_store(holds)
     a_refused_login_is_a_refusal_until_every_server_is_rolled(holds)
     a_refused_login_is_no_spell_on_a_connection(holds)

@@ -39,6 +39,7 @@ import sys
 import time
 
 import moved as ruled_moved
+from refusals import DISCONNECTED, on_its_connection
 from rolls import REFUSED_BY_THE_BROKER, SCHEMA_AHEAD, STEPPED_DOWN
 
 
@@ -164,21 +165,6 @@ SCHEMAS_SQL = (
 # of its (crates/bus/src/nats/refused.rs): it serves once a connection it
 # makes after is at a server that holds them.
 BROKER_REFUSED = "the broker refused a subscription"
-# What a broker client says as its connection is lost: a refusal said before
-# the pod's last is of an earlier connection, and no reason (the review of
-# PR 254's merge, F4). Not "event: connected": in ha the lake's writer, of
-# either release, opens a second client for its write-ahead stream once it
-# has subscribed (crates/lake-bin/src/main.rs, write_ahead_on), which says
-# its own, and a refusal just before it was read as an earlier connection's
-# (the review of 2026-12-23, F7). Either client's loss ends the refusal:
-# that can turn a run red, never green.
-DISCONNECTED = "event: disconnected"
-
-
-def on_its_connection(lines):
-    """Those of `lines`, a pod's log in order, after its last DISCONNECTED."""
-    return lines[max((at for at, line in enumerate(lines) if DISCONNECTED in line), default=-1) + 1:]
-
 
 def refused_on_its_connection(lines):
     """Whether a pod's log says BROKER_REFUSED on the connection it has now. One refused once, disconnected, connected
@@ -589,7 +575,7 @@ def refused_as_ruled(moved, deployments, statefulsets, pods, ours, said, ruled=N
             if status.get("readyReplicas", 0):
                 left.append(f"{name}: {status['readyReplicas']} ready; none wanted while it waits for the raise")
         elif workload.removesuffix(READER) in silent:
-            left += ruled_moved.kept_as_ruled(name, [
+            left += ruled_moved.kept_as_ruled(name, workload, [
                 (p["metadata"]["name"], pod_ready(p), p.get("status", {}).get("phase"), ended(p)[1], ended(p)[0],
                  said.get(p["metadata"]["name"], "").rpartition(ruled_moved.AGAIN)[0], now_said(p["metadata"]["name"]))
                 for p in kept], leased=workload in silent)
