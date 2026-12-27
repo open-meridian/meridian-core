@@ -37,8 +37,10 @@ def configured():
 
 
 def documents(template, *values):
-    done = subprocess.run([*template, "check", str(ROOT / "deploy" / "chart"), *values],
-                          capture_output=True, text=True, check=False)
+    # Named from the repository's root: the gate's Helm runs in a container
+    # that holds the repository at a path of its own.
+    done = subprocess.run([*template, "check", "deploy/chart", *values],
+                          capture_output=True, text=True, check=False, cwd=ROOT)
     if done.returncode:
         sys.exit(f"chart-check FAILED: the broker logins' render did not render: {done.stderr.strip()}")
     return re.split(r"^---.*$", done.stdout, flags=re.M)
