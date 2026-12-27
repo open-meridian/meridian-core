@@ -28,10 +28,7 @@ enum Holds {
 /// each key's URL, `MERIDIAN_PREFLIGHT_BROKER_URL_<STORE>`, unset where the
 /// Secret has no such key. The chart sets them only where the broker is the
 /// administrator's own.
-pub(super) fn read(
-    var: impl Fn(&str) -> Option<String>,
-    release: Option<&str>,
-) -> Vec<BrokerLogin> {
+pub(super) fn read(var: impl Fn(&str) -> Option<String>) -> Vec<BrokerLogin> {
     let keys = var("MERIDIAN_PREFLIGHT_BROKER_KEYS").unwrap_or_default();
     keys.split_whitespace()
         .filter_map(|each| {
@@ -43,7 +40,7 @@ pub(super) fn read(
             ));
             let holds = match url {
                 None => Holds::Nothing,
-                Some(url) if is_its_own(component, &url, release) => Holds::ItsOwn,
+                Some(url) if is_its_own(component, &url) => Holds::ItsOwn,
                 Some(_) => Holds::AnothersLogin,
             };
             Some(BrokerLogin {
@@ -116,7 +113,7 @@ mod tests {
             }
         };
         let findings = run(&Inputs {
-            broker_logins: read(var, Some("prod")),
+            broker_logins: read(var),
             ..Inputs::default()
         });
         let blocked = overall(&findings) == Verdict::Blocked;
@@ -153,7 +150,10 @@ mod tests {
         assert!(found
             .why
             .contains("`its-lake` (`broker.lakeKey`) is missing or empty"));
-        assert!(!found.why.contains("borKey") && !found.why.contains("streetKey"));
+        assert!(found
+            .why
+            .contains("`street` (`broker.streetKey`) does not sign in as `street`"));
+        assert!(!found.why.contains("borKey"));
         assert!(!found.why.contains("s3cret") && !found.why.contains("pa55"));
     }
 

@@ -4,34 +4,33 @@
 //! another's would be refused only what the other isn't granted, one
 //! subject at a time, after it had started.
 
-use meridian_bus::sender::{component_of, release, RUNTIME_COMPONENTS};
+use meridian_bus::sender::RUNTIME_COMPONENTS;
 use meridian_bus::users_in;
 
 const URL_VAR: &str = "MERIDIAN_BROKER_URL";
 
-/// Whether `url`'s login is `component`'s own in `release`. A URL naming no
-/// user is let pass: it presents no login, and a broker that wants one
-/// refuses it itself.
+/// Whether `url`'s login is `component`'s own: its name and no other, not
+/// one only reserved to it, since what it asks goes out as `component` and
+/// is answered on the inboxes of its URL's user. A URL naming no user is let
+/// pass: it presents no login, and a broker that wants one refuses it itself.
 // INTERIM(v33): a URL naming no user passes here, so a store on a broker whose `no_auth_user` is `runtime` signs in as that login unseen, until the bus asks the broker at the start which user the connection is
-pub fn is_its_own(component: &str, url: &str, release: Option<&str>) -> bool {
-    users_in(url)
-        .iter()
-        .all(|user| component_of(user, release) == Some(component))
+pub fn is_its_own(component: &str, url: &str) -> bool {
+    users_in(url).iter().all(|user| user == component)
 }
 
 /// Refuses a start of `component`, one of the four that shared the login
 /// `runtime`, on a broker login not its own.
 pub(super) fn refuse_anothers(component: &str) -> Result<(), String> {
     match crate::var(URL_VAR) {
-        Some(url) if RUNTIME_COMPONENTS.contains(&component) => judged(component, &url, release()),
+        Some(url) if RUNTIME_COMPONENTS.contains(&component) => judged(component, &url),
         _ => Ok(()),
     }
 }
 
 /// Said without the user found: a URL written wrongly may hold part of its
 /// password there.
-fn judged(component: &str, url: &str, release: Option<&str>) -> Result<(), String> {
-    if is_its_own(component, url, release) {
+fn judged(component: &str, url: &str) -> Result<(), String> {
+    if is_its_own(component, url) {
         return Ok(());
     }
     Err(format!(
@@ -51,11 +50,12 @@ mod tests {
 
     #[test]
     fn a_store_starts_on_its_own_broker_login_and_on_no_others() {
-        let release = Some("prod");
         for (url, starts) in [
             ("nats://lake:pw@h:4222", true),
-            ("nats://lake-2:pw@h:4222", true),
-            ("nats://prod-lake:pw@h:4222", true),
+            // Names reserved to the lake, and no user it signs in as: the
+            // answers to a client of either would be dropped (M5 3.4, step 3).
+            ("nats://lake-2:pw@h:4222", false),
+            ("nats://prod-lake:pw@h:4222", false),
             ("nats://lake:pw@h1:4222,h2:4222", true),
             ("nats://127.0.0.1:4222", true),
             ("nats://runtime:pw@h:4222", false),
@@ -64,13 +64,13 @@ mod tests {
             ("nats://lake:pw@h1,nats://runtime:pw@h2", false),
             ("nats://h1,nats://lake:pw@h2", false),
         ] {
-            assert_eq!(judged("lake", url, release).is_ok(), starts, "{url}");
+            assert_eq!(judged("lake", url).is_ok(), starts, "{url}");
         }
     }
 
     #[test]
     fn the_refusal_names_the_key_to_load_and_nothing_of_the_url() {
-        let said = judged("bor", "nats://s3cret:pa55@broker.acme:4222", None).unwrap_err();
+        let said = judged("bor", "nats://s3cret:pa55@broker.acme:4222").unwrap_err();
         for word in [
             "MERIDIAN_BROKER_URL",
             "`broker.borKey`",
