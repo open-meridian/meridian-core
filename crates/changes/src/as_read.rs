@@ -102,7 +102,8 @@ impl Asks {
         self.within(ANSWERS_WITHIN, look)
     }
 
-    /// [`Self::in_time`], waited for no longer than `bound`.
+    /// [`Self::in_time`], waited for no longer than `bound`, nor than its
+    /// caller's own time ([`answering::until`]).
     pub fn within<T: Send + 'static>(
         &self,
         bound: Duration,
@@ -233,7 +234,7 @@ fn each_within<'a, T: Send + 'static, L: FnOnce() -> T + Send + 'static>(
     looks: impl IntoIterator<Item = (&'a Asks, L)>,
 ) -> impl Iterator<Item = Result<T, String>> {
     let (answer, answers) = mpsc::channel();
-    let until = Deadline::after(bound);
+    let (bound, until) = answering::within(bound);
     let mut asked = 0;
     for (asks, look) in looks {
         asked += 1;
@@ -505,6 +506,20 @@ mod tests {
         let words = looked.unwrap_err();
         assert!(words.contains("other databases"), "{words}");
         assert!(!words.contains(seat::CONTROL_SILENT), "{words}");
+    }
+
+    /// An ask made in its caller's own time is waited for no longer than what
+    /// is left of it, on whichever thread it is read.
+    #[test]
+    fn an_ask_is_given_up_on_at_its_callers_end() {
+        let (_held, silent) = std::sync::mpsc::channel::<()>();
+        let began = std::time::Instant::now();
+        let asks = Asks::default();
+        let asked = answering::until(Deadline::after(Duration::from_millis(100)), || {
+            asks.in_time(move || silent.recv_timeout(Duration::from_secs(3)))
+        });
+        assert!(asked.is_err());
+        assert!(began.elapsed() < Duration::from_millis(400));
     }
 
     /// A database that never answers holds up no other's answer, and asked
