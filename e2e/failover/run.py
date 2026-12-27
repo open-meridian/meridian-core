@@ -169,6 +169,7 @@ import chart_restricted  # noqa: E402
 # Whether a release's workloads rolled out, judged as the CLI judges it: the
 # cluster harness's, shared. Appended: e2e/cluster holds a run.py of its own.
 sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "cluster"))
+import broker_logins  # noqa: E402
 import rollout  # noqa: E402
 import rolls  # noqa: E402
 CLUSTER = os.environ.get("E2E_K3D_CLUSTER", "meridian-e2e")
@@ -9067,6 +9068,15 @@ def release_images():
     return images
 
 
+def broker_logins_held(s):
+    """The stores' broker logins, held over this run (broker_logins.py)."""
+    return broker_logins.Logins(
+        s, out, lambda: [broker_restart.frozen.read(sys.modules[__name__], server, broker_logins.CONNECTIONS)
+                         for server in broker_servers()],
+        lambda: json.loads(out("get", "pods", "-l", f"app.kubernetes.io/instance={RELEASE}", "-o", "json"))["items"],
+        f"{FULL}-broker")
+
+
 def going_pods():
     """The pods of the namespace being deleted, each `pod (template hash)`."""
     said = json.loads(out("get", "pods", "-o", "json"))["items"]
@@ -9492,6 +9502,7 @@ def upgraded_from_published(s):
               if said != "unread"), ""))
     s.note(f"before: {granted}: the rollback {'crosses' if across else 'does not cross'} the bus's grammar change")
 
+    logins = broker_logins_held(s)
     print("U: upgraded in place to this checkout's chart and images", flush=True)
     schemas = schemas_now()
     if rollout.floor_carried(CHART):
@@ -9539,6 +9550,7 @@ def upgraded_from_published(s):
     s.check(not stale, f"after: no container runs a published image ({'; '.join(stale[:4]) or 'none'})")
     s.check(chart_restricted.cluster(NAMESPACE, FULL) == 0,
             "after: every pod the API server would refuse at Pod Security's restricted level is one the exceptions list")
+    logins.upgraded()
 
     # This checkout's chart runs each as its own user, the kubelet giving
     # the volume the pod's group, and Patroni's start leaving PGDATA at 0700.
@@ -9614,7 +9626,7 @@ def upgraded_from_published(s):
     s.check(not any(gone.values()), "after: every order, placement and price acknowledged before the upgrade "
             "is kept (" + ", ".join(f"{k} {len(acked[k])}, {len(v)} lost" for k, v in sorted(gone.items())) + ")")
 
-    rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, base_nats, across)
+    rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, base_nats, across, logins)
 
 
 # Each path's mode, user:group, size, time last changed and name, a line each.
@@ -9897,7 +9909,7 @@ def on_the_checkouts_nats(s, when, servers):
             + ", ".join(f"{k}: {image}, says {running}" for k, (image, running) in sorted(said.items())) + ")")
 
 
-def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, base_nats, across=False):
+def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, base_nats, across=False, logins=None):
     """The way back. Rolled back to the published chart's revision, whose
     pods run as they ran before the upgrade (`base_users`, by component):
     every member ready and every workload of the release rolled out, the
@@ -10040,6 +10052,7 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, b
         session_read(s, dash, "rolled back")
     happens(lambda: not going_pods(), 300, every=5)
     ROLLS.end(s, "the rollback", across=across, but=held, broker=not one_way)
+    logins.rolled_back()
     # Across the grammar change the conductor's rollout may stand stalled, a
     # copy of each release running: its users are read after the second
     # upgrade, as a held workload's are.
@@ -10149,6 +10162,7 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, b
         raise SystemExit("the deployment did not settle after the second upgrade")
     upgrade_rolled_out(s, "the second upgrade")
     ROLLS.end(s, "the second upgrade", upgrade=True)
+    logins.upgraded_again()
     floor_held(s, "upgraded again, the floor adopted")
     if happens(lambda: not going_pods(), 300, every=5):
         shape_marked("ha")

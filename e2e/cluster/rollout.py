@@ -200,7 +200,10 @@ def request_topics(contract):
 def granted_whole(permissions, topics):
     """Those of `topics` a broker's permissions (its configuration's text)
     name as a whole subject, nothing after the topic: the four-token
-    grammar's grants."""
+    grammar's grants. Not those of the login the stores shared until each had
+    its own: a broker that has both keeps it for the release before."""
+    if "{ user: bor," in permissions:
+        permissions = "\n".join(line for line in permissions.splitlines() if "{ user: runtime," not in line)
     return [topic for topic in topics if f'"{topic}"' in permissions]
 
 

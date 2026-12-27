@@ -1,0 +1,99 @@
+"""The harness's own tests of e2e/cluster/broker_logins.py: one planted fault
+for each thing it holds of the stores' broker logins; no cluster. Run by
+self_test.py."""
+
+import json
+import unittest
+from unittest import mock
+
+from stand_ins import Checks  # noqa: E402  (first: it puts the harness on the path)
+import run  # noqa: E402,F401
+import broker_logins as logins  # noqa: E402
+
+OLD = {".routes": "r", "runtime": "u0", "runtime-password": "p0", "broker": "u1", "broker-password": "p1"}
+NEW = {**OLD, **{k: f"{k}!" for store in logins.STORES for k in (store, f"{store}-password")}}
+
+
+def pod(component, name=None, ip=None, image="ours", ready=True, going=False):
+    return {"metadata": {"name": name or f"{component}-0", "labels": {"meridian.dev/component": component},
+                         **({"deletionTimestamp": "now"} if going else {})},
+            "spec": {"containers": [{"image": image}]},
+            "status": {"podIP": ip or f"ip-{component}",
+                       "conditions": [{"type": "Ready", "status": "True" if ready else "False"}]}}
+
+
+def said(**users):
+    return [{"connections": [{"ip": f"ip-{ip}", "authorized_user": user} for ip, user in users.items()]}]
+
+
+OWN = {store: store for store in logins.STORES}
+
+
+class TheStoresBrokerLogins(unittest.TestCase):
+    def test_an_upgrade_keeps_each_password_and_adds_the_four_alone(self):
+        self.assertEqual(logins.upgrade_faults(OLD, NEW), [])
+        # An address may change with the chart: a password may not.
+        self.assertEqual(logins.upgrade_faults(OLD, {**NEW, "broker": "elsewhere"}), [])
+        self.assertEqual(logins.upgrade_faults(OLD, {**NEW, "runtime-password": "x"}), ["runtime-password changed"])
+        self.assertEqual(logins.upgrade_faults(OLD, {**NEW, "extra": "x"}), ["extra added"])
+        gone = {k: v for k, v in NEW.items() if k not in ("broker-password", "lake")}
+        self.assertEqual(logins.upgrade_faults(OLD, gone), ["broker-password gone", "lake not made"])
+
+    def test_a_stores_password_that_changed_is_named(self):
+        self.assertEqual(logins.changed(NEW, dict(NEW)), [])
+        self.assertEqual(logins.changed(NEW, {**NEW, "lake-password": "x"}), ["lake"])
+        self.assertEqual(logins.changed(OLD, NEW, ["bor"]), ["bor"], "none held before is not unchanged")
+
+    def test_each_store_is_signed_in_as_itself(self):
+        pods = [pod(store) for store in logins.STORES]
+
+        def faults(users, pods=pods):
+            return logins.signed_in_faults(logins.signed_in(said(**users), pods), pods)
+        self.assertEqual(faults(OWN), [])
+        self.assertEqual(faults({**OWN, "lake": "bor"}), ["lake-0 is signed in as bor"])
+        self.assertEqual(faults({k: v for k, v in OWN.items() if k != "bor"}), ["bor-0 is signed in as nobody"])
+        self.assertEqual(faults(OWN, pods[1:]), ["bor has no pod"])
+        other = pods + [pod("analytics")]
+        self.assertEqual(faults({**OWN, "analytics": "runtime"}, other), ["analytics-0 (analytics) is signed in as runtime"])
+        # A copy kept over a rollback, its login refused, beside one served.
+        kept = pods + [pod("bor", "bor-kept", "ip-kept", ready=False)]
+        self.assertEqual(faults(OWN, kept), ["bor-kept is signed in as nobody"])
+        self.assertEqual(faults(OWN, pods + [pod("bor", "bor-old", "ip-old", going=True)]), [])
+
+    def test_the_rolled_back_release_serves_on_the_shared_login(self):
+        pods = [pod("bor", image="theirs"), pod("lake", image="ours")]
+
+        def faults(pods, **users):
+            return logins.shared_faults(logins.signed_in(said(**users), pods), pods, {"theirs"})
+        self.assertEqual(faults(pods, bor="runtime"), [])
+        self.assertEqual(faults(pods, lake="lake"), ["bor-0 is signed in as nobody"])
+        self.assertEqual(faults([pod("bor", image="theirs", ready=False)], bor="runtime"), ["no store's pod is ready"])
+
+    def over(self, *secrets):
+        """The four checks over the Secret as each step finds it."""
+        s, turns = Checks(), iter(secrets)
+        pods = [pod(store, image="theirs") for store in logins.STORES]
+        users = [said(**OWN), said(**dict.fromkeys(OWN, "runtime")), said(**OWN)]
+        with mock.patch.object(logins.time, "sleep"):
+            each = logins.Logins(s, lambda *_: json.dumps({"data": next(turns)}), lambda: users[0], lambda: pods, "b")
+            each.upgraded()
+            users.pop(0)
+            each.rolled_back()
+            users.pop(0)
+            each.upgraded_again()
+        return [what for ok, what in s.said if not ok]
+
+    def test_a_key_the_rollback_took_is_made_anew_and_one_it_kept_is_held(self):
+        anew = {**NEW, "bor-password": "another"}
+        self.assertEqual(self.over(OLD, NEW, OLD, anew), [])
+        self.assertEqual(len(self.over(OLD, NEW, NEW, anew)), 1)
+        self.assertEqual(len(self.over(OLD, NEW, {**OLD, "runtime": "x"}, NEW)), 1)
+        self.assertEqual(len(self.over(OLD, NEW, OLD, {**NEW, "runtime-password": "x"})), 1)
+
+    def test_what_the_pod_said_is_kept_without_a_url(self):
+        text = "INFO up\nWARN nats://bor:secret@broker:4222 refused\nWARN nats://bor:secret@broker:4222 refused\n"
+        self.assertEqual(logins.told(text), ["INFO up", "WARN nats://... refused"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2, buffer=True)
