@@ -38,7 +38,7 @@ fn session(url: &str) -> postgres::Client {
 
 /// The database failed over: this writer knew it by [`ANOTHER`], as did
 /// every row that keeps an identity.
-fn failed_over(store: &PostgresStore, admin: &mut postgres::Client) {
+pub(super) fn failed_over(store: &PostgresStore, admin: &mut postgres::Client) {
     store.known_by(ANOTHER);
     for table in ["lake_change_head", "lake_writer_group"] {
         admin
