@@ -82,6 +82,31 @@ fn a_database_is_read_by_a_starting_reader_once_it_answers_verified_and_seeded()
     assert!(!answered.heads.contains_key("control"), "{answered:?}");
 }
 
+/// A database not migrated to this release yet answers: it is refused, not
+/// taken for one that did not answer, or a running reader that finds an item
+/// new there waits, unready, for the migrate.
+#[test]
+fn a_database_behind_this_release_is_refused_to_a_starting_reader_not_unheard() {
+    let lake = Lake::new();
+    lake.standing_in(0, "behind-near");
+    let far = lake.standing_in(1, "behind-far").0;
+    let stores = [0, 1].map(|d: usize| {
+        let store = PostgresStore::connect(&lake.urls[d], 2).unwrap();
+        store.stamp_generation(3).unwrap();
+        Arc::new(store.with_databases(2).in_database(d as u32))
+    });
+    let mut admin = postgres::Client::connect(&lake.urls[1], postgres::NoTls).unwrap();
+    let behind = "UPDATE lake_schema_migration SET version = -version
+                   WHERE version = (SELECT max(version) FROM lake_schema_migration)";
+    assert_eq!(admin.execute(behind, &[]).unwrap(), 1);
+
+    let named = [(far.clone(), Some(1))].into();
+    let start = PostgresStore::heads_to_begin(&stores, &named).unwrap();
+    let why = &start.silent[&far].why;
+    assert!(why.contains("this binary expects"), "{why}");
+    assert!(start.unheard.is_empty(), "{start:?}");
+}
+
 /// A replica silent on one database: each read of the record's past is the
 /// primary's, after what the failed ask of the replica waits.
 #[test]

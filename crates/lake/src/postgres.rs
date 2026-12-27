@@ -632,6 +632,11 @@ impl PostgresStore {
 
     /// What a start does instead: one read, no lock.
     pub fn verify(&self) -> Result<()> {
+        migrations::verify(self.applied()?)
+    }
+
+    /// The last version applied here, or none: one read, no lock.
+    fn applied(&self) -> Result<Option<i64>> {
         let mut conn = self.conn()?;
         let exists = conn
             .query_opt(
@@ -639,16 +644,12 @@ impl PostgresStore {
                   WHERE table_schema = current_schema() AND table_name = 'lake_schema_migration'",
                 &[],
             )
-            .map_err(unavailable)?
-            .is_some();
-        let applied = if exists {
-            conn.query_one("SELECT max(version) FROM lake_schema_migration", &[])
-                .map_err(unavailable)?
-                .get::<_, Option<i64>>(0)
-        } else {
-            None
-        };
-        migrations::verify(applied)
+            .map_err(unavailable)?;
+        if exists.is_none() {
+            return Ok(None);
+        }
+        let last = conn.query_one("SELECT max(version) FROM lake_schema_migration", &[]);
+        Ok(last.map_err(unavailable)?.get(0))
     }
 
     fn conn(&self) -> Result<Connection> {

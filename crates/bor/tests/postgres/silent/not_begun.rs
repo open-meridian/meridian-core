@@ -334,3 +334,29 @@ fn a_database_migrated_past_a_running_reader_is_read_to_reconcile_and_not_to_beg
         assert_eq!(read.heads.get("control").copied(), read.control);
     }
 }
+
+/// A database not migrated to this release yet answers: it is refused, not
+/// taken for one that did not answer, or a running reader that finds an
+/// account new there waits, unready, for the migrate.
+#[test]
+fn a_database_behind_this_release_is_refused_to_a_starting_reader_not_unheard() {
+    let h = two_databases();
+    let stores: Vec<Arc<PostgresStore>> = (h.urls.iter())
+        .map(|url| Arc::new(PostgresStore::connect(url, 2).unwrap()))
+        .collect();
+    for store in &stores {
+        store.stamp_generation(3).unwrap();
+    }
+    let mut far = postgres::Client::connect(&h.urls[1], postgres::NoTls).unwrap();
+    let behind = "UPDATE book_schema_migration SET version = -version
+                   WHERE version = (SELECT max(version) FROM book_schema_migration)";
+    assert_eq!(far.execute(behind, &[]).unwrap(), 1);
+    let row = "SELECT partition FROM book_partition_head WHERE partition <> 'control' LIMIT 1";
+    let there: String = far.query_one(row, &[]).unwrap().get(0);
+
+    let named = [(there.clone(), Some(1))].into();
+    let start = PostgresStore::heads_to_begin(&stores, &named).unwrap();
+    let why = &start.silent[&there].why;
+    assert!(why.contains("this binary expects"), "{why}");
+    assert!(start.unheard.is_empty(), "{start:?}");
+}

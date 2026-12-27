@@ -33,7 +33,7 @@ pub enum Withheld {
     /// It did not answer, so nothing is known of what it holds.
     Silent(String),
     /// It answered, and no reader of this release starts from it now: its
-    /// schema is newer, or it is not seeded.
+    /// schema is not this release's, or it is not seeded.
     Refused(String),
 }
 

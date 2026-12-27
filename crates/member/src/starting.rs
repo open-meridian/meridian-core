@@ -87,7 +87,7 @@ pub fn begins_every_few_seconds(followed: &Arc<Followed>) {
                 Ok(()) => {}
             }
             failing = begun.is_err();
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            Deadline::after(Duration::from_secs(5)).passed().await;
         }
     });
 }

@@ -10,6 +10,7 @@ use meridian_changes::answering::Sessions;
 use meridian_changes::not_begun::{self, Answered, NoneServes, Withheld};
 
 use super::{unavailable, PostgresStore};
+use crate::migrations;
 use crate::store::{Result, Store, StoreError};
 
 const UNSEEDED: &str = "it is not seeded in the ownership record yet";
@@ -78,10 +79,9 @@ impl PostgresStore {
     /// first: a reader begun from it reads what was committed since.
     fn heads_to_serve(&self) -> std::result::Result<HashMap<String, u64>, Withheld> {
         let silent = |failed: StoreError| Withheld::Silent(failed.to_string());
-        self.verify().map_err(|failed| match failed {
-            StoreError::SchemaAhead(why) => Withheld::Refused(why),
-            failed => silent(failed),
-        })?;
+        let applied = self.applied().map_err(silent)?;
+        // Newer, older or none: it answered, and waiting is not what it needs.
+        migrations::verify(applied).map_err(|failed| Withheld::Refused(failed.to_string()))?;
         let head = self.control_stamped().map_err(silent)?;
         let head = head.ok_or_else(|| Withheld::Refused(UNSEEDED.into()))?;
         let control = (meridian_changes::CONTROL.to_string(), head);
