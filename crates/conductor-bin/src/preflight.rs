@@ -337,6 +337,9 @@ pub fn judge_memory(
 /// the table's, its indexes', and its TOAST table's.
 const LOCKS_A_MONTH: u64 = 16;
 
+/// The locks one that only reads takes on it: all but the TOAST table's.
+const LOCKS_A_MONTH_READ: u64 = 14;
+
 /// What each connection's other statements are left of the lock table:
 /// `max_locks_per_transaction` as Postgres ships it.
 const LOCKS_A_CONNECTION: u64 = 64;
@@ -344,9 +347,11 @@ const LOCKS_A_CONNECTION: u64 = 64;
 /// The lake's `months`, every one of which the migration's backfills lock in
 /// one statement, against what the server's lock table is sure to hold
 /// beside what each connection is left: past it the migration may be refused
-/// part of the way, or another session's statement. Past the whole table it
-/// is refused whatever the others hold, so only that blocks: a server at the
-/// setting Postgres ships has nothing beside, and room for many months.
+/// part of the way, or another session's statement. Only what is refused
+/// whatever the others hold blocks: the months as read alone, which is all a
+/// migration with nothing left to fill in does, past the whole table, the
+/// places of [`OWN_PROCESSES`] with it. A server at the setting Postgres
+/// ships has nothing beside, and room for many months.
 pub fn judge_lake_months(
     months: Result<u64, String>,
     max_connections: u64,
@@ -366,11 +371,13 @@ pub fn judge_lake_months(
         }
     };
     let needed = months * LOCKS_A_MONTH;
-    let table = max_locks * max_connections;
+    let read = months * LOCKS_A_MONTH_READ;
+    let table = max_locks * (max_connections + OWN_PROCESSES);
     let room = max_locks.saturating_sub(LOCKS_A_CONNECTION) * max_connections;
     let why = format!(
-        "the migration locks the lake's {months} months at once, {needed} locks; the database's \
-         lock table is sure to hold {table}, {room} beside its {max_connections} connections' own"
+        "the migration locks the lake's {months} months at once, {read} locks to read them and \
+         {needed} where it writes; the database's lock table holds {table}, {room} of them beside \
+         its {max_connections} connections' own"
     );
     if needed <= room {
         return finding("lake_months", Verdict::Ready, why);
@@ -381,7 +388,7 @@ pub fn judge_lake_months(
          (database.brought.maxLocksPerTransaction where the chart brings the database; \
          another's is started again for it)"
     );
-    if needed <= table {
+    if read <= table {
         return finding(
             "lake_months",
             Verdict::Warning,
@@ -408,7 +415,7 @@ fn lakes_not_counted(others: u32) -> Option<Finding> {
             format!(
                 "the months of the lake's {others} other database(s) were not counted: this check \
                  reads its first alone. The migration locks each one's at once, {LOCKS_A_MONTH} \
-                 locks a month, and is refused where they pass its server's \
+                 locks a month where it writes, and may be refused where they pass its server's \
                  max_locks_per_transaction x max_connections (one this upgrade adds has none yet)"
             ),
         )

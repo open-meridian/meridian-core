@@ -160,11 +160,13 @@ fn memory_past_its_limit_warns_and_connections_near_the_max_warn() {
     assert_eq!(judge_connections(95, 100).verdict, Verdict::Warning);
 }
 
-/// The migration's backfills lock every month the lake keeps, 16 locks a
-/// month, beside the 64 each connection is left (v32).
+/// The migration's backfills lock every month the lake keeps, 14 locks a
+/// month to read them and 16 where they write, beside the 64 each connection
+/// is left (v32). Only what the server's whole table can't hold blocks.
 #[test]
 fn a_lake_of_more_months_than_the_lock_table_holds_is_not_migrated() {
-    // 512 x 100 = 51,200 locks in all, 44,800 of them past 64 a connection.
+    // 512 x 122 = 62,464 locks in all, the server's own 22 processes' too;
+    // 44,800 of them are past 64 a connection.
     let judged = |months, locks| judge_lake_months(Ok(months), 100, locks);
     let says = |found: &Finding, all: &[&str]| {
         for said in all {
@@ -177,22 +179,25 @@ fn a_lake_of_more_months_than_the_lock_table_holds_is_not_migrated() {
     let raise = "max_locks_per_transaction to 513";
     says(
         &tight,
-        &["2801 months", "44816 locks", "51200", "44800", raise],
+        &["2801 months", "39214", "44816", "62464", "44800", raise],
     );
     assert_eq!(judged(2_801, 513).verdict, Verdict::Ready);
-    assert_eq!(judged(3_200, 512).verdict, Verdict::Warning);
-    let past = judged(3_201, 512);
+    assert_eq!(judged(4_461, 512).verdict, Verdict::Warning);
+    let past = judged(4_462, 512);
     assert_eq!(past.verdict, Verdict::Blocked);
-    let raise = "max_locks_per_transaction to 577";
+    let raise = "max_locks_per_transaction to 778";
     says(
         &past,
-        &["3201 months", "51216 locks", "51200", "44800", raise],
+        &["4462 months", "62468", "71392", "62464", "44800", raise],
     );
     // As Postgres ships it, with ten months and with more than it holds.
     let shipped = judged(10, 64);
     assert_eq!(shipped.verdict, Verdict::Warning);
     says(&shipped, &["max_locks_per_transaction to 66"]);
-    assert_eq!(judged(401, 64).verdict, Verdict::Blocked);
+    // 64 x 122 = 7,808: 557 months are read in 7,798 and 558 in 7,812.
+    assert_eq!(judged(450, 64).verdict, Verdict::Warning);
+    assert_eq!(judged(557, 64).verdict, Verdict::Warning);
+    assert_eq!(judged(558, 64).verdict, Verdict::Blocked);
     assert_eq!(judge_lake_months(Ok(0), 100, 64).verdict, Verdict::Ready);
     let unread = judge_lake_months(Err("no answer".to_string()), 100, 512);
     assert_eq!(unread.verdict, Verdict::Warning);
