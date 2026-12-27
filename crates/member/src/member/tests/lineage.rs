@@ -405,3 +405,51 @@ async fn a_page_the_chain_refuses_has_the_rows_asked() {
     reader.stands_at(at(2, 2, 91)).await;
     assert_eq!((reader.resets(), reader.changes()), (1, vec![90]));
 }
+
+/// A writer that answers its control ask and no read, two partitions with
+/// nothing applied since the start, and 40 pages of each: a page's read holds
+/// the tail 5 s, and before each page had one, 400 s in all. A partition is
+/// read once a tick, so the last page heard, of a third, is soon handled.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_writer_that_answers_no_read_is_asked_once_a_tick_for_a_partition() {
+    let record = Record::of(&[("P0", 90), ("P1", 90), ("P2", 90)]);
+    let beside = [("P1", at(1, 2, 90)), ("P2", at(1, 2, 90))];
+    let reader = Reader::beside(&record, Some((1, 2)), at(1, 2, 90), &beside, |_| {}).await;
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    record.shape(|shape| shape.hang = ["P1", "P2"].map(String::from).into());
+    for sequence in 91..=130 {
+        for partition in ["P1", "P2"] {
+            record.head(partition, sequence);
+            let page = [record.change(partition, sequence)];
+            meridian_changes::publish(&reader.bus, "book", sequence - 1, &page);
+        }
+    }
+    record.head("P0", 91);
+    meridian_changes::publish(&reader.bus, "book", 90, &[record.change("P0", 91)]);
+    let began = Instant::now();
+    while reader.stands() != at(1, 2, 91) {
+        assert!(began.elapsed() < Duration::from_secs(60), "the tail held");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (asked, mut ticks) = {
+        let shape = record.shape.lock().unwrap();
+        (shape.asked.clone(), shape.ticks.clone())
+    };
+    ticks.push(asked.len());
+    for tick in ticks.windows(2) {
+        let mut read = asked[tick[0]..tick[1]].to_vec();
+        let asks = read.len();
+        read.sort();
+        read.dedup();
+        assert_eq!(read.len(), asks, "one read a partition a tick: {asked:?}");
+    }
+
+    // Read whole once the writer answers.
+    record.shape(|shape| shape.hang.clear());
+    for partition in ["P1", "P2"] {
+        until("read to its head", || {
+            reader.stands_in(partition) == at(1, 2, 130)
+        })
+        .await;
+    }
+}

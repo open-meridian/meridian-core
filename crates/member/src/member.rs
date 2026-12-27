@@ -2527,7 +2527,15 @@ async fn follow(
                            }
                            Some(held) => {
                                // A page missed, or one the record may not hold: read from the writer.
+                               // With nothing applied yet, one read a partition: while
+                               // its gap is open the tick's, or a writer that answers
+                               // no read holds the tail a read's wait a page.
+                               let first = unheld && !applied.contains_key(&partition);
+                               let read = gaps.get(&partition).is_some_and(|gap| gap.open(Some(held)));
                                Gap::found(&mut gaps, &partition, Some(held), page.head);
+                               if first && read {
+                                   continue;
+                               }
                                let since = behind_since(&gaps, &at, [unanswered_since, unchecked_since]);
                                minding(
                                    since,

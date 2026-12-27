@@ -463,6 +463,8 @@ struct Shape {
     refused: std::collections::HashSet<String>,
     /// Each catch-up asked: its partition, and the sequence it read after.
     asked: Vec<(String, u64)>,
+    /// How many catch-ups were asked by each ask of `control`, a tick's.
+    ticks: Vec<usize>,
     /// Read-backs refused: every read of one change, as a writer's reads
     /// time out under load, while its catch-ups and `control` answer.
     refuse_read_backs: bool,
@@ -589,6 +591,8 @@ impl ChangeLog for Record {
                 ));
             }
             if partition == "control" && !shape.heads.contains_key(partition) {
+                let asked = shape.asked.len();
+                shape.ticks.push(asked);
                 return Ok(ReadChangesReply {
                     head: 0,
                     epoch: shape.control_epoch,
