@@ -34,8 +34,9 @@
 //! A write it has no room for, and retention or the scrub, lets those that
 //! fit the share go for one look's interval, then holds its turn again until
 //! its next look. Retention lets none go from one [`WAIT`] before its wait's
-//! last interval, so what it let in has that long to end; what is asked
-//! meanwhile waits no longer than its own wait.
+//! last interval, nor a write ahead of it by its order, so what came in has
+//! that long to end; what is asked meanwhile waits no longer than its own
+//! wait.
 //!
 //! Retention, refused by the budget at each look, goes at the end of its
 //! wait all the same, alone, where it and the server's other sessions stay
@@ -157,17 +158,18 @@ struct Waiting {
     locks: u64,
     third: Duration,
     over: Deadline,
-    /// Upkeep's: when the last interval of its wait begins.
-    last: Option<Deadline>,
+    /// Upkeep's: from when nothing goes ahead of it, one [`WAIT`] before the
+    /// last interval of its wait begins.
+    holds: Option<Deadline>,
     /// Upkeep's or the scrub's, where its server had no room for it: until
-    /// when it lets those that fit the share go, for retention never past
-    /// one [`WAIT`] before that last interval.
+    /// when it lets those that fit the share go, for retention never once
+    /// it holds.
     gives_way: Option<Deadline>,
 }
 
 impl Waiting {
     fn keeps_its_order(&self) -> bool {
-        self.over.left().is_zero() || self.last.is_some_and(|last| last.left().is_zero())
+        self.over.left().is_zero() || self.holds.is_some_and(|holds| holds.left().is_zero())
     }
 
     fn gives_way(&self) -> bool {
@@ -207,14 +209,14 @@ impl Counts {
             Asks::Read | Asks::Upkeep | Asks::Scrub => {
                 let third = end.left() / 3;
                 let over = Deadline::after(third);
-                let last = Deadline::after(end.left().saturating_sub(LOOKS_EVERY));
-                let last = (asks == Asks::Upkeep).then_some(last);
+                let holds = Deadline::after(end.left().saturating_sub(LOOKS_EVERY + WAIT));
+                let holds = (asks == Asks::Upkeep).then_some(holds);
                 self.reads.push_back(Waiting {
                     ticket,
                     locks,
                     third,
                     over,
-                    last,
+                    holds,
                     gives_way: None,
                 });
             }
@@ -289,9 +291,7 @@ impl Counts {
     /// wait's last interval.
     fn upkeep_gives_way(&mut self) {
         if let Some(first) = self.reads.front_mut() {
-            let still = first
-                .last
-                .map_or(LOOKS_EVERY, |last| last.left().saturating_sub(WAIT));
+            let still = first.holds.map_or(LOOKS_EVERY, |holds| holds.left());
             first.gives_way = Some(Deadline::after(still.min(LOOKS_EVERY)));
         }
     }
@@ -531,8 +531,8 @@ impl Gate {
                     None => NoRoom::Share(counts.in_flight, share),
                 });
             }
-            // Upkeep is awake as its last interval begins: from then on no
-            // write enters whose leaving would wake it.
+            // Upkeep is awake as its last interval begins: none has gone
+            // ahead of it for a [`WAIT`] by then, whose leaving would wake it.
             let to_its_last = left.saturating_sub(LOOKS_EVERY);
             let wait = match asks == Asks::Upkeep && !to_its_last.is_zero() {
                 true => to_its_last.min(LOOKS_EVERY),
@@ -1100,7 +1100,9 @@ mod tests {
                 waits_for(&gate, 1);
                 while !wide.is_finished() {
                     let end = Deadline::after(4 * LOOKS_EVERY);
-                    drop(gate.enter(Asks::Write, 10, end, nobody).unwrap());
+                    let write = gate.enter(Asks::Write, 10, end, nobody);
+                    // Retention's whole wait here is the [`WAIT`] it holds for.
+                    assert!(write.is_ok() || asks == Asks::Upkeep, "{asks:?}");
                 }
                 let (went, after) = wide.join().unwrap();
                 assert_eq!(went, goes, "{asks:?} beside {others}");
@@ -1246,8 +1248,30 @@ mod tests {
         assert_eq!(gate.in_flight(), (0, 0));
     }
 
-    /// Its member's writes wake it as they leave: it asks its server once a
-    /// look's interval all the same, where it lets none go too.
+    /// A write asked by its order too, not only what it gives way to: one
+    /// that came before has a [`WAIT`] to end, not a look's interval.
+    #[test]
+    fn retention_lets_no_write_go_ahead_from_one_wait_before_its_last_interval() {
+        let (gate, held) = beside(301);
+        let asked = || Ok::<u64, &str>(held.load(Ordering::Relaxed));
+        let holds_from = 9 * LOOKS_EVERY;
+        let end = Deadline::after(holds_from + WAIT + LOOKS_EVERY);
+        std::thread::scope(|s| {
+            let retention = s.spawn(|| gate.enter(Asks::Upkeep, 200, end, asked));
+            waits_for(&gate, 1);
+            let before = gate.enter(Asks::Write, 10, Deadline::after(4 * LOOKS_EVERY), nobody);
+            assert_eq!(before.map(|place| place.locks), Ok(10), "before it holds");
+            // Past the third it kept its order for, and the look that ended it.
+            std::thread::sleep(holds_from + 2 * LOOKS_EVERY);
+            let ahead = gate.enter(Asks::Write, 10, soon(), nobody);
+            assert_eq!(ahead.map(drop), Err(NoRoom::Share(0, 100)), "as it holds");
+            assert_eq!(retention.join().unwrap().map(|place| place.locks), Ok(200));
+        });
+        assert_eq!(gate.in_flight(), (0, 0));
+    }
+
+    /// What its member began at no locks wakes it as it ends: it asks its
+    /// server once a look's interval all the same, where it lets none go too.
     #[test]
     fn retention_that_lets_none_go_looks_once_an_interval() {
         let (gate, _) = beside(0);
@@ -1261,8 +1285,7 @@ mod tests {
             let retention = s.spawn(|| gate.enter(Asks::Upkeep, 200, end, asked).is_err());
             waits_for(&gate, 1);
             while !retention.is_finished() {
-                let end = Deadline::after(4 * LOOKS_EVERY);
-                drop(gate.enter(Asks::Write, 10, end, nobody));
+                drop(gate.enter(Asks::Write, 0, soon(), nobody));
             }
             assert!(retention.join().unwrap());
         });
