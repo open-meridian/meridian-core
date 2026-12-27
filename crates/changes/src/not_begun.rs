@@ -15,6 +15,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use meridian_clock::Deadline;
+
+use crate::answering::until;
+use crate::as_read::LISTS_WITHIN;
+
 /// A database that did not answer, and what it, or the attempt, said.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Silent {
@@ -113,7 +118,9 @@ pub fn heads_answering(
 type Asked = Result<HashMap<String, u64>, String>;
 
 /// Each database's answer, in their order. One no thread could be had to ask
-/// is one that did not answer.
+/// is one that did not answer, and so is one not heard in the time a listing
+/// is given: frozen after its session was checked, it holds up none of the
+/// others.
 fn at_the_same_time(databases: u32, ask: impl Fn(u32) -> Asked + Sync) -> Vec<Asked> {
     let ask = &ask;
     std::thread::scope(|threads| {
@@ -121,7 +128,9 @@ fn at_the_same_time(databases: u32, ask: impl Fn(u32) -> Asked + Sync) -> Vec<As
             .map(|database| {
                 std::thread::Builder::new()
                     .name(format!("heads-{database}"))
-                    .spawn_scoped(threads, move || ask(database))
+                    .spawn_scoped(threads, move || {
+                        until(Deadline::after(LISTS_WITHIN), || ask(database))
+                    })
             })
             .collect();
         let answers = asking.into_iter().map(|asking| match asking {

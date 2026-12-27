@@ -8,8 +8,11 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use meridian_changes::answering::until;
+use meridian_changes::as_read::LISTS_WITHIN;
 use meridian_changes::databases::Databases;
 use meridian_changes::not_begun::{Answered, NotBegun};
+use meridian_clock::Deadline;
 
 use crate::member::{starts_as_reader, Followed};
 use crate::{until_it_succeeds, var, wait_until, Wait};
@@ -37,7 +40,7 @@ pub enum Stands {
 /// Waited for until each of `databases` databases that answers is at the
 /// schema this binary serves and seeded in the ownership record, and at
 /// least one is; `what` names them. One that is silent is not waited for,
-/// nor one that falls silent meanwhile. One that says its schema is newer
+/// nor one that falls silent meanwhile, given up on as a listing is. One that says its schema is newer
 /// ends the start; one that says so later is not begun.
 pub fn one_answers(
     what: &str,
@@ -49,7 +52,7 @@ pub fn one_answers(
         let (mut silent, mut unseeded) = (None, None);
         for d in 0..databases {
             let said = |failed: String| Some(format!("database {d}: {failed}"));
-            match stands(d) {
+            match until(Deadline::after(LISTS_WITHIN), || stands(d)) {
                 Stands::Seeded => seeded = true,
                 Stands::Unseeded(failed) => unseeded = unseeded.or(said(failed)),
                 Stands::Silent(failed) => silent = silent.or(said(failed)),
@@ -102,3 +105,6 @@ pub async fn followed(
     .await;
     made.expect("asked until it was made")
 }
+
+#[cfg(test)]
+mod tests;

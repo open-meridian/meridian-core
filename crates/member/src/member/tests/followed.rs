@@ -6,6 +6,8 @@ use meridian_changes::not_begun::{heads_answering, Answered, NotBegun};
 
 use meridian_changes::CONTROL;
 
+use std::collections::BTreeSet;
+
 use super::*;
 
 type Then = Box<dyn FnOnce() + Send>;
@@ -83,7 +85,9 @@ impl Databases {
             held.retain(|item, _| *item == its || (database == 0 && item == CONTROL));
             Ok(held)
         });
-        if let Some(then) = self.then.lock().unwrap().take() {
+        // Let go of first: a reconcile reads meanwhile.
+        let then = self.then.lock().unwrap().take();
+        if let Some(then) = then {
             then();
         }
         match self.names_control {
@@ -199,6 +203,42 @@ async fn a_page_let_go_while_the_look_begins_its_partition_is_read_from_the_writ
     until("ready", || ready() && said().lag_ms() == 0).await;
 }
 
+/// P1's database fails over once the look read its head, 100, and comes back
+/// at 85: the epoch's rise is handled before P1 is begun, so the begin itself
+/// has it read back. Left at 100, its reads would claim pages the record lost,
+/// and pass over those it commits in their place.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_partition_begun_from_a_head_its_database_lost_is_held_from_the_records() {
+    let record = Record::of(&[("P0", 2), ("P1", 100)]);
+    let databases = Databases::of(&record, true);
+    let (_bus, followed, _) = started("member-test-begun-lost", &databases).await;
+    // Past the reconcile of the writer's first answer.
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+
+    databases.silent.store(false, Ordering::SeqCst);
+    let (heard, lost) = (Arc::clone(&followed), Arc::clone(&record));
+    *databases.then.lock().unwrap() = Some(Box::new(move || {
+        lost.head("P1", 85);
+        lost.head("P0", 3);
+        lost.shape.lock().unwrap().control_epoch += 1;
+        // The rise handled: what P0 lacks is read by the reconcile after it.
+        let by = Instant::now() + Duration::from_secs(5);
+        while heard.heads().get("P0") != Some(&3) {
+            assert!(Instant::now() < by, "the rise was not handled");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }));
+    let looking = Arc::clone(&followed);
+    tokio::task::spawn_blocking(move || looking.begin())
+        .await
+        .unwrap()
+        .unwrap();
+
+    until("P1 read back", || followed.heads().get("P1") == Some(&85)).await;
+    until("ready", || ready() && said().lag_ms() == 0).await;
+    assert_eq!(followed.heads().get("P1"), Some(&85));
+}
+
 /// What it holds of a partition begun may be behind while its database does
 /// not answer: unready, as before, and the rest reconciled meanwhile.
 #[tokio::test(flavor = "multi_thread")]
@@ -248,7 +288,10 @@ async fn a_partition_placed_in_a_silent_database_since_is_left_to_begin_too() {
     assert!(left.is_empty());
     placed.store(true, Ordering::SeqCst);
     let (mut at, mut gaps) = (following.followed.heads(), HashMap::new());
-    let (heads, whole) = following.heads("book", &mut at, &mut gaps).await.unwrap();
+    let (heads, whole) = following
+        .heads("book", &mut at, &mut gaps, &mut BTreeSet::new())
+        .await
+        .unwrap();
     assert!(whole && heads == [("P0".to_string(), 2)].into());
     assert!(left.refuses("P1").is_some());
 }
@@ -295,7 +338,10 @@ async fn control_begun_at_the_start_is_not_left_by_a_reconcile_its_database_is_s
     };
     let (mut at, mut gaps) = (following.followed.heads(), HashMap::new());
     databases.silent.store(true, Ordering::SeqCst);
-    let (_, whole) = following.heads("lake", &mut at, &mut gaps).await.unwrap();
+    let (_, whole) = following
+        .heads("lake", &mut at, &mut gaps, &mut BTreeSet::new())
+        .await
+        .unwrap();
     assert!(!whole, "what is begun there may be behind");
 
     databases.migrated.store(1, Ordering::SeqCst);
@@ -304,7 +350,10 @@ async fn control_begun_at_the_start_is_not_left_by_a_reconcile_its_database_is_s
     assert_eq!(left.refuses(CONTROL), None);
     let every = ["P0", "P1", CONTROL].map(str::to_string);
     Position::heads(&*following.followed, &every).unwrap();
-    let (_, whole) = following.heads("lake", &mut at, &mut gaps).await.unwrap();
+    let (_, whole) = following
+        .heads("lake", &mut at, &mut gaps, &mut BTreeSet::new())
+        .await
+        .unwrap();
     assert!(whole);
 }
 
@@ -335,14 +384,20 @@ async fn a_reconcile_takes_no_position_a_start_would_not() {
     };
     placed.store(true, Ordering::SeqCst);
     let (mut at, mut gaps) = (following.followed.heads(), HashMap::new());
-    let (heads, whole) = following.heads("book", &mut at, &mut gaps).await.unwrap();
+    let (heads, whole) = following
+        .heads("book", &mut at, &mut gaps, &mut BTreeSet::new())
+        .await
+        .unwrap();
     assert!(
         whole && heads == [("P0".to_string(), 2)].into(),
         "{heads:?}"
     );
     assert!(left.is_empty());
     seeded.store(true, Ordering::SeqCst);
-    let (heads, _) = following.heads("book", &mut at, &mut gaps).await.unwrap();
+    let (heads, _) = following
+        .heads("book", &mut at, &mut gaps, &mut BTreeSet::new())
+        .await
+        .unwrap();
     assert_eq!(heads.get("P1"), Some(&7));
 }
 

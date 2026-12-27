@@ -309,3 +309,37 @@ fn a_read_of_the_past_whose_replica_falls_silent_under_its_heads_is_the_primarys
     let named = |line: &&String| line.contains("replica") && line.contains("the lake's database 1");
     assert!(heard.iter().any(|line| named(&line)), "{heard:?}");
 }
+
+/// A reader's look at every database, the second falling silent under a
+/// statement of it, its session given: that one is silent as a listing is
+/// given up on, and the first is begun from.
+#[test]
+fn a_look_at_every_database_ends_in_time_where_one_falls_silent_under_its_statement() {
+    let lake = Lake::new();
+    let near = lake.standing_in(0, "look-near").0;
+    let far = lake.standing_in(1, "look-far").0;
+    for url in &lake.urls {
+        let writer = PostgresStore::connect(url, 1).unwrap();
+        writer.stamp_generation(3).unwrap();
+    }
+    let silence = Silence::before(&lake.urls[1]);
+    let reached = [lake.urls[0].to_string(), silence.through(&lake.urls[1])];
+    let stores = [0, 1].map(|d: usize| {
+        let store = PostgresStore::connect_without_waiting(&reached[d], 2).unwrap();
+        Arc::new(store.with_databases(2).in_database(d as u32))
+    });
+    std::mem::forget(stores.clone());
+    let named: BTreeMap<String, Option<u32>> =
+        [(near.clone(), Some(0)), (far.clone(), Some(1))].into();
+    let mut admin = postgres::Client::connect(&lake.urls[1], postgres::NoTls).unwrap();
+    let lock = "BEGIN; LOCK TABLE lake_change_head IN ACCESS EXCLUSIVE MODE";
+    admin.batch_execute(lock).unwrap();
+    let (said, answer) = std::sync::mpsc::channel();
+    std::thread::spawn(move || said.send(PostgresStore::heads_to_begin(&stores, &named)));
+    waiting(&mut admin, 1);
+    silence.falls();
+    let ended = answer.recv_timeout(LISTS_WITHIN + REFUSED_WITHIN);
+    let answered = ended.expect("the look held by a silent database").unwrap();
+    assert!(answered.heads.contains_key(&near), "{answered:?}");
+    assert_eq!(answered.silent[&far].database, 1);
+}

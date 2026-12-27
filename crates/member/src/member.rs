@@ -2422,7 +2422,7 @@ async fn follow(
                     if following.followed.let_go(&partition, page.head, held) {
                         continue;
                     }
-                    following.take_begun(&mut at, &mut gaps);
+                    following.take_begun(&mut at, &mut gaps, &mut unchecked);
                 }
                 // A higher epoch than the change last applied: read back
                 // whether the record still holds what this member applied,
@@ -2526,7 +2526,7 @@ async fn follow(
             _ = ask.tick() => {
                 let ticked = Instant::now();
                 if let Some(following) = &following {
-                    following.take_begun(&mut at, &mut gaps);
+                    following.take_begun(&mut at, &mut gaps, &mut unchecked);
                 }
                 match ask_writer(&bus, domain).await {
                     Ok(epoch) => {
@@ -3059,7 +3059,7 @@ async fn reconcile(
         unchecked,
         unchecked_since,
     } = behind;
-    let Some((heads, whole)) = following.heads(domain, at, gaps).await else {
+    let Some((heads, whole)) = following.heads(domain, at, gaps, unchecked).await else {
         return false;
     };
     for (partition, head) in heads {

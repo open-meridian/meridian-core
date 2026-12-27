@@ -199,7 +199,8 @@ impl Following {
     /// What was begun since last asked, held in `at` from the head read:
     /// what is held of it dropped, as one first heard is, since the pages
     /// let go were never applied; and one past that head is a gap, read
-    /// from the writer as any is.
+    /// from the writer as any is. Each is `unchecked`: a failover handled
+    /// since that head was read may have lost it.
     /// A page of `control` lost on the tail meanwhile needs nothing more: a
     /// silent database commits none, and all that is held is dropped here as
     /// `control` is begun.
@@ -207,6 +208,7 @@ impl Following {
         &self,
         at: &mut HashMap<String, u64>,
         gaps: &mut HashMap<String, Gap>,
+        unchecked: &mut BTreeSet<String>,
     ) {
         let Some(beginning) = &self.followed.beginning else {
             return;
@@ -217,6 +219,7 @@ impl Following {
             if let Some(heard) = heard.filter(|heard| *heard > head) {
                 Gap::found(gaps, &item, Some(head), heard);
             }
+            unchecked.insert(item.clone());
             at.insert(item, head);
         }
     }
@@ -229,6 +232,7 @@ impl Following {
         domain: &'static str,
         at: &mut HashMap<String, u64>,
         gaps: &mut HashMap<String, Gap>,
+        unchecked: &mut BTreeSet<String>,
     ) -> Option<(HashMap<String, u64>, bool)> {
         // Read off the runtime's own threads: a store's record is read
         // blocking (the book's and the lake's Postgres clients refuse to be
@@ -255,7 +259,7 @@ impl Following {
         };
         // One begun since it was named is still passed over, its position
         // the look's.
-        self.take_begun(at, gaps);
+        self.take_begun(at, gaps, unchecked);
         heads.retain(|partition, _| !waiting.contains(partition));
         let mut whole = true;
         for (partition, silent) in &silent {
