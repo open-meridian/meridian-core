@@ -155,6 +155,7 @@ elif any(m.get("pending_restart") and m.get("role") not in ("leader", "standby_l
 else:
     print(restart)
 '
+        # INTERIM(v32): lowering the database's max_connections (fewer writer groups, members or plugins) or max_locks_per_transaction where it runs standbys (ha) is not applied: one standby restarts every 10 s, each time onto the higher value its primary still runs on, and the leader waits for it, so an upgrade that lowers the connections has its migration wait 300 s and fail saying the database allows more than the release gives it; writes go on, the other standby acknowledging them; instead, upgrade to no standbys (tolerant) with the lower setting and then back to ha; until the leader restarts first for a lowered setting
         # Where Patroni does not say so itself -- only Postgres does, or
         # the server runs on another value -- once for as long as this
         # member runs: a setting it can never take (one lowered below its
