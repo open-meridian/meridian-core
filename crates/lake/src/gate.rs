@@ -80,6 +80,8 @@ const LEFT_A_CONNECTION: u64 = 64;
 /// How a server's setting is raised, for whoever is told that it is too low.
 pub(crate) const RAISED_BY: &str = "database.brought.maxLocksPerTransaction where the chart \
      brings the database, or the ha profile, which gives it 512";
+/// The least the chart gives its own database (`databaseMaxLocks`).
+const THE_CHARTS_LEAST: u64 = 256;
 /// The server's own processes that may hold locks, beside its connections.
 const SERVERS_OWN: u64 = 22;
 /// The months of 60 years of history in a range that was split, with its
@@ -91,6 +93,19 @@ const LOOKS_EVERY: Duration = Duration::from_millis(100);
 /// What a server's lock table lets every member's wide statements take.
 fn budget_of(setting: u64, connections: u64) -> u64 {
     setting.saturating_sub(LEFT_A_CONNECTION) * (connections + SERVERS_OWN) / 2
+}
+
+/// How a server whose budget is `budget` is said as it is first read: not at
+/// all where one read of a deep history fits; else a warning, but only stated
+/// where its setting is one the chart gives, which asks nothing of anyone.
+fn said_at(setting: u64, budget: u64) -> Option<tracing::Level> {
+    if budget >= DEEP_MONTHS * A_MONTH_READ {
+        return None;
+    }
+    if setting >= THE_CHARTS_LEAST {
+        return Some(tracing::Level::INFO);
+    }
+    Some(tracing::Level::WARN)
 }
 
 /// What a transaction asks for: a write goes ahead of the reads waiting, but
@@ -375,8 +390,21 @@ impl Gate {
             was
         };
         let budget = budget_of(setting, connections);
-        if was != Some((setting, connections)) && budget < DEEP_MONTHS * A_MONTH_READ {
-            tracing::warn!(
+        if was == Some((setting, connections)) {
+            return;
+        }
+        match said_at(setting, budget) {
+            Some(tracing::Level::INFO) => tracing::info!(
+                max_locks_per_transaction = setting,
+                max_connections = connections,
+                budget,
+                a_deep_read = DEEP_MONTHS * A_MONTH_READ,
+                "the database's lock table holds {budget} locks for wide reads and writes \
+                 beside its other sessions; one read of 60 years of history in a range that \
+                 was split takes more. A higher max_locks_per_transaction holds more \
+                 ({RAISED_BY})"
+            ),
+            Some(_) => tracing::warn!(
                 max_locks_per_transaction = setting,
                 max_connections = connections,
                 budget,
@@ -386,7 +414,8 @@ impl Gate {
                  refused as overloaded, and other sessions' statements with it. Raise \
                  max_locks_per_transaction to 512 \
                  ({RAISED_BY})"
-            );
+            ),
+            None => {}
         }
     }
 
@@ -814,6 +843,18 @@ mod tests {
         assert_eq!(budget_of(512, 303), 72_800, "under ha");
         assert_eq!(budget_of(64, 107), 0);
         assert_eq!(budget_of(10, 107), 0);
+    }
+
+    /// A default deployment is told, not warned: it is as the chart made it.
+    #[test]
+    fn a_lock_table_the_chart_sized_is_stated_and_a_smaller_one_warned_of() {
+        use tracing::Level;
+        let said = |setting, of| said_at(setting, budget_of(setting, of));
+        assert_eq!(said(256, 107), Some(Level::INFO));
+        assert_eq!(said(255, 107), Some(Level::WARN));
+        assert_eq!(said(64, 107), Some(Level::WARN));
+        assert_eq!(said(512, 107), None, "a deep read fits");
+        assert_eq!(said(512, 40), Some(Level::INFO), "of few connections");
     }
 
     #[test]
