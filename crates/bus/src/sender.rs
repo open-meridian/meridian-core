@@ -223,7 +223,7 @@ pub fn check(
     bound: bool,
 ) -> Result<Verified, Dropped> {
     if !crate::routing::takes_tail(topic) {
-        if !topic.starts_with(STANDING) {
+        if !crate::topic::matches(STANDING, topic) {
             return Ok(Verified::Unnamed);
         }
         // The credential that asked is the inbox's: `analytics`, or none
@@ -396,7 +396,7 @@ fn admit_in(
 /// The rows an analytics coordinator asks another for a standing job on,
 /// `standing.{member}` (M5 3.6, row 4): no sender segment, published by the
 /// analytics credential alone, so that is who asked, its inbox saying so.
-const STANDING: &str = "platform.analytics.internal.standing.";
+const STANDING: &str = "platform.analytics.internal.standing.*";
 const ANALYTICS: &str = "analytics";
 
 fn answered_to_its_own(sender: &str, reply: &str) -> bool {
@@ -541,7 +541,7 @@ pub fn count(why: Dropped, delivered: &str, topic: &str, now_ns: Option<i64>, bo
     // never anything else the request says.
     // A standing row's own last token is a member's name, no sender's: the
     // credential granted it is analytics'.
-    let named = if topic.starts_with(STANDING) {
+    let named = if crate::topic::matches(STANDING, topic) {
         ANALYTICS
     } else {
         delivered
