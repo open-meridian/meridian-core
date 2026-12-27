@@ -3939,7 +3939,7 @@ START_SAID = ("database.sh:", " INFO: ", " WARNING: ", " ERROR: ", " CRITICAL: "
 # hold one (Patroni's own on a clone or a rewind, a traceback's) is withheld
 # whole, and counted.
 START_WITHHELD = ("password", "passwd", "secret", "token", "://", "conninfo", "dsn", "pgpass", "authorization",
-                  "user=", "environ")
+                  "user=", "environ", "bearer", "basic ")
 START_LINES = 160
 
 
