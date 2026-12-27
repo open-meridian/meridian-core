@@ -107,9 +107,12 @@ class WhatIsAsked(unittest.TestCase):
                 self.assertEqual(run.answered_by_this_release("launcher")[0], False)
 
     def test_the_standing_job_is_held_by_a_coordinator_of_this_release(self):
-        def judged(held, holders):
+        ours = "docker.io/library/meridian-analytics:local"
+
+        def judged(held, holders, now=ours):
             s = Checks()
-            with self.pods("theirs", run.IMAGE), mock.patch.object(run, "standing_held", lambda: held), \
+            with self.pods("ghcr.io/open-meridian/meridian-analytics:0.31.0", now), \
+                    mock.patch.object(run, "NODE_IMAGES", [run.IMAGE, ours]), mock.patch.object(run, "standing_held", lambda: held), \
                     mock.patch.object(run, "standing_holder", lambda job: holders.get(job, "")), \
                     mock.patch.object(run, "coordinators_said", lambda: "their lines"), \
                     mock.patch.object(run, "happens", lambda ready, seconds, every: ready()):
@@ -120,6 +123,16 @@ class WhatIsAsked(unittest.TestCase):
         self.assertEqual(judged(["b", "a"], holders), [False])
         self.assertEqual(judged(["b", "c"], holders), [False])
         self.assertEqual(judged([], holders), [False])
+        # A coordinator on the runtime's image is not of this release's own.
+        self.assertEqual(judged(["a", "b"], holders, now=run.IMAGE), [False])
+
+    def test_each_component_is_of_its_own_image(self):
+        named = ["registry:5000/meridian-runtime:local", "registry:5000/meridian-analytics:local"]
+        for component, own in (("analytics-coordinator", named[1]), ("analytics-worker", named[1]), ("launcher", named[0]),
+                               ("dashboard", named[0]), ("lake", named[0])):
+            self.assertEqual(answers.own_image(component, named[0], named), own, component)
+        # None named: the runtime's, as every component's, and analytics is then of no release this run knows.
+        self.assertEqual(answers.own_image("analytics-coordinator", named[0], []), named[0])
 
 
 class TheAskingThread(unittest.TestCase):

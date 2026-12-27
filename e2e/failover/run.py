@@ -8005,12 +8005,12 @@ class DashboardAsked(Dashboard):
 
 
 def of_this_release(component):
-    """The component's running pods, those on this checkout's image and the
-    others, by name."""
+    """The component's running pods, those on its own image of this
+    checkout (`upgrade_answers.own_image`) and the others, by name."""
     ours, theirs = [], []
     for pod in pods(component):
         images = {c["image"] for c in pod["spec"]["containers"]}
-        (ours if IMAGE in images else theirs).append(pod["metadata"]["name"])
+        (ours if upgrade_answers.own_image(component, IMAGE, NODE_IMAGES) in images else theirs).append(pod["metadata"]["name"])
     return ours, theirs
 
 

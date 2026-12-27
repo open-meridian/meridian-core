@@ -54,6 +54,14 @@ class Asking:
         return self.kept
 
 
+def own_image(component, runtime, named):
+    """The image this checkout's `component` runs: analytics' own among those
+    the run was handed (`named`, NODE_IMAGES), and `runtime`, which every
+    other component runs, or where none is named."""
+    own = [image for image in named if image.rsplit("/", 1)[-1].split(":")[0].split("@")[0] == "meridian-analytics"]
+    return own[0] if own and component.startswith("analytics") else runtime
+
+
 def broker_began(roll):
     """When the watch first saw a server of the broker roll; None where it
     saw none."""
