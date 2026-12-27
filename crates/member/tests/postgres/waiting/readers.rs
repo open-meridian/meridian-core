@@ -337,7 +337,7 @@ async fn attributes(bus: &Bus, account: &str) -> Result<usize, String> {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_book_reader_started_beside_a_silent_database_serves_the_rest_and_begins_it_later() {
     let [(near, first), (far, second)] = [0, 1].map(account_of);
-    let (book, broker, writers) = tokio::task::block_in_place(|| {
+    let (book, broker) = tokio::task::block_in_place(|| {
         let book = Unstamped::two_databases("bor");
         // The last of its databases' migrates passes the store's seed.
         let last = (meridian_member::record::SEED_CHECK_VAR, "true");
@@ -350,17 +350,7 @@ async fn a_book_reader_started_beside_a_silent_database_serves_the_rest_and_begi
                            WHERE store = 'bor' AND item = $1";
             assert_eq!(record.execute(placed, &[partition, &d]).unwrap(), 1);
         }
-        let broker = super::broker::started();
-        let writers = [0, 1].map(|group| {
-            let environment = [
-                (PARTITIONS.0, PARTITIONS.1.into()),
-                ("MERIDIAN_BROKER_URL", broker.clone()),
-            ];
-            let mut writer = book.started_with(group, &environment);
-            writer.until_said("the book is serving", Duration::from_secs(60));
-            writer
-        });
-        (book, broker, writers)
+        (book, super::broker::started())
     });
     let backend = Arc::new(NatsBackend::connect(&broker).await.unwrap());
     let clock = Arc::new(meridian_clock::SystemClock);
@@ -378,11 +368,23 @@ async fn a_book_reader_started_beside_a_silent_database_serves_the_rest_and_begi
     bus.serve("platform.config.query.list-accounts", move |_| {
         Ok(("meridian.v1.Accounts".to_string(), held.encode_to_vec()))
     });
-    attribute_set(&bus, &near).await;
-    attribute_set(&bus, &far).await;
+    // Each by its owner running alone: this broker gives a request to every
+    // writer, and the other's refusal could be the first answer heard.
+    for (group, account) in [(0, &near), (1, &far)] {
+        let writer = tokio::task::block_in_place(|| {
+            let environment = [
+                (PARTITIONS.0, PARTITIONS.1.into()),
+                ("MERIDIAN_BROKER_URL", broker.clone()),
+            ];
+            let mut writer = book.started_with(group, &environment);
+            writer.until_said("the book is serving", Duration::from_secs(60));
+            writer
+        });
+        attribute_set(&bus, account).await;
+        tokio::task::block_in_place(|| writer.stopped());
+    }
     // Every answer from here on is the reader's.
     let (silence, mut reader) = tokio::task::block_in_place(|| {
-        writers.into_iter().for_each(Running::stopped);
         let silence = Silence::before(&book.urls[1]);
         silence.falls();
         let through = silence.through(&book.urls[1]);
