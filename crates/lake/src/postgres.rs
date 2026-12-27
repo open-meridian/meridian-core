@@ -6957,7 +6957,24 @@ impl PostgresStore {
         if !std::ptr::eq(home.as_ref(), self) {
             let count = self.groups.count();
             let dataset = crate::range::dataset_of(partition);
-            // INTERIM(v32): a home that does not answer is read as holding no such range, so with several databases and no ownership record wired a write here could begin a second history of a range the home holds further on; a deployment's stores are always given the record, whose answer refuses it; ended by B2, where the record alone says where a range is
+            // A home that does not answer is read as holding no such range.
+            // With an ownership record wired nothing is written here unasked
+            // of it: a dataset not begun here is placed by the record
+            // (`placed_first`) and a head below the token is admitted by it
+            // (`admitted_below`), each refused, to be asked again, where the
+            // record does not answer; a head at the token was raised by a take
+            // or a look that asked the record of every open range the take did
+            // not answer (`placed_away`), and one a failover brought back is
+            // on a timeline the token is not good on (`good_here`) until a
+            // look has asked again. With none, no shipped start serves several
+            // databases (`databases::refuse_unserved`).
+            // But a range the record holds no row of is raised unasked, and
+            // this store alone would write it: a head never written that the
+            // seed passes by away from its group's home (`seed_heads`), and a
+            // dataset a release that places none began since the seed. The
+            // router refuses either while a database is silent (`Spread::of`).
+            // A split's child whose split is owed has no row either, and is
+            // where its parent's row says.
             return Ok(home.range_tip(partition).ok().flatten().is_some_and(|tip| {
                 !tip.closed
                     && tip
