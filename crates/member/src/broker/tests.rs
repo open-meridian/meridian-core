@@ -193,9 +193,9 @@ fn a_tail_pattern_becomes_the_brokers_own() {
 
 /// M5 3.2 and 4.1 (Q2, conditions 1 and 2): every request grant is
 /// exact-length, six tokens with `*` and never `>`, published under its
-/// holder's own sender alone -- a plugin's instance, a component's name, and
-/// for the runtime's shared credential each of its four components' -- and
-/// heard from any sender. No request row is granted on its bare topic.
+/// holder's own sender alone -- a plugin's instance, a component's name --
+/// and heard from any sender. No request row is granted on its bare topic,
+/// but to the login 32.0's stores share (`kept_runtime`).
 #[test]
 fn every_request_grant_is_six_tokens_under_its_own_sender_alone() {
     let users = users(
@@ -210,12 +210,10 @@ fn every_request_grant_is_six_tokens_under_its_own_sender_alone() {
     .expect("generates");
     let topic_of = |grant: &str| grant.split('.').take(4).collect::<Vec<_>>().join(".");
     let (mut sent, mut heard_from) = (0, 0);
-    for user in &users {
-        let senders: Vec<&str> = if user.user == tables::RUNTIME_CREDENTIAL {
-            RUNTIME_COMPONENTS.to_vec()
-        } else {
-            vec![user.user.as_str()]
-        };
+    for user in users
+        .iter()
+        .filter(|user| user.user != tables::RUNTIME_CREDENTIAL)
+    {
         for grant in &user.publish {
             assert!(
                 !meridian_bus::routing::takes_tail(grant),
@@ -226,11 +224,10 @@ fn every_request_grant_is_six_tokens_under_its_own_sender_alone() {
             if !meridian_bus::routing::takes_tail(&topic) || !grant.starts_with("platform.") {
                 continue;
             }
-            assert!(
-                senders
-                    .iter()
-                    .any(|sender| *grant == asked_as(&topic, sender)),
-                "{} may send {topic} as another: {grant}",
+            assert_eq!(
+                *grant,
+                asked_as(&topic, &user.user),
+                "{} may send {topic} as another",
                 user.user
             );
             sent += 1;
@@ -271,7 +268,7 @@ fn first_run_holds_its_own_credential() {
 
 /// Contract v20 (the product owner, 2026-10-11): the instrument store asks
 /// for the plugin catalogue with its own credential, from its own column, and
-/// the runtime's shared credential carries none of the instrument store's.
+/// the login 32.0's stores share carries none of the instrument store's.
 #[test]
 fn the_instrument_store_reads_the_plugin_catalogue_with_its_own_credential() {
     let users = users(&contract(), &[]).expect("generates");
@@ -300,9 +297,8 @@ fn the_instrument_store_reads_the_plugin_catalogue_with_its_own_credential() {
         !runtime
             .publish
             .iter()
-            .any(|s| sends(s, "platform.config.query.read-plugin-catalogue")
-                || sends(s, "platform.reference.event.instrument-applied")),
-        "the runtime's shared credential carries the instrument store's topics: {:?}",
+            .any(|s| sends(s, "platform.reference.event.instrument-applied")),
+        "the login 32.0's stores share carries the instrument store's topics: {:?}",
         runtime.publish
     );
     assert_eq!(
@@ -383,15 +379,11 @@ fn each_credential_holds_its_own_inboxes_and_no_one_holds_every_inbox() {
 }
 
 /// The second review of v31a-core-2, finding 2 (option A, approved by
-/// consensus 2026-11-20): the runtime's credential publishes on every other
-/// credential's inboxes -- each plugin instance's, the components' with
-/// credentials of their own, the chart's component instances' -- so the
-/// broker keeps no reply entry on its connections for an answer it never
-/// sends, and the lake answers a write-ahead write on its sender's. It
-/// subscribes on its own alone, no grant holds `_INBOX.>`, and no other
-/// credential publishes or subscribes on any inbox but its own.
+/// consensus 2026-11-20): each credential hears its own inboxes alone, the
+/// login 32.0's stores share among them, and no grant holds `_INBOX.>`.
+/// Whose that login publishes on is `kept_runtime`'s.
 #[test]
-fn the_runtime_publishes_on_every_credentials_inboxes_and_hears_its_own_alone() {
+fn every_credential_hears_its_own_inboxes_alone() {
     let users = users(
         Contract::embedded(),
         &[
@@ -402,39 +394,6 @@ fn the_runtime_publishes_on_every_credentials_inboxes_and_hears_its_own_alone() 
         ],
     )
     .expect("generates");
-    let runtime = user(&users, "runtime");
-    let mut inboxes: Vec<&str> = runtime
-        .publish
-        .iter()
-        .map(String::as_str)
-        .filter(|g| g.starts_with("_INBOX"))
-        .collect();
-    inboxes.sort_unstable();
-    let mut every: Vec<String> = users
-        .iter()
-        .filter(|user| user.user != "broker")
-        .map(|user| format!("_INBOX.{}.>", user.user))
-        .collect();
-    every.sort_unstable();
-    assert_eq!(inboxes, every);
-    for named in [
-        "_INBOX.truefx.>",
-        "_INBOX.custody-test-1.>",
-        "_INBOX.reference-1.>",
-        "_INBOX.dashboard-1.>",
-        "_INBOX.first-run.>",
-        "_INBOX.instrument.>",
-        "_INBOX.analytics.>",
-    ] {
-        assert!(inboxes.contains(&named), "{named}");
-    }
-    let heard: Vec<&str> = runtime
-        .subscribe
-        .iter()
-        .map(String::as_str)
-        .filter(|g| g.starts_with("_INBOX"))
-        .collect();
-    assert_eq!(heard, vec!["_INBOX.runtime.>"]);
     for user in &users {
         assert!(
             !user
@@ -445,7 +404,7 @@ fn the_runtime_publishes_on_every_credentials_inboxes_and_hears_its_own_alone() 
             "{} holds every inbox",
             user.user
         );
-        if ["runtime", "broker"].contains(&user.user.as_str()) {
+        if user.user == "broker" {
             continue;
         }
         // Heard on its own alone; what else each publishes on is
@@ -508,8 +467,8 @@ fn published_inboxes(user: &User) -> Vec<&str> {
 /// credential publishes into another's inboxes exactly where that one may
 /// send it a request, by the request rows' publisher and subscriber columns
 /// -- every plugin for a row its sidecar sends, a plugin of the role for a
-/// role's, the runtime for its components' -- and an event row, which
-/// nobody answers, gives nothing. The runtime answers every credential. A
+/// role's, the login 32.0's stores share for theirs -- and an event row, which
+/// nobody answers, gives nothing. That login answers the stores alone here. A
 /// plugin answers none, even one serving a request.
 #[test]
 fn each_responder_holds_exactly_its_askers_inboxes() {
@@ -574,14 +533,11 @@ fn each_responder_holds_exactly_its_askers_inboxes() {
             "a plugin answers nobody on their inboxes"
         );
     }
-    let mut every: Vec<String> = users
-        .iter()
-        .filter(|user| user.user != "runtime")
-        .map(|user| format!("_INBOX.{}.>", user.user))
-        .collect();
-    every.push("_INBOX.runtime.>".to_string());
-    every.sort_unstable();
-    assert_eq!(held("runtime"), every);
+    assert_eq!(
+        held("runtime"),
+        vec!["_INBOX.conductor.>", "_INBOX.runtime.>", "_INBOX.street.>"],
+        "the stores this contract gives an inbox; no plugin here writes data"
+    );
 }
 
 /// The same rule on the contract compiled in, where a component topic is
@@ -1082,8 +1038,8 @@ fn a_data_plugin_writes_ahead_on_its_own_subjects_and_the_lake_reads_the_stream(
     // The lake's writer: exactly the calls `meridian_lake::write_ahead`
     // makes (review of #132, item 2), its reader's consumer named by the
     // server.
-    let runtime = user(&users, "runtime");
-    let jetstream: Vec<&str> = runtime
+    let lake = user(&users, "lake");
+    let jetstream: Vec<&str> = lake
         .publish
         .iter()
         .map(String::as_str)
@@ -1112,16 +1068,14 @@ fn a_data_plugin_writes_ahead_on_its_own_subjects_and_the_lake_reads_the_stream(
         "$JS.API.CONSUMER.PAUSE.LAKE_WRITE_AHEAD.x",
     ] {
         assert!(
-            !runtime.publish.iter().any(|grant| grants(grant, never)),
-            "the runtime may call {never}"
+            !lake.publish.iter().any(|grant| grants(grant, never)),
+            "the lake may call {never}"
         );
     }
 }
 
 /// Step 3a: each store's change log is a component topic, held by the
-/// store's own credential -- the runtime's for the lake, the book, the street
-/// store and the conductor, the instrument store's own for its -- and the
-/// lake's and the book's by the analytics component too; never by a plugin
+/// store's own credential, and the lake's and the book's by the analytics component too; never by a plugin
 /// or the dashboard.
 #[test]
 fn each_stores_change_log_is_held_by_its_members_and_no_plugin() {
@@ -1188,8 +1142,11 @@ fn each_stores_change_log_is_held_by_its_members_and_no_plugin() {
     }
     assert!(holds_none(analytics, "platform.street.internal.changes.*"));
     // A read handed to the lake's writer (contract v30, stage B), which
-    // bundle 32.1 took away: nobody's.
-    for user in &users {
+    // bundle 32.1 took away: nobody's but an old store's (`kept_runtime`).
+    for user in users
+        .iter()
+        .filter(|user| user.user != tables::RUNTIME_CREDENTIAL)
+    {
         assert!(holds_none(user, "platform.lake.internal.read-from-writer"));
     }
     // A write handed to its owning writer group (step 3d): each store's

@@ -216,11 +216,10 @@ fn a_launched_plugin_is_admitted_by_a_hash_and_its_roles_topics() {
 }
 
 /// A plugin launched after install is answered on its inboxes as a chart's
-/// is (the second review of v31a-core-2, finding 2): the runtime's
-/// credential publishes on them, whatever its roles -- a data plugin's
-/// write-ahead answers among them -- and hears none of them.
+/// is: the login 32.0's stores share publishes on a data plugin's, whose
+/// writes an old lake takes from the stream, on no other's, and hears none.
 #[test]
-fn the_runtime_answers_a_launched_plugin_on_its_inboxes() {
+fn the_kept_login_answers_a_launched_data_plugin_alone_on_its_inboxes() {
     let contract = meridian_grants::Contract::embedded();
     let launched = [
         Launched {
@@ -255,8 +254,11 @@ fn the_runtime_answers_a_launched_plugin_on_its_inboxes() {
             .to_string()
     };
     let (publish, subscribe) = (list("publish"), list("subscribe"));
-    for theirs in ["\"_INBOX.kraken-2.>\"", "\"_INBOX.snaptrade-2.>\""] {
-        assert!(publish.contains(theirs), "{publish}");
+    for (theirs, answered) in [
+        ("\"_INBOX.kraken-2.>\"", true),
+        ("\"_INBOX.snaptrade-2.>\"", false),
+    ] {
+        assert_eq!(publish.contains(theirs), answered, "{theirs}: {publish}");
         assert!(!subscribe.contains(theirs), "{subscribe}");
     }
     assert!(!written.contains("\"_INBOX.>\""), "{written}");
@@ -339,7 +341,7 @@ fn a_launched_plugin_is_answered_on_its_inboxes_by_the_core_credentials_it_may_a
             .unwrap_or_else(|| panic!("{user} is admitted"))
             .to_string()
     };
-    for answering in ["dashboard-1", "instrument", "conductor", "lake", "runtime"] {
+    for answering in ["dashboard-1", "instrument", "conductor", "lake"] {
         assert!(
             publish(answering).contains("\"_INBOX.snaptrade-2.>\""),
             "{answering}: {}",

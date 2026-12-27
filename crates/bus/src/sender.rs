@@ -68,14 +68,13 @@ pub use streamed::Streamed;
 /// The deployment's own components, as the contract names them.
 pub use crate::bus_tables::COMPONENTS;
 
-/// The runtime's credential: no component's name, and one of the
+/// The login 32.0's stores share: no component's name, and one of the
 /// deployment's own.
-// INTERIM(v32): the runtime's credential, shared by four components, is classed a component by a name of its own beside the contract's, until B3 part 3 gives each its own credential (M5 3.2)
+// INTERIM(v33): the login `runtime`, which 32.0's stores share, is classed a component by a name of its own beside the contract's, until v33 drops that login
 const RUNTIME: &str = "runtime";
 
-/// The components sharing the runtime's credential, whose client makes its
-/// inboxes under `_INBOX.runtime.` (`meridian_grants::broker_tables::
-/// RUNTIME_COMPONENTS`).
+/// The four stores, which at 32.0 share one login, whose client makes its
+/// inboxes under `_INBOX.runtime.`.
 pub const RUNTIME_COMPONENTS: [&str; 4] = ["bor", "conductor", "lake", "street"];
 
 /// What a request's sender is (step 4).
@@ -403,7 +402,7 @@ fn answered_to_its_own(sender: &str, reply: &str) -> bool {
     if crate::inbox::owner(reply) == Some(sender) {
         return true;
     }
-    // INTERIM(v32): the four components sharing the runtime's credential ask on its inboxes, `_INBOX.runtime.`, so a reply subject under that prefix is accepted for any of their four sender segments, and the check does not tell them apart, until B3 part 3 gives each its own credential (M5 3.2)
+    // INTERIM(v33): 32.0's four stores ask on the inboxes of the login they share, `_INBOX.runtime.`, so a reply subject under that prefix is accepted for any of their four sender segments, and the check does not tell them apart, until v33 drops that login
     RUNTIME_COMPONENTS.contains(&sender) && crate::inbox::owner(reply) == Some("runtime")
 }
 
@@ -896,8 +895,8 @@ mod tests {
         .is_ok());
     }
 
-    /// Step 3 under the runtime's shared credential, until part 3: its four
-    /// components ask on its inboxes, and no other sender may.
+    /// Step 3 under the login 32.0's stores share: the four ask on its
+    /// inboxes, and no other sender may.
     #[test]
     fn the_runtimes_components_are_answered_on_its_inboxes() {
         for component in RUNTIME_COMPONENTS {

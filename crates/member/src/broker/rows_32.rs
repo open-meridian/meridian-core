@@ -39,13 +39,10 @@ fn the_broker_holds_a_credential_of_its_own_that_publishes_its_report_alone() {
             other.user
         );
     }
-    // Its alone: every other credential of its own has one, with the
-    // runtime's publish into it.
-    let runtime = user(&users, tables::RUNTIME_CREDENTIAL);
+    // Its alone: every other credential of its own has one.
     for name in tables::OWN_CREDENTIAL.iter().filter(|n| **n != "broker") {
         let own = own_inbox(name);
         assert!(user(&users, name).subscribe.contains(&own), "{name}");
-        assert!(runtime.publish.contains(&own), "{name}");
     }
 }
 

@@ -9,7 +9,8 @@ A name another thing also has is matched by its call or its path: the group
 commits' and the sidecar's own `hand_on` are not the bus's. `crates/sim` ships
 nothing and models designs not taken, so it is not read. Neither is the grants
 table, generated from the contract: a retired topic's row leaves it with the
-contract's."""
+contract's. Nor is the list of what 32.0's shared login held, kept until v33:
+grants, which pass nothing on."""
 
 from __future__ import annotations
 
@@ -20,7 +21,7 @@ from typing import NamedTuple
 from .common import MARKER, text_of
 from .rust import shipped_files
 
-NOT_READ = ("crates/sim/", "crates/grants/src/broker_tables.rs")
+NOT_READ = ("crates/sim/", "crates/grants/src/broker_tables.rs", "crates/member/src/broker/runtime_32_0.rs")
 BUS, LAKE = "crates/bus/src/", "crates/lake/src/"
 
 

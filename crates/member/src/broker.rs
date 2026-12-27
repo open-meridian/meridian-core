@@ -23,6 +23,8 @@ use meridian_bus::{inbox, sender::RUNTIME_COMPONENTS, write_ahead};
 use meridian_grants::broker_tables as tables;
 use meridian_grants::Contract;
 
+mod runtime_32_0;
+
 /// Where a reply lands: each user's own inboxes, `_INBOX.<user>.`, which its
 /// client makes its inboxes under (v31a, item 2; [`inbox`]). A caller hears
 /// its own answers and no other's. Who else may publish into them, to answer
@@ -47,7 +49,7 @@ fn has_inbox(contract: &Contract, component: &str) -> bool {
 /// What a credential is, for the inboxes it answers on.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Answering {
-    /// The runtime's credential, which answers every other.
+    /// The login 32.0's stores share, while a deployment rolls.
     Runtime,
     /// A component's own credential, or a component instance's.
     Core,
@@ -91,11 +93,10 @@ fn request_rows(contract: &Contract) -> impl Iterator<Item = (Vec<&str>, Vec<&st
 ///   never from the rendered grants: a component topic is granted publish
 ///   and subscribe alike, which would read every holder as answering every
 ///   other.
-/// - The runtime's credential answers every one of them already, so it gets
-///   every other credential's that has one: the lake's writer also answers a write it
-///   took from the write-ahead stream on the inbox the write named (W10.4),
-///   carried there by no request, and answers only an inbox of the instance
-///   whose subject the write came on (`meridian_lake::write_ahead`).
+/// - The login 32.0's stores share ([`runtime_32_0`]) gets the four stores'
+///   and each data plugin's: an old lake writer answers a write it took from
+///   the write-ahead stream on the inbox the write named (W10.4), carried
+///   there by no request.
 /// - A plugin credential gets none: no plugin publishes into another's
 ///   inboxes.
 ///
@@ -165,11 +166,18 @@ pub fn answer_grants(contract: &Contract, instances: &[Instance], users: &mut [U
         .iter()
         .map(|user| Some(own_inbox(&user.user)).filter(|own| user.subscribe.contains(own)))
         .collect();
+    // Whom an old store may owe an answer: the stores, and a plugin whose
+    // write it takes from the stream.
+    let kept: Vec<bool> = (0..users.len())
+        .map(|index| {
+            RUNTIME_COMPONENTS.contains(&users[index].user.as_str()) || named(index, &["data"])
+        })
+        .collect();
     for (index, user) in users.iter_mut().enumerate() {
         let theirs = (0..inboxes.len()).filter(|&other| {
             other != index
                 && match kind(index) {
-                    Some(Answering::Runtime) => true,
+                    Some(Answering::Runtime) => kept[other],
                     Some(Answering::Core) => askers[index].contains(&other),
                     Some(Answering::Plugin) | None => false,
                 }
@@ -193,9 +201,7 @@ const DATASET: &str = "{dataset}";
 const SCOPE: &str = "{scope}";
 
 /// A request row's grant in the six-token form (M5 4.1, 4.2): published
-/// under `sender` alone -- the credential's own name, or for the runtime's
-/// shared credential each of its components' (Q2, condition 1) -- to any
-/// owner; heard from any sender, to any owner. Exact-length with `*`, never
+/// under `sender` alone -- the credential's own name -- to any owner; heard from any sender, to any owner. Exact-length with `*`, never
 /// `>`. A row whose own last token addressed its writer group is granted
 /// without it, the owner segment carrying the group (4.3,
 /// [`meridian_bus::routing::request_row`]). Every other row as it is.
@@ -567,21 +573,20 @@ pub fn users(contract: &Contract, instances: &[Instance]) -> Result<Vec<User>, S
         });
     }
 
-    // INTERIM(v32): the runtime's shared credential may send a request under any of its four components' sender segments (lake, bor, conductor, street), so a store's sender check does not hold between those four, and it may name any client and scope on the analytics relay, until v32.8 splits the credential (M5 3.2)
     let runtime = tables::RUNTIME_CREDENTIAL;
-    let (mut publish, mut subscribe) = component_subjects(contract, &RUNTIME_COMPONENTS, None)?;
-    let (internal_published, internal_subscribed) = internal_subjects(&RUNTIME_COMPONENTS, None);
-    publish.extend(internal_published);
-    subscribe.extend(internal_subscribed);
-    publish.extend(jetstream_subjects(&RUNTIME_COMPONENTS));
-    publish.push(own_inbox(runtime));
-    subscribe.push(own_inbox(runtime));
+    let kept = |topics: &[&str]| -> Vec<String> {
+        topics
+            .iter()
+            .map(|topic| topic.to_string())
+            .chain([own_inbox(runtime)])
+            .collect()
+    };
     users.push(User {
         user: runtime.to_string(),
         password: Password::Env(variable(runtime)),
-        publish,
-        subscribe,
-        note: "The runtime's components, from the contract's own columns.".to_string(),
+        publish: kept(&runtime_32_0::PUBLISHED),
+        subscribe: kept(&runtime_32_0::SUBSCRIBED),
+        note: "The login the stores of 32.0 share, kept while a deployment rolls.".to_string(),
     });
 
     for instance in instances {
@@ -717,6 +722,10 @@ fn list(subjects: &[String]) -> String {
 #[cfg(test)]
 #[path = "broker/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "broker/kept_runtime_test.rs"]
+mod kept_runtime;
 
 #[cfg(test)]
 #[path = "broker/scopes.rs"]
