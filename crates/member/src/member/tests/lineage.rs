@@ -111,6 +111,15 @@ impl Reader {
         self.applied.resets.lock().unwrap().len()
     }
 
+    /// Each catch-up asked of the writer.
+    fn read(&self) -> Vec<(String, u64)> {
+        self.rows.record.shape.lock().unwrap().asked.clone()
+    }
+
+    fn changes(&self) -> Vec<u64> {
+        self.applied.changes.lock().unwrap().clone()
+    }
+
     async fn stands_at(&self, head: Head) {
         until(&format!("P0 at {head}"), || self.stands() == head).await;
     }
@@ -124,23 +133,84 @@ fn written(record: &Record, sequence: u64, epoch: u64) -> Change {
     }
 }
 
-/// CTO 1226v, break 1: a restore lost 91 to 100, and the new take minted the
-/// lost epoch again; the old pages were still in the reader's buffer.
+/// CTO 1226v, break 1: a restore lost 91 and 92, and the new take minted the
+/// lost epoch again and took 91; the old pages were still in the reader's
+/// buffer, the second following on from the restored 91.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_page_buffered_before_a_restore_is_never_followed_under_its_generation() {
     let record = Record::of(&[("P0", 90)]);
-    let old: Vec<Change> = (91..=100).map(|s| written(&record, s, 5)).collect();
-    let buffered = move |bus: &Bus| meridian_changes::publish(bus, "book", 90, &old);
+    let old = [written(&record, 91, 5), written(&record, 92, 5)];
+    let restored = record.clone();
+    let buffered = move |bus: &Bus| {
+        for (after, change) in (90..).zip(old) {
+            meridian_changes::publish(bus, "book", after, &[change]);
+        }
+        restored.lose("P0", 91, 5);
+        restored.head("P0", 91);
+    };
     let reader = Reader::of(&record, Some((2, 5)), at(1, 5, 90), buffered).await;
-    reader.stands_at(at(2, 5, 90)).await;
+    reader.stands_at(at(2, 5, 91)).await;
     tokio::time::sleep(Duration::from_millis(1_500)).await;
-    assert_eq!(reader.stands(), at(2, 5, 90));
+    assert_eq!(reader.stands(), at(2, 5, 91));
     assert_eq!(reader.resets(), 1);
+    assert!(reader.read().is_empty(), "no old page was handled");
 
     // What the restored record takes next is heard on the new subscription.
+    record.head("P0", 92);
+    meridian_changes::publish(&reader.bus, "book", 91, &[written(&record, 92, 5)]);
+    reader.stands_at(at(2, 5, 92)).await;
+}
+
+/// A writer frozen between its commit and its publish, through a restore
+/// that lost the commit and minted its epoch again: its page comes on the
+/// new subscription, under the token the reader says, and follows on from
+/// the row it was held from.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_the_record_lost_is_never_applied_as_the_first_since_a_reset() {
+    let record = Record::of(&[("P0", 90)]);
+    let lost = written(&record, 91, 5);
+    record.lose("P0", 91, 5);
+    let reader = Reader::of(&record, Some((2, 5)), at(1, 5, 90), |_| {}).await;
+    reader.stands_at(at(2, 5, 90)).await;
+    meridian_changes::publish(&reader.bus, "book", 90, &[lost]);
+    until("the lost page read from the writer", || {
+        assert_eq!(reader.stands(), at(2, 5, 90));
+        !reader.read().is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert_eq!(reader.stands(), at(2, 5, 90));
+    assert!(reader.changes().is_empty());
+    until("ready, the gap ended at the record's head", || {
+        said().lag_ms() == 0
+    })
+    .await;
+
     record.head("P0", 91);
     meridian_changes::publish(&reader.bus, "book", 90, &[written(&record, 91, 5)]);
     reader.stands_at(at(2, 5, 91)).await;
+    assert_eq!(reader.changes(), [91]);
+}
+
+/// A quiet partition's first page after a start costs one read of the
+/// writer, and those after it none; the rows are not asked for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_page_after_a_start_costs_one_read() {
+    let record = Record::of(&[("P0", 90)]);
+    record.lose("P0", 91, 6);
+    let reader = Reader::of(&record, Some((1, 6)), at(1, 6, 90), |_| {}).await;
+    let asked = reader.asked();
+    for sequence in 91..=93 {
+        record.head("P0", sequence);
+        let page = [written(&record, sequence, 6)];
+        meridian_changes::publish(&reader.bus, "book", sequence - 1, &page);
+        reader.stands_at(at(1, 6, sequence)).await;
+    }
+    assert_eq!(reader.read(), [("P0".to_string(), 90)]);
+    assert_eq!(
+        (reader.changes(), reader.asked()),
+        (vec![91, 92, 93], asked)
+    );
 }
 
 /// The reader, behind the record's 100 under an older token, says it reached
@@ -173,19 +243,24 @@ async fn a_raise_that_lost_nothing_is_said_only_with_all_the_record_holds() {
     is_reached_only_from_the_row((1, 6), at(1, 5, 100)).await;
 }
 
-/// A deposed writer publishes, after the look, a page the record lost.
+/// A deposed writer publishes, after the look, a page the record lost, once
+/// a change was applied that it follows on from.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_deposed_writers_page_after_the_look_is_never_applied() {
     let record = Record::of(&[("P0", 90)]);
+    record.lose("P0", 91, 6);
     let reader = Reader::of(&record, Some((1, 6)), at(1, 5, 90), |_| {}).await;
     reader.stands_at(at(1, 6, 90)).await;
-    meridian_changes::publish(&reader.bus, "book", 90, &[written(&record, 91, 5)]);
-    tokio::time::sleep(Duration::from_millis(1_500)).await;
-    assert_eq!(reader.stands(), at(1, 6, 90));
-
     record.head("P0", 91);
     meridian_changes::publish(&reader.bus, "book", 90, &[written(&record, 91, 6)]);
     reader.stands_at(at(1, 6, 91)).await;
+    meridian_changes::publish(&reader.bus, "book", 91, &[written(&record, 92, 5)]);
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert_eq!(reader.stands(), at(1, 6, 91));
+
+    record.head("P0", 92);
+    meridian_changes::publish(&reader.bus, "book", 91, &[written(&record, 92, 6)]);
+    reader.stands_at(at(1, 6, 92)).await;
 }
 
 /// The writer and one deposed answer by turns: each change of the epoch has
@@ -236,4 +311,10 @@ async fn a_reader_whose_stores_heads_say_no_token_reads_back_as_before() {
     tokio::time::sleep(Duration::from_millis(1_500)).await;
     assert_eq!((reader.asked(), reader.stands()), (2, 90.into()));
     assert_eq!(reader.resets(), 0);
+
+    // A first page is applied as it is heard, with no read of the writer.
+    record.head("P0", 91);
+    meridian_changes::publish(&reader.bus, "lake", 90, &[written(&record, 91, 3)]);
+    reader.stands_at(91.into()).await;
+    assert!(reader.read().is_empty());
 }

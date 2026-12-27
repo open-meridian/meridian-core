@@ -2486,13 +2486,13 @@ async fn follow(
                        // does not verify is never taken, and the standby stays
                        // behind, unready, saying so. A page after a gap is checked
                        // as the gap is read, in order.
-                       let deposed = following.as_ref().is_some_and(|following| {
-                           let epochs = page.changes.iter().map(|c| c.epoch);
-                           following.is_deposed(&partition, epochs.min().unwrap_or(0))
+                       let unheld = following.as_ref().is_some_and(|following| {
+                           let lowest = page.changes.iter().map(|c| c.epoch).min().unwrap_or(0);
+                           following.reads_from_writer(&partition, lowest, applied.get(&partition))
                        });
                        let contiguous = match at.get(&partition).copied() {
                            None => true,
-                           Some(held) => page.head > held && page.after_sequence == held && !deposed,
+                           Some(held) => page.head > held && page.after_sequence == held && !unheld,
                        };
                        if contiguous {
                            if let Err(failed) = verified(domain, &mut chains, &page.changes) {
@@ -2511,7 +2511,7 @@ async fn follow(
                                at.insert(partition.clone(), page.head);
                            }
                            Some(held) if page.head <= held => {}
-                           Some(held) if page.after_sequence == held && !deposed => {
+                           Some(held) if page.after_sequence == held && !unheld => {
                                if let Some(following) = &following {
                                    following.apply.apply(&partition, &page.changes);
                                }
@@ -2521,7 +2521,7 @@ async fn follow(
                                at.insert(partition.clone(), page.head);
                            }
                            Some(held) => {
-                               // A page missed: read it from the writer, never infer it.
+                               // A page missed, or one the record may not hold: read from the writer.
                                Gap::found(&mut gaps, &partition, Some(held), page.head);
                                let since = behind_since(&gaps, &at, [unanswered_since, unchecked_since]);
                                minding(

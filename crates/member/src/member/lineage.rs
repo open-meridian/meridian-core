@@ -55,12 +55,22 @@ impl Following {
             && stands.is_none_or(|at| page_epoch > at.epoch.max(applied.map_or(0, |last| last.1)))
     }
 
-    /// Whether a page at `page_epoch` is of an owner before the one whose
-    /// token is said of `partition`: a deposed writer's, which the record may
-    /// not hold, so read from the writer and never applied from the tail.
-    pub(super) fn is_deposed(&self, partition: &str, page_epoch: u64) -> bool {
+    /// Whether a page of `partition` whose lowest epoch is `page_epoch` is
+    /// read from the writer, never applied from the tail, since the record
+    /// may not hold it: a deposed writer's, of an owner before the one whose
+    /// token is said; and, in a store whose heads say tokens, any heard
+    /// before a change was applied since its start, begin or reset. A writer
+    /// frozen through a restore that minted its epoch again publishes a page
+    /// only what was applied before it tells from the record's.
+    pub(super) fn reads_from_writer(
+        &self,
+        partition: &str,
+        page_epoch: u64,
+        applied: Option<&Applied>,
+    ) -> bool {
         let stands = self.followed.stands(partition);
         stands.is_some_and(|at| page_epoch < at.epoch)
+            || (self.followed.says_tokens() && applied.is_none())
     }
 
     /// The primary's heads, as [`Self::heads`] reads them, each partition
