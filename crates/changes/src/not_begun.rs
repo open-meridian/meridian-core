@@ -73,8 +73,9 @@ pub struct Answered {
     /// Each item's head under the token its store says, its owner's where a
     /// move left a row of it in two ([`Head::over`]).
     pub heads: HashMap<String, Head>,
-    /// Each item the record names in a database that did not answer: none
-    /// has a head above, though a move left one in a database that did.
+    /// Each item left to begin: one the record names in a database that did
+    /// not answer, and one that may be in it ([`heads_answering`]). None has
+    /// a head above, though a move left one in a database that did.
     pub silent: BTreeMap<String, Silent>,
     /// `control`'s head in database 0, where it says one: what it is begun
     /// from ([`NotBegun::begin`]). It is in `heads` only where the store says
@@ -105,7 +106,9 @@ impl Answered {
 /// `named` is the record's word on each item ([`crate::reach::Reach::named`]),
 /// read before this. An item the record places nowhere yet may be in the
 /// silent one, unless a head of it answered that is not let go: one that is
-/// may stand past its owner's, or behind it. `control` is database 0's, its
+/// may stand past its owner's, or behind it. So may one the record names in a
+/// database that has let it go: that is its move's source, or the record was
+/// read before the item left. `control` is database 0's, its
 /// head said apart from the rest ([`Answered::control`]).
 ///
 /// `ask` answers only for a database connected, verified and seeded: its
@@ -149,9 +152,15 @@ pub fn heads_answering<H: Into<Head>>(
         });
     }
     let mut heads = Head::over(answers, |item| named.get(item).copied().flatten());
-    let in_a_silent_one = |item: &str, database: Option<u32>| match database {
-        Some(database) => quiet.iter().find(|silent| silent.database == database),
-        None => (quiet.first()).filter(|_| heads.get(item).is_none_or(|head| head.let_go)),
+    let in_a_silent_one = |item: &str, database: Option<u32>| {
+        let its = quiet
+            .iter()
+            .find(|silent| Some(silent.database) == database);
+        its.or_else(|| {
+            let head = heads.get(item);
+            let elsewhere = head.map_or(database.is_none(), |head| head.let_go);
+            quiet.first().filter(|_| elsewhere)
+        })
     };
     let of_control = (crate::CONTROL, Some(0));
     let silent: BTreeMap<String, Silent> = named

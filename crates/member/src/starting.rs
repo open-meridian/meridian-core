@@ -108,9 +108,11 @@ impl<F> Heads for F where
 /// those of its databases that answer, waited for until one does, the rest's
 /// items in `left`; `to_reconcile` is what it reads as it runs
 /// ([`Followed::from_answering`]). `named` is the record's word on each item,
-/// which its stores have followed; `what` names the heads.
+/// as `follow` last followed it: again before each attempt, since nothing
+/// else does until the reader has started. `what` names the heads.
 pub async fn followed(
     what: &str,
+    follow: impl Fn() -> Result<(), String>,
     named: impl Fn() -> Option<BTreeMap<String, Option<u32>>> + Clone + Send + Sync + 'static,
     to_begin: impl Heads + Clone,
     to_reconcile: impl Heads + Clone,
@@ -124,6 +126,7 @@ pub async fn followed(
     let pause = Duration::from_secs(1);
     until_it_succeeds(what, pause, pause, || {
         let asked = tokio::task::block_in_place(|| {
+            follow()?;
             Followed::from_answering(to_begin.clone(), to_reconcile.clone(), Arc::clone(left))
         });
         std::future::ready(asked.map(|followed| made = Some(followed)))

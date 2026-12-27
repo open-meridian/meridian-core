@@ -170,12 +170,6 @@ fn an_item_begun_is_not_left_again() {
 /// Two databases' heads of one item: the later token's, whatever its sequence.
 #[test]
 fn an_item_in_two_databases_is_at_the_head_of_the_later_token() {
-    let at = |generation, epoch, sequence| Head {
-        generation,
-        epoch,
-        sequence,
-        ..Head::default()
-    };
     let answered = heads_answering(&named(&[("A", Some(1))]), 2, |database| {
         let head = [at(1, 5, 100), at(2, 5, 90)][database as usize];
         Ok([("A".to_string(), head)].into())
@@ -183,12 +177,19 @@ fn an_item_in_two_databases_is_at_the_head_of_the_later_token() {
     assert_eq!(answered.unwrap().heads["A"], at(2, 5, 90));
 }
 
-fn let_go(generation: u32, epoch: u64, sequence: u64) -> Head {
+fn at(generation: u32, epoch: u64, sequence: u64) -> Head {
     Head {
         generation,
         epoch,
         sequence,
+        let_go: false,
+    }
+}
+
+fn let_go(generation: u32, epoch: u64, sequence: u64) -> Head {
+    Head {
         let_go: true,
+        ..at(generation, epoch, sequence)
     }
 }
 
@@ -227,8 +228,11 @@ fn an_item_let_go_everywhere_is_at_the_head_where_the_record_places_it() {
     assert_eq!(of_one_item(Some(2), [Some(open), None, Some(older)]), open);
 }
 
-/// Only a let-go row of it answered, and the record places it nowhere: its
-/// owner's may be in the silent database, so it is left to begin.
+/// Only a let-go row of it answered: its owner's may be in the silent
+/// database, so it is left to begin, whether the record places it nowhere or
+/// in the database that let it go. That one is its move's source, or the
+/// record was read before the item left it: a start can't tell which. Before,
+/// it began at the let-go row's head, and nothing said so.
 #[test]
 fn an_item_only_let_go_beside_a_silent_database_is_left_to_begin() {
     let ask = |database| match database {
@@ -239,8 +243,15 @@ fn an_item_only_let_go_beside_a_silent_database_is_left_to_begin() {
     let answered = heads_answering(&named(&[("A", None)]), 3, ask).unwrap();
     assert_eq!(silent(&answered), [("A", 1)]);
     assert_eq!(answered.heads.get("A"), None);
-    // Its move's source, by the record: all there is of it, and taken.
+    let answered = heads_answering(&named(&[("A", Some(0))]), 3, ask).unwrap();
+    assert_eq!(silent(&answered), [("A", 1)]);
+    assert_eq!(answered.heads.get("A"), None);
+    // Opened in a database that answers, it is there.
+    let ask = |database| match database {
+        2 => Ok([("A".to_string(), at(1, 6, 91))].into()),
+        _ => ask(database),
+    };
     let answered = heads_answering(&named(&[("A", Some(0))]), 3, ask).unwrap();
     assert_eq!(silent(&answered), []);
-    assert_eq!(answered.heads["A"], let_go(1, 0, 90));
+    assert_eq!(answered.heads["A"], at(1, 6, 91));
 }

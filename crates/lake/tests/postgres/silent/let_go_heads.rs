@@ -173,8 +173,9 @@ fn a_range_let_go_in_every_database_is_at_the_head_the_record_names() {
 }
 
 /// A row let go, alone beside a silent database: the owner's may be there,
-/// so where the record names no database for it, it is left to begin. It was
-/// begun at the copy's head.
+/// so it is left to begin, where the record names no database for it, and
+/// where the record as last followed still names the one that let it go. It
+/// was begun at the copy's head.
 #[test]
 fn a_range_only_let_go_beside_a_silent_database_is_left_to_begin() {
     let a = across("let-go-alone", false);
@@ -194,10 +195,13 @@ fn a_range_only_let_go_beside_a_silent_database_is_left_to_begin() {
     // Never dropped: a session with a server that never answers waits for
     // it as it ends.
     std::mem::forget(stores.clone());
-    let named = [(dataset.clone(), None)].into();
-    for answered in begun_and_reconciled(&stores, &named) {
-        let silent = answered.silent.get(&dataset);
-        assert_eq!(silent.map(|silent| silent.database), Some(0));
+    for place in [None, Some(1)] {
+        let named = [(dataset.clone(), place)].into();
+        for answered in begun_and_reconciled(&stores, &named) {
+            let silent = answered.silent.get(&dataset);
+            assert_eq!(silent.map(|silent| silent.database), Some(0), "{place:?}");
+            assert!(!answered.heads.contains_key(&dataset), "{answered:?}");
+        }
     }
 }
 

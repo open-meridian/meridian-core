@@ -25,13 +25,14 @@ pub fn one_answers(stores: &[Arc<PostgresStore>]) -> Result<(), String> {
     })
 }
 
-/// [`starting::followed`], of `stores`, which have followed the record.
+/// [`starting::followed`], of `stores`.
 pub async fn followed(stores: &[Arc<PostgresStore>], left: &Arc<NotBegun>) -> Arc<Followed> {
     let what = "the heads of the lake's databases that answer";
     let first = Arc::clone(&stores[0]);
+    let follow = || stores[0].look_out_of_reach();
     let (starting, running) = (stores.to_vec(), stores.to_vec());
     let named = move || first.named_in_record();
     let to_begin = move |named: &_| PostgresStore::heads_to_begin(&starting, named);
     let to_reconcile = move |named: &_| PostgresStore::heads_to_reconcile(&running, named);
-    starting::followed(what, named, to_begin, to_reconcile, left).await
+    starting::followed(what, follow, named, to_begin, to_reconcile, left).await
 }
