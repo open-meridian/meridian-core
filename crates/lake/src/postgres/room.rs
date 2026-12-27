@@ -423,6 +423,24 @@ impl PostgresStore {
         self.conn_for(datasets, end, too_wide)
     }
 
+    /// [`Self::conn_to_read`] for a statement that names `partition` alone:
+    /// its own months, and every one of its dataset's where it was made since
+    /// they were counted.
+    pub(super) fn conn_to_read_range(&self, partition: &str) -> Result<(Place, Connection)> {
+        let end = Waits::of_this_request().begin(self.given_up_at())?;
+        let mut locks = 0;
+        if let Some(budget) = self.gate(end)?.budget() {
+            let dataset = crate::range::dataset_of(partition);
+            for its in self.months_known(&[dataset.to_string()], end)?.values() {
+                let months = its.get(partition).copied();
+                locks = months.unwrap_or_else(|| its.values().sum()) * A_MONTH_READ;
+            }
+            too_wide(dataset, locks, budget)?;
+        }
+        let place = self.room(Asks::Read, locks, end)?;
+        self.conn_at(place, end)
+    }
+
     /// `datasets` in the runs a read of them is made in, where one
     /// transaction would pass the member's share: each of as many as the
     /// share has room for, one past it going alone, and none in two. One

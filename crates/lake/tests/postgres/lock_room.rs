@@ -148,6 +148,38 @@ fn held(store: &Arc<PostgresStore>, dataset: &str) -> (Sender<()>, JoinHandle<()
     (go, reading)
 }
 
+/// The first row kept of one range, looked for once a range in the answer to
+/// a read after a watermark: it reads that range's months, and has room
+/// beside another read where the whole dataset has none.
+#[test]
+fn a_ranges_lowest_kept_is_counted_at_its_own_months() {
+    let lake = Lake::of(2);
+    let [split, other] = &lake.datasets[..] else {
+        panic!("two")
+    };
+    let member = lake.member(4);
+    member.split_partition(split, "a", "halves", 2).unwrap();
+    let half = format!("{split}/0000-7fff");
+    for range in [&half, &format!("{split}/8000-ffff")] {
+        let sql = "SELECT lake_make_range($1)";
+        lake.raw().execute(sql, &[range]).unwrap();
+        lake.made(range, 0..MONTHS);
+    }
+    let store = lake.member(4).with_waits(Duration::from_millis(300));
+    let store = Arc::new(store.with_lock_budget(3 * A_READ));
+    let (go, reading) = held(&store, other);
+    let whole = read(&store, split).map(drop);
+    let kept = [split, &half].map(|range| store.lowest_kept(range));
+    go.send(()).unwrap();
+    reading.join().unwrap();
+    assert!(
+        matches!(whole, Err(StoreError::Unavailable(_))),
+        "{whole:?}"
+    );
+    let kept = kept.map(|kept| kept.expect("it had room"));
+    assert_eq!(kept, [Some(1), None]);
+}
+
 #[test]
 fn two_reads_past_the_share_go_one_after_the_other_and_both_are_answered() {
     let lake = Lake::of(1);

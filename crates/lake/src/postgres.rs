@@ -4682,8 +4682,7 @@ impl Store for PostgresStore {
 
     fn lowest_kept(&self, partition: &str) -> Result<Option<u64>> {
         self.reaches_all_of(&[partition.to_string()])?;
-        let dataset = crate::range::dataset_of(partition).to_string();
-        let (_place, mut conn) = self.conn_to_read(&[dataset])?;
+        let (_place, mut conn) = self.conn_to_read_range(partition)?;
         let found: Option<i64> = conn
             .query_one(
                 "SELECT min(sequence) FROM lake_row
