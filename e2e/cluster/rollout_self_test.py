@@ -96,6 +96,17 @@ def across_the_grammar_each_unready_pod_is_held_to_a_named_reason(holds):
     judged(False, "an upgraded pod ended with 1", pods=served + [stepped(exit_code=1), back("instrument")], said=both)
     judged(False, "an upgraded pod that ended with 75 not saying why",
            pods=served + [stepped(), back("instrument")], said={"instrument-old-x": refusal})
+    # A store that signs in as itself is refused at its login, and says that cause.
+    seats = [workload("launcher", 2, 2, 2, strategy=SURGE), workload("instrument", 2, 2, 2, strategy=SURGE),
+             workload("dashboard", 2, 2, 2, strategy=NO_SURGE), workload("conductor", 2, 1, 1, total=3, strategy=SURGE)]
+    pod = stepped()
+    pod["metadata"] = {"name": "conductor-new-a", "labels": {"meridian.dev/component": "conductor"}}
+    for want, said_so in ((True, cause.replace("subscriptions", "login")), (False, cause)):
+        judged(want, f"the conductor's kept writer stepped down, saying {said_so}", deployments=seats,
+               pods=[back("launcher", True), back("instrument", True), back("dashboard", True), pod, back("conductor")],
+               said={"conductor-old-x": refusal, "conductor-new-a": said_so})
+    judged(False, "the instrument store's kept writer saying a refused login's cause",
+           pods=served + [stepped(), back("instrument")], said={**both, "instrument-new-a": cause.replace("subscriptions", "login")})
     judged(False, "a pod of the upgraded release not ready",
            pods=served + [copy("instrument-new-a", "instrument", ours, False), back("instrument")])
     judged(False, "a refused pod that is not Running", pods=served + kept("instrument")
@@ -163,6 +174,9 @@ def across_the_grammar_each_unready_pod_is_held_to_a_named_reason(holds):
           f"the wait ends held to its reasons, nothing moved ({ended!r}, {left}, {asked})")
     holds(refusal_said({"instrument-old-x": f"{refusal}\n{refusal} again"}) == [f"instrument-old-x: {refusal}"], True,
           "and a refused pod's first line saying so is kept to be said")
+    login = "ERROR meridian_bus::nats::login: the broker refused this member's login user=\"conductor\""
+    holds(refusal_said({"conductor-new-a": f"INFO up\n{login}\n{login} again"}) == [f"conductor-new-a: {login}"], True,
+          "and so is one whose login was refused")
 
     class Answered:
         def __init__(self, stdout):

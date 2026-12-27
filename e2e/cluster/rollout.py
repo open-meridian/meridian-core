@@ -40,7 +40,8 @@ import time
 
 import moved as ruled_moved
 from broker_logins import by_its_own_login
-from refusals import DISCONNECTED, of_a_login, on_its_connection, since_its_connection
+from refusals import (DISCONNECTED, LOGIN_REFUSED, REFUSED_AT_THE_LOGIN, of_a_login, on_its_connection,
+                      since_its_connection)
 from rolls import REFUSED_BY_THE_BROKER, SCHEMA_AHEAD, STEPPED_DOWN
 
 
@@ -484,10 +485,10 @@ def refused_as_ruled(moved, deployments, statefulsets, pods, ours, said, ruled=N
 
     One pod of the upgraded release may be not ready beside them, one a
     Deployment: the writer its rollout kept, refused by the rolled-back
-    broker on two connections and stepped down (M2 4.1.2; the decisions
-    log, 2026-12-23, "third round") -- Running, restarted exactly once,
-    ended with STEPPED_DOWN and saying REFUSED_BY_THE_BROKER before it
-    did. It is a standby its server refuses until its Deployment removes
+    broker on two connections, or at a login of its own, and stepped down
+    (M2 4.1.2; the decisions log, 2026-12-23, "third round") -- Running,
+    restarted exactly once, ended with STEPPED_DOWN and saying its cause
+    before it did (REFUSED_BY_THE_BROKER, or REFUSED_AT_THE_LOGIN). It is a standby its server refuses until its Deployment removes
     it.
 
     `across`, a moved store whose component is in `leased` (those that
@@ -527,6 +528,7 @@ def refused_as_ruled(moved, deployments, statefulsets, pods, ours, said, ruled=N
         kept = [p for p in live(component(own)) if on_ours(p) and set(waits) & silent]
         faults, stepped = [why for p in kept for why in ruled_moved.refused_not_waiting(
             p["metadata"]["name"], p.get("status", {}).get("phase"), *ended(p)[::-1], now_said(p["metadata"]["name"], component(own)))], []
+        cause = REFUSED_AT_THE_LOGIN if by_its_own_login(component(own)) else REFUSED_BY_THE_BROKER
         still = unfinished([own], [])
         unready = [p for p in live(component(own)) if not pod_ready(p) and p not in kept]
         if not still or not unready:
@@ -534,7 +536,7 @@ def refused_as_ruled(moved, deployments, statefulsets, pods, ours, said, ruled=N
         for pod in unready:
             who, (exits, restarts) = pod["metadata"]["name"], ended(pod)
             if (on_ours(pod) and not waits and not stepped and pod.get("status", {}).get("phase") == "Running"
-                    and restarts == 1 and set(exits) == {STEPPED_DOWN} and REFUSED_BY_THE_BROKER in said.get(who, "")):
+                    and restarts == 1 and set(exits) == {STEPPED_DOWN} and cause in said.get(who, "")):
                 stepped.append(who)
             elif on_ours(pod) or pod.get("status", {}).get("phase") != "Running":
                 faults.append(f"{who}: not ready, {pod.get('status', {}).get('phase')}, on the "
@@ -1155,11 +1157,11 @@ def rollback_settled(namespace, release, moved, ours, seconds, every=5, read=rol
 
 def refusal_said(said):
     """Each refused pod's line saying SCHEMA_AHEAD, `pod: line`, once, and
-    the first of each pod's saying BROKER_REFUSED."""
+    the first of each pod's saying BROKER_REFUSED, and LOGIN_REFUSED."""
     return sorted({f"{pod}: {line.strip()[:300]}" for pod, lines in said.items() for line in lines.splitlines()
                    if SCHEMA_AHEAD in line}
-                  | {f"{pod}: {next(line for line in lines.splitlines() if BROKER_REFUSED in line).strip()[:300]}"
-                     for pod, lines in said.items() if BROKER_REFUSED in lines})
+                  | {f"{pod}: {next(line for line in lines.splitlines() if words in line).strip()[:300]}"
+                     for pod, lines in said.items() for words in (BROKER_REFUSED, LOGIN_REFUSED) if words in lines})
 
 
 def waited_only_for(told, names):
