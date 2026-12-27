@@ -48,8 +48,8 @@ impl meridian_member::member::Apply for BookFollows {
         self.0.follow(changes);
     }
 
-    fn reset(&self, _: &str) {
-        self.0.forget_all();
+    fn reset(&self, partition: &str) {
+        self.0.forget_partition(partition);
     }
 
     fn let_go(&self, _: &str, changes: &[meridian_changes::Change]) {
@@ -1200,3 +1200,29 @@ fn book_replica(
 
 /// Entries the sender backfill fills in one transaction (M8 3.8 step 3).
 const SENDER_BACKFILL_BATCH: i64 = 500;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use meridian_bor::{reader::ReaderStore, store::Store, MemoryStore};
+    use meridian_member::member::Apply as _;
+
+    /// The review of sync 2's session 3, finding 4: a partition reset drops
+    /// the books held of its own accounts. Before, every book held.
+    #[test]
+    fn a_partition_reset_forgets_its_own_books_and_no_others() {
+        let store = Arc::new(MemoryStore::new().with_partitions(3));
+        let reader = ReaderStore::new(store, None, 1 << 20, Arc::new(Default::default));
+        let follows = BookFollows(Arc::new(reader));
+        let read = |account: &str| follows.0.book(account).unwrap().partition;
+        let reset = read("ACC-0");
+        let other = (1..).map(|n| format!("ACC-{n}"));
+        let other = other.map(|account| read(&account)).find(|p| *p != reset);
+        let held = follows.0.held().0;
+        assert!(held >= 2, "{held}");
+        follows.reset(&reset);
+        assert_eq!(follows.0.held().0, 1, "the other partition's still held");
+        follows.reset(&other.unwrap());
+        assert_eq!(follows.0.held(), (0, 0));
+    }
+}
