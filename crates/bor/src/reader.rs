@@ -33,7 +33,7 @@ use std::sync::{Arc, Mutex};
 
 use meridian_bus::read_after::{
     answered_by_primary, answering_after, answering_from_primary, behind, primary_answered_part,
-    this_read,
+    this_read, Head,
 };
 use meridian_domain::v1::{AccountAttributes, AccountFigures, BookPosition, Break};
 
@@ -46,7 +46,8 @@ use crate::store::{
 use crate::writer::Books;
 
 /// A reader member's applied position: each partition's head as far as it
-/// has applied the writer's change log.
+/// has applied the writer's change log. Its sequences alone, with no token:
+/// what it applied is not told under one yet.
 pub type Applied = Arc<dyn Fn() -> Mark + Send + Sync>;
 
 /// A reader member's book: its books held over the primary, the primary,
@@ -190,14 +191,15 @@ fn replica_stamp() -> Option<Mark> {
 /// Whether a replica's snapshot at `heads` has reached the read's
 /// `read_after`, and `at` where the read is at a watermark.
 fn reached(heads: &Mark, at: Option<&Mark>) -> bool {
-    let heads: std::collections::HashMap<String, u64> = heads
+    let heads: std::collections::HashMap<String, Head> = heads
         .iter()
         .map(|(partition, head)| (partition.clone(), *head))
         .collect();
     let after = answering_after().is_none_or(|asked| behind(&asked, &heads).is_empty());
     let at_reached = at.is_none_or(|at| {
-        at.iter()
-            .all(|(partition, wanted)| heads.get(partition).copied().unwrap_or(0) >= *wanted)
+        at.iter().all(|(partition, wanted)| {
+            heads.get(partition).map_or(0, |at| at.sequence) >= wanted.sequence
+        })
     });
     after && at_reached
 }

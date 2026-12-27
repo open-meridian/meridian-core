@@ -682,7 +682,7 @@ async fn an_opening_balance_is_journalled_once_and_answered_as_the_first() {
 async fn concurrent_commands_are_numbered_without_holes() {
     let (bus, store) = wired();
     let accounts: Vec<String> = (0..6).map(|_| unique("ACC")).collect();
-    let before = blocking(|| store.heads().unwrap()["P0"]);
+    let before = blocking(|| store.heads().unwrap()["P0"].sequence);
     let mut sending = Vec::new();
     for account in &accounts {
         let bus = bus.clone();
@@ -724,7 +724,7 @@ async fn reads_answer_in_order_within_their_scope_and_since_a_watermark() {
     let read = |scope: Scope, account_id: &str, since: Option<u64>, cursor: &str| PositionsRead {
         scope,
         account_id: account_id.to_string(),
-        since: since.map(|sequence| [("P0".to_string(), sequence)].into_iter().collect()),
+        since: since.map(|sequence| [("P0".to_string(), sequence.into())].into_iter().collect()),
         business_date: String::new(),
         at: None,
         limit: 1,
@@ -2113,7 +2113,9 @@ async fn a_snapshot_and_its_tail_answer_as_the_whole_journal_does() {
     // A dated read at each watermark, from a snapshot where one fits.
     let partition = journal[0].partition.clone();
     for (n, watermark) in watermarks.iter().enumerate() {
-        let at: meridian_bor::store::Mark = [(partition.clone(), *watermark)].into_iter().collect();
+        let at: meridian_bor::store::Mark = [(partition.clone(), (*watermark).into())]
+            .into_iter()
+            .collect();
         let date = format!("2026-09-{:02}", 9 + n);
         let read = blocking(|| store.book_as_of(&account, &at, Some(&date))).unwrap();
         let replayed = meridian_bor::Book::as_of(
@@ -3038,9 +3040,10 @@ async fn a_record_read_says_the_heads_of_the_snapshot_it_answered_from() {
         let said = snapshot_heads().expect("the snapshot's heads");
         assert_eq!(entries.len(), 1);
         let entry = &entries[0];
-        let head = said[&entry.partition];
+        let head = said[&entry.partition].sequence;
         assert!(
-            head >= entry.last_sequence && head <= store.heads().unwrap()[&entry.partition],
+            head >= entry.last_sequence
+                && head <= store.heads().unwrap()[&entry.partition].sequence,
             "the snapshot's head ({head}) holds the entry it answered and no more than the record"
         );
         // Not asked: nothing said, and nothing kept from before.
@@ -3059,7 +3062,7 @@ async fn a_record_read_says_the_heads_of_the_snapshot_it_answered_from() {
         assert_eq!(past.len(), 1);
         let stamped = Store::heads(&reader).unwrap();
         assert!(
-            stamped.get(&entry.partition).copied().unwrap_or(0) >= entry.last_sequence,
+            stamped.get(&entry.partition).map_or(0, |at| at.sequence) >= entry.last_sequence,
             "the replica's snapshot, not the member's applied position: {stamped:?}"
         );
         meridian_bus::read_after::begin_read();
@@ -3145,7 +3148,7 @@ async fn a_record_read_naming_its_watermark_is_never_answered_from_a_replica_beh
             "the replica behind it: the primary answered"
         );
         let at = Store::heads(&reader).unwrap();
-        assert!(at[&last.partition] >= last.last_sequence, "{at:?}");
+        assert!(at[&last.partition].sequence >= last.last_sequence, "{at:?}");
     });
     // The replica takes the write: it answers, stamped from its snapshot.
     send(&replica_bus, RECORD_BREAK, &a_break(&account), None)
@@ -3161,7 +3164,7 @@ async fn a_record_read_naming_its_watermark_is_never_answered_from_a_replica_beh
             "the replica, at the watermark, answered"
         );
         let at = Store::heads(&reader).unwrap();
-        assert!(at[&last.partition] >= last.last_sequence, "{at:?}");
+        assert!(at[&last.partition].sequence >= last.last_sequence, "{at:?}");
     });
 }
 
@@ -3374,7 +3377,7 @@ async fn an_act_reads_its_partition_under_the_lock_and_follows_the_account_moved
     let partitions: Vec<&str> = journal.iter().map(|e| e.partition.as_str()).collect();
     assert_eq!(partitions, ["P0", "P1"], "the second act numbered in P1");
     let heads = blocking(|| store.heads()).unwrap();
-    assert_eq!(heads.get("P1"), Some(&1));
+    assert_eq!(heads.get("P1").map(|at| at.sequence), Some(1));
     blocking(move || {
         drop(admin);
         drop(store);
@@ -6818,7 +6821,7 @@ async fn a_book_partition_moved_under_load_keeps_its_chain_and_its_read_after() 
         blocking(|| one_store.place_first(account, account)).unwrap();
         open(&one, account, "INS-AAPL").await;
     }
-    let before = blocking(|| Store::heads(one_store.as_ref())).unwrap()["P4"];
+    let before = blocking(|| Store::heads(one_store.as_ref())).unwrap()["P4"].sequence;
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let load = [
         writing(one.clone(), accounts.clone(), stop.clone()),
@@ -11625,7 +11628,7 @@ async fn a_read_naming_an_account_follows_its_partition_past_a_stale_view_of_its
         assert!(closed.let_go, "{closed:?}");
         assert!(written.head > closed.head, "{written:?} {closed:?}");
         // The reader's `read_after` passes: every database's heads.
-        assert!(Store::heads(view.as_ref()).unwrap()[&partition] >= written.head);
+        assert!(Store::heads(view.as_ref()).unwrap()[&partition].sequence >= written.head);
         // Its view of the owner is not read again by any timer here.
         assert_eq!(
             orders(&reader),

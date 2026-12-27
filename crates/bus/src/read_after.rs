@@ -162,22 +162,31 @@ where
 /// several is: `of` reads the heads of the partitions asked, each where it
 /// is kept, so a read's wait asks no database that holds none of them (M2
 /// 6.2); `all` reads every head, for what reconciles with the whole record.
+/// Each under its owner's token where the store's heads say it.
 pub struct HeadsOf<P, A> {
     pub of: P,
     pub all: A,
 }
 
-impl<P, A> Position for HeadsOf<P, A>
+impl<P, A, H> Position for HeadsOf<P, A>
 where
-    P: Fn(&[String]) -> Result<std::collections::BTreeMap<String, u64>, String> + Send + Sync,
-    A: Fn() -> Result<std::collections::BTreeMap<String, u64>, String> + Send + Sync,
+    P: Fn(&[String]) -> Result<std::collections::BTreeMap<String, H>, String> + Send + Sync,
+    A: Fn() -> Result<std::collections::BTreeMap<String, H>, String> + Send + Sync,
+    H: Into<Head>,
 {
     fn heads(&self, partitions: &[String]) -> Result<HashMap<String, u64>, String> {
-        Ok((self.of)(partitions)?.into_iter().collect())
+        let heads = self.heads_under_tokens(partitions)?;
+        Ok(heads.into_iter().map(|(p, at)| (p, at.sequence)).collect())
+    }
+
+    fn heads_under_tokens(&self, partitions: &[String]) -> Result<HashMap<String, Head>, String> {
+        let heads = (self.of)(partitions)?;
+        Ok(heads.into_iter().map(|(p, at)| (p, at.into())).collect())
     }
 
     fn all_heads(&self) -> Option<Result<HashMap<String, u64>, String>> {
-        Some((self.all)().map(|all| all.into_iter().collect()))
+        let sequences = |(p, at): (String, H)| (p, at.into().sequence);
+        Some((self.all)().map(|all| all.into_iter().map(sequences).collect()))
     }
 }
 

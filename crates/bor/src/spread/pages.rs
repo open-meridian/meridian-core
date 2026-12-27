@@ -47,10 +47,16 @@ impl Filled for OrdersPage {
     }
 }
 
+/// Each partition at the later of its two heads, by its token and then its
+/// sequence: its owner's, and the copy another database let go. Where one
+/// says no token, as a head that only points to another database, the higher
+/// sequence, and the one that says a token of two equal.
 pub(super) fn merge_mark(into: &mut Mark, from: Mark) {
     for (partition, head) in from {
         let at = into.entry(partition).or_insert(head);
-        *at = (*at).max(head);
+        if head.reached(at) && (!at.reached(&head) || head.epoch != 0) {
+            *at = head;
+        }
     }
 }
 
@@ -92,7 +98,32 @@ impl Reached {
 
 #[cfg(test)]
 mod tests {
+    use meridian_bus::read_after::Head;
+
     use super::*;
+
+    /// A partition's owner in one database and a copy let go in another: the
+    /// owner's head, though the copy went further on in a tail the owner
+    /// lost, and though the copy only points to it and says no token.
+    #[test]
+    fn a_partition_in_two_databases_is_marked_at_its_owners_head() {
+        let at = |epoch, sequence| Head {
+            generation: 1,
+            epoch,
+            sequence,
+        };
+        let merged = |a: Head, b: Head| {
+            let one = |head| Mark::from([("P0".to_string(), head)]);
+            let mut into = one(a);
+            merge_mark(&mut into, one(b));
+            into["P0"]
+        };
+        for (copy, owner) in [(at(5, 100), at(6, 85)), (at(0, 85), at(6, 85))] {
+            assert_eq!(merged(copy, owner), owner);
+            assert_eq!(merged(owner, copy), owner);
+        }
+        assert_eq!(merged(Head::from(7), Head::from(9)), Head::from(9));
+    }
 
     #[test]
     fn a_fanned_cursor_names_its_database_and_what_its_first_page_was_read_by() {

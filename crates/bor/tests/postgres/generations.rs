@@ -178,3 +178,92 @@ async fn a_head_never_written_at_a_later_generation_is_not_brought_down() {
     );
     blocking(move || drop((zero, one, zero_store, one_store, mover, migrated)));
 }
+
+/// `P0`'s head put at `head`, by hand: a raise that lost a tail, or a record
+/// restored, as its database then has it.
+fn put_head(admin: &mut postgres::Client, (generation, epoch, sequence): (i32, i64, i64)) {
+    let put = admin.execute(
+        "UPDATE book_partition_head SET generation = $1, epoch = $2, sequence = $3
+          WHERE partition = 'P0'",
+        &[&generation, &epoch, &sequence],
+    );
+    assert_eq!(put.unwrap(), 1);
+}
+
+fn at(generation: u32, epoch: u64, sequence: u64) -> meridian_bus::read_after::Head {
+    meridian_bus::read_after::Head {
+        generation,
+        epoch,
+        sequence,
+    }
+}
+
+fn every_position() -> PositionsRead {
+    PositionsRead {
+        scope: Scope::Everything,
+        account_id: String::new(),
+        since: None,
+        business_date: String::new(),
+        at: None,
+        limit: 10,
+        cursor: String::new(),
+    }
+}
+
+/// M2 section 5, rules 1 and 3: a page says the token of its partition's
+/// head beside the sequence, both of the snapshot it was read in. While the
+/// partition is raised, over and over, no page says one owner's sequence
+/// under another's token.
+#[test]
+fn a_page_says_the_head_and_its_token_of_one_snapshot_across_a_raise() {
+    let (url, store) = isolated();
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    put_head(&mut admin, (1, 5, 100));
+    let page = || store.positions(&every_position());
+    assert_eq!(page().unwrap().as_of["P0"], at(1, 5, 100));
+    let raising = std::thread::spawn(move || {
+        for n in 0..200_i64 {
+            put_head(&mut admin, (1, 6 + n, 1_000 + 6 + n));
+        }
+    });
+    let mut said = Vec::new();
+    while !raising.is_finished() {
+        said.push(page().unwrap().as_of["P0"]);
+    }
+    raising.join().unwrap();
+    said.retain(|head| head.epoch != 5);
+    assert!(
+        said.iter().all(|head| head.sequence == 1_000 + head.epoch),
+        "{said:?}"
+    );
+    assert_eq!(page().unwrap().as_of["P0"], at(1, 205, 1_205));
+}
+
+/// M2 section 5, rule 1, across a restore: a read naming where it was
+/// answered before is behind the restored record's head, though that head's
+/// sequence is lower. It is answered at once and says the new token, and is
+/// not refused until the record passes the old sequence with other records.
+#[test]
+fn a_read_after_a_restore_is_answered_from_the_restored_record() {
+    let (url, store) = isolated();
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    put_head(&mut admin, (1, 5, 100));
+    let reads = meridian_bus::read_after::Reads::default();
+    reads.set_bound(std::time::Duration::from_millis(50));
+    reads.keep("bor", meridian_bor::writer::position(store.clone()));
+    let read = |after: &meridian_bor::store::Mark| {
+        let after = meridian_bor::store::watermark_of(after);
+        reads.answer("platform.bor.query.list-positions", &after, || {
+            let page = store.positions(&every_position());
+            page.map(|page| page.as_of).map_err(|f| f.to_string())
+        })
+    };
+    let before = read(&Default::default()).unwrap();
+    put_head(&mut admin, (2, 1, 60));
+    let after = read(&before).expect("answered from the restored record");
+    assert_eq!(after["P0"], at(2, 1, 60));
+    assert!(
+        read(&[("P0".to_string(), at(2, 1, 61))].into()).is_err(),
+        "one ahead of the restored record is still waited for"
+    );
+}

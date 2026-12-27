@@ -48,7 +48,8 @@ pub fn is_command(topic: &str) -> bool {
 }
 
 /// `store`'s position, as a read's `read_after` waits on it: the heads of
-/// the partitions the read names, each where the store keeps it (M2 6.2).
+/// the partitions the read names, each where the store keeps it (M2 6.2),
+/// under the tokens the store says.
 pub fn position(store: Arc<dyn Store>) -> Arc<dyn meridian_bus::read_after::Position> {
     let every = Arc::clone(&store);
     Arc::new(meridian_bus::read_after::HeadsOf {

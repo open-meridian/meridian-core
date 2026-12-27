@@ -44,7 +44,7 @@ impl PostgresStore {
     ) -> std::result::Result<Answered, NoneServes> {
         Self::heads_answering(databases, named, |store| {
             let heads = store.heads().map_err(|failed| failed.to_string())?;
-            Ok(heads.into_iter().collect())
+            Ok(heads.into_iter().map(|(p, at)| (p, at.sequence)).collect())
         })
     }
 
@@ -87,7 +87,8 @@ impl PostgresStore {
         let head = head.ok_or_else(|| Withheld::Refused(UNSEEDED.into()))?;
         let control = (meridian_changes::CONTROL.to_string(), head);
         let heads = self.heads().map_err(silent)?;
-        Ok(heads.into_iter().chain([control]).collect())
+        let heads = heads.into_iter().map(|(p, at)| (p, at.sequence));
+        Ok(heads.chain([control]).collect())
     }
 
     /// Whether the migrate has stamped the record's generation on this

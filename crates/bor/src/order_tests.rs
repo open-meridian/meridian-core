@@ -4252,7 +4252,7 @@ async fn a_held_package_execution_whose_entry_the_journal_lacks_is_a_fault_not_a
     let held = &book.ledger.executions[&first.execution_id];
     let entry = held.entry_id.clone();
     book.entries.retain(|held| held.entry_id != entry);
-    let head = w.store.heads().unwrap()[crate::store::FIRST_PARTITION];
+    let head = w.store.heads().unwrap()[crate::store::FIRST_PARTITION].sequence;
     let ctx = crate::decide::Context {
         instance_id: ME.into(),
         received_at_ns: NOW,

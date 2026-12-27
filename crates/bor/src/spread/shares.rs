@@ -10,6 +10,8 @@ use meridian_changes::{ReadChangesReply, ReadError};
 
 use super::{Filled, Reached, Spread};
 use crate::postgres::{answering_for, Answered, PostgresStore, Routed, Share};
+use meridian_bus::read_after::Head;
+
 use crate::store::{Expiring, Mark, Result, Store, StoreError, CONTROL_PARTITION};
 
 /// Partitions a read found by the heads after its map sent it wrong, each
@@ -98,7 +100,10 @@ impl Spread {
         // Read before the accounts' rows are: a move made since either is
         // past them.
         for (store, partitions) in self.stores.iter().zip(&written) {
-            let mut begun: Mark = partitions.iter().map(|named| (named.clone(), 0)).collect();
+            let mut begun: Mark = partitions
+                .iter()
+                .map(|named| (named.clone(), Head::default()))
+                .collect();
             super::merge_mark(&mut begun, store.heads_of(partitions)?);
             heads.push(begun);
         }
