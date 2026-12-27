@@ -228,6 +228,15 @@ impl Asked {
         }
     }
 
+    /// What the broker's servers answer of this member's login, each asked
+    /// now on a connection of its own, in 2 s at most.
+    pub(crate) async fn login_refused(&self) -> meridian_bus::LoginAnswer {
+        match &self.asks {
+            Some((bus, topic, _)) => bus.login_refused(topic).await,
+            None => meridian_bus::LoginAnswer::NoAnswer,
+        }
+    }
+
     /// Whether a server has refused its change log's tail on `on`, by the
     /// bus's own count now, with no round trip: a refusal counted after
     /// the broker answered that it held the tail is read here, at each

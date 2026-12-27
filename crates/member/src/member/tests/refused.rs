@@ -46,6 +46,13 @@ pub(super) struct Broker {
     /// Whether the member's connection is lost, the next not made yet: its
     /// asks hear nothing, and nothing is said of them.
     pub(super) lost: AtomicBool,
+    /// Whether a server refused the member's login since that loss, what
+    /// every server answers of it when asked, in how long, and how many
+    /// times they were.
+    pub(super) login: AtomicBool,
+    pub(super) answers: std::sync::Mutex<meridian_bus::LoginAnswer>,
+    pub(super) answers_in: std::sync::Mutex<Duration>,
+    pub(super) rounds: AtomicU64,
     /// The subjects subscribed to, and whether the broker was asked for
     /// one nobody had subscribed to yet: it answers "held" of it, as a
     /// real one does (the bus's `nats/subscribing.rs`, `made`).
@@ -167,8 +174,16 @@ impl meridian_bus::Backend for Broker {
             subscriptions: self.refused_of(topic),
             publishes: self.publishes.load(Ordering::SeqCst),
             lost: self.lost.load(Ordering::SeqCst),
-            login: false,
+            login: self.login.load(Ordering::SeqCst),
         }
+    }
+    fn login_refused(&self) -> meridian_bus::LoginAsked<'_> {
+        self.rounds.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            let answers_in = *self.answers_in.lock().unwrap();
+            tokio::time::sleep(answers_in).await;
+            *self.answers.lock().unwrap()
+        })
     }
     fn reconnect(&self) -> meridian_bus::Settled<'_> {
         self.reconnects.fetch_add(1, Ordering::SeqCst);
@@ -222,6 +237,7 @@ impl Broker {
     pub(super) fn made_again(&self, subscriptions: u64, asks: bool) {
         self.connection.fetch_add(1, Ordering::SeqCst);
         self.lost.store(false, Ordering::SeqCst);
+        self.login.store(false, Ordering::SeqCst);
         self.subscriptions.store(subscriptions, Ordering::SeqCst);
         self.tails.store(0, Ordering::SeqCst);
         self.publishes.store(0, Ordering::SeqCst);
@@ -245,6 +261,10 @@ pub(super) fn a_broker(named: &str) -> (Arc<Broker>, Arc<Bus>) {
         unsettled: AtomicBool::new(false),
         settles_in: std::sync::Mutex::default(),
         lost: AtomicBool::new(false),
+        login: AtomicBool::new(false),
+        answers: std::sync::Mutex::new(meridian_bus::LoginAnswer::NoAnswer),
+        answers_in: std::sync::Mutex::default(),
+        rounds: AtomicU64::new(0),
         subscribed: std::sync::Mutex::default(),
         asked_for_one_not_subscribed: AtomicBool::new(false),
         ending: std::sync::Mutex::default(),
@@ -261,12 +281,12 @@ pub(super) fn a_broker(named: &str) -> (Arc<Broker>, Arc<Bus>) {
     (broker, bus)
 }
 
-type Downs = Arc<std::sync::Mutex<Vec<String>>>;
+pub(super) type Downs = Arc<std::sync::Mutex<Vec<String>>>;
 
 /// The book's writer `bor-a_1` holding its lease (2 s a renew, 6 s), its
 /// look at what the broker refuses it running: the broker, the Lease's
 /// API, the elector, its serve-on, and each step-down's cause.
-async fn a_writer_watched(
+pub(super) async fn a_writer_watched(
     named: &str,
 ) -> (
     Arc<Broker>,

@@ -50,6 +50,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use meridian_bus::LoginAnswer;
 use tokio::time::Instant;
 
 use super::{let_go_stepping_down, Asked, ServingOn};
@@ -58,6 +59,9 @@ use crate::lease::{Elector, Leases};
 /// Why a writer the broker refuses steps down: the step-down's cause, as
 /// its log says it.
 pub const REFUSED_BY_THE_BROKER: &str = "the broker refuses this writer's subscriptions";
+
+/// And why one whose login every server that answers refuses does.
+pub const REFUSED_AT_THE_LOGIN: &str = "the broker refuses this writer's login";
 
 /// Since when a member has been refused, on which connection.
 #[derive(Default)]
@@ -93,7 +97,9 @@ impl RefusedSince {
 /// ([`super::kept::leased`]'s third loop). Refused its change log's
 /// subscription on one connection for its lease's duration, it makes its
 /// connection again ([`Asked::connect_again`]); refused there too, it
-/// gives its Lease up and steps down.
+/// gives its Lease up and steps down. With no connection and its login
+/// refused for as long, it has every server asked of it
+/// ([`Asked::login_refused`]); refused by each that answers, the same.
 // INTERIM(v33): a refusal of the connection just left, counted on the one made again with the client's connection events dropped both times, still steps a healthy writer down once
 pub(crate) async fn while_writing<L, D>(
     asks: Asked,
@@ -108,16 +114,13 @@ pub(crate) async fn while_writing<L, D>(
         let elector = elector.lock().await;
         (elector.settings().look_every(), elector.settings().duration)
     };
-    let mut refused = RefusedSince::default();
+    let (mut refused, mut at_the_login) = (RefusedSince::default(), RefusedSince::default());
     loop {
         meridian_clock::wait(every).await;
-        let now = asks.refusals();
-        if !refused.look(
-            now.subscriptions > 0,
-            now.connection,
-            meridian_clock::moment(),
-            duration,
-        ) {
+        let (now, at) = (asks.refusals(), meridian_clock::moment());
+        let subscription = refused.look(now.subscriptions > 0, now.connection, at, duration);
+        let login = at_the_login.look(now.lost && now.login, now.connection, at, duration);
+        if !subscription && !login {
             continue;
         }
         // A drain at the same moment: it ends by its stop.
@@ -125,29 +128,47 @@ pub(crate) async fn while_writing<L, D>(
         if stopping() || elector.lock().await.gave_up() {
             continue;
         }
-        // Held on the connection made, or no verdict: it writes on, and
-        // the duration is counted again from that connection.
-        let Some(left) = asks.connect_again(component).await else {
-            continue;
+        let (why, said) = if login {
+            // Any other answer, and the duration is counted again from it.
+            at_the_login = RefusedSince::default();
+            if asks.login_refused().await != LoginAnswer::Refused {
+                continue;
+            }
+            (
+                REFUSED_AT_THE_LOGIN,
+                "every server of the broker that answers refuses this writer's login: \
+                 giving its lease up, for a member the broker does not refuse",
+            )
+        } else {
+            // Held on the connection made, or no verdict: it writes on, and
+            // the duration is counted again from that connection.
+            let Some(left) = asks.connect_again(component).await else {
+                continue;
+            };
+            if asks.refused_past(left, duration).await != Some(true) {
+                continue;
+            }
+            (
+                REFUSED_BY_THE_BROKER,
+                "the broker refuses this writer's change log on the connection it made again too: \
+                 giving its lease up, for a member the broker does not refuse",
+            )
         };
-        if asks.refused_past(left, duration).await != Some(true) {
+        // A connection made since ends a refused login, lost again or not.
+        let made = || {
+            let since = asks.refusals();
+            login && !(since.lost && since.connection == now.connection)
+        };
+        // Told to stop while it waited on the broker: its stop ends it, and
+        // releases its Lease.
+        if stopping() || elector.lock().await.gave_up() || made() {
             continue;
         }
-        // Told to stop while it waited on the connection made: its stop
-        // ends it, and releases its Lease.
-        if stopping() || elector.lock().await.gave_up() {
-            continue;
-        }
-        tracing::warn!(
-            component,
-            refused_s = duration.as_secs(),
-            "the broker refuses this writer's change log on the connection it made again too: \
-             giving its lease up, for a member the broker does not refuse"
-        );
+        tracing::warn!(component, refused_s = duration.as_secs(), "{said}");
         let_go_stepping_down(&serving_on, &elector, component).await;
         if stopping() {
             return;
         }
-        return down(component, REFUSED_BY_THE_BROKER);
+        return down(component, why);
     }
 }
