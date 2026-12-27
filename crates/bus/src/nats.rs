@@ -39,6 +39,7 @@ use crate::sender::Admitted;
 use crate::topic;
 
 mod address;
+mod login;
 mod owned;
 mod refused;
 mod subscribing;
@@ -227,7 +228,7 @@ impl NatsBackend {
         let (options, address) = credential_in(url);
         let listening = Arc::new(Listening::default());
         let dropped = Arc::new(AtomicU64::new(0));
-        let refused = Arc::new(refused::Refused::default());
+        let refused = Arc::new(refused::Refused::signing_in_as(login::user_in(url)));
         let options = options.event_callback({
             let (listening, dropped) = (Arc::clone(&listening), Arc::clone(&dropped));
             let refused = Arc::clone(&refused);
@@ -254,13 +255,7 @@ impl NatsBackend {
                 }
             }
         });
-        let client = options
-            .connect(&address)
-            .await
-            .map_err(|failed| BusError::HandlerFailed {
-                topic: redacted(url),
-                detail: failed.to_string(),
-            })?;
+        let client = login::first(url, options.connect(&address).await)?;
         refused.of(client.statistics());
         let heartbeat = tokio::spawn(heartbeat(client.clone())).abort_handle();
 
@@ -747,6 +742,11 @@ impl Backend for NatsBackend {
     fn reconnect(&self) -> crate::backend::Settled<'_> {
         Box::pin(NatsBackend::reconnect(self))
     }
+
+    fn login_refused(&self) -> crate::backend::LoginAsked<'_> {
+        let more = login::advertised(&self.url, &self.client.server_info());
+        Box::pin(login::round(&self.url, more))
+    }
 }
 
 impl NatsBackend {
@@ -847,17 +847,7 @@ impl NatsBackend {
         back: &mut async_nats::Subscriber,
     ) -> Result<(), BusError> {
         let info = self.client.server_info();
-        let (_, first) = credential_in(&self.url);
-        let scheme = first
-            .first()
-            .and_then(|address| address.split_once("://"))
-            .map_or("nats", |(scheme, _)| scheme)
-            .to_string();
-        for advertised in &info.connect_urls {
-            let address = match advertised.split_once("://") {
-                Some(_) => advertised.clone(),
-                None => format!("{scheme}://{advertised}"),
-            };
+        for address in login::advertised(&self.url, &info) {
             let (options, _) = credential_in(&self.url);
             let other = match options
                 .ignore_discovered_servers()
