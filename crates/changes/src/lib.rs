@@ -59,6 +59,7 @@ pub mod integrity;
 pub mod last_switch;
 pub mod members;
 pub mod moves;
+pub mod not_begun;
 pub mod reach;
 pub mod records;
 #[cfg(feature = "scratch")]

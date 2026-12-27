@@ -19,6 +19,8 @@ mod answering;
 mod expiry;
 #[path = "silent/handlers.rs"]
 mod handlers;
+#[path = "silent/not_begun.rs"]
+mod not_begun;
 #[path = "silent/opens.rs"]
 mod opens;
 #[path = "silent/owners.rs"]

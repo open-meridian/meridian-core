@@ -831,8 +831,14 @@ impl Store for Spread {
         if self.stores.len() == 1 || account_id == CONTROL_ACCOUNT {
             return self.home().journal(account_id);
         }
+        self.own().reaches(account_id)?;
         if let Some(rows) = self.own().partitions_in_record()? {
-            return self.journal_where_recorded(account_id, &rows);
+            let entries = self.journal_where_recorded(account_id, &rows)?;
+            // Nor from a partition out of reach that the account has left.
+            let of: std::collections::BTreeSet<_> = entries.iter().map(|e| &e.partition).collect();
+            of.into_iter()
+                .try_for_each(|partition| self.own().reaches_partition(partition))?;
+            return Ok(entries);
         }
         // No record wired: where this member's map places each.
         let mut entries = Vec::new();
