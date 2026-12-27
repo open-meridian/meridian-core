@@ -1,7 +1,7 @@
 //! What did not answer in one sweep, asked nothing more in it: a sweep holds
-//! the lock every move takes, and a pool gives a connection up only after
-//! half a minute, so one silent database asked of each range would hold
-//! every move for hours (M2 6.2; DL 2026-12-25 02:12, 4, and 03:56, 1).
+//! the lock every move takes, and each ask of a silent database waits out
+//! its bound, so one asked of each range would hold every move for as many
+//! bounds as there are ranges (M2 6.2; DL 2026-12-25 02:12, 4, and 03:56, 1).
 
 use super::*;
 

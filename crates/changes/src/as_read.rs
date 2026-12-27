@@ -9,17 +9,44 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use meridian_clock::Deadline;
 
+use crate::answering;
 use crate::assignment::{self, Assigned, Item, Mover};
+use crate::generation::Unread;
+use crate::last_switch;
 use crate::seat::{self, silent, silent_where_cancelled, Seat};
 use crate::token::Token;
 
 /// How a session on the record is opened.
 pub type OpenRecord = dyn Fn() -> Result<postgres::Client, String> + Send + Sync;
+
+/// [`OpenRecord`], a session refused for a right its login lacks told by its
+/// type.
+pub type OpenByType = dyn Fn() -> Result<postgres::Client, Unread> + Send + Sync;
+
+/// `open`'s sessions, none of its refusals told as a right lacked.
+pub fn by_type(open: &Arc<OpenRecord>) -> Arc<OpenByType> {
+    let open = Arc::clone(open);
+    Arc::new(move || open().map_err(Unread::Failed))
+}
+
+/// A session `open` makes for an ask given a time, or that the record is
+/// silent.
+pub fn opened(
+    open: impl FnOnce() -> Result<postgres::Client, String>,
+) -> Result<postgres::Client, String> {
+    let opened = open().map_err(|failed| silent(&failed));
+    #[cfg(feature = "scratch")]
+    let opened = opened.map(|mut client| {
+        crate::scratch::read_only::opened(&mut client);
+        client
+    });
+    opened
+}
 
 /// How long a read of the record made under a store's lock is waited for:
 /// below the second a store's own transaction may stand idle, so the act is
@@ -43,7 +70,8 @@ static ASKING: AtomicUsize = AtomicUsize::new(0);
 static LOOKING: AtomicUsize = AtomicUsize::new(0);
 
 /// `ask`'s answer, waited for no longer than [`ANSWERS_WITHIN`]: past it the
-/// record is silent. The ask itself ends when its connection does.
+/// record is silent, and the ask is ended with its session
+/// just after ([`answering::given_up_at`]).
 pub fn in_time<T: Send + 'static>(
     ask: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
@@ -88,16 +116,26 @@ impl Asks {
     /// What `read` reads in a session on the record `open` opens, which may
     /// list a store's items: a record that has not answered its first
     /// statement within [`ANSWERS_WITHIN`] is silent, and one that has is
-    /// given [`LISTS_WITHIN`] in all, the opening with it.
+    /// given [`LISTS_WITHIN`] in all, the opening with it; neither past its
+    /// caller's own time ([`answering::until`]).
     pub fn list_in_time<T: Send + 'static>(
         &self,
         open: &Arc<OpenRecord>,
         read: impl FnOnce(&mut postgres::Client) -> Result<T, String> + Send + 'static,
     ) -> Result<T, String> {
-        let (answered_by, listed_by) = (
-            Deadline::after(ANSWERS_WITHIN),
-            Deadline::after(LISTS_WITHIN),
-        );
+        self.list_in_time_by_type(&by_type(open), read)
+            .map_err(|unread| unread.to_string())
+    }
+
+    /// [`Self::list_in_time`], a session refused for a right its login lacks
+    /// told by its type and never as the record's silence.
+    pub fn list_in_time_by_type<T: Send + 'static>(
+        &self,
+        open: &Arc<OpenByType>,
+        read: impl FnOnce(&mut postgres::Client) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, Unread> {
+        let (answers_within, answered_by) = answering::within(ANSWERS_WITHIN);
+        let (lists_within, listed_by) = answering::within(LISTS_WITHIN);
         let asked = self.began(answered_by);
         let ask = Ask(self.clone(), asked.map_err(|why| silent(&why))?);
         let (say, said) = mpsc::channel();
@@ -105,29 +143,36 @@ impl Asks {
         std::thread::Builder::new()
             .name("record-list".into())
             .spawn(move || {
-                let answered = open().map_err(|failed| silent(&failed));
-                let read = answered.and_then(|mut client| {
+                answering::given_up_at(answered_by);
+                let mut lacks = None;
+                let opening = || {
+                    open().map_err(|failed| {
+                        lacks = failed.no_right().then(|| failed.clone());
+                        failed.to_string()
+                    })
+                };
+                let read = opened(opening).and_then(|mut client| {
                     client
                         .simple_query("SELECT 1")
                         .map_err(|failed| silent(&failed.to_string()))?;
                     ask.waited_for_until(listed_by);
+                    answering::given_up_at(listed_by);
                     let _ = say.send(None);
                     read(&mut client).map_err(silent_where_cancelled)
                 });
+                let read = read.map_err(|failed| lacks.unwrap_or(Unread::Failed(failed)));
                 let _ = say.send(Some(read));
                 drop(ask);
             })
             .map_err(|failed| silent(&failed.to_string()))?;
-        let (mut within, mut until) = (ANSWERS_WITHIN, answered_by);
+        let (mut within, mut until) = (answers_within, answered_by);
         loop {
             match said.recv_timeout(until.left()) {
                 Ok(Some(read)) => return read,
-                Ok(None) => (within, until) = (LISTS_WITHIN, listed_by),
+                Ok(None) => (within, until) = (lists_within, listed_by),
                 Err(_) => {
-                    return Err(silent(&format!(
-                        "not answered within {} ms",
-                        within.as_millis()
-                    )))
+                    let failed = format!("not answered within {} ms", within.as_millis());
+                    return Err(Unread::Failed(silent(&failed)));
                 }
             }
         }
@@ -198,6 +243,7 @@ fn each_within<'a, T: Send + 'static, L: FnOnce() -> T + Send + 'static>(
                 .name("database-read".into())
                 .spawn(move || {
                     let _ask = ask;
+                    answering::given_up_at(until);
                     let _ = answer.send(Ok(look()));
                 })
                 .map_err(|failed| failed.to_string())
@@ -230,19 +276,67 @@ fn answered<T: Send + 'static>(
         return Err(silent(&format!("{before} reads are not answered")));
     }
     let (answer, answered) = mpsc::channel();
+    let until = Deadline::after(ANSWERS_WITHIN);
     std::thread::Builder::new()
         .name("record-read".into())
         .spawn(move || {
             let _asking = asking;
+            answering::given_up_at(until);
             let _ = answer.send(ask());
+            close_left();
         })
         .map_err(|failed| silent(&failed.to_string()))?;
-    answered.recv_timeout(ANSWERS_WITHIN).unwrap_or_else(|_| {
+    answered.recv_timeout(until.left()).unwrap_or_else(|_| {
         Err(silent(&format!(
             "not answered within {} ms",
             ANSWERS_WITHIN.as_millis()
         )))
     })
+}
+
+/// The kept sessions dropped and not closed yet.
+static LEFT: Mutex<Vec<postgres::Client>> = Mutex::new(Vec::new());
+
+/// A session on the record kept from one ask to the next, or by an ask that
+/// may be refused unasked. Closing one waits for its server, and whoever
+/// drops it may hold a lock: it is closed by a read of the record, in the
+/// time that has, never by the thread that drops it. No read to be had, the
+/// next one closes it.
+pub struct Kept(Option<postgres::Client>);
+
+impl Kept {
+    pub fn new(client: postgres::Client) -> Self {
+        Self(Some(client))
+    }
+
+    /// The session itself, for the thread of an ask, which may wait for it.
+    pub fn taken(mut self) -> postgres::Client {
+        self.0.take().expect("held until taken or dropped")
+    }
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        if let Some(client) = self.0.take() {
+            let mut left = LEFT.lock().unwrap_or_else(PoisonError::into_inner);
+            left.push(client);
+            drop(left);
+            // Its thread closes what is left once it has answered.
+            let _ = in_time(|| Ok(()));
+        }
+    }
+}
+
+/// Each session left is closed here, one at a time: another read closes the
+/// next while this one waits.
+fn close_left() {
+    let next = || {
+        let mut left = LEFT.lock().unwrap_or_else(PoisonError::into_inner);
+        left.pop()
+    };
+    while let Some(client) = next() {
+        drop(client);
+    }
 }
 
 /// The item's row and the actor's seat as an act read them.
@@ -254,7 +348,7 @@ pub struct AsRead {
     seat: Seat,
     actor: Mover,
     /// One session for the acts made on one reading.
-    session: Arc<Mutex<Option<postgres::Client>>>,
+    session: Arc<Mutex<Option<Kept>>>,
 }
 
 impl AsRead {
@@ -314,30 +408,49 @@ impl AsRead {
         })
     }
 
-    /// Whether the record still says what this act goes by, or why the act
-    /// is not made: its row or its actor's seat changed, or the record silent.
-    pub fn still(&self) -> Result<(), String> {
+    /// The database the item's last move came from, where the change of its
+    /// switch says so ([`last_switch::source_of`]), read before a lock is
+    /// held on what it is for: a row still as this reading has it, asked
+    /// under the lock ([`Self::still`]), was switched by no other since.
+    pub fn moved_from(&self) -> Result<Option<u32>, String> {
+        let (item, row) = (self.item.clone(), self.row.clone());
+        self.ask(move |client| last_switch::source_of(client, &item, &row))
+    }
+
+    /// What `read` answers in this reading's session, or in a new one where
+    /// it has none that answers, in the time a read of the record has.
+    fn ask<T: Send + 'static>(
+        &self,
+        read: impl Fn(&mut postgres::Client) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
         let ask = self.clone();
-        let (row, held) = in_time(move || {
-            let read = |client: &mut postgres::Client| {
-                let row = assignment::now(client, &ask.item)?;
-                Ok::<_, String>((row, seat::now(client, &ask.seat)?))
+        in_time(move || {
+            let keeps = |client| {
+                if let Ok(mut kept) = ask.session.lock() {
+                    *kept = Some(Kept::new(client));
+                }
             };
             let kept = ask.session.lock().ok().and_then(|mut kept| kept.take());
-            if let Some(mut client) = kept {
+            if let Some(mut client) = kept.map(Kept::taken) {
                 if let Ok(answer) = read(&mut client) {
-                    if let Ok(mut kept) = ask.session.lock() {
-                        *kept = Some(client);
-                    }
+                    keeps(client);
                     return Ok(answer);
                 }
             }
-            let mut client = (ask.open)().map_err(|failed| silent(&failed))?;
+            let mut client = opened(&*ask.open)?;
             let answer = read(&mut client).map_err(silent_where_cancelled)?;
-            if let Ok(mut kept) = ask.session.lock() {
-                *kept = Some(client);
-            }
+            keeps(client);
             Ok(answer)
+        })
+    }
+
+    /// Whether the record still says what this act goes by, or why the act
+    /// is not made: its row or its actor's seat changed, or the record silent.
+    pub fn still(&self) -> Result<(), String> {
+        let (item, seat) = (self.item.clone(), self.seat.clone());
+        let (row, held) = self.ask(move |client| {
+            let row = assignment::now(client, &item)?;
+            Ok((row, seat::now(client, &seat)?))
         })?;
         let item = &self.item.item;
         if row.as_ref() != Some(&self.row) {

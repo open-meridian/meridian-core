@@ -21,10 +21,9 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
-use meridian_changes::as_read::in_time;
+use meridian_changes::as_read::{in_time, opened};
 use meridian_changes::assignment::{self, Assigned, Change, Item, Mover, NotSet};
 use meridian_changes::moves::points;
-use meridian_changes::seat::silent;
 use meridian_clock::Deadline;
 
 use super::placing::{Placing, LAKE};
@@ -143,7 +142,7 @@ impl PostgresStore {
         };
         let (open, of) = (Arc::clone(&placing.open), partition.to_string());
         let (above, read) = in_time(move || {
-            let mut client = open().map_err(|failed| silent(&failed))?;
+            let mut client = opened(&*open)?;
             let above = owed_above(&mut client, &of)?;
             Ok((above, assignment::now(&mut client, &item(&of))?))
         })
@@ -220,7 +219,8 @@ impl PostgresStore {
             read,
             children: children.clone(),
         };
-        if let Err(not) = assignment::set(&*placing.open, &item(parent), &split, &by) {
+        if let Err(not) = assignment::set(&placing.asks, &placing.open, &item(parent), &split, &by)
+        {
             self.owed_splits.owe(parent, true, &not.to_string());
         }
     }
@@ -309,12 +309,11 @@ impl PostgresStore {
     /// The ranges split in this database whose row the take `by` still
     /// answered with, beside every one split here: the ownership record owes
     /// the split of each, whoever made it. Asked of this database alone.
-    /// None where it is not read, which is said.
     fn taken_unsplit(
         &self,
         conn: &mut Connection,
         by: &meridian_changes::TookOver,
-    ) -> (Vec<String>, BTreeSet<String>) {
+    ) -> Result<(Vec<String>, BTreeSet<String>)> {
         let held: BTreeSet<&str> = by
             .items
             .iter()
@@ -322,33 +321,27 @@ impl PostgresStore {
             .map(|held| held.item.as_str())
             .collect();
         if held.is_empty() {
-            return Default::default();
+            return Ok(Default::default());
         }
-        match self.split_here(conn, &[]) {
-            Ok(split) => {
-                let owed = split.iter().filter(|range| held.contains(range.as_str()));
-                (owed.cloned().collect(), split)
-            }
-            Err(failed) => {
-                tracing::warn!(
-                    %failed,
-                    "the ranges split here were not read at the take: a split the ownership \
-                     record does not hold is made at the next take"
-                );
-                Default::default()
-            }
-        }
+        let split = self.split_here(conn, &[]).map_err(unavailable)?;
+        let owed = split.iter().filter(|range| held.contains(range.as_str()));
+        Ok((owed.cloned().collect(), split))
     }
 
     /// Each split `by`'s raise here found owed ([`Self::taken_unsplit`])
     /// left for the next write of its dataset, on the look's own connection
     /// and with the record not asked: every writer waits for the look (DL
     /// 2026-12-24 22:37, 4).
-    pub(super) fn owe_taken_splits(&self, conn: &mut Connection, by: &meridian_changes::TookOver) {
-        for parent in self.taken_unsplit(conn, by).0 {
+    pub(super) fn owe_taken_splits(
+        &self,
+        conn: &mut Connection,
+        by: &meridian_changes::TookOver,
+    ) -> Result<()> {
+        for parent in self.taken_unsplit(conn, by)?.0 {
             self.owed_splits
                 .owe(&parent, false, "found at this writer's raise");
         }
+        Ok(())
     }
 
     /// At this writer's take of its seat, `by`: each split owed
@@ -361,7 +354,11 @@ impl PostgresStore {
         mut conn: Connection,
         by: &meridian_changes::TookOver,
     ) {
-        let (owed, split) = self.taken_unsplit(&mut conn, by);
+        // Not read: owed already, by its raise.
+        let (owed, split) = self.taken_unsplit(&mut conn, by).unwrap_or_else(|failed| {
+            tracing::warn!(%failed, "the ranges split here were not read at the take");
+            Default::default()
+        });
         // Not held while the record is asked.
         drop(conn);
         if owed.is_empty() {
@@ -440,11 +437,10 @@ impl PostgresStore {
         let end = the_writes_end();
         let (asked, of) = (Arc::clone(&placing.open), item(parent));
         let read = in_time(move || {
-            let mut client = ending_by(&*asked, end).map_err(|failed| silent(&failed))?;
+            let mut client = opened(|| ending_by(&*asked, end))?;
             assignment::now(&mut client, &of)
         })
         .map_err(NotSet::Failed)?;
-        let open = || ending_by(&*placing.open, end);
         let (Some(read), Some(children)) = (read, children_of(parent)) else {
             return Ok(());
         };
@@ -461,6 +457,12 @@ impl PostgresStore {
             ..read
         };
         let split = Change::Split { read, children };
-        assignment::set(&open, &item(parent), &split, by).map(|_| ())
+        let asked = Arc::clone(&placing.open);
+        let open: Arc<OpenRecord> = Arc::new(move || ending_by(&*asked, end));
+        // No later than the write's own end, a record that does not answer
+        // with it.
+        meridian_changes::answering::until(end, || {
+            assignment::set(&placing.asks, &open, &item(parent), &split, by).map(|_| ())
+        })
     }
 }

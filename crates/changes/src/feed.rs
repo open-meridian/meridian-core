@@ -158,4 +158,42 @@ impl Follower {
             relisted: false,
         })
     }
+
+    /// [`Self::follow`], to the feed's end: a follower more than [`MOST`]
+    /// changes behind reads on until none are left.
+    pub fn follow_to_end(
+        &mut self,
+        client: &mut impl postgres::GenericClient,
+    ) -> Result<(), String> {
+        loop {
+            let followed = self.follow(client)?;
+            if followed.relisted || followed.read < MOST as usize {
+                return Ok(());
+            }
+        }
+    }
+
+    /// `held` as it stands now -- `store`'s items listed where there is
+    /// none -- every item of it to the feed's end. The caller holds no lock
+    /// meanwhile, and keeps the answer by [`Self::kept`].
+    pub fn now(
+        held: Option<Self>,
+        client: &mut impl postgres::GenericClient,
+        store: &str,
+    ) -> Result<Self, String> {
+        let Some(mut follower) = held else {
+            return Self::list(client, store, None);
+        };
+        follower.follow_to_end(client)?;
+        Ok(follower)
+    }
+
+    /// This in `held`'s place, unless one asked beside it is further on.
+    pub fn kept(self, held: &mut Option<Self>) -> &Self {
+        let kept = match held.take() {
+            Some(further) if further.watermark > self.watermark => further,
+            _ => self,
+        };
+        held.insert(kept)
+    }
 }

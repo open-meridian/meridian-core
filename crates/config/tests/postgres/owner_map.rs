@@ -198,10 +198,10 @@ fn changes_after_a_position_are_the_items_a_take_a_move_and_a_raise_touched() {
     );
     assert!(taken.entries.iter().all(|e| e.epoch == mover.seat.epoch));
 
-    let open = || postgres::Client::connect(&url, postgres::NoTls).map_err(|e| e.to_string());
+    let open = super::assignment::opener(&url);
     let p1 = item("bor", "P1");
     let intended = intent(&mut record, "P1", (1, 1));
-    assignment::set(&open, &p1, &intended, &mover).unwrap();
+    assignment::set(&Default::default(), &open, &p1, &intended, &mover).unwrap();
     let moving = read(&mut record, Some(taken.position), &all()).unwrap();
     assert_eq!(items(&moving), ["P1"]);
     assert_eq!(moving.entries[0].state, OwnerMapEntryState::Moving as i32);
@@ -213,7 +213,7 @@ fn changes_after_a_position_are_the_items_a_take_a_move_and_a_raise_touched() {
         kind: Moved::Partition,
         closed_sequence: 0,
     };
-    assignment::set(&open, &p1, &switch, &mover).unwrap();
+    assignment::set(&Default::default(), &open, &p1, &switch, &mover).unwrap();
     let moved = read(&mut record, Some(moving.position), &all()).unwrap();
     assert_eq!(items(&moved), ["P1"]);
     assert_eq!(moved.entries[0].owner_segment, "g1");
@@ -237,17 +237,17 @@ fn changes_after_a_position_are_the_items_a_take_a_move_and_a_raise_touched() {
 fn an_item_above_its_groups_seat_is_answered_at_its_own_epoch() {
     let (url, _store, mut record) = mapped("map_item_epoch");
     let mover = mover(&mut record, "bor-0", (None, 4));
-    let open = || postgres::Client::connect(&url, postgres::NoTls).map_err(|e| e.to_string());
+    let open = super::assignment::opener(&url);
     let p1 = item("bor", "P1");
     let intended = intent(&mut record, "P1", (1, 1));
-    assignment::set(&open, &p1, &intended, &mover).unwrap();
+    assignment::set(&Default::default(), &open, &p1, &intended, &mover).unwrap();
     let from = read(&mut record, None, &all()).unwrap().position;
     let switch = Change::Switch {
         read: assignment::now(&mut record, &p1).unwrap().unwrap(),
         kind: Moved::Partition,
         closed_sequence: 0,
     };
-    let switched = assignment::set(&open, &p1, &switch, &mover).unwrap();
+    let switched = assignment::set(&Default::default(), &open, &p1, &switch, &mover).unwrap();
     let recorded = assignment::now(&mut record, &p1).unwrap().unwrap();
     assert_eq!(recorded.item_epoch, Some(switched.epoch));
     let answered = |record: &mut postgres::Client, from| {
@@ -288,7 +288,7 @@ fn a_split_items_children_are_answered_after_a_position() {
             epoch: epoch as u64,
         },
     };
-    let open = || postgres::Client::connect(&url, postgres::NoTls).map_err(|e| e.to_string());
+    let open = super::assignment::opener(&url);
     let parent = item("lake", "feed-1:minute");
     let from = read(&mut record, None, &all()).unwrap().position;
     let halves = ["feed-1:minute/0000-7fff", "feed-1:minute/8000-ffff"];
@@ -296,7 +296,7 @@ fn a_split_items_children_are_answered_after_a_position() {
         read: assignment::now(&mut record, &parent).unwrap().unwrap(),
         children: halves.map(str::to_string),
     };
-    let token = assignment::set(&open, &parent, &split, &mover).unwrap();
+    let token = assignment::set(&Default::default(), &open, &parent, &split, &mover).unwrap();
     let of_the_dataset = Asked {
         datasets: Some(vec!["feed-1:minute".into()]),
         ..all()

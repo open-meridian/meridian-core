@@ -10,7 +10,8 @@ use meridian_changes::seat::silent;
 use super::*;
 
 /// `failed`, a read of the record over many items, named as its silence
-/// whatever it is.
+/// whatever it is, its own words after that.
+// INTERIM(v33): a listing of the record refused for any cause, a right the member's login lacks among them, is answered as the control database's silence, with the record's own words after it (by reading; no test); ended by the store's asks of the record failing by type, as a take of the seat does
 fn named_silent(failed: String) -> String {
     match failed.contains(meridian_changes::seat::CONTROL_SILENT) {
         true => failed,
@@ -20,18 +21,17 @@ fn named_silent(failed: String) -> String {
 
 impl PostgresStore {
     /// The record followed for the partitions this member does not reach
-    /// ([`meridian_changes::reach`]): as it starts and every few seconds.
+    /// ([`meridian_changes::reach`]): as it starts and every few seconds,
+    /// within the bound a listing of the record has.
     /// Nothing where no record is wired.
     pub fn look_out_of_reach(&self) -> std::result::Result<(), String> {
-        // INTERIM(v32): this ask of the record, as a member starts and on its timer, has no bound, nor have the owners an act or a read finds there, the sweep's list of moves to finish, and the writes of an account's switch, an item's assignment and a take: a record that takes the connection and answers nothing holds each as long as it does (by reading; no test), until PR 1c bounds each as the asks for an account are
         let Some(placing) = self.placing.get() else {
             return Ok(());
         };
-        let mut client = (placing.open)()?;
-        placing
-            .reach
-            .look(&mut client, self.databases_run())
-            .map(|_| ())
+        let (reach, databases) = (Arc::clone(&placing.reach), self.databases_run());
+        placing.asks.list_in_time(&placing.open, move |client| {
+            reach.look(client, databases).map(|_| ())
+        })
     }
 
     /// The partitions in a database this member does not run, by the record
@@ -83,6 +83,7 @@ impl PostgresStore {
     /// Where some partition is out of reach, an account's is the record's:
     /// a row here may be of a book an older binary began again. One the
     /// record does not answer for is its row's here, where it has one.
+    // INTERIM(v33): an account moved out of the partition it starts in, then begun again in database 0 by a binary from before the record at a lowered count of databases, has two books once the count is raised: acts and reads naming it go by the record, but no sweep names the second book, and a read of every account gives both (by reading; no test); one begun again in the partition the record holds it in is named with that partition, held unserved as open in two databases; ended by the sweep comparing each account's row with the record's
     fn reached_by(&self, out: &Out, account_id: &str) -> Result<()> {
         let partition = match self.recorded(account_id) {
             Ok(Some(Some(partition))) => Some(partition),

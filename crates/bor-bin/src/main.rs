@@ -81,6 +81,18 @@ fn run() -> Result<(), String> {
             if let Some(serving) = var("MERIDIAN_SERVING_DATABASE_URL") {
                 meridian_member::provision::provision_brought(&serving, &url)?;
             }
+            // From before the ownership record: refused before any of its
+            // schema is applied. After it is provisioned, which makes the
+            // database this reads and its login where they are not there.
+            meridian_member::before_the_record::refused(
+                "the book's database",
+                &url,
+                meridian_member::before_the_record::Before::Version {
+                    history: "book_schema_migration",
+                    last: meridian_bor::migrations::LAST_BEFORE_THE_RECORD,
+                    latest: meridian_bor::migrations::latest(),
+                },
+            )?;
             meridian_member::migrate_once_it_answers(
                 "the book's database",
                 &url,
@@ -109,8 +121,9 @@ fn run() -> Result<(), String> {
             // database's heads and journals (M2 2.5): the conductor's
             // migrate, which made the record's functions, ran before.
             // Then its heads still at generation 0 stamped with the
-            // record's (M2 2.5, 3.1): no head sits at 0 with a live epoch.
-            let generation = meridian_member::record::seed_groups(
+            // record's (M2 2.5, 3.1), before the store's seed passes: no
+            // head sits at 0 with a live epoch once a take is let through.
+            meridian_member::record::seed_groups(
                 "bor",
                 &url,
                 // Read before the seed: every session made of it is the
@@ -143,23 +156,12 @@ fn run() -> Result<(), String> {
                         ..Default::default()
                     })
                 },
+                |generation| {
+                    PostgresStore::connect(&url, 1)
+                        .and_then(|store| store.stamp_generation(generation))
+                        .map_err(|failed| failed.to_string())
+                },
             )?;
-            if let Some(generation) = generation {
-                // Waited for and made again as the seed is: the stamp
-                // writes only heads still at generation 0.
-                meridian_member::seed_once_it_answers(
-                    "the book's database",
-                    &[("the book's database", url.as_str())],
-                    || {
-                        PostgresStore::connect(&url, 1)
-                            .and_then(|store| store.stamp_generation(generation))
-                            .map_err(|failed| failed.to_string())
-                    },
-                )
-                .map_err(|failed| {
-                    format!("the heads could not be stamped with generation {generation}: {failed}")
-                })?;
-            }
             return Ok(());
         }
         Some("rebuild") => {
@@ -253,6 +255,7 @@ fn run() -> Result<(), String> {
         groups.count(),
         Some(partitions),
     );
+    // INTERIM(v33): a writer's or a standby's start waits, not ready, until every book database has connected and verified, so while one of several does not answer no member started again comes up, though its own group's database answers: the accounts of a group with no other member running wait for the silent database, their acts refused or unanswered and asked again by their callers; one already running goes on, and nothing is lost; a member already running takes the seat meanwhile and serves what the others hold (seats.rs::a_database_silent_at_the_raise_refuses_its_items_by_name_and_the_rest_are_served), and a group left with no running member is not served until the silent one answers; ended by v33's first store item, a writer's start on the readers' second constructor (DL 2026-12-25)
     let mut stores = Vec::new();
     for (d, url) in databases.urls().iter().enumerate() {
         stores.push(connect(d, url)?);
@@ -394,6 +397,7 @@ fn run() -> Result<(), String> {
             // databases was raised).
             // Read from the ownership record, by its replicas too, which
             // take no seat; a record that does not answer is waited for.
+            // INTERIM(v33): a reader whose login lacks a right on the ownership record says that the control database does not answer, the record's own words after it, and asks again each second, not ready, until it is granted (by reading; no test); ended by a reader's sessions on the record being refused by type, as a seat's are
             let through = meridian_member::record::reading_from_env()?;
             let (replica, replicas) = replica.clone().unzip();
             let mut reads = every_database.clone();
@@ -432,7 +436,7 @@ fn run() -> Result<(), String> {
                     .await;
                 }
             });
-            // INTERIM(v32): a reader starts by the heads of every book database, so while one is silent no reader started again comes up, and the reads of the others' accounts have the readers left and the writers alone; one running goes on, until PR 1c starts it on the databases that answer
+            // INTERIM(v32): a reader's start waits, not ready, until every book database has connected and verified, so while one of several does not answer no reader started again comes up; one already running goes on until it next reconciles with its writer (the writer's first answer or restart, or a read answered from the primary past its wait), which reads every database's heads and leaves it unready past its lag bound until the silent one answers; the writers answer for the accounts meanwhile, and nothing is lost or answered from behind; ended by the readers' start PR, before the release
             let start = tokio::task::block_in_place(|| meridian_bor::Store::heads(record.as_ref()))
                 .map_err(|failed| format!("the book's heads could not be read: {failed}"))?;
             let followed = meridian_member::member::Followed::from_heads(start);

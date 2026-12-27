@@ -63,6 +63,10 @@ pub struct MemoryStore {
     /// The read of the aliases that fails, counted down to it.
     #[cfg(test)]
     aliases_fail_in: Mutex<Option<usize>>,
+    /// Whether an alias is refused, as a store whose database does not
+    /// answer refuses it.
+    #[cfg(test)]
+    aliases_refused: std::sync::atomic::AtomicBool,
     /// A dataset whose writes are refused as held until a time, as a store
     /// refuses a range a move is switching.
     #[cfg(test)]
@@ -103,6 +107,9 @@ pub struct MemoryStore {
     #[cfg(test)]
     #[allow(clippy::type_complexity)]
     heads_read: Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
+    /// Whether the next batch's answer is lost, the batch committed.
+    #[cfg(test)]
+    answer_lost: std::sync::atomic::AtomicBool,
 }
 
 impl MemoryStore {
@@ -126,6 +133,13 @@ impl MemoryStore {
     #[cfg(test)]
     pub(crate) fn fail_aliases_read(&self, nth: usize) {
         *self.aliases_fail_in.lock().unwrap() = Some(nth);
+    }
+
+    /// Refuse every alias from now (`refused`), or keep them again.
+    #[cfg(test)]
+    pub(crate) fn refuse_aliases(&self, refused: bool) {
+        self.aliases_refused
+            .store(refused, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Refuse `dataset`'s writes as held for `long` from now: what a store
@@ -210,6 +224,13 @@ impl MemoryStore {
         *self.heads_read.lock().unwrap() = Some(std::sync::Arc::new(read));
     }
 
+    /// Commit the next batch [`Store::record`] is given, and lose its answer.
+    #[cfg(test)]
+    pub(crate) fn lose_the_next_answer(&self) {
+        self.answer_lost
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Hold this store's writer at `epoch`, as a deposed writer holds the
     /// one it had: what a test of the fence does.
     #[cfg(test)]
@@ -279,9 +300,9 @@ pub(crate) fn number(
 /// The-lake rule 5 (step 3d; ruled 2026-11-12): a row key fixes its valid
 /// time and its first subject. A part restating a key held -- or one an
 /// earlier part of the batch keeps -- under another valid time, or another
-/// first subject that is not the record replacing or merged into it
-/// (`same_record`, which follows the alias), is refused whole, naming the
-/// field. A key's every new version keeps it, a confirmation's too (a fact
+/// first subject that is another record's, not one replaced by or merged
+/// into the same (`same_record`, which follows the alias), is refused
+/// whole, naming the field. A key's every new version keeps it, a confirmation's too (a fact
 /// a later filing repeats or restates carries its own published time in
 /// its source times, under the key's first valid time). `None` for a part
 /// that keeps the rule; a refused part's keys are not held for the parts
@@ -344,23 +365,16 @@ pub(crate) fn rule_five(
         .collect()
 }
 
-/// Whether two subjects name one record: either replaced by, or merged
-/// into, the other, followed through `aliases` (replaced to the one that
-/// stays) as the lake follows a placeholder's replacement.
+/// Whether two subjects name one record: replaced by, or merged into, one
+/// another or one that stays, each followed through `aliases` (replaced to
+/// the one that stays) as the lake follows a placeholder's replacement. A
+/// record is replaced by one other, so two that meet stay as the same.
 pub(crate) fn same_record(aliases: &BTreeMap<String, String>, was: &str, is: &str) -> bool {
-    let reaches = |from: &str, to: &str| {
-        let mut at = from;
-        for _ in 0..64 {
-            match aliases.get(at) {
-                Some(next) if next == to => return true,
-                Some(next) => at = next,
-                None => return false,
-            }
-        }
-        false
+    let followed = |from| {
+        std::iter::successors(Some(from), |at: &&str| aliases.get(*at).map(String::as_str)).take(65)
     };
-    // INTERIM(v32): two records each replaced by a third are one record, but a key held under one and sent under the other is refused as another record's (INVALID_ARGUMENT; sent under the one that stays it is taken); ended by rows PR 1c, where `same_record` compares the records the two subjects stay as
-    was == is || reaches(was, is) || reaches(is, was)
+    let of_was: Vec<&str> = followed(was).collect();
+    followed(is).any(|at| of_was.contains(&at))
 }
 
 /// [`number`], for several batches of one dataset numbered in turn as one
@@ -576,6 +590,10 @@ impl Store for MemoryStore {
         held.rows.extend(done.rows.iter().cloned());
         let mut done = done;
         done.committed_under(dataset, epoch);
+        #[cfg(test)]
+        if (self.answer_lost).swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err(StoreError::Unavailable("the answer was lost".into()));
+        }
         Ok(done)
     }
 
@@ -973,8 +991,12 @@ impl Store for MemoryStore {
 
     fn heads(&self) -> Result<BTreeMap<String, u64>> {
         #[cfg(test)]
-        if let Some(read) = self.heads_read.lock().unwrap().clone() {
-            read();
+        {
+            // Let go before it runs: what it does may read them too.
+            let read = self.heads_read.lock().unwrap().clone();
+            if let Some(read) = read {
+                read();
+            }
         }
         Ok(self.lock().heads.clone())
     }
@@ -1109,6 +1131,13 @@ impl Store for MemoryStore {
     }
 
     fn keep_alias(&self, replaced: &str, stays: &str, at_ns: i64) -> Result<()> {
+        #[cfg(test)]
+        if self
+            .aliases_refused
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(StoreError::Unavailable("the alias is not kept".into()));
+        }
         let mut held = self.lock();
         if held.aliases.contains_key(replaced) {
             return Ok(());

@@ -1,6 +1,6 @@
 //! What the book answers of a partition whose row in the record names a
 //! writer group the store no longer has (M5 5.3; the owner map's rule,
-//! migration 0050).
+//! migration 0051).
 
 use super::*;
 

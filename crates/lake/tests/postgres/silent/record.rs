@@ -16,8 +16,8 @@ use meridian_lake::partition_moves::{Asked, Ended, Mover, OpenRecord, Settings};
 
 /// The record behind a server that can stop answering: it takes sessions
 /// then and says nothing to them.
-struct Record {
-    open: Arc<OpenRecord>,
+pub(super) struct Record {
+    pub(super) open: Arc<OpenRecord>,
     /// The session from which on it says nothing.
     silent_from: Arc<AtomicUsize>,
     opened: Arc<AtomicUsize>,
@@ -25,7 +25,7 @@ struct Record {
 }
 
 impl Record {
-    fn behind(record: &Scratch) -> Record {
+    pub(super) fn behind(record: &Scratch) -> Record {
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = server.local_addr().unwrap().port();
         let silent_from = Arc::new(AtomicUsize::new(usize::MAX));
@@ -46,23 +46,23 @@ impl Record {
         }
     }
 
-    fn opened(&self) -> usize {
+    pub(super) fn opened(&self) -> usize {
         self.opened.load(Ordering::SeqCst)
     }
 
     /// Silent once `more` sessions more were answered.
-    fn hangs_after(&self, more: usize) {
+    pub(super) fn hangs_after(&self, more: usize) {
         self.silent_from
             .store(self.opened() + more, Ordering::SeqCst);
     }
 
-    fn answers(&self) {
+    pub(super) fn answers(&self) {
         self.silent_from.store(usize::MAX, Ordering::SeqCst);
     }
 }
 
 /// What `act` answers, made on a thread of its own: it has to within 5 s.
-fn in_time<T: Send + 'static>(act: impl FnOnce() -> T + Send + 'static) -> T {
+pub(super) fn in_time<T: Send + 'static>(act: impl FnOnce() -> T + Send + 'static) -> T {
     let (said, answered) = mpsc::channel();
     std::thread::spawn(move || said.send(act()));
     answered
@@ -472,7 +472,14 @@ fn a_head_a_failover_brought_back_at_the_token_is_never_written_away_from_a_sile
     let away = Away::of(component, true, 0);
     let by = mover_of(&away.record)().unwrap();
     let set = |change| {
-        assignment::set(&*opener(&away.record), &item(&away.dataset), &change, &by).unwrap()
+        assignment::set(
+            &Default::default(),
+            &opener(&away.record),
+            &item(&away.dataset),
+            &change,
+            &by,
+        )
+        .unwrap()
     };
     set(assignment::Change::Intent {
         read: now(&away.record, &away.dataset),

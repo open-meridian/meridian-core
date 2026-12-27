@@ -895,6 +895,27 @@ class RolledBackAcrossNatsStep(unittest.TestCase):
         return made.name
 
 
+class ADatabaseIsAddedToABookOfSeveralPartitions(unittest.TestCase):
+    """The chart refuses a second database to a book of one partition, so the
+    reconfigure run raises the partitions in an upgrade before it."""
+
+    def test_the_partitions_are_raised_in_an_upgrade_before_the_databases(self):
+        asked = []
+
+        def upgraded(_s, _what, _groups, _held, *sets):
+            asked.append(dict(value.split("=") for value in sets))
+            return len(asked) == 1
+        with mock.patch.object(run, "groups_upgraded", upgraded), \
+                mock.patch.object(run, "no_lease_lapsed", lambda *_a, **_k: None), \
+                mock.patch.object(run, "groups_lowering_refused", lambda *_a: None), \
+                mock.patch.object(run, "where_now", dict):
+            run.two_groups_two_databases(Checks())
+        self.assertEqual(len(asked), 2, asked)
+        self.assertGreater(int(asked[0].get("bor.partitions", 1)), 1, asked)
+        self.assertNotIn("bor.databases", asked[0])
+        self.assertEqual(asked[1].get("bor.databases"), "2")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2, buffer=True)
 

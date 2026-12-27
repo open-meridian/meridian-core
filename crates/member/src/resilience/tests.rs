@@ -461,6 +461,42 @@ fn the_history_is_newest_first_and_paged() {
     assert_eq!(history.priorities().len(), 1);
 }
 
+/// A control log that names itself wherever it is read.
+struct Asked(&'static str, Arc<Mutex<Vec<&'static str>>>);
+
+impl meridian_changes::ChangeLog for Asked {
+    fn read_changes(
+        &self,
+        _: &str,
+        _: u64,
+        _: usize,
+    ) -> Result<meridian_changes::ReadChangesReply, meridian_changes::ReadError> {
+        self.1.lock().unwrap().push(self.0);
+        Ok(meridian_changes::ReadChangesReply::default())
+    }
+}
+
+/// The history asks a store's log only where the topic table names the
+/// conductor as an asker: the broker refuses it the instrument store's, and
+/// each such ask held every read of the page for its whole wait.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_history_asks_only_the_logs_the_conductor_may_read() {
+    let bus = Arc::new(Bus::single(
+        "conductor",
+        Arc::new(meridian_bus::MemoryBackend::new()),
+        Arc::new(meridian_clock::SystemClock),
+    ));
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    for source in sources::SOURCES {
+        let log = Arc::new(Asked(source.domain, asked.clone()));
+        meridian_changes::serve(&bus, source.domain, log);
+    }
+    History::default().catch_up(&bus).await;
+    let mut asked = asked.lock().unwrap().clone();
+    asked.sort_unstable();
+    assert_eq!(asked, ["book", "config", "lake", "street"]);
+}
+
 /// Step 3d, checkpoint 5, item 32: a plugin shard's take, recorded in the
 /// lake's control partition, is a history item at its own time.
 #[test]

@@ -34,7 +34,13 @@
 //! migration 0047; DL 2026-12-22): the parent's row deleted and its two
 //! children's made at its epoch, won only by the holder of its group's seat.
 
-use crate::generation::{end, said, session, Session};
+#[cfg(feature = "scratch")]
+use crate::scratch::read_only;
+use std::sync::Arc;
+
+use crate::as_read::{Asks, OpenRecord};
+use crate::changed::{changed, Came};
+use crate::generation::{end, said, Session};
 use crate::token::Token;
 
 /// Every refusal of an item's seed begins with this.
@@ -227,6 +233,8 @@ pub fn close_held_by(
 /// holds no row for it.
 pub fn now(client: &mut postgres::Client, item: &Item) -> Result<Option<Assigned>, String> {
     const READ: &str = "the read of the item (SELECT ownership_item_now)";
+    #[cfg(feature = "scratch")]
+    read_only::left_out(client, read_only::LeftOut::ItemNow);
     let row = client
         .query_one(
             // Every column it answers: `item_epoch` is absent before 0046.
@@ -236,6 +244,8 @@ pub fn now(client: &mut postgres::Client, item: &Item) -> Result<Option<Assigned
         .map_err(|failed| {
             crate::seat::silent_where_cancelled(format!("{READ}: {}", said(&failed)))
         })?;
+    #[cfg(feature = "scratch")]
+    read_only::opened(client);
     let read = || -> Result<Option<Assigned>, postgres::Error> {
         let Some(group) = row.try_get::<_, Option<i32>>(0)? else {
             return Ok(None);
@@ -521,7 +531,7 @@ pub enum Change {
 
 impl Change {
     /// The function it calls.
-    fn function(&self) -> &'static str {
+    pub fn function(&self) -> &'static str {
         match self {
             Self::Intent { .. } => "ownership_move_intent",
             Self::Switch { .. } => "ownership_move_switch",
@@ -570,9 +580,11 @@ pub enum NotSet {
     /// The record answered, and refused it: the seat it is made from is not
     /// its caller's at its token, or the row is not as its caller read it
     /// (an insert's: it exists); or its answer was lost and the row is read
-    /// back unchanged.
+    /// back unchanged, under its caller's seat still.
     Refused(String),
-    /// Nothing the record said of the row.
+    /// Not known: nothing the record said of the row, or an answer lost and
+    /// the row changed since, so that it may have landed. Or nothing was
+    /// sent, its caller having given up by then: its words say so.
     Failed(String),
 }
 
@@ -760,7 +772,8 @@ pub fn call(
 /// call sent and not yet run never lands after this answers; the row is
 /// read FOR SHARE ([`now`]), so a change in flight settles first. Only the
 /// holder of the seat a change is made from changes the row (0043), so a
-/// row as this change leaves it is this change's.
+/// row as this change leaves it is this change's. None is not "not made":
+/// a row changed since may have had it ([`not_made`]).
 pub fn landed(
     client: &mut postgres::Client,
     item: &Item,
@@ -798,11 +811,16 @@ pub fn landed(
                 && after.database == read.database
                 && after.moving_to == Some(*to)
         }
-        Change::Switch { read, .. } => read.moving_to.is_some_and(|(group, database)| {
+        Change::Switch {
+            read,
+            closed_sequence,
+            ..
+        } => read.moving_to.is_some_and(|(group, database)| {
             after.writer_group == group
                 && after.database == Some(database)
                 && after.moving_to.is_none()
                 && after.token.epoch > read.token.epoch
+                && after.closed_sequence == Some(*closed_sequence)
         }),
         Change::Abort { read } => {
             read.moving_to.is_some()
@@ -813,48 +831,100 @@ pub fn landed(
         Change::Assign {
             writer_group,
             database,
-        } => after.writer_group == *writer_group && after.database == Some(*database),
+        } => {
+            after.writer_group == *writer_group
+                && after.database == Some(*database)
+                && after.moving_to.is_none()
+        }
         Change::Split { .. } => false,
     };
     Ok(landed.then_some(after.token))
 }
 
-/// `change` on `item` for `mover`, on a session `open` makes; on an answer
-/// not known, read back on another, the lost one ended first (M2 2.3). The
-/// item's token where it was won or read back landed; why not otherwise
-/// ([`NotSet`]), and the mover holds nothing new.
+/// Whether `change` on `item`, not found landed, is known not to have been
+/// made: the row exactly as `mover` read it, its token included -- a first
+/// row's, none; a split's, its parent's -- and, read after it, the seat the
+/// change is made from still `mover`'s at its token (M2 2.3). Without the
+/// seat a row as read may be one changed and changed back by the seat's
+/// next holder.
+fn not_made(
+    client: &mut postgres::Client,
+    item: &Item,
+    change: &Change,
+    mover: &Mover,
+) -> Result<bool, String> {
+    let (as_read, writer_group) = match change {
+        // The store's group-0 writer moves its items (4.2).
+        Change::Intent { read, .. } | Change::Switch { read, .. } | Change::Abort { read } => {
+            (Some(read), 0)
+        }
+        Change::Split { read, .. } => (Some(read), read.writer_group),
+        Change::Assign { writer_group, .. } => (None, *writer_group),
+    };
+    if now(client, item)?.as_ref() != as_read {
+        return Ok(false);
+    }
+    seated_still(client, &item.store, writer_group, mover)
+}
+
+/// Whether the seat of `store`'s `writer_group` is `mover`'s at its token.
+fn seated_still(
+    client: &mut postgres::Client,
+    store: &str,
+    writer_group: u32,
+    mover: &Mover,
+) -> Result<bool, String> {
+    let seat = crate::seat::Seat {
+        store: store.into(),
+        writer_group,
+        // Not asked by: the read is of the seat's row.
+        writer_groups: 0,
+    };
+    let held = crate::seat::now(client, &seat)?;
+    Ok(held.holder.as_deref() == Some(mover.holder.as_str())
+        && (held.generation, held.epoch) == (mover.seat.generation, mover.seat.epoch))
+}
+
+/// `change` on `item` for `mover`, on a session `open` makes, in the time a
+/// change has ([`crate::changed`]), counted by `asks`; on an answer not
+/// known, read back on another, the lost one ended first (M2 2.3). It
+/// has three ends: made, the row as the change leaves it ([`landed`]), with
+/// the item's token; [`NotSet::Refused`], known not made ([`not_made`]); and
+/// [`NotSet::Failed`], not known, of any other row or none read. The mover
+/// holds nothing new but at the first.
 pub fn set(
-    open: &dyn Fn() -> Result<postgres::Client, String>,
+    asks: &Asks,
+    open: &Arc<OpenRecord>,
     item: &Item,
     change: &Change,
     mover: &Mover,
 ) -> Result<Token, NotSet> {
-    let failed = |words: String| NotSet::Failed(crate::seat::silent_where_cancelled(words));
-    let mut client = open().map_err(|words| NotSet::Failed(crate::seat::silent(&words)))?;
-    let sent_on = session(&mut client).map_err(failed)?;
-    let words = match call(&mut client, item, change, mover) {
-        Set::Won(token) => return Ok(token),
-        Set::Refused(words) => return Err(NotSet::Refused(words)),
-        Set::NotMade(words) => return Err(NotSet::Failed(words)),
-        Set::NotKnown(words) => words,
+    let (item, change, mover) = (item.clone(), change.clone(), mover.clone());
+    let asked = (item.clone(), change.clone(), mover.clone());
+    let calls = move |client: &mut postgres::Client| {
+        let (item, change, mover) = asked;
+        match call(client, &item, &change, &mover) {
+            Set::Won(token) => Ok(Came::To(token)),
+            Set::Refused(words) => Err(NotSet::Refused(words)),
+            Set::NotMade(words) => Err(NotSet::Failed(words)),
+            Set::NotKnown(words) => Ok(Came::NotKnown(words)),
+        }
     };
-    drop(client);
-    let mut again = open().map_err(|connect| {
-        failed(format!(
-            "{words}; the read-back could not connect: {connect}"
-        ))
-    })?;
-    match landed(&mut again, item, change, Some(&sent_on)) {
-        Ok(Some(token)) => Ok(token),
-        Ok(None) => Err(NotSet::Refused(format!(
-            "{} not made: its answer was lost ({words}), and the read-back finds {}'s item {} \
-             not as it would leave it",
+    changed(asks, open, calls, move |client, words| {
+        if let Some(token) = landed(client, &item, &change, None)? {
+            return Ok(Ok(token));
+        }
+        let Item { store, item: name } = &item;
+        if !not_made(client, &item, &change, &mover)? {
+            return Ok(Err(NotSet::Failed(format!(
+                "{words}; not known whether it landed: {store}'s item {name} has changed since \
+                 it was read, or the seat it was changed by"
+            ))));
+        }
+        Ok(Err(NotSet::Refused(format!(
+            "{} not made: its answer was lost ({words}), and the read-back finds {store}'s item \
+             {name} as it was read",
             change.refused(),
-            item.store,
-            item.item
-        ))),
-        Err(read) => Err(failed(format!(
-            "{words}; not known whether it landed: the read-back failed: {read}"
-        ))),
-    }
+        ))))
+    })
 }

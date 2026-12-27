@@ -13,7 +13,7 @@ use meridian_domain::v1::{
 
 /// A day's variation of a future `account` holds, booked through `bus` and
 /// kept under `named`.
-async fn booked(bus: &meridian_bus::Bus, account: &str, named: &str) {
+pub(in super::super) async fn booked(bus: &meridian_bus::Bus, account: &str, named: &str) {
     bus.serve(meridian_bor::service::RESOLVE_INSTRUMENT, |envelope| {
         let asked = ResolveInstrumentRequest::decode(&envelope.payload[..]).unwrap();
         let instrument = InstrumentRecord {

@@ -54,19 +54,40 @@ pub(super) fn merge_mark(into: &mut Mark, from: Mark) {
     }
 }
 
-/// A fanned-out read's cursor: the database it reached and that database's
-/// own cursor, `<d>:<cursor>`.
-pub(super) fn split_cursor(cursor: &str) -> Result<(usize, String)> {
-    if cursor.is_empty() {
-        return Ok((0, String::new()));
+/// A fanned-out read's cursor: the database it reached, the record's
+/// sequence its first page was read by, and that database's own cursor,
+/// `<d>@<sequence>:<cursor>`. One with no sequence, as the release before
+/// wrote it, is none this read gave.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct Reached {
+    pub database: usize,
+    pub first_read_at: u64,
+    pub within: String,
+}
+
+impl Reached {
+    /// None of an empty cursor: a first page.
+    pub(super) fn read(cursor: &str) -> Result<Option<Self>> {
+        if cursor.is_empty() {
+            return Ok(None);
+        }
+        let read = || {
+            let (reached, within) = cursor.split_once(':')?;
+            let (database, first_read_at) = reached.split_once('@')?;
+            Some(Self {
+                database: database.parse().ok()?,
+                first_read_at: first_read_at.parse().ok()?,
+                within: within.to_string(),
+            })
+        };
+        read().map(Some).ok_or_else(|| {
+            StoreError::Invalid(format!("cursor {cursor:?} is no cursor this read gave"))
+        })
     }
-    let (d, rest) = cursor.split_once(':').ok_or_else(|| {
-        StoreError::Invalid(format!("cursor {cursor:?} is no cursor this read gave"))
-    })?;
-    let d = d.parse().map_err(|_| {
-        StoreError::Invalid(format!("cursor {cursor:?} is no cursor this read gave"))
-    })?;
-    Ok((d, rest.to_string()))
+
+    pub(super) fn cursor(database: usize, first_read_at: u64, within: &str) -> String {
+        format!("{database}@{first_read_at}:{within}")
+    }
 }
 
 #[cfg(test)]
@@ -74,9 +95,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_fanned_cursor_names_its_database() {
-        assert_eq!(split_cursor("").unwrap(), (0, String::new()));
-        assert_eq!(split_cursor("1:abc:def").unwrap(), (1, "abc:def".into()));
-        assert!(split_cursor("nope").is_err());
+    fn a_fanned_cursor_names_its_database_and_what_its_first_page_was_read_by() {
+        assert_eq!(Reached::read("").unwrap(), None);
+        let reached = Reached {
+            database: 1,
+            first_read_at: 42,
+            within: "abc:def".into(),
+        };
+        assert_eq!(Reached::cursor(1, 42, "abc:def"), "1@42:abc:def");
+        assert_eq!(Reached::read("1@42:abc:def").unwrap(), Some(reached));
+        // The release before's, its inner cursor beginning with a number too.
+        for none in ["nope", "1:", "1:7:ACC-ONE", "1@:abc", "@4:abc"] {
+            let refused = Reached::read(none).unwrap_err().to_string();
+            assert!(refused.contains("is no cursor this read gave"), "{refused}");
+        }
     }
 }

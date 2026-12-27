@@ -518,7 +518,8 @@ fn an_abort_found_after_a_ranges_source_let_go_reopens_it_from_its_own_rows() {
     // The record's abort, found after the source let go.
     let moving = now(&record, &dataset);
     assignment::set(
-        &*opener(&record),
+        &Default::default(),
+        &opener(&record),
         &item(&dataset),
         &assignment::Change::Abort { read: moving },
         &seat().unwrap(),

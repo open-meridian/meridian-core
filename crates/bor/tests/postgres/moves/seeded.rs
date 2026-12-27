@@ -56,7 +56,8 @@ fn a_partition_let_go_by_a_move_undone_keeps_its_database_through_a_seed_and_is_
     deposed_across(&stores, &record, &partition, "bor-0-next");
     let seat = taken_by(&record, "bor-0-after");
     assignment::set(
-        &*opener(&record),
+        &Default::default(),
+        &opener(&record),
         &item(&partition),
         &assignment::Change::Abort {
             read: now(&record, &partition),

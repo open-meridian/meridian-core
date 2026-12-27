@@ -215,3 +215,103 @@ fn a_range_a_split_closed_is_not_seeded_as_an_item() {
         ]
     );
 }
+
+/// Whatever a session holds of what the stamp writes, the stamp waits for it
+/// holding no range that comes after it in the raise's order: the control
+/// head, the group rows, then the ranges by name. The second's row stands
+/// before the first's in the table, so a stamp that locks as it scans holds
+/// the second while it waits. Both cases are run before either is said.
+#[test]
+fn the_stamp_locks_what_it_writes_in_the_raises_order() {
+    let mut held_on = Vec::new();
+    for holds in [
+        "SELECT FROM lake_partition WHERE dataset = 'a:first' FOR UPDATE",
+        "SELECT FROM lake_writer_group WHERE writer_group = 1 FOR SHARE",
+    ] {
+        let (url, store) = isolated("lake_stamp_locks");
+        let mut other = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+        other
+            .batch_execute(
+                "DELETE FROM lake_partition WHERE dataset IN ('a:first', 'b:second');
+                 INSERT INTO lake_writer_group (writer_group, epoch, origin) VALUES (1, 3, '')
+                 ON CONFLICT DO NOTHING;
+                 INSERT INTO lake_partition (dataset, head, epoch, writer_group, state)
+                 VALUES ('b:second', 7, 3, 0, 'open'), ('a:first', 7, 3, 0, 'open');",
+            )
+            .unwrap();
+        let mut tx = other.transaction().unwrap();
+        assert_eq!(tx.query(holds, &[]).unwrap().len(), 1);
+        let mut looks = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+        let free = std::thread::scope(|scope| {
+            let stamp = scope.spawn(|| store.stamp_generation(5));
+            let waits = (0..200).any(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                looks
+                    .query_one(
+                        "SELECT EXISTS (SELECT FROM pg_stat_activity
+                                         WHERE datname = current_database()
+                                           AND wait_event_type = 'Lock')",
+                        &[],
+                    )
+                    .unwrap()
+                    .get(0)
+            });
+            let free = looks
+                .query(
+                    "SELECT FROM lake_partition WHERE dataset = 'b:second'
+                        FOR UPDATE SKIP LOCKED",
+                    &[],
+                )
+                .unwrap()
+                .len();
+            tx.commit().unwrap();
+            assert!(waits, "the stamp did not wait on {holds}");
+            stamp.join().unwrap().expect("stamped once let through");
+            free
+        });
+        if free == 0 {
+            held_on.push(holds);
+        }
+    }
+    assert!(
+        held_on.is_empty(),
+        "the second held while it waited: {held_on:#?}"
+    );
+}
+
+/// A migrate on a database stamped already waits for nobody at the control
+/// head, which a raise holds as long as its COMMIT waits for a standby. One
+/// that found a row unstamped, and waits there, judges it again once let
+/// through: what the raise it waited for stamped is not stamped over.
+#[test]
+fn a_stamp_with_nothing_left_to_stamp_waits_for_no_raise() {
+    let (url, store) = isolated("lake_stamp_free");
+    let mut raises = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let mut stamps_while = |writes: &str| {
+        let mut raise = raises.transaction().unwrap();
+        let held = "SELECT FROM lake_change_head WHERE partition = 'control' FOR UPDATE";
+        assert_eq!(raise.query(held, &[]).unwrap().len(), 1);
+        raise.batch_execute(writes).unwrap();
+        std::thread::scope(|scope| {
+            let stamp = scope.spawn(|| store.stamp_generation(5).unwrap());
+            let answered = (0..60).any(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                stamp.is_finished()
+            });
+            raise.commit().unwrap();
+            (answered, stamp.join().unwrap())
+        })
+    };
+    let raised = stamps_while(
+        "
+                 UPDATE lake_change_head SET generation = 6 WHERE generation = 0;
+                 UPDATE lake_writer_group SET generation = 6 WHERE generation = 0;
+                 UPDATE lake_partition SET generation = 6 WHERE generation = 0;",
+    );
+    assert_eq!(raised, (false, 0), "stamped over what a raise stamped");
+    assert_eq!(
+        stamps_while(""),
+        (true, 0),
+        "it waited with nothing to stamp"
+    );
+}

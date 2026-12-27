@@ -545,6 +545,10 @@ fn moved_by(
             ),
         ));
     }
+    // Before the journal, so that a close opened already is seen there, or
+    // the account's newest change is no longer this one and its switch
+    // below is refused (M2 4.5; DL 2026-12-25, "CTO batch 1225v", 1).
+    let read = store.last_change(account)?;
     let journal = store.journal(account)?;
     if journal.is_empty() {
         return Err(invalid(
@@ -735,12 +739,11 @@ fn moved_by(
     // writer, after the close (DL 2026-12-20, 4e option B; M2 4.2's last
     // paragraph): never for a close opened already -- a re-sent request
     // after the account moved on and back would move the record's row
-    // again.
+    // again; opened since this read the journal, the record refuses it.
     let mut switched_here = false;
     if !journal.iter().any(|entry| entry.idempotency_key == key) {
-        // INTERIM(v32): the switch goes by the record's row and the source group's seat, and names no closing sequence: asked for by a request that read the journal before another opened the account and moved it back, it moves the account's row in the record away again, and a member that has not seen the account is sent to the partition it left and refused (by reading; no test), until PR 1c has it name the close it is of
         switched_here =
-            store.switch_account(account, &closed.from_partition, &closed.to_partition)?;
+            store.switch_account(account, &closed.from_partition, &closed.to_partition, read)?;
     }
     // A member stopped between the switch and the open leaves the record
     // naming the target, not opened there (M2 4.2 step 5): a test stops it
@@ -797,7 +800,8 @@ fn moved_by(
 
 /// [`crate::store::Store::settle_move`], after an open that stands: what
 /// stops it never makes the move one that failed. What was not let go is
-/// left to the same request sent again, or to the account's next move.
+/// left to the sweep's next pass ([`finish_opens`]), or to the same request
+/// sent again.
 fn settle(store: &dyn crate::store::Store, account: &str) {
     if let Err(failed) = store.settle_move(account) {
         tracing::warn!(account, %failed, "an account's move is not settled yet: it is open where it went");
@@ -825,11 +829,34 @@ pub fn record(
     }
 }
 
+/// The databases asked for the open of `moved`, a close, before the sweep
+/// makes it: those the record places the close's two partitions in now. An
+/// open is in the chain of the partition it opened in, and moves with it.
+/// Every one where the record is not wired, or places neither or only one.
+fn asked_for_its_open<'a>(
+    databases: &'a [std::sync::Arc<crate::postgres::PostgresStore>],
+    moved: &meridian_domain::v1::AccountMoved,
+) -> Result<Vec<&'a std::sync::Arc<crate::postgres::PostgresStore>>> {
+    let Some(asks) = databases.first() else {
+        return Ok(Vec::new());
+    };
+    let mut placed = std::collections::BTreeSet::new();
+    for partition in [&moved.from_partition, &moved.to_partition] {
+        match asks.database_in_record(partition)? {
+            Some(there) => placed.insert(there as usize),
+            None => return Ok(databases.iter().collect()),
+        };
+    }
+    Ok(placed.iter().filter_map(|d| databases.get(*d)).collect())
+}
+
 /// Every account move closed and never opened, its open made (step 3d;
 /// section 6.8): the control group's sweep, over every database of the
 /// book, for a close committed before `before_ns` -- its member stopped,
 /// or the open's answer lost, between the two. Through `store`, which hands
-/// each open to its partition's writer. Says how many were opened.
+/// each open to its partition's writer. Says how many were opened. One
+/// opened in another database, the account's row still where it closed, is
+/// settled: its let-go failed.
 pub fn finish_opens(
     bus: &meridian_bus::Bus,
     store: &dyn crate::store::Store,
@@ -854,11 +881,30 @@ pub fn finish_opens(
                 &moved.from_partition,
                 moved.closing_sequence,
             );
-            // INTERIM(v32): every database is asked for the open, so while any is silent no close owed one is opened, not even one between two groups of a healthy database, and its account's acts are refused for the outage, until rows PR 1c asks only the databases of the close's two partitions (the second review of PR 257's hand-on, finding 2)
-            let elsewhere = databases
+            let asked = match asked_for_its_open(databases, &moved) {
+                Ok(asked) => asked,
+                Err(failed) => {
+                    tracing::warn!(
+                        account_id = moved.account_id,
+                        %failed,
+                        "whether an account's move is opened was not read"
+                    );
+                    continue;
+                }
+            };
+            let elsewhere = asked
                 .iter()
                 .any(|other| other.holds_entry(&moved.account_id, &key).unwrap_or(true));
             if elsewhere {
+                match database.account_row_asked(&moved.account_id) {
+                    Ok(Some(_)) => settle(store, &moved.account_id),
+                    Ok(None) => {}
+                    Err(failed) => tracing::warn!(
+                        account_id = moved.account_id,
+                        %failed,
+                        "whether an account moved out is let go was not read"
+                    ),
+                }
                 continue;
             }
             // Dated as the service dates a command it receives: the open's

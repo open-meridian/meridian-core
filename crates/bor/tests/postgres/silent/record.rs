@@ -86,6 +86,16 @@ fn what_asks_a_record_that_never_answers_is_refused_in_time() {
     refused_in(READ_WITHIN, "the accounts in reach", &member, |member| {
         member.database(0).accounts_in_reach()
     });
+    // As a member starts and on its timer: these may list a store's items.
+    refused_in(READ_WITHIN, "the partitions out of reach", &member, |m| {
+        m.database(0)
+            .look_out_of_reach()
+            .map_err(meridian_bor::store::StoreError::Unavailable)
+    });
+    refused_in(READ_WITHIN, "the partitions' owners", &member, |m| {
+        let stores = [m.database(0).clone(), m.database(1).clone()];
+        meridian_bor::postgres::PostgresStore::read_owners_from(&stores)
+    });
     let mover = Mover::new(
         vec![member.database(0).clone(), member.database(1).clone()],
         Groups::new(0, 2).unwrap(),
@@ -140,6 +150,43 @@ fn a_first_placement_the_record_never_answers_is_refused_and_made_when_asked_aga
     let again = asking(&h, move || session(&record));
     let placed = again.place_first(account, account).expect("asked again");
     assert_eq!(again.partition_of(account), Some(placed));
+}
+
+/// The same where as many reads of the record as may be are given up on by
+/// then, so that the placement is refused unasked: its session waits for the
+/// silent record as it is closed, and never on the thread that places.
+#[test]
+fn a_first_placement_refused_unasked_never_waits_to_close_its_session() {
+    let h = two_databases();
+    let silence = Arc::new(Silence::before(&h.record));
+    let through = silence.through(&h.record);
+    let member = asking(&h, move || session(&through));
+    let account = "ACC-PLACE-UNASKED";
+    let asks = Arc::clone(&member);
+    points::arm(
+        "book.place.asked",
+        account,
+        Arc::new(move |_: &str| {
+            silence.falls();
+            std::thread::scope(|threads| {
+                for n in 0..40 {
+                    let asks = &asks;
+                    threads.spawn(move || {
+                        let unplaced = format!("ACC-UNANSWERED-{n}");
+                        asks.placement_needed(&unplaced).expect_err("silent");
+                    });
+                }
+            });
+            Ok(())
+        }),
+    );
+    refused_in(
+        Duration::from_secs(5),
+        "a first placement refused unasked",
+        &member,
+        move |member| member.place_first(account, account),
+    );
+    points::disarm("book.place.asked", account);
 }
 
 /// More first placements at once than the reads given up on may be: each
@@ -197,4 +244,46 @@ fn a_right_not_granted_at_the_owners_read_is_never_called_silence() {
         ),
         other => panic!("refused naming the right: {other:?}"),
     }
+}
+
+/// A member more changes behind than one read of the feed gives follows it
+/// to its end in one look. Before, it stood a thousand on until the next.
+#[test]
+fn a_feed_is_followed_to_its_end() {
+    use meridian_changes::feed::{Follower, MOST};
+    let h = two_databases();
+    let mut client = postgres::Client::connect(&h.record, postgres::NoTls).unwrap();
+    let behind = Follower::list(&mut client, "bor", None).unwrap();
+    for n in 0..=MOST {
+        let account = format!("ACC-BEHIND-{n}");
+        meridian_changes::account::place(&mut client, &account, &partition_of(0, 0)).unwrap();
+    }
+    let end = Follower::list(&mut client, "bor", None).unwrap();
+    let now = Follower::now(Some(behind), &mut client, "bor").unwrap();
+    assert_eq!(now.watermark(), end.watermark());
+}
+
+/// The sweep that finishes the moves a stopped mover left lists the
+/// record's items within the bound a list has: given up on, it holds
+/// neither its task nor the moves, which wait for one another. Before, a
+/// record that never answered held both as long as it did.
+#[test]
+fn a_sweep_of_the_moves_gives_up_on_a_record_that_never_answers() {
+    let h = two_databases();
+    let hangs = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = hangs.local_addr().unwrap().port();
+    let never = format!("postgres://meridian@127.0.0.1:{port}/record?sslmode=disable");
+    let member = asking(&h, || Err("not asked".into()));
+    let mover = Mover::new(
+        vec![member.database(0).clone(), member.database(1).clone()],
+        Groups::new(0, 2).unwrap(),
+        meridian_changes::moves::Settings::default(),
+        Arc::new(meridian_clock::SystemClock),
+    )
+    .through_record(Arc::new(move || session(&never)), Arc::new(|| None));
+    let (said, swept) = std::sync::mpsc::channel();
+    std::thread::spawn(move || said.send(mover.finish_or_undo().len()));
+    let swept = swept.recv_timeout(READ_WITHIN);
+    assert_eq!(swept, Ok(0), "the sweep is held by the record");
+    drop(hangs);
 }

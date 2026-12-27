@@ -19,7 +19,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use meridian_bus::Bus;
+use meridian_bus::{read_after::answering_after, Bus};
 use prost::Message as _;
 
 use meridian_domain::v1::{AccountAttributes, AccountFigures, BookPosition, Break};
@@ -75,11 +75,6 @@ pub fn books_bytes_from_mib(said: Option<&str>) -> std::result::Result<usize, St
     }
 }
 
-/// The sequence of a book's last entry: how far into its journal it is.
-fn reached(book: &Book) -> u64 {
-    book.entries.last().map_or(0, |entry| entry.first.sequence)
-}
-
 /// What a book costs held, roughly.
 fn cost(book: &Book) -> usize {
     1_024
@@ -95,14 +90,69 @@ fn cost(book: &Book) -> usize {
             * 768
 }
 
+/// How far into its account's partition a book is.
+fn reached_in_its_partition(book: &Book) -> u64 {
+    let mut firsts = book.entries.iter().rev().map(|entry| &entry.first);
+    firsts
+        .find(|first| first.partition == book.partition)
+        .map_or(0, |first| first.sequence)
+}
+
+/// Whether `held` has the last entry of `book`, of the same account.
+fn holds_last_of(held: &Book, book: &Book) -> bool {
+    book.entries
+        .last()
+        .is_some_and(|last| (held.entries.iter()).any(|entry| entry.entry_id == last.entry_id))
+}
+
+/// Whether `held` is further on than `book`, of the same account: by their
+/// sequences in one partition, and by the entries held where the account
+/// moved between them. Sequences of two partitions say nothing of it.
+fn further_on(held: &Book, book: &Book) -> bool {
+    if held.partition == book.partition {
+        return reached_in_its_partition(held) > reached_in_its_partition(book);
+    }
+    holds_last_of(held, book)
+}
+
+/// Where the read this thread answers asks `partition` to have reached;
+/// none where it names other partitions and not that one.
+fn asked_of(partition: &str) -> Option<u64> {
+    let asked = answering_after().map_or_else(Vec::new, |asked| asked.partitions);
+    let of = asked.iter().filter(|at| at.partition == partition);
+    let most = of.map(|at| at.sequence).max();
+    most.or(asked.is_empty().then_some(0))
+}
+
+/// A book held: its cost, when it was last used, where its partition had
+/// come to as it was read, where a read said, and the store databases it
+/// was read from or committed in, where a store over several noted them:
+/// what its answer from memory is gated on ([`meridian_changes::held::Seat`];
+/// verify-b2-part1-fixes V1).
+struct HeldBook {
+    book: Book,
+    size: usize,
+    used: u64,
+    read_at: u64,
+    from: std::collections::BTreeSet<usize>,
+}
+
+/// The reads of one account's book from the store that are under way: how
+/// many, and how often what is held of the account was dropped or decided
+/// since the first of them began.
+#[derive(Default)]
+struct UnderWay {
+    readers: usize,
+    raised: u64,
+}
+
 #[derive(Default)]
 pub(crate) struct Books {
-    held: BTreeMap<String, (Book, usize, u64)>,
-    /// The store databases each book held was read from or committed in,
-    /// where a store over several noted them: what its answer from memory
-    /// is gated on ([`meridian_changes::held::Seat`]; verify-b2-part1-fixes
-    /// V1).
-    from: BTreeMap<String, std::collections::BTreeSet<usize>>,
+    /// Kept only while a read of the account is under way, so its size is
+    /// bounded by the reads. None that began before a count is dropped is
+    /// left to compare it.
+    under_way: BTreeMap<String, UnderWay>,
+    held: BTreeMap<String, HeldBook>,
     by_use: BTreeMap<u64, String>,
     bytes: usize,
     tick: u64,
@@ -117,35 +167,48 @@ impl Books {
     /// databases `from`.
     pub(crate) fn put_from(
         &mut self,
+        book: Book,
+        from: std::collections::BTreeSet<usize>,
+        bound: usize,
+    ) {
+        self.put_read_at(book, 0, from, bound);
+    }
+
+    /// The same, of a book read once its partition had reached `read_at`.
+    fn put_read_at(
+        &mut self,
         mut book: Book,
+        read_at: u64,
         from: std::collections::BTreeSet<usize>,
         bound: usize,
     ) {
         // A book held answers as the record's does: no entry's body in it.
         book.bodies = Bodies::default();
         let account = book.account_id.clone();
-        if let Some((held, _, _)) = self.held.get(&account) {
-            if reached(held) > reached(&book) {
-                return;
-            }
+        if (self.held.get(&account)).is_some_and(|held| further_on(&held.book, &book)) {
+            return;
         }
-        self.forget(&account);
-        if !from.is_empty() {
-            self.from.insert(account.clone(), from);
-        }
+        self.drop_held(&account);
         let size = cost(&book);
         self.tick += 1;
         self.bytes += size;
         self.by_use.insert(self.tick, account.clone());
-        self.held.insert(account, (book, size, self.tick));
+        let used = self.tick;
+        let held = HeldBook {
+            book,
+            size,
+            used,
+            read_at,
+            from,
+        };
+        self.held.insert(account, held);
         while self.bytes > bound {
             let Some((_, oldest)) = self.by_use.pop_first() else {
                 break;
             };
-            if let Some((_, size, _)) = self.held.remove(&oldest) {
-                self.bytes -= size;
+            if let Some(held) = self.held.remove(&oldest) {
+                self.bytes -= held.size;
             }
-            self.from.remove(&oldest);
         }
     }
 
@@ -165,36 +228,36 @@ impl Books {
         from: std::collections::BTreeSet<usize>,
         bound: usize,
     ) {
-        let ahead = self.held.get(&book.account_id).is_some_and(|(held, _, _)| {
-            reached(held) > reached(&book)
-                && !book.entries.last().is_some_and(|last| {
-                    held.entries
-                        .iter()
-                        .any(|entry| entry.entry_id == last.entry_id)
-                })
-        });
+        let ahead = self
+            .held
+            .get(&book.account_id)
+            .is_some_and(|held| further_on(&held.book, &book) && !holds_last_of(&held.book, &book));
+        self.raise(&book.account_id);
         if ahead {
-            self.forget(&book.account_id);
+            self.drop_held(&book.account_id);
             return;
         }
         self.put_from(book, from, bound);
     }
 
     pub(crate) fn get(&mut self, account: &str) -> Option<Book> {
-        let (book, _, used) = self.held.get(account)?;
-        let (book, used) = (book.clone(), *used);
+        let held = self.held.get(account)?;
+        let (book, used) = (held.book.clone(), held.used);
         self.by_use.remove(&used);
         self.tick += 1;
         self.by_use.insert(self.tick, account.to_string());
         if let Some(held) = self.held.get_mut(account) {
-            held.2 = self.tick;
+            held.used = self.tick;
         }
         Some(book)
     }
 
     /// The store databases the book held of `account` came from.
     pub(crate) fn from(&self, account: &str) -> std::collections::BTreeSet<usize> {
-        self.from.get(account).cloned().unwrap_or_default()
+        self.held
+            .get(account)
+            .map(|held| held.from.clone())
+            .unwrap_or_default()
     }
 
     /// How many books it holds, and their bytes.
@@ -202,11 +265,83 @@ impl Books {
         (self.held.len(), self.bytes)
     }
 
+    /// Drops what is held of `account`, and keeps any book of it whose read
+    /// is under way from being held.
     pub(crate) fn forget(&mut self, account: &str) {
-        self.from.remove(account);
-        if let Some((_, size, used)) = self.held.remove(account) {
-            self.bytes -= size;
-            self.by_use.remove(&used);
+        self.raise(account);
+        self.drop_held(account);
+    }
+
+    /// The same, of every account.
+    fn forget_all(&mut self) {
+        for under_way in self.under_way.values_mut() {
+            under_way.raised += 1;
+        }
+        self.held.clear();
+        self.by_use.clear();
+        self.bytes = 0;
+    }
+
+    fn raise(&mut self, account: &str) {
+        if let Some(under_way) = self.under_way.get_mut(account) {
+            under_way.raised += 1;
+        }
+    }
+
+    /// A read of `account` from the store begins: its count as it stands.
+    fn begin_read(&mut self, account: &str) -> u64 {
+        let under_way = self.under_way.entry(account.to_string()).or_default();
+        under_way.readers += 1;
+        under_way.raised
+    }
+
+    fn end_read(&mut self, account: &str) {
+        if let Some(under_way) = self.under_way.get_mut(account) {
+            under_way.readers -= 1;
+            if under_way.readers == 0 {
+                self.under_way.remove(account);
+            }
+        }
+    }
+
+    /// Whether what is held of `account` was dropped or decided since a
+    /// read of it that is under way began at `began`.
+    fn raised_since(&self, account: &str, began: u64) -> bool {
+        (self.under_way.get(account)).is_none_or(|under_way| under_way.raised != began)
+    }
+
+    fn drop_held(&mut self, account: &str) {
+        if let Some(held) = self.held.remove(account) {
+            self.bytes -= held.size;
+            self.by_use.remove(&held.used);
+        }
+    }
+
+    /// Whether the book held of `account` is behind the `read_after` of the
+    /// read this thread answers: a change is told at its commit, before the
+    /// book it decided is taken here. One of a partition the `read_after`
+    /// doesn't name, where it names others, is taken as behind it: the
+    /// account may have moved since.
+    fn behind(&self, account: &str) -> bool {
+        self.held.get(account).is_some_and(|held| {
+            let reached = held.read_at.max(reached_in_its_partition(&held.book));
+            asked_of(&held.book.partition).is_none_or(|asked| asked > reached)
+        })
+    }
+}
+
+/// A read of an account's book from the store, under way until this is
+/// dropped, however it ends.
+struct ReadUnderWay<'a> {
+    books: &'a Mutex<Books>,
+    account: &'a str,
+    began: u64,
+}
+
+impl Drop for ReadUnderWay<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut books) = self.books.lock() {
+            books.end_read(self.account);
         }
     }
 }
@@ -400,6 +535,16 @@ impl Store for Writer {
                 decide,
             )
         });
+        // Landed and not taken here, or it may have: its answer lost, or
+        // found by its key as it was tried again. The book held is dropped.
+        if matches!(
+            acted,
+            Ok(Acted::Duplicate(_))
+                | Err(crate::store::StoreError::Unavailable(_)
+                    | crate::store::StoreError::RecordUnread(_))
+        ) {
+            self.books().forget(account_id);
+        }
         let acted = acted?;
         if let Acted::Committed(decided) = &acted {
             if let (Some(seat), Some(sending)) = (self.held_bound.get(), sending) {
@@ -451,8 +596,18 @@ impl Store for Writer {
         self.inner.settle_move(account_id)
     }
 
-    fn switch_account(&self, account_id: &str, from: &str, to: &str) -> Result<bool> {
-        self.inner.switch_account(account_id, from, to)
+    fn last_change(&self, account_id: &str) -> Result<Option<i64>> {
+        self.inner.last_change(account_id)
+    }
+
+    fn switch_account(
+        &self,
+        account_id: &str,
+        from: &str,
+        to: &str,
+        read: Option<i64>,
+    ) -> Result<bool> {
+        self.inner.switch_account(account_id, from, to, read)
     }
 
     fn group_of_partition(&self, partition: &str) -> u32 {
@@ -547,7 +702,7 @@ impl Store for Writer {
         // The record lost what a book held may hold (contract v30, stage
         // C): none is kept past it; each is read again from the record.
         if matches!(found, meridian_changes::timeline::Timeline::Moved(_)) {
-            *self.books() = Books::default();
+            self.books().forget_all();
         }
         Ok(found)
     }
@@ -580,7 +735,7 @@ impl Store for Writer {
             .swap(owners, std::sync::atomic::Ordering::SeqCst)
             != owners
         {
-            *self.books() = Books::default();
+            self.books().forget_all();
         }
         // Another writer group's account (step 3d): read from the record,
         // never held, since its commits are never this member's.
@@ -588,14 +743,20 @@ impl Store for Writer {
             return self.inner.book(account_id);
         }
         // The book's held copy answers, within M2 section 5 rule 5's bound,
-        // checked last; past it, the record's. The books' lock is let go
+        // checked last; past it, the record's. One behind the read's own
+        // `read_after` is passed over (section 5): the store's, which has
+        // reached it, answers and is held. The books' lock is let go
         // first: past the bound the check reads the seat's head, and no
         // other read waits behind that (review-b2-part1 F2).
         let held = {
             let mut books = self.books();
-            books
-                .get(account_id)
-                .map(|held| (held, books.from(account_id)))
+            if books.behind(account_id) {
+                None
+            } else {
+                books
+                    .get(account_id)
+                    .map(|held| (held, books.from(account_id)))
+            }
         };
         if let Some((held, from)) = held {
             use meridian_changes::held::Answer;
@@ -606,16 +767,34 @@ impl Store for Writer {
                 Some(Answer::Record) => {}
                 // Another holds the seat: no book held is kept
                 // (review-b2-part1 F3).
-                Some(Answer::Dropped) => *self.books() = Books::default(),
+                Some(Answer::Dropped) => self.books().forget_all(),
             }
         }
+        // Begun before the store is asked: a book dropped or decided from
+        // here on is newer than what this read may find.
+        let began = self.books().begin_read(account_id);
+        let under_way = ReadUnderWay {
+            books: &self.books,
+            account: account_id,
+            began,
+        };
         let (book, from) = meridian_changes::held::noting(|| self.inner.book(account_id));
         let book = book?;
+        meridian_changes::moves::points::reached("book.held.read", account_id)
+            .map_err(crate::store::StoreError::Unavailable)?;
         // Held only if the view stood while it was read.
         if self.inner.owner_changes() == owners {
-            self.books().put_from(book.clone(), from, self.bound);
+            let read_at = asked_of(&book.partition).unwrap_or(0);
+            let mut books = self.books();
+            if !books.raised_since(account_id, under_way.began) {
+                books.put_read_at(book.clone(), read_at, from, self.bound);
+            }
         }
         Ok(book)
+    }
+
+    fn book_in_record(&self, account_id: &str) -> Result<crate::book::Book> {
+        self.inner.book_in_record(account_id)
     }
 
     fn book_health(
@@ -686,7 +865,7 @@ impl Store for Writer {
 
     fn rebuild(&self) -> Result<usize> {
         let rebuilt = self.inner.rebuild();
-        *self.books() = Books::default();
+        self.books().forget_all();
         rebuilt
     }
 
@@ -757,5 +936,46 @@ impl meridian_changes::ChangeLog for Log {
         most_bytes: usize,
     ) -> std::result::Result<meridian_changes::ReadChangesReply, meridian_changes::ReadError> {
         self.0.read_changes(partition, after, most_bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A count is kept while any read of its account is under way, raised
+    /// by what drops the books held, and gone with the last read, however
+    /// that ends.
+    #[test]
+    fn a_count_is_kept_only_while_a_read_is_under_way() {
+        let books = Mutex::new(Books::default());
+        let read = || {
+            let began = books.lock().unwrap().begin_read("ACC-1");
+            ReadUnderWay {
+                books: &books,
+                account: "ACC-1",
+                began,
+            }
+        };
+        let raised = |read: &ReadUnderWay<'_>| {
+            let books = books.lock().unwrap();
+            books.raised_since(read.account, read.began)
+        };
+        let first = read();
+        books.lock().unwrap().forget("ACC-1");
+        let second = read();
+        assert_eq!((raised(&first), raised(&second)), (true, false));
+        books.lock().unwrap().forget_all();
+        assert!(raised(&second), "every book dropped raises it, kept");
+        drop(first);
+        assert_eq!(books.lock().unwrap().under_way.len(), 1);
+        let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _read = second;
+            panic!("the read failed");
+        }));
+        assert!(ended.is_err());
+        assert!(books.lock().unwrap().under_way.is_empty());
+        books.lock().unwrap().forget("ACC-1");
+        assert!(books.lock().unwrap().under_way.is_empty(), "none is made");
     }
 }

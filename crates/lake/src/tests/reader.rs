@@ -593,6 +593,16 @@ fn sold(store: &dyn Store, keys: &[&str], now_ns: i64) {
 /// A lake reading trades through a reader of `primary` and `replica` that
 /// has applied the writer's change log to `applied`.
 fn reading(primary: &Arc<MemoryStore>, replica: Option<Arc<dyn Store>>, applied: u64) -> Harness {
+    reading_of(LIVE, primary, replica, applied)
+}
+
+/// The same, what it has applied being of `partition`.
+pub(super) fn reading_of(
+    partition: &'static str,
+    primary: &Arc<MemoryStore>,
+    replica: Option<Arc<dyn Store>>,
+    applied: u64,
+) -> Harness {
     let clock = Arc::new(ManualClock::at(NOW));
     let bus = Arc::new(Bus::single(
         "lake-1",
@@ -606,7 +616,7 @@ fn reading(primary: &Arc<MemoryStore>, replica: Option<Arc<dyn Store>>, applied:
         HotStore::new(Arc::clone(&store), Bounds::DEFAULT),
         store,
         replica,
-        Arc::new(move || BTreeMap::from([(LIVE.to_string(), applied)])),
+        Arc::new(move || BTreeMap::from([(partition.to_string(), applied)])),
     );
     let lake = service::serve(bus.clone(), reading, clock.clone());
     lake.configured(&live_configuration());
@@ -620,11 +630,16 @@ fn reading(primary: &Arc<MemoryStore>, replica: Option<Arc<dyn Store>>, applied:
 
 /// The trades recorded after `after`, a page of `page_size` at `cursor`:
 /// their keys' first two letters, the place they are answered at, and the next page's cursor.
-fn caught_up(
+fn caught_up(h: &Harness, after: u64, page: (i64, u32, &str)) -> (Vec<String>, u64, String) {
+    page_at(h, after, page).unwrap()
+}
+
+/// The same, or why it is refused.
+fn page_at(
     h: &Harness,
     after: u64,
     (as_of_ns, page_size, cursor): (i64, u32, &str),
-) -> (Vec<String>, u64, String) {
+) -> Result<(Vec<String>, u64, String), String> {
     crate::reader::begin();
     let request = ReadRequest {
         data_type: DataType::Trade,
@@ -652,12 +667,12 @@ fn caught_up(
         fields: Vec::new(),
     };
     let signal = envelope("signal-1", true, "");
-    let answer = tokio::task::block_in_place(|| h.lake.read(request, &signal)).unwrap();
+    let answer = tokio::task::block_in_place(|| h.lake.read(request, &signal))?;
     let keys = answer.rows.iter();
     let keys = keys.map(|row| row.meta().row_key[..2].to_string());
     let at = answer.watermark.partitions.iter();
     let at = at.filter(|at| at.partition == LIVE).map(|at| at.sequence);
-    (keys.collect(), at.sum(), answer.next_cursor)
+    Ok((keys.collect(), at.sum(), answer.next_cursor))
 }
 
 /// A trade recorded as a reader asks its primary's heads is given by that
@@ -717,4 +732,148 @@ async fn a_later_page_of_a_replicas_answer_says_no_more_than_the_replica_had() {
     assert_eq!((second, at), (vec!["t2".to_string()], 2), "its first's");
     sold(replica.as_ref(), &["t3"], NOW);
     assert_eq!(caught_up(&h, at, (0, 0, "")).0, ["t3"], "never given");
+}
+
+/// Another member's row, recorded once, as `h`'s store next says its heads.
+fn as_its_heads_are_asked(h: &Harness, dataset: &'static str, row: Observation) {
+    let (once, clock) = (std::sync::Once::new(), h.clock.clone());
+    let writer = Arc::downgrade(&h.store);
+    h.store.on_heads_read(move || {
+        once.call_once(|| {
+            clock.advance(1_000);
+            let store = writer.upgrade().unwrap();
+            let at = meridian_clock::Clock::now_ns(clock.as_ref());
+            store.record(dataset, vec![row.clone()], at).unwrap();
+        })
+    });
+}
+
+/// How far `mark` stands on `partition`.
+fn stands(mark: Option<&Watermark>, partition: &str) -> u64 {
+    let of = mark.unwrap().partitions.iter();
+    of.filter(|at| at.partition == partition)
+        .map(|at| at.sequence)
+        .sum()
+}
+
+/// A row recorded as QueryLake asks the heads it is marked at is in its
+/// answer: the cut-off was fixed first, left the row out, and the mark
+/// counted it, so no catch-up from there ever gave it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_a_querys_mark_counts_is_in_its_answer() {
+    let h = harness();
+    let day = |key: &str, date: &str| close("coinbase-1", key, BTC, date, "1");
+    record(&h, "coinbase-1", vec![day("d5", "2026-10-05")], "").unwrap();
+    let late = Observation::Price(Box::new(day("d6", "2026-10-06")));
+    as_its_heads_are_asked(&h, DAILY, late);
+    let request = meridian_domain::v1::QueryLakeRequest {
+        kind: "prices".into(),
+        subjects: vec![SubjectRef {
+            entity_id: BTC.into(),
+            ..Default::default()
+        }],
+        from_date: "2026-10-05".into(),
+        to_date: "2026-10-06".into(),
+        ..Default::default()
+    };
+    let by = envelope("reporting-1", true, "");
+    let reply = tokio::task::block_in_place(|| h.lake.query_lake(request, &by)).unwrap();
+    assert_eq!(stands(reply.watermark.as_ref(), DAILY), 2);
+    assert_eq!(reply.prices.len(), 2, "counted by its mark, and left out");
+}
+
+/// A later page made by a member behind the first page: refused past its
+/// wait. It was answered from what that member had, short of rows the first
+/// page had counted, and nothing said so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_page_is_never_made_behind_the_first() {
+    let (primary, late) = (Arc::new(MemoryStore::new()), Arc::new(MemoryStore::new()));
+    sold(primary.as_ref(), &["t1", "t2", "t3"], NOW);
+    sold(late.as_ref(), &["t1"], NOW);
+    let (_, _, cursor) = caught_up(&reading(&primary, None, 3), 0, (0, 1, ""));
+    let behind = reading(&primary, Some(late), 1);
+    behind
+        .bus
+        .reads_after()
+        .set_bound(Duration::from_millis(20));
+    let refused = page_at(&behind, 0, (0, 1, &cursor)).expect_err("answered from behind it");
+    assert!(refused.contains("behind read_after"), "{refused}");
+}
+
+/// A held answer one of whose rows is no longer read at its page is made
+/// again at or past its first page's marks, as one not held is. It was made
+/// again by a read replica behind them: the page said the answer ended
+/// where that replica did, short of rows its first page had counted. The
+/// next page's cursor keeps them, whatever replica read this one's rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_answer_is_made_again_no_further_back_than_its_marks() {
+    let keys = [long("t1"), long("t2"), long("t3")];
+    let keys = keys.each_ref().map(String::as_str);
+    for reached in [1, 2] {
+        let (primary, late) = (Arc::new(MemoryStore::new()), Arc::new(MemoryStore::new()));
+        sold(primary.as_ref(), &keys, NOW);
+        sold(late.as_ref(), &keys[..reached], NOW);
+        let h = reading(&primary, Some(late), 3);
+        let page = |cursor: &str| page_at(&h, 0, (NOW + 1, 1, cursor));
+        // The replica is behind the first page's `read_after`: the primary's.
+        let after = h.bus.reads_after();
+        let first = after.answer(crate::service::LIST_TRADES, &mark(3), || page(""));
+        let (first, at, cursor) = first.unwrap();
+        assert_eq!((first, at), (vec!["t1".to_string()], 3), "the primary's");
+        let (second, _, cursor) = page(&cursor).unwrap();
+        assert_eq!(second, ["t2"], "made again behind its marks");
+        let (third, _, cursor) = page(&cursor).unwrap();
+        assert_eq!((third, cursor), (vec!["t3".to_string()], String::new()));
+    }
+}
+
+/// A later page of an answer this member does not hold is marked where its
+/// first page was, whatever was recorded since.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_page_another_member_makes_is_marked_as_the_first() {
+    let primary = Arc::new(MemoryStore::new());
+    sold(primary.as_ref(), &["t1", "t2"], NOW);
+    let (_, first, cursor) = caught_up(&reading(&primary, None, 2), 0, (0, 1, ""));
+    sold(primary.as_ref(), &["t3"], NOW + 1_000);
+    let (keys, at, next) = caught_up(&reading(&primary, None, 3), 0, (0, 1, &cursor));
+    assert_eq!((keys, next), (vec!["t2".to_string()], String::new()));
+    assert_eq!((first, at), (2, 2), "past the first page's cut-off");
+}
+
+/// A cursor that carries no marks, as the release before gave, is refused
+/// as any this lake did not give.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cursor_without_marks_is_refused() {
+    use base64::Engine as _;
+    let primary = Arc::new(MemoryStore::new());
+    sold(primary.as_ref(), &["t1", "t2"], NOW);
+    let old = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!("lake:{NOW}:1"));
+    let refused = page_at(&reading(&primary, None, 2), 0, (0, 1, &old)).unwrap_err();
+    assert_eq!(refused, "cursor: not a cursor this lake gave");
+}
+
+/// A plugin's last trades in a dataset never written read no rows: its heads
+/// say it has none. Each read of it, one a subject and window, looked at the
+/// ownership record again for where it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_last_trades_of_a_dataset_never_written_are_read_nowhere() {
+    let h = harness();
+    h.lake.configured(&live_configuration());
+    let read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&read);
+    h.store.on_rows_read(move || {
+        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    });
+    let asked = meridian_domain::v1::ListTradesRequest {
+        subjects: vec![SubjectRef {
+            entity_id: BTC.into(),
+            ..Default::default()
+        }],
+        latest_recorded: true,
+        ..Default::default()
+    };
+    let plugin = envelope("coinbase-1", true, "");
+    let own = tokio::task::block_in_place(|| h.lake.latest_recorded(&asked, &plugin)).unwrap();
+    assert_eq!((own.trades.len(), own.datasets.len()), (0, 1));
+    assert_eq!(read.load(std::sync::atomic::Ordering::SeqCst), 0, "reads");
 }

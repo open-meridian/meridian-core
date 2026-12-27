@@ -79,17 +79,29 @@ pub fn marking(of_the_past: bool) {
     OF_THE_PAST.with(|held| held.set(of_the_past));
 }
 
+/// Whether the heads asked now mark a read of the record's past, taken.
+pub(crate) fn marks_the_past() -> bool {
+    OF_THE_PAST.with(Cell::take)
+}
+
 /// The lake cut the read this thread answers off at `as_of_ns`, its own now,
-/// its caller having named no `as_of_ns`: a latest read, which a reader
-/// answers from its hot layer (contract v30, stage B; spec section 5,
-/// "latest and by-ID reads from its hot layer").
+/// its caller having named no `as_of_ns`: a latest read, which the hot layer
+/// answers (contract v30, stage B; spec section 5, "latest and by-ID reads
+/// from its hot layer"). Never a later page's, whose cut-off is its first's
+/// and so is past.
 pub fn cut_off_its_own(as_of_ns: i64) {
     OWN_CUT_OFF.with(|held| held.set(Some(as_of_ns)));
 }
 
+/// What this thread reads next was cut off by its first page: the record's
+/// past, though its caller, one query of several pages, named no time.
+pub fn cut_off_before() {
+    OWN_CUT_OFF.with(|held| held.set(None));
+}
+
 /// Whether a read cut off at `as_of_ns` reads the latest: no cut-off, or the
 /// lake's own; a caller's is the record's past.
-fn latest_cut(as_of_ns: i64) -> bool {
+pub(crate) fn latest_cut(as_of_ns: i64) -> bool {
     as_of_ns == 0 || OWN_CUT_OFF.with(Cell::get) == Some(as_of_ns)
 }
 
@@ -111,6 +123,7 @@ impl ReaderStore {
         replica: Option<Arc<dyn Store>>,
         applied: Applied,
     ) -> Arc<Self> {
+        hot.followed();
         Arc::new(Self {
             hot,
             primary,
@@ -241,6 +254,19 @@ pub fn answered(heads: &mut BTreeMap<String, u64>) {
     });
 }
 
+/// `read`, a part of the read this thread answers: where it gives nothing,
+/// a read replica that answered it holds the read's mark to nothing.
+pub(crate) fn noted_if_given<T, E>(
+    read: impl FnOnce() -> std::result::Result<Option<T>, E>,
+) -> std::result::Result<Option<T>, E> {
+    let before = REPLICA_ANSWERED.with(|held| held.borrow().clone());
+    let given = read();
+    if matches!(given, Ok(None)) {
+        REPLICA_ANSWERED.with(|held| *held.borrow_mut() = before);
+    }
+    given
+}
+
 /// Whether the replica, at `heads`, has reached the read's `read_after`:
 /// always, for a read naming none.
 fn reached(heads: &BTreeMap<String, u64>) -> bool {
@@ -251,25 +277,29 @@ fn reached(heads: &BTreeMap<String, u64>) -> bool {
     behind(&asked, &heads).is_empty()
 }
 
-/// Whether a read is of now -- the latest in force, recorded by now or by the
-/// lake's own cut-off -- which the hot layer answers; any other, as of a time
-/// its caller named included, is the record's past.
-fn of_now(query: &Query) -> bool {
-    answers_latest(query) && latest_cut(query.as_of_ns)
-}
-
 /// A record read answered by the read replica, its watermark stamped from
 /// the snapshot it answered from (contract v30, stage C; the resilience
 /// spec's section 5): the head rows read in the same repeatable-read
 /// transaction as its rows, each partition it read held to them -- exact,
 /// with no write position mapped, since the head row replicates with the
 /// rows; every other, to the replica's `heads` as first looked at for the
-/// read. Nothing depends on Postgres 19's WAIT FOR LSN.
+/// read. A read made of several asked of the store is held to the lowest
+/// snapshot any of them answered from: a row recorded between two of them
+/// is not in the first's. The first look is of all the replica's heads, so a
+/// partition it did not name appeared during the read, and is marked at
+/// nothing: an earlier part may have read its dataset without it. Nothing
+/// depends on Postgres 19's WAIT FOR LSN.
 fn stamp(heads: BTreeMap<String, u64>, snapshot: Option<BTreeMap<String, u64>>) {
+    let snapshot = snapshot.unwrap_or_default();
     REPLICA_ANSWERED.with(|held| {
-        held.borrow_mut()
-            .get_or_insert(heads)
-            .extend(snapshot.into_iter().flatten())
+        let mut held = held.borrow_mut();
+        let first = held.is_none();
+        let held = held.get_or_insert(heads);
+        for (partition, head) in snapshot {
+            if let Some(at) = held.get_mut(&partition) {
+                *at = if first { head } else { head.min(*at) };
+            }
+        }
     });
 }
 
@@ -330,7 +360,7 @@ impl Store for ReaderStore {
     }
 
     fn read(&self, query: &Query) -> Result<Vec<Observation>> {
-        if of_now(query) {
+        if answers_latest(query) {
             self.now().read(query)
         } else {
             self.past(|store| store.read(query))
@@ -342,7 +372,7 @@ impl Store for ReaderStore {
         query: &Query,
         each: &mut dyn FnMut(Observation) -> Result<()>,
     ) -> Result<()> {
-        if of_now(query) {
+        if answers_latest(query) {
             self.now().read_each(query, each)
         } else {
             self.past_each(each, |store, each| store.read_each(query, each))
@@ -400,7 +430,7 @@ impl Store for ReaderStore {
         &self,
         datasets: &[String],
     ) -> (BTreeMap<String, u64>, BTreeMap<String, String>) {
-        let of_the_past = OF_THE_PAST.with(Cell::take);
+        let of_the_past = marks_the_past();
         if answering_from_primary() {
             return self.primary.heads_apart(datasets);
         }

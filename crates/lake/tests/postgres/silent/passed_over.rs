@@ -662,6 +662,46 @@ fn a_new_key_twice_in_one_batch_is_recorded_only_where_an_alias_joins_its_subjec
     assert_eq!(store.heads().unwrap()[&dataset], head, "nothing of them");
 }
 
+/// Two records each replaced by a third are one record, as the third stays:
+/// a key held under one is restated under the other, or under one replaced
+/// by it in turn, and keeps its range. A record that stays itself is another.
+#[test]
+fn a_key_held_under_one_replaced_record_is_restated_under_another_of_the_same() {
+    let store = store();
+    let dataset = unique("coinbase-1:live");
+    let [held, sent, before, stays, itself] = [
+        "LCL-HELD",
+        "LCL-SENT",
+        "LCL-BEFORE",
+        "INS-STAYS",
+        "INS-ITSELF",
+    ]
+    .map(unique);
+    (store.record(&dataset, vec![trade(&dataset, "k", &held, 10)], 1_000)).unwrap();
+    let restated = |subject: &str, at_ns: i64| {
+        let row = restate(trade(&dataset, "k", subject, 10));
+        store.record(&dataset, vec![row], at_ns)
+    };
+    let refused = |said: Result<meridian_lake::store::Recorded, StoreError>| match said {
+        Err(StoreError::KeyFixed { field, .. }) => field,
+        said => panic!("{said:?}"),
+    };
+    store.keep_alias(&held, &stays, 1_100).unwrap();
+    assert_eq!(
+        refused(restated(&sent, 1_200)),
+        "meta.subjects[0].entity_id",
+        "not replaced yet"
+    );
+    store.keep_alias(&sent, &stays, 1_300).unwrap();
+    store.keep_alias(&before, &sent, 1_300).unwrap();
+    assert_eq!(restated(&sent, 1_400).unwrap().restated, 1);
+    assert_eq!(restated(&before, 1_500).unwrap().restated, 1);
+    assert_eq!(
+        refused(restated(&itself, 1_600)),
+        "meta.subjects[0].entity_id"
+    );
+}
+
 /// `write` taken by `writer`, refused with `why` and passed: each of
 /// `datasets` is warned of once, with its rows and why, the first refused and
 /// the rest never tried behind it.

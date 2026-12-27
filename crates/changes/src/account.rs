@@ -1,7 +1,7 @@
 //! An account's partition in the record (M2 2.2, 2.5, 4.5): the calls of
 //! `ownership_seed_accounts`, `ownership_place_account` and
 //! `ownership_account_now` (configuration migration 0041), and
-//! `ownership_move_account` (0043).
+//! `ownership_account_last_change` and `ownership_move_account` (0048).
 //!
 //! The record's `account` row is the index of where an account lives: its
 //! partition, fixed at its first placement and changed only by its move.
@@ -9,8 +9,12 @@
 //! rebuilt from. It is read on a member's cache miss only, never per act;
 //! only the book's login writes it (M2 2.1, A12).
 
+use std::sync::Arc;
+
+use crate::as_read::{Asks, OpenRecord};
 use crate::assignment::{Mover, NotSet};
-use crate::generation::{end, said, session};
+use crate::changed::{changed, Came};
+use crate::generation::said;
 
 /// Every refusal of the accounts' seed begins with this.
 pub const SEED_REFUSED: &str = "account seed refused:";
@@ -104,6 +108,8 @@ pub fn place(
     account: &str,
     partition: &str,
 ) -> Result<String, String> {
+    #[cfg(feature = "scratch")]
+    crate::scratch::read_only::writes(client);
     client
         .query_one(
             "SELECT ownership_place_account($1, $2)",
@@ -178,6 +184,28 @@ pub fn recorded(client: &mut postgres::Client, account: &str) -> Result<Option<R
         })
 }
 
+/// The sequence of `account`'s newest change row; none where the record
+/// keeps none. Its row holds no token, and every write of it writes one
+/// change row under its lock: an account whose newest change is as it was
+/// read has not moved since, there and back even (M2 4.5; DL 2026-12-25,
+/// "CTO batch 1225v", 1). What [`move_to`] is given, read before the
+/// account's journal.
+pub fn last_change(client: &mut postgres::Client, account: &str) -> Result<Option<i64>, String> {
+    client
+        .query_opt(
+            "SELECT sequence FROM ownership_account_last_change($1)",
+            &[&account],
+        )
+        .and_then(|row| row.map(|row| row.try_get(0)).transpose())
+        .map_err(|failed| {
+            crate::seat::silent_where_cancelled(format!(
+                "the read of account {account}'s newest change (SELECT \
+                 ownership_account_last_change): {}",
+                said(&failed)
+            ))
+        })
+}
+
 /// The partition the record holds each of `accounts` in, in one read; one
 /// never placed is not among them.
 pub fn among(
@@ -206,71 +234,91 @@ pub fn among(
 /// after the account's close in `from` and before its open in `to`, won
 /// only by `holder`, the record's current holder of the seat of the writer
 /// group `from` is in, at the token it holds it under, under the book's
-/// login. On a session `open` makes; an answer not known is read back on
-/// another, the lost session ended first (M2 2.3): a row naming `to` then
-/// is this move's, as only the source's seat holder moves it out of `from`.
-/// Answers `to` where it was won or read back landed; why not otherwise,
-/// and nothing is written.
+/// login, and only while the account's newest change is `read`
+/// ([`last_change`]), read before the journal its close was found in: one
+/// asked for late, its account moved on and back, is refused. On a session `open` makes, in the time a change has
+/// ([`crate::changed`]), counted by `asks`; an answer not known is read back
+/// on another, the lost session ended first (M2 2.3). It has three ends:
+/// - made, the row naming `to`: answers it;
+/// - [`NotSet::Refused`], known not made: the account's newest change is
+///   `read` still, whoever holds the seat now;
+/// - [`NotSet::Failed`], not known: a later change, the row not in `to`:
+///   this move made and the account moved on, or another's alone.
 pub fn move_to(
-    open: &dyn Fn() -> Result<postgres::Client, String>,
+    asks: &Asks,
+    open: &Arc<OpenRecord>,
     account: &str,
     from: &str,
     to: &str,
     holder: &Mover,
+    read: Option<i64>,
 ) -> Result<String, NotSet> {
-    let failed = |words: String| NotSet::Failed(crate::seat::silent_where_cancelled(words));
-    let called = format!("the move of account {account}'s row (SELECT ownership_move_account)");
     let (generation, epoch) = holder
         .seat
         .stored()
         .map_err(|odd| NotSet::Refused(format!("{MOVE_REFUSED} the holder's token {odd}")))?;
-    let mut client = open().map_err(|words| NotSet::Failed(crate::seat::silent(&words)))?;
-    let sent_on = session(&mut client).map_err(failed)?;
-    let words = match client.query_one(
-        "SELECT ownership_move_account($1, $2, $3, $4, $5, $6)",
-        &[&account, &from, &to, &holder.holder, &generation, &epoch],
-    ) {
-        Ok(row) => match row.try_get::<_, String>(0) {
-            Ok(moved) => return Ok(moved),
-            Err(odd) => format!("{called}: {}", said(&odd)),
-        },
-        Err(answer) => match answer.as_db_error() {
-            Some(db)
-                if db.code() == &postgres::error::SqlState::RAISE_EXCEPTION
-                    && db.message().starts_with(MOVE_REFUSED) =>
-            {
-                return Err(NotSet::Refused(db.message().to_string()))
-            }
-            Some(db)
-                if db.code() == &postgres::error::SqlState::INSUFFICIENT_PRIVILEGE
-                    || db.code() == &postgres::error::SqlState::UNDEFINED_FUNCTION =>
-            {
-                return Err(NotSet::Failed(format!(
-                    "{called}: not made (configuration migration 0043, and the login's right to \
-                     call it): {}",
-                    db.message()
-                )))
-            }
-            _ => format!("{called}: {}", said(&answer)),
-        },
+    let owned = [account, from, to].map(String::from);
+    let ([account, _, to], by) = (owned.clone(), holder.holder.clone());
+    let calls = move |client: &mut postgres::Client| {
+        let [account, from, to] = owned;
+        moves(
+            client,
+            [&account, &from, &to],
+            (&by, generation, epoch),
+            read,
+        )
     };
-    drop(client);
-    let mut again = open().map_err(|connect| {
-        failed(format!(
-            "{words}; the read-back could not connect: {connect}"
-        ))
-    })?;
-    end(&mut again, &sent_on)
-        .map_err(|ended| failed(format!("{words}; not known whether it landed: {ended}")))?;
-    match now(&mut again, account) {
-        Ok(Some(held)) if held == to => Ok(held),
-        Ok(held) => Err(NotSet::Refused(format!(
-            "{MOVE_REFUSED} not made: its answer was lost ({words}), and the read-back finds \
-             account {account} in {}",
-            held.as_deref().unwrap_or("no partition")
-        ))),
-        Err(read) => Err(failed(format!(
-            "{words}; not known whether it landed: the read-back failed: {read}"
-        ))),
+    changed(asks, open, calls, move |client, words| {
+        if last_change(client, &account)? == read {
+            return Ok(Err(NotSet::Refused(format!(
+                "{MOVE_REFUSED} not made: its answer was lost ({words}), and the read-back finds \
+                 account {account} not changed since this move read it"
+            ))));
+        }
+        if let Some(held) = now(client, &account)?.filter(|held| *held == to) {
+            return Ok(Ok(held));
+        }
+        Ok(Err(NotSet::Failed(format!(
+            "{words}; not known whether it landed: account {account} was changed since this move \
+             read it, and is not in {to}"
+        ))))
+    })
+}
+
+/// The one call of [`move_to`].
+fn moves(
+    client: &mut postgres::Client,
+    [account, from, to]: [&str; 3],
+    (by, generation, epoch): (&str, i32, i64),
+    read: Option<i64>,
+) -> Result<Came<String>, NotSet> {
+    use postgres::error::SqlState;
+    let called = format!("the move of account {account}'s row (SELECT ownership_move_account)");
+    let answered = client.query_one(
+        "SELECT ownership_move_account($1, $2, $3, $4, $5, $6, $7)",
+        &[&account, &from, &to, &by, &generation, &epoch, &read],
+    );
+    let failed = match answered.and_then(|row| row.try_get(0)) {
+        Ok(moved) => return Ok(Came::To(moved)),
+        Err(failed) => failed,
+    };
+    match failed.as_db_error() {
+        Some(db)
+            if db.code() == &SqlState::RAISE_EXCEPTION
+                && db.message().starts_with(MOVE_REFUSED) =>
+        {
+            Err(NotSet::Refused(db.message().to_string()))
+        }
+        Some(db)
+            if db.code() == &SqlState::INSUFFICIENT_PRIVILEGE
+                || db.code() == &SqlState::UNDEFINED_FUNCTION =>
+        {
+            Err(NotSet::Failed(format!(
+                "{called}: not made (configuration migration 0048, and the login's right to call \
+                 it): {}",
+                db.message()
+            )))
+        }
+        _ => Ok(Came::NotKnown(format!("{called}: {}", said(&failed)))),
     }
 }

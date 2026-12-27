@@ -15090,20 +15090,20 @@ fn a_raise_on_a_new_timeline_is_the_writers_epoch_before_its_commit_can_be_read(
         "the raise's commit failed"
     );
     assert_eq!(writer.epoch(), 2);
-    admin
-        .execute("UPDATE raise_fails SET fails = false", &[])
-        .unwrap();
+    // The next connection taken looks again, so a write raises first, and
+    // is refused as long as that raise fails too.
     let third = || vec![close(&dataset, "c", &subject, "2026-10-03", 3)];
     let refused = writer
         .record(&dataset, third(), 30)
         .expect_err("the raise did not commit");
     assert!(
-        refused
-            .to_string()
-            .contains(meridian_changes::timeline::NOT_GOOD_HERE),
+        refused.to_string().contains("the raise's commit fails"),
         "{refused}"
     );
     assert_eq!(writer.epoch(), 2);
+    admin
+        .execute("UPDATE raise_fails SET fails = false", &[])
+        .unwrap();
     writer.record(&dataset, third(), 30).unwrap();
     assert_eq!(writer.epoch(), 3);
 }
@@ -16856,12 +16856,17 @@ fn months_made_before_a_write_ahead_batch_wait_as_long_as_it_does() {
 mod annotated;
 #[path = "postgres/begun.rs"]
 mod begun;
+#[path = "postgres/past_times.rs"]
+mod past_times;
 
 #[path = "postgres/conformance.rs"]
 mod conformance;
 
 #[path = "postgres/going.rs"]
 mod going;
+
+#[path = "postgres/halves.rs"]
+mod halves;
 
 #[path = "postgres/held_split.rs"]
 mod held_split;
@@ -16907,6 +16912,9 @@ mod attempts;
 
 #[path = "postgres/reads.rs"]
 mod reads;
+
+#[path = "postgres/removed.rs"]
+mod removed;
 
 #[path = "postgres/seats.rs"]
 mod seats;
@@ -17203,6 +17211,8 @@ fn a_raise_refused_a_right_fails_within_its_figure_saying_the_sqlstate() {
 #[path = "postgres/split.rs"]
 mod split;
 
+#[path = "postgres/served.rs"]
+mod served;
 #[path = "postgres/silent.rs"]
 mod silent;
 

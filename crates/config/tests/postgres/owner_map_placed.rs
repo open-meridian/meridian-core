@@ -60,7 +60,7 @@ fn a_row_past_a_lowered_count_is_told_for_the_group_the_count_places_it_in() {
 
 /// A store at one writer group has no row past its count: what the map
 /// answers of it, after a take too, is byte for byte what it answered
-/// before configuration migration 0050.
+/// before configuration migration 0051.
 #[test]
 fn a_one_group_stores_entries_are_what_they_were() {
     let (_url, _store, mut record) = mapped("map_one_group");
@@ -83,7 +83,7 @@ fn a_one_group_stores_entries_are_what_they_were() {
 }
 
 /// The lake's entries of [`mapped`] after its seat's take, as answered at
-/// 0b9a11b2, before 0050.
+/// 0b9a11b2, before 0051.
 const ONE_GROUP: &str = concat!(
     "0a1f0a046c616b651207636f6e74726f6c1a0267302001280a3001400f4a0272300a2e0a046c616b",
     "651216666565642d313a6461696c792f303030302d376666661a0267302001280a3001400f4a0272",
@@ -141,7 +141,7 @@ fn a_lake_range_past_the_count_is_placed_by_its_dataset() {
     assert_eq!(told(&page, "control").map(|told| told.0), Some("g0"));
 }
 
-/// 0050's rights: a login that could read the map before it reads both of
+/// 0051's rights: a login that could read the map before it reads both of
 /// its functions after, and one that could not reads neither, nor does
 /// PUBLIC.
 #[test]

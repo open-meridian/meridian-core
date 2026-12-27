@@ -124,6 +124,7 @@ fn merged(dataset: &str, into: &mut Recorded, more: Recorded) {
         into.partitions.extend(named);
     }
     into.unchanged_in.extend(more.unchanged_in);
+    into.taken_from.extend(more.taken_from);
     // A range is written in one database: its epoch is that part's.
     for (range, epoch) in more.epochs {
         into.committed_under(&range, epoch);
@@ -1437,16 +1438,7 @@ impl Store for Spread {
         let shards = std::mem::take(&mut batch.shards);
         let sizes: Vec<usize> = parts.iter().map(|(_, rows)| rows.len()).collect();
         // Each counted write's parts by their places here; what its parts
-        // committed elsewhere did, counted with them (spec 6.7), each range
-        // by where its source stood when it last moved to this group.
-        // INTERIM(v32): a database that does not say where a range's source stood when it moved here is taken as holding no such move, so rows of a write found unchanged that the source counted before the move are counted again; ended by rows PR 1c
-        let taken_from = |range: &str| {
-            self.stores
-                .iter()
-                .filter_map(|store| store.taken_from(&[range.to_string()]).ok())
-                .filter_map(|taken| taken.get(range).copied())
-                .max()
-        };
+        // committed elsewhere did, counted with them (spec 6.7).
         let mut round = 0;
         loop {
             let mut places = Vec::new();
@@ -1487,7 +1479,7 @@ impl Store for Spread {
                     match (&mut answers[place], &parts[place]) {
                         (None, _) => left.push(place),
                         (Some(Ok(done)), (dataset, _)) => {
-                            let did = counted.did_and_answers(dataset, done, &taken_from);
+                            let did = counted.did_and_answers(dataset, done);
                             counted.already.add(did);
                         }
                         // Refused there by the lake's rule 5: kept with
@@ -1861,7 +1853,12 @@ impl Store for Spread {
             }
             if databases.len() > 1 {
                 out.sort_by_key(|row| row.meta().sequence);
-                out.truncate(most);
+                // Two halves number on from one close: a chunk ends after
+                // every row at its last sequence, as one database's does.
+                if let Some(last) = most.checked_sub(1).and_then(|n| out.get(n)) {
+                    let last = last.meta().sequence;
+                    out.truncate(out.partition_point(|row| row.meta().sequence <= last));
+                }
             }
             Ok(out)
         })

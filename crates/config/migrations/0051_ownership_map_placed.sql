@@ -9,7 +9,7 @@
 -- its dataset), and is not copied here: the map's one maker places the row
 -- and takes its token from what these answer.
 --
--- - `ownership_map_items`, as 0048's, and after its columns the store's
+-- - `ownership_map_items`, as 0049's, and after its columns the store's
 --   `writer_groups`, none where the record holds no shape for it. For a row
 --   whose group is at or past that count:
 --   - its epoch is the item's own, not joined with a seat's: the seat of
@@ -22,7 +22,7 @@
 --   whose count, before it or after it, was at or under the row's group:
 --   the lowering that put the row past the count, and the raise that brought
 --   it back inside. A row of group 0 has no such change, so a store at one
---   group is answered what 0048 answered.
+--   group is answered what 0049 answered.
 -- - `ownership_map_seats(stores)`: each seat of the stores named and its
 --   epoch, read in the map's own snapshot, for the token of a row placed
 --   past the count: `(generation, greatest(item epoch, the placed group's
@@ -34,7 +34,7 @@
 -- reads both, and nobody else either. An older binary reads the map's
 -- columns by name, so its read is unchanged.
 --
--- Same rules as 0048's: SECURITY DEFINER, search path pinned to this schema
+-- Same rules as 0049's: SECURITY DEFINER, search path pinned to this schema
 -- with pg_temp last, REVOKE FROM PUBLIC. A configuration migration, inside
 -- the rollback interim Q70 rules: additive, and nothing an older release
 -- reads.

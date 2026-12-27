@@ -86,12 +86,7 @@ impl Mover {
                 format!("writer group {from} owns {partition} already"),
             ));
         }
-        if self
-            .under_way
-            .lock()
-            .expect("moves poisoned")
-            .contains(crate::range::dataset_of(partition))
-        {
+        if (self.under_way).contains(crate::range::dataset_of(partition)) {
             return Err(precondition(format!(
                 "a move in dataset {} is under way: ask again once it ends",
                 crate::range::dataset_of(partition)
@@ -145,7 +140,7 @@ pub fn serve(bus: &Arc<meridian_bus::Bus>, mover: &Arc<Mover>) {
         let from = mover
             .check(&request)
             .map_err(|refused| refused.on_the_bus())?;
-        if !mover.begin(&request.partition) {
+        let Some(marked) = mover.mark(&request.partition) else {
             return Err(meridian_bus::refusal_with_status(
                 meridian_bus::RefusalStatus::FailedPrecondition,
                 &["partition".to_string()],
@@ -154,7 +149,7 @@ pub fn serve(bus: &Arc<meridian_bus::Bus>, mover: &Arc<Mover>) {
                     crate::range::dataset_of(&request.partition)
                 ),
             ));
-        }
+        };
         let started_at_ns = bus2.clock().now_ns();
         let asked = Asked {
             by_hand: true,
@@ -162,9 +157,10 @@ pub fn serve(bus: &Arc<meridian_bus::Bus>, mover: &Arc<Mover>) {
             reason: request.reason.clone(),
         };
         let mover = mover.clone();
-        // INTERIM(v32): a move by hand whose thread the system does not start keeps its dataset marked as under a move, in the book its partition, so every later move of it is refused until the member starts again; ended by rows PR 1c, the mark's guard made before the thread and moved into it, in the lake and the book
-        std::thread::spawn(move || {
-            match mover.run(&request.partition, request.target_group, &asked) {
+        // The mark goes with the thread: not started, it is dropped, and the
+        // dataset is free.
+        let started = std::thread::Builder::new().spawn(move || {
+            match mover.run_marked(&request.partition, request.target_group, &asked, marked) {
                 Ok(_) if mover.logs => {}
                 Ok(ended) => mover.log(&ended),
                 Err(failed) => tracing::warn!(
@@ -174,6 +170,13 @@ pub fn serve(bus: &Arc<meridian_bus::Bus>, mover: &Arc<Mover>) {
                 ),
             }
         });
+        if let Err(failed) = started {
+            return Err(meridian_bus::refusal_with_status(
+                meridian_bus::RefusalStatus::Unavailable,
+                &[],
+                format!("the move did not start ({failed}): nothing moved, ask again"),
+            ));
+        }
         Ok((
             "meridian.v1.MoveLakePartitionReply".to_string(),
             MoveLakePartitionReply {

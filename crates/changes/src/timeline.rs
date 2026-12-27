@@ -79,6 +79,16 @@ pub enum Timeline {
 pub const NOT_RETAKEN: &str = "the database is on a new timeline and this writer's seat was \
      not taken again through the ownership record: it commits nothing there until it is";
 
+/// What an ask with an end is refused with where it meets a database its
+/// writer has a look to make in: a look takes the seat again, raises and
+/// holds, and none of it is ended by a caller's time (M2 4.6).
+pub fn looked_at_first(database: &str) -> String {
+    format!(
+        "{database} is on a new timeline, or its writer has something to raise or hold there, \
+         and a caller's ask doesn't wait for that: ask again"
+    )
+}
+
 /// The database's identity, as an SQL expression: what a statement that
 /// locks a head answers beside it (M2 3.3), and [`database_identity`] asks
 /// alone. Constant within one write transaction: a server changes its
@@ -350,7 +360,10 @@ pub struct Watching(pub std::sync::Arc<Watch>);
 
 impl r2d2::CustomizeConnection<postgres::Client, postgres::Error> for Watching {
     fn on_acquire(&self, client: &mut postgres::Client) -> Result<(), postgres::Error> {
-        let identity = database_identity(client)?;
+        // Its opening's own time still: a server silent from here on would
+        // hold the pool's opener, and the place of the session it opens.
+        let end = meridian_clock::Deadline::after(crate::DATABASE_GIVE_UP);
+        let identity = crate::answering::until(end, || database_identity(client))?;
         if self.0.opened(&identity) {
             return Ok(());
         }

@@ -141,7 +141,8 @@ async fn accounts_that_cant_be_read_stop_no_other_accounts_children() {
     }
     blocking(|| {
         for account in &stuck {
-            assert!(h.one.1.switch_account(account, &from, &to).unwrap());
+            let read = h.one.1.last_change(account).unwrap();
+            assert!(h.one.1.switch_account(account, &from, &to, read).unwrap());
         }
         h.zero.1.book(&stuck[0]).expect_err("not opened yet");
         let clock = Arc::new(meridian_clock::ManualClock::at(h.one.0.clock().now_ns()));
