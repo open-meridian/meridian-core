@@ -161,6 +161,69 @@ async fn a_request_begun_from_a_standing_close_is_told_its_account_was_moved_sin
     blocking(move || drop(h));
 }
 
+/// M5 5.4: a move this request's own close began, opened by another and the
+/// account moved back before this one is answered: made, as its open says,
+/// and answered so at first and when sent again, by the request that closed
+/// it or by one sent again from its own standing close. Before, the first
+/// answer was final, that nothing more is done, and the next one "moved".
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_move_this_request_closed_is_answered_as_made_wherever_its_account_is_now() {
+    let h = Arc::new(blocking(two_databases));
+    let (from, to) = (partition_of(0, 0), partition_of(1, 0));
+    // Its answer lost after its switch, or its switch late: refused by the
+    // record.
+    for (tag, point, resent) in [
+        ("own-close", "book.account.switched", false),
+        ("own-standing", "book.account.found-closed", true),
+    ] {
+        let named = format!("ACC-LATE-{}", tag.to_uppercase());
+        let account = accounts_in(&named, &from, 1, &h.zero.0, h.zero.1.as_ref())
+            .await
+            .remove(0);
+        let own = unique(tag);
+        let ask = || blocking(|| delivered(&h, 0, (&account, &to), &own, WAITS));
+        if resent {
+            points::arm(
+                CLOSED,
+                &account,
+                Arc::new(|_| Err("its member stopped".into())),
+            );
+            let stopped = ask();
+            points::disarm(CLOSED, &account);
+            assert!(stopped.is_err(), "stopped after its close: {stopped:?}");
+        }
+        let (moving, there, back) = (h.clone(), to.clone(), from.clone());
+        let runtime = tokio::runtime::Handle::current();
+        points::arm(
+            point,
+            &account,
+            Arc::new(move |account: &str| {
+                points::disarm(point, account);
+                by_another(&runtime, || {
+                    let through = u32::from(!resent);
+                    let (on, off) = (unique("own-there"), unique("own-back"));
+                    delivered(&moving, through, (account, &there), &on, WAITS)?;
+                    delivered(&moving, 1, (account, &back), &off, WAITS)
+                })
+                .expect("opened, and moved back");
+                match resent {
+                    true => Ok(()),
+                    false => Err("its answer is lost".into()),
+                }
+            }),
+        );
+        let first = ask();
+        points::disarm(point, &account);
+        assert_eq!(blocking(|| moves_of(&h, &account)), 4, "there and back");
+        let again = ask().expect("answered as made");
+        assert_eq!((&again.from_partition, &again.to_partition), (&from, &to));
+        assert_eq!(first, Ok(again), "{tag}: at first, as when sent again");
+        assert_eq!(blocking(|| moves_of(&h, &account)), 4, "nothing entered");
+        assert_eq!(blocking(|| held_in(&h, &account)), Some(from.clone()));
+    }
+    blocking(move || drop(h));
+}
+
 /// The record silent once another request has made the move and undone it:
 /// what became of the close is not known, and nothing else is said of it.
 /// Before, the account was said to be closed still.

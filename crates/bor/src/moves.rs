@@ -389,25 +389,27 @@ fn aborted(
 /// before.
 ///
 /// The account's journal is read again first, for `left` at most, since
-/// `failed` may be how a move finished meanwhile ends here: the open of the
-/// `close` this request went on from found there, the move is answered as
-/// made while the account is in `target`, and once it has been moved since,
-/// the answer is final: an asker that repeats by itself never makes again a
-/// move undone since. A journal not answered in that time, or a close not
-/// read back, leaves the open not known, and it is said so. Where the wait
-/// for the new partition's writer took all the time there was, the journal is
-/// not read again, and the open is said not known.
+/// `failed` may be how a move finished meanwhile ends here. The open of this
+/// request's own close found there, made here or under its `message_id`, the
+/// move is answered as made wherever the account is now, as it is when sent
+/// again ([`made_under`]). That of another's `close` it went on from found,
+/// the move is answered as made while the account is in `target`, and once
+/// it has been moved since, the answer is final: an asker that repeats by
+/// itself never makes again a move undone since. A journal not answered in
+/// that time, or a close not read back, leaves the open not known, and it is
+/// said so. Where the wait for the new partition's writer took all the time
+/// there was, the journal is not read again, and the open is said not known.
 fn owed_after(
     store: &dyn crate::store::Store,
-    (account, target): (&str, &str),
-    close: Option<&meridian_domain::v1::AccountMoved>,
+    (account, target, message_id): (&str, &str, &str),
+    close: &Close,
     left: std::time::Duration,
     failed: StoreError,
 ) -> Result<meridian_domain::v1::AccountMoved> {
     if !meridian_bus::routing::asked::delivered() {
         return Err(failed);
     }
-    let read = || match (left.is_zero(), close) {
+    let read = || match (left.is_zero(), &close.moved) {
         (true, _) => Err("its caller's deadline left no time to read them".to_string()),
         (_, None) => Err("its close was not read back".to_string()),
         (false, Some(close)) => {
@@ -427,7 +429,13 @@ fn owed_after(
              whether its open there was made ({failed}): ask again in a moment"
         ))
     })?;
+    if let Some(own) = made_under(&journal, account, target, message_id) {
+        return Ok(own);
+    }
     if let Some(opened) = opened {
+        if close.here {
+            return Ok(opened);
+        }
         let now = match standing(&journal, target) {
             // What it left is let go of by the sweep ([`finish_opens`]).
             Standing::In(partition) if partition == target => return Ok(opened),
@@ -609,9 +617,9 @@ pub fn move_account_with(
         let asked = (
             request.account_id.as_str(),
             request.target_partition.as_str(),
+            ctx.message_id.as_str(),
         );
-        let left = left_to_answer(bus, ctx);
-        owed_after(store, asked, close.moved.as_ref(), left, failed)
+        owed_after(store, asked, &close, left_to_answer(bus, ctx), failed)
     })
 }
 
