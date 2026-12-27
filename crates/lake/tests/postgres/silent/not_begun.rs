@@ -194,5 +194,8 @@ fn every_read_of_a_database_that_answers_and_is_not_begun_is_refused_by_name() {
         let served = store.read(&latest_query(&near, &near_subject, true));
         assert_eq!(served.unwrap().len(), 1, "{layer}");
     }
+    // The hot layer's loader, in a load as this test ends, holds the record
+    // past it.
+    record.drop_now();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
