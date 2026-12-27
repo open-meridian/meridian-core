@@ -68,6 +68,25 @@ def faults(rendered, secret, key_of):
     return found
 
 
+def asked_before_the_roll(rendered, key_of):
+    """The upgrade preflight reads the four keys of an administrator's own
+    Secret, each optional so that a missing one is said by the check and not
+    by a pod that can't start; and of the chart's own broker, none."""
+    job = next((d for d in rendered if named(d) == ("Job", "check-meridian-runtime-preflight")), "")
+    wanted = {} if key_of is None else {f"MERIDIAN_PREFLIGHT_BROKER_URL_{s.upper()}": ("b", key_of(s)) for s in STORES}
+    given = {variable: (of, key) for variable, of, key in reads(job) if "_BROKER_URL" in variable}
+    found = [] if given == wanted else [f"the upgrade preflight reads the broker logins {given}, not {wanted}"]
+    if key_of is None:
+        return found
+    if len(re.findall(r"name: MERIDIAN_PREFLIGHT_BROKER_URL_\w+\n(?:\s+\S.*\n){4}\s+optional: true", job)) != len(STORES):
+        found.append("the upgrade preflight's broker keys are not each optional")
+    keys = " ".join(f"{s}={key_of(s)}" for s in STORES)
+    for variable, value in (("MERIDIAN_PREFLIGHT_BROKER_KEYS", keys), ("MERIDIAN_RELEASE", "check-meridian-runtime")):
+        if not re.search(rf'- name: {variable}\n\s+value: "{re.escape(value)}"\n', job):
+            found.append(f"the upgrade preflight is not given {variable} as `{value}`")
+    return found
+
+
 def main():
     template = sys.argv[1:]
     bundled = documents(template, *BUNDLED)
@@ -82,9 +101,12 @@ def main():
         if f"MERIDIAN_NATS_{user.upper().replace('-', '_')}" not in variables:
             found.append(f"the broker's configuration has the user `{user}` and the chart sets no password variable "
                          "for it, so the broker does not start")
+    found += asked_before_the_roll(bundled, None)
     found += faults(documents(template, *BUNDLED, *NAMED), "check-meridian-runtime-broker", lambda store: store)
-    found += faults(documents(template, *BUNDLED, *OWN), "b", lambda store: store)
-    found += faults(documents(template, *BUNDLED, *OWN, *NAMED), "b", lambda store: f"its-{store}")
+    for values, key_of in ((OWN, lambda store: store), ([*OWN, *NAMED], lambda store: f"its-{store}")):
+        rendered = documents(template, *BUNDLED, *values)
+        found += faults(rendered, "b", key_of)
+        found += asked_before_the_roll(rendered, key_of)
     for fault in found:
         print(f"chart-check FAILED: {fault}", file=sys.stderr)
     return 1 if found else 0
