@@ -325,9 +325,9 @@ class Checks:
 
 
 def driven(looks, said=None, before=(), leased=("bor",), stepping=("bor",), unanswered=0, published="", kept=None,
-           podless=(), jobs_read=True, nobody=(), ahead=(), **how):
+           podless=(), jobs_read=True, nobody=(), ahead=(), began=100.0, **how):
     """`Rolls` driven over `looks` as e2e/failover/run.py drives it, a look
-    a second: `(checks, asked, printed, seats)`. `said` is each pod's log,
+    a second from `began`: `(checks, asked, printed, seats)`. `said` is each pod's log,
     `(at, line)` in order, read as far as the look's time; `before` what a
     restarted container said; the first `unanswered` reads of the pods are
     not answered. Where no look has a Job's pod, each of the chart's Jobs is
@@ -367,7 +367,7 @@ def driven(looks, said=None, before=(), leased=("bor",), stepping=("bor",), unan
         return SimpleNamespace(returncode=0 if lines else 1, stdout="\n".join(lines))
     run = rolls.Rolls("ns", "fo", FULL, OURS, leased, stepping, run=kubectl, say=printed.append, threaded=False,
                       published=lambda: published, kept_at=kept,
-                      clock=lambda: 100.0 + now["at"] + now["waited"],
+                      clock=lambda: began + now["at"] + now["waited"],
                       wait=lambda seconds: now.update(waited=now["waited"] + seconds))
     run.begin(s, "the roll", **({"nobody": nobody} if nobody else {}), **({"ahead": ahead} if ahead else {}))
     now["waited"], seats = 0, []

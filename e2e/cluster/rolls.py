@@ -1354,13 +1354,18 @@ class Rolls:
             for who in dict.fromkeys(filter(None, held)):
                 there = who in roll["last"]["pods"]
                 parts += [f"== {what}: {who}, which held {lease}{'' if there else ', gone'}; its last lines:",
-                          *((self.watch.lines(who, "--all-containers", f"--tail={BEFORE}") if there else [])
-                            or roll["said"].get(who, []))]
+                          *self.last_said(self.watch, roll, who)]
         with open(self.kept_at, "a" if self.wrote else "w", encoding="utf-8") as kept:
             kept.write("\n".join(parts) + "\n")
         self.wrote = True
         self.say(f"    | {what}: the last {BEFORE} lines of each restarted container, and of each pod that held its "
                  f"store's Lease, are kept in {self.kept_at}")
+
+    @staticmethod
+    def last_said(watch, roll, who):
+        """A pod's last lines: read now where the last look saw it, or as kept while it went."""
+        there = who in roll["last"]["pods"]
+        return (watch.lines(who, "--all-containers", f"--tail={BEFORE}") if there else []) or roll["said"].get(who, [])
 
     def end(self, s, what, across=False, upgrade=False, but=(), broker=True):
         """After a roll: the watch stopped, what it saw printed, and the
@@ -1374,7 +1379,7 @@ class Rolls:
         rules that begin there judged nothing: a fault, but where the run
         does not wait for the broker's servers itself (`broker` false:
         NATS's one-way step)."""
-        roll = self.watch.stop()
+        roll, watch = self.watch.stop(), self.watch
         self.judged = judged_in(roll, but, self.ours)
         for key, was in sorted(self.judged.items()):
             s.note(f"{what}: kept for the roll after it, the end of {was['who']}/{key[1]} (pod {key[0]}) at restart count "
@@ -1391,7 +1396,9 @@ class Rolls:
         again = replaced(roll)
         s.note(f"{what}: pods of the database's set replaced in this roll: {len(again)} ({', '.join(again) or 'none'})")
         published = Published(self.published(), {DATABASE: again, BROKER: replaced(roll, BROKER)}, self.stepping,
-                              lambda line: away_when(roll, line))
+                              lambda line: away_when(roll, line),
+                              seen=(roll["pods"], lambda who: self.last_said(watch, roll, who),
+                                    lambda component, at: holder_at(roll, f"{self.full}-{component}", at)))
         faults, allowed = restarts_as_ruled(roll, self.stepping if across else (), self.ours, self.full,
                                             across=across, refusing=but, published=published,
                                             ahead=self.ahead if upgrade else ())
