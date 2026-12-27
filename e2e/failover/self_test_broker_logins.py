@@ -192,6 +192,24 @@ class TheStoresBrokerLogins(unittest.TestCase):
         self.assertEqual(read(f"{connected}\n{refused}")[0], [f"new/analytics-worker: {self.SAID} (1 such lines)"])
         self.assertEqual(read(None)[0], ["new/analytics-worker: its log was not read"])
 
+    def test_a_refused_login_is_a_refusal_until_a_connection_is_made(self):
+        # On no connection, so nothing is refused on one (the review of 2026-12-27, R2).
+        login = ('2026-12-27T06:06:14.101Z \x1b[31mERROR\x1b[0m \x1b[2mmeridian_bus::nats::login\x1b[0m\x1b[2m:\x1b[0m '
+                 "the broker refused this member's login \x1b[3muser\x1b[0m\x1b[2m=\x1b[0m\"conductor\"")
+        said = "the broker refused this member's login"
+        self.assertEqual([one[:len(said)] for one in self.refusals(self.CONNECTED, self.LOST, login)], [said])
+        self.assertEqual(len(self.refusals(login)), 1, "at a process's first connection")
+        self.assertEqual(len(self.refusals(self.CONNECTED, self.LOST, login, self.LOST)), 1, "another client's loss ends none")
+        self.assertEqual(self.refusals(self.LOST, login, self.CONNECTED, "INFO up"), [], "a login taken since")
+        # A subscription's refusal is read as it was: a connection made after it ends nothing.
+        self.assertEqual(self.refusals(self.LOST, login, self.CONNECTED, self.REFUSED, self.CONNECTED), [self.SAID])
+        launcher = pod("launcher", image="ours")
+        launcher["spec"]["containers"][0]["name"] = "launcher"
+        faults, read = logins.refusal_faults([launcher], lambda _: "ours",
+                                             lambda _: "\n".join((self.CONNECTED, self.LOST, login)))
+        self.assertEqual((len(faults), read), (1, 1))
+        self.assertIn(said, faults[0])
+
     def test_what_the_pod_said_is_kept_without_a_url(self):
         text = "INFO up\nWARN nats://bor:secret@broker:4222 refused\nWARN nats://bor:secret@broker:4222 refused\n"
         self.assertEqual(logins.told(text), ["INFO up", "WARN nats://... refused"])

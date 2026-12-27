@@ -12,7 +12,7 @@ import json
 import re
 import time
 
-from refusals import on_its_connection
+from refusals import LOGIN_REFUSED, on_its_connection, since_its_connection
 
 STORES = ("bor", "conductor", "lake", "street")
 # The login the four shared until contract 32.1, kept for the release before (tools/interims.tsv).
@@ -124,9 +124,12 @@ def seats(leases, pods, theirs):
 
 
 def refusals_on_its_connection(text):
-    """The broker's permission refusals a pod logged on the connection it has
-    now (refusals.py's DISCONNECTED says why not since `event: connected`)."""
-    said = [(line, line.lower().find("permissions violation")) for line in on_its_connection(text.splitlines())]
+    """The broker's refusals a pod logged and that stand: of its login, on no
+    connection, since the last one it made; and of what it asks, on the one it
+    has now (refusals.py's DISCONNECTED says why not since `event: connected`)."""
+    lines = text.splitlines()
+    said = [(line, line.find(LOGIN_REFUSED)) for line in since_its_connection(lines)]
+    said += [(line, line.lower().find("permissions violation")) for line in on_its_connection(lines)]
     return [line[at:at + 200].strip() for line, at in said if at >= 0]
 
 
