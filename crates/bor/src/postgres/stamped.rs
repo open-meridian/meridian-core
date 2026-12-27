@@ -77,16 +77,17 @@ impl Noted {
     /// database, the partition changed owner between the two and one mark
     /// names neither: (5, 100) then (6, 85) is at no head of its history
     /// that both were read at. A copy in another database is no change of
-    /// owner: the lower sequence there, with no token. One let go there, or
-    /// here since the snapshot before, neither lowers the owner's nor takes
-    /// its token from it.
+    /// owner: the lower sequence there, with no token. One let go there
+    /// neither lowers the owner's nor takes its token from it. One let go
+    /// here since the snapshot before is the row that was open, and is noted
+    /// as any is: what was read of it while open stays its owner's.
     fn note(&mut self, partition: String, database: u32, head: Head) {
         let Some((of, at)) = self.heads.get_mut(&partition) else {
             self.heads.insert(partition, (database, head));
             return;
         };
         match (at.let_go, head.let_go) {
-            (false, true) => return,
+            (false, true) if *of != database => return,
             (true, false) if *of != database => {
                 (*of, *at) = (database, head);
                 return;
@@ -94,8 +95,9 @@ impl Noted {
             _ => {}
         }
         let lower = at.sequence.min(head.sequence);
+        let let_go = at.let_go && head.let_go;
         if (at.generation, at.epoch) == (head.generation, head.epoch) {
-            (at.sequence, at.let_go) = (lower, head.let_go);
+            (at.sequence, at.let_go) = (lower, let_go);
             return;
         }
         // Each past the other but by its sequence: both say a token.
@@ -110,7 +112,7 @@ impl Noted {
                 sequence: lower,
                 ..head
             },
-            (_, let_go) => Head {
+            _ => Head {
                 let_go,
                 ..lower.into()
             },
@@ -234,6 +236,28 @@ mod tests {
         assert_eq!(opened, (Some(at(1, 6, 100)), false));
         let both = noted(&[(0, closed), (1, let_go(at(1, 0, 90)))]);
         assert_eq!(both, (Some(let_go(at(0, 0, 90))), false));
+    }
+
+    /// A row let go since the snapshot before, in its own database, is that
+    /// one row still: the lower sequence, and no answer under two tokens.
+    /// Before, the higher was kept, and a raise between the two went unsaid.
+    #[test]
+    fn a_row_let_go_since_the_snapshot_before_is_marked_as_any_other() {
+        let let_go = |head: Head| Head {
+            let_go: true,
+            ..head
+        };
+        let open = at(1, 5, 100);
+        assert!(noted(&[(0, open), (0, let_go(at(1, 6, 85)))]).1);
+        let lower = noted(&[(0, open), (0, let_go(at(1, 5, 85)))]);
+        assert_eq!(lower, (Some(at(1, 5, 85)), false));
+        let unsaid = noted(&[(0, open), (0, let_go(at(0, 0, 90)))]);
+        assert_eq!(unsaid, (Some(at(0, 0, 90)), false));
+        // Read while it was its owner's, so never above that: the target's,
+        // opened further on, is another database's copy to it.
+        let closed = let_go(at(1, 5, 101));
+        let moved = noted(&[(0, open), (0, closed), (1, at(1, 7, 110))]);
+        assert_eq!(moved, (Some(at(0, 0, 100)), false));
     }
 
     /// Every row let go, from a move's close to its open: the source's, read
