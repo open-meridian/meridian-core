@@ -185,8 +185,8 @@ impl Spread {
     /// row made where such an act is refused: another writer group's, for a
     /// request the broker delivered, is "not the owner" with its facts (M5
     /// 5.3); this one's, moved here and not opened yet, is opened from the
-    /// record (M2 4.2 step 5). Its head let go here all the same is read in
-    /// the record again: whose it is by now, else to be asked again.
+    /// record (M2 4.2 step 5). Its head let go here all the same: held
+    /// ([`Self::held_for_its_open`]).
     fn placed_first_in(&self, account_id: &str, key: &str, partition: &str) -> Result<String> {
         let wired = self.own().looks_up_in_record();
         if wired {
@@ -202,12 +202,34 @@ impl Spread {
         }
         let store = self.database(self.of(partition));
         match store.place_first_at(account_id, key, partition) {
-            Err(refused @ StoreError::NotPlaced(_)) if wired => {
-                self.answers_as_routed(partition)?;
-                Err(refused)
-            }
+            Err(StoreError::Held(words)) if wired => Err(self.held_for_its_open(partition, words)?),
             placed => placed,
         }
+    }
+
+    /// What a first act is answered where `partition`'s head is let go in
+    /// the database this member holds it in (`words`): held for its open, as
+    /// an act of an account placed there is, once the record is read for
+    /// whose it is by now. Another group's: "not the owner", with its facts.
+    /// This group's in another of its databases: learnt, for the next try.
+    fn held_for_its_open(&self, partition: &str, words: String) -> Result<StoreError> {
+        let mine = self.groups.mine();
+        match self.asked_at(partition).looked_at(partition, true) {
+            Err(StoreError::NotOwned { group, .. }) if group == mine => {}
+            looked => looked?,
+        }
+        let Some(row) = self.own().row_in_record(partition)? else {
+            return Ok(StoreError::Held(words));
+        };
+        let store = self.database(self.of(partition));
+        if store.learnt_elsewhere(partition, &row)? {
+            self.route_again(partition);
+        } else if !asked::delivered() && row.moving_to.is_none() && row.writer_group != mine {
+            // The book's own jobs skip "not the owner" in silence, as its
+            // owner's to do; of an account with no row, no owner's job does.
+            return Ok(StoreError::NotPlaced(words));
+        }
+        Ok(StoreError::Held(words))
     }
 
     /// [`Self::read_held`], as the record and the databases stand now: held

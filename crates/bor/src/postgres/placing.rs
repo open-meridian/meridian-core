@@ -735,7 +735,8 @@ impl PostgresStore {
     /// its placement key): fixed at its creation, so an account placed
     /// already keeps its own. Answers its partition. Under the partition's
     /// head here: one let go is written elsewhere, whatever this member's
-    /// map says, and its hold is asked past any look the connection made.
+    /// map says, and its hold is asked past any look the connection made:
+    /// the act is held for its open ([`StoreError::Held`]).
     /// A row made of an account that has moved is undone and refused, to be
     /// asked again: its placement was read before the move.
     pub(crate) fn place_first_at(
@@ -751,7 +752,7 @@ impl PostgresStore {
             let held = heads::lock_head(tx, partition)?;
             self.serves(partition).map_err(StoreError::Unavailable)?;
             if held.is_some_and(|held| held.let_go) {
-                return Err(StoreError::NotPlaced(format!(
+                return Err(StoreError::Held(format!(
                     "account {account_id} cannot be placed now: {partition} is let go in {}, and \
                      where it is written is not read here yet; ask again",
                     self.named_here()
@@ -1041,7 +1042,7 @@ impl PostgresStore {
     /// Learnt from the record's answer alone, under the seat
     /// [`Self::mine_to_learn`] asks for: where the record is silent, what
     /// the member holds of the partition stays.
-    pub(super) fn learnt_elsewhere(&self, partition: &str, row: &Assigned) -> Result<bool> {
+    pub(crate) fn learnt_elsewhere(&self, partition: &str, row: &Assigned) -> Result<bool> {
         let others = self.other_databases();
         let elsewhere = |d: u32| others.iter().any(|other| other.database_number() == d);
         if !row.database.is_some_and(elsewhere) || !self.open_at_my_seat(partition, row)? {

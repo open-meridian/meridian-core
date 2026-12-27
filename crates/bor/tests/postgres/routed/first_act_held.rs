@@ -16,9 +16,22 @@ type Answers = [Result<(), String>; 2];
 /// on once both are answered; else it goes on with both still waiting.
 fn asked_at_a_stop(
     h: &Arc<TwoDatabases>,
+    stop: (&'static str, &str, u32),
+    asked: (u32, [&str; 2]),
+    brief: bool,
+) -> Answers {
+    acting_at_a_stop(h, stop, asked, brief, &|writer, account| {
+        act_routed(writer, asked.0, (stop.1, account), token_of(h, stop.1))
+    })
+}
+
+/// [`asked_at_a_stop`], each act made as `act` makes it.
+fn acting_at_a_stop(
+    h: &Arc<TwoDatabases>,
     (point, partition, to): (&'static str, &str, u32),
     (asked, accounts): (u32, [&str; 2]),
     brief: bool,
+    act: &(dyn Fn(&Writer, &str) -> Result<(), String> + Sync),
 ) -> Answers {
     let (reached, stopped) = mpsc::channel();
     let (goes, go) = mpsc::channel::<()>();
@@ -38,7 +51,6 @@ fn asked_at_a_stop(
     let answers = std::thread::scope(|on| {
         let moving = on.spawn(|| moved_in::moved_counting_opens(h, partition, to));
         stopped.recv_timeout(Duration::from_secs(60)).unwrap();
-        let routed = token_of(h, partition);
         let waits = Duration::from_secs(if brief { 1 } else { 60 });
         let (said, hears) = mpsc::channel();
         for (n, account) in accounts.into_iter().enumerate() {
@@ -46,9 +58,8 @@ fn asked_at_a_stop(
             on.spawn(move || {
                 let _entered = runtime.enter();
                 let until = Some(Instant::now() + waits);
-                let answered = meridian_bus::read_after::within_deadline(until, || {
-                    act_routed(writer, asked, (partition, account), routed)
-                });
+                let answered =
+                    meridian_bus::read_after::within_deadline(until, || act(writer, account));
                 said.send((n, answered)).unwrap();
             });
         }
@@ -176,6 +187,137 @@ async fn a_first_act_at_a_member_still_holding_a_partition_that_left_names_its_o
                 (said.owner_segment.as_str(), said.owner_epoch),
                 ("g0", owner.epoch)
             );
+        }
+        assert_eq!(rows_of(&h, &first), [None, None], "no row in the book");
+    });
+}
+
+/// The mover stopped between the record's abort and the source's reopen (M2
+/// 4.2, Abort): the row is open and this writer's, its head let go. The act
+/// is held for the reopen, and written once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_first_act_is_held_while_its_partitions_undone_move_is_not_reopened() {
+    let h = Arc::new(blocking(two_databases));
+    let partition = partition_of(0, 0);
+    let there = accounts_in(
+        "ACC-S11-UNDONE",
+        &partition,
+        1,
+        &h.zero.0,
+        h.zero.1.as_ref(),
+    )
+    .await;
+    // Its writer found the head open under the tokens it holds.
+    write_once(&h.zero.0, &there[0], 1).await.unwrap();
+    blocking(move || {
+        let first = never_placed("ACC-S11-UNDONE-NEW", &partition);
+        let mut source = postgres::Client::connect(&h.urls[0], postgres::NoTls).unwrap();
+        let let_go = "UPDATE book_partition_head SET state = 'let-go' WHERE partition = $1";
+        assert_eq!(source.execute(let_go, &[&partition]).unwrap(), 1);
+        let (reached, stopped) = mpsc::channel();
+        let (goes, go) = mpsc::channel::<()>();
+        let go = std::sync::Mutex::new(go);
+        let point = "book.reopen.asked";
+        points::arm(
+            point,
+            &partition,
+            Arc::new(move |_| {
+                let _ = reached.send(());
+                let _ = go.lock().unwrap().recv_timeout(Duration::from_secs(60));
+                Ok(())
+            }),
+        );
+        let writer = &writer_of(&h.zero, &first);
+        let runtime = &tokio::runtime::Handle::current();
+        let (h, partition, first) = (&h, &partition, &first);
+        std::thread::scope(|on| {
+            on.spawn(|| h.mover.finish_or_undo());
+            stopped.recv_timeout(Duration::from_secs(60)).unwrap();
+            let routed = token_of(h, partition);
+            let (said, hears) = mpsc::channel();
+            on.spawn(move || {
+                let _entered = runtime.enter();
+                let answered = act_routed(writer, 0, (partition, first), routed);
+                said.send(answered).unwrap();
+            });
+            let early = hears.recv_timeout(Duration::from_millis(500));
+            goes.send(()).unwrap();
+            assert!(early.is_err(), "answered, not held: {early:?}");
+            let answered = hears.recv_timeout(Duration::from_secs(60)).unwrap();
+            assert_eq!(answered, Ok(()), "written once reopened");
+        });
+        points::disarm(point, partition);
+        assert_eq!(rows_of(h, first), [Some(partition.clone()), None]);
+        assert_eq!(entries_in(h, 0, [first, first]), [1, 1]);
+    });
+}
+
+/// A partition of group 1's the record placed in database 0, moved home to
+/// database 1, its member not told, and an account never placed that its key
+/// places there. With the token its member held before.
+async fn moved_home(tag: &str) -> (Arc<TwoDatabases>, String, String, Token) {
+    let partition = partition_of(1, 0);
+    let h = Arc::new(blocking({
+        let placed = [(partition.clone(), 0)];
+        move || databases_placing(2, None, &placed)
+    }));
+    let there = accounts_in(tag, &partition, 1, &h.one.0, h.one.1.as_ref()).await;
+    write_once(&h.one.0, &there[0], 1).await.unwrap();
+    let before = blocking(|| token_of(&h, &partition));
+    let ended = blocking(|| moved_in::swept(&h));
+    assert!(matches!(&ended[..], [Ended::Moved(_)]), "{ended:?}");
+    assert_eq!(h.one.1.of(&partition), 0, "its member is not told");
+    let first = never_placed(&format!("{tag}-NEW"), &partition);
+    (h, partition, first, before)
+}
+
+/// Moved home between two of its group's databases, this member not told:
+/// the act learns it, and is written where the partition is. By the token
+/// from before the move, on `any`, and as an act of the book's own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_first_act_is_written_where_its_partition_moved_home_its_member_not_told() {
+    let mut answers = Vec::new();
+    for way in ["before", "any", "own"] {
+        let (h, partition, first, before) = moved_home("ACC-S11-HOME").await;
+        answers.push(blocking(move || {
+            let writer = writer_of(&h.one, &first);
+            let act = || seats::act_once(&writer, &first).map_err(|failed| failed.on_the_bus());
+            let answered = match way {
+                "before" => act_routed(&writer, 1, (&partition, &first), before),
+                "any" => asked::within_any(act),
+                _ => asked::within_own(act),
+            };
+            let at_home = answered.is_ok().then_some(partition);
+            assert_eq!(rows_of(&h, &first), [None, at_home], "{way}");
+            answered.map(|()| entries_in(&h, 1, [&first, &first])[0])
+        }));
+    }
+    assert_eq!(answers, [Ok(1), Ok(1), Ok(1)], "each written there once");
+}
+
+/// Acts of the book's own at a partition let go and not switched: held for
+/// the switch. Switched to another group, the account is still not placed and
+/// they are to be asked again, never "not the owner", which the book's own
+/// jobs take for done by its owner.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_first_act_of_the_books_own_is_held_from_its_partitions_let_go() {
+    let h = Arc::new(blocking(two_databases));
+    let (partition, first, _) = of_group_one(&h, "ACC-S11-OWN").await;
+    blocking(move || {
+        let answers = acting_at_a_stop(
+            &h,
+            ("book.switch.committed", &partition, 0),
+            (1, [&first, &first]),
+            false,
+            &|writer, account| {
+                let act = || seats::act_once(writer, account).map_err(|failed| failed.to_string());
+                asked::within_own(act)
+            },
+        );
+        for answered in answers {
+            let said = answered.unwrap_err();
+            assert!(said.contains("cannot be placed now"), "{said}");
+            assert!(!said.contains("does not own it"), "{said}");
         }
         assert_eq!(rows_of(&h, &first), [None, None], "no row in the book");
     });
