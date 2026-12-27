@@ -842,7 +842,7 @@ fn grown(locks: u64) -> String {
 fn no_room(asks: Asks, why: &str) -> StoreError {
     let said = format!("the database's lock table has no room yet for {why}; ask again");
     match asks {
-        Asks::Read | Asks::Upkeep => {
+        Asks::Read | Asks::Upkeep | Asks::Scrub => {
             StoreError::Unavailable(format!("{said} {}", meridian_bus::OUT_OF_LOCKS))
         }
         Asks::Write | Asks::Taken => StoreError::Held(said),

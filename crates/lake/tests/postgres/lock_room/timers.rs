@@ -78,18 +78,47 @@ fn retention_its_server_has_no_room_for_goes_at_the_end_of_its_wait() {
     assert!(said.contains(meridian_bus::OUT_OF_LOCKS), "{said}");
 }
 
-/// The scrub's statements too.
+/// The scrub never goes past the budget: its run ends at the first statement
+/// its server has no room for. What it filled in before that stays, and the
+/// next run fills in only what still lacks a digest. (Its name is from when a
+/// scrub refused went at the end of its waits, and the commit that made it so
+/// names it.)
 #[test]
 fn a_scrub_whose_server_has_no_room_for_it() {
     let lake = Lake::of(2);
-    let budget = 16 * 2 * MONTHS + 40;
-    let store = an_eighth_of(&lake, budget);
-    let others = holding(&lake, 2 * budget);
-    let said = store.scrub().unwrap_err().to_string();
+    let every_month = 16 * 2 * MONTHS;
+    let budget = 3 * every_month;
+    let store = Arc::new(an_eighth_of(&lake, budget));
+    let digests = || -> i64 {
+        let sql = "SELECT count(digest) FROM lake_row";
+        lake.raw().query_one(sql, &[]).unwrap().get(0)
+    };
+    // The first statement, begun with room, stops at a row held.
+    let mut raw = lake.raw();
+    raw.execute("UPDATE lake_row SET digest = NULL", &[])
+        .unwrap();
+    let mut row = raw.transaction().unwrap();
+    row.execute("SELECT 1 FROM lake_row FOR UPDATE", &[])
+        .unwrap();
+    let scrubbing = {
+        let store = Arc::clone(&store);
+        std::thread::spawn(move || store.scrub())
+    };
+    let in_flight = || store.locks_in_flight().1;
+    assert!(soon(|| in_flight() == every_month), "{}", in_flight());
+    let others = holding(&lake, budget);
+    row.rollback().unwrap();
+    let said = scrubbing.join().unwrap().unwrap_err().to_string();
     assert!(said.contains(meridian_bus::OUT_OF_LOCKS), "{said}");
+    assert_eq!(digests(), 2, "filled in before the run was cut");
+    // Refused at its first statement too, with nothing changed.
+    let sql = "UPDATE lake_row SET digest = NULL WHERE dataset = $1";
+    raw.execute(sql, &[&lake.datasets[0]]).unwrap();
+    assert!(store.scrub().is_err());
+    assert_eq!(digests(), 1);
     drop(others);
-    let _others = holding(&lake, budget - 40);
-    assert_eq!(store.scrub().unwrap().checked, 2);
+    let scrubbed = store.scrub().unwrap();
+    assert_eq!((scrubbed.filled, scrubbed.checked), (1, 2));
 }
 
 /// Each round refused is said at ERROR with its dataset, and that its rows

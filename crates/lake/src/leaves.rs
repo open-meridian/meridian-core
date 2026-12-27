@@ -87,7 +87,7 @@
 //! | the change log's page (`read_changes`) | 1 | KNOWN GAP, range | one range; it cuts at a sequence |
 //! | retention (`remove_before`) | 5 | KNOWN GAP, range | 16 a month written, of its dataset's ranges: by recorded time, not valid time. Lake, while the release before's table is converted or where the table of one of its ranges has no row of `lake_partition` |
 //! | the backfills at every start (`backfill_latest_keys`, `backfill_listing`, `backfill_published`) | 6 | KNOWN GAP, lake | |
-//! | the scrub (`scrub_rows`) | 4 | KNOWN GAP, lake | 16 a month for the digests it fills in, 14 for each read; each statement its own transaction and turn |
+//! | the scrub (`scrub_rows`) | 4 | KNOWN GAP, lake | 16 a month for the digests it fills in, 14 for each read; each statement its own transaction and turn, within the budget or its run ends there, the digests filled in kept |
 //!
 //! | Statement of `lake_row` (`postgres/moves.rs`) | Statements | Class | Locks |
 //! |---|---|---|---|

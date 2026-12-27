@@ -35,11 +35,12 @@
 //! fit the share go for one look's interval, then holds its turn again until
 //! its next look.
 //!
-//! Retention and the scrub, refused by the budget at each look, go at the
-//! end of their wait all the same, alone, where they and the server's other
-//! sessions stay within twice the budget, which is what the table holds
-//! past the 64 a connection: refused each round, rows would stay past their
-//! licence's retention.
+//! Retention, refused by the budget at each look, goes at the end of its
+//! wait all the same, alone, where it and the server's other sessions stay
+//! within twice the budget, which is what the table holds past the 64 a
+//! connection: refused each round, rows would stay past their licence's
+//! retention. The scrub, which no licence asks for, never does: its run ends
+//! there, and a later one goes on from the digests it filled in.
 //!
 //! One dataset's read past the whole budget is refused before anything of it
 //! is sent (`room.rs`): no wait makes it room. So is a write sent directly,
@@ -87,9 +88,11 @@ fn budget_of(setting: u64, connections: u64) -> u64 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Asks {
     Read,
-    /// The lake's own timers', retention and the scrub: a read's turn, which
-    /// it has in its wait's last interval whatever was asked since.
+    /// Retention's: a read's turn, which it has in its wait's last interval
+    /// whatever was asked since, and goes in within twice the budget.
     Upkeep,
+    /// The scrub's: a read's turn, within the budget alone.
+    Scrub,
     Write,
     /// The write-ahead stream's: a write no refusal can take back, so never
     /// refused for the whole budget.
@@ -151,8 +154,9 @@ struct Waiting {
     over: Deadline,
     /// Upkeep's: when the last interval of its wait begins.
     last: Option<Deadline>,
-    /// Upkeep's, where its server had no room for it: until when it lets
-    /// those that fit the share go, never into that last interval.
+    /// Upkeep's or the scrub's, where its server had no room for it: until
+    /// when it lets those that fit the share go, never into that last
+    /// interval.
     gives_way: Option<Deadline>,
 }
 
@@ -195,7 +199,7 @@ impl Counts {
         let ticket = self.next;
         self.next += 1;
         match asks {
-            Asks::Read | Asks::Upkeep => {
+            Asks::Read | Asks::Upkeep | Asks::Scrub => {
                 let third = end.left() / 3;
                 let over = Deadline::after(third);
                 let last = Deadline::after(end.left().saturating_sub(LOOKS_EVERY));
@@ -275,7 +279,7 @@ impl Counts {
         }
     }
 
-    /// The first read is upkeep its server has no room for: as
+    /// The first read is upkeep or the scrub, its server with no room: as
     /// [`Self::write_gives_way`], up to its wait's last interval.
     fn upkeep_gives_way(&mut self) {
         if let Some(first) = self.reads.front_mut() {
@@ -473,12 +477,13 @@ impl Gate {
                 };
                 others = Some(hold);
                 counts = self.counts();
+                // INTERIM(v33): Retention refused at each look goes at the end of its wait within twice the lock budget, all the table holds past 64 a connection, and its look and its locks are two steps: two members' retention that look at the same moment can both go, and the server's out-of-shared-memory error can then land on any session's statement on that server, not only on one of the two; nothing is recorded wrongly. Ended once retention looks again as it holds its dataset's lock.
                 let room = hold + locks <= if last { 2 * budget } else { budget };
                 came = its_turn(&counts) && room;
                 if !room {
                     match asks {
                         Asks::Read => counts.reads_give_way(),
-                        Asks::Upkeep => {
+                        Asks::Upkeep | Asks::Scrub => {
                             counts.reads_give_way();
                             counts.upkeep_gives_way();
                         }
@@ -1063,6 +1068,7 @@ mod tests {
         for (asks, others, goes) in [
             (Asks::Upkeep, 600, true),
             (Asks::Upkeep, 601, false),
+            (Asks::Scrub, 201, false),
             (Asks::Read, 201, false),
         ] {
             let (gate, held) = beside(others);
@@ -1143,40 +1149,43 @@ mod tests {
         }
     }
 
-    /// Retention on a server that stays full: what fits the share enters
-    /// within a few looks, reads that keep coming too, and the upkeep has its
-    /// look between them and its turn at the end.
+    /// Retention or the scrub on a server that stays full: what fits the
+    /// share enters within a few looks, reads that keep coming too, and it
+    /// has its look between them; retention goes at the end of its wait.
     #[test]
     fn upkeep_its_server_has_no_room_for_lets_those_that_fit_the_share_go() {
-        let (gate, held) = beside(301);
-        let looks = AtomicU64::new(0);
-        let asked = || {
-            looks.fetch_add(1, Ordering::Relaxed);
-            Ok::<u64, &str>(held.load(Ordering::Relaxed))
-        };
-        let (gate, asked, ended) = (&gate, &asked, &AtomicBool::new(false));
-        std::thread::scope(|s| {
-            s.spawn(move || {
-                let place = gate.enter(Asks::Upkeep, 200, Deadline::after(AGES), asked);
-                ended.store(true, Ordering::Relaxed);
-                assert!(place.is_ok(), "its turn at the end");
-            });
-            waits_for(gate, 1);
-            for narrow in [Asks::Read, Asks::Read, Asks::Write] {
+        for asks in [Asks::Upkeep, Asks::Scrub] {
+            let (gate, held) = beside(301);
+            let looks = AtomicU64::new(0);
+            let asked = || {
+                looks.fetch_add(1, Ordering::Relaxed);
+                Ok::<u64, &str>(held.load(Ordering::Relaxed))
+            };
+            let (gate, asked, ended) = (&gate, &asked, &AtomicBool::new(false));
+            std::thread::scope(|s| {
                 s.spawn(move || {
-                    while !ended.load(Ordering::Relaxed) {
-                        let end = Deadline::after(4 * LOOKS_EVERY);
-                        let place = gate.enter(narrow, 10, end, nobody);
-                        std::thread::sleep(Duration::from_millis(5));
-                        drop(place.unwrap());
-                    }
+                    let place = gate.enter(asks, 200, Deadline::after(AGES), asked);
+                    ended.store(true, Ordering::Relaxed);
+                    let at_the_end = asks == Asks::Upkeep;
+                    assert_eq!(place.is_ok(), at_the_end, "{asks:?}: retention's own turn");
                 });
-            }
-        });
-        // Each a look's interval after the last, or nearly two.
-        let looks = looks.load(Ordering::Relaxed);
-        assert!(looks > 3, "{looks} looks");
-        assert_eq!(gate.in_flight(), (0, 0));
+                waits_for(gate, 1);
+                for narrow in [Asks::Read, Asks::Read, Asks::Write] {
+                    s.spawn(move || {
+                        while !ended.load(Ordering::Relaxed) {
+                            let end = Deadline::after(4 * LOOKS_EVERY);
+                            let place = gate.enter(narrow, 10, end, nobody);
+                            std::thread::sleep(Duration::from_millis(5));
+                            drop(place.unwrap());
+                        }
+                    });
+                }
+            });
+            // Each a look's interval after the last, or nearly two.
+            let looks = looks.load(Ordering::Relaxed);
+            assert!(looks > 3, "{asks:?}: {looks} looks");
+            assert_eq!(gate.in_flight(), (0, 0));
+        }
     }
 
     #[test]

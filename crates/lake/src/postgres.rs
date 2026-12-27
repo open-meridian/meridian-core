@@ -623,7 +623,8 @@ impl PostgresStore {
     ///
     /// Each statement takes its own place at the gate this store shares
     /// ([`Self::sharing`]) and gives it back as it ends. One refused room by
-    /// its time ends the scrub as not done, with no finding.
+    /// its time ends the scrub as not done, with no finding; the digests
+    /// given stay, and the next goes on from them.
     pub fn scrub(&self) -> Result<meridian_changes::integrity::Scrubbed> {
         match self.scrub_rows() {
             Err(Unscrubbed::NotBegun(refused)) => Err(refused),
@@ -6393,7 +6394,7 @@ impl PostgresStore {
     /// says since when (batch k2, item 10) until M4 section 5.7 row 23 walks it leaf by leaf.
     fn scrub_rows(&self) -> std::result::Result<meridian_changes::integrity::Scrubbed, Unscrubbed> {
         let every_month = |a_month| {
-            let begun = self.conn_for_every_month(crate::gate::Asks::Upkeep, a_month);
+            let begun = self.conn_for_every_month(crate::gate::Asks::Scrub, a_month);
             begun.map_err(Unscrubbed::NotBegun)
         };
         let mut filled = 0u64;
