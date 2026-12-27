@@ -8,7 +8,7 @@ use meridian_bus::Bus;
 use meridian_domain::v1::{ReadOwnerMapReply, ReadOwnerMapRequest};
 use prost::Message;
 
-use super::as_the_runtime::{held, runtime_bus};
+use super::as_a_store::{held, store_bus};
 use super::asks_the_lake::answered;
 
 /// A conductor, a stand-in, that answers by `answer`; returned once `asking`,
@@ -19,7 +19,7 @@ pub async fn once_the_conductor_answers(
     topic: &str,
     answer: fn(&ReadOwnerMapRequest) -> ReadOwnerMapReply,
 ) -> Bus {
-    let conductor = runtime_bus("conductor", "conductor").await;
+    let conductor = store_bus("conductor", "conductor").await;
     conductor.serve(READ_OWNER_MAP, move |envelope| {
         let request = ReadOwnerMapRequest::decode(&envelope.payload[..]).unwrap();
         let reply = answer(&request).encode_to_vec();

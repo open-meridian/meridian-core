@@ -183,10 +183,10 @@ fn the_dashboard_is_a_component_with_a_credential_of_its_own() {
 
 #[test]
 fn a_tail_pattern_becomes_the_brokers_own() {
-    assert_eq!(subject("**"), ">");
-    assert_eq!(subject("platform.street.**"), "platform.street.>");
+    assert_eq!(subject("**").unwrap(), ">");
+    assert_eq!(subject("platform.street.**").unwrap(), "platform.street.>");
     assert_eq!(
-        subject("platform.street.*.event.x"),
+        subject("platform.street.*.event.x").unwrap(),
         "platform.street.*.event.x"
     );
 }
@@ -212,7 +212,7 @@ fn every_request_grant_is_six_tokens_under_its_own_sender_alone() {
     let (mut sent, mut heard_from) = (0, 0);
     for user in &users {
         let senders: Vec<&str> = if user.user == tables::RUNTIME_CREDENTIAL {
-            tables::RUNTIME_COMPONENTS.to_vec()
+            RUNTIME_COMPONENTS.to_vec()
         } else {
             vec![user.user.as_str()]
         };
@@ -312,14 +312,13 @@ fn the_instrument_store_reads_the_plugin_catalogue_with_its_own_credential() {
 }
 
 #[test]
-fn the_runtime_takes_the_contracts_own_columns() {
+fn each_store_takes_the_contracts_own_columns() {
     let users = users(&contract(), &[]).expect("generates");
-    let runtime = user(&users, "runtime");
 
-    assert!(runtime
+    assert!(user(&users, "conductor")
         .subscribe
         .contains(&heard("platform.config.query.read-enrolment-state")));
-    assert!(runtime
+    assert!(user(&users, "street")
         .subscribe
         .contains(&heard("platform.street.command.record-holding")));
 }
@@ -345,6 +344,10 @@ fn each_credential_holds_its_own_inboxes_and_no_one_holds_every_inbox() {
         "custody-test-1",
         "truefx",
         "dashboard-1",
+        "bor",
+        "conductor",
+        "lake",
+        "street",
         "runtime",
         "first-run",
         "instrument",
@@ -547,12 +550,17 @@ fn each_responder_holds_exactly_its_askers_inboxes() {
             "_INBOX.instrument.>",
             "_INBOX.reporting-1.>",
             "_INBOX.runtime.>",
+            "_INBOX.street.>",
         ],
         "custody and reporting compute a date; the street and the dashboard resolve"
     );
     assert_eq!(
         held("launcher-1"),
-        vec!["_INBOX.launcher-1.>", "_INBOX.runtime.>"],
+        vec![
+            "_INBOX.conductor.>",
+            "_INBOX.launcher-1.>",
+            "_INBOX.runtime.>"
+        ],
         "the conductor creates a plugin"
     );
     assert_eq!(
@@ -614,7 +622,11 @@ fn answers_are_granted_from_the_request_rows_and_never_a_symmetric_grant() {
     );
     assert_eq!(
         held("launcher-1"),
-        vec!["_INBOX.launcher-1.>", "_INBOX.runtime.>"]
+        vec![
+            "_INBOX.conductor.>",
+            "_INBOX.launcher-1.>",
+            "_INBOX.runtime.>"
+        ]
     );
     assert_eq!(
         held("first-run"),
@@ -624,10 +636,14 @@ fn answers_are_granted_from_the_request_rows_and_never_a_symmetric_grant() {
         held("instrument"),
         vec![
             "_INBOX.analytics.>",
+            "_INBOX.bor.>",
+            "_INBOX.conductor.>",
             "_INBOX.custody-test-1.>",
             "_INBOX.dashboard-1.>",
             "_INBOX.instrument.>",
+            "_INBOX.lake.>",
             "_INBOX.runtime.>",
+            "_INBOX.street.>",
         ],
         "a plugin holding no role asks the instrument store nothing"
     );
@@ -637,6 +653,7 @@ fn answers_are_granted_from_the_request_rows_and_never_a_symmetric_grant() {
             "_INBOX.analytics.>",
             "_INBOX.custody-test-1.>",
             "_INBOX.dashboard-1.>",
+            "_INBOX.lake.>",
             "_INBOX.reference-1.>",
             "_INBOX.runtime.>",
         ]
@@ -760,6 +777,10 @@ fn only_the_dashboards_credential_may_publish_an_access_change() {
             "analytics",
             // Contract 32, row 15: the broker's own report credential.
             "broker",
+            "bor",
+            "conductor",
+            "lake",
+            "street",
             "runtime",
             "every-role-1",
             "dashboard-1",
@@ -800,9 +821,8 @@ fn only_the_dashboards_credential_may_publish_an_access_change() {
 /// longer than the broker's default. It was fifteen minutes for the longest
 /// waits on the bus -- an install or an update of a plugin or a pack, waited
 /// on for INSTALLING, with a registry request within it allowed the OCI
-/// client's whole timeout -- which the conductor, among the runtime's
-/// components, answers on the dashboard's inbox by its grant, however long
-/// it takes.
+/// client's whole timeout -- which the conductor answers on the dashboard's
+/// inbox by its grant, however long it takes.
 #[test]
 fn an_answer_no_grant_names_is_allowed_the_brokers_two_minutes_alone() {
     let contract = Contract::parse(
@@ -821,7 +841,7 @@ fn an_answer_no_grant_names_is_allowed_the_brokers_two_minutes_alone() {
     )
     .expect("generates");
     assert!(
-        user(&users, "runtime")
+        user(&users, "conductor")
             .publish
             .contains(&"_INBOX.dashboard-1.>".to_string()),
         "the conductor answers an install on the dashboard's inbox by name"
@@ -970,9 +990,8 @@ fn a_reader_is_granted_the_subjects_of_the_datasets_it_is_entitled_to_alone() {
     )
     .unwrap();
     assert!(!none.subscribe.iter().any(|s| s.contains("prices-recorded")));
-    let runtime = users(&contract, &[]).unwrap();
-    let runtime = runtime.iter().find(|u| u.user == "runtime").unwrap();
-    assert!(runtime
+    let users = users(&contract, &[]).unwrap();
+    assert!(super::tests::user(&users, "lake")
         .publish
         .contains(&"platform.lake.*.event.prices-recorded".to_string()));
 }
@@ -1017,7 +1036,8 @@ fn the_analytics_component_holds_its_own_credential_and_its_own_topic() {
             .collect();
         assert!(
             js.iter()
-                .all(|s| other.user == "runtime" && s.contains(".LAKE_WRITE_AHEAD")),
+                .all(|s| ["lake", "runtime"].contains(&other.user.as_str())
+                    && s.contains(".LAKE_WRITE_AHEAD")),
             "{} may speak to JetStream: {js:?}",
             other.user
         );
@@ -1107,9 +1127,8 @@ fn each_stores_change_log_is_held_by_its_members_and_no_plugin() {
     let contract = Contract::embedded();
     let users =
         users(contract, &[Instance::plugin("reporting-1", &["reporting"])]).expect("generates");
-    // A request row is sent under its holder's own name, each of the four
-    // the runtime's credential carries by its own (M5 3.2, 4.3), and heard
-    // from any sender; an event as it is.
+    // A request row is sent under its holder's own name (M5 3.2, 4.3), and
+    // heard from any sender; an event as it is.
     let holds = |user: &User, topic: &str, sender: &str| {
         let (sent, heard_as) = if meridian_bus::routing::takes_tail(topic) {
             (asked_as(topic, sender), heard(topic))
@@ -1125,34 +1144,22 @@ fn each_stores_change_log_is_held_by_its_members_and_no_plugin() {
             .chain(&user.subscribe)
             .any(|grant| sends(grant, topic))
     };
-    let runtime = user(&users, "runtime");
     for (domain, member) in [
         ("lake", "lake"),
         ("book", "bor"),
         ("street", "street"),
         ("config", "conductor"),
     ] {
-        assert!(
-            holds(
-                runtime,
-                &format!("platform.{domain}.internal.read-changes"),
-                member
-            ),
-            "{domain}"
-        );
-        assert!(
-            holds(
-                runtime,
-                &format!("platform.{domain}.internal.changes.*"),
-                member
-            ),
-            "{domain}"
-        );
+        let store = user(&users, member);
+        for topic in ["read-changes", "changes.*"] {
+            let topic = format!("platform.{domain}.internal.{topic}");
+            assert!(holds(store, &topic, member), "{domain}");
+        }
+        assert!(holds_none(
+            store,
+            "platform.reference.internal.read-changes"
+        ));
     }
-    assert!(holds_none(
-        runtime,
-        "platform.reference.internal.read-changes"
-    ));
     let instrument = user(&users, "instrument");
     assert!(holds(
         instrument,
@@ -1179,34 +1186,25 @@ fn each_stores_change_log_is_held_by_its_members_and_no_plugin() {
         ));
     }
     assert!(holds_none(analytics, "platform.street.internal.changes.*"));
-    // The lake's own topic for a read that needs its writer (contract v30,
-    // stage B), which nothing sends since M5 5.3: the lake's members alone.
-    assert!(holds(
-        runtime,
-        "platform.lake.internal.read-from-writer",
-        "lake"
-    ));
-    assert!(holds_none(
-        analytics,
-        "platform.lake.internal.read-from-writer"
-    ));
-    assert!(holds_none(
-        instrument,
-        "platform.lake.internal.read-from-writer"
-    ));
+    // A read handed to the lake's writer (contract v30, stage B), which
+    // bundle 32.1 took away: nobody's.
+    for user in &users {
+        assert!(holds_none(user, "platform.lake.internal.read-from-writer"));
+    }
     // A write handed to its owning writer group (step 3d): each store's
     // members alone, never another component.
     for (internal, member) in [
         ("platform.lake.internal.record", "lake"),
         ("platform.book.internal.command", "bor"),
     ] {
-        assert!(holds(runtime, internal, member));
+        assert!(holds(user(&users, member), internal, member));
         assert!(holds_none(analytics, internal));
         assert!(holds_none(instrument, internal));
     }
     for other in users
         .iter()
-        .filter(|u| !["runtime", "instrument", "analytics"].contains(&u.user.as_str()))
+        .filter(|u| !tables::OWN_CREDENTIAL.contains(&u.user.as_str()))
+        .filter(|u| u.user != tables::RUNTIME_CREDENTIAL)
     {
         assert!(
             !other
@@ -1224,9 +1222,8 @@ fn each_stores_change_log_is_held_by_its_members_and_no_plugin() {
 /// book reads the lake's change log (review c5a H1, its shard fences
 /// raised to the lake's records of the takes) and the conductor reads the
 /// lake's, the book's and the street's (the Resilience reads), each under
-/// its own sender, publish alone. Exactly those four are added to the
-/// runtime's credential: no subscribe, nothing on the instrument store's
-/// log, and no other credential's grants.
+/// its own sender, publish alone: no subscribe, nothing on the instrument
+/// store's log, and no other credential's grants.
 #[test]
 fn the_book_and_the_conductor_ask_other_stores_change_logs_as_themselves_alone() {
     let contract = Contract::embedded();
@@ -1239,10 +1236,10 @@ fn the_book_and_the_conductor_ask_other_stores_change_logs_as_themselves_alone()
     )
     .expect("generates");
     let read_changes = |grant: &str| grant.contains(".internal.read-changes");
-    let runtime = user(&users, "runtime");
-    let published: BTreeSet<&str> = runtime
-        .publish
+    let four = ["bor", "conductor", "lake", "street"].map(|store| user(&users, store));
+    let published: BTreeSet<&str> = four
         .iter()
+        .flat_map(|store| &store.publish)
         .map(String::as_str)
         .filter(|grant| read_changes(grant))
         .collect();
@@ -1259,9 +1256,9 @@ fn the_book_and_the_conductor_ask_other_stores_change_logs_as_themselves_alone()
     .into();
     assert_eq!(published, expected);
     // Heard as before: each store's own log, from any sender.
-    let subscribed: BTreeSet<&str> = runtime
-        .subscribe
+    let subscribed: BTreeSet<&str> = four
         .iter()
+        .flat_map(|store| &store.subscribe)
         .map(String::as_str)
         .filter(|grant| read_changes(grant))
         .collect();
@@ -1274,11 +1271,16 @@ fn the_book_and_the_conductor_ask_other_stores_change_logs_as_themselves_alone()
     .into();
     assert_eq!(subscribed, heard_before);
     // No other credential asks as the book or the conductor.
-    for other in users.iter().filter(|user| user.user != "runtime") {
+    for other in users
+        .iter()
+        .filter(|user| user.user != tables::RUNTIME_CREDENTIAL)
+    {
         for grant in other.publish.iter().chain(&other.subscribe) {
             assert!(
-                !(read_changes(grant)
-                    && (grant.contains(".bor.") || grant.contains(".conductor."))),
+                !read_changes(grant)
+                    || ["bor", "conductor"]
+                        .iter()
+                        .all(|name| other.user == *name || !grant.contains(&format!(".{name}."))),
                 "{} holds {grant}",
                 other.user
             );
@@ -1303,15 +1305,15 @@ fn only_the_stores_own_members_may_hand_a_write_on() {
         ],
     )
     .expect("generates");
-    for internal in [
-        "platform.book.internal.command",
-        "platform.lake.internal.record",
+    for (internal, member) in [
+        ("platform.book.internal.command", "bor"),
+        ("platform.lake.internal.record", "lake"),
     ] {
         for user in &users {
             let may = user.publish.iter().any(|pattern| sends(pattern, internal));
             assert_eq!(
                 may,
-                user.user == "runtime",
+                [member, tables::RUNTIME_CREDENTIAL].contains(&user.user.as_str()),
                 "{} may publish {internal}: {may}",
                 user.user
             );

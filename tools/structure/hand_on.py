@@ -39,8 +39,7 @@ NAMES = (
     Name("the bus's `hand_on`", re.compile(r"\bfn\s+hand_on\b"), under=BUS),
     Name("`named_by_the_record`", re.compile(r"\bnamed_by_the_record\b")),
     Name("a mover's open handed on", re.compile(r"\b(?:opens_handed_on|handing_opens|serve_opens)\b")),
-    Name("the lake's `read-from-writer` topic", re.compile(r"\bread-from-writer\b"),
-         (BUS + "routing.rs",), "contract 32.1"),
+    Name("the lake's `read-from-writer` topic", re.compile(r"\bread-from-writer\b")),
     Name("a store's hand-on mark (`owners::hand_to`, `hand_to_named`, `answered_here`, `handed`)",
          re.compile(r"\bhand_to(?:_named)?\b|\bNOT_THIS_GROUPS\b"
                     r"|\bowners::(?:\{[^}]*\b)?(?:answered_here|handed)\b"),

@@ -9,8 +9,8 @@
 //! runs alone (.config/nextest.toml): one's stand-in of a store would answer
 //! what another asks of it.
 
-#[path = "../../../member/tests/at_a_broker/as_the_runtime.rs"]
-mod as_the_runtime;
+#[path = "../../../member/tests/at_a_broker/as_a_store.rs"]
+mod as_a_store;
 #[path = "../../../member/tests/at_a_broker/asks_the_lake.rs"]
 mod asks_the_lake;
 mod book;

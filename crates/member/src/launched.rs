@@ -241,11 +241,8 @@ impl<'a> Reserved<'a> {
 
     fn holds(&self, id: &str) -> bool {
         use meridian_grants::broker_tables as tables;
-        let component = |name: &str| {
-            self.contract.is_component(name)
-                || tables::RUNTIME_COMPONENTS.contains(&name)
-                || tables::OWN_CREDENTIAL.contains(&name)
-        };
+        let component =
+            |name: &str| self.contract.is_component(name) || tables::OWN_CREDENTIAL.contains(&name);
         if id == tables::RUNTIME_CREDENTIAL || id == "book" || component(id) {
             return true;
         }

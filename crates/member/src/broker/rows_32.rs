@@ -64,26 +64,24 @@ fn a_credential_granted_nothing_on_a_side_is_denied_everything_there() {
     assert!(broker.contains("subscribe: { deny: [\">\"] }"), "{broker}");
 }
 
-/// Row 27: the lake asks the instrument store's list of replacements, by the
-/// right of the runtime's credential it connects with until v32's
-/// credential split, under its own sender (M5 4.1), and the store answers
-/// on the runtime's inboxes.
+/// Row 27: the lake asks the instrument store's list of replacements on its
+/// own credential, under its own sender (M5 4.1), and the store answers on
+/// the lake's inboxes.
 #[test]
-fn the_lake_asks_the_list_of_replacements_with_the_runtimes_credential() {
+fn the_lake_asks_the_list_of_replacements_with_its_own_credential() {
     let users = users(Contract::embedded(), &[]).expect("generates");
-    let runtime = user(&users, "runtime");
+    let lake = user(&users, "lake");
     assert!(
-        runtime
-            .publish
+        lake.publish
             .iter()
             .any(|subject| subject == "platform.reference.query.list-replacements.lake.*"),
         "{:?}",
-        runtime.publish
+        lake.publish
     );
     assert!(user(&users, "instrument")
         .publish
         .iter()
-        .any(|subject| subject == "_INBOX.runtime.>"));
+        .any(|subject| subject == "_INBOX.lake.>"));
 }
 
 /// Row 28: a dashboard replica tells the others on its own internal row;

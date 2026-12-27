@@ -6,13 +6,11 @@ use meridian_bus::sender::{verified, Verified};
 
 const MOVE: &str = "platform.book.command.move-account";
 
-/// A bus on the runtime's credential, sending as the book.
+/// A bus on the book's credential.
 async fn book(instance: &str) -> Bus {
-    let url = std::env::var("MERIDIAN_TEST_BROKER_URL_RUNTIME").expect("run `make test-broker`");
-    let backend = NatsBackend::connect(&url).await.unwrap();
     let bus = Bus::single(
         instance,
-        Arc::new(backend),
+        Arc::new(as_a_store("bor").await),
         Arc::new(meridian_clock::SystemClock),
     );
     bus.send_as("bor").unwrap();
@@ -24,8 +22,8 @@ async fn book(instance: &str) -> Bus {
 /// routed by; and refuses a plugin's credential, as itself or as the book.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_book_asks_a_named_writer_to_open_an_account_and_a_plugin_may_not() {
-    let (runtime, custody) = (
-        raw("MERIDIAN_TEST_BROKER_URL_RUNTIME").await,
+    let (own, custody) = (
+        raw(&store_url("bor")).await,
         raw("MERIDIAN_TEST_BROKER_URL_CUSTODY").await,
     );
     let (as_book, as_itself) = (
@@ -34,7 +32,7 @@ async fn the_book_asks_a_named_writer_to_open_an_account_and_a_plugin_may_not() 
     );
     assert_eq!(
         carried(&[
-            (&runtime, &as_book),
+            (&own, &as_book),
             (&custody, &as_book),
             (&custody, &as_itself)
         ])

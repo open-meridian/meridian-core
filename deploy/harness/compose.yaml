@@ -68,7 +68,7 @@ services:
         [ -s /keys/settings/key ] || openssl rand -out /keys/settings/key 32
         drawn() { printf 'h%s' "$$(openssl rand -hex 24)"; }
         [ -s /secrets/postgres ] || drawn > /secrets/postgres
-        for user in runtime instrument analytics broker first-run dashboard-1 $${MERIDIAN_HARNESS_BROKER_USERS:?generate plugins.yaml with harness.py compose}; do
+        for user in bor conductor lake street runtime instrument analytics broker first-run dashboard-1 $${MERIDIAN_HARNESS_BROKER_USERS:?generate plugins.yaml with harness.py compose}; do
           [ -s "/secrets/nats/$$user" ] || drawn > "/secrets/nats/$$user"
         done
         b64() { xxd -r -p | base64 | tr -d '=\n'; }
@@ -227,8 +227,8 @@ services:
     command:
       - |
         set -e
-        broker=$$(cat /secrets/nats/runtime); db=$$(cat /secrets/postgres)
-        export MERIDIAN_BROKER_URL=nats://runtime:$$broker@nats:4222
+        broker=$$(cat /secrets/nats/street); db=$$(cat /secrets/postgres)
+        export MERIDIAN_BROKER_URL=nats://street:$$broker@nats:4222
         export MERIDIAN_STREET_DATABASE_URL=postgres://meridian:$$db@postgres:5432/meridian
         export MERIDIAN_CONTROL_DATABASE_URL=$$MERIDIAN_STREET_DATABASE_URL
         exec meridian-street
@@ -252,8 +252,8 @@ services:
     command:
       - |
         set -e
-        broker=$$(cat /secrets/nats/runtime); db=$$(cat /secrets/postgres)
-        export MERIDIAN_BROKER_URL=nats://runtime:$$broker@nats:4222
+        broker=$$(cat /secrets/nats/bor); db=$$(cat /secrets/postgres)
+        export MERIDIAN_BROKER_URL=nats://bor:$$broker@nats:4222
         export MERIDIAN_BOR_DATABASE_URL=postgres://meridian:$$db@postgres:5432/meridian
         export MERIDIAN_CONTROL_DATABASE_URL=$$MERIDIAN_BOR_DATABASE_URL
         exec meridian-bor
@@ -289,8 +289,8 @@ services:
     command:
       - |
         set -e
-        broker=$$(cat /secrets/nats/runtime); db=$$(cat /secrets/postgres)
-        export MERIDIAN_BROKER_URL=nats://runtime:$$broker@nats:4222
+        broker=$$(cat /secrets/nats/lake); db=$$(cat /secrets/postgres)
+        export MERIDIAN_BROKER_URL=nats://lake:$$broker@nats:4222
         export MERIDIAN_LAKE_DATABASE_URL=postgres://meridian:$$db@postgres:5432/meridian
         export MERIDIAN_CONTROL_DATABASE_URL=$$MERIDIAN_LAKE_DATABASE_URL
         exec meridian-lake
@@ -345,8 +345,8 @@ services:
     command:
       - |
         set -e
-        broker=$$(cat /secrets/nats/runtime); db=$$(cat /secrets/postgres)
-        export MERIDIAN_BROKER_URL=nats://runtime:$$broker@nats:4222
+        broker=$$(cat /secrets/nats/conductor); db=$$(cat /secrets/postgres)
+        export MERIDIAN_BROKER_URL=nats://conductor:$$broker@nats:4222
         export MERIDIAN_CONFIG_DATABASE_URL=postgres://meridian:$$db@postgres:5432/meridian
         export MERIDIAN_CONTROL_DATABASE_URL=$$MERIDIAN_CONFIG_DATABASE_URL
         exec meridian-conductor

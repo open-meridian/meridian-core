@@ -12,7 +12,7 @@ use meridian_bus::routing::{OwnerMap, OwnerMapReader};
 use meridian_bus::{Bus, NatsBackend};
 use meridian_member::owner_map;
 
-use super::as_the_runtime::{held, runtime_bus};
+use super::as_a_store::{held, store_bus};
 use super::asks_the_lake::{answers, lake_member, the_record, the_writer_with_no_reader_left};
 use super::by_the_conductor::once_the_conductor_answers;
 
@@ -45,7 +45,7 @@ async fn at_r0_of_a_reader_else_the_writer(component: &str, asking: &Bus, topic:
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_factors_are_asked_at_r0_of_a_lake_reader_and_of_the_writer_with_none() {
-    let asking = runtime_bus("bor-1", "bor").await;
+    let asking = store_bus("bor-1", "bor").await;
     at_r0_of_a_reader_else_the_writer("bor", &asking, LIST_FACTORS).await;
 }
 

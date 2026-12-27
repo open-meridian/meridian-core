@@ -126,10 +126,11 @@ fn no_credential_reaches_jetstream_wholesale_or_another_components_stream() {
     );
     assert!(instances.len() > 10, "the roles were not read");
     let users = users(Contract::embedded(), &instances).expect("generates");
-    // Each stream, and the one credential that may call on it.
+    // Each stream, and the one credential that may call on it; the lake's by
+    // the login the four stores shared before v32 too, while it is kept.
     let owners = [
         (meridian_analytics::queue::STREAM, "analytics"),
-        (write_ahead::STREAM, "runtime"),
+        (write_ahead::STREAM, "lake"),
     ];
     for user in &users {
         for wholesale in [
@@ -163,7 +164,9 @@ fn no_credential_reaches_jetstream_wholesale_or_another_components_stream() {
         for (stream, owner) in owners {
             let made = owners_calls(stream);
             for call in every_call_on(stream) {
-                if user.user == owner && made.contains(&call) {
+                let holds = user.user == owner
+                    || (owner == "lake" && user.user == tables::RUNTIME_CREDENTIAL);
+                if holds && made.contains(&call) {
                     continue;
                 }
                 let by: Vec<&String> = user

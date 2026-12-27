@@ -327,7 +327,7 @@ fn a_launched_plugin_is_answered_on_its_inboxes_by_the_core_credentials_it_may_a
             .unwrap_or_else(|| panic!("{user} is admitted"))
             .to_string()
     };
-    for answering in ["dashboard-1", "instrument", "runtime"] {
+    for answering in ["dashboard-1", "instrument", "conductor", "lake", "runtime"] {
         assert!(
             publish(answering).contains("\"_INBOX.snaptrade-2.>\""),
             "{answering}: {}",
@@ -424,9 +424,11 @@ fn a_launched_plugin_named_as_a_component_is_never_admitted() {
     )
     .unwrap();
     for id in reserved {
-        // The runtime's own user is there, once: never a second.
+        // A store's own user is there, and the runtime's, once: never a
+        // second.
         let users = written.matches(&format!("user: {id},")).count();
-        assert_eq!(users, usize::from(id == "runtime"), "{id} was admitted");
+        let own = ["lake", "bor", "street", "conductor", "runtime"].contains(&id);
+        assert_eq!(users, usize::from(own), "{id} was admitted");
         assert!(
             left_out
                 .iter()

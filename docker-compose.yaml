@@ -73,6 +73,12 @@ services:
     environment: &broker-dev-passwords
       # Development passwords, and obviously so. A deployment's come from a
       # secret, one per identity, mounted into that container alone.
+      # Each store's own (bundle 32.1), and the login the four shared, which
+      # the broker keeps for v32's roll.
+      MERIDIAN_NATS_BOR: bor-dev-only
+      MERIDIAN_NATS_CONDUCTOR: conductor-dev-only
+      MERIDIAN_NATS_LAKE: lake-dev-only
+      MERIDIAN_NATS_STREET: street-dev-only
       MERIDIAN_NATS_RUNTIME: runtime-dev-only
       MERIDIAN_NATS_INSTRUMENT: instrument-dev-only
       MERIDIAN_NATS_ANALYTICS: analytics-dev-only
@@ -193,7 +199,7 @@ services:
     environment:
       <<: *ownership-record
       MERIDIAN_STREET_DATABASE_URL: ${MERIDIAN_STREET_DATABASE_URL:-postgres://meridian:meridian@core-postgres:5432/meridian}
-      MERIDIAN_BROKER_URL: nats://runtime:runtime-dev-only@nats:4222
+      MERIDIAN_BROKER_URL: nats://street:street-dev-only@nats:4222
       MERIDIAN_INSTANCE_ID: street-1
       RUST_LOG: ${RUST_LOG:-info}
     networks: [meridian]
@@ -218,7 +224,7 @@ services:
       # seed is checked there and has passed (the chart's migrate Job).
       MERIDIAN_SEED_CHECK: "true"
       MERIDIAN_BOR_DATABASE_URL: ${MERIDIAN_BOR_DATABASE_URL:-postgres://meridian:meridian@core-postgres:5432/meridian}
-      MERIDIAN_BROKER_URL: nats://runtime:runtime-dev-only@nats:4222
+      MERIDIAN_BROKER_URL: nats://bor:bor-dev-only@nats:4222
       MERIDIAN_INSTANCE_ID: bor-1
       RUST_LOG: ${RUST_LOG:-info}
     networks: [meridian]
@@ -242,7 +248,7 @@ services:
       <<: *ownership-record
       MERIDIAN_SEED_CHECK: "true"
       MERIDIAN_LAKE_DATABASE_URL: ${MERIDIAN_LAKE_DATABASE_URL:-postgres://meridian:meridian@core-postgres:5432/meridian}
-      MERIDIAN_BROKER_URL: nats://runtime:runtime-dev-only@nats:4222
+      MERIDIAN_BROKER_URL: nats://lake:lake-dev-only@nats:4222
       MERIDIAN_INSTANCE_ID: lake-1
       RUST_LOG: ${RUST_LOG:-info}
     networks: [meridian]
@@ -307,7 +313,7 @@ services:
       # The configuration store: what a deployment admin authors. Its tables
       # are prefixed config_, so it can share a schema with the other stores.
       MERIDIAN_CONFIG_DATABASE_URL: ${MERIDIAN_CONFIG_DATABASE_URL:-postgres://meridian:meridian@core-postgres:5432/meridian}
-      MERIDIAN_BROKER_URL: nats://runtime:runtime-dev-only@nats:4222
+      MERIDIAN_BROKER_URL: nats://conductor:conductor-dev-only@nats:4222
       MERIDIAN_KEY_PATH: /var/lib/meridian/key.pem
       MERIDIAN_PLATFORM_ADDRESS: ${MERIDIAN_PLATFORM_ADDRESS:-http://site:8000}
       MERIDIAN_DEPLOYMENT_ID: ${MERIDIAN_DEPLOYMENT_ID:-}
@@ -641,8 +647,13 @@ services:
       # than having an identity server broker for it (decisions/018).
       MERIDIAN_TEST_LDAP_URL: ldap://ldap:1389
       MERIDIAN_TEST_LDAPS_URL: ldaps://ldap-tls:1636
-      # The runtime's own identity, narrowed to what the registry says its
-      # components publish and subscribe to.
+      # Each store's own identity, narrowed to what the registry says it
+      # publishes and subscribes to (bundle 32.1).
+      MERIDIAN_TEST_BROKER_URL_BOR: nats://bor:bor-dev-only@nats:4222
+      MERIDIAN_TEST_BROKER_URL_CONDUCTOR: nats://conductor:conductor-dev-only@nats:4222
+      MERIDIAN_TEST_BROKER_URL_LAKE: nats://lake:lake-dev-only@nats:4222
+      MERIDIAN_TEST_BROKER_URL_STREET: nats://street:street-dev-only@nats:4222
+      # The login the four shared before v32, kept for the roll alone.
       MERIDIAN_TEST_BROKER_URL_RUNTIME: nats://runtime:runtime-dev-only@nats:4222
       # The instrument store's own (contract v20).
       MERIDIAN_TEST_BROKER_URL_INSTRUMENT: nats://instrument:instrument-dev-only@nats:4222
@@ -880,7 +891,7 @@ services:
       MERIDIAN_PLATFORM_ADDRESS: http://fr-platform:8000
       MERIDIAN_ENROLMENT_CODE: ENR-E2E-FIRST-RUN
       MERIDIAN_KEY_PATH: /var/lib/meridian/key.pem
-      MERIDIAN_BROKER_URL: nats://runtime:runtime-dev-only@nats:4222
+      MERIDIAN_BROKER_URL: nats://conductor:conductor-dev-only@nats:4222
       MERIDIAN_INSTANCE_ID: conductor-1
       RUST_LOG: ${RUST_LOG:-info}
     depends_on:

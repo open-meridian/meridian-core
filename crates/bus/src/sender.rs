@@ -923,27 +923,22 @@ mod tests {
     }
 
     /// The hand-on's pass keeps its first asker's reply subject, on the
-    /// lake's record row alone, until A2: the book hands nothing on, nor
-    /// does a reader, so a reply subject of another's is dropped there.
+    /// lake's record row alone, until A2: the book hands nothing on, so a
+    /// reply subject of another's is dropped there.
     #[test]
     fn a_request_handed_on_keeps_its_first_askers_reply() {
         let record = crate::owners::INTERNAL_RECORD;
-        for (row, by) in [
-            ("platform.book.internal.command", "bor"),
-            ("platform.lake.internal.read-from-writer", "lake"),
-        ] {
-            assert_eq!(
-                check(
-                    &format!("{row}.{by}.any"),
-                    row,
-                    "any",
-                    "_INBOX.custody-test-1.x",
-                    true
-                ),
-                Err(Dropped::Reply),
-                "{row}"
-            );
-        }
+        let command = "platform.book.internal.command";
+        assert_eq!(
+            check(
+                &format!("{command}.bor.any"),
+                command,
+                "any",
+                "_INBOX.custody-test-1.x",
+                true
+            ),
+            Err(Dropped::Reply)
+        );
         assert!(check(
             &format!("{record}.lake.any"),
             record,
@@ -1034,7 +1029,6 @@ mod tests {
             ("config", "read-changes", "conductor"),
             ("lake", "raise-shard", "lake"),
             ("lake", "read-changes", "lake"),
-            ("lake", "read-from-writer", "lake"),
             ("lake", "record", "lake"),
             ("reference", "read-changes", "instrument"),
             ("street", "read-changes", "street"),
@@ -1117,7 +1111,7 @@ mod tests {
             held += 1;
         }
         assert_eq!(exempt, [crate::owners::INTERNAL_RECORD]);
-        assert_eq!(held, crate::bus_tables::REQUESTS.len() + 9);
+        assert_eq!(held, crate::bus_tables::REQUESTS.len() + 8);
         // The analytics relay's row, the credential being analytics'.
         let standing = "platform.analytics.internal.standing.member-1";
         assert_eq!(

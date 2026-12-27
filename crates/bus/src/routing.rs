@@ -84,17 +84,9 @@ pub fn is_sender(segment: &str) -> bool {
 
 /// The internal request rows that take both tail tokens (4.3): a store's
 /// change-log read, a store's shard raise, the lake's hand-on
-/// ([`crate::owners::INTERNAL_RECORD`], until A2), a booking's child entries
-/// (`command`, which nothing sends in v32), and the readers' row, which
-/// nothing sends or serves and contract 32.1 takes away with its grant.
-// INTERIM(v32): the row of the reads a lake reader handed on, `read-from-writer`, is listed though nothing sends or serves it, until contract 32.1 takes it away with its grant.
-const INTERNAL_REQUESTS: [&str; 5] = [
-    "read-changes",
-    "raise-shard",
-    "command",
-    "record",
-    "read-from-writer",
-];
+/// ([`crate::owners::INTERNAL_RECORD`], until A2) and a booking's child
+/// entries (`command`, which nothing sends in v32).
+const INTERNAL_REQUESTS: [&str; 4] = ["read-changes", "raise-shard", "command", "record"];
 
 /// Whether a request on `topic` takes the tail (4.1, 4.3): a command or a
 /// query, `platform.<domain>.<kind>.<action>`, and the internal request

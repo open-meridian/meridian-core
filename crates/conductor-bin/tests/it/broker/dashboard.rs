@@ -17,7 +17,7 @@ use meridian_domain::v1::{
 use meridian_member::owner_map;
 use prost::Message;
 
-use super::as_the_runtime::{held, runtime_bus};
+use super::as_a_store::{held, store_bus};
 use super::asks_the_lake::{answers, lake_member, the_record, the_writer_with_no_reader_left};
 use super::by_the_conductor::once_the_conductor_answers;
 
@@ -55,7 +55,7 @@ fn answer(request: &ReadOwnerMapRequest) -> ReadOwnerMapReply {
 /// The book, a stand-in, and where it was asked each change of an account's
 /// attribute, and for whom.
 async fn the_book() -> (Bus, Arc<Mutex<Vec<String>>>) {
-    let book = runtime_bus("book", "bor").await;
+    let book = store_bus("book", "bor").await;
     let heard = Arc::new(Mutex::new(Vec::new()));
     let hearing = Arc::clone(&heard);
     book.serve(SET_ACCOUNT_ATTRIBUTE, move |envelope| {
