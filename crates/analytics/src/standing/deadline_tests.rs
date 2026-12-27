@@ -1,20 +1,24 @@
 //! M5 T27, the deadline half: the asker's deadline covers both hops of the
 //! coordinators' relay, over the bus's own peers.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use meridian_bus::read_after::{deadline, within_deadline};
 use meridian_bus::{Bus, MemoryBackend};
 use meridian_clock::ManualClock;
+use meridian_domain::v1::{ReadJobAnswerRequest, RenewJobsRequest, RunJobRequest};
 
+use super::tests::{blocking, coordinator, live_stores, measure, refusal, scope, standing_job};
 use super::*;
+use crate::tests::{stores, NOW};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The second hop is given the least of its own timeout and what is left of
 /// the asker's, less what the answer's way back needs; with nothing left it
-/// is not asked, and the caller hears an owner that did not answer; and with
+/// is not asked, and the caller hears that the asker's time ran out; and with
 /// no deadline known it has its own timeout, as ever.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_askers_deadline_covers_both_hops() {
@@ -80,6 +84,118 @@ async fn the_askers_deadline_covers_both_hops() {
         let (answered, given) = ask(asked, Some(ANSWERED_BACK)).await;
         let refused = answered.unwrap_err();
         assert!(given.is_empty(), "{what}: {given:?}");
-        assert_eq!(meridian_bus::read_refusal_status(&refused), None);
+        assert_eq!(refusal(&refused).0, RefusalStatus::Unavailable, "{what}");
     }
+}
+
+/// A member silent for the hop's own timeout did not answer, however much
+/// time its asker has left: the caller goes on without it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hop_silent_for_its_own_timeout_is_no_refusal() {
+    let bus = Arc::new(Bus::single(
+        crate::INSTANCE,
+        Arc::new(MemoryBackend::new()),
+        Arc::new(ManualClock::at(0)),
+    ));
+    let own = Duration::from_millis(100);
+    bus.serve(&asked_of("c-b"), move |envelope| {
+        std::thread::sleep(own * 5);
+        Ok((envelope.payload_type, Vec::new()))
+    });
+    let handle = tokio::runtime::Handle::current();
+    let peers = BusPeers::start(bus, handle, "c-a".into(), own);
+    for left in [Some(TIMEOUT), None] {
+        let peers = Arc::clone(&peers);
+        let silent = blocking(move || {
+            within_deadline(left.map(|left| Instant::now() + left), || {
+                peers.ask("c-b", Asked::RunJob, Vec::new(), "reporting-1", &None)
+            })
+        });
+        let silent = silent.await.unwrap_err();
+        assert_eq!(meridian_bus::read_refusal_status(&silent), None, "{silent}");
+    }
+}
+
+/// Two coordinators over the bus, a standing job asked of the one its key
+/// doesn't fall to. Where the asker's time runs out before the owner's
+/// answer, the owner alone holds the job; a renewal or a read with no time
+/// left is told so, never that the job is unknown or not held.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_whose_owner_answers_past_the_askers_deadline_has_one_holder() {
+    let (stores, _live) = live_stores(stores());
+    let clock = Arc::new(ManualClock::at(NOW));
+    let late = Duration::from_secs(2);
+    let first = Arc::new(AtomicBool::new(true));
+    let two = ["c-a", "c-b"].map(|name| {
+        let c = coordinator(&stores, &clock, Settings::default());
+        let handle = tokio::runtime::Handle::current();
+        let peers = BusPeers::start(Arc::clone(&stores.bus), handle, name.into(), TIMEOUT);
+        c.use_peers(Arc::clone(&peers) as Arc<dyn Peers>);
+        let (held, first) = (Arc::clone(&c), Arc::clone(&first));
+        stores.bus.serve(&asked_of(name), move |envelope| {
+            let answer = held.handed(&envelope);
+            if first.swap(false, Ordering::SeqCst) {
+                std::thread::sleep(late);
+            }
+            Ok(answer.unwrap_or_else(|refused| (REFUSED_TYPE.into(), refused.into_bytes())))
+        });
+        (c, peers)
+    });
+    let heard = Instant::now() + SAID_EVERY * 5;
+    while !two.iter().all(|(_, peers)| peers.live().len() == 2) {
+        assert!(Instant::now() < heard, "each coordinator hears the other");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let job = standing_job(vec![measure("market_value", &[], Refresh::PerChange, 0, 0)]);
+    let datasets = ["alpaca-1:daily", "coinbase-1:daily", "tradier-1:options"];
+    let its_key = key(&job, &scope(), &datasets.map(String::from).into());
+    let names = ["c-a", "c-b"].map(String::from);
+    let [(a, _), (b, _)] = &two;
+    let (holding, other) = match owner(&its_key, &names).unwrap().as_str() {
+        "c-a" => (a, b),
+        _ => (b, a),
+    };
+    let register = |left: Duration| {
+        let (c, job) = (Arc::clone(other), Some(job.clone()));
+        blocking(move || {
+            within_deadline(Some(Instant::now() + left), || {
+                c.run_job_for(RunJobRequest { job }, "reporting-1".into(), scope(), false)
+            })
+        })
+    };
+    let refused = register(late - ANSWERED_BACK).await.unwrap_err();
+    assert_eq!(refusal(&refused).0, RefusalStatus::Unavailable);
+    assert!(other.standing_held().is_empty(), "one holder, its owner");
+    let held = holding.standing_held();
+    assert_eq!(held.len(), 1);
+    let job_id = held[0].0.clone();
+
+    let renew = |left: Duration| {
+        let (c, job_ids) = (Arc::clone(other), vec![job_id.clone()]);
+        blocking(move || {
+            within_deadline(Some(Instant::now() + left), || {
+                c.renew_jobs(RenewJobsRequest { job_ids }, "reporting-1", false)
+            })
+        })
+    };
+    let refused = renew(ANSWERED_BACK).await.unwrap_err();
+    assert_eq!(refusal(&refused).0, RefusalStatus::Unavailable);
+    let (c, asked) = (Arc::clone(other), job_id.clone());
+    let refused = blocking(move || {
+        within_deadline(Some(Instant::now() + ANSWERED_BACK), || {
+            let request = ReadJobAnswerRequest {
+                job_id: asked,
+                ..Default::default()
+            };
+            c.read_job_answer_for(request, "reporting-1", &scope(), false)
+        })
+    });
+    let refused = refused.await.unwrap_err();
+    assert_eq!(refusal(&refused).0, RefusalStatus::Unavailable);
+
+    // Asked again with time enough: the same job, renewed where it is held.
+    assert_eq!(register(TIMEOUT).await.unwrap().job_id, job_id);
+    assert!(other.standing_held().is_empty());
+    let renewed = renew(TIMEOUT).await.unwrap();
+    assert!(renewed.unknown_job_ids.is_empty(), "{renewed:?}");
 }

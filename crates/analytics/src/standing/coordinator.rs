@@ -156,7 +156,8 @@ impl Coordinator {
                             format!("{owner}'s answer to a standing job did not decode: {failed}")
                         })
                     }
-                    // A refusal is the job's, from its owner: it stands.
+                    // A refusal is the job's, from its owner, or the asker's
+                    // time run out, when its owner may hold it: it stands.
                     Err(refused) if status(&refused).is_some() => return Err(refused),
                     // Its owner gone between hearing and asking: held here,
                     // until the coordinators' set settles and a renewal
@@ -601,7 +602,8 @@ impl Coordinator {
     /// here for this client is renewed; one held here for others, or whose
     /// key no longer falls here, is answered unknown, the latter let go;
     /// the rest are asked of the other live coordinators, and those none
-    /// holds are answered unknown.
+    /// holds are answered unknown. Where the asker's time ran out before
+    /// each was asked, UNAVAILABLE: none is said unknown for want of time.
     pub(crate) fn renew_jobs(
         &self,
         request: RenewJobsRequest,
@@ -686,6 +688,9 @@ impl Coordinator {
                             tracing::warn!(%failed, member, "a renewal's answer did not decode")
                         }
                     },
+                    Err(refused) if status(&refused) == Some(RefusalStatus::Unavailable) => {
+                        return Err(refused)
+                    }
                     Err(failed) => {
                         tracing::warn!(%failed, member, "another coordinator did not answer a renewal")
                     }

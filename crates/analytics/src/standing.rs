@@ -309,7 +309,9 @@ pub trait Peers: Send + Sync {
         self.live()
     }
     /// `payload`, asked of `member` as `asked` for `client` within its
-    /// scope; the reply's bytes, or the refusal it answered.
+    /// scope; the reply's bytes, or the refusal it answered. UNAVAILABLE
+    /// where the asker's own time ran out first: whether the member holds
+    /// the job is then not known.
     fn ask(
         &self,
         member: &str,
@@ -1195,16 +1197,26 @@ impl Peers for BusPeers {
         };
         // The asker's deadline covers both hops (M5 3.6): this one has what
         // is left of it, known on the thread that answers the asker.
-        let timeout = match meridian_bus::read_after::deadline() {
-            Some(deadline) => own.min(
-                deadline
-                    .saturating_duration_since(std::time::Instant::now())
-                    .saturating_sub(ANSWERED_BACK),
-            ),
-            None => own,
+        let left = meridian_bus::read_after::deadline().map(|deadline| {
+            deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .saturating_sub(ANSWERED_BACK)
+        });
+        let timeout = left.map_or(own, |left| left.min(own));
+        // The asker's time run out says nothing of the member, which may
+        // hold the job or be taking it: a refusal, to be asked again.
+        let out_of_time = || {
+            refusal_with_status(
+                RefusalStatus::Unavailable,
+                &[],
+                format!(
+                    "the coordinator {member} had not answered in the asker's time, and may \
+                     hold the job; ask again"
+                ),
+            )
         };
         if timeout.is_zero() {
-            return Err(format!("the asker's deadline left no time to ask {member}"));
+            return Err(out_of_time());
         }
         let stamp = meridian_bus::Stamp {
             account_scope: scope.clone(),
@@ -1221,7 +1233,10 @@ impl Peers for BusPeers {
                 Some(timeout),
                 &stamp,
             ))
-            .map_err(|failed| failed.to_string())?;
+            .map_err(|failed| match failed {
+                meridian_bus::BusError::Timeout { .. } if timeout < own => out_of_time(),
+                failed => failed.to_string(),
+            })?;
         if kind == REFUSED_TYPE {
             return Err(String::from_utf8_lossy(&reply).into_owned());
         }
