@@ -455,6 +455,12 @@ impl Joined {
         Arc::clone(&self.at().gate)
     }
 
+    /// Whether a connection was ever opened: until then its gate is its own
+    /// and holds nothing back.
+    pub(crate) fn knows_its_server(&self) -> bool {
+        self.at().server.is_some()
+    }
+
     /// The connections every member of the lake may hold to its database.
     pub(crate) fn among(&self, of_the_lake: u32) {
         let mut at = self.at();

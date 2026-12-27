@@ -21,7 +21,7 @@ use meridian_clock::Deadline;
 use postgres::{GenericClient, Transaction};
 
 use super::{unavailable, Connection, PostgresStore, Result, StoreError};
-use crate::gate::{Asks, LockTables, NoRoom, Place, A_MONTH_READ, A_MONTH_WRITTEN};
+use crate::gate::{Asks, Gate, LockTables, NoRoom, Place, A_MONTH_READ, A_MONTH_WRITTEN};
 use crate::leaves::MONTHS_A_TRANSACTION;
 use crate::row::Observation;
 
@@ -288,6 +288,17 @@ impl PostgresStore {
         Deadline::after(self.waits.unwrap_or_else(|| self.pool.wait()))
     }
 
+    /// The gate of this store's server, which its first session tells: one
+    /// is opened for it where there was none yet, as a store made without
+    /// waiting for its database has none
+    /// ([`Self::connect_without_waiting`]).
+    fn gate(&self, end: Deadline) -> Result<Arc<Gate>> {
+        if !self.joined.knows_its_server() {
+            self.conn_by(end)?;
+        }
+        Ok(self.joined.gate())
+    }
+
     /// Room for `locks`, waited for until `end`, and no longer than the
     /// request this thread answers may still wait.
     fn room(&self, asks: Asks, locks: u64, end: Deadline) -> Result<Place> {
@@ -389,7 +400,7 @@ impl PostgresStore {
         datasets: &[String],
         end: Deadline,
     ) -> Result<Option<Vec<Vec<String>>>> {
-        let gate = self.joined.gate();
+        let gate = self.gate(end)?;
         let (Some(budget), Some(share)) = (gate.budget(), gate.share()) else {
             return Ok(None);
         };
@@ -460,7 +471,7 @@ impl PostgresStore {
         holds: impl Fn(&str, u64, u64) -> Result<()>,
     ) -> Result<(Place, Connection)> {
         let mut locks = 0;
-        if let Some(budget) = self.joined.gate().budget() {
+        if let Some(budget) = self.gate(end)?.budget() {
             for (dataset, months) in self.months_known(datasets, end)? {
                 let its = months.values().sum::<u64>() * A_MONTH_READ;
                 holds(&dataset, its, budget)?;
@@ -497,7 +508,7 @@ impl PostgresStore {
     /// wait at most. What it is refused its next round does.
     pub(super) fn conn_to_remove(&self, dataset: &str) -> Result<(Place, Connection)> {
         let end = self.given_up_at();
-        if self.joined.gate().share().is_none() {
+        if self.gate(end)?.share().is_none() {
             return self.conn_at(Place::uncounted(), end);
         }
         let (_, months) = self.ranges_of_it(&mut *self.conn_by(end)?, dataset)?;
@@ -531,7 +542,7 @@ impl PostgresStore {
     /// one of whose statements writes, in a read's turn all the same.
     pub(super) fn conn_for_every_month(&self, a_month: u64) -> Result<(Place, Connection)> {
         let end = self.given_up_at();
-        if self.joined.gate().share().is_none() {
+        if self.gate(end)?.share().is_none() {
             return self.conn_at(Place::uncounted(), end);
         }
         let known = *self.months.every();
@@ -594,7 +605,7 @@ impl PostgresStore {
     ) -> Result<(Place, Connection)> {
         let end = self.given_up_at();
         let (mut months, mut writes) = (0, 0);
-        if self.joined.gate().share().is_some() {
+        if self.gate(end)?.share().is_some() {
             let mut anchors: BTreeMap<&str, BTreeSet<u16>> = BTreeMap::new();
             for (dataset, rows) in parts {
                 writes += 1;
@@ -676,12 +687,13 @@ impl PostgresStore {
     /// is to record: as many as its member's share has room for, and one at
     /// least.
     pub(super) fn writes_a_transaction(&self, datasets: &[&str]) -> Result<usize> {
-        let Some(share) = self.joined.gate().share() else {
+        let end = self.given_up_at();
+        let Some(share) = self.gate(end)?.share() else {
             return Ok(datasets.len());
         };
         let named: BTreeSet<&str> = datasets.iter().copied().collect();
         let named: Vec<String> = named.into_iter().map(str::to_string).collect();
-        let mut known = self.months_known(&named, self.given_up_at())?;
+        let mut known = self.months_known(&named, end)?;
         let mut locks = MADE_IN_IT;
         let fit = datasets.iter().position(|dataset| {
             // Counted once: the next write to it reads the same months.

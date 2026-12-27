@@ -733,6 +733,32 @@ fn a_member_on_two_databases_of_one_server_counts_them_at_one_gate() {
     assert_eq!(first.locks_in_flight().1, 0);
 }
 
+/// A reader's store made whether its database answers or not knows no server
+/// until it has a session: its first read is counted with its member's others
+/// all the same.
+#[test]
+fn the_first_read_of_a_store_made_without_waiting_is_counted_at_its_members_gate() {
+    let lake = Lake::of(2);
+    let tables = LockTables::default();
+    let first = lake.member(2).sharing(&tables);
+    let first = Arc::new(first.with_lock_budget(A_READ + A_READ / 2));
+    let (go, reading) = held(&first, &lake.datasets[0]);
+
+    let made = PostgresStore::connect_without_waiting(&lake.url, 2).unwrap();
+    let made = Arc::new(made.sharing(&tables));
+    let other = {
+        let (made, dataset) = (Arc::clone(&made), lake.datasets[1].clone());
+        std::thread::spawn(move || read(&made, &dataset))
+    };
+    assert!(soon(|| first.locks_in_flight().2 == 1), "it never waited");
+    assert_eq!(made.locks_in_flight(), first.locks_in_flight());
+
+    go.send(()).unwrap();
+    reading.join().unwrap();
+    assert_eq!(other.join().unwrap().unwrap(), ["m0"]);
+    assert_eq!(first.locks_in_flight().1, 0);
+}
+
 /// A store whose share is half its budget, `budget` and no more than what a
 /// transaction of the test may take: any lock another session of the server
 /// holds, and `other` holds one, leaves it no room.
