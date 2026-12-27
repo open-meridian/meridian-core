@@ -48,6 +48,22 @@ def placed_in_a_roll(readiness, first, settling):
     return held
 
 
+def at_its_first_connection(readiness, log, first, refused, settling):
+    """`readiness` of a copy there and not ready at a roll's `first` look
+    tried, which said no word of it by then: restarted, it waits for its
+    first connection, and says none until it has one. Before its first word
+    go its refused logins in `log`, `(when, line)` as the bus says them: one
+    from before the look is a refusal, as a connection lost before it is
+    (`placed_in_a_roll`), one said in the roll `settling`. A connection made
+    ends one only for the next to be a new one."""
+    found, stands = [], False
+    for at, line in sorted((at, line) for at, line in log if at is not None and (not readiness or at < readiness[0][0])):
+        if LOGIN_REFUSED in line and not stands:
+            found.append((at, refused if at < first else settling, AT_THE_LOGIN, ""))
+        stands = LOGIN_REFUSED in line or stands and CONNECTED not in line
+    return found + readiness
+
+
 def on_its_connection(lines):
     """Those of `lines`, a pod's log in order, after its last DISCONNECTED."""
     return lines[max((at for at, line in enumerate(lines) if DISCONNECTED in line), default=-1) + 1:]

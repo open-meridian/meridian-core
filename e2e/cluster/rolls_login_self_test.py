@@ -50,10 +50,12 @@ def a_refused_login_is_no_spell_on_a_connection(holds):
 def in_a_roll_forward_a_login_refused_is_held_by_when_its_connection_was_lost(holds):
     """`slow_to_be_ready`, the roll's first look at 0: lost in the roll, as
     "no connection" is held; refused at the first look, until every server
-    is rolled; a loss not placed, as one in the roll."""
+    is rolled; a loss not placed, as one in the roll. One restarted and at
+    its first connection says no standby word: timed from the first look, by
+    the bus's own line of its refused login (`log`)."""
     who, zero = "conductor-new-b", rolls.said_at(word(0, READY))
 
-    def slow(*said, ready, rolled=48, tried=0):
+    def slow(*said, ready, rolled=48, tried=0, log=()):
         # Ready at the first look where its last word before it says so, and seen not ready since.
         there = [one[1] for one in said if one[0] < 0][-1:] == [READY]
         pods = {who: {"component": "conductor", "images": [OURS], "ready": there}}
@@ -61,7 +63,8 @@ def in_a_roll_forward_a_login_refused_is_held_by_when_its_connection_was_lost(ho
                   for at, what in [(14, "not ready")] * there + [(ready, "ready")]]
         lines = [word(*one) if len(one) == 3 else word(*one).split(" connection=")[0] for one in said]
         roll = {"tried": zero + tried, "first": {"at": zero, "pods": pods, "holders": {}}, "last": {"at": zero + 90}, "pods": pods,
-                "standby": {who: lines}, "events": events}
+                "standby": {who: lines}, "events": events,
+                "words": {who: [("u1", "conductor", f"{word(at, READY).split(' ')[0]} {what}") for at, what in log]}}
         with mock.patch.object(rolls, "brokers_rolled", lambda *_, **__: (zero + rolled, zero + rolled, [])), \
                 mock.patch.object(rolls, "counted_at", lambda *_: None), mock.patch.object(rolls, "holder_at", lambda *_: ""):
             return rolls.slow_to_be_ready(roll, ("conductor",), OURS, FULL, nobody=("conductor",))[0]
@@ -86,6 +89,19 @@ def in_a_roll_forward_a_login_refused_is_held_by_when_its_connection_was_lost(ho
              slow(*was, (-3, LOST, 3), (-2, LOGIN, 3), *back(40), ready=43, tried=-5)),
             ("a number used again by a container restarted since", "past 22s", slow(*again, *back(40), ready=43))):
         holds(len(faults) == 1 and wanted in faults[0], True, f"planted: {what} fails ({faults})")
+    refused, connected = "ERROR meridian_bus::nats::login: the broker refused this member's login", "INFO async_nats: event: connected"
+    holds(slow(*back(34), ready=39, log=[(-300, refused), (33.5, connected)]) == [], True,
+          "restarted before the first look, refused at its first login until a server took it: no fault")
+    holds(slow(*back(20), ready=23, log=[(2, refused), (19.5, connected)]) == [], True,
+          "nor one whose first login was refused in this roll, for 18 s")
+    for what, wanted, faults in (
+            ("its first word 120 s after the last server", "refused 120.0s after every server of the broker was rolled, past 7s",
+             slow(*back(168), ready=171, log=[(-300, refused)])),
+            ("no refused login in its log", "no word of its readiness for 34.0s, past 15s", slow(*back(34), ready=39)),
+            ("its first login refused in this roll, for 30 s", "past 22s", slow(*back(32), ready=35, log=[(2, refused)])),
+            ("a login taken since, and one refused in this roll", "past 22s",
+             slow(*back(40), ready=43, log=[(-300, refused), (-200, connected), (3, refused)]))):
+        holds(len(faults) == 1 and wanted in faults[0], True, f"planted: at its first connection, {what} fails ({faults})")
     watch = rolls.Watch("ns", "fo", run=lambda *a, **k: mock.Mock(returncode=1, stdout="", stderr=""), clock=iter((5, 6)).__next__)
     looks = [watch.look(), watch.look()]
     holds((looks, watch.roll.get("tried")) == ([False, False], 5), True, "the first look tried is the one timed, answered or not")

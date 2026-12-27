@@ -75,7 +75,7 @@ import time
 
 from broker_logins import by_its_own_login
 from ended_ahead import SCHEMA_AHEAD, UNRETRIEVABLE, ended_ahead, judged_in  # noqa: F401 (rollout.py reads SCHEMA_AHEAD here)
-from refusals import AT_THE_LOGIN, NO_CONNECTION, REFUSED_AT_THE_LOGIN, login_refused, placed_in_a_roll
+from refusals import AT_THE_LOGIN, NO_CONNECTION, REFUSED_AT_THE_LOGIN, at_its_first_connection, login_refused, placed_in_a_roll
 from rolls_published import Published
 
 DELETION_COST = "controller.kubernetes.io/pod-deletion-cost"
@@ -886,14 +886,13 @@ def held_up(said, start, end, rolled, turned=False, counted=None):
 def standing_from(readiness, began):
     """`(when, which)`: from when a copy there and not ready at a roll's
     first look (`began`) is timed, by its words of its readiness before it
-    (`of_readiness`); nothing where it said none by then. The first word of
-    its last stretch not ready; or its last word, where that is "ready" and
-    its pod is not. What it said before is the roll before's, judged there.
-    Where no "ready" comes before the stretch in the lines read, its oldest
-    word, and said so: the tail may not reach the stretch's start."""
+    (`of_readiness`); that look where it said none by then. The first word of
+    its last stretch not ready; or its last word, where that is "ready" and its pod is not.
+    What it said before is the roll before's, judged there. Where no "ready" comes before the stretch in the
+    lines read, its oldest word, and said so: the tail may not reach the stretch's start."""
     before = [said for said in readiness if said[0] <= began]
     if not before:
-        return None
+        return began, "the first look, with no word of its readiness by then"
     if before[-1][1] == READY:
         return before[-1][0], "its last word \"ready\" and its pod not"
     stretch = []
@@ -937,7 +936,10 @@ def slow_to_be_ready(roll, leased, ours, full, asking=None, nobody=()):
             readiness = [(said[0][0], READY, "standing by, which is its being ready", "")]
         there = roll["first"]["pods"].get(who)
         made = next((e["at"] for e in mine if e["what"] == "made"), began)
-        stood = standing_from(readiness, began) if there else None
+        stood = standing_from(readiness, began) if there and not there["ready"] else None
+        if stood and stood[0] == began:
+            log = [(said_at(line), line) for *_, line in roll["words"].get(who, ())]
+            readiness = at_its_first_connection(readiness, log, roll.get("tried", began), REFUSED, SETTLING)
         spells = [] if there and there["ready"] else [(stood[0] if stood else said[0][0] if said else made, made, False)]
         for event in (e for e in mine if e["what"] == "not ready" and not e["going"]):
             # From the first word of the turn, said before the look saw it.
