@@ -25,7 +25,10 @@ pub(super) fn at_start(store: &dyn Store, reads_only: bool) -> Held {
             tracing::warn!(%failed, "the data configuration could not be read: a reader refuses what depends on it until it is");
             Err(failed.to_string())
         }
-        Err(_) => Ok(DataConfig::default()),
+        Err(failed) => {
+            tracing::warn!(%failed, "the data configuration could not be read: a writer starts from the default one");
+            Ok(DataConfig::default())
+        }
     }
 }
 
