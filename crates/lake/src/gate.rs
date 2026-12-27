@@ -252,10 +252,10 @@ impl Counts {
         }
     }
 
-    /// The first of those asked before the ticket `until` for no more than
-    /// `widest`.
+    /// The first of those asked up to the ticket `until`, its own with them,
+    /// for no more than `widest`.
     fn first_of(&self, widest: u64, until: u64) -> Option<u64> {
-        let among = |ticket, locks| ticket < until && locks <= widest;
+        let among = |ticket, locks| ticket <= until && locks <= widest;
         let write = (self.writes.iter()).find(|its| among(its.ticket, its.locks));
         let write = write.map(|write| write.ticket);
         let mut reads = self.reads.iter().filter(|its| among(its.ticket, its.locks));
@@ -1310,6 +1310,27 @@ mod tests {
             assert!(waited < 6 * LOOKS_EVERY, "{waited:?}");
             assert_eq!(scrub.join().unwrap(), Err(NoRoom::Server(301, 400)));
             assert_eq!(retention.join().unwrap(), Ok(200));
+        });
+        assert_eq!(gate.in_flight(), (0, 0));
+    }
+
+    /// It goes by that way itself where it fits the share, though its member
+    /// was busy until it held and the scrub before it stays refused.
+    #[test]
+    fn retention_that_holds_goes_itself_where_a_scrub_before_it_gives_way() {
+        let (gate, held) = beside(301);
+        let asked = || Ok::<u64, &str>(held.load(Ordering::Relaxed));
+        let end = |looks: u32| Deadline::after(WAIT + looks * LOOKS_EVERY);
+        let busy = gate.enter(Asks::Write, 60, long(), nobody).unwrap();
+        std::thread::scope(|s| {
+            let scrub = s.spawn(|| gate.enter(Asks::Scrub, 200, end(12), asked).map(|_| ()));
+            waits_for(&gate, 1);
+            let retention = s.spawn(|| gate.enter(Asks::Upkeep, 50, end(4), asked).map(|_| ()));
+            waits_for(&gate, 2);
+            std::thread::sleep(5 * LOOKS_EVERY);
+            drop(busy);
+            assert_eq!(retention.join().unwrap(), Ok(()));
+            assert_eq!(scrub.join().unwrap(), Err(NoRoom::Server(301, 400)));
         });
         assert_eq!(gate.in_flight(), (0, 0));
     }
