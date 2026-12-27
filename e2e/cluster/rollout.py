@@ -175,13 +175,15 @@ BROKER_REFUSED = "the broker refused a subscription"
 DISCONNECTED = "event: disconnected"
 
 
+def on_its_connection(lines):
+    """Those of `lines`, a pod's log in order, after its last DISCONNECTED."""
+    return lines[max((at for at, line in enumerate(lines) if DISCONNECTED in line), default=-1) + 1:]
+
+
 def refused_on_its_connection(lines):
-    """Whether `lines`, a pod's log in order, say BROKER_REFUSED with no
-    DISCONNECTED after: refused on the connection the pod has now. A pod
-    refused once, disconnected, connected again and then not ready for
-    another cause is not held to the refusal."""
-    last = max((at for at, line in enumerate(lines) if DISCONNECTED in line), default=-1)
-    return any(BROKER_REFUSED in line for line in lines[last + 1:])
+    """Whether a pod's log says BROKER_REFUSED on the connection it has now. One refused once, disconnected, connected
+    again and then not ready for another cause is not held to the refusal."""
+    return any(BROKER_REFUSED in line for line in on_its_connection(lines))
 
 
 # How many lines of a kept copy's present connection are kept (rollback_read):
@@ -514,8 +516,7 @@ def refused_as_ruled(moved, deployments, statefulsets, pods, ours, said, ruled=N
     silent = excused & set(leased) if across else set()
 
     def now_said(who):
-        lines = said.get(who, "").rpartition(ruled_moved.AGAIN)[2].splitlines()
-        return lines[max((at for at, line in enumerate(lines) if DISCONNECTED in line), default=-1) + 1:]
+        return on_its_connection(said.get(who, "").rpartition(ruled_moved.AGAIN)[2].splitlines())
 
     def component(item):
         return item["metadata"].get("labels", {}).get("meridian.dev/component")

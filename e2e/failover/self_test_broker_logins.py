@@ -101,17 +101,27 @@ class TheStoresBrokerLogins(unittest.TestCase):
             self.assertEqual(judged(f"{holder}_1")[1], [f"bor is held by {holder}"])
         self.assertEqual(judged("")[1], ["bor is held by nobody"])
 
+    # As a pod logs them (PR CI, 2026-12-27, .e2e-cluster.log).
+    CONNECTED = "2026-12-27T03:56:14.794502Z \x1b[32m INFO\x1b[0m \x1b[2masync_nats\x1b[0m\x1b[2m:\x1b[0m event: connected"
+    LOST = CONNECTED.replace("connected", "disconnected")
+    REFUSED = ('2026-12-27T03:55:43.280347Z  INFO async_nats: event: server error: nats: Permissions Violation for Publish '
+               'to "platform.config.query.read-owner-map.analytics.any"')
+    SAID = 'Permissions Violation for Publish to "platform.config.query.read-owner-map.analytics.any"'
+
+    def refusals(self, *lines):
+        return logins.refusals_on_its_connection("\n".join(lines))
+
+    def test_a_second_clients_connecting_ends_no_refusal_of_the_first(self):
+        # In ha the lake's writer and analytics each open one.
+        self.assertEqual(self.refusals(self.CONNECTED, self.REFUSED, self.CONNECTED, "INFO up"), [self.SAID])
+
     def test_a_pod_is_refused_nothing_after_its_last_connection(self):
-        # As a pod logs them (PR CI, 2026-12-27, .e2e-cluster.log).
-        connected = "2026-12-27T03:56:14.794502Z \x1b[32m INFO\x1b[0m \x1b[2masync_nats\x1b[0m\x1b[2m:\x1b[0m event: connected"
-        refused = ('2026-12-27T03:55:43.280347Z  INFO async_nats: event: server error: nats: Permissions Violation for Publish '
-                   'to "platform.config.query.read-owner-map.analytics.any"')
-        self.assertEqual(logins.refused_since_connected("\n".join([connected, refused, connected, "INFO up"])), [])
-        after = logins.refused_since_connected("\n".join([refused, connected, refused, refused.upper()]))
-        self.assertEqual(after[0], 'Permissions Violation for Publish to "platform.config.query.read-owner-map.analytics.any"')
-        self.assertEqual(len(after), 2)
-        # The broker's going is no connection, and a log that holds none is judged whole.
-        self.assertEqual(len(logins.refused_since_connected("\n".join([refused, "async_nats: event: disconnected"]))), 1)
+        connected, refused = self.CONNECTED, self.REFUSED
+        self.assertEqual(self.refusals(connected, refused, self.LOST, connected, "INFO up"), [])
+        self.assertEqual(self.refusals(refused, self.LOST, connected, refused, refused.upper())[0], self.SAID)
+        self.assertEqual(len(self.refusals(refused, self.LOST, connected, refused, refused.upper())), 2)
+        # A log that says no connection lost is judged whole.
+        self.assertEqual(len(self.refusals(refused, connected, refused)), 2)
 
         ours = pod("bor", "bor-0", image="ours")
         ours["spec"]["containers"] = [{"name": "bor", "image": "ours"}, {"name": "beside", "image": "other"}]
@@ -120,7 +130,7 @@ class TheStoresBrokerLogins(unittest.TestCase):
         def judged(text):
             return logins.refusal_faults([ours, old, going], "ours", {("bor-0", "bor"): text}.get)
         self.assertEqual(judged(connected), ([], 1))
-        self.assertEqual(judged(f"{connected}\n{refused}")[0], [f"bor-0/bor: {after[0]} (1 such lines)"])
+        self.assertEqual(judged(f"{connected}\n{refused}")[0], [f"bor-0/bor: {self.SAID} (1 such lines)"])
         self.assertEqual(judged(None)[0], ["bor-0/bor: its log was not read"])
         self.assertEqual(logins.refusal_faults([old], "ours", {}.get), (["no pod runs this release"], 0))
 
