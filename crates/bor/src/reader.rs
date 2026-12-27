@@ -111,8 +111,11 @@ impl ReaderStore {
     }
 
     /// Every book dropped: a partition whose changes it did not follow.
+    /// Counted under the lock, as [`Self::follow`] counts: a load begun
+    /// before finds the count moved, and holds nothing.
     pub fn forget_all(&self) {
-        *self.books() = Books::default();
+        let mut books = self.books();
+        *books = Books::default();
         self.forgotten.fetch_add(1, Ordering::SeqCst);
     }
 
