@@ -258,6 +258,25 @@ fn a_read_of_a_range_away_from_home_takes_one_session_of_its_database() {
     assert_eq!(read.len(), 1, "{read:?}");
 }
 
+/// Retention by another group's writer, of a range away from home: the head
+/// it compares is its own look's, never a second session's of a pool that
+/// has none left, asked for under the dataset's lock. Before, it waited the
+/// pool's time out, then aged the range out as a copy of its own.
+#[test]
+fn retention_beside_a_range_away_from_home_takes_one_session_of_its_database() {
+    let lake = Lake::new();
+    let (far, _) = lake.standing_in(1, "one-session-aged");
+    let groups = Groups::new(1, 2).unwrap();
+    let stores = (0..2u32).map(|d| {
+        let store = PostgresStore::connect(&lake.urls[d as usize], 1).unwrap();
+        Arc::new(store.with_groups(groups).with_databases(2).in_database(d))
+    });
+    let member = Spread::new(stores.collect(), groups);
+    let removed = member.remove_before(&far, 5_000, "a test", 6_000);
+    assert_eq!(removed.unwrap(), 0, "group 0's to age out");
+    assert_eq!(lake.rows(1, &far), 1);
+}
+
 fn begun_beside_a_silent_first_database(at_home: bool) {
     let mut lake = Lake::new();
     let (far, subject) = lake.standing_in(1, "unread-far");

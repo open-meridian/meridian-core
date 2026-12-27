@@ -5206,7 +5206,8 @@ impl Store for PostgresStore {
             for held in tx
                 .query(
                     &format!(
-                        "SELECT dataset, epoch, writer_group, generation, state, {IDENTITY}
+                        "SELECT dataset, epoch, writer_group, generation, state, {IDENTITY},
+                                head
                            FROM lake_partition WHERE dataset = ANY($1)
                           ORDER BY dataset FOR UPDATE"
                     ),
@@ -5220,7 +5221,8 @@ impl Store for PostgresStore {
                     if group != self.groups.mine() {
                         // A lineage's range a move copied here, read where it
                         // stays: its copies go by the same retention, with it.
-                        if !self.serves(&partition, held.get(2), None) {
+                        let here = held.get::<_, i64>(6) as u64;
+                        if !self.serves(&partition, held.get(2), here) {
                             ours.push(partition);
                         }
                         continue;
@@ -6900,12 +6902,12 @@ impl PostgresStore {
     /// Whether `partition`'s group's home database, not this one, holds it
     /// at or past this one's head, named that group: moved home, or never
     /// here. Once so, always so -- only a move home settles it. `here` is this
-    /// database's head of it where the caller's own look read it (0 with no
-    /// row): a read holding a session asks this database for no second one,
-    /// which a pool with none left kept it waiting for, then refused.
+    /// database's head of it as the caller's own look read it (0 with no
+    /// row): a caller holds a session, and asks this database for no second
+    /// one, which a pool with none left kept it waiting for, then refused.
     ///
     /// INTERIM(v32): chosen by this member's own counts and kept in `away_settled` for its life, though the ownership record is wired, so a member of other counts reckons a moved range read where it is not and its answer is refused (`Answered::where_named`); gone when `serves` takes the database from the record's row, rows part 6 (DL 2026-12-23, "A member whose counts differ")
-    fn headed_home(&self, partition: &str, group: u32, here: Option<u64>) -> bool {
+    fn headed_home(&self, partition: &str, group: u32, here: u64) -> bool {
         let Some(home) = self.home_of(group) else {
             return true;
         };
@@ -6920,10 +6922,6 @@ impl PostgresStore {
         {
             return true;
         }
-        let own = || Ok(self.range_tip(partition)?.map_or(0, |tip| tip.head));
-        let Ok(here) = here.map_or_else(own, Result::<u64>::Ok) else {
-            return true;
-        };
         let count = self.groups.count();
         let dataset = crate::range::dataset_of(partition);
         let there = match home.range_tip(partition) {
@@ -7123,7 +7121,7 @@ impl PostgresStore {
             .collect();
         for row in &mut rows {
             let named = row.group.map(|group| group as i32);
-            row.served = self.serves(&row.partition, named, Some(row.head));
+            row.served = self.serves(&row.partition, named, row.head);
         }
         // One with no row here is its group's by its dataset, as before.
         let answered: BTreeMap<&str, bool> = rows
@@ -7136,7 +7134,7 @@ impl PostgresStore {
                 answered
                     .get(partition.as_str())
                     .copied()
-                    .unwrap_or_else(|| self.serves(partition, None, Some(0)))
+                    .unwrap_or_else(|| self.serves(partition, None, 0))
             })
             .cloned()
             .collect();
@@ -7157,9 +7155,9 @@ impl PostgresStore {
     }
 
     /// Whether a read here answers `partition`, its row naming `named` and
-    /// standing at `here` where the caller's look read it: where its group
-    /// writes this database.
-    fn serves(&self, partition: &str, named: Option<i32>, here: Option<u64>) -> bool {
+    /// standing at `here` by the caller's own look: where its group writes
+    /// this database.
+    fn serves(&self, partition: &str, named: Option<i32>, here: u64) -> bool {
         let group = self.group_named(partition, named);
         meridian_changes::databases::of_group(group, self.databases) == self.database
             // Held here, its group's home not at or past it yet: its head
@@ -7194,7 +7192,7 @@ impl PostgresStore {
             .collect();
         for row in &mut rows {
             let named = row.group.map(|group| group as i32);
-            row.served = self.serves(&row.partition, named, Some(row.head));
+            row.served = self.serves(&row.partition, named, row.head);
         }
         let served: BTreeMap<String, bool> = rows
             .iter()
@@ -7210,7 +7208,7 @@ impl PostgresStore {
             served
                 .get(partition)
                 .copied()
-                .unwrap_or_else(|| self.serves(partition, None, Some(0)))
+                .unwrap_or_else(|| self.serves(partition, None, 0))
         }))
     }
 
