@@ -1548,8 +1548,8 @@ impl Lake {
             }
             Err(meridian_bus::BusError::HandlerFailed { .. }) => Ok(false),
             Err(failed) => Err(format!(
-                "the instrument store did not say whether it holds {entity}, and nothing was \
-                 recorded: {failed}"
+                "the instrument store did not say whether it holds {entity}, and what \
+                 names it was not recorded: {failed}"
             )),
         }
     }
@@ -1584,7 +1584,7 @@ impl Lake {
                     as_of_ns: self.clock.now_ns(),
                 },
             )
-            .map_err(|failed| format!("the instrument store did not say whether it holds {entity}, and nothing was recorded: {failed}"))?;
+            .map_err(|failed| format!("the instrument store did not say whether it holds {entity}, and what names it was not recorded: {failed}"))?;
         let Some(record) = reply.instrument.filter(|_| reply.found) else {
             return Ok(None);
         };
@@ -1633,7 +1633,7 @@ impl Lake {
                     ..Default::default()
                 },
             )
-            .map_err(|failed| format!("the instrument store did not resolve {code}, and nothing was recorded: {failed}"))?;
+            .map_err(|failed| format!("the instrument store did not resolve {code}, and what names it was not recorded: {failed}"))?;
         if !reply.found || reply.instrument_id.is_empty() {
             return Err(format!(
                 "{code} names no one cash instrument the deployment holds ({})",

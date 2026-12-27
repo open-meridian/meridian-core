@@ -80,9 +80,7 @@ fn retention_its_server_has_no_room_for_goes_at_the_end_of_its_wait() {
 
 /// The scrub never goes past the budget: its run ends at the first statement
 /// its server has no room for. What it filled in before that stays, and the
-/// next run fills in only what still lacks a digest. (Its name is from when a
-/// scrub refused went at the end of its waits, and the commit that made it so
-/// names it.)
+/// next run fills in only what still lacks a digest.
 #[test]
 fn a_scrub_whose_server_has_no_room_for_it() {
     let lake = Lake::of(2);
