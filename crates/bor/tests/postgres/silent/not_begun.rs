@@ -301,3 +301,31 @@ async fn every_read_of_a_database_that_answers_and_is_not_begun_is_refused_by_na
     });
     blocking(move || drop(h));
 }
+
+/// A database migrated past this binary's release: no reader starts from it,
+/// and one already running reconciles with what it holds (M2 2.5).
+#[test]
+fn a_database_migrated_past_a_running_reader_is_read_to_reconcile_and_not_to_begin() {
+    let h = two_databases();
+    let stores: Vec<Arc<PostgresStore>> = (h.urls.iter())
+        .map(|url| Arc::new(PostgresStore::connect(url, 2).unwrap()))
+        .collect();
+    for store in &stores {
+        store.stamp_generation(3).unwrap();
+    }
+    let mut far = postgres::Client::connect(&h.urls[1], postgres::NoTls).unwrap();
+    let moved = "UPDATE book_schema_migration SET version = version + 1
+                  WHERE version = (SELECT max(version) FROM book_schema_migration)";
+    assert_eq!(far.execute(moved, &[]).unwrap(), 1);
+    let row = "SELECT partition FROM book_partition_head WHERE partition <> 'control' LIMIT 1";
+    let there: String = far.query_one(row, &[]).unwrap().get(0);
+    let named = [(there.clone(), Some(1))].into();
+
+    let start = PostgresStore::heads_to_begin(&stores, &named).unwrap();
+    assert!(!start.heads.contains_key(&there), "{start:?}");
+    let why = &start.silent[&there].why;
+    assert!(why.contains("newer than this binary"), "{why}");
+    let running = PostgresStore::heads_to_reconcile(&stores, &named).unwrap();
+    assert!(running.silent.is_empty(), "{running:?}");
+    assert!(running.heads.contains_key(&there), "{running:?}");
+}

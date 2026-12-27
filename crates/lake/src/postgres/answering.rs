@@ -20,16 +20,37 @@ impl PostgresStore {
         Self::over(url, pool_size, Sessions::without_waiting)
     }
 
-    /// The heads of those of `databases`, by number, that answer now, and
-    /// what `named` -- the record's word on each item -- is left to begin of
-    /// the rest. Refused where none answers.
-    pub fn heads_answering(
+    /// The heads of those of `databases`, by number, a reader starts from
+    /// or begins what is left from: that answer now, each [`Self::seeded`].
+    /// `named` is the record's word on each item, what the rest are left
+    /// to begin by. Refused where none answers so.
+    pub fn heads_to_begin(
         databases: &[Arc<Self>],
         named: &BTreeMap<String, Option<u32>>,
     ) -> std::result::Result<Answered, String> {
+        Self::heads_answering(databases, named, Self::heads_to_serve)
+    }
+
+    /// The heads a running reader reconciles with: [`Self::heads_to_begin`],
+    /// of each that answers, whatever its schema and stamp. An upgrade
+    /// migrates it while the reader runs, and a schema newer than this
+    /// binary refuses a start and no more (M2 2.5).
+    pub fn heads_to_reconcile(
+        databases: &[Arc<Self>],
+        named: &BTreeMap<String, Option<u32>>,
+    ) -> std::result::Result<Answered, String> {
+        Self::heads_answering(databases, named, |store| {
+            Ok(store.heads()?.into_iter().collect())
+        })
+    }
+
+    fn heads_answering(
+        databases: &[Arc<Self>],
+        named: &BTreeMap<String, Option<u32>>,
+        ask: impl Fn(&Self) -> Result<HashMap<String, u64>> + Sync,
+    ) -> std::result::Result<Answered, String> {
         not_begun::heads_answering(named, databases.len() as u32, |d| {
-            let heads = databases[d as usize].heads_to_serve();
-            heads.map_err(|failed| failed.to_string())
+            ask(&databases[d as usize]).map_err(|failed| failed.to_string())
         })
     }
 

@@ -32,7 +32,7 @@ fn a_database_is_read_by_a_starting_reader_once_it_answers_verified_and_seeded()
 
     let named: BTreeMap<String, Option<u32>> =
         [(near.clone(), Some(0)), (far.clone(), Some(1))].into();
-    let read = || PostgresStore::heads_answering(&stores, &named).unwrap();
+    let read = || PostgresStore::heads_to_begin(&stores, &named).unwrap();
     let left = |because: &str| {
         let answered = read();
         assert!(answered.heads.contains_key(&near), "{answered:?}");
@@ -65,6 +65,10 @@ fn a_database_is_read_by_a_starting_reader_once_it_answers_verified_and_seeded()
     };
     version(1);
     left("newer than this binary");
+    // A reader already running reads it as before (M2 2.5).
+    let running = PostgresStore::heads_to_reconcile(&stores, &named).unwrap();
+    assert!(running.silent.is_empty(), "{running:?}");
+    assert!(running.heads.contains_key(&near) && running.heads[&far] > 0);
     version(-1);
     let head = "UPDATE lake_change_head SET sequence = $1 WHERE partition = 'control'";
     for (d, at) in [(0, 7i64), (1, 9)] {

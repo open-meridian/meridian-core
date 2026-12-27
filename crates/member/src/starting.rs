@@ -63,26 +63,39 @@ pub fn one_answers(
     })
 }
 
-/// Where the reader starts following from: the `heads` of those of its
-/// databases that answer, waited for until one does, the rest's items in
-/// `left`. `named` is the record's word on each item, which its stores have
-/// followed; `what` names the heads.
+/// The heads of those of a store's databases that answer, asked now, and
+/// what the rest are named for in the record's word on each item.
+pub trait Heads:
+    Fn(&BTreeMap<String, Option<u32>>) -> Result<Answered, String> + Send + Sync + 'static
+{
+}
+
+impl<F> Heads for F where
+    F: Fn(&BTreeMap<String, Option<u32>>) -> Result<Answered, String> + Send + Sync + 'static
+{
+}
+
+/// Where the reader starts following from: the heads `to_begin` reads of
+/// those of its databases that answer, waited for until one does, the rest's
+/// items in `left`; `to_reconcile` is what it reads as it runs
+/// ([`Followed::from_answering`]). `named` is the record's word on each item,
+/// which its stores have followed; `what` names the heads.
 pub async fn followed(
     what: &str,
     named: impl Fn() -> Option<BTreeMap<String, Option<u32>>> + Clone + Send + Sync + 'static,
-    heads: impl Fn(&BTreeMap<String, Option<u32>>) -> Result<Answered, String>
-        + Clone
-        + Send
-        + Sync
-        + 'static,
+    to_begin: impl Heads + Clone,
+    to_reconcile: impl Heads + Clone,
     left: &Arc<NotBegun>,
 ) -> Arc<Followed> {
-    let read = move || heads(&named().ok_or("where its items are was not read yet")?);
+    const UNREAD: &str = "where its items are was not read yet";
+    let begins = named.clone();
+    let to_begin = move || to_begin(&begins().ok_or(UNREAD)?);
+    let to_reconcile = move || to_reconcile(&named().ok_or(UNREAD)?);
     let mut made = None;
     let pause = Duration::from_secs(1);
     until_it_succeeds(what, pause, pause, || {
         let asked = tokio::task::block_in_place(|| {
-            Followed::from_answering(read.clone(), Arc::clone(left))
+            Followed::from_answering(to_begin.clone(), to_reconcile.clone(), Arc::clone(left))
         });
         std::future::ready(asked.map(|followed| made = Some(followed)))
     })

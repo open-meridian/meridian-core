@@ -16,6 +16,9 @@ struct Databases {
     /// Which one falls silent.
     which: u32,
     silent: AtomicBool,
+    /// Those under this number answer, and no reader starts from them now:
+    /// migrated past its release.
+    migrated: AtomicU64,
     asked: AtomicU64,
     /// Done once, after the next look read the heads and before it has them.
     then: Mutex<Option<Then>>,
@@ -31,12 +34,28 @@ impl Databases {
             record: Arc::clone(record),
             which,
             silent: AtomicBool::new(silent),
+            migrated: AtomicU64::new(0),
             asked: AtomicU64::new(0),
             then: Mutex::default(),
         })
     }
 
-    fn read(&self) -> Result<Answered, String> {
+    /// What a start reads, and a look.
+    fn to_begin(&self) -> Result<Answered, String> {
+        self.read(
+            |database| match u64::from(database) < self.migrated.load(Ordering::SeqCst) {
+                true => Err("its schema is newer than this binary".into()),
+                false => Ok(()),
+            },
+        )
+    }
+
+    /// What a reconcile reads.
+    fn to_reconcile(&self) -> Result<Answered, String> {
+        self.read(|_| Ok(()))
+    }
+
+    fn read(&self, serves: impl Fn(u32) -> Result<(), String> + Sync) -> Result<Answered, String> {
         self.asked.fetch_add(1, Ordering::SeqCst);
         let named = [("P0".to_string(), Some(0)), ("P1".to_string(), Some(1))].into();
         let every = self.record.shape.lock().unwrap().heads.clone();
@@ -44,6 +63,7 @@ impl Databases {
             if database == self.which && self.silent.load(Ordering::SeqCst) {
                 return Err("no route to it".into());
             }
+            serves(database)?;
             let its = format!("P{database}");
             let mut held = every.clone();
             held.retain(|item, _| *item == its || (database == 0 && item == CONTROL));
@@ -53,6 +73,13 @@ impl Databases {
             then();
         }
         answered
+    }
+
+    /// The position of a reader starting from them.
+    fn followed(self: &Arc<Self>, left: Arc<NotBegun>) -> Arc<Followed> {
+        let (start, run) = (Arc::clone(self), Arc::clone(self));
+        Followed::from_answering(move || start.to_begin(), move || run.to_reconcile(), left)
+            .unwrap()
     }
 }
 
@@ -68,9 +95,7 @@ async fn started(
     ));
     let record = &databases.record;
     meridian_changes::serve(&bus, record.domain(), record.clone());
-    let read = Arc::clone(databases);
-    let left = Arc::new(NotBegun::new("bor"));
-    let followed = Followed::from_answering(move || read.read(), left).unwrap();
+    let followed = databases.followed(Arc::new(NotBegun::new("bor")));
     let applied = Arc::new(Applied::default());
     Member::reader_of("bor", record.domain(), Duration::from_secs(1))
         .read(&bus, followed.clone(), applied.clone(), record.primary())
@@ -199,7 +224,7 @@ async fn a_partition_placed_in_a_silent_database_since_is_left_to_begin_too() {
         })
     };
     let following = Following {
-        followed: Followed::from_answering(read, Arc::clone(&left)).unwrap(),
+        followed: Followed::from_answering(read.clone(), read, Arc::clone(&left)).unwrap(),
         apply: Arc::new(Applied::default()),
         primary: record.primary(),
     };
@@ -209,6 +234,70 @@ async fn a_partition_placed_in_a_silent_database_since_is_left_to_begin_too() {
     let (heads, whole) = following.heads("book", &mut at, &mut gaps).await.unwrap();
     assert!(whole && heads == [("P0".to_string(), 2)].into());
     assert!(left.refuses("P1").is_some());
+}
+
+/// An upgrade migrates the databases under a running reader, database 0
+/// first, and its writer rolls at each: what it committed as it took over is
+/// read by the reconcile, and nothing is left as not begun, which this
+/// binary's look could never begin.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_reader_reconciles_with_databases_migrated_past_it() {
+    let record = Record::of(&[("P0", 2), ("P1", 15)]);
+    let databases = Databases::of(&record, false);
+    let (_bus, followed, _) = started("member-test-migrated", &databases).await;
+    // Past the reconcile of the writer's first answer.
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+
+    let every = ["P0", "P1", CONTROL].map(str::to_string);
+    for (migrated, partition, head) in [(1, "P0", 3), (2, "P1", 16)] {
+        databases.migrated.store(migrated, Ordering::SeqCst);
+        record.head(partition, head);
+        record.shape.lock().unwrap().control_epoch += 1;
+        until("what the roll missed read", || {
+            followed.heads().get(partition) == Some(&head)
+        })
+        .await;
+        Position::heads(&*followed, &every).unwrap();
+        until("ready", || ready() && said().lag_ms() == 0).await;
+    }
+}
+
+/// P1 is in a database that answers and is not seeded, so a start leaves it
+/// out: a reconcile takes no position there, and leaves it to nobody's look,
+/// until a start would take it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reconcile_takes_no_position_a_start_would_not() {
+    let record = Record::of(&[("P0", 2)]);
+    let (placed, seeded) = [(); 2].map(|()| Arc::new(AtomicBool::new(false))).into();
+    let read = |starting: bool| {
+        let (placed, seeded) = (Arc::clone(&placed), Arc::clone(&seeded));
+        move || {
+            let named = [("P0".to_string(), Some(0))].into();
+            heads_answering(&named, 2, |database| match database {
+                0 => Ok([("P0".to_string(), 2)].into()),
+                _ if !placed.load(Ordering::SeqCst) => Ok(HashMap::new()),
+                _ if starting && !seeded.load(Ordering::SeqCst) => Err("not seeded".into()),
+                _ => Ok([("P1".to_string(), 7)].into()),
+            })
+        }
+    };
+    let left = Arc::new(NotBegun::new("bor"));
+    let following = Following {
+        followed: Followed::from_answering(read(true), read(false), Arc::clone(&left)).unwrap(),
+        apply: Arc::new(Applied::default()),
+        primary: record.primary(),
+    };
+    placed.store(true, Ordering::SeqCst);
+    let (mut at, mut gaps) = (following.followed.heads(), HashMap::new());
+    let (heads, whole) = following.heads("book", &mut at, &mut gaps).await.unwrap();
+    assert!(
+        whole && heads == [("P0".to_string(), 2)].into(),
+        "{heads:?}"
+    );
+    assert!(left.is_empty());
+    seeded.store(true, Ordering::SeqCst);
+    let (heads, _) = following.heads("book", &mut at, &mut gaps).await.unwrap();
+    assert_eq!(heads.get("P1"), Some(&7));
 }
 
 /// A reader with no record wired, or of one database: every head it starts
@@ -268,9 +357,8 @@ fn controls_head_is_in_no_position_a_reader_answers_with() {
     let record = Record::of(&[("P0", 2), ("P1", 15), (CONTROL, 40)]);
     for which in [0, 1] {
         let databases = Databases::with(&record, which, true);
-        let read = Arc::clone(&databases);
         let left = Arc::new(NotBegun::new("book"));
-        let followed = Followed::from_answering(move || read.read(), Arc::clone(&left)).unwrap();
+        let followed = databases.followed(Arc::clone(&left));
         assert_eq!(left.refuses(CONTROL).is_some(), which == 0);
         assert_eq!(followed.heads().get(CONTROL), None, "at the start");
         databases.silent.store(false, Ordering::SeqCst);

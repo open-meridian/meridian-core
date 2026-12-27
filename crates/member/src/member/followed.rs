@@ -3,9 +3,10 @@
 //! those that answer and begins the rest as theirs does (M2 6.2). Any other
 //! starts from every database's heads, and holds nothing back.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
+use meridian_bus::read_after::Position;
 use meridian_changes::not_begun::{Answered, Begun, NotBegun};
 
 use super::{Following, Gap};
@@ -23,8 +24,7 @@ pub fn starts_as_reader() -> Result<bool, String> {
     }
 }
 
-/// Each answering database's heads, asked now: what the start, the look and
-/// a reconcile read alike.
+/// Each answering database's heads, asked now.
 type Read = Arc<dyn Fn() -> Result<Answered, String> + Send + Sync>;
 
 /// A reader member's position: each partition's head as far as it has
@@ -36,7 +36,11 @@ pub struct Followed {
 }
 
 struct Beginning {
-    read: Read,
+    /// What the start and the look read: a database not at this binary's
+    /// schema, or not seeded, is one that did not answer.
+    to_begin: Read,
+    /// What a reconcile reads: every database that answers.
+    to_reconcile: Read,
     left: Arc<NotBegun>,
     /// Begun by the look, and not yet taken by the follower.
     begun: Mutex<Vec<Begun>>,
@@ -54,14 +58,17 @@ impl Followed {
         })
     }
 
-    /// [`Self::from_heads`] of the databases that answer `read` now, the
+    /// [`Self::from_heads`] of the databases that answer `to_begin` now, the
     /// rest's items left in `left` -- what the reader's stores refuse by
-    /// name -- for [`Self::begin`]. Refused where none answers.
+    /// name -- for [`Self::begin`]. Refused where none answers. A reconcile
+    /// reads `to_reconcile`, which asks nothing of a database but its heads:
+    /// an upgrade under a running reader is not its silence.
     pub fn from_answering(
-        read: impl Fn() -> Result<Answered, String> + Send + Sync + 'static,
+        to_begin: impl Fn() -> Result<Answered, String> + Send + Sync + 'static,
+        to_reconcile: impl Fn() -> Result<Answered, String> + Send + Sync + 'static,
         left: Arc<NotBegun>,
     ) -> Result<Arc<Self>, String> {
-        let start = read()?;
+        let start = to_begin()?;
         for (item, silent) in &start.silent {
             left.leave(item, silent, || false);
         }
@@ -72,7 +79,8 @@ impl Followed {
         Ok(Arc::new(Self {
             at: Mutex::new(start.heads),
             beginning: Some(Beginning {
-                read: Arc::new(read),
+                to_begin: Arc::new(to_begin),
+                to_reconcile: Arc::new(to_reconcile),
                 left,
                 begun: Mutex::default(),
             }),
@@ -91,7 +99,7 @@ impl Followed {
         if before == 0 {
             return Ok(());
         }
-        let answered = (beginning.read)()?;
+        let answered = (beginning.to_begin)()?;
         let left = beginning.left.begin(&answered, |begun| {
             // `control`'s is the follower's alone, until a page is applied.
             if begun.item != meridian_changes::CONTROL {
@@ -130,9 +138,44 @@ impl Followed {
         let at = self.at.lock().expect("followed poisoned");
         at.contains_key(partition)
     }
+
+    /// The heads to reconcile with what follows `at`, and what was not begun
+    /// as they were read. One of an item neither begun nor left -- placed
+    /// since, or missed by the record as its database was not seeded -- is
+    /// among them only where a start would take it now: a page of it is
+    /// followed as any first heard is, and a read naming it is the primary's
+    /// until one comes.
+    fn to_reconcile(
+        &self,
+        at: &BTreeSet<String>,
+        primary: &dyn Position,
+    ) -> Result<(Answered, BTreeSet<String>), String> {
+        let Some(beginning) = &self.beginning else {
+            let heads = primary.all_heads().unwrap_or_else(|| Ok(HashMap::new()))?;
+            let answered = Answered {
+                heads,
+                ..Answered::default()
+            };
+            return Ok((answered, BTreeSet::new()));
+        };
+        let mut answered = (beginning.to_reconcile)()?;
+        let waiting = beginning.left.names();
+        let mut new: BTreeSet<String> = answered.heads.keys().cloned().collect();
+        new.retain(|item| !waiting.contains(item) && !at.contains(item) && !self.holds(item));
+        if !new.is_empty() {
+            let started = (beginning.to_begin)().map(|start| start.heads);
+            let taken = started.unwrap_or_default();
+            new.retain(|item| !taken.contains_key(item));
+            answered.heads.retain(|item, _| !new.contains(item));
+        }
+        if !new.is_empty() {
+            tracing::warn!(items = ?new, "found in a database no reader of this release starts from: not followed from its head");
+        }
+        Ok((answered, waiting))
+    }
 }
 
-impl meridian_bus::read_after::Position for Followed {
+impl Position for Followed {
     /// Refused where one is not begun: nothing follows it, so a read of it
     /// is never held for it to catch up.
     fn heads(&self, partitions: &[String]) -> Result<HashMap<String, u64>, String> {
@@ -188,42 +231,28 @@ impl Following {
         // Read off the runtime's own threads: a store's record is read
         // blocking (the book's and the lake's Postgres clients refuse to be
         // driven from an async task; CI 42878357895).
-        let beginning = self.followed.beginning.as_ref();
-        let read: Box<dyn FnOnce() -> Result<Answered, String> + Send> = match beginning {
-            Some(beginning) => {
-                let read = Arc::clone(&beginning.read);
-                Box::new(move || read())
-            }
-            None => {
-                let primary = Arc::clone(&self.primary);
-                Box::new(move || {
-                    let heads = primary.all_heads().unwrap_or_else(|| Ok(HashMap::new()))?;
-                    Ok(Answered {
-                        heads,
-                        ..Answered::default()
-                    })
-                })
-            }
-        };
+        let (followed, primary) = (Arc::clone(&self.followed), Arc::clone(&self.primary));
+        let held: BTreeSet<String> = at.keys().cloned().collect();
+        let read = move || followed.to_reconcile(&held, primary.as_ref());
         let answered = tokio::task::spawn_blocking(read).await;
-        let Answered {
-            mut heads, silent, ..
-        } = match answered
+        let read = answered
             .map_err(|failed| failed.to_string())
-            .and_then(|answered| answered)
-        {
-            Ok(answered) => answered,
+            .and_then(|answered| answered);
+        let (answered, waiting) = match read {
+            Ok(read) => read,
             Err(failed) => {
                 tracing::warn!(domain, %failed, "the primary's heads could not be read to reconcile with");
                 return None;
             }
         };
-        let Some(Beginning { left, .. }) = beginning else {
+        let Answered {
+            mut heads, silent, ..
+        } = answered;
+        let Some(Beginning { left, .. }) = &self.followed.beginning else {
             return Some((heads, true));
         };
-        // Named before what was begun is taken: one begun after it is still
-        // passed over, its position the look's.
-        let waiting = left.names();
+        // One begun since it was named is still passed over, its position
+        // the look's.
         self.take_begun(at, gaps);
         heads.retain(|partition, _| !waiting.contains(partition));
         let mut whole = true;

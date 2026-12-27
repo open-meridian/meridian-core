@@ -28,8 +28,10 @@ pub fn one_answers(stores: &[Arc<PostgresStore>]) -> Result<(), String> {
 /// [`starting::followed`], of `stores`, which have followed the record.
 pub async fn followed(stores: &[Arc<PostgresStore>], left: &Arc<NotBegun>) -> Arc<Followed> {
     let what = "the heads of the book's databases that answer";
-    let (first, stores) = (Arc::clone(&stores[0]), stores.to_vec());
+    let first = Arc::clone(&stores[0]);
+    let (starting, running) = (stores.to_vec(), stores.to_vec());
     let named = move || first.named_in_record();
-    let heads = move |named: &_| PostgresStore::heads_answering(&stores, named);
-    starting::followed(what, named, heads, left).await
+    let to_begin = move |named: &_| PostgresStore::heads_to_begin(&starting, named);
+    let to_reconcile = move |named: &_| PostgresStore::heads_to_reconcile(&running, named);
+    starting::followed(what, named, to_begin, to_reconcile, left).await
 }
