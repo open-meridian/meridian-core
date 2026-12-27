@@ -441,6 +441,9 @@ impl Gate {
         // Dropped before the turn is, which counts again as it is left.
         let mut counts = self.counts();
         let mut others = None;
+        // Retention's next look, once refused: whatever wakes it, one an
+        // interval, and one as its wait's last interval begins.
+        let mut looks_at: Option<Deadline> = None;
         loop {
             // Read at each look: a server restarted meanwhile has others.
             let (budget, share) = counts.limits().unwrap_or((u64::MAX, u64::MAX));
@@ -461,6 +464,8 @@ impl Gate {
                 // nothing of it is lost, and what is said once here names
                 // the setting to raise.
                 counts.says_too_wide(locks, budget);
+            } else if locks > share && looks_at.is_some_and(|at| !at.left().is_zero()) {
+                came = false;
             } else if came
                 && locks > share
                 && (others.is_none() || asks == Asks::Upkeep || !end.left().is_zero())
@@ -489,6 +494,10 @@ impl Gate {
                 let room = hold + locks <= if last { 2 * budget } else { budget };
                 came = its_turn(&counts) && room;
                 if !room {
+                    if asks == Asks::Upkeep {
+                        let to_its_last = end.left().saturating_sub(LOOKS_EVERY);
+                        looks_at = Some(Deadline::after(to_its_last.min(LOOKS_EVERY)));
+                    }
                     match asks {
                         Asks::Read => counts.reads_give_way(),
                         Asks::Upkeep | Asks::Scrub => {
@@ -1235,6 +1244,30 @@ mod tests {
         });
         assert!(ran.load(Ordering::Relaxed) > 3, "reads went meanwhile");
         assert_eq!(gate.in_flight(), (0, 0));
+    }
+
+    /// Its member's writes wake it as they leave: it asks its server once a
+    /// look's interval all the same, where it lets none go too.
+    #[test]
+    fn retention_that_lets_none_go_looks_once_an_interval() {
+        let (gate, _) = beside(0);
+        let (end, looks) = (Deadline::after(WAIT), AtomicU64::new(0));
+        let asked = || {
+            let last = end.left() <= LOOKS_EVERY;
+            looks.fetch_add(u64::from(!last), Ordering::Relaxed);
+            Ok::<u64, &str>(601)
+        };
+        std::thread::scope(|s| {
+            let retention = s.spawn(|| gate.enter(Asks::Upkeep, 200, end, asked).is_err());
+            waits_for(&gate, 1);
+            while !retention.is_finished() {
+                let end = Deadline::after(4 * LOOKS_EVERY);
+                drop(gate.enter(Asks::Write, 10, end, nobody));
+            }
+            assert!(retention.join().unwrap());
+        });
+        let looks = looks.load(Ordering::Relaxed);
+        assert!((4..=15).contains(&looks), "{looks} looks");
     }
 
     /// The look of its wait's last interval that fails is that failure, not
