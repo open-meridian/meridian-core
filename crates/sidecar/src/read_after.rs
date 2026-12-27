@@ -64,6 +64,10 @@ impl Seen {
         let Held { stores, bytes } = &mut *held;
         let store = stores.entry(domain.to_string()).or_default();
         for (partition, sequence) in seen {
+            // Nothing written there, or none named: nothing to hold of it.
+            if partition.is_empty() || sequence == 0 {
+                continue;
+            }
             if !store.contains_key(&partition) {
                 let cost = partition.len() + PER_PARTITION;
                 if *bytes + cost > MOST_BYTES {
