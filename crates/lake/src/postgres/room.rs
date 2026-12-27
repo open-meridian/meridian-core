@@ -23,6 +23,7 @@ use postgres::{GenericClient, Transaction};
 use super::{unavailable, Connection, PostgresStore, Result, StoreError};
 use crate::gate::{
     in_its_own_time, Asks, Gate, LockTables, NoRoom, Place, A_MONTH_READ, A_MONTH_WRITTEN,
+    RAISED_BY,
 };
 use crate::leaves::MONTHS_A_TRANSACTION;
 use crate::row::Observation;
@@ -806,7 +807,7 @@ fn too_wide(dataset: &str, asked: u64, budget: u64) -> Result<()> {
         format!(
             "dataset {dataset}: this read of it may take {asked} locks, and the \
              database's lock table has room for {budget}: raise max_locks_per_transaction \
-             (database.brought.maxLocksPerTransaction where the chart brings the database)"
+             ({RAISED_BY})"
         ),
     );
     Err(StoreError::TooWide {
@@ -822,7 +823,7 @@ fn never_fits(locks: u64, budget: u64) -> StoreError {
     StoreError::PastLockBudget(format!(
         "overloaded: the write may take {locks} locks, and the database's lock table has room \
          for {budget}: this try did not record all of it, and the rest may be recorded once \
-         max_locks_per_transaction is raised (database.brought.maxLocksPerTransaction where the chart brings the database)"
+         max_locks_per_transaction is raised ({RAISED_BY})"
     ))
 }
 

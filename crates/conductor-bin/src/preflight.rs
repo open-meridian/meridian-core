@@ -344,6 +344,10 @@ const LOCKS_A_MONTH_READ: u64 = 14;
 /// `max_locks_per_transaction` as Postgres ships it.
 const LOCKS_A_CONNECTION: u64 = 64;
 
+/// The setting the chart gives its own database under the ha profile
+/// (`databaseMaxLocks`).
+const LOCKS_UNDER_HA: u64 = 512;
+
 /// The lake's `months`, every one of which the migration's backfills lock in
 /// one statement, against what the server's lock table is sure to hold
 /// beside what each connection is left: past it the migration may be refused
@@ -383,9 +387,14 @@ pub fn judge_lake_months(
         return finding("lake_months", Verdict::Ready, why);
     }
     let raised = LOCKS_A_CONNECTION + needed.div_ceil(max_connections.max(1));
+    let or_ha = if max_locks < LOCKS_UNDER_HA {
+        format!(", or the ha profile, which gives it {LOCKS_UNDER_HA}")
+    } else {
+        String::new()
+    };
     let raise = format!(
         "Raise max_locks_per_transaction to {raised} or more \
-         (database.brought.maxLocksPerTransaction where the chart brings the database; \
+         (database.brought.maxLocksPerTransaction where the chart brings the database{or_ha}; \
          another's is started again for it)"
     );
     if read <= table {

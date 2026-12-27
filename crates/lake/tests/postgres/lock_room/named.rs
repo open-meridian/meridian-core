@@ -100,5 +100,6 @@ fn a_dataset_too_wide_is_named_by_its_place_in_the_request() {
         assert_eq!(refusal_fields(&said), fields, "{what}");
         assert!(words.contains(wide.as_str()), "{what}: {words}");
         assert!(words.contains("max_locks_per_transaction"), "{words}");
+        assert!(words.contains("the ha profile"), "{words}");
     }
 }

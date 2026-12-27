@@ -77,6 +77,9 @@ pub(crate) const A_MONTH_WRITTEN: u64 = 16;
 /// `max_locks_per_transaction` as Postgres ships it: what each connection's
 /// other statements are left.
 const LEFT_A_CONNECTION: u64 = 64;
+/// How a server's setting is raised, for whoever is told that it is too low.
+pub(crate) const RAISED_BY: &str = "database.brought.maxLocksPerTransaction where the chart \
+     brings the database, or the ha profile, which gives it 512";
 /// The server's own processes that may hold locks, beside its connections.
 const SERVERS_OWN: u64 = 22;
 /// The months of 60 years of history in a range that was split, with its
@@ -201,7 +204,7 @@ impl Counts {
                 "a statement may take more locks than the database's lock table has room for \
                  beside its other sessions: it is sent alone, and it or another session's may \
                  be refused as overloaded. Raise max_locks_per_transaction \
-                 (database.brought.maxLocksPerTransaction where the chart brings the database)"
+                 ({RAISED_BY})"
             );
         }
     }
@@ -379,9 +382,10 @@ impl Gate {
                 budget,
                 a_deep_read = DEEP_MONTHS * A_MONTH_READ,
                 "the database's lock table has no room for one read of 60 years of history \
-                 beside its other sessions: such a read may be refused as overloaded, and \
-                 other sessions' statements with it. Raise max_locks_per_transaction to 512 \
-                 (database.brought.maxLocksPerTransaction where the chart brings the database)"
+                 in a range that was split, beside its other sessions: such a read may be \
+                 refused as overloaded, and other sessions' statements with it. Raise \
+                 max_locks_per_transaction to 512 \
+                 ({RAISED_BY})"
             );
         }
     }
@@ -396,7 +400,7 @@ impl Gate {
                 "a write needs more locks than the database's lock table has room for beside \
                  its other sessions, and is refused as overloaded each time it is sent until \
                  there is room for it. Raise max_locks_per_transaction \
-                 (database.brought.maxLocksPerTransaction where the chart brings the database)"
+                 ({RAISED_BY})"
             );
         }
     }
@@ -806,7 +810,8 @@ mod tests {
     #[test]
     fn the_budget_is_half_of_what_the_table_holds_past_64_a_connection() {
         assert_eq!(budget_of(512, 107), 28_896);
-        assert_eq!(budget_of(512, 303), 72_800);
+        assert_eq!(budget_of(256, 107), 12_384, "the chart's own, by default");
+        assert_eq!(budget_of(512, 303), 72_800, "under ha");
         assert_eq!(budget_of(64, 107), 0);
         assert_eq!(budget_of(10, 107), 0);
     }
@@ -822,6 +827,9 @@ mod tests {
         assert_eq!(share(), Some(28_896 / 4));
         store.among(4);
         assert_eq!(share(), Some(28_896), "never more than the budget");
+        store.server("one", 256, 107);
+        store.among(20);
+        assert_eq!(share(), Some(4_953), "the chart's own, by default");
         store.server("one", 64, 107);
         assert_eq!(share(), None, "nothing to share out");
     }

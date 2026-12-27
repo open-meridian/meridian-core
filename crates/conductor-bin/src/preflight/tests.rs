@@ -160,6 +160,28 @@ fn memory_past_its_limit_warns_and_connections_near_the_max_warn() {
     assert_eq!(judge_connections(95, 100).verdict, Verdict::Warning);
 }
 
+/// The chart's own database under the default profile, 256 locks for each of
+/// 107 connections: warned past 1,284 months and stopped past 2,358, and
+/// what it is told to raise to is more than the least the chart takes there.
+#[test]
+fn the_default_profiles_database_is_warned_and_stopped_by_its_own_lock_table() {
+    let judged = |months| judge_lake_months(Ok(months), 107, 256);
+    // 256 x 129 = 33,024 locks in all; 192 x 107 = 20,544 past 64 a connection.
+    assert_eq!(judged(1_284).verdict, Verdict::Ready);
+    let tight = judged(1_285);
+    assert_eq!(tight.verdict, Verdict::Warning);
+    let past = judged(2_359);
+    assert_eq!(judged(2_358).verdict, Verdict::Warning);
+    assert_eq!(past.verdict, Verdict::Blocked);
+    for (found, raise) in [(&tight, "to 257 or more"), (&past, "to 417 or more")] {
+        for said in [raise, "maxLocksPerTransaction", "the ha profile"] {
+            assert!(found.why.contains(said), "{said}: {}", found.why);
+        }
+    }
+    let at_has = judge_lake_months(Ok(100_000), 303, 512);
+    assert!(!at_has.why.contains("the ha profile"), "{}", at_has.why);
+}
+
 /// The migration's backfills lock every month the lake keeps, 14 locks a
 /// month to read them and 16 where they write, beside the 64 each connection
 /// is left (v32). Only what the server's whole table can't hold blocks.
