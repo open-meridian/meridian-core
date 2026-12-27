@@ -32,6 +32,7 @@ crates/member/tests/postgres/database_rights.rs::each_components_login_has_a_con
 crates/sim/src/f2.rs::sweep	2026-11-20	sim	the seed sweep: no target or workflow sets SIM_SEEDS until the nightly run of 500 seeds lands	v32
 crates/sim/src/groups.rs::sweep	2026-11-20	sim	the seed sweep: no target or workflow sets SIM_SEEDS until the nightly run of 500 seeds lands	v32
 crates/sim/src/moves.rs::sweep	2026-11-20	sim	the seed sweep: no target or workflow sets SIM_SEEDS until the nightly run of 500 seeds lands	v32
+crates/sim/src/moves/requests.rs::sweep	2026-12-26	sim	the seed sweep: no target or workflow sets SIM_SEEDS until the nightly run of 500 seeds lands	v32
 crates/sim/src/noreplay.rs::sweep	2026-12-05	sim	the seed sweep: no target or workflow sets SIM_SEEDS until the nightly run of 500 seeds lands	v32
 crates/sim/src/routing/tests.rs::sweep	2026-12-08	sim	the seed sweep: no target or workflow sets SIM_SEEDS until the nightly run of 500 seeds lands	v32
 crates/sim/src/timeline.rs::sweep	2026-11-20	sim	the seed sweep: no target or workflow sets SIM_SEEDS until the nightly run of 500 seeds lands	v32

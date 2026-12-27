@@ -1176,8 +1176,18 @@ class Moved:
             "driver_acked": lambda: {kind: dict.fromkeys(range(20), 2**62) for kind in ("price", "order")},
             **dict.fromkeys(("kubectl", "upgrade_rolled_out", "writers_restarts", "window_held", "refused_between",
                              "none_restarted"), nothing)}
-        with mock.patch.multiple(run, **stood_in):
+        # The keyed act (one_outcome.py) goes round the account's move to the
+        # other database: sent before it, sent again after it.
+        turns = []
+        stood_in["a_move"] = lambda s, dash, store, kind, name, target, where, by_dialog=False: (
+            turns.append((name, where)), self.a_move(s, dash, store, kind, name, target, where, by_dialog))[1]
+        with mock.patch.multiple(run, **stood_in), \
+                mock.patch.object(run.one_outcome, "keyed_sent", lambda s, h, account: turns.append(account)), \
+                mock.patch.object(run.one_outcome, "keyed_again", lambda s, h, after: turns.append("again")):
             run.moves(self.said, types.SimpleNamespace(call=self.call, forwarded=lambda: True))
+        at = turns.index("again") if "again" in turns else 0
+        self.said.check(not at or turns[at - 2:at] == [turns[at - 2], (turns[at - 2], (0, 1))],
+                        f"the keyed act goes round its account's move to the other database ({turns})")
         for db in self.dbs.values():
             db.close()
         return [what for ok, what in self.said.said if not ok]

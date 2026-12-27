@@ -309,7 +309,9 @@ pub trait Peers: Send + Sync {
         self.live()
     }
     /// `payload`, asked of `member` as `asked` for `client` within its
-    /// scope; the reply's bytes, or the refusal it answered.
+    /// scope; the reply's bytes, or the refusal it answered. UNAVAILABLE
+    /// where the asker's own time ran out first: whether the member holds
+    /// the job is then not known.
     fn ask(
         &self,
         member: &str,
@@ -1062,6 +1064,11 @@ pub const ASKED_FOR: Duration = Duration::from_secs(120);
 
 /// How long another coordinator has to answer a renewal or a read.
 pub const ASKED_WITHIN: Duration = Duration::from_secs(3);
+
+/// What a question handed to another coordinator leaves of its asker's
+/// deadline for the answer's way back through this one.
+const ANSWERED_BACK: Duration = Duration::from_millis(250);
+
 pub const LIVE_FOR: Duration = Duration::from_secs(10);
 
 /// The live coordinators, by what each says on [`MEMBERS`], and a
@@ -1132,21 +1139,27 @@ impl BusPeers {
     }
 }
 
+impl BusPeers {
+    /// The coordinators heard in the last `within`.
+    fn heard_within(&self, within: Duration) -> BTreeSet<String> {
+        let now = std::time::Instant::now();
+        self.heard
+            .lock()
+            .expect("not poisoned")
+            .iter()
+            .filter(|(_, at)| now.duration_since(**at) <= within)
+            .map(|(member, _)| member.clone())
+            .collect()
+    }
+}
+
 impl Peers for BusPeers {
     fn me(&self) -> String {
         self.me.clone()
     }
 
     fn live(&self) -> Vec<String> {
-        let now = std::time::Instant::now();
-        let mut live: BTreeSet<String> = self
-            .heard
-            .lock()
-            .expect("not poisoned")
-            .iter()
-            .filter(|(_, at)| now.duration_since(**at) <= LIVE_FOR)
-            .map(|(member, _)| member.clone())
-            .collect();
+        let mut live = self.heard_within(LIVE_FOR);
         live.insert(self.me.clone());
         let live: Vec<String> = live.into_iter().collect();
         let mut said = self.said.lock().expect("not poisoned");
@@ -1162,15 +1175,7 @@ impl Peers for BusPeers {
     }
 
     fn reachable(&self) -> Vec<String> {
-        let now = std::time::Instant::now();
-        let mut heard: BTreeSet<String> = self
-            .heard
-            .lock()
-            .expect("not poisoned")
-            .iter()
-            .filter(|(_, at)| now.duration_since(**at) <= ASKED_FOR)
-            .map(|(member, _)| member.clone())
-            .collect();
+        let mut heard = self.heard_within(ASKED_FOR);
         heard.extend(self.live());
         heard.into_iter().collect()
     }
@@ -1183,6 +1188,36 @@ impl Peers for BusPeers {
         client: &str,
         scope: &Option<Vec<String>>,
     ) -> Result<Vec<u8>, String> {
+        // A renewal or a read is the coordinator's own memory: a member
+        // that does not answer it soon is gone, and its jobs are answered
+        // unknown within the lease (1048's 30 s).
+        let own = match asked {
+            Asked::RunJob => self.timeout,
+            _ => self.timeout.min(ASKED_WITHIN),
+        };
+        // The asker's deadline covers both hops (M5 3.6): this one has what
+        // is left of it, known on the thread that answers the asker.
+        let left = meridian_bus::read_after::deadline().map(|deadline| {
+            deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .saturating_sub(ANSWERED_BACK)
+        });
+        let timeout = left.map_or(own, |left| left.min(own));
+        // The asker's time run out says nothing of the member, which may
+        // hold the job or be taking it: a refusal, to be asked again.
+        let out_of_time = || {
+            refusal_with_status(
+                RefusalStatus::Unavailable,
+                &[],
+                format!(
+                    "the coordinator {member} had not answered in the asker's time, and may \
+                     hold the job; ask again"
+                ),
+            )
+        };
+        if timeout.is_zero() {
+            return Err(out_of_time());
+        }
         let stamp = meridian_bus::Stamp {
             account_scope: scope.clone(),
             on_behalf_of_instance_id: client.to_string(),
@@ -1195,16 +1230,13 @@ impl Peers for BusPeers {
                 asked.payload_type(),
                 payload,
                 None,
-                // A renewal or a read is the coordinator's own memory: a
-                // member that does not answer it soon is gone, and its jobs
-                // are answered unknown within the lease (1048's 30 s).
-                Some(match asked {
-                    Asked::RunJob => self.timeout,
-                    _ => self.timeout.min(ASKED_WITHIN),
-                }),
+                Some(timeout),
                 &stamp,
             ))
-            .map_err(|failed| failed.to_string())?;
+            .map_err(|failed| match failed {
+                meridian_bus::BusError::Timeout { .. } if timeout < own => out_of_time(),
+                failed => failed.to_string(),
+            })?;
         if kind == REFUSED_TYPE {
             return Err(String::from_utf8_lossy(&reply).into_owned());
         }
@@ -1228,5 +1260,7 @@ pub fn member_named(name: &str) -> String {
 
 pub mod coordinator;
 
+#[cfg(test)]
+mod deadline_tests;
 #[cfg(test)]
 mod tests;

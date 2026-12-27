@@ -279,6 +279,7 @@ fn world(design: Design, seed: u64) -> (Shared, Faults) {
                 view: record.clone(),
                 position: 0,
                 held,
+                confirmed: Duration::ZERO,
                 frozen,
                 cut,
                 lease_cut,
@@ -311,6 +312,7 @@ fn world(design: Design, seed: u64) -> (Shared, Faults) {
     let named = (0..ITEMS.len())
         .filter_map(|i| record.owner(i).map(|o| (i, record.token(i), o)))
         .collect();
+    let seats = record.seats.clone();
     let world = World {
         design,
         draw,
@@ -323,6 +325,8 @@ fn world(design: Design, seed: u64) -> (Shared, Faults) {
         seqs: vec![0; ITEMS.len()],
         admitted: vec![BTreeMap::new(); ITEMS.len()],
         let_go: BTreeMap::new(),
+        raises: BTreeMap::new(),
+        seat_heads: [seats[0].epoch, seats[1].epoch],
         rows: Vec::new(),
         accesses: BTreeMap::new(),
         members,
@@ -373,6 +377,7 @@ async fn schedule(world: Shared, faults: Faults) -> turmoil::Result {
                     // old token; every held copy of it gone (`moves` has the
                     // steps).
                     w.store.heads.insert(1, token);
+                    w.raises.entry(1).or_default().push((token, now()));
                     w.let_go.insert(1, (gone, 1, token));
                     for name in MEMBERS {
                         w.member(name).held.remove(&1);
@@ -408,6 +413,7 @@ async fn schedule(world: Shared, faults: Faults) -> turmoil::Result {
                         continue;
                     }
                     w.changed[item] = now();
+                    w.raises.entry(item).or_default().push((token, now()));
                     let seq = match w.design {
                         Design::StaleFold => w.cas_marks.get(&item).copied().unwrap_or(0),
                         _ => w.seqs[item],
@@ -417,6 +423,8 @@ async fn schedule(world: Shared, faults: Faults) -> turmoil::Result {
                     let at = (token, w.seqs[item]);
                     w.heard(item, at);
                 }
+                w.seat_heads[0] = w.members["b0"].view.seats[0].epoch;
+                w.member("b0").confirmed = now();
                 w.member("b0").group = Some(0);
                 w.event(Ev::Raised);
             }

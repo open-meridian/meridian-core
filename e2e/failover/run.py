@@ -28,7 +28,7 @@ Failure classes (`FAILURE=`, comma-separated; all the profile's by default):
 writer's process killed outright, SIGKILL from its node, so its lease lapses
 unreleased); `node-freeze` (the writer's node paused past its
 lease, then resumed: nothing it does after the lease is kept, and it steps
-down); `split-brain` (the writer cut from the broker and the API server but
+down; its requests and its subscription, frozen_holder.py); `split-brain` (the writer cut from the broker and the API server but
 not the database, by packets dropped on its node, established connections
 included: it steps down before its lease ends, the standby takes over, and
 nothing it writes is kept); `node` (the writer's node stopped);
@@ -160,6 +160,9 @@ FIGURES = os.environ.get("E2E_FAILOVER_FIGURES", ".e2e-failover-figures.jsonl")
 # so the run and CI's claims-check judge a line by one rule.
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools"))
 import claims as claims_tool  # noqa: E402
+import broker_restart  # noqa: E402
+import frozen_holder  # noqa: E402
+import one_outcome  # noqa: E402
 import second_database  # noqa: E402
 import shard_accounts  # noqa: E402
 import chart_restricted  # noqa: E402
@@ -2365,15 +2368,20 @@ def kept_book_sql(table, key):
     return " ".join(said.split()).replace("{table}", table).replace("{key}", key)
 
 
+def kept_price_sql(key):
+    """The driver's prices of one database, each named by `key`. A row's
+    range: its `partition`, or its dataset's whole range where it names none
+    (kept before 3d)."""
+    return (f"select r.{key} || '|' || case when exists (select 1 from lake_partition p "
+            "where p.dataset = coalesce(nullif(r.partition, ''), r.dataset) and p.state = 'let-go') "
+            "then 'left' else 'home' end from lake_row r "
+            "where r.dataset in ('drive-data:drive', 'drive-data:unsplit')")
+
+
 KEPT_SQL = {
     "order": ("book", kept_book_sql("book_order", "order_id")),
     "placement": ("book", kept_book_sql("book_placement", "placement_id")),
-    # A row's range: its `partition`, or its dataset's whole range where
-    # it names none (kept before 3d).
-    "price": ("lake", "select r.row_key || '|' || case when exists (select 1 from lake_partition p "
-                      "where p.dataset = coalesce(nullif(r.partition, ''), r.dataset) and p.state = 'let-go') "
-                      "then 'left' else 'home' end from lake_row r "
-                      "where r.dataset in ('drive-data:drive', 'drive-data:unsplit')"),
+    "price": ("lake", kept_price_sql("row_key")),
 }
 KEPT_KINDS = {"book": ("order", "placement"), "lake": ("price",)}
 
@@ -2879,24 +2887,29 @@ def node_freeze(s):
     component = "bor"
     print(f"F: node-freeze: the {component} writer's node paused past its lease, then resumed", flush=True)
     wait_for(f"{component} settled", lambda: members_settled(component), seconds=300)
+    asked = frozen_holder.before(sys.modules[__name__], component)
     writer = writer_pod(component)
     node = node_of(writer)
     before = restarts(writer)
     epoch = epoch_now(component)
     began, began_ns = time.time(), time.time_ns()
+    asked.began_at = began
     run("docker", "pause", node)
+    asked.frozen_at = time.time()
     try:
         back = happens(lambda: answering(component, avoid=(writer,), above_epoch=epoch), HA[component] + 30, every=0.5)
         took = time.time() - began
         # Paused past the lease and the standby's look, then some.
         time.sleep(max(0.0, 14 - (time.time() - began)))
     finally:
+        asked.woken_at = time.time()
         run("docker", "unpause", node)
     if not back:
         s.check(False, "node-freeze: the standby never took over while the writer's node was paused")
         explain(s, "node-freeze", component)
         return
     claim(s, "node-freeze", component, took, HA[component], {"epoch_before": epoch})
+    claimed = took
     # The old writer wakes, finds the lease another's, and steps down.
     stepped = happens(lambda: restarts(writer) > before, 60)
     s.check(stepped, "node-freeze: the frozen writer stepped down on waking (its container restarted)")
@@ -2909,6 +2922,7 @@ def node_freeze(s):
     took, now = sum(n for _, n, _ in takeovers_since("book", began_ns)), epoch_now(component)
     s.check(took == 1 and now > epoch, f"node-freeze: one takeover, no flapping back ({took} recorded since the "
             f"freeze; epoch {epoch} before, {now} now)")
+    frozen_holder.after(s, sys.modules[__name__], asked, writer, took_over_at=began + claimed)
 
 
 def pod_ip(pod_name):
@@ -3254,6 +3268,7 @@ def broker_lost(s):
               for c in ("bor", "lake", "street", "instrument", "conductor", "broker", "dashboard")
               for p in pods(c) if p["metadata"]["name"] != victim]
     others = [ip for ip in others if ip]
+    asked = broker_restart.before(s, sys.modules[__name__])
     began = time.time()
     if len(servers) > 1:
         cut_rules(victim, others, "-I")
@@ -3271,6 +3286,7 @@ def broker_lost(s):
         return
     took_over = epoch_now("bor") != epoch
     claim(s, "broker", "bor", took, bound, {"servers": len(servers), "takeover": took_over})
+    subscribed_at = broker_restart.subscribed_again(s, sys.modules[__name__], asked, began)
     if took_over:
         # A writer whose server was cut off may step down before its client
         # finds another, and its standby, on a live server, take over: the
@@ -3279,6 +3295,7 @@ def broker_lost(s):
     healed = happens(lambda: len(pods("broker")) == len(servers)
                      and all(ready(p) for p in pods("broker")), 180)
     s.check(healed, "broker: the killed server back")
+    broker_restart.writes_ended(s, sys.modules[__name__], asked, max(began + took, subscribed_at))
     if PROFILE == "ha":
         made_again_since(s, began, "broker: a server cut off and killed")
 
@@ -8244,6 +8261,8 @@ def window_held(s, what, began_ms, ended_ms):
     if p99 is not None:
         claim(s, "rebalance", what, p99 / 1000, HOLD_SECONDS,
               {"move_s": round((ended_ms - began_ms) / 1000, 2), "writes": len(took)})
+    # From a call's time before it: a write then still in flight is the move's.
+    one_outcome.window(s, sys.modules[__name__], what, began_ms - one_outcome.CALL_S * 1000, until_ms)
 
 
 def refused_between(s, what, windows):
@@ -8895,7 +8914,9 @@ def moves(s, dash):
     # An account of group 0's database to group 1's.
     held = [a for a in accounts[1:] if psql(f"select partition from book_account where account_id = '{a}'") in zeros]
     if held and ones:
+        one_outcome.keyed_sent(s, sys.modules[__name__], held[0])
         a_move(s, dash, "book", "account", held[0], ones[0], (0, 1))
+        one_outcome.keyed_again(s, sys.modules[__name__], "rebalance")
     else:
         s.check(False, f"rebalance: an account in group 0's database to move ({held}, {ones})")
     moved_back = lake_in_one and a_move(s, dash, "lake", "range", UNSPLIT, 0, (1, 0))
@@ -10879,6 +10900,7 @@ def main():
             if PROFILE == "ha":
                 try:
                     second_database.lost_each(s, sys.modules[__name__])
+                    one_outcome.keyed_again(s, sys.modules[__name__], "second database")
                 except SystemExit as stopped:
                     s.check(False, f"second database: {stopped}")
         try:

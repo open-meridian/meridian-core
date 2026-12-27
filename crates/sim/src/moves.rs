@@ -26,6 +26,14 @@
 //! as different acts); no acknowledged act missing from the owner's
 //! database at the end; and the move ends completed or undone (exactly one
 //! open head) once its crashes are over.
+//!
+//! [`requests`] is the same move by the ownership record (M2 4.2), with
+//! keyed requests in flight across it.
+
+// Tests only, as the whole crate is: said here where the structure checks
+// read it.
+#[cfg(test)]
+mod requests;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;

@@ -7,7 +7,9 @@
 //! the subject's sender segment; the envelope and the reply subject must
 //! agree), 5.1 (an asker's map, listed and followed on the tail, corrected
 //! from a refusal's facts only upward by token), 5.3 (the member's check
-//! before any work, and the facts a refusal carries), 5.4 (one re-route; a
+//! before any work, and the facts a refusal carries; a routed token above
+//! the member's own reads the record's row once, as ruled 2026-12-26: a row
+//! naming the member is learnt, and served by), 5.4 (one re-route; a
 //! lower named token changes nothing and the map is read unless the
 //! answer's map position is below the asker's; "no responders" held at the
 //! asker and re-asked until the deadline; no answer is "not known"), 5.5
@@ -44,6 +46,11 @@
 //!   who published);
 //! - I2 `token-not-answered`: a member presents only a token the record
 //!   answered to it;
+//! - `held-past-bound` (rule 5's bound; DL 2026-12-11, P-7 (b)): no
+//!   held-copy answer one lease duration or more after the item's raise. A
+//!   member answers from memory only while its store confirmed its seat's
+//!   token inside that time, by a commit or a read of the seat's head; past
+//!   it, one head read confirms, or drops the seat's copies;
 //! - `held-after-drop`: no held-copy answer after any of rule 5's four drop
 //!   signals reached the member (a refused commit on its seat, the Lease
 //!   showing another holder, the feed showing the seat taken, a request
@@ -65,20 +72,19 @@
 //!   ends answered.
 //!
 //! Paths counted and asserted above 0 in the fast tier: row 6 (a routed
-//! token above the member's), "no responders", a woken member acting on a
+//! token above the member's) and the record's row it then learns, "no
+//! responders", a woken member acting on a
 //! stale view, the deposed writer's window commits, each of the four drop
 //! signals, the lower-token row of 5.4, map gaps and lagging map reads, the
-//! hostile asker's refusals, and the known gap's answers by its cut-off
-//! route (its woken route on one directed seed, which none of the 32
-//! takes). A deposed writer that none of rule 5's signals has reached
+//! hostile asker's refusals, the head read past the bound and the drop it
+//! gives, and a deposed writer's answers from memory inside the bound by its
+//! cut-off route. A deposed writer that none of rule 5's signals has reached
 //! answers latest reads from memory, stamped with its old token, to callers
-//! whose `read_after` is not ahead of it, until a write, the feed, the Lease
-//! or a routed token tells it. It gets there idle at its database and cut
-//! off from the record and the Lease, or woken from a freeze and answering
-//! what was delivered to it before its first Lease or feed read (M2 6.3 and
-//! M5 5.5 as amended by the decision of 2026-12-08, the design text to
-//! follow). Its answers after the raise are counted by route (cut off,
-//! woken, other: a cut-off just ended, before its next feed read), not red.
+//! whose `read_after` is not ahead of it, until a signal tells it or the
+//! bound ends (M2 6.3). Those answers are counted by route (cut off, woken,
+//! other: a cut-off just ended, before its next feed read), and red at the
+//! bound. The woken route is empty: a freeze drawn outlasts the bound, which
+//! counts through it (one directed seed, which none of the 32 takes).
 //!
 //! Planted variants, each red on its own check:
 //! - `UncheckedOwn` (M5 8's first: skips the member's check, presents only
@@ -87,6 +93,8 @@
 //! - `BorrowedToken` (the variant shipped before: presents the token its
 //!   view gives the item's owner): I2;
 //! - `NoRoutedCompare` (row 6 removed): R1;
+//! - `LearnsRouted` (takes the routed token as its own, the record's row
+//!   not read): I2;
 //! - `Forward` (`f2`'s `Today`: a member with no token passes the request
 //!   to the group its view names) and `SenderEpoch` (the same, with the
 //!   owner refusing a stale sender's epoch): R1 `passed-on`;
@@ -108,7 +116,9 @@
 //!   cut-off is implied by the view, and cannot fail in this model;
 //! - `StaleFold` (the new owner's copy is the one its compare-and-set saw,
 //!   with no read at the raise and no held-state check):
-//!   `fold-missing-commit`.
+//!   `fold-missing-commit`;
+//! - `PastBound` (a held copy answers from memory whatever the bound says):
+//!   `held-past-bound`, by the woken and the cut-off route.
 //!
 //! Left out, each with its home:
 //! - E1 to E5 in full, the lazy raise and more than one database: the
@@ -129,8 +139,10 @@
 //!   their askers only if the deadline has not passed (M5 5.5 A12 as
 //!   amended by the decision of 2026-12-08, the design text to follow). "No
 //!   responders" is re-asked at a fixed interval, not also on a map change.
-//! - The held copy's bound by the store's head (DL 2026-12-08, C): open for
-//!   v32; here the known gap stays open, and is counted.
+//! - A confirmation's reply delayed past a raise: a store access here is one
+//!   instant, so the window's start at the statement's send is the product's
+//!   own tests' (`meridian_changes::held`). One store database, so one bound
+//!   per seat.
 //!
 //! The parts: this file holds the world, the broker, the store and a
 //! member's handling of a request; `checks` every check; `hosts` the hosts,
@@ -180,13 +192,18 @@ pub enum Design {
     KeepsHeldCopy,
     /// Planted: the Lease showing another holder leaves them too.
     KeepsCopyOnLease,
+    /// Planted: a request routed above its token gives the member that
+    /// token, the record's row not read.
+    LearnsRouted,
     /// Planted: a request routed above its token leaves its held copy.
     KeepsCopyRoutedAbove,
     /// Planted: the new owner folds from its compare-and-set, not its raise.
     StaleFold,
+    /// Planted: a held copy answers from memory whatever the bound says.
+    PastBound,
 }
 
-const DESIGNS: [Design; 17] = [
+const DESIGNS: [Design; 18] = [
     Design::Record,
     Design::UncheckedOwn,
     Design::BorrowedToken,
@@ -204,6 +221,7 @@ const DESIGNS: [Design; 17] = [
     Design::KeepsCopyOnLease,
     Design::KeepsCopyRoutedAbove,
     Design::StaleFold,
+    Design::PastBound,
 ];
 
 const MEMBERS: [&str; 3] = ["a0", "b0", "a1"];
@@ -214,6 +232,9 @@ const DEADLINE: Duration = Duration::from_millis(1_500);
 const REASK: Duration = Duration::from_millis(50);
 const SETTLED: Duration = Duration::from_millis(250);
 const RUN: Duration = Duration::from_secs(4);
+/// The held copy's bound, one lease duration (M2 5 rule 5): the longest a
+/// drawn Lease takes to lapse.
+const BOUND: Duration = Duration::from_millis(250);
 
 /// A watermark: the token, then the head's sequence (M2 5 rule 1).
 type Mark = (Token, u64);
@@ -330,6 +351,9 @@ struct Member {
     position: u64,
     /// Held copies (M2 5 rule 5), per item.
     held: BTreeMap<usize, Mark>,
+    /// When the store last confirmed its seat's token: a commit admitted, or
+    /// the seat's head read. It counts through a freeze.
+    confirmed: Duration,
     frozen: (Duration, Duration),
     /// Cut off from the control database: its feed, and its Lease.
     cut: (Duration, Duration),
@@ -379,6 +403,10 @@ struct World {
     /// Per item, per token, the highest sequence admitted under it.
     admitted: Vec<BTreeMap<Token, u64>>,
     let_go: BTreeMap<usize, (Token, usize, Token)>,
+    /// Each item's raises: the token, and when it was admitted.
+    raises: BTreeMap<usize, Vec<(Token, Duration)>>,
+    /// Each seat's head in the store: the epoch last raised there.
+    seat_heads: [u64; 2],
     rows: Vec<Row>,
     accesses: BTreeMap<(Key, &'static str), Access>,
     members: BTreeMap<&'static str, Member>,
@@ -758,14 +786,41 @@ impl World {
     /// check folds what the head admitted (M2 3.3).
     fn fold(&mut self, name: &'static str, item: usize, mark: Mark) {
         let stale = self.design == Design::StaleFold;
-        let held = &mut self.member(name).held;
-        match held.get_mut(&item) {
+        let member = self.member(name);
+        member.confirmed = now();
+        match member.held.get_mut(&item) {
             Some(copy) if stale => *copy = (mark.0, copy.1 + 1),
             _ => {
-                held.insert(item, mark);
+                member.held.insert(item, mark);
             }
         }
         self.dropped.remove(&(name, item));
+    }
+
+    /// The held copy's bound (M2 5 rule 5), the last step before an answer
+    /// from memory: the store confirmed the seat's token less than [`BOUND`]
+    /// ago, or one read of the seat's head does now. A higher head drops the
+    /// seat's copies, and the read goes to the record.
+    fn confirms(&mut self, name: &'static str) -> bool {
+        let member = &self.members[name];
+        if self.design == Design::PastBound || now() - member.confirmed < BOUND {
+            return true;
+        }
+        let Some(group) = member.group else {
+            return false;
+        };
+        let (woken, epoch) = (member.unread, member.view.seats[group].epoch);
+        self.count("head read past the bound");
+        if self.seat_heads[group] == epoch {
+            self.member(name).confirmed = now();
+            return true;
+        }
+        if woken {
+            self.count("dropped on the seat's head, woken");
+        }
+        let items: Vec<usize> = self.members[name].held.keys().copied().collect();
+        self.drop_held(name, &items, "dropped on the seat's head");
+        false
     }
 
     /// The let-go's answer names the target: the member's view of the item.
@@ -776,6 +831,39 @@ impl World {
             group,
             epoch: target.epoch,
         };
+    }
+
+    /// What a refusal of `name`'s says of `item`, by its view.
+    fn facts(&self, name: &'static str, item: usize) -> Facts {
+        let member = &self.members[name];
+        let view = &member.view;
+        let mut token = view.token(item);
+        if self.design == Design::InflatedFacts {
+            token.epoch += 1;
+        }
+        Facts {
+            held: member.holds(name, item),
+            owner: view
+                .owner(item)
+                .map(|_| (view.assignments[item].group, token)),
+            position: member.position,
+        }
+    }
+
+    /// A routed token above the member's own: the record's row read once. A
+    /// row naming this member at that token or above is learnt; under any
+    /// other, or one not read (cut off), it does not own the item.
+    fn learn(&mut self, name: &'static str, ask: &Ask) -> Option<Token> {
+        if self.design == Design::LearnsRouted {
+            return Some(ask.routed);
+        }
+        self.refresh(name);
+        let token = self.members[name].holds(name, ask.item)?;
+        if token < ask.routed {
+            return None;
+        }
+        self.count("learnt from the record");
+        Some(token)
     }
 
     /// The member's handling of one request: an answer, or none if it
@@ -797,24 +885,11 @@ impl World {
                 ask.by
             }
         };
-        let member = &self.members[name];
-        let held = member.holds(name, item);
-        let view = &member.view;
+        let mut facts = self.facts(name, item);
+        let mut held = facts.held;
+        let view = &self.members[name].view;
         let (view_token, seat_epochs) =
             (view.token(item), [view.seats[0].epoch, view.seats[1].epoch]);
-        let mut facts = Facts {
-            held,
-            owner: view
-                .owner(item)
-                .map(|_| (view.assignments[item].group, view_token)),
-            position: member.position,
-        };
-        if design == Design::InflatedFacts {
-            facts.owner = facts.owner.map(|(g, t)| {
-                let epoch = t.epoch + 1;
-                (g, Token { epoch, ..t })
-            });
-        }
         let unnamed = Facts {
             owner: None,
             ..facts
@@ -830,23 +905,28 @@ impl World {
         }
         // The member's check (M5 5.3), before any work.
         if !matches!(design, Design::UncheckedOwn | Design::BorrowedToken) {
-            let Some(own) = held else {
-                if matches!(design, Design::Forward | Design::SenderEpoch) && !relayed {
-                    if let Some((group, _)) = facts.owner {
-                        let mine = usize::from(name == "a1");
-                        let mut on = ask;
-                        on.epoch = Some((mine, seat_epochs[mine]));
-                        self.publish(name, on, group);
-                        return None;
-                    }
-                }
-                return Some(Said::NotTheOwner(facts));
-            };
-            if ask.routed > own && design != Design::NoRoutedCompare {
+            let forwards = matches!(design, Design::Forward | Design::SenderEpoch);
+            if let (None, true, Some((group, _))) = (held, forwards && !relayed, facts.owner) {
+                let mine = usize::from(name == "a1");
+                let mut on = ask;
+                on.epoch = Some((mine, seat_epochs[mine]));
+                self.publish(name, on, group);
+                return None;
+            }
+            if ask.routed > held.unwrap_or(view_token) && design != Design::NoRoutedCompare {
                 self.count("a routed token above its own");
-                self.drop_held(name, &[item], "dropped on a routed token above");
-                self.refresh(name);
-                return Some(Said::NotTheOwner(unnamed));
+                let had = held.is_some();
+                if had {
+                    self.drop_held(name, &[item], "dropped on a routed token above");
+                }
+                held = self.learn(name, &ask);
+                if had && held.is_none() {
+                    return Some(Said::NotTheOwner(unnamed));
+                }
+                facts = self.facts(name, item);
+            }
+            if held.is_none() {
+                return Some(Said::NotTheOwner(facts));
             }
         }
         if ask.write {
@@ -890,6 +970,7 @@ impl World {
             if held == Some(ask.routed)
                 && copy.0 == ask.routed
                 && (!behind || design == Design::HeldAhead)
+                && self.confirms(name)
             {
                 self.count("held answers");
                 return Some(Said::Served(copy));
