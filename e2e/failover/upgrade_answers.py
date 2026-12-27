@@ -1,6 +1,6 @@
 """How long four components went unanswered in the ha upgrade: asked in turn
-from the roll's start to its end, one ask a second at most, and said as notes,
-never a check. An ask that fails or raises is kept as one not answered."""
+from the roll's start to its end, one ask a second at most, and kept with the
+run's figures, never a check and never printed. An ask that fails or raises is kept as one not answered."""
 
 import collections
 import itertools

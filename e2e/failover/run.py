@@ -8059,14 +8059,15 @@ ANSWERS = upgrade_answers.Asking({
 
 
 def answers_said(s, roll):
-    """The asking ended, and each component's first answer said, as notes."""
+    """The asking ended, and each component's first answer kept with the run's figures."""
     kept = ANSWERS.stop()
     try:
         ours = {name for component in ("instrument", "dashboard", "launcher", "analytics-coordinator")
                 for name in of_this_release(component)[0]}
         for line in upgrade_answers.told(kept, roll, rolls.brokers_rolled_at(roll, IMAGE, back=False),
                                          standing_lines(), standing_holder, ours):
-            s.note(f"after: {line}")
+            figure(f"the upgrade: {line}")
+        s.note("after: how long four components went unanswered is with the run's figures")
     except (Exception, SystemExit) as error:  # noqa: BLE001  (a time not read never ends the run)
         s.note(f"after: how long each component went unanswered could not be read: {error!r}")
 
