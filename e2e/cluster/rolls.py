@@ -111,6 +111,9 @@ RUNTIME = "meridian-runtime"
 # a place in REASONS where it says why a standby could not take the seat.
 STANDBY = "a standby: "
 READY, REFUSED, SETTLING, COUNT, STANDING = "ready", "refused", "settling", "count", "standing"
+# Refused at its login it has no connection: the number it says is of the one
+# it lost. The refusal ends when a server that knows the login takes it.
+AT_THE_LOGIN = "not ready, the broker refuses its login"
 WORDS = {
     "ready, it could take the lease": READY,
     # The record not read: it stays ready and leaves a free Lease until a
@@ -125,6 +128,7 @@ WORDS = {
     "not ready, the broker refused its ask on this connection": REFUSED,
     # A refused tail moves the connection as a refused ask does.
     "not ready, the broker refused its change log's tail on this connection": REFUSED,
+    AT_THE_LOGIN: REFUSED,
     "not ready, nothing asked yet on this connection": SETTLING,
     "not ready, it has no connection to the broker now": SETTLING,
     # A tail not settled yet, and the instant between the ask's answer and
@@ -764,13 +768,14 @@ def longest_refused(roll, leased, ours):
     its first word of a refusal on a connection to its first word on the
     next -- and how many such spells ended in the lines the watch kept.
     None where none did. A spell that ended on its own connection, or that
-    no later word ends, is not one."""
+    no later word ends, is not one, nor is a login refused (AT_THE_LOGIN)."""
     spells = []
     for who, lines in sorted(roll["standby"].items()):
         pod, since = roll["pods"].get(who, {}), None
         if pod.get("component") not in leased or ours not in pod.get("images", []):
             continue
-        for at, kind, _, on in of_readiness(words(lines)):
+        for at, kind, text, on in of_readiness(words(lines)):
+            kind = SETTLING if text == AT_THE_LOGIN else kind
             if since and on != since[1]:
                 spells.append((at - since[0], who, since[0]))
             if since is None and kind == REFUSED:
