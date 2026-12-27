@@ -475,7 +475,9 @@ fn is_brought(host: &str, name: &str) -> bool {
 /// Whether the server reached allows what this release gives it: `Ok` where
 /// the URL is not the brought database's or its settings are this release's
 /// (`allows`: its `max_connections` and its `max_locks_per_transaction`),
-/// and why it is waited for where they are not.
+/// and why it is waited for where they are not. A lock setting past this
+/// release's is enough: a larger table holds all a migration locks, and a
+/// primary keeps it while a standby is still to restart on the lower one.
 fn as_released(
     hosts: &[String],
     brought: Option<&Brought>,
@@ -497,7 +499,7 @@ fn as_released(
     };
     match allows {
         Some((connections, max_locks))
-            if connections == given.0 && given.1.is_none_or(|given| max_locks == given) =>
+            if connections == given.0 && given.1.is_none_or(|given| max_locks >= given) =>
         {
             Ok(())
         }
@@ -2337,17 +2339,24 @@ mod tests {
     /// An upgrade that raises only the brought database's lock setting
     /// restarts it too: a migration on the server it replaces was refused
     /// for want of room in its lock table, and the upgrade failed for good.
+    /// One that lowers it is not waited for: a larger table has the room, and
+    /// under ha the primary keeps it while a standby is still to restart.
     #[test]
     fn a_migration_waits_for_the_brought_databases_lock_setting_too() {
         let name = "fo-meridian-runtime-database";
         let brought = super::Brought::said(&format!("{name}=82"), Some("1024")).unwrap();
         let at = |host: &str, allows| super::as_released(&[host.into()], Some(&brought), allows);
         assert_eq!(at(name, Some((82, 1024))), Ok(()));
+        assert_eq!(at(name, Some((82, 2048))), Ok(()));
         for (allows, said) in [
             ((82, 512), "82 connections at max_locks_per_transaction 512"),
             (
                 (213, 1024),
                 "213 connections at max_locks_per_transaction 1024",
+            ),
+            (
+                (213, 2048),
+                "213 connections at max_locks_per_transaction 2048",
             ),
         ] {
             let waits = at(name, Some(allows)).unwrap_err();
