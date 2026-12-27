@@ -167,6 +167,7 @@ impl meridian_bus::Backend for Broker {
             subscriptions: self.refused_of(topic),
             publishes: self.publishes.load(Ordering::SeqCst),
             lost: self.lost.load(Ordering::SeqCst),
+            login: false,
         }
     }
     fn reconnect(&self) -> meridian_bus::Settled<'_> {

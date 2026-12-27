@@ -9,6 +9,8 @@
 
 use async_nats::{ClientError, ConnectErrorKind, ConnectOptions, Event};
 
+use meridian_bus::LoginAnswer;
+
 use super::*;
 
 /// Nothing listens there: a server that is stopped.
@@ -103,4 +105,74 @@ async fn a_refused_login_ends_the_clients_round_at_that_server() {
     );
     let (_, made) = heard(login, &[&knows, &refuses], true, within).await;
     assert!(made, "the server that knows it, tried first, takes it");
+}
+
+/// A relay to the server its sender names last, the connections it carries
+/// closed as that changes: a broker started again on another configuration,
+/// as a client sees it.
+async fn relay(first: String) -> (String, tokio::sync::watch::Sender<String>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap().to_string();
+    let (to, going) = tokio::sync::watch::channel(first);
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let mut going = going.clone();
+            tokio::spawn(async move {
+                let server = going.borrow_and_update().clone();
+                if let Ok(mut server) = tokio::net::TcpStream::connect(server).await {
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut client, &mut server) => {}
+                        _ = going.changed() => {}
+                    }
+                }
+            });
+        }
+    });
+    (at, to)
+}
+
+/// A connected member whose broker comes back without its user: the bus
+/// says the login refused while it has no connection, and each server asked
+/// on purpose says so too. Its broker gone, no server answers. Its user
+/// known again, the connection is made and nothing is left of the refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_login_refused_after_a_loss_is_counted_until_the_connection_is_made() {
+    let (refuses, _) = cluster();
+    let refuses = refuses.trim_start_matches("nats://").to_string();
+    let url = std::env::var("MERIDIAN_TEST_BROKER_URL_BOR")
+        .expect("MERIDIAN_TEST_BROKER_URL_BOR is not set: run this with `make test-broker`");
+    let (login, knows) = url.rsplit_once('@').expect("the URL names its user");
+    let (at, to) = relay(knows.to_string()).await;
+    let bus = bus_at("login-refused", &format!("{login}@{at}")).await;
+    let topic = "platform.book.internal.read-changes";
+    let until = |login: bool, lost: bool| {
+        let bus = &bus;
+        async move {
+            for _ in 0..200 {
+                let now = bus.refused(topic);
+                if (now.login, now.lost) == (login, lost) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!("not (login {login}, lost {lost}): {:?}", bus.refused(topic));
+        }
+    };
+    until(false, false).await;
+    assert_eq!(bus.login_refused(topic).await, LoginAnswer::NotRefused);
+    let first = bus.refused(topic).connection;
+
+    to.send_replace(STOPPED.trim_start_matches("nats://").to_string());
+    until(false, true).await;
+    assert_eq!(bus.login_refused(topic).await, LoginAnswer::NoAnswer);
+    assert!(!bus.refused(topic).login, "a broker gone is no refusal");
+
+    to.send_replace(refuses);
+    until(true, true).await;
+    assert_eq!(bus.login_refused(topic).await, LoginAnswer::Refused);
+    assert_eq!(bus.refused(topic).connection, first, "none made since");
+
+    to.send_replace(knows.to_string());
+    until(false, false).await;
+    assert!(bus.refused(topic).connection > first);
 }
