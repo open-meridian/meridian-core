@@ -399,11 +399,7 @@ const STANDING: &str = "platform.analytics.internal.standing.*";
 const ANALYTICS: &str = "analytics";
 
 fn answered_to_its_own(sender: &str, reply: &str) -> bool {
-    if crate::inbox::owner(reply) == Some(sender) {
-        return true;
-    }
-    // INTERIM(v33): 32.0's four stores ask on the inboxes of the login they share, `_INBOX.runtime.`, so a reply subject under that prefix is accepted for any of their four sender segments, and the check does not tell them apart, until v33 drops that login
-    RUNTIME_COMPONENTS.contains(&sender) && crate::inbox::owner(reply) == Some("runtime")
+    crate::inbox::owner(reply) == Some(sender)
 }
 
 /// Whether `topic` is the row a lake member hands a write on by, to its
@@ -895,30 +891,19 @@ mod tests {
         .is_ok());
     }
 
-    /// Step 3 under the login 32.0's stores share: the four ask on its
-    /// inboxes, and no other sender may.
+    /// Step 3 beside the login 32.0's stores share: one of the four asks on
+    /// its own inboxes, and a reply under that login's is another's.
     #[test]
-    fn the_runtimes_components_are_answered_on_its_inboxes() {
+    fn a_store_is_not_answered_on_the_shared_logins_inboxes() {
         for component in RUNTIME_COMPONENTS {
-            assert!(check(
-                &sent(component, "any"),
-                TAKE,
-                "any",
-                "_INBOX.runtime.a.1",
-                true
-            )
-            .is_ok());
+            let asked = |reply: &str| check(&sent(component, "any"), TAKE, "any", reply, true);
+            assert!(asked(&format!("_INBOX.{component}.a.1")).is_ok());
+            assert_eq!(
+                asked("_INBOX.runtime.a.1"),
+                Err(Dropped::Reply),
+                "{component}"
+            );
         }
-        assert_eq!(
-            check(
-                &sent("instrument", "any"),
-                TAKE,
-                "any",
-                "_INBOX.runtime.a.1",
-                true
-            ),
-            Err(Dropped::Reply)
-        );
     }
 
     /// The hand-on's pass keeps its first asker's reply subject, on the
@@ -984,15 +969,15 @@ mod tests {
         assert_eq!(dropped_from("member-1", Dropped::Reply), before);
     }
 
-    /// A store's shard raise takes the sender (4.3): the lake's, on the
-    /// runtime's inbox, is verified as the lake; an inbox not its own, or
+    /// A store's shard raise takes the sender (4.3): the lake's, on its
+    /// own inbox, is verified as the lake; an inbox not its own, or
     /// the five-token form, is dropped.
     #[test]
     fn a_shard_raise_is_checked_as_its_sender_on_its_six_tokens() {
         let topic = "platform.book.internal.raise-shard";
         let asked = format!("{topic}.lake.g1");
         assert_eq!(
-            check(&asked, topic, "g1", "_INBOX.runtime.x", true),
+            check(&asked, topic, "g1", "_INBOX.lake.x", true),
             Ok(Verified::Sender(Sender {
                 name: "lake".into(),
                 class: Class::Component,
@@ -1003,7 +988,7 @@ mod tests {
             Err(Dropped::Reply)
         );
         assert_eq!(
-            check(&format!("{topic}.1"), topic, "g1", "_INBOX.runtime.x", true),
+            check(&format!("{topic}.1"), topic, "g1", "_INBOX.lake.x", true),
             Err(Dropped::Unparsed)
         );
     }
