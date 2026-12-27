@@ -1639,16 +1639,7 @@ impl Store for Spread {
     }
 
     fn heads(&self) -> Result<BTreeMap<String, u64>> {
-        // A range moved between databases has a head in each, its source's
-        // stopped at the switch: the furthest is its own (step 3d).
-        let mut out: BTreeMap<String, u64> = BTreeMap::new();
-        for store in &self.stores {
-            for (partition, head) in store.heads()? {
-                let at = out.entry(partition).or_insert(head);
-                *at = (*at).max(head);
-            }
-        }
-        Ok(out)
+        self.heads_over()
     }
 
     fn heads_of(&self, datasets: &[String]) -> Result<BTreeMap<String, u64>> {
