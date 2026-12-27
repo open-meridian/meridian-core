@@ -47,6 +47,23 @@ threads-required = 'num-test-threads'
 success-output = 'immediate'
 junit = { store-success-output = true }
 
+# Four of the lake's lock-budget tests (crates/lake/tests/postgres/lock_room.rs
+# and lock_room/timers.rs) go past their member's share of a budget of 200 to
+# 1,152 locks, and are let go or refused by what every other session of the
+# server holds, in whichever database: another test's locks were counted as
+# theirs (2026-12-27: 1,120 held by a neighbour, against 200). Each runs alone,
+# as the speed checks do; their figures are untouched.
+[[profile.default.overrides]]
+filter = '''
+package(meridian-lake) & binary(postgres) & (
+  test(=lock_room::a_session_is_closed_after_a_transaction_past_the_share_and_kept_after_another)
+  | test(=lock_room::timers::retention_its_server_has_no_room_for_goes_at_the_end_of_its_wait)
+  | test(=lock_room::timers::a_scrub_whose_server_has_no_room_for_it)
+  | test(=lock_room::timers::a_round_of_retention_refused_is_said_each_time_and_the_next_asks_again)
+)
+'''
+threads-required = 'num-test-threads'
+
 # The config store's capacity guard (crates/config/tests/postgres.rs,
 # the_store_keeps_two_thousand_versions_and_launches), a throughput floor as
 # the lake's is, runs alone the same way, in both places the suites run
