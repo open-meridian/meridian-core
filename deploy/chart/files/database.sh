@@ -93,11 +93,29 @@ trap 'kill -TERM "$pid" 2>/dev/null; wait "$pid"; exit $?' TERM INT
         # migrations gave up waiting for 303 again, so no P1 head and no
         # database 1). And a member that waits says why, once for each
         # reason, where it said nothing.
+        #
+        # And of what the server runs on (PR CI 52164723681, reconfigure,
+        # ha -> tolerant: member 0, a new pod, ran on ha's 303 and 512 to
+        # the end and was never restarted). Patroni takes a change of the
+        # dynamic settings while its server is not yet "running" by keeping
+        # the new values for the next start alone: it writes no
+        # postgresql.conf, reloads nothing and holds no restart pending
+        # (4.0.6, postgresql/config.py reload_config), and is given the same
+        # settings no second time. So neither says pending, for good, of a
+        # server started on the old ones a moment before. A server running
+        # on another value than the chart gives of a setting read only at
+        # start is pending here too, whatever either says.
         decide='
 import json, sys
 me = sys.argv[1]
 members = json.load(sys.stdin).get("members", [])
 here = len(sys.argv) > 2 and sys.argv[2] not in ("", "0")
+# What this server runs on ("name=value ...", nothing where it does not
+# answer) against the dynamic settings the chart gives, of the same names.
+if len(sys.argv) > 4:
+    given = json.loads(sys.argv[4]).get("postgresql", {}).get("parameters", {})
+    runs = dict(pair.split("=", 1) for pair in sys.argv[3].split() if "=" in pair)
+    here = here or any(name in given and str(given[name]) != value for name, value in runs.items())
 mine = next((m for m in members if m.get("name") == me), None)
 if not mine or not (mine.get("pending_restart") or here):
     print("none"); sys.exit()
@@ -130,8 +148,9 @@ elif any(m.get("pending_restart") and m.get("role") not in ("leader", "standby_l
 else:
     print(restart)
 '
-        # Where only Postgres says so, once for as long as this member
-        # runs: a setting it can never take (one lowered below its
+        # Where Patroni does not say so itself -- only Postgres does, or
+        # the server runs on another value -- once for as long as this
+        # member runs: a setting it can never take (one lowered below its
         # primary's) stays pending whatever is restarted, and is never
         # restarted for, or handed over for, again and again.
         waited=""
@@ -141,7 +160,12 @@ else:
           # pending a restart, none where it does not answer.
           here=$(psql -X -At -h /var/run/postgresql -U postgres -d postgres \
             -c 'select count(*) from pg_settings where pending_restart' 2>/dev/null || echo 0)
-          said=$(api cluster 2>/dev/null | python3 -c "$decide" "${PATRONI_NAME}" "${here:-0}" 2>/dev/null) || continue
+          # And the two settings read only at start that the chart gives,
+          # as this server runs on them.
+          runs=$(psql -X -At -h /var/run/postgresql -U postgres -d postgres \
+            -c "select name || '=' || setting from pg_settings where name in ('max_connections', 'max_locks_per_transaction')" \
+            2>/dev/null | tr '\n' ' ' || true)
+          said=$(api cluster 2>/dev/null | python3 -c "$decide" "${PATRONI_NAME}" "${here:-0}" "${runs}" "${PATRONI_DYNAMIC}" 2>/dev/null) || continue
           case "$said" in
           *-whatever)
             if [ -n "$whatever" ]; then continue; fi

@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import fnmatch
 import io
+import json
 import pathlib
 import subprocess
 import sys
@@ -332,6 +333,33 @@ def self_test() -> int:
     expect("a start said no key", private("chart_starts: ran to its mark") == (0, []))
     expect("the keys are listed at the mark, under each emptyDir", "for d in '/run/t'" in keys_said(["/run/t"])
            and keys_said([]) == "")
+
+    # database.sh's `decide`: what a member does for a setting read only at
+    # start, from Patroni's view of the cluster, what its own server says is
+    # pending, and what that server runs on against the chart's.
+    text = (pathlib.Path(__file__).resolve().parent.parent / "deploy/chart/files/database.sh").read_text()
+    decide = text.split("decide='\n", 1)[1].split("\n'\n", 1)[0]
+    chart = json.dumps({"postgresql": {"parameters": {"max_connections": 107, "max_locks_per_transaction": 256}}})
+    leader = {"name": "d-0", "role": "leader", "state": "running"}
+    standby = {"name": "d-1", "role": "sync_standby", "state": "streaming"}
+
+    def decided(members: list, pending: str, runs: str) -> str:
+        return subprocess.run([sys.executable, "-c", decide, "d-0", pending, runs, chart], text=True,
+                              input=json.dumps({"members": members}), capture_output=True).stdout.strip()
+    old = "max_connections=303 max_locks_per_transaction=512 "
+    expect("a lone leader running on another start-only setting than the chart's restarts, neither Patroni nor "
+           "Postgres saying a restart is pending", decided([leader], "0", old) == "restart-whatever")
+    expect("one of the two is enough", decided([leader], "0", "max_connections=107 max_locks_per_transaction=512 ")
+           == "restart-whatever")
+    expect("a leader with a standby running hands over for it", decided([leader, standby], "0", old)
+           == "switchover-whatever")
+    expect("a server running on the chart's is left alone",
+           decided([leader], "0", "max_connections=107 max_locks_per_transaction=256 ") == "none")
+    expect("so is one that does not answer", decided([leader], "0", "") == "none")
+    expect("what Patroni says is pending is asked of it as before",
+           decided([dict(leader, pending_restart=True)], "0", old) == "restart")
+    expect("the loop gives `decide` what the server runs on and the chart's settings",
+           '"${here:-0}" "${runs}" "${PATRONI_DYNAMIC}"' in text)
 
     for name in wrong:
         print(f"chart_starts self-test FAILED: {name}", file=sys.stderr)
