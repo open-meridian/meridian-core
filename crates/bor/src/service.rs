@@ -46,6 +46,7 @@ use meridian_pb::bounds;
 use prost::Message;
 
 use crate::decide::{self, Context, Made, RecordSays};
+use crate::raw_records::own_raw_record;
 use crate::store::{
     mark_of, page_limit, Acted, AttributesRead, BreaksRead, Decided, FiguresRead, PositionsRead,
     Scope, Store, StoreError,
@@ -784,6 +785,8 @@ fn serve_lifecycle(bus: &Arc<Bus>, store: &Arc<dyn Store>, clock: &Arc<dyn Clock
         bus.serve(RECORD_LIFECYCLE_EVENT, move |envelope| {
             let request: RecordLifecycleEventRequest =
                 decode(&envelope, "meridian.v1.RecordLifecycleEventRequest")?;
+            let raw = request.event.as_ref().and_then(|e| e.raw_record.as_ref());
+            own_raw_record(&envelope, "event.raw_record", raw)?;
             let event = request.event.clone().unwrap_or_default();
             crate::cash::ensure_blocking(
                 &bus2,

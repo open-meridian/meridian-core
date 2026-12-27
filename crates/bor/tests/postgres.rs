@@ -1101,7 +1101,7 @@ async fn an_order_reaches_its_fill_through_postgres_and_a_rebuild_reproduces_its
                 venue_execution_id: unique("astray"),
                 venue_account_code: "UNMAPPED-1".into(),
                 raw_record: Some(meridian_pb::v1::RawRecordRef {
-                    instance_id: "fix-1".into(),
+                    instance_id: "operations-test-1".into(),
                     key: "orders/astray".into(),
                 }),
                 kind: ExecutionKind::VenueReported as i32,

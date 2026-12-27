@@ -4500,6 +4500,69 @@ fn a_plugins_read_with_no_scope_stamped_reads_no_account() {
     assert_eq!(orders("dashboard-1", unplaced), (Scope::Everything, None));
 }
 
+/// A fill on a venue account code nobody mapped, its raw record `named`'s;
+/// None: its instance left unsaid.
+fn unmapped(venue_id: &str, named: Option<&str>) -> ReportExecutionRequest {
+    let mut fill = fill("PLC-01JAF0R5N8M0000000000ZZZZ", "1", venue_id);
+    fill.account_id = String::new();
+    fill.raw_record.as_mut().unwrap().instance_id = named.unwrap_or_default().into();
+    fill
+}
+
+/// `request` as the plugin `name` sends it, to the same book.
+async fn report_as(
+    w: &Wired,
+    name: &str,
+    request: &ReportExecutionRequest,
+) -> Result<FactReply, String> {
+    let clock = Arc::new(meridian_clock::ManualClock::at(NOW));
+    let bus = Arc::new(Bus::single(name, Arc::new(MemoryBackend::new()), clock));
+    serve(bus.clone(), w.store.clone(), bus.clock());
+    let kind = "meridian.v1.ReportExecutionRequest";
+    send_from(&bus, REPORT_EXECUTION, kind, request, &venue())
+        .await
+        .map(|reply| FactReply::decode(&reply[..]).unwrap())
+}
+
+/// M5 3.4 step 6: a report's raw record is its sender's own. One naming
+/// another's is refused before anything is looked up or kept, so the book of
+/// no account never answers it as the other's; one left unsaid is kept as it
+/// was sent, and is nobody's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_naming_anothers_raw_record_is_refused_and_not_kept() {
+    let w = wired();
+    let unplaced = || {
+        let book = w.store.book(crate::store::NO_ACCOUNT).unwrap();
+        let mut named: Vec<String> = book
+            .ledger
+            .unplaced
+            .values()
+            .map(|fact| fact.raw_record.as_ref().unwrap().instance_id.clone())
+            .collect();
+        named.sort();
+        named
+    };
+    let words = report_as(&w, "fix-1", &unmapped("U:1", Some("fix-2")))
+        .await
+        .expect_err("another's");
+    assert_eq!(
+        meridian_bus::read_refusal(&words).map(|(reason, _)| reason),
+        Some(meridian_pb::v1::RefusalReason::SenderMismatch as i32),
+        "{words}"
+    );
+    assert_eq!(
+        meridian_bus::refusal_fields(&words),
+        ["raw_record.instance_id"]
+    );
+    assert_eq!(unplaced(), Vec::<String>::new());
+    for named in [Some("fix-1"), None] {
+        let sent = unmapped(&format!("U:2:{named:?}"), named);
+        let kept = report_as(&w, "fix-1", &sent).await.unwrap();
+        assert!(kept.unplaced.is_some(), "{named:?}");
+    }
+    assert_eq!(unplaced(), ["", "fix-1"]);
+}
+
 /// M5 3.5: a plugin's unscoped read of the book of no account is answered
 /// with the facts it sent itself and no other plugin's, on every page, the
 /// cursor going on past those with none; and what its sidecar counts there
@@ -4510,15 +4573,10 @@ async fn a_plugins_unscoped_read_of_no_account_holds_its_own_facts_alone() {
     let w = wired();
     let mut own = Vec::new();
     for (n, sent_by) in ["fix-2", "fix-1", "fix-2", "fix-1"].iter().enumerate() {
-        let mut unmapped = fill("PLC-01JAF0R5N8M0000000000ZZZZ", "1", &format!("U:{n}"));
-        unmapped.account_id = String::new();
-        unmapped
-            .raw_record
-            .get_or_insert_with(Default::default)
-            .instance_id = sent_by.to_string();
-        let kept = execute(&w, &unmapped).await.unwrap().unplaced.unwrap();
+        let sent = unmapped(&format!("U:{n}"), Some(sent_by));
+        let kept = report_as(&w, sent_by, &sent).await.unwrap();
         if *sent_by == "fix-1" {
-            own.push(kept.unplaced_id);
+            own.push(kept.unplaced.unwrap().unplaced_id);
         }
     }
     own.sort();

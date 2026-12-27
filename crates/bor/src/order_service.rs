@@ -42,6 +42,7 @@ use prost::Message;
 use crate::decide::{Context, Made};
 use crate::order_decide as orders;
 use crate::prior_reads::factors_to_accept;
+use crate::raw_records::own_raw_record;
 use crate::service::{command_store, context_of, decode, references, scope_of, Clock, Deciding};
 use crate::store::{
     mark_of, page_limit, watermark_of, Decided, HistoryRead, InstructionsRead, LocatesRead,
@@ -892,6 +893,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
         bus.serve(REPORT_PLACEMENT, move |envelope| {
             let request: ReportPlacementRequest =
                 decode(&envelope, "meridian.v1.ReportPlacementRequest")?;
+            own_raw_record(&envelope, "raw_record", request.raw_record.as_ref())?;
             let ctx = context_of(&envelope, clock.as_ref());
             let fact = unplaced_fact::Fact::Placement(request.clone());
             let account = match store
@@ -935,6 +937,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
             let request: ReportExecutionRequest =
                 decode(&envelope, "meridian.v1.ReportExecutionRequest")?;
             meridian_bus::sender::emptied(envelope.meta.as_ref(), &request)?;
+            own_raw_record(&envelope, "raw_record", request.raw_record.as_ref())?;
             crate::cash::ensure_blocking(
                 &bus2,
                 &store,
@@ -1056,6 +1059,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
         bus.serve(REPORT_CHARGE, move |envelope| {
             let request: ReportChargeRequest =
                 decode(&envelope, "meridian.v1.ReportChargeRequest")?;
+            own_raw_record(&envelope, "raw_record", request.raw_record.as_ref())?;
             crate::cash::ensure_blocking(
                 &bus2,
                 &store,
@@ -1118,6 +1122,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
         bus.serve(REPORT_VALUE_DATE_ROLL, move |envelope| {
             let request: ReportValueDateRollRequest =
                 decode(&envelope, "meridian.v1.ReportValueDateRollRequest")?;
+            own_raw_record(&envelope, "raw_record", request.raw_record.as_ref())?;
             let mut ctx = context_of(&envelope, clock.as_ref());
             // The pair's records, so a pair that is not two cash
             // instruments is refused (approved 2026-10-13).
@@ -1165,6 +1170,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
         bus.serve(REPORT_PLACEMENT_QUOTE, move |envelope| {
             let request: ReportPlacementQuoteRequest =
                 decode(&envelope, "meridian.v1.ReportPlacementQuoteRequest")?;
+            own_raw_record(&envelope, "raw_record", request.raw_record.as_ref())?;
             crate::cash::ensure_blocking(
                 &bus2,
                 &store,
@@ -1290,6 +1296,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
         bus.serve(RECORD_LOCATE, move |envelope| {
             let request: RecordLocateRequest =
                 decode(&envelope, "meridian.v1.RecordLocateRequest")?;
+            own_raw_record(&envelope, "raw_record", request.raw_record.as_ref())?;
             let ctx = context_of(&envelope, clock.as_ref());
             let account = if !request.locate_record_id.is_empty() {
                 store
