@@ -156,8 +156,9 @@ impl PostgresStore {
     /// `account_id` placed in `partition` in the record first (M2 4.5):
     /// the partition the record holds it in, the first placement's where it
     /// was placed already. `partition` itself where no record is wired. A
-    /// record that does not answer refuses the placement, naming the
-    /// control database (T12); nothing is placed in the book then.
+    /// record that does not answer refuses the placement to be asked again
+    /// (M2 6.1), naming the control database (T12); nothing is placed in the
+    /// book then.
     ///
     /// Asked only where the book holds no row of it. Placed in the record
     /// already, its newest change decides (DL 2026-12-20, rows part 5 item
@@ -171,7 +172,9 @@ impl PostgresStore {
             return Ok(partition.to_string());
         };
         let placed_not = |words: String| {
-            StoreError::Unavailable(format!("account {account_id} cannot be placed: {words}"))
+            StoreError::RecordUnread(format!(
+                "account {account_id} cannot be placed: {words}: ask again"
+            ))
         };
         let account = account_id.to_string();
         let (held, client) = placing

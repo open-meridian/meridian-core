@@ -378,7 +378,7 @@ fn a_silent_control_database_stops_a_first_placement_naming_it() {
     let partition = group_zeros();
     let account = account_for(&partition);
     match Store::place_first(book.spread.as_ref(), &account, &account) {
-        Err(meridian_bor::store::StoreError::Unavailable(words)) => assert!(
+        Err(meridian_bor::store::StoreError::RecordUnread(words)) => assert!(
             words.contains(&format!("account {account} cannot be placed"))
                 && words.contains(CONTROL_SILENT),
             "{words}"

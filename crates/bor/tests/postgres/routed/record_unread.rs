@@ -93,3 +93,55 @@ fn a_read_delivered_before_the_record_says_what_is_in_reach_is_told_to_be_asked_
         told_again("the accounts in reach", reached);
     });
 }
+
+/// An account's first act delivered, the record silent as it is asked where
+/// it holds the account, and, by another account, as it is told to place it
+/// first: refused UNAVAILABLE with a retry-after, the control database named,
+/// and no database of the book has a row. Before, in words alone.
+#[test]
+fn a_first_placement_delivered_with_the_record_silent_is_told_to_be_asked_again() {
+    let silence = Arc::new(Silence::before(&url()));
+    let h = databases_placing(2, None, &[]);
+    let through = silence.through(&h.record);
+    let member = record::asking(&h, move || {
+        postgres::Client::connect(&through, postgres::NoTls).map_err(|e| e.to_string())
+    });
+    let mine = partition_of(0, 0);
+    let mut accounts = (0..)
+        .map(|n| format!("ACC-FIRST-UNREAD-{n}"))
+        .filter(|account| meridian_bor::store::placement_of(account, 8) == mine);
+    let refused = |account: &str| {
+        let refused = asked::within_any(|| {
+            let placed = Store::place_first(member.as_ref(), account, account);
+            placed.expect_err("the record is silent").on_the_bus()
+        });
+        assert!(refused.contains("control database"), "{refused}");
+        assert!(refused.contains(account), "{refused}");
+        for url in &h.urls {
+            let mut client = postgres::Client::connect(url, postgres::NoTls).unwrap();
+            let row = "SELECT 1 FROM book_account WHERE account_id = $1";
+            assert!(client.query_opt(row, &[&account]).unwrap().is_none());
+        }
+        refused
+    };
+    let told = accounts.next().unwrap();
+    let falls = Arc::clone(&silence);
+    meridian_changes::moves::points::arm(
+        "book.place.asked",
+        &told,
+        Arc::new(move |_| {
+            falls.falls();
+            Ok(())
+        }),
+    );
+    let as_told = refused(&told);
+    let as_asked = refused(&accounts.next().unwrap());
+    assert_ne!(as_told, as_asked);
+    let words = |refused: &String| meridian_bus::read_refusal_status(refused).is_none();
+    assert!(
+        ![&as_told, &as_asked].into_iter().any(words),
+        "{as_told}; {as_asked}"
+    );
+    hold_ended(&as_told);
+    hold_ended(&as_asked);
+}
