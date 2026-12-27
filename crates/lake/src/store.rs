@@ -133,6 +133,7 @@ impl StoreError {
     /// What refuses a write whose earlier transaction `failed` with its
     /// outcome not known: one refused before it is looked up is not known to
     /// be nowhere. Any other refusal is what it is.
+    // INTERIM(v33): A part of a write refused as another writer group's after a transaction of it whose outcome is not known is said plainly, not as one that may be recorded; sent again it is found unchanged. Ended when the unknown outcome is carried beside the refusal.
     pub(crate) fn after_unknown(self, failed: &str) -> StoreError {
         match self {
             StoreError::Held(_) | StoreError::PastLockBudget(_) => StoreError::MayBeRecorded {
@@ -140,6 +141,20 @@ impl StoreError {
                 refused: Box::new(self),
             },
             other => other,
+        }
+    }
+
+    /// What a transaction of the write failed as where it may have
+    /// committed: none for one refused before it was sent.
+    pub(crate) fn unknown(&self) -> Option<String> {
+        match self {
+            StoreError::MayBeRecorded { failed, .. } => Some(failed.clone()),
+            StoreError::Unavailable(words)
+                if !meridian_changes::is_not_served(words) && !words.contains(RANGE_UNREAD) =>
+            {
+                Some(words.clone())
+            }
+            _ => None,
         }
     }
 

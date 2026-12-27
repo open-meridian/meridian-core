@@ -100,12 +100,23 @@ const ROUTED_AGAIN: usize = 3;
 /// answer: over what the others recorded, and over a refusal the stream's
 /// place moves past where this one holds it
 /// ([`crate::postgres::write_ahead_refusal`]), so rows recorded nowhere are
-/// never hidden behind another database's answer.
+/// never hidden behind another database's answer. Where one's part may be
+/// recorded and another's is refused for now, it is both, whichever came
+/// first.
 fn refused(answer: &mut Option<Result<Recorded>>, failed: StoreError) {
     let holds = |failed: &StoreError| crate::postgres::write_ahead_refusal([failed]).is_some();
-    if !matches!(answer, Some(Err(held)) if holds(held) || !holds(&failed)) {
-        *answer = Some(Err(failed));
-    }
+    let for_now =
+        |of: &StoreError| matches!(of, StoreError::Held(_) | StoreError::PastLockBudget(_));
+    let kept = match answer.take() {
+        Some(Err(held)) => match (held.unknown(), failed.unknown()) {
+            (Some(lost), _) if for_now(&failed) => failed.after_unknown(&lost),
+            (_, Some(lost)) if for_now(&held) => held.after_unknown(&lost),
+            _ if holds(&held) || !holds(&failed) => held,
+            _ => failed,
+        },
+        _ => failed,
+    };
+    *answer = Some(Err(kept));
 }
 
 /// `more`, another database's part of the same write, added to `into`.
@@ -2101,5 +2112,44 @@ impl Store for Spread {
         self.holding(partition)
             .map_err(|unread| ReadError::Unavailable(unread.to_string()))?
             .read_changes(partition, after, most_bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What `first`'s and then `then`'s refusals of one write are answered.
+    fn answered(first: StoreError, then: StoreError) -> StoreError {
+        let mut answer = None;
+        refused(&mut answer, first);
+        refused(&mut answer, then);
+        answer.unwrap().unwrap_err()
+    }
+
+    /// One database's part may be recorded, another's is refused for now:
+    /// both are said, whichever answered first.
+    #[test]
+    fn a_part_that_may_be_recorded_is_never_hidden_behind_anothers_refusal() {
+        let lost = || StoreError::Unavailable("connection closed".into());
+        let again = || StoreError::Held("held".into()).after_unknown("connection closed");
+        let held = || StoreError::Held("a move's".into());
+        let never = || StoreError::PastLockBudget("too many".into());
+        for (first, then) in [
+            (lost(), held()),
+            (held(), lost()),
+            (again(), held()),
+            (held(), again()),
+            (lost(), never()),
+            (never(), lost()),
+        ] {
+            let words = format!("{first:?}, {then:?}");
+            let said = answered(first, then);
+            let StoreError::MayBeRecorded { failed, .. } = &said else {
+                panic!("{words}: {said:?}");
+            };
+            assert_eq!(failed, "connection closed", "{words}");
+        }
+        assert!(matches!(answered(held(), never()), StoreError::Held(_)));
     }
 }
