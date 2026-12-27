@@ -130,15 +130,20 @@ def a_moved_leased_store_rolled_back_across_the_grammar_serves_nothing(holds, ju
             "said": {"lake-new-a": f"{CAUSE}\n{moved.AGAIN}\n{STANDBY}", "lake-new-b": f"{moved.AGAIN}\n{STANDBY}",
                      "lake-old-x": AHEAD, "lake-reader-old-x": AHEAD}}
     judged(True, "the lake's, its one reader replaced and ended on the schema", moved_stores=("lake",), **lake)
-    # In ha its writer has two clients: a refused login is read since the last connection either made.
+    # In ha its writer has two clients: a refused login is read in the whole run, whichever connected since. Every
+    # other store's is read since its last connection.
     for want, what, *lines in ((True, "both lost, then refused", LOST, LOST, LOGIN),
                                (True, "one lost and refused, then the other lost", LOST, LOGIN, LOST),
                                (True, "refused, connected, and refused again", LOST, LOGIN, CONNECTED, LOST, LOGIN, LOST),
-                               (False, "one refused, then connected again", LOST, LOGIN, CONNECTED),
-                               (False, "one refused, the other lost, then connected again", LOST, LOGIN, LOST, CONNECTED),
-                               (False, "connected again and lost since, no refusal said", LOST, LOGIN, CONNECTED, LOST)):
+                               (True, "one refused, then the other connected", LOST, LOGIN, CONNECTED),
+                               (True, "one refused, the other lost, then connected again", LOST, LOGIN, LOST, CONNECTED),
+                               (True, "the other connected and lost since", LOST, LOGIN, CONNECTED, LOST),
+                               (False, "both lost and connected, no refusal said", LOST, LOST, CONNECTED, CONNECTED)):
         judged(want, f"the lake's two clients, {what}", moved_stores=("lake",),
                **{**lake, "said": {**lake["said"], "lake-new-b": "\n".join([moved.AGAIN, CONNECTED, CONNECTED, *lines])}})
+    for what, *lines in (("then connected again", LOST, LOGIN, CONNECTED), ("connected again and lost since", LOST, LOGIN, CONNECTED, LOST)):
+        judged(False, f"a kept conductor's login refused, {what}",
+               said=said(conductor_new_b="\n".join([moved.AGAIN, CONNECTED, *lines])))
     two = {**lake, "deployments": [lake["deployments"][0], workload("lake-reader", 2, 1, 0, strategy=NO_SURGE),
                                    lake["deployments"][2]]}
     reader = copy("lake-reader-new-a", OURS, False)

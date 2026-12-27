@@ -5,6 +5,7 @@ watch makes of its standby's word (rolls.py). Run by `rollout.py
 
 from unittest import mock
 
+import refusals
 import rolls
 from rolls_self_test import CAUSE, FULL, OURS, REFUSAL, STEPPED, brokers, word
 
@@ -120,7 +121,7 @@ def a_step_down_says_the_refusal_of_its_own_store(holds):
         return rolls.restarts_as_ruled(
             {"looks": 2, "events": [event], "pods": {who: {"component": component, "images": [OURS]}},
              "first": {"pods": pods, "holders": {f"{FULL}-{component}": who}, "at": 1}},
-            ("conductor", "instrument"), OURS, FULL, across=True)
+            ("conductor", "instrument", "lake"), OURS, FULL, across=True)
     faults, allowed = judged("conductor", lost, refused, login)
     holds(faults == [] and "shown of its login" in allowed[0], True, f"a refused login's step-down passes ({faults})")
     holds(judged("instrument", *STEPPED)[0] == [], True, "a store refused on its connections steps down as before")
@@ -136,7 +137,18 @@ def a_step_down_says_the_refusal_of_its_own_store(holds):
     holds(judged("conductor", lost, refused, lost, login)[0] == [], True, "its second client's loss ends no refusal")
     holds(len(judged("conductor", lost, refused, connected, lost, login)[0]) == 1, True,
           "planted: a login refused before its last connection was made fails")
-    holds(rolls.login_refused([REFUSAL], whole=False) is None, True, "lines not reaching the last connection show nothing")
+    holds(rolls.login_refused([REFUSAL], False, "conductor") is None, True, "lines not reaching the last connection show nothing")
+    # In ha the lake's writer opens a second client, whose connection says nothing of the first's refused login.
+    holds(judged("lake", lost, refused, connected, lost, login)[0] == [], True,
+          "the lake's step-down passes where its second client connected after its login was refused")
+    for what, said in (("no refused login in its run", [lost, connected, login]),
+                       ("a login refused after it alone", [connected, login, lost, refused]),
+                       ("the other cause", [lost, refused, connected, CAUSE])):
+        holds(len(judged("lake", *said)[0]) == 1, True, f"planted: the lake's step-down with {what} fails")
+    holds(rolls.login_refused([connected, login], False, "lake") is None, True, "lines short of the lake's whole run show nothing")
+    run = [connected, lost, refused, connected, *["INFO later"] * 300, lost]
+    holds((refusals.of_a_login(run, "lake")[0], refusals.of_a_login(run, "conductor")) == (refused, [lost]), True,
+          "of the lake's run its last refused login on is kept; of another store's, what follows its last connection")
 
 
 def self_test(holds):

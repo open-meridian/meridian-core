@@ -41,7 +41,7 @@ import time
 import moved as ruled_moved
 from broker_logins import by_its_own_login
 from refusals import (DISCONNECTED, LOGIN_REFUSED, REFUSED_AT_THE_LOGIN, of_a_login, on_its_connection,
-                      since_its_connection)
+                      said_of_a_login)
 from rolls import REFUSED_BY_THE_BROKER, SCHEMA_AHEAD, STEPPED_DOWN
 
 
@@ -504,8 +504,8 @@ def refused_as_ruled(moved, deployments, statefulsets, pods, ours, said, ruled=N
     silent = excused & set(leased) if across else set()
 
     def now_said(who, workload):
-        read = since_its_connection if by_its_own_login(workload) else on_its_connection
-        return read(said.get(who, "").rpartition(ruled_moved.AGAIN)[2].splitlines())
+        lines = said.get(who, "").rpartition(ruled_moved.AGAIN)[2].splitlines()
+        return said_of_a_login(lines, workload) if by_its_own_login(workload) else on_its_connection(lines)
 
     def component(item):
         return item["metadata"].get("labels", {}).get("meridian.dev/component")
@@ -734,7 +734,7 @@ def rollback_read(namespace, release, moved, ours, excused=(), unraised=(), run=
             # (of a login of its own, from its loss: `of_a_login`).
             name, lines = pod["metadata"]["name"], logs(pod["metadata"]["name"]).splitlines()
             since = max((at for at, line in enumerate(lines) if DISCONNECTED in line), default=-1)
-            now = of_a_login(lines) if by_its_own_login(workload) else lines[max(since, 0):]
+            now = of_a_login(lines, workload) if by_its_own_login(workload) else lines[max(since, 0):]
             said[name] = "\n".join([logs(name, "--previous", "--tail=40"), ruled_moved.AGAIN, *now[:KEPT_LINES]])
         elif (workload in workloads and ours not in [c.get("image") for c in pod.get("spec", {}).get("containers", [])]
                 or workload in waiting):

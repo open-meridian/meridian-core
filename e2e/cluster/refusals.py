@@ -28,6 +28,14 @@ NO_CONNECTION = "not ready, it has no connection to the broker now"
 AT_THE_LOGIN = "not ready, the broker refuses its login"
 
 
+# The one store whose writer has two clients in ha (DISCONNECTED says of
+# what). Its write-ahead client may connect to a server not yet rolled back
+# once its bus's login is refused, and both say the same "event: connected":
+# read since the last, a correct step-down showed no refusal (the review of
+# 2026-12-27, R5).
+TWO_CLIENTS = "lake"
+
+
 def placed_in_a_roll(readiness, first, settling):
     """A standby's words of its readiness in a roll forward (`rolls.
     of_readiness`), each refused login held as "no connection" is
@@ -77,17 +85,32 @@ def since_its_connection(lines):
     return lines[max((at for at, line in enumerate(lines) if CONNECTED in line), default=-1) + 1:]
 
 
-def of_a_login(lines):
-    """What to keep of a pod's log to read its refused login in: those since
-    its last connection, from the first loss or refusal said."""
+def said_of_a_login(lines, component):
+    """Those of `lines`, one run of a store's container in order, its refused
+    login is read in: since its last connection; the whole run, for the lake's
+    writer alone (TWO_CLIENTS; ruled 2026-12-27, B3 part 3, fix e)."""
+    return lines if component == TWO_CLIENTS else since_its_connection(lines)
+
+
+def of_a_login(lines, component):
+    """What to keep of a pod's log to read its refused login in
+    (`said_of_a_login`): from the first loss or refusal said since its last
+    connection; of the lake's writer, from the last refusal of its run."""
+    last = max((at for at, line in enumerate(lines) if LOGIN_REFUSED in line), default=None)
+    if component == TWO_CLIENTS and last is not None:
+        return lines[last:]
     since = since_its_connection(lines)
     return since[next((at for at, line in enumerate(since) if DISCONNECTED in line or LOGIN_REFUSED in line), 0):]
 
 
-def login_refused(said, whole):
+def login_refused(said, whole, component):
     """Whether a stepped-down writer's last lines show its login refused
-    since its last connection. None where they are not `whole` and do not
-    reach back to it."""
-    if any(LOGIN_REFUSED in line for line in since_its_connection(said)):
+    since its last connection; of the lake's, before its step-down in that
+    run (`said_of_a_login`). None where they are not `whole` and do not reach
+    back to it."""
+    two = component == TWO_CLIENTS
+    if two:
+        said = said[:next((at for at, line in enumerate(said) if REFUSED_AT_THE_LOGIN in line), None)]
+    if any(LOGIN_REFUSED in line for line in said_of_a_login(said, component)):
         return True
-    return False if whole or any(CONNECTED in line for line in said) else None
+    return False if whole or not two and any(CONNECTED in line for line in said) else None

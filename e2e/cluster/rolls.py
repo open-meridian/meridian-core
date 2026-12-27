@@ -701,7 +701,7 @@ def restarts_as_ruled(roll, leased, ours, full, across=False, refusing=(), publi
                else "by its own words that it gave the Lease up, " if any(GIVEN_UP in line for line in event["said"]) else None)
         login = by_its_own_login(component)
         cause = REFUSED_AT_THE_LOGIN if login else REFUSED_BY_THE_BROKER
-        shown = login_refused(event["said"], len(event["said"]) < BEFORE) if login else refused_twice(event["said"])
+        shown = login_refused(event["said"], len(event["said"]) < BEFORE, component) if login else refused_twice(event["said"])
         why = None
         if not across:
             why = "no container restarts in this roll"
@@ -716,7 +716,7 @@ def restarts_as_ruled(roll, leased, ours, full, across=False, refusing=(), publi
             why = ("the roll did not see it hold its store's Lease" + (" since its step-down before" if since else "")
                    + f", no takeover record of its is left, and it did not say \"{GIVEN_UP}\"")
         elif shown is False:
-            why = ("its log does not show the broker refusing its login since its last connection" if login else
+            why = ("its log does not show the broker refusing its login where it is read (refusals.login_refused)" if login else
                    "its log, whole, does not show the broker refusing it before and after it made its connection again")
         elif stepped.get(component, 0) >= servers:
             why = f"{stepped.get(component, 0)} step-down(s) of the {component} already, and the broker has {servers} server(s)"

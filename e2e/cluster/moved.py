@@ -23,7 +23,7 @@ import calendar
 import time
 
 from broker_logins import by_its_own_login
-from refusals import AT_THE_LOGIN, LOGIN_REFUSED, REFUSED_AT_THE_LOGIN
+from refusals import AT_THE_LOGIN, LOGIN_REFUSED, REFUSED_AT_THE_LOGIN, TWO_CLIENTS
 from rolls import BUS_REFUSED, REFUSED, REFUSED_BY_THE_BROKER, STANDBY, STEPPED_DOWN, WORDS, brokers_rolled
 
 # INTERIM(v33): across the bus's grammar change a rollback over a leased store's migration is held to that store serving nothing: its published copy ended on the schema, a kept copy stepped down and each step-down judged by itself, no take of its Lease once the broker's last server was rolled back, every kept copy not ready and refused on its present connection, the dashboard's kept copy refused too, shown by a run for the configuration store alone; until the published chart is on the six-token grammar, when the rollback crosses nothing and a kept copy serves again
@@ -48,7 +48,8 @@ def kept_as_ruled(name, component, copies, leased=True):
     `(pod, ready, phase, restarts, exits, before, now)` each: `before` what
     its container said before it last ended, `now` its lines on the
     connection it has (after its last loss of one; of a refused login, since
-    the last connection any client of its made).
+    the last connection any client of its made, or this whole run of the
+    lake's writer: refusals.said_of_a_login).
 
     The refusal and the step-down's cause are its store's: of its login, for
     one that signs in as itself (`by_its_own_login`), else of what it asks
@@ -66,7 +67,8 @@ def kept_as_ruled(name, component, copies, leased=True):
     left, stepped = [], []
     login = by_its_own_login(component)
     words = (LOGIN_REFUSED_NOW if login else REFUSED_NOW)[:None if leased else 1]
-    cause, where = ((REFUSED_AT_THE_LOGIN, "refused its login since its last connection") if login else
+    since = "in this run of it" if component == TWO_CLIENTS else "since its last connection"
+    cause, where = ((REFUSED_AT_THE_LOGIN, f"refused its login {since}") if login else
                     (REFUSED_BY_THE_BROKER, "refused it on the connection it has now"))
     for pod, ready, phase, restarts, exits, before, now in copies:
         if ready:
