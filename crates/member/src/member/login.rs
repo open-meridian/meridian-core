@@ -41,7 +41,7 @@ fn judged(component: &str, url: &str, release: Option<&str>) -> Result<(), Strin
          `broker.{component}Key` names (`{component}` by default). Load \
          nats://{component}:<its password>@<your broker>:4222 under a new key and name that key \
          in `broker.{component}Key`: the comment above `broker.conductorKey` in the chart's \
-         values.yaml gives the whole order, your broker's permissions first"
+         values.yaml gives the whole order"
     ))
 }
 

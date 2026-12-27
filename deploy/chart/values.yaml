@@ -839,18 +839,20 @@ broker:
   #
   # Coming from a release whose four keys held the one login `runtime`, in
   # this order:
-  # 1. On your broker, load this release's deploy/nats/permissions.conf for
-  #    all users, not only these four. It adds `bor`, `conductor`, `lake` and
-  #    `street`, and keeps `runtime`, which the running stores sign in as.
-  #    From here until the upgrade has replaced every pod, requests to and
-  #    from the instrument, dashboard, analytics and plugin pods may go
-  #    unanswered: do steps 2 and 3 right after.
-  # 2. In your Secret, load the four URLs under new key names. Leave the old
-  #    keys as they are until v33: a running pod that restarts reads them.
+  # 1. In your Secret, add the four URLs under new key names. Leave the old
+  #    keys as they are until v33: the running pods read them.
+  # 2. Write your broker's configuration with this release's runtime image:
+  #      meridian-broker-config --instances <your instances> --out <file>
+  #    and load it on your broker. It changes every user, adds `bor`,
+  #    `conductor`, `lake` and `street`, and keeps `runtime`. Each password
+  #    is read from the broker's environment, MERIDIAN_NATS_<USER>.
+  #    From here until step 3 has replaced every pod, requests to and from
+  #    the instrument, dashboard, analytics and plugin pods may go
+  #    unanswered: do step 3 at once.
   # 3. Upgrade with borKey, conductorKey, lakeKey and streetKey set to the
   #    new names, and keep them set on every later upgrade.
-  # A rollback restores the old names. Load the earlier release's permissions
-  # back on your broker with it.
+  # A rollback restores the old key names. With it, load the file the
+  # earlier release's image writes from the same instances.
   # At v33, and not before, remove `runtime` and the old keys.
   conductorKey: conductor
   streetKey: street

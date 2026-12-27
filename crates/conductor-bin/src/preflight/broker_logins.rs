@@ -91,7 +91,7 @@ pub(super) fn judge_broker_logins(logins: &[BrokerLogin]) -> Option<Finding> {
              in to the broker as itself, and does not start on another login. Load the four URLs \
              under new keys, and leave `runtime` and the old keys as they are until v33: the \
              comment above `broker.conductorKey` in the chart's values.yaml gives the whole \
-             order, your broker's permissions first",
+             order",
             faults.join("; ")
         ),
     ))
