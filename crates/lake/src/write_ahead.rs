@@ -1314,21 +1314,23 @@ async fn answer_when_settled(
 
 /// A batch taken, tried again while a range of it is held by a move's
 /// switch (step 3d; spec 6.8): refused whole while held, nothing committed,
-/// and taken again once the switch is done -- at most moves.holdSeconds, and
-/// never past the earliest of its callers' waits less the answer's way
-/// back -- then refused as held, and the writer answers each write of it
-/// that it answers OVERLOADED with a retry-after and goes on from its
-/// position (review c5r M2). Every
-/// dataset this group takes waits with it: a switch takes milliseconds. A
-/// batch refused for a range another group owns since the view was read is
-/// taken again at once on the corrected view.
+/// and taken again once the switch is done. It is begun again for at most
+/// moves.holdSeconds, and never past the earliest of its callers' waits less
+/// the answer's way back; then it is refused as held, and the writer answers
+/// each write of it that it answers OVERLOADED with a retry-after and goes on
+/// from its position (review c5r M2). Every dataset this group takes waits
+/// with it: a switch takes milliseconds. A batch refused for a range another
+/// group owns since the view was read is taken again at once on the corrected
+/// view.
+///
+/// INTERIM(v32): neither bound holds within one taking, which may wait as long as the store's pool does for room in the database's lock table or for a session: a caller whose own wait ends first is told its write's outcome is not known, as it is, since the write is published and may yet commit; ended by A2, which takes the stream off the write path
 pub async fn taken_past_a_switch(
     writer: &mut Writer,
     batch: Vec<Taken>,
 ) -> Result<Answers, StoreError> {
     let hold = meridian_changes::moves::hold();
     let began = std::time::Instant::now();
-    // Held for at most the hold, and never past the earliest of its
+    // Begun again for at most the hold, and never past the earliest of its
     // callers' waits less the answer's way back (spec 6.8; review c5r M2):
     // past that, refused Held, and the writer answers each such write
     // OVERLOADED with a retry-after ([`Writer::held_refusals`]).

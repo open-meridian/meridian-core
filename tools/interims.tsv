@@ -129,6 +129,7 @@ v32	crates/lake/src/write_ahead.rs	a write to a range this writer holds and does
 v32	crates/lake/src/write_ahead.rs	gone with the stream on the write path.
 v32	crates/lake/src/write_ahead.rs	gone with the stream on the write path.
 v32	crates/lake/src/write_ahead.rs	gone with the stream on the write path.
+v32	crates/lake/src/write_ahead.rs	neither bound holds within one taking, which may wait as long as the store's pool does for room in the database's lock table or for a session: a caller whose own wait ends first is told its write's outcome is not known, as it is, since the write is published and may yet commit; ended by A2, which takes the stream off the write path
 v32	crates/lake/src/write_ahead.rs	removed by contract 31's row 24 (a split write's parts come back short); v32's A2 deletes the hand-off.
 v32	crates/lake/src/write_ahead.rs	removed by contract 31's row 24 (a split write's parts not in within the hold); v32's A2 deletes the hand-off.
 v32	crates/lake/src/write_ahead.rs	removed by contract 31's row 24 where a split write's parts come back short; v32's A2 deletes the hand-off.
