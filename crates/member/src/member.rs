@@ -2440,12 +2440,17 @@ async fn follow(
                        });
                        let mut looked = false;
                        if let Some(following) = looks {
+                           let under = tail.generation;
                            let since = behind_since(&gaps, &at, [unanswered_since, unchecked_since]);
                            let mut behind = Behind {
         at: &mut at, applied: &mut applied, chains: &mut chains, gaps: &mut gaps, unchecked: &mut unchecked, unchecked_since: &mut unchecked_since, tail: &mut tail };
                            let rows = minding(since, bound, following.look(&bus, domain, &mut behind)).await;
-                           looked = rows.is_some_and(|(rows, _)| rows.contains_key(&partition));
-                           to_look |= !looked;
+                           looked = rows.as_ref().is_some_and(|(rows, _)| rows.contains_key(&partition));
+                           // Other partitions' rows unread, or their pages gone
+                           // with a tail subscribed to again: the next tick
+                           // reconciles.
+                           let whole = matches!(rows, Some((_, true)));
+                           to_look |= !looked || !whole || tail.generation != under;
                        }
                        // The rows are read after the page was heard: what the record
                        // holds of it is at or below them.

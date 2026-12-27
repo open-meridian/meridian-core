@@ -14,10 +14,11 @@ fn at(generation: u32, epoch: u64, sequence: u64) -> Head {
 }
 
 /// The primary's rows of P0: its record's head under `token`, or, with none,
-/// as a store whose heads say none.
+/// as a store whose heads say none. Those of `others` under theirs.
 struct Rows {
     record: Arc<Record>,
     token: Mutex<Option<(u32, u64)>>,
+    others: HashMap<String, (u32, u64)>,
     asked: AtomicU64,
     refused: AtomicBool,
     /// Done once, as the rows are read and before the reader has them.
@@ -34,9 +35,14 @@ impl Position for Rows {
         if self.refused.load(Ordering::SeqCst) {
             return Err("the database does not answer".into());
         }
-        let (generation, epoch) = self.token.lock().unwrap().unwrap_or_default();
-        let head = self.record.shape.lock().unwrap().heads["P0"];
-        Ok([("P0".to_string(), at(generation, epoch, head))].into())
+        let first = self.token.lock().unwrap().unwrap_or_default();
+        let others = self.others.clone().into_iter();
+        let heads = &self.record.shape.lock().unwrap().heads;
+        let row = |(partition, token): (String, (u32, u64))| {
+            let row = at(token.0, token.1, heads[&partition]);
+            (partition, row)
+        };
+        Ok(others.chain([("P0".to_string(), first)]).map(row).collect())
     }
 
     fn all_heads(&self) -> Option<Result<HashMap<String, u64>, String>> {
@@ -69,6 +75,17 @@ impl Reader {
         start: Head,
         then: impl FnOnce(&Bus) + Send + 'static,
     ) -> Self {
+        Self::beside(record, token, start, &[], then).await
+    }
+
+    /// The same, standing in `others` too at their rows' own heads.
+    async fn beside(
+        record: &Arc<Record>,
+        token: Option<(u32, u64)>,
+        start: Head,
+        others: &[(&str, Head)],
+        then: impl FnOnce(&Bus) + Send + 'static,
+    ) -> Self {
         let bus = Arc::new(Bus::single(
             "member-test-tokens",
             Arc::new(meridian_bus::MemoryBackend::new()),
@@ -79,12 +96,16 @@ impl Reader {
         let rows = Arc::new(Rows {
             record: record.clone(),
             token: Mutex::new(token),
+            others: (others.iter())
+                .map(|(p, at)| (p.to_string(), (at.generation, at.epoch)))
+                .collect(),
             asked: AtomicU64::new(0),
             refused: AtomicBool::new(false),
             then: Mutex::new(Some(Box::new(move || then(&publishes)))),
         });
         let applied = Arc::new(Applied::default());
-        let followed = Followed::from_heads([("P0".to_string(), start)]);
+        let others = others.iter().map(|(p, at)| (p.to_string(), *at));
+        let followed = Followed::from_heads(others.chain([("P0".to_string(), start)]));
         meridian_changes::serve(&bus, domain, record.clone());
         Member::reader_of("bor", domain, Duration::from_secs(5))
             .read(&bus, followed.clone(), applied.clone(), rows.clone())
@@ -104,7 +125,11 @@ impl Reader {
     }
 
     fn stands(&self) -> Head {
-        self.followed.heads_under_tokens(&["P0".into()]).unwrap()["P0"]
+        self.stands_in("P0")
+    }
+
+    fn stands_in(&self, partition: &str) -> Head {
+        (self.followed.heads_under_tokens(&[partition.into()])).unwrap()[partition]
     }
 
     fn resets(&self) -> usize {
@@ -317,4 +342,35 @@ async fn a_reader_whose_stores_heads_say_no_token_reads_back_as_before() {
     meridian_changes::publish(&reader.bus, "lake", 90, &[written(&record, 91, 3)]);
     reader.stands_at(91.into()).await;
     assert!(reader.read().is_empty());
+}
+
+/// A page of P0 under a later token brings a look at the rows, which finds
+/// the record of another generation and subscribes to the tail again: a page
+/// of P1 heard on the old one goes with it. P1's own token and the writer's
+/// epoch stand, so no page and no answer says it is behind.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_lost_with_the_tail_a_look_subscribed_to_again_is_read() {
+    let record = Record::of(&[("P0", 90), ("P1", 90)]);
+    record.lose("P0", 91, 5);
+    let beside = [("P1", at(1, 5, 90))];
+    let reader = Reader::beside(&record, Some((1, 5)), at(1, 5, 90), &beside, |_| {}).await;
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+
+    let (publishes, wrote) = (reader.bus.clone(), record.clone());
+    *reader.rows.then.lock().unwrap() = Some(Box::new(move || {
+        wrote.head("P1", 91);
+        let page = Change {
+            epoch: 5,
+            ..wrote.change("P1", 91)
+        };
+        meridian_changes::publish(&publishes, "book", 90, &[page]);
+    }));
+    *reader.rows.token.lock().unwrap() = Some((2, 6));
+    record.head("P0", 91);
+    meridian_changes::publish(&reader.bus, "book", 90, &[written(&record, 91, 6)]);
+    reader.stands_at(at(2, 6, 91)).await;
+    until("P1 read to its head", || {
+        reader.stands_in("P1") == at(1, 5, 91)
+    })
+    .await;
 }

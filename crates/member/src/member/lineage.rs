@@ -25,7 +25,7 @@ use super::{Behind, Following, Gap};
 /// another, where its epochs compare with nothing.
 pub(super) struct Tail {
     pub(super) pages: Subscription,
-    generation: u32,
+    pub(super) generation: u32,
 }
 
 impl Tail {

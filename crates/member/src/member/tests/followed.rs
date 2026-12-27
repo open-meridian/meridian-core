@@ -1,7 +1,7 @@
 //! A reader of a store in two databases, one of them silent as it starts or
 //! as it reconciles (M2 6.2): P0 is in database 0, P1 in database 1.
 
-use meridian_bus::read_after::Position;
+use meridian_bus::read_after::{Head, Position};
 use meridian_changes::not_begun::{heads_answering, Answered, NoneServes, NotBegun, Withheld};
 
 use meridian_changes::CONTROL;
@@ -26,6 +26,8 @@ struct Databases {
     asked: AtomicU64,
     /// Whether the store's heads name `control`: the book's do.
     names_control: bool,
+    /// The token its heads say: none unless given.
+    token: Mutex<(u32, u64)>,
     /// Done once, after the next look read the heads and before it has them.
     then: Mutex<Option<Then>>,
 }
@@ -55,6 +57,7 @@ impl Databases {
             refuses: Mutex::default(),
             asked: AtomicU64::new(0),
             names_control: false,
+            token: Mutex::default(),
             then: Mutex::default(),
         }
     }
@@ -84,6 +87,7 @@ impl Databases {
         self.asked.fetch_add(1, Ordering::SeqCst);
         let named = [("P0".to_string(), Some(0)), ("P1".to_string(), Some(1))].into();
         let every = self.record.shape.lock().unwrap().heads.clone();
+        let (generation, epoch) = *self.token.lock().unwrap();
         let answered = heads_answering(&named, 2, |database| {
             if database == self.which && self.silent.load(Ordering::SeqCst) {
                 return Err("no route to it".into());
@@ -92,7 +96,13 @@ impl Databases {
             let its = format!("P{database}");
             let mut held = every.clone();
             held.retain(|item, _| *item == its || (database == 0 && item == CONTROL));
-            Ok(held)
+            let head = |sequence| Head {
+                generation,
+                epoch,
+                sequence,
+            };
+            let held = held.into_iter().map(|(item, at)| (item, head(at)));
+            Ok(held.collect::<HashMap<_, _>>())
         });
         // Let go of first: a reconcile reads meanwhile.
         let then = self.then.lock().unwrap().take();
@@ -752,4 +762,44 @@ fn control_begun_late_is_in_the_position_a_reader_of_the_book_answers_with() {
     databases.silent.store(false, Ordering::SeqCst);
     followed.begin().unwrap();
     assert_eq!(followed.heads().get(CONTROL), Some(&40));
+}
+
+/// A page of P0 under a later token brings a look at the rows while P1's
+/// database is silent. P1's row, lost behind that token meanwhile, is asked
+/// for again: no page and no answer of the writer says its token moved.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_a_pages_look_did_not_read_is_asked_for_again() {
+    let record = Record::of(&[("P0", 90), ("P1", 90)]);
+    let databases = Databases::of(&record, false);
+    *databases.token.lock().unwrap() = (1, 5);
+    let (bus, followed, _) = started("member-test-row-unread", &databases).await;
+    let stands = |partition: &str| {
+        let asked = [partition.to_string()];
+        followed
+            .heads_under_tokens(&asked)
+            .map(|at| at[partition].to_string())
+            .ok()
+    };
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+
+    databases.silent.store(true, Ordering::SeqCst);
+    *databases.token.lock().unwrap() = (1, 6);
+    record.head("P0", 91);
+    let page = Change {
+        epoch: 6,
+        ..record.change("P0", 91)
+    };
+    meridian_changes::publish(&bus, "book", 90, &[page]);
+    let at = |sequence| {
+        let head = Head {
+            generation: 1,
+            epoch: 6,
+            sequence,
+        };
+        Some(head.to_string())
+    };
+    until("P0 held from its row", || stands("P0") == at(91)).await;
+    record.head("P1", 85);
+    databases.silent.store(false, Ordering::SeqCst);
+    until("P1 held from its row", || stands("P1") == at(85)).await;
 }
