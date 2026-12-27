@@ -126,17 +126,26 @@ impl ReaderStore {
     /// replica, where set, in one snapshot whose head rows have reached the
     /// read's `read_after` and `at` (a watermark it is read at), stamped with
     /// them; from the primary otherwise, which the read's watermark then
-    /// says (contract v30, stage C2).
+    /// says (contract v30, stage C2). One answered under two tokens of a
+    /// partition, twice, is refused to be asked again.
     fn past<T>(&self, at: Option<&Mark>, read: impl Fn(&dyn Store) -> Result<T>) -> Result<T> {
         if let Some(replica) = self.replica.as_ref().filter(|_| !answering_from_primary()) {
-            crate::postgres::stamp_from_snapshot();
-            let answered = read(replica.as_ref());
-            let snapshot = crate::postgres::snapshot_heads();
+            let snapshots = || {
+                crate::postgres::stamp_from_snapshot();
+                let answered = read(replica.as_ref());
+                (answered, crate::postgres::snapshot_heads())
+            };
+            let (mut answered, mut snapshot) = snapshots();
+            if answered.is_ok() && snapshot.is_err() {
+                // Read under two tokens of one partition: thrown away and
+                // read again, once (M2 section 5, rule 4).
+                (answered, snapshot) = snapshots();
+            }
             match answered {
                 Ok(answer) => {
                     // A store that keeps no snapshot -- in memory, as a
                     // test's -- says its heads after the read.
-                    match snapshot.map_or_else(|| replica.heads(), Ok) {
+                    match snapshot?.map_or_else(|| replica.heads(), Ok) {
                         Ok(heads) if reached(&heads, at) => {
                             REPLICA_STAMP
                                 .with(|kept| *kept.borrow_mut() = Some((this_read(), heads)));

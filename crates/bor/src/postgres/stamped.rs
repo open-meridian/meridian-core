@@ -9,7 +9,7 @@ use meridian_bus::read_after::Head;
 use postgres::{GenericClient, Row, Transaction};
 
 use super::{unavailable, PostgresStore};
-use crate::store::{Mark, Result};
+use crate::store::{Mark, Result, StoreError};
 
 /// Every partition's head here, as a mark names it.
 pub(super) fn heads_of(client: &mut impl GenericClient) -> Result<Mark> {
@@ -58,21 +58,36 @@ thread_local! {
 }
 
 /// The heads of the snapshots one read answered from: each partition's, no
-/// higher than any of them had it.
+/// higher than any of them had it, and the database it is of.
 #[derive(Default)]
 struct Noted {
-    heads: BTreeMap<String, Head>,
+    heads: BTreeMap<String, (u32, Head)>,
+    /// A partition its database had under two tokens.
+    raised: Option<String>,
 }
 
 impl Noted {
-    /// `head` of `partition`, in another snapshot of the read's: the lower
-    /// sequence, under the token both say, or none.
-    fn note(&mut self, partition: String, head: Head) {
-        let at = self.heads.entry(partition).or_insert(head);
+    /// `head` of `partition`, in another snapshot of the read's, of the
+    /// database numbered `database`. Under the token noted before, or where
+    /// either says none, the lower sequence. Under another in the same
+    /// database, the partition changed owner between the two and one mark
+    /// names neither: (5, 100) then (6, 85) is at no head of its history
+    /// that both were read at. A copy in another database is no change of
+    /// owner: the lower sequence there, with no token.
+    fn note(&mut self, partition: String, database: u32, head: Head) {
+        let Some((of, at)) = self.heads.get_mut(&partition) else {
+            self.heads.insert(partition, (database, head));
+            return;
+        };
         let lower = at.sequence.min(head.sequence);
         if (at.generation, at.epoch) == (head.generation, head.epoch) {
             at.sequence = lower;
             return;
+        }
+        // Each past the other but by its sequence: both say a token.
+        let said = |head: &Head| head.generation != 0 && head.epoch != 0;
+        if *of == database && said(at) && said(&head) {
+            self.raised.get_or_insert(partition);
         }
         *at = lower.into();
     }
@@ -89,10 +104,21 @@ pub fn stamp_from_snapshot() {
 
 /// The heads the reads since [`stamp_from_snapshot`] answered from, each the
 /// lowest any of them read; none where none read any. Stops the stamping.
-pub fn snapshot_heads() -> Option<Mark> {
+/// Refused where a partition was read under two tokens: what those reads
+/// answered is no answer, and is read again (M2 section 5, rule 4).
+pub fn snapshot_heads() -> Result<Option<Mark>> {
     STAMPING.with(|stamping| stamping.set(false));
-    let noted = SNAPSHOT_HEADS.with(|heads| heads.borrow_mut().take());
-    noted.map(|noted| noted.heads)
+    let Some(noted) = SNAPSHOT_HEADS.with(|heads| heads.borrow_mut().take()) else {
+        return Ok(None);
+    };
+    if let Some(partition) = noted.raised {
+        return Err(StoreError::Unavailable(format!(
+            "partition {partition} was taken over, or restored, while the read was answered: ask \
+             again"
+        )));
+    }
+    let heads = noted.heads.into_iter();
+    Ok(Some(heads.map(|(p, (_, head))| (p, head)).collect()))
 }
 
 pub(super) fn stamping() -> bool {
@@ -105,16 +131,57 @@ impl PostgresStore {
     /// a share of several databases, those of its partitions alone: another's
     /// row here is a copy, and no head of what is answered.
     pub(super) fn note_snapshot(&self, tx: &mut Transaction<'_>) -> Result<()> {
+        // What a test arms to raise a partition between two snapshots.
+        meridian_changes::moves::points::reached("book.read.stamped", "book")
+            .map_err(StoreError::Unavailable)?;
         let heads = heads_of(tx)?;
+        let database = self.database_number();
         SNAPSHOT_HEADS.with(|noted| {
             let mut noted = noted.borrow_mut();
             let noted = noted.get_or_insert_with(Noted::default);
             for (partition, head) in heads {
                 if super::shares::answers_for(&partition) {
-                    noted.note(partition, head);
+                    noted.note(partition, database, head);
                 }
             }
         });
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(generation: u32, epoch: u64, sequence: u64) -> Head {
+        Head {
+            generation,
+            epoch,
+            sequence,
+        }
+    }
+
+    fn noted(snapshots: &[(u32, Head)]) -> (Option<Head>, bool) {
+        let mut noted = Noted::default();
+        for (database, head) in snapshots {
+            noted.note("P0".into(), *database, *head);
+        }
+        let is = noted.heads.get("P0").map(|(_, head)| *head);
+        (is, noted.raised.is_some())
+    }
+
+    /// Two snapshots of one read: the lower sequence under one token; no
+    /// answer under two; the sequence alone where either says none, or the
+    /// other is another database's copy.
+    #[test]
+    fn two_snapshots_of_one_read_are_marked_at_the_lower_or_not_at_all() {
+        let one = noted(&[(0, at(1, 5, 100)), (0, at(1, 5, 85))]);
+        assert_eq!(one, (Some(at(1, 5, 85)), false));
+        assert!(noted(&[(0, at(1, 5, 100)), (0, at(1, 6, 85))]).1);
+        assert!(noted(&[(0, at(1, 5, 100)), (0, at(2, 5, 100))]).1);
+        let unsaid = noted(&[(0, at(1, 5, 100)), (0, at(1, 0, 120))]);
+        assert_eq!(unsaid, (Some(at(0, 0, 100)), false));
+        let copied = noted(&[(0, at(1, 5, 100)), (1, at(1, 6, 105))]);
+        assert_eq!(copied, (Some(at(0, 0, 100)), false));
     }
 }

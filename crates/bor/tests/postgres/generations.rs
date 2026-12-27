@@ -267,3 +267,67 @@ fn a_read_after_a_restore_is_answered_from_the_restored_record() {
         "one ahead of the restored record is still waited for"
     );
 }
+
+/// M2 section 5, rules 3 and 4: a read of the record's past that a read
+/// replica answers from two snapshots, its partition raised between them with
+/// a tail lost, says neither head for both. The answer is thrown away and
+/// the read made again, once; raised under that one too, it is refused to be
+/// asked again.
+#[test]
+fn a_read_of_two_snapshots_across_a_raise_is_made_again_and_never_marked_between() {
+    use meridian_bor::reader::ReaderStore;
+    use meridian_changes::moves::points;
+    use std::sync::atomic::{AtomicI64, Ordering};
+    let (url, store) = isolated();
+    let admin = std::sync::Mutex::new(postgres::Client::connect(&url, postgres::NoTls).unwrap());
+    let epochs = AtomicI64::new(5);
+    let raise = move |sequence| {
+        let epoch = epochs.fetch_add(1, Ordering::SeqCst);
+        put_head(&mut admin.lock().unwrap(), (1, epoch, sequence));
+    };
+    let reader = ReaderStore::new(
+        store.clone(),
+        Some(store.clone() as Arc<dyn Store>),
+        1 << 20,
+        Arc::new(meridian_bor::store::Mark::new),
+    );
+    // An account with nothing in it: the page's heads, then its book.
+    let mut read = every_position();
+    read.account_id = "ACC-TWO".into();
+    read.business_date = "2026-09-09".into();
+    let snapshots = Arc::new(AtomicI64::new(0));
+    let raised_at = Arc::new(AtomicI64::new(2));
+    let (taken, last) = (snapshots.clone(), raised_at.clone());
+    points::arm(
+        "book.read.stamped",
+        "book",
+        Arc::new(move |_| {
+            // At 100 at the first; raised, cut to 85, before each second.
+            let n = taken.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+                raise(100);
+            } else if n % 2 == 0 && n <= last.load(Ordering::SeqCst) {
+                raise(85);
+            }
+            Ok(())
+        }),
+    );
+    let answered = || {
+        snapshots.store(0, Ordering::SeqCst);
+        meridian_bus::read_after::begin_read();
+        let page = reader.positions(&read);
+        (
+            page.map(|page| page.as_of),
+            snapshots.load(Ordering::SeqCst),
+        )
+    };
+    let (once, looks) = answered();
+    let (once, stamped) = (once.unwrap(), Store::heads(&reader).unwrap());
+    assert_eq!((once["P0"], looks), (at(1, 6, 85), 4), "read again, whole");
+    assert_eq!(stamped["P0"], at(1, 6, 85), "and marked where it was read");
+    raised_at.store(4, Ordering::SeqCst);
+    let (twice, looks) = answered();
+    points::disarm("book.read.stamped", "book");
+    let refused = twice.expect_err("raised under it twice").to_string();
+    assert!(looks == 4 && refused.contains("P0"), "{looks}: {refused}");
+}

@@ -3037,7 +3037,7 @@ async fn a_record_read_says_the_heads_of_the_snapshot_it_answered_from() {
     blocking(|| {
         stamp_from_snapshot();
         let entries = store.journal(&account).unwrap();
-        let said = snapshot_heads().expect("the snapshot's heads");
+        let said = snapshot_heads().unwrap().expect("the heads");
         assert_eq!(entries.len(), 1);
         let entry = &entries[0];
         let head = said[&entry.partition].sequence;
@@ -3048,7 +3048,7 @@ async fn a_record_read_says_the_heads_of_the_snapshot_it_answered_from() {
         );
         // Not asked: nothing said, and nothing kept from before.
         store.journal(&account).unwrap();
-        assert!(snapshot_heads().is_none());
+        assert!(snapshot_heads().unwrap().is_none());
 
         // A reader member whose replica is this store, applied to nothing.
         let reader = meridian_bor::reader::ReaderStore::new(
