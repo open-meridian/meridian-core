@@ -128,8 +128,8 @@ fn run() -> Result<(), String> {
     meridian_member::serve_metrics();
     on_runtime(async {
         let bus = bus_from_env(&instance_id).await?;
-        // Its requests' sender segment is its component's name: the runtime's
-        // credential is shared by four (M5 4.1; Q2, condition 1).
+        // Its requests' sender segment is its component's name (M5 4.1), on
+        // a broker URL that names no user too.
         bus.send_as("street")?;
         // A standby waits here (step 3b): following the writer's change log,
         // serving nothing, until it takes the lease. With no lease -- the

@@ -8040,15 +8040,15 @@ def signed_in_at_this_release():
     return True, ours[0] if len(ours) == 1 else "", ""
 
 
-def refused_nothing_since_connected(s):
-    """No pod of this release logged a refusal by the broker after its last
-    connection to it."""
+def refused_nothing_on_its_connection(s):
+    """No pod of this release logged a refusal by the broker on the
+    connection it has now."""
     def log(who):
         done = kubectl("logs", who[0], "-c", who[1], check=False)
         return done.stdout.decode(errors="replace") if done.returncode == 0 else None
     said = json.loads(out("get", "pods", "-l", f"app.kubernetes.io/instance={RELEASE}", "-o", "json"))["items"]
     faults, read = broker_logins.refusal_faults(said, IMAGE, log)
-    s.check(not faults, f"after: the broker refuses no pod of this release anything since its last connection, by the logs of "
+    s.check(not faults, f"after: the broker refuses no pod of this release anything on the connection it has, by the logs of "
             f"{read} containers" + (f" ({len(faults)}: {'; '.join(faults[:10])})" if faults else ""))
 
 
@@ -9647,7 +9647,7 @@ def upgraded_from_published(s):
     logins.upgraded()
     answers_said(s, roll)
     standing_by_this_release(s)
-    refused_nothing_since_connected(s)
+    refused_nothing_on_its_connection(s)
 
     # This checkout's chart runs each as its own user, the kubelet giving
     # the volume the pod's group, and Patroni's start leaving PGDATA at 0700.

@@ -892,7 +892,7 @@ impl Inputs {
                 var("MERIDIAN_PREFLIGHT_SIDECARS_READ").is_some(),
                 var("MERIDIAN_PREFLIGHT_LAUNCHED_SIDECARS"),
             ),
-            broker_logins: broker_logins::read(var, meridian_bus::sender::release()),
+            broker_logins: broker_logins::read(var),
             now_ns,
             database_waits_at_most: DATABASE_WAITS_AT_MOST,
         }

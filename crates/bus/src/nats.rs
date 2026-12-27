@@ -45,7 +45,7 @@ mod subscribing;
 mod unanswered;
 pub use address::INTERNAL_TLS_CA;
 use address::{credential_in, redacted};
-pub use owned::users_in;
+pub use owned::{reads_two_ways, user_in};
 
 /// Same bound as the in-memory backend, and for the same reason: a subscriber
 /// that has stopped consuming is noticed rather than hidden behind a backlog.

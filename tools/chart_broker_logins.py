@@ -122,9 +122,11 @@ def asked_before_the_roll(rendered, key_of):
     if len(re.findall(r"name: MERIDIAN_PREFLIGHT_BROKER_URL_\w+\n(?:\s+\S.*\n){4}\s+optional: true", job)) != len(STORES):
         found.append("the upgrade preflight's broker keys are not each optional")
     keys = " ".join(f"{s}={key_of(s)}" for s in STORES)
-    for variable, value in (("MERIDIAN_PREFLIGHT_BROKER_KEYS", keys), ("MERIDIAN_RELEASE", "check-meridian-runtime")):
-        if not re.search(rf'- name: {variable}\n\s+value: "{re.escape(value)}"\n', job):
-            found.append(f"the upgrade preflight is not given {variable} as `{value}`")
+    if not re.search(rf'- name: MERIDIAN_PREFLIGHT_BROKER_KEYS\n\s+value: "{re.escape(keys)}"\n', job):
+        found.append(f"the upgrade preflight is not given MERIDIAN_PREFLIGHT_BROKER_KEYS as `{keys}`")
+    # A store's login is its component's name, whatever the release's.
+    if "- name: MERIDIAN_RELEASE\n" in job:
+        found.append("the upgrade preflight is given MERIDIAN_RELEASE, which nothing in it reads")
     return found
 
 

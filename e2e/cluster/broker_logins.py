@@ -12,6 +12,8 @@ import json
 import re
 import time
 
+from rollout import on_its_connection
+
 STORES = ("bor", "conductor", "lake", "street")
 # The login the four shared until contract 32.1, kept for the release before (tools/interims.tsv).
 SHARED = "runtime"
@@ -115,17 +117,11 @@ def seats(leases, pods, theirs):
     return turns, faults
 
 
-def refused_since_connected(text):
-    """The broker's permission refusals a pod logged after its last connection
-    (async-nats' `event: connected`); every one, where its log holds none."""
-    refused = []
-    for line in text.splitlines():
-        at = line.lower().find("permissions violation")
-        if at >= 0:
-            refused.append(line[at:at + 200].strip())
-        elif "event: connected" in line:
-            refused = []
-    return refused
+def refusals_on_its_connection(text):
+    """The broker's permission refusals a pod logged on the connection it has
+    now (rollout.py's DISCONNECTED says why not since `event: connected`)."""
+    said = [(line, line.lower().find("permissions violation")) for line in on_its_connection(text.splitlines())]
+    return [line[at:at + 200].strip() for line, at in said if at >= 0]
 
 
 def refusal_faults(pods, ours, log):
@@ -144,7 +140,7 @@ def refusal_faults(pods, ours, log):
                 faults.append(f"{'/'.join(who)}: its log was not read")
                 continue
             read += 1
-            refused = refused_since_connected(text)
+            refused = refusals_on_its_connection(text)
             if refused:
                 faults.append(f"{'/'.join(who)}: {refused[0]} ({len(refused)} such lines)")
     return (faults, read) if faults or read else (["no pod runs this release"], 0)
