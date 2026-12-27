@@ -110,6 +110,41 @@ def seats(leases, pods, theirs):
     return turns, faults
 
 
+def refused_since_connected(text):
+    """The broker's permission refusals a pod logged after its last connection
+    (async-nats' `event: connected`); every one, where its log holds none."""
+    refused = []
+    for line in text.splitlines():
+        at = line.lower().find("permissions violation")
+        if at >= 0:
+            refused.append(line[at:at + 200].strip())
+        elif "event: connected" in line:
+            refused = []
+    return refused
+
+
+def refusal_faults(pods, ours, log):
+    """Each running container of this release (`ours`, its image) the broker
+    still refuses, by `log((pod, container))`, None where not read; and how
+    many were read."""
+    faults, read = [], 0
+    for pod in pods:
+        if pod["metadata"].get("deletionTimestamp") or pod["status"].get("phase", "Running") != "Running":
+            continue
+        kept = [c for c in pod["spec"].get("initContainers", []) if c.get("restartPolicy") == "Always"]
+        for container in (c for c in kept + pod["spec"]["containers"] if c["image"] == ours):
+            who = (pod["metadata"]["name"], container["name"])
+            text = log(who)
+            if text is None:
+                faults.append(f"{'/'.join(who)}: its log was not read")
+                continue
+            read += 1
+            refused = refused_since_connected(text)
+            if refused:
+                faults.append(f"{'/'.join(who)}: {refused[0]} ({len(refused)} such lines)")
+    return (faults, read) if faults or read else (["no pod runs this release"], 0)
+
+
 class Logins:
     """The checks, over a run's own `kubectl` (its text), `connections` (each
     broker server's CONNECTIONS answer) and `pods` (the release's)."""

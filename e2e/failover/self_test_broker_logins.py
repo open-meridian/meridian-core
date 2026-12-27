@@ -101,6 +101,29 @@ class TheStoresBrokerLogins(unittest.TestCase):
             self.assertEqual(judged(f"{holder}_1")[1], [f"bor is held by {holder}"])
         self.assertEqual(judged("")[1], ["bor is held by nobody"])
 
+    def test_a_pod_is_refused_nothing_after_its_last_connection(self):
+        # As a pod logs them (PR CI, 2026-12-27, .e2e-cluster.log).
+        connected = "2026-12-27T03:56:14.794502Z \x1b[32m INFO\x1b[0m \x1b[2masync_nats\x1b[0m\x1b[2m:\x1b[0m event: connected"
+        refused = ('2026-12-27T03:55:43.280347Z  INFO async_nats: event: server error: nats: Permissions Violation for Publish '
+                   'to "platform.config.query.read-owner-map.analytics.any"')
+        self.assertEqual(logins.refused_since_connected("\n".join([connected, refused, connected, "INFO up"])), [])
+        after = logins.refused_since_connected("\n".join([refused, connected, refused, refused.upper()]))
+        self.assertEqual(after[0], 'Permissions Violation for Publish to "platform.config.query.read-owner-map.analytics.any"')
+        self.assertEqual(len(after), 2)
+        # The broker's going is no connection, and a log that holds none is judged whole.
+        self.assertEqual(len(logins.refused_since_connected("\n".join([refused, "async_nats: event: disconnected"]))), 1)
+
+        ours = pod("bor", "bor-0", image="ours")
+        ours["spec"]["containers"] = [{"name": "bor", "image": "ours"}, {"name": "beside", "image": "other"}]
+        old, going = pod("bor", "old", image="theirs"), pod("bor", "going", image="ours", going=True)
+
+        def judged(text):
+            return logins.refusal_faults([ours, old, going], "ours", {("bor-0", "bor"): text}.get)
+        self.assertEqual(judged(connected), ([], 1))
+        self.assertEqual(judged(f"{connected}\n{refused}")[0], [f"bor-0/bor: {after[0]} (1 such lines)"])
+        self.assertEqual(judged(None)[0], ["bor-0/bor: its log was not read"])
+        self.assertEqual(logins.refusal_faults([old], "ours", {}.get), (["no pod runs this release"], 0))
+
     def test_what_the_pod_said_is_kept_without_a_url(self):
         text = "INFO up\nWARN nats://bor:secret@broker:4222 refused\nWARN nats://bor:secret@broker:4222 refused\n"
         self.assertEqual(logins.told(text), ["INFO up", "WARN nats://... refused"])
