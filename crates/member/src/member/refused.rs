@@ -176,7 +176,7 @@ pub(crate) async fn while_writing<L, D>(
             continue;
         }
         tracing::warn!(component, refused_s = duration.as_secs(), "{said}");
-        // INTERIM(v33): with no connection the drain waits its whole 5 s for the word of a broker that is not there, so a writer refused at its login gives its Lease up that much later; until a drain with no connection waits for its running handlers alone
+        // INTERIM(v33): with no connection the drain waits its whole 5 s for the word of a broker that is not there, so a writer refused at its login gives its Lease up that much later; not skipped, for the write-ahead stream's other client may have delivered a write that is not yet committed; until a drain with no connection waits for its running handlers alone, such a write among them
         let_go_stepping_down(&serving_on, &elector, component).await;
         if stopping() {
             return;
