@@ -526,6 +526,9 @@ pub struct Lake {
     store: Arc<dyn Store>,
     pub(crate) clock: Arc<dyn Clock>,
     config: RwLock<DataConfig>,
+    /// Whether a data configuration was heard since this lake started:
+    /// until then `config` is the one its store kept from before.
+    heard: tokio::sync::watch::Sender<bool>,
     wants: Mutex<Wants>,
     /// The reads waiting on each want of a dataset served, not kept (W10.7;
     /// ruling 734), by want ID: what is served for the want is handed to
@@ -1132,6 +1135,7 @@ impl Lake {
             reads_only,
             clock,
             config: RwLock::new(config),
+            heard: tokio::sync::watch::Sender::new(false),
             wants: Mutex::new(Wants::default()),
             waiting: Mutex::new(BTreeMap::new()),
             declined: Mutex::new(Arc::new(BTreeMap::new())),
@@ -4596,7 +4600,12 @@ impl Lake {
     }
 
     /// Rows past each dataset's retention removed, each removal recorded.
+    /// None before a data configuration is heard: a licence lengthened while
+    /// no lake ran is not in the one kept from before.
     pub fn apply_retention(&self) {
+        if !*self.heard.borrow() {
+            return;
+        }
         for (dataset, rows) in self.rows_per_dataset() {
             tracing::info!(dataset, lake_rows_per_dataset = rows, "rows in force");
         }
@@ -4605,10 +4614,12 @@ impl Lake {
         for dataset in config.datasets.keys() {
             // Read again as its rows are about to go: each may wait its turn
             // for as long as its store waits, and a licence lengthened or
-            // set to keep for ever meanwhile keeps them.
+            // set to keep for ever meanwhile keeps them, as does its dataset
+            // named no longer.
             let past = || {
-                let days = self.config().licence(dataset).retention_days;
-                (days != 0).then(|| crate::store::Past {
+                let config = self.config();
+                let days = config.licence(dataset).retention_days;
+                (days != 0 && config.datasets.contains_key(dataset)).then(|| crate::store::Past {
                     recorded_before_ns: now - i64::from(days) * 86_400 * 1_000_000_000,
                     why: format!(
                         "retention under the dataset's licence: {days} days from when each row \
@@ -7309,6 +7320,7 @@ impl Lake {
         *self.config.write().expect("config poisoned") = DataConfig::from_event(event);
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.heard.send_replace(true);
         // A reader holds it; the writer keeps it, group 0's (step 3d).
         if !self.keeps() {
             return;
@@ -9138,6 +9150,17 @@ pub fn serve_grouped(
     let keeping = Arc::clone(&lake);
     tokio::spawn(async move {
         if keeping.reads_only {
+            return;
+        }
+        // The first round is the configuration's to begin, as it is heard.
+        tracing::info!("retention waits for the data configuration: no row is removed before it");
+        if keeping
+            .heard
+            .subscribe()
+            .wait_for(|heard| *heard)
+            .await
+            .is_err()
+        {
             return;
         }
         let mut every = tokio::time::interval(RETENTION_EVERY);

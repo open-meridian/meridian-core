@@ -168,8 +168,9 @@ fn a_round_of_retention_refused_is_said_each_time_and_the_next_asks_again() {
     assert_eq!(removed(), 1);
 }
 
-/// A licence lengthened, or set to keep for ever, as a round of retention
-/// waits its turn: no row goes that it now keeps.
+/// A licence lengthened, or set to keep for ever, or its dataset taken out
+/// of the configuration, as a round of retention waits its turn: no row goes
+/// that is now kept.
 #[test]
 fn retention_keeps_what_a_licence_changed_as_it_waited_keeps() {
     // Never driven: the served lake's own timer makes no round beside these.
@@ -181,8 +182,8 @@ fn retention_keeps_what_a_licence_changed_as_it_waited_keeps() {
     let store = lake.member(4).with_waits(Duration::from_secs(20));
     let store = Arc::new(store.with_lock_budget(16 * MONTHS));
     let served = ha_lake(&store, "coinbase-1", dataset);
-    let licensed = |retention_days| {
-        let mut licensed = kept(&[dataset]);
+    let licensed = |of: &[&str], retention_days| {
+        let mut licensed = kept(of);
         licensed.licences = vec![meridian_pb::v1::DatasetLicence {
             dataset: dataset.to_string(),
             kept: true,
@@ -192,13 +193,19 @@ fn retention_keeps_what_a_licence_changed_as_it_waited_keeps() {
         served.configured(&licensed);
     };
     // Its row was recorded in 1970: a hundred years keep it.
-    for (days, removed) in [(0, 0), (36_500, 0), (2, 1)] {
-        licensed(1);
+    let named = &[dataset][..];
+    for (of, days, removed) in [
+        (named, 0, 0),
+        (named, 36_500, 0),
+        (&[], 1, 0),
+        (named, 2, 1),
+    ] {
+        licensed(named, 1);
         let (go, reading) = held(&store, &lake.datasets[1]);
         std::thread::scope(|s| {
             let round = s.spawn(|| served.apply_retention());
             assert!(soon(|| store.locks_in_flight().2 == 1), "it never waited");
-            licensed(days);
+            licensed(of, days);
             go.send(()).unwrap();
             round.join().unwrap();
         });
@@ -206,7 +213,7 @@ fn retention_keeps_what_a_licence_changed_as_it_waited_keeps() {
         let removals = store.removals().unwrap();
         let why = removals.iter().filter(|of| of.dataset == dataset);
         let why: Vec<_> = why.map(|of| of.why.contains(": 2 days")).collect();
-        assert_eq!(why, vec![true; removed], "{days} days");
+        assert_eq!(why, vec![true; removed], "{of:?}: {days} days");
     }
 }
 
