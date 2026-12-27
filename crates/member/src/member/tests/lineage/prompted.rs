@@ -290,6 +290,27 @@ async fn a_let_go_rows_token_answers_no_read_of_the_targets_after_its_pages() {
     assert!(took >= Duration::from_millis(200), "{took:?}");
 }
 
+/// The CTO's rule of 2026-12-27: a mark says a token only at the sequence its
+/// row said it at. Past a let-go row's, whose token never wrote what follows,
+/// it is the sequence with none, until its owner's row is read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_let_go_rows_token_is_marked_at_its_own_sequence_alone() {
+    let (record, reader) = at_a_let_go_row(BOUND).await;
+    let mark = || watermark_of(&reader.followed.marks()).partitions.remove(0);
+    assert_eq!(Head::from(&mark()), at(1, 6, 90));
+    reader.rows.refused.store(true, Ordering::SeqCst);
+    hears_91_and_92(&record, &reader).await;
+    assert_eq!(Head::from(&mark()), 92.into(), "past its row");
+
+    *reader.rows.token.lock().unwrap() = Some((1, 7));
+    reader.rows.closed.store(false, Ordering::SeqCst);
+    reader.rows.refused.store(false, Ordering::SeqCst);
+    until("its owner's token marked", || {
+        Head::from(&mark()) == at(1, 7, 92)
+    })
+    .await;
+}
+
 /// A read naming the row's own token, or none, at or below its sequence is
 /// answered at once: all it names is held.
 #[tokio::test(flavor = "multi_thread")]

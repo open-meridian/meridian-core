@@ -38,9 +38,9 @@ pub struct Followed {
     at: Mutex<HashMap<String, Head>>,
     /// Those that stand at a row let go, no owner's row read since: that
     /// row's token says nothing of who owns the partition now, and an open
-    /// may be under one no higher. With each, whether a look its page brought
-    /// decided nothing, and it is left to the tick's.
-    at_let_go: Mutex<BTreeMap<String, bool>>,
+    /// may be under one no higher. With each, the row's sequence, and whether
+    /// a look its page brought decided nothing, and it is left to the tick's.
+    at_let_go: Mutex<BTreeMap<String, (u64, bool)>>,
     /// Whether its store's heads say tokens: one has.
     says_tokens: AtomicBool,
     /// What it begins as its databases answer; none where it began whole.
@@ -100,7 +100,7 @@ impl Followed {
         let mut at_let_go = BTreeMap::new();
         for (item, at) in &start {
             if at.let_go {
-                at_let_go.insert(item.clone(), false);
+                at_let_go.insert(item.clone(), (at.sequence, false));
             }
         }
         Self {
@@ -204,7 +204,7 @@ impl Followed {
         match head.let_go {
             true => {
                 let mut at = self.at_let_go.lock().expect("at let go poisoned");
-                at.insert(partition.to_string(), false);
+                at.insert(partition.to_string(), (head.sequence, false));
             }
             false => self.decided(partition),
         }
@@ -216,7 +216,7 @@ impl Followed {
     /// and if so, whether it is left to the tick's look.
     pub(super) fn at_let_go(&self, partition: &str) -> Option<bool> {
         let at = self.at_let_go.lock().expect("at let go poisoned");
-        at.get(partition).copied()
+        at.get(partition).map(|(_, left)| *left)
     }
 
     /// The look a page of `partition` brought read no owner's row of it:
@@ -224,13 +224,13 @@ impl Followed {
     pub(super) fn leave_to_the_tick(&self, partition: &str) {
         let mut at = self.at_let_go.lock().expect("at let go poisoned");
         at.entry(partition.to_string())
-            .and_modify(|left| *left = true);
+            .and_modify(|(_, left)| *left = true);
     }
 
     /// Whether any partition is left so.
     pub(super) fn leaves_any(&self) -> bool {
         let at = self.at_let_go.lock().expect("at let go poisoned");
-        at.values().any(|left| *left)
+        at.values().any(|(_, left)| *left)
     }
 
     /// The owner's row of `partition` was read, and it stands under its token.
@@ -251,8 +251,21 @@ impl Followed {
         at.get(partition).copied()
     }
 
-    /// Each partition's head as applied, under the token said of it: what a
-    /// reply's watermark says.
+    /// What a reply's watermark says: each partition's head as applied, under
+    /// the token said of it; under none past the sequence of a row let go,
+    /// whose token never wrote what follows.
+    pub fn marks(&self) -> HashMap<String, Head> {
+        let rows = self.at_let_go.lock().expect("at let go poisoned");
+        let mut marks = self.standing();
+        for (partition, at) in marks.iter_mut().filter(|(_, at)| at.let_go) {
+            if rows.get(partition).map(|(row, _)| *row) != Some(at.sequence) {
+                *at = at.sequence.into();
+            }
+        }
+        marks
+    }
+
+    /// Each partition's head as applied, under the token said of it.
     pub fn standing(&self) -> HashMap<String, Head> {
         self.at.lock().expect("followed poisoned").clone()
     }

@@ -954,6 +954,17 @@ mod tests {
         assert_eq!(Head::from(3).having_seen(7.into()), 7.into());
     }
 
+    /// A reader past a let-go row's sequence marks no token: a session its
+    /// write left at 92 is held to 92 still, behind at the next owner's 90.
+    /// Under the let-go row's token it would be answered there without it.
+    #[test]
+    fn a_session_that_sees_a_mark_of_no_token_is_held_to_its_sequence() {
+        let session = Head::from(92).having_seen(92.into());
+        assert_eq!(session, 92.into());
+        assert!(!at(1, 7, 90).answers(&session));
+        assert!(at(1, 7, 90).answers(&Head::from(92).having_seen(at(1, 6, 92))));
+    }
+
     /// Every order the heads of three databases can be merged in, and the
     /// two of them.
     fn merged(heads: [Head; 3]) -> Vec<Head> {

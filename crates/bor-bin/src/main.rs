@@ -494,7 +494,7 @@ fn run() -> Result<(), String> {
                 record.clone(),
                 replica,
                 books_bound,
-                Arc::new(move || applied.standing().into_iter().collect()),
+                Arc::new(move || applied.marks().into_iter().collect()),
             ));
             meridian_bor::service::serve(bus.clone(), reading.clone(), clock());
             member.read(
