@@ -30,10 +30,22 @@ pub struct Answered {
     /// Each item the record names in a database that did not answer: none
     /// has a head above, though a move left one in a database that did.
     pub silent: BTreeMap<String, Silent>,
-    /// `control`'s head in database 0, where it says one: the begin's alone
-    /// ([`NotBegun::begin`]). No reader starts from it, reconciles with it
-    /// or answers with it.
+    /// `control`'s head in database 0, where it says one: what it is begun
+    /// from ([`NotBegun::begin`]). It is in `heads` only where the store says
+    /// so ([`Self::with_control`]).
     pub control: Option<u64>,
+}
+
+impl Answered {
+    /// `control`'s head among the rest: said by a store whose own heads name
+    /// it, and so its replies' watermarks (the book's; the lake's do not).
+    /// Its reader starts from it, begins it, reconciles with it and answers
+    /// with it, as with any other's.
+    pub fn with_control(mut self) -> Self {
+        let control = self.control.map(|head| (crate::CONTROL.to_string(), head));
+        self.heads.extend(control);
+        self
+    }
 }
 
 /// Each of `databases` databases asked for its heads, all at the same time,

@@ -20,6 +20,8 @@ struct Databases {
     /// migrated past its release.
     migrated: AtomicU64,
     asked: AtomicU64,
+    /// Whether the store's heads name `control`: the book's do.
+    names_control: bool,
     /// Done once, after the next look read the heads and before it has them.
     then: Mutex<Option<Then>>,
 }
@@ -30,14 +32,26 @@ impl Databases {
     }
 
     fn with(record: &Arc<Record>, which: u32, silent: bool) -> Arc<Self> {
+        Arc::new(Self::made(record, which, silent))
+    }
+
+    fn of_the_book(record: &Arc<Record>, which: u32, silent: bool) -> Arc<Self> {
         Arc::new(Self {
+            names_control: true,
+            ..Self::made(record, which, silent)
+        })
+    }
+
+    fn made(record: &Arc<Record>, which: u32, silent: bool) -> Self {
+        Self {
             record: Arc::clone(record),
             which,
             silent: AtomicBool::new(silent),
             migrated: AtomicU64::new(0),
             asked: AtomicU64::new(0),
+            names_control: false,
             then: Mutex::default(),
-        })
+        }
     }
 
     /// What a start reads, and a look.
@@ -72,7 +86,10 @@ impl Databases {
         if let Some(then) = self.then.lock().unwrap().take() {
             then();
         }
-        answered
+        match self.names_control {
+            true => answered.map(Answered::with_control),
+            false => answered,
+        }
     }
 
     /// The position of a reader starting from them.
@@ -350,14 +367,14 @@ async fn control_let_go_then_begun_is_read_from_its_own_head_and_no_further_back
     );
 }
 
-/// Its head is the begin's alone: a reply's watermarks name `control` only
+/// The lake's: its head is the begin's alone. A reply's watermarks name `control` only
 /// once a page of it is applied, as a reader started whole names it.
 #[test]
 fn controls_head_is_in_no_position_a_reader_answers_with() {
     let record = Record::of(&[("P0", 2), ("P1", 15), (CONTROL, 40)]);
     for which in [0, 1] {
         let databases = Databases::with(&record, which, true);
-        let left = Arc::new(NotBegun::new("book"));
+        let left = Arc::new(NotBegun::new("lake"));
         let followed = databases.followed(Arc::clone(&left));
         assert_eq!(left.refuses(CONTROL).is_some(), which == 0);
         assert_eq!(followed.heads().get(CONTROL), None, "at the start");
@@ -369,4 +386,49 @@ fn controls_head_is_in_no_position_a_reader_answers_with() {
             [("P0".into(), 2), ("P1".into(), 15)].into()
         );
     }
+}
+
+/// A page of the book naming no account is marked with `control`'s head, and
+/// the next read names it. With none in the reader's position, each waited
+/// out its bound and was the primary's until a page of `control` was heard.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_naming_controls_head_is_answered_here_by_a_reader_of_the_book() {
+    let record = Record::of(&[("P0", 2), ("P1", 15), (CONTROL, 40)]);
+    let databases = Databases::of_the_book(&record, 1, false);
+    let (bus, _followed, applied) = started("member-test-control-named", &databases).await;
+    let reads = bus.reads_after();
+    // No wait: here at once, or from the primary.
+    reads.set_bound(Duration::ZERO);
+    let held = |head: u64| {
+        let named = meridian_pb::v1::Watermark {
+            partitions: vec![meridian_pb::v1::PartitionSequence {
+                partition: CONTROL.into(),
+                sequence: head,
+                ..Default::default()
+            }],
+        };
+        reads.hold("platform.book.query.list-orders", &named)
+    };
+    assert_eq!(held(40), Ok(meridian_bus::read_after::Held::Here));
+
+    // Committed and heard by nobody: a reconcile's to find.
+    record.head(CONTROL, 41);
+    record.shape.lock().unwrap().control_epoch += 1;
+    until("control reconciled", || {
+        held(41) == Ok(meridian_bus::read_after::Held::Here)
+    })
+    .await;
+    assert_eq!(*applied.changes.lock().unwrap(), [41]);
+}
+
+/// Begun as database 0 answers, with no page of it heard.
+#[test]
+fn control_begun_late_is_in_the_position_a_reader_of_the_book_answers_with() {
+    let record = Record::of(&[("P0", 2), ("P1", 15), (CONTROL, 40)]);
+    let databases = Databases::of_the_book(&record, 0, true);
+    let followed = databases.followed(Arc::new(NotBegun::new("bor")));
+    assert_eq!(followed.heads().get(CONTROL), None);
+    databases.silent.store(false, Ordering::SeqCst);
+    followed.begin().unwrap();
+    assert_eq!(followed.heads().get(CONTROL), Some(&40));
 }

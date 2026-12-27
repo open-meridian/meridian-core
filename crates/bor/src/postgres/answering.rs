@@ -49,9 +49,10 @@ impl PostgresStore {
         named: &BTreeMap<String, Option<u32>>,
         ask: impl Fn(&Self) -> Result<HashMap<String, u64>> + Sync,
     ) -> std::result::Result<Answered, String> {
-        not_begun::heads_answering(named, databases.len() as u32, |d| {
+        let answered = not_begun::heads_answering(named, databases.len() as u32, |d| {
             ask(&databases[d as usize]).map_err(|failed| failed.to_string())
-        })
+        });
+        answered.map(Answered::with_control)
     }
 
     /// Whether its database answers at all, whatever it holds.

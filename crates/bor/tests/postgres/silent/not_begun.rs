@@ -328,4 +328,9 @@ fn a_database_migrated_past_a_running_reader_is_read_to_reconcile_and_not_to_beg
     let running = PostgresStore::heads_to_reconcile(&stores, &named).unwrap();
     assert!(running.silent.is_empty(), "{running:?}");
     assert!(running.heads.contains_key(&there), "{running:?}");
+    // The book's heads name `control`, in database 0.
+    for read in [start, running] {
+        assert!(read.control.is_some(), "{read:?}");
+        assert_eq!(read.heads.get("control").copied(), read.control);
+    }
 }

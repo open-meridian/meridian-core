@@ -101,8 +101,10 @@ impl Followed {
         }
         let answered = (beginning.to_begin)()?;
         let left = beginning.left.begin(&answered, |begun| {
-            // `control`'s is the follower's alone, until a page is applied.
-            if begun.item != meridian_changes::CONTROL {
+            // `control` has a position only in a store whose heads name it:
+            // in another, the follower's alone until a page is applied.
+            let named = answered.heads.contains_key(&begun.item);
+            if named || begun.item != meridian_changes::CONTROL {
                 self.set(&begun.item, begun.head);
             }
             beginning.begun.lock().expect("begun poisoned").push(begun);
