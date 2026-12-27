@@ -15,11 +15,11 @@ use std::time::Duration;
 
 use meridian_bus::bus_tables::REQUESTS;
 use meridian_bus::routing::ANY;
-use meridian_bus::{Backend as _, Bus, BusError, Envelope, MessageMeta, NatsBackend};
+use meridian_bus::{Backend as _, Bus, BusError, Envelope, NatsBackend};
 use meridian_changes::groups::Groups;
 
 use super::as_the_runtime::{held, runtime_bus};
-use super::what_answers::{answered_at, asker, is_no_change_log};
+use super::what_answers::{answered_at, asked_as_tests, asker, is_no_change_log};
 
 /// The lake's rows the contract gives to its readers.
 fn readers_rows() -> BTreeSet<&'static str> {
@@ -197,9 +197,9 @@ async fn a_write_on_any_in_its_handler_as_the_serving_on_ends_is_answered_before
     let asker = asker().await;
     let asked = tokio::spawn(async move {
         let envelope = Envelope {
+            meta: asked_as_tests(WRITE, "0000".to_string()),
             payload_type: "write".to_string(),
             payload: b"0000".to_vec(),
-            ..Default::default()
         };
         asker.request(WRITE, envelope, ASKED_WITHIN).await
     });
@@ -441,11 +441,7 @@ async fn write_within(
     within: Duration,
 ) -> Result<Envelope, BusError> {
     let envelope = Envelope {
-        meta: Some(MessageMeta {
-            message_id: format!("{at}-{:?}", std::time::Instant::now()),
-            topic: WRITE.to_string(),
-            ..Default::default()
-        }),
+        meta: asked_as_tests(WRITE, format!("{at}-{:?}", std::time::Instant::now())),
         payload_type: "write".to_string(),
         payload: format!("{at:04}").into_bytes(),
     };
