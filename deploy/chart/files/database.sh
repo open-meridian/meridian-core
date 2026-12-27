@@ -102,13 +102,19 @@ trap 'kill -TERM "$pid" 2>/dev/null; wait "$pid"; exit $?' TERM INT
         # postgresql.conf, reloads nothing and holds no restart pending
         # (4.0.6, postgresql/config.py reload_config), and is given the same
         # settings no second time. So neither says pending, for good, of a
-        # server started on the old ones a moment before. A server running
-        # on another value of a setting read only at start than the
-        # cluster holds now is pending here too, whatever either says: than
-        # Patroni's dynamic settings as its API gives them at each pass,
-        # never than this pod's own (PATRONI_DYNAMIC), which in a roll is
-        # the old release's on every member not yet replaced, long after it
-        # restarted onto the new.
+        # server started on the old ones a moment before. What a server
+        # runs on is known to its own member alone, and no other waits for
+        # it or keeps from handing over to it. So a member whose server
+        # runs on another value of a setting read only at start than the
+        # cluster holds now, Patroni saying nothing pending for it,
+        # restarts nothing of itself: it asks its own Patroni to look again
+        # (POST /reload: on a running server reload_config then compares
+        # pg_settings with the settings it kept, writes them and holds the
+        # restart pending), every member sees that, and the order above does
+        # the rest. Compared with Patroni's dynamic settings as its API
+        # gives them at each pass, never with this pod's own
+        # (PATRONI_DYNAMIC), which in a roll is the old release's on every
+        # member not yet replaced, long after it restarted onto the new.
         decide='
 import json, sys
 me = sys.argv[1]
@@ -116,16 +122,18 @@ members = json.load(sys.stdin).get("members", [])
 here = len(sys.argv) > 2 and sys.argv[2] not in ("", "0")
 # What this server runs on ("name=value ...", nothing where it does not
 # answer) against the dynamic settings the cluster holds now, of the same
-# names (Patroni, asked for its /config; nothing where it does not answer).
+# names (Patroni, asked for its /config; nothing where it does not answer,
+# or holds no parameters).
+differs = False
 try:
-    given = json.loads(sys.argv[4]).get("postgresql", {}).get("parameters", {})
+    given = (json.loads(sys.argv[4]).get("postgresql") or {}).get("parameters") or {}
     runs = dict(pair.split("=", 1) for pair in sys.argv[3].split() if "=" in pair)
-    here = here or any(name in given and str(given[name]) != value for name, value in runs.items())
-except (IndexError, ValueError, AttributeError):
+    differs = any(name in given and str(given[name]) != value for name, value in runs.items())
+except (IndexError, ValueError, AttributeError, TypeError):
     pass
 mine = next((m for m in members if m.get("name") == me), None)
 if not mine or not (mine.get("pending_restart") or here):
-    print("none"); sys.exit()
+    print("reload" if mine and differs else "none"); sys.exit()
 # Asked of Patroni where it says so itself; where only Postgres does, a
 # restart Patroni is asked for whatever it holds pending.
 restart = "restart" if mine.get("pending_restart") else "restart-whatever"
@@ -155,14 +163,16 @@ elif any(m.get("pending_restart") and m.get("role") not in ("leader", "standby_l
 else:
     print(restart)
 '
-        # INTERIM(v32): lowering the database's max_connections (fewer writer groups, members or plugins) or max_locks_per_transaction where it runs standbys (ha) is not applied: one standby restarts every 10 s, each time onto the higher value its primary still runs on, and the leader waits for it, so an upgrade that lowers the connections has its migration wait 300 s and fail saying the database allows more than the release gives it; writes go on, the other standby acknowledging them; instead, upgrade to no standbys (tolerant) with the lower setting and then back to ha; until the leader restarts first for a lowered setting
-        # Where Patroni does not say so itself -- only Postgres does, or
-        # the server runs on another value -- once for as long as this
-        # member runs: a setting it can never take (one lowered below its
-        # primary's) stays pending whatever is restarted, and is never
-        # restarted for, or handed over for, again and again.
+        # INTERIM(v32): lowering the database's max_connections (a lower lake.maxWriterGroups or bor.maxWriterGroups, fewer dashboard copies, a lower database.brought.maxConnections) or its max_locks_per_transaction where it runs standbys (ha) or a read replica (readReplicas: 1) is not applied: the lowest-named standby restarts for good, each time ten seconds after it is back, onto the higher value its primary still runs on, and the leader waits for it; an upgrade that lowers the connections has its migration wait 300 s and fail saying the database allows more than the release gives it, and one that lowers only the locks migrates while the standby still restarts for good; writes go on, in ha the other standby acknowledging them; instead, upgrade to the tolerant profile with readReplicas 0 and the lower setting, then back; until the leader restarts first for a lowered setting
+        # Where only Postgres says so, once for as long as this member
+        # runs: such a restart or handover is never asked again and again.
+        # Where Patroni says so itself nothing bounds it (the row above).
+        # And a server still on another value after Patroni looked again,
+        # or after a restart, is said once.
         waited=""
         whatever=""
+        looked=""
+        still=""
         while sleep 10; do
           # As this member's own server says it: the settings it holds
           # pending a restart, none where it does not answer.
@@ -182,6 +192,18 @@ else:
             ;;
           esac
           case "$said" in
+          reload)
+            if [ -n "$looked" ] && [ -z "$still" ]; then
+              echo "database.sh: this server still runs on another value of a setting read only at start than the cluster holds (${runs}), after Patroni was asked to look again or to restart; asked at each pass" >&2
+              still=said
+            fi
+            if api reload -o /dev/null -u "patroni:${PATRONI_RESTAPI_PASSWORD}" -X POST 2>/dev/null; then
+              if [ -z "$looked" ]; then
+                echo "database.sh: this server runs on another value of a setting read only at start than the cluster holds (${runs}) and no restart is pending; Patroni asked to look again"
+              fi
+              looked=asked
+            fi
+            ;;
           wait*)
             if [ "$said" != "$waited" ]; then
               echo "database.sh: a setting read only at start is pending here; ${said}"
@@ -194,6 +216,7 @@ else:
             if api restart -o /dev/null -u "patroni:${PATRONI_RESTAPI_PASSWORD}" -X POST \
                 -H 'Content-Type: application/json' --data "$pending" 2>/dev/null; then
               echo "database.sh: restarted for a setting read only at start"
+              looked=asked
               if [ "$said" = restart-whatever ]; then whatever=asked; fi
             else
               echo "database.sh: a setting read only at start is pending and the restart was refused; asked again" >&2
