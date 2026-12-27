@@ -306,7 +306,7 @@ fn a_first_row_not_known_to_have_landed_is_read_by_the_write_asked_again() {
         });
     let (one, _) = writer_opening(1, &lake.url, &lake.record, open);
     match write(&one, &dataset, "n0") {
-        Err(StoreError::Unavailable(words)) => {
+        Err(StoreError::RecordUnread(words)) => {
             assert!(words.contains("not known whether it landed"), "{words}");
         }
         other => panic!("not asked again: {other:?}"),
@@ -1066,7 +1066,7 @@ fn a_first_row_on_a_frozen_record_is_not_known_in_time() {
     let (store, of) = (Arc::clone(&one), dataset.clone());
     std::thread::spawn(move || say.send(write(&store, &of, "n0")));
     match said.recv_timeout(std::time::Duration::from_secs(8)) {
-        Ok(Err(StoreError::Unavailable(words))) => {
+        Ok(Err(StoreError::RecordUnread(words))) => {
             assert!(words.contains("not known whether it landed"), "{words}");
         }
         other => panic!("held, or not asked again: {other:?}"),

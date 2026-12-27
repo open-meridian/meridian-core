@@ -161,6 +161,8 @@ async fn a_lake_reader_started_beside_a_silent_database_serves_the_rest_and_begi
         backend,
         Arc::new(meridian_clock::SystemClock),
     ));
+    // As the dashboard's own asks are, never a plugin's in its scope.
+    bus.send_as("dashboard").unwrap();
 
     // Never dropped: the last of a store ends off the runtime.
     std::mem::forget(stores[0].0.clone());
@@ -363,6 +365,7 @@ async fn a_book_reader_started_beside_a_silent_database_serves_the_rest_and_begi
     let backend = Arc::new(NatsBackend::connect(&broker).await.unwrap());
     let clock = Arc::new(meridian_clock::SystemClock);
     let bus = Arc::new(Bus::single("dashboard-1", backend, clock));
+    bus.send_as("dashboard").unwrap();
     // The conductor's word on each account, which a first placement asks.
     let held = meridian_domain::v1::Accounts {
         accounts: [&near, &far]
