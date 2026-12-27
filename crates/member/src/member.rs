@@ -62,7 +62,8 @@ use asked::Asked;
 pub use followed::{starts_as_reader, Followed};
 pub use lineage::DROPPED;
 use lineage::{
-    applied_of, holds, timed_out, Applied, Lineage, Looked, Tail, DIVERGED, LINEAGE, REFUSED,
+    applied_of, holds, timed_out, Applied, Lineage, Looked, Reached, Tail, DIVERGED, LINEAGE,
+    REFUSED,
 };
 use minding::minding;
 #[cfg(test)]
@@ -3243,14 +3244,6 @@ fn verified(
     Ok(())
 }
 
-/// How far a catch-up came: where the partition stands, and the change it
-/// last applied, where it applied any, with the epochs of all it did.
-struct Reached {
-    head: u64,
-    last: Option<Applied>,
-    epochs: followed::Epochs,
-}
-
 /// Read a partition's changes after `from` from the writer, page by page,
 /// to its head, each page verified and applied before the next is read.
 /// How far it came is answered whether or not it reached the head: a page
@@ -3279,11 +3272,7 @@ async fn catch_up(
     chains: &mut HashMap<String, meridian_changes::integrity::Chain>,
     following: Option<&Following>,
 ) -> (Reached, Result<(), String>) {
-    let mut reached = Reached {
-        head: from,
-        last: None,
-        epochs: Some(BTreeSet::new()),
-    };
+    let mut reached = Reached::at(from);
     let read = read_to_head(
         bus,
         domain,
@@ -3377,17 +3366,9 @@ async fn read_to_head(
         }
         after = next;
         known = known.max(rising);
-        let epochs = page.changes.iter().map(|change| change.epoch);
-        reached.epochs.get_or_insert_default().extend(epochs);
-        if let Some(change) = page.changes.last() {
-            reached.head = after;
-            reached.last = Some(applied_of(change));
-        }
+        reached.by(&page.changes);
         if page.changes.is_empty() || after >= page.head {
-            reached.head = after.max(page.head);
-            if reached.head > after {
-                reached.epochs = None;
-            }
+            reached.ends_at(page.head);
             return Ok(());
         }
     }

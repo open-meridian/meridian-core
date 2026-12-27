@@ -12,7 +12,7 @@
 //! ([`Lineage::read_back`]), as one does whose rows could not be read or say
 //! no token, under its old token.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -20,6 +20,7 @@ use meridian_bus::read_after::Head;
 use meridian_bus::{Bus, Subscription};
 use prost::Message as _;
 
+use super::followed::Epochs;
 use super::{Behind, Following, Gap};
 
 /// The change log's tail as subscribed to, and the generation of the record
@@ -230,6 +231,43 @@ pub(super) fn applied_of(change: &meridian_changes::Change) -> Applied {
         change.epoch,
         meridian_changes::integrity::digest(&change.body),
     )
+}
+
+/// How far a catch-up came: where the partition stands, and the change it
+/// last applied, where it applied any, with the epochs of all it did.
+pub(super) struct Reached {
+    pub(super) head: u64,
+    pub(super) last: Option<Applied>,
+    pub(super) epochs: Epochs,
+}
+
+impl Reached {
+    /// Where one begins, nothing applied yet.
+    pub(super) fn at(head: u64) -> Self {
+        Self {
+            head,
+            last: None,
+            epochs: Some(BTreeSet::new()),
+        }
+    }
+
+    /// `changes` applied, in order, from where it stands.
+    pub(super) fn by(&mut self, changes: &[meridian_changes::Change]) {
+        let Some(last) = changes.last() else { return };
+        self.head = last.sequence;
+        self.last = Some(applied_of(last));
+        let epochs = changes.iter().map(|change| change.epoch);
+        self.epochs.get_or_insert_default().extend(epochs);
+    }
+
+    /// The record's head read at `head`: past the last change it said, who
+    /// wrote up to there is not known.
+    pub(super) fn ends_at(&mut self, head: u64) {
+        if head > self.head {
+            self.head = head;
+            self.epochs = None;
+        }
+    }
 }
 
 /// The words a catch-up refuses with where the record's head is below what
