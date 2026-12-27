@@ -219,7 +219,7 @@ impl Spread {
 
     /// `partitions`' heads where this member's map sends a read of each,
     /// and those not open there as routed.
-    fn heads_routed(&self, partitions: &[String]) -> Result<(Mark, Vec<String>)> {
+    pub(super) fn heads_routed(&self, partitions: &[String]) -> Result<(Mark, Vec<String>)> {
         let mut heads = Mark::new();
         let mut shares: BTreeMap<u32, Share> = BTreeMap::new();
         for partition in partitions {

@@ -1265,11 +1265,25 @@ impl Store for Spread {
         &self,
         read: &InstructionsRead,
     ) -> Result<Page<meridian_domain::v1::TradingInstruction>> {
-        self.fan("", &read.cursor, read.limit, |store, cursor, limit| {
+        // `control`'s head, on every page: one from the other databases alone
+        // names none, and is not at 0 of it. Read before the page's rows, so
+        // never past what they were read at (M2 section 5, rule 3).
+        let control = match self.count() {
+            1 => Mark::new(),
+            _ => {
+                self.heads_routed(&[crate::store::CONTROL_PARTITION.to_string()])?
+                    .0
+            }
+        };
+        let page = self.fan("", &read.cursor, read.limit, |store, cursor, limit| {
             let mut part = read.clone();
             part.cursor = cursor.to_string();
             part.limit = limit;
             store.instructions(&part)
+        });
+        page.map(|mut page| {
+            page.as_of.extend(control);
+            page
         })
     }
 

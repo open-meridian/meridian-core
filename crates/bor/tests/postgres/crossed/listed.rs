@@ -156,3 +156,61 @@ async fn control_is_marked_at_the_first_databases_head_alone() {
     assert_eq!(one.get(CONTROL_PARTITION), None, "the second database's");
     blocking(move || drop(h));
 }
+
+/// Every page of a listing of the trading instructions says `control`'s head,
+/// in its watermark and as `control_sequence`, though the first database has
+/// given all of its own by then: a caller that keeps the last page's took it
+/// for 0, and never let a lifted instruction go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn every_page_of_the_instructions_says_controls_head() {
+    use meridian_bor::order_service::{LIST_TRADING_INSTRUCTIONS, SET_TRADING_INSTRUCTION};
+    use meridian_bor::store::CONTROL_PARTITION;
+    let (h, _, second, _) = one_in_each().await;
+    let by_instance = TradingInstructionTarget {
+        instance_id: unique("plugin"),
+        ..Default::default()
+    };
+    let by_account = TradingInstructionTarget {
+        account_id: second,
+        ..Default::default()
+    };
+    for ((bus, _), target) in [(&h.zero, by_instance), (&h.one, by_account)] {
+        let set = SetTradingInstructionRequest {
+            target: Some(target),
+            value: TradingInstructionValue::Pause as i32,
+            reason: "pause".into(),
+            setter_level: SetterLevel::DeploymentAdmin as i32,
+            idempotency_key: String::new(),
+        };
+        send_order(bus, SET_TRADING_INSTRUCTION, &set, Some(PERSON), None)
+            .await
+            .unwrap();
+    }
+    let control = [CONTROL_PARTITION.to_string()];
+    let head = blocking(|| h.zero.1.database(0).heads_of(&control)).unwrap()[CONTROL_PARTITION];
+    assert!(head.sequence > 0 && head.epoch > 0, "{head}");
+    let (mut pages, mut cursor) = (Vec::new(), String::new());
+    loop {
+        let read = ListTradingInstructionsRequest {
+            page_size: 1,
+            cursor,
+            ..Default::default()
+        };
+        let given = send_order(&h.zero.0, LIST_TRADING_INSTRUCTIONS, &read, None, None).await;
+        let page = ListTradingInstructionsReply::decode(&given.unwrap()[..]).unwrap();
+        let mark = page.watermark.unwrap_or_default().partitions;
+        let marked = mark.iter().find(|at| at.partition == CONTROL_PARTITION);
+        pages.push((
+            page.control_sequence,
+            marked.map(|at| (at.epoch, at.sequence)),
+        ));
+        cursor = page.next_cursor;
+        if cursor.is_empty() {
+            break;
+        }
+    }
+    assert!(pages.len() > 1, "{pages:?}");
+    let every = (head.sequence, Some((head.epoch, head.sequence)));
+    assert!(pages.iter().all(|page| *page == every), "{head}: {pages:?}");
+    blocking(move || drop(h));
+}
