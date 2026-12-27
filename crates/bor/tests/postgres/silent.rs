@@ -32,7 +32,7 @@ mod places;
 #[path = "silent/reads.rs"]
 mod reads;
 #[path = "silent/record.rs"]
-mod record;
+pub(super) mod record;
 
 /// A database named by a host that is not this one, as CI's is
 /// (`core-postgres:5432`; run 51527790962), is reached through the

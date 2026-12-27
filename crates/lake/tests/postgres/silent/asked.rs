@@ -77,6 +77,34 @@ fn a_members_start_waits_in_time_for_a_record_that_never_answers() {
     store.look_out_of_reach().expect("the record answers");
 }
 
+/// A read delivered to a member that has not heard yet where the lake's
+/// ranges are: refused UNAVAILABLE with a retry-after, the control database
+/// named. Before, in words alone, with no status.
+#[test]
+fn a_read_delivered_before_the_record_says_what_is_in_reach_is_told_to_be_asked_again() {
+    let lake = Lake::new();
+    let (dataset, subject) = lake.standing_in(0, "reach");
+    let kept = seeded("lake_record_reach", 2, &[]);
+    let record = Record::behind(&kept);
+    let (stores, _member) = lake.fresh();
+    let store = stores[0].clone();
+    store.places_through_record(record.open.clone(), mover_of(&kept));
+    record.hangs_after(0);
+    let refused = in_time(move || {
+        meridian_bus::routing::asked::within_any(|| {
+            let read = store.read(&first_day(&dataset, &subject)).map(drop);
+            read.map_err(|failed| failed.on_the_bus())
+        })
+    });
+    let refused = refused.expect_err("a read before the record answers");
+    let status = meridian_bus::read_refusal_status(&refused).map(|(status, _, _)| status);
+    let unavailable = Some(meridian_bus::RefusalStatus::Unavailable);
+    assert_eq!(status, unavailable, "{refused}");
+    let after = meridian_bus::refusal_retry_after(&refused);
+    assert_eq!(after, Some(1), "{refused}");
+    assert!(refused.contains(CONTROL_SILENT), "{refused}");
+}
+
 /// A move by hand reads its range's row before it is intended, under the
 /// lock every move takes: refused in time, nothing intended, and the next
 /// is made.

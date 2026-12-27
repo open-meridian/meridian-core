@@ -16,7 +16,7 @@ const READ_WITHIN: Duration = Duration::from_secs(2);
 
 /// Group 0's member over `h`'s databases, its sessions on the record made
 /// by `open`.
-fn asking(
+pub(in super::super) fn asking(
     h: &TwoDatabases,
     open: impl Fn() -> Result<postgres::Client, String> + Send + Sync + 'static,
 ) -> Arc<Spread> {

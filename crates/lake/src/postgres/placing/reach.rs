@@ -51,7 +51,7 @@ impl PostgresStore {
             None => self.looked_out_of_reach(),
         };
         let out = out.map_err(|failed| {
-            StoreError::Unavailable(format!(
+            StoreError::RecordUnread(format!(
                 "where the lake's ranges are could not be read: {failed}: ask again"
             ))
         })?;
