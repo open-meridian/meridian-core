@@ -63,14 +63,18 @@ def a_step_down_says_the_refusal_of_its_own_store(holds):
     holds(faults == [] and "shown of its login" in allowed[0], True, f"a refused login's step-down passes ({faults})")
     holds(judged("instrument", *STEPPED)[0] == [], True, "a store refused on its connections steps down as before")
     for what, component, said in (("no refused login in its log", "conductor", [login]),
-                                  ("a refusal before its last loss alone", "conductor", [refused, lost, login]),
+                                  ("a login taken again since", "conductor", [lost, refused, "INFO async_nats: event: connected", login]),
                                   ("the other cause", "conductor", [lost, refused, CAUSE]),
                                   ("a refusal on its connections alone", "conductor", [*STEPPED[:-1], login]),
                                   ("a login's words", "instrument", [lost, refused, login]),
                                   ("a login's refusal and its own cause", "instrument", [lost, refused, CAUSE])):
         holds(len(judged(component, *said)[0]) == 1, True, f"planted: the {component}'s step-down with {what} fails")
     holds(len(judged("conductor", lost, refused, login, exit_=1)[0]) == 1, True, "planted: any other exit fails")
-    holds(rolls.login_refused([REFUSAL], whole=False) is None, True, "lines not reaching the loss show nothing")
+    connected = "INFO async_nats: event: connected"
+    holds(judged("conductor", lost, refused, lost, login)[0] == [], True, "its second client's loss ends no refusal")
+    holds(len(judged("conductor", lost, refused, connected, lost, login)[0]) == 1, True,
+          "planted: a login refused before its last connection was made fails")
+    holds(rolls.login_refused([REFUSAL], whole=False) is None, True, "lines not reaching the last connection show nothing")
 
 
 def self_test(holds):

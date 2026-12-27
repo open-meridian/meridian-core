@@ -47,7 +47,8 @@ def kept_as_ruled(name, component, copies, leased=True):
     `name`, `component`'s, are not as ruled; nothing where they are. `copies` is one
     `(pod, ready, phase, restarts, exits, before, now)` each: `before` what
     its container said before it last ended, `now` its lines on the
-    connection it has (after its last loss of one).
+    connection it has (after its last loss of one; of a refused login, since
+    the last connection any client of its made).
 
     The refusal and the step-down's cause are its store's: of its login, for
     one that signs in as itself (`by_its_own_login`), else of what it asks

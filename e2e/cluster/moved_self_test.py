@@ -19,6 +19,7 @@ LOGIN = 'ERROR meridian_bus::nats::login: the broker refused this member\'s logi
 STANDBY = "WARN a standby: not ready, the broker refuses its login connection=78"
 ASKED = "WARN a standby: not ready, the broker refused its ask on this connection connection=78"
 LOST = f"INFO async_nats: {DISCONNECTED}"
+CONNECTED = "INFO async_nats: event: connected"
 
 
 def a_store_on_a_login_the_broker_knows(holds):
@@ -88,7 +89,7 @@ def a_moved_leased_store_rolled_back_across_the_grammar_serves_nothing(holds, ju
                         workload("dashboard", 2, 1, 1, strategy=NO_SURGE), workload("launcher", 2, 2, 2, strategy=SURGE)])
     # What must stay a fault, each by itself.
     judged(False, "a kept copy silent about its refusal on the connection it has now",
-           said=said(conductor_new_b=f"{moved.AGAIN}\n{STANDBY}\n{LOST}\nINFO connected"))
+           said=said(conductor_new_b=f"{moved.AGAIN}\n{STANDBY}\n{LOST}\n{CONNECTED}"))
     judged(False, "a kept copy whose refusal was its container's before", said=said(conductor_new_b=f"{LOGIN}\n{moved.AGAIN}"))
     for what, words in (("the bus's line", BUS), ("a standby's word", ASKED)):
         judged(False, f"a store that signs in as itself saying {what} of a refusal on a connection, and none of its login",
@@ -129,6 +130,15 @@ def a_moved_leased_store_rolled_back_across_the_grammar_serves_nothing(holds, ju
             "said": {"lake-new-a": f"{CAUSE}\n{moved.AGAIN}\n{STANDBY}", "lake-new-b": f"{moved.AGAIN}\n{STANDBY}",
                      "lake-old-x": AHEAD, "lake-reader-old-x": AHEAD}}
     judged(True, "the lake's, its one reader replaced and ended on the schema", moved_stores=("lake",), **lake)
+    # In ha its writer has two clients: a refused login is read since the last connection either made.
+    for want, what, *lines in ((True, "both lost, then refused", LOST, LOST, LOGIN),
+                               (True, "one lost and refused, then the other lost", LOST, LOGIN, LOST),
+                               (True, "refused, connected, and refused again", LOST, LOGIN, CONNECTED, LOST, LOGIN, LOST),
+                               (False, "one refused, then connected again", LOST, LOGIN, CONNECTED),
+                               (False, "one refused, the other lost, then connected again", LOST, LOGIN, LOST, CONNECTED),
+                               (False, "connected again and lost since, no refusal said", LOST, LOGIN, CONNECTED, LOST)):
+        judged(want, f"the lake's two clients, {what}", moved_stores=("lake",),
+               **{**lake, "said": {**lake["said"], "lake-new-b": "\n".join([moved.AGAIN, CONNECTED, CONNECTED, *lines])}})
     two = {**lake, "deployments": [lake["deployments"][0], workload("lake-reader", 2, 1, 0, strategy=NO_SURGE),
                                    lake["deployments"][2]]}
     reader = copy("lake-reader-new-a", OURS, False)
@@ -154,15 +164,16 @@ def a_kept_copys_words_are_read_from_its_last_connection(holds):
         elif "--previous" in args:
             Done.stdout = CAUSE if args[4] == "conductor-new-a" else ""
         elif args[4].startswith("conductor-new"):
-            Done.stdout = f"{BUS}\nINFO earlier\n{LOST}\nINFO connected\n{STANDBY}"
+            # Two clients: the second loses its connection once the first's login was refused.
+            Done.stdout = "\n".join([LOGIN, CONNECTED, *["INFO earlier"] * 300, LOST, LOGIN, LOST, STANDBY])
         elif args[4] == "dashboard-new-a":
             Done.stdout = f"{LOST}\n{BUS}\n" + "WARN the access records could not be read\n" * 60
         else:
             Done.stdout = AHEAD if args[4] == "conductor-old-x" else ""
         return Done
     _, why, told = rollback_read("ns", "fo", ["config"], OURS, run=cluster, across=True, leased=["conductor"])
-    holds(told.get("conductor-new-a") == f"{CAUSE}\n{moved.AGAIN}\n{LOST}\nINFO connected\n{STANDBY}", True,
-          "a kept copy's words: before it ended, then this run from its last connection on")
+    holds(told.get("conductor-new-a") == f"{CAUSE}\n{moved.AGAIN}\n{LOST}\n{LOGIN}\n{LOST}\n{STANDBY}", True,
+          "a kept copy's words: before it ended, then this run from its first loss since its last connection on")
     holds(why == [], True, f"the release read so is as ruled, the dashboard's refusal sixty lines back ({why})")
     _, why, _ = rollback_read("ns", "fo", ["config"], OURS, run=cluster, across=True)
     holds(bool(why), True, "and read with no leased store named, it is not")
