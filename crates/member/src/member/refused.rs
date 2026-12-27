@@ -16,6 +16,13 @@
 //! rolled, serves nobody, and kept its Lease: its Deployment waited on
 //! standbys that could not hear it, for good (PR 254, run 51472980591).
 //!
+//! **Refused at the login**, a writer has no connection for anything to be
+//! refused on. Where a server has refused its login since its connection
+//! was lost, for one lease duration, every server is asked of it once
+//! more: it gives its Lease up only if one answered and each that answered
+//! refused. With one server, a reload in the very moment of that round can
+//! refuse a right login: the writer then steps down once, nothing wrong.
+//!
 //! **Its gate is `asked.rs`'s, and neither lands without the other.** The
 //! subscription counted is the one its standbys ask -- the change log's
 //! `read-changes` -- because that is the refusal a standby sees from its
@@ -38,7 +45,8 @@
 //!   down unless both events are dropped twice running.
 //! - **A broker that is down or restarting is no refusal** (M5 7.2: no
 //!   seat changes because the broker restarted): nothing is refused on no
-//!   connection, and the count begins again on the next.
+//!   connection, and the count begins again on the next. A login refused
+//!   is the case above.
 //! - **A drain at the same moment** ends the writer by its stop: told to
 //!   stop and serving on, or its Lease already given up, it is not stepped
 //!   down. Looked for before its connection is made again, after its
