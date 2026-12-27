@@ -281,3 +281,24 @@ fn a_later_read_is_not_waited_for_past_its_callers_deadline() {
     go.send(()).unwrap();
     other.join().unwrap();
 }
+
+/// A write past the share whose request worked its whole wait before it
+/// first asked for room is recorded all the same, where it is alone; not
+/// where its caller's own deadline is past.
+#[test]
+fn a_write_past_the_share_is_recorded_after_its_requests_slow_work() {
+    let lake = Lake::of(1);
+    let (store, dataset) = (lake.member_of(A_WRITE - 1), &lake.datasets[0]);
+    let asked = |key: &str, by: Duration| {
+        let row = vec![trade(dataset, key, "INS-1", FROM_NS + 1)];
+        within_deadline(Some(Instant::now() + by), || {
+            requested(|| {
+                std::thread::sleep(WAIT + Duration::from_millis(100));
+                store.record(dataset, row, 2)
+            })
+        })
+    };
+    assert_eq!(asked("m1", 20 * WAIT).unwrap().recorded, 1);
+    let refused = asked("m2", WAIT).unwrap_err();
+    assert!(matches!(refused, StoreError::Held(_)), "{refused:?}");
+}

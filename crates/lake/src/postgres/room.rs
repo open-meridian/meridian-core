@@ -21,7 +21,9 @@ use meridian_clock::Deadline;
 use postgres::{GenericClient, Transaction};
 
 use super::{unavailable, Connection, PostgresStore, Result, StoreError};
-use crate::gate::{Asks, Gate, LockTables, NoRoom, Place, A_MONTH_READ, A_MONTH_WRITTEN};
+use crate::gate::{
+    in_its_own_time, Asks, Gate, LockTables, NoRoom, Place, A_MONTH_READ, A_MONTH_WRITTEN,
+};
 use crate::leaves::MONTHS_A_TRANSACTION;
 use crate::row::Observation;
 
@@ -232,6 +234,10 @@ impl Waits {
     }
 }
 
+/// How long a look at the server whose wait is spent is given to find a
+/// session ([`PostgresStore::room`]).
+const A_LOOK: Duration = Duration::from_millis(50);
+
 /// What the other sessions of `client`'s server hold in its lock table.
 fn held_by_others(client: &mut impl GenericClient) -> Result<u64> {
     let held: i64 = client
@@ -302,23 +308,37 @@ impl PostgresStore {
     /// Room for `locks`, waited for until `end`, and no longer than the
     /// request this thread answers may still wait.
     fn room(&self, asks: Asks, locks: u64, end: Deadline) -> Result<Place> {
-        Waits::of_this_request().for_room(|until| self.room_by(asks, locks, end, until))
+        let waits = Waits::of_this_request();
+        waits.for_room(|until| self.room_by(asks, locks, end, until, waits.gone))
     }
 
-    /// [`Self::room`], its request waiting until `waits`.
+    /// [`Self::room`], its request waiting until `waits` and its caller
+    /// `gone` where it said.
     fn room_by(
         &self,
         asks: Asks,
         locks: u64,
         end: Deadline,
         waits: Option<Deadline>,
+        gone: Option<Deadline>,
     ) -> Result<Place> {
-        let (_, until) = meridian_changes::answering::within(end.left());
-        let until = sooner(until, waits);
+        let (_, own) = meridian_changes::answering::within(end.left());
+        let until = sooner(own, waits);
         // On this store's own server: a read replica may share a gate with
         // another, each with a lock table of its own. The session goes back
         // as it is answered.
-        let held = || held_by_others(&mut *self.conn_by(until)?);
+        let held = || {
+            let spent = StoreError::Unavailable("its caller waits no longer".into());
+            in_its_own_time(sooner(own, gone), spent, || {
+                // The wait spent, a session that is idle: none is given in
+                // no time at all.
+                let by = match until.left().is_zero() {
+                    true => Deadline::after(A_LOOK),
+                    false => until,
+                };
+                held_by_others(&mut *self.conn_by(by)?)
+            })
+        };
         let entered = self.joined.gate().enter(asks, locks, until, held);
         entered.map_err(|none| match none {
             NoRoom::Share(others, share) => no_room(
@@ -355,31 +375,32 @@ impl PostgresStore {
         datasets: &[String],
         end: Deadline,
     ) -> Result<HashMap<String, BTreeMap<String, u64>>> {
-        let unknown: Vec<String> = {
+        // Answered from this look and what is read after it: another thread
+        // may forget them all meanwhile.
+        let mut answer: HashMap<String, BTreeMap<String, u64>> = {
             let known = self.months.of();
-            let unknown = datasets.iter().filter(|of| !known.contains_key(*of));
-            unknown.cloned().collect()
+            let each = datasets.iter();
+            each.filter_map(|of| Some((of.clone(), known.get(of)?.clone())))
+                .collect()
         };
+        let unknown = datasets.iter().filter(|of| !answer.contains_key(*of));
+        let unknown: Vec<String> = unknown.cloned().collect();
         if !unknown.is_empty() {
             let found = ranges_and_months(&mut *self.conn_by(end)?, &unknown)?;
             self.know(&unknown, &found);
+            answer.extend(unknown.into_iter().map(|of| {
+                let its = months_of(&found, &of);
+                (of, its)
+            }));
         }
-        let known = self.months.of();
-        let each = datasets.iter();
-        Ok(each
-            .map(|of| (of.clone(), known.get(of).cloned().unwrap_or_default()))
-            .collect())
+        Ok(answer)
     }
 
     /// `found`, every partition of `datasets`, known from here on.
     fn know(&self, datasets: &[String], found: &BTreeMap<String, u64>) {
         let mut known = self.months.of();
         for dataset in datasets {
-            let its = found
-                .iter()
-                .filter(|(p, _)| crate::range::is_of(p, dataset));
-            let its = its.map(|(p, months)| (p.clone(), *months)).collect();
-            known.insert(dataset.clone(), its);
+            known.insert(dataset.clone(), months_of(found, dataset));
         }
     }
 
@@ -742,6 +763,14 @@ fn never_fits(locks: u64, budget: u64) -> StoreError {
          for {budget}: nothing of it is recorded, and it may be once max_locks_per_transaction \
          is raised (database.brought.maxLocksPerTransaction where the chart brings the database)"
     ))
+}
+
+/// `dataset`'s ranges among those `found`, and their months.
+fn months_of(found: &BTreeMap<String, u64>, dataset: &str) -> BTreeMap<String, u64> {
+    let its = found.iter();
+    its.filter(|(p, _)| crate::range::is_of(p, dataset))
+        .map(|(p, months)| (p.clone(), *months))
+        .collect()
 }
 
 fn grown(locks: u64) -> String {

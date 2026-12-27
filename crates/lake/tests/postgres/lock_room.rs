@@ -295,6 +295,25 @@ fn a_read_that_finds_more_months_than_were_known_is_counted_at_them() {
     assert_eq!(again.join().unwrap().unwrap(), ["m0"]);
 }
 
+/// One this member knew at no month, whose history another member wrote
+/// since: counted at what its read finds, and never past the share.
+#[test]
+fn a_read_of_a_dataset_known_empty_is_counted_at_the_months_it_finds() {
+    let lake = Lake::of(1);
+    let (other, empty) = (&lake.datasets[0], unique("coinbase-1:room"));
+    let store = Arc::new(lake.member(4).with_lock_budget(A_READ));
+    assert!(read(&store, &empty).unwrap().is_empty());
+    let its = vec![trade(&empty, "m0", "INS-1", FROM_NS)];
+    lake.member(2).record(&empty, its, 1).unwrap();
+
+    let (go, first) = held(&store, other);
+    let said = read(&store, &empty).unwrap_err().to_string();
+    assert!(said.contains(meridian_bus::OUT_OF_LOCKS), "{said}");
+    go.send(()).unwrap();
+    first.join().unwrap();
+    assert_eq!(read(&store, &empty).unwrap(), ["m0"]);
+}
+
 #[test]
 fn a_write_to_a_range_made_since_it_was_counted_is_counted_at_its_lineage() {
     let lake = Lake::of(2);

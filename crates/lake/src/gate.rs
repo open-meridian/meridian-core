@@ -318,8 +318,18 @@ impl Gate {
     ) -> Result<Place, NoRoom<E>> {
         let turn = {
             let mut counts = self.counts();
-            if locks == 0 || counts.limits().is_none() {
+            if counts.limits().is_none() {
                 return Ok(Place::uncounted());
+            }
+            if locks == 0 {
+                // Nothing to wait for, and at the gate for what it finds once
+                // it is begun ([`Place::grows_to`]).
+                return Ok(Place {
+                    gate: Some(Arc::clone(self)),
+                    asks,
+                    locks,
+                    wide: Arc::default(),
+                });
             }
             let ticket = counts.waits(asks, end);
             Turn { gate: self, ticket }
@@ -347,13 +357,21 @@ impl Gate {
                 // nothing of it is lost, and what is said once here names
                 // the setting to raise.
                 counts.says_too_wide(locks, budget);
-            } else if came && locks > share && !end.left().is_zero() {
+            } else if came && locks > share && (others.is_none() || !end.left().is_zero()) {
                 // INTERIM(v33): A read past its member's share of the lock budget goes alone and holds the member's writes back for its run, a direct one refused as held where its time ends first; a write past the share goes alone too, and a read whose wait ends before the writes asked before it have run is refused as held; ended once a write names its months.
                 //
                 // The counts let go as it asks: a write that comes goes ahead
                 // of it, but of a read that keeps its order.
+                // Its wait spent before it was next gets one look all the
+                // same: the wait bounds waiting, not the work before it.
                 drop(counts);
-                let hold = held().map_err(NoRoom::Unasked)?;
+                let spent = end.left().is_zero();
+                let hold = match held() {
+                    Err(_) if spent => {
+                        return Err(NoRoom::Share(self.counts().in_flight, share));
+                    }
+                    held => held.map_err(NoRoom::Unasked)?,
+                };
                 others = Some(hold);
                 counts = self.counts();
                 let room = hold + locks <= budget;
@@ -387,6 +405,19 @@ impl Gate {
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
+    }
+}
+
+/// The look [`Gate::enter`] takes at the server, for a transaction whose
+/// caller stops waiting at `own`: none once that is past, `spent` said.
+pub(crate) fn in_its_own_time<E>(
+    own: Deadline,
+    spent: E,
+    look: impl FnOnce() -> Result<u64, E>,
+) -> Result<u64, E> {
+    match own.left().is_zero() {
+        true => Err(spent),
+        false => look(),
     }
 }
 
@@ -937,6 +968,49 @@ mod tests {
         assert!(!place.grows_to(500, nobody).unwrap(), "past it all");
         drop(place);
         assert_eq!(gate.in_flight(), (0, 0));
+    }
+
+    #[test]
+    fn a_place_asked_for_at_no_locks_never_waits_and_grows_as_any_other() {
+        let gate = gate(100);
+        let first = gate.enter(Asks::Read, 60, soon(), nobody).unwrap();
+        let mut none = gate.enter(Asks::Read, 0, soon(), nobody).unwrap();
+        assert!(!none.grows_to(41, nobody).unwrap(), "past the share");
+        assert!(none.grows_to(40, nobody).unwrap());
+        assert_eq!(gate.in_flight(), (100, 0));
+        assert!(gate.enter(Asks::Write, 0, soon(), nobody).is_ok(), "waited");
+        drop((first, none));
+        assert_eq!(gate.in_flight(), (0, 0));
+    }
+
+    #[test]
+    fn one_past_the_share_whose_wait_is_spent_gets_one_look_where_it_is_alone() {
+        let (gate, others) = beside(0);
+        let looks = AtomicU64::new(0);
+        let look = || {
+            looks.fetch_add(1, Ordering::Relaxed);
+            Ok::<_, &str>(others.load(Ordering::Relaxed))
+        };
+        let spent = || Deadline::after(Duration::ZERO);
+        let asked = |own: Deadline| {
+            gate.enter(Asks::Write, 200, spent(), || {
+                in_its_own_time(own, "its caller's deadline", look)
+            })
+        };
+        let wide = asked(long()).unwrap();
+        assert_eq!(looks.load(Ordering::Relaxed), 1);
+        // Not alone: refused with no look.
+        assert_eq!(asked(long()).unwrap_err(), NoRoom::Share(200, 100));
+        assert_eq!(looks.load(Ordering::Relaxed), 1);
+        drop(wide);
+        // Alone, its server with no room: the one look, and no wait.
+        others.store(201, Ordering::Relaxed);
+        assert_eq!(asked(long()).unwrap_err(), NoRoom::Server(201, 400));
+        assert_eq!(looks.load(Ordering::Relaxed), 2);
+        // Its caller's own deadline spent too: nothing begins after it.
+        others.store(0, Ordering::Relaxed);
+        assert_eq!(asked(spent()).unwrap_err(), NoRoom::Share(0, 100));
+        assert_eq!(looks.load(Ordering::Relaxed), 2);
     }
 
     #[test]
