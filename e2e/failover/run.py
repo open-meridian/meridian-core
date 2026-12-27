@@ -8059,6 +8059,20 @@ def answers_said(s, roll):
         s.note(f"after: how long each component went unanswered could not be read: {error!r}")
 
 
+def standing_by_this_release(s):
+    """The standing driver's job, held through the upgrade, is held after it
+    by a coordinator of this release, within a coordinator's own limit."""
+    found = {}
+
+    def held():
+        jobs = standing_held()
+        found.update(job=jobs[-1] if jobs else "", pod=standing_holder(jobs[-1]) if jobs else "")
+        return found["pod"] in of_this_release("analytics-coordinator")[0]
+    ok = happens(held, STANDING_BACK, every=2)
+    s.check(ok, "after: the standing job is held by a coordinator of this release ("
+            f"{found.get('job') or 'no job'} by {found.get('pod') or 'none'})" + ("" if ok else f": {coordinators_said()}"))
+
+
 def database_pod(store, d):
     """Database `d` of `store`'s primary: the first's, or the one the chart
     brings past it (`<release>-<store>-database-<d>`)."""
@@ -9619,6 +9633,7 @@ def upgraded_from_published(s):
             "after: every pod the API server would refuse at Pod Security's restricted level is one the exceptions list")
     logins.upgraded()
     answers_said(s, roll)
+    standing_by_this_release(s)
 
     # This checkout's chart runs each as its own user, the kubelet giving
     # the volume the pod's group, and Patroni's start leaving PGDATA at 0700.

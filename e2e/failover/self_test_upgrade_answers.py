@@ -106,6 +106,21 @@ class WhatIsAsked(unittest.TestCase):
             with answering(0):
                 self.assertEqual(run.answered_by_this_release("launcher")[0], False)
 
+    def test_the_standing_job_is_held_by_a_coordinator_of_this_release(self):
+        def judged(held, holders):
+            s = Checks()
+            with self.pods("theirs", run.IMAGE), mock.patch.object(run, "standing_held", lambda: held), \
+                    mock.patch.object(run, "standing_holder", lambda job: holders.get(job, "")), \
+                    mock.patch.object(run, "coordinators_said", lambda: "their lines"), \
+                    mock.patch.object(run, "happens", lambda ready, seconds, every: ready()):
+                run.standing_by_this_release(s)
+            return [ok for ok, _ in s.said]
+        holders = {"a": "analytics-coordinator-0", "b": "analytics-coordinator-1"}
+        self.assertEqual(judged(["a", "b"], holders), [True])
+        self.assertEqual(judged(["b", "a"], holders), [False])
+        self.assertEqual(judged(["b", "c"], holders), [False])
+        self.assertEqual(judged([], holders), [False])
+
 
 class TheAskingThread(unittest.TestCase):
     def test_an_ask_that_raises_is_kept_and_the_next_is_asked(self):
