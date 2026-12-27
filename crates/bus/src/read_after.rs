@@ -82,6 +82,7 @@ impl Head {
     /// [`Self::reached`], but where it stands at a row let go, which decides
     /// nothing. There it holds what a read of that row's own token, or of
     /// none, names, and is behind any other's, higher or lower.
+    // INTERIM(v33): at a reader begun in a move's window that stands at the row let go, a read naming the new owner's token waits its bound and goes to the primary until a look there reads the owner's row: the look's next tick, or as long as the owner's database is silent to that reader; ended by a reader told the owner's token with the changes it hears
     fn answers(&self, wanted: &Head) -> bool {
         let anothers = wanted.token().is_some() && wanted.token() != self.token();
         !(self.let_go && anothers) && self.reached(wanted)
@@ -95,6 +96,7 @@ impl Head {
     /// two equal. Of two let go, neither is known to be its owner's: the
     /// higher sequence under no token, which [`Self::over`] takes only where
     /// the record places the partition in neither.
+    // INTERIM(v32): the lake's heads say no token, so of two rows of one range both open, a stray beside its owner's, a reader stands at the higher sequence, which may be the stray's; until item A2 has the lake say its owner's token
     pub fn later(self, other: Head) -> Head {
         match (self.let_go, other.let_go) {
             (false, true) => self,

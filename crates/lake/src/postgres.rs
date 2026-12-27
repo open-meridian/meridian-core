@@ -6907,6 +6907,7 @@ impl PostgresStore {
     /// one, which a pool with none left kept it waiting for, then refused.
     ///
     /// INTERIM(v32): chosen by this member's own counts and kept in `away_settled` for its life, though the ownership record is wired, so a member of other counts reckons a moved range read where it is not and its answer is refused (`Answered::where_named`); gone when `serves` takes the database from the record's row, rows part 6 (DL 2026-12-23, "A member whose counts differ")
+    // INTERIM(v33): a read holds its session here while it asks the home's pool for that head, so reads of ranges standing away from home in two databases can wait for each other's sessions, up to the pool's 30 s, and are then refused, never short; ended by the homes' heads asked before a session is taken, or that ask bounded
     fn headed_home(&self, partition: &str, group: u32, here: u64) -> bool {
         let Some(home) = self.home_of(group) else {
             return true;
