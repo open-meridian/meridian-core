@@ -96,7 +96,7 @@ impl PostgresStore {
     /// `partition`'s head too, and one let go while the record's row still
     /// names this writer is held (M5 5.3, "it holds the request"), so
     /// nothing is copied, gated or closed under a move's let-go.
-    pub(super) fn looked_at(&self, partition: &str, looks: bool) -> Result<()> {
+    pub(crate) fn looked_at(&self, partition: &str, looks: bool) -> Result<()> {
         let asked = match asked::now() {
             Some(asked) => asked,
             None if asked::delivered() => {

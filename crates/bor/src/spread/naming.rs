@@ -7,7 +7,7 @@
 use super::shares::Found;
 use super::Spread;
 use crate::postgres::{answering_naming, Answered, NotOpened, PostgresStore, Share};
-use crate::store::{Result, StoreError, CONTROL_PARTITION};
+use crate::store::{Result, Store, StoreError, CONTROL_PARTITION};
 
 /// What the account's rows, beside its partition's head, say of an answer.
 enum Placed {
@@ -106,6 +106,52 @@ impl Spread {
                 Ok(())
             }
             read => Ok(read?),
+        }
+    }
+
+    /// The store asked whose `partition` is: its database's where this
+    /// member's view holds it its group's, else its group's home's.
+    pub(super) fn asked_at(&self, partition: &str) -> &PostgresStore {
+        self.database(match self.groups.owns(partition) {
+            true => self.of(partition),
+            false => meridian_changes::databases::of_group(self.groups.mine(), self.count()),
+        })
+    }
+
+    /// `account_id`'s first row in the book, in `partition`, where the
+    /// record placed it ([`PostgresStore::place_first_at`]). That partition
+    /// is found first as an act of an account placed there finds it, and no
+    /// row made where such an act is refused: another writer group's, for a
+    /// request the broker delivered, is "not the owner" with its facts (M5
+    /// 5.3); this one's, moved here and not opened yet, is opened from the
+    /// record (M2 4.2 step 5). Its head let go here all the same is read in
+    /// the record again: whose it is by now, else to be asked again.
+    pub(super) fn placed_first_in(
+        &self,
+        account_id: &str,
+        key: &str,
+        partition: &str,
+        served: impl Fn(&str) -> Result<()>,
+    ) -> Result<String> {
+        let wired = self.own().looks_up_in_record();
+        if wired {
+            match self.asked_at(partition).looked_at(partition, false) {
+                // In another of its group's databases than this member knew.
+                Err(StoreError::NotOwned { group, .. }) if group == self.groups.mine() => {
+                    PostgresStore::read_owners_from(&self.stores)?;
+                }
+                looked => looked?,
+            }
+            served(partition)?;
+            self.database(self.of(partition)).opens_first(partition)?;
+        }
+        let store = self.database(self.of(partition));
+        match store.place_first_at(account_id, key, partition) {
+            Err(refused @ StoreError::NotPlaced(_)) if wired => {
+                self.answers_as_routed(partition)?;
+                Err(refused)
+            }
+            placed => placed,
         }
     }
 

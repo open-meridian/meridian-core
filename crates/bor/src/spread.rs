@@ -612,12 +612,7 @@ impl Store for Spread {
     /// ([`Spread::act_stamped`]).
     fn answers_as_routed(&self, partition: &str) -> Result<()> {
         let mine = self.groups.mine();
-        let d = if self.groups.owns(partition) {
-            self.of(partition)
-        } else {
-            meridian_changes::databases::of_group(mine, self.count())
-        };
-        match self.database(d).answers_as_routed(partition) {
+        match self.asked_at(partition).answers_as_routed(partition) {
             Err(StoreError::NotOwned { group, .. }) if group == mine => Ok(()),
             answered => answered,
         }
@@ -786,9 +781,7 @@ impl Store for Spread {
         if recorded != partition {
             served(&recorded)?;
         }
-        let placed = self
-            .database(self.of(&recorded))
-            .place_first_at(account_id, key, &recorded)?;
+        let placed = self.placed_first_in(account_id, key, &recorded, served)?;
         self.own().learn_placement(account_id, &placed);
         Ok(placed)
     }
