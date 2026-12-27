@@ -31,8 +31,9 @@
 //! nothing: a write asked meanwhile goes ahead of a read as above. A read
 //! the server has no room for counts its third again, and so do the reads
 //! behind it, or they would hold the writes back for nothing.
-//! A write it has no room for lets those that fit the share go for one
-//! look's interval, then holds its turn again until its next look.
+//! A write it has no room for, and retention or the scrub, lets those that
+//! fit the share go for one look's interval, then holds its turn again until
+//! its next look.
 //!
 //! Retention and the scrub, refused by the budget at each look, go at the
 //! end of their wait all the same, alone, where they and the server's other
@@ -150,11 +151,18 @@ struct Waiting {
     over: Deadline,
     /// Upkeep's: when the last interval of its wait begins.
     last: Option<Deadline>,
+    /// Upkeep's, where its server had no room for it: until when it lets
+    /// those that fit the share go, never into that last interval.
+    gives_way: Option<Deadline>,
 }
 
 impl Waiting {
     fn keeps_its_order(&self) -> bool {
         self.over.left().is_zero() || self.last.is_some_and(|last| last.left().is_zero())
+    }
+
+    fn gives_way(&self) -> bool {
+        self.gives_way.is_some_and(|until| !until.left().is_zero())
     }
 }
 
@@ -198,6 +206,7 @@ impl Counts {
                     third,
                     over,
                     last,
+                    gives_way: None,
                 });
             }
             Asks::Write | Asks::Taken => self.writes.push_back(Writing {
@@ -210,13 +219,17 @@ impl Counts {
     }
 
     /// Whose turn it is: the first write's, but where a read asked before it
-    /// keeps its order. While that write gives way, its server having no
-    /// room for it, the first's of those that fit the member's `share`.
+    /// keeps its order. While that write gives way, or upkeep whose turn it
+    /// is, its server having no room for it, the first's of those that fit
+    /// the member's `share`.
     fn next(&self, share: u64) -> Option<u64> {
         let next = self.first_of(u64::MAX);
-        match self.writes.front() {
-            Some(write) if next == Some(write.ticket) && write.gives_way() => self.first_of(share),
-            _ => next,
+        let write = self.writes.front().filter(|write| write.gives_way());
+        let upkeep = self.reads.front().filter(|read| read.gives_way());
+        let refused = [write.map(|its| its.ticket), upkeep.map(|its| its.ticket)];
+        match refused.contains(&next) {
+            true => self.first_of(share),
+            false => next,
         }
     }
 
@@ -259,6 +272,15 @@ impl Counts {
     fn reads_give_way(&mut self) {
         for read in self.reads.iter_mut().filter(|read| read.keeps_its_order()) {
             read.over = Deadline::after(read.third);
+        }
+    }
+
+    /// The first read is upkeep its server has no room for: as
+    /// [`Self::write_gives_way`], up to its wait's last interval.
+    fn upkeep_gives_way(&mut self) {
+        if let Some(first) = self.reads.front_mut() {
+            let to_its_last = first.last.map_or(LOOKS_EVERY, |last| last.left());
+            first.gives_way = Some(Deadline::after(to_its_last.min(LOOKS_EVERY)));
         }
     }
 }
@@ -455,7 +477,11 @@ impl Gate {
                 came = its_turn(&counts) && room;
                 if !room {
                     match asks {
-                        Asks::Read | Asks::Upkeep => counts.reads_give_way(),
+                        Asks::Read => counts.reads_give_way(),
+                        Asks::Upkeep => {
+                            counts.reads_give_way();
+                            counts.upkeep_gives_way();
+                        }
                         Asks::Write | Asks::Taken => counts.write_gives_way(turn.ticket, hold),
                     }
                     self.changed.notify_all();
@@ -1115,6 +1141,42 @@ mod tests {
             });
             assert_eq!(gate.in_flight(), (0, 0));
         }
+    }
+
+    /// Retention on a server that stays full: what fits the share enters
+    /// within a few looks, reads that keep coming too, and the upkeep has its
+    /// look between them and its turn at the end.
+    #[test]
+    fn upkeep_its_server_has_no_room_for_lets_those_that_fit_the_share_go() {
+        let (gate, held) = beside(301);
+        let looks = AtomicU64::new(0);
+        let asked = || {
+            looks.fetch_add(1, Ordering::Relaxed);
+            Ok::<u64, &str>(held.load(Ordering::Relaxed))
+        };
+        let (gate, asked, ended) = (&gate, &asked, &AtomicBool::new(false));
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                let place = gate.enter(Asks::Upkeep, 200, Deadline::after(AGES), asked);
+                ended.store(true, Ordering::Relaxed);
+                assert!(place.is_ok(), "its turn at the end");
+            });
+            waits_for(gate, 1);
+            for narrow in [Asks::Read, Asks::Read, Asks::Write] {
+                s.spawn(move || {
+                    while !ended.load(Ordering::Relaxed) {
+                        let end = Deadline::after(4 * LOOKS_EVERY);
+                        let place = gate.enter(narrow, 10, end, nobody);
+                        std::thread::sleep(Duration::from_millis(5));
+                        drop(place.unwrap());
+                    }
+                });
+            }
+        });
+        // Each a look's interval after the last, or nearly two.
+        let looks = looks.load(Ordering::Relaxed);
+        assert!(looks > 3, "{looks} looks");
+        assert_eq!(gate.in_flight(), (0, 0));
     }
 
     #[test]
