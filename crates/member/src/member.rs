@@ -49,6 +49,7 @@ use crate::{now_ns, var};
 
 pub(crate) mod asked;
 mod kept;
+pub mod login;
 mod minding;
 mod refused;
 mod standing;
@@ -663,6 +664,7 @@ impl Member {
     /// `MERIDIAN_LEASE_DURATION_SECONDS` (2 and 6) its timing;
     /// `MERIDIAN_READY_LAG_MS` the lag a reader is ready under.
     pub fn from_env(component: &'static str, domain: Option<&'static str>) -> Result<Self, String> {
+        login::refuse_anothers(component)?;
         let whole = |name: &str, default: u64| -> Result<u64, String> {
             match var(name) {
                 None => Ok(default),
