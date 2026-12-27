@@ -344,8 +344,8 @@ impl Following {
     /// from the writer as any is. Each is `unchecked`: a failover handled
     /// since that head was read may have lost it.
     /// A page of `control` lost on the tail meanwhile needs nothing more: a
-    /// silent database commits none, and what is held of it is dropped here
-    /// as `control` is begun.
+    /// silent database commits none, and all that is held is dropped here as
+    /// `control` is begun.
     pub(super) fn take_begun(
         &self,
         at: &mut HashMap<String, u64>,
