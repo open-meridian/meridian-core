@@ -226,15 +226,50 @@ fn within<T: Send + 'static>(act: impl FnOnce() -> T + Send + 'static) -> Option
     answer.recv_timeout(BESIDE).ok()
 }
 
+/// How many attempts [`waits_alone`] makes for one that measured something.
+const ATTEMPTS: usize = 3;
+
 /// A child held as the record had it, and the record accepting each session
 /// and never answering: `ask` waits on it alone. A sibling's write and
 /// another group's take in the same database are answered meanwhile, and
 /// `ask` is refused once the record's silence is known.
+///
+/// The ask gives up on the record after a time of its own, which the test
+/// does not set, so only an attempt whose sibling's write and take were both
+/// done by then measured anything ([`waited_alone`]). One that was not is
+/// made again on a split of its own, [`ATTEMPTS`] in all, and the test fails
+/// where none measured. A slow server voids an attempt now and then. A lock
+/// the ask holds while it asks blocks the sibling until the ask has ended,
+/// so that fault voids every attempt and stays red.
 fn waits_alone(
     tag: &str,
     component: &'static str,
-    ask: impl FnOnce(&PostgresStore, &str, &str) -> Result<(), String> + Send + 'static,
+    ask: impl Fn(&PostgresStore, &str, &str) -> Result<(), String> + Clone + Send + 'static,
 ) {
+    let mut void = Vec::new();
+    for _ in 0..ATTEMPTS {
+        match waited_alone(tag, component, ask.clone()) {
+            Ok(()) => return,
+            Err(took) => {
+                eprintln!("void attempt: {took}");
+                void.push(took);
+            }
+        }
+    }
+    panic!(
+        "none of {ATTEMPTS} attempts measured anything: in each the ask had ended before the \
+         sibling's write and the take beside it were done: {void:?}"
+    );
+}
+
+/// One attempt of [`waits_alone`], judged where the ask still waited once
+/// the sibling's write and the take were done. Where it did not, how long
+/// each took from the moment the record was asked.
+fn waited_alone(
+    tag: &str,
+    component: &'static str,
+    ask: impl FnOnce(&PostgresStore, &str, &str) -> Result<(), String> + Send + 'static,
+) -> Result<(), String> {
     let s = split(tag, |a| vec![format!("{}/8000-ffff", a.dataset)]);
     let store = Arc::new(s.member(component));
     store.known_by("another/00000001");
@@ -257,6 +292,7 @@ fn waits_alone(
         assert!(std::time::Instant::now() < by, "the record is not asked");
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
+    let asked = std::time::Instant::now();
     let sibling = within({
         let (store, dataset, high) = (Arc::clone(&store), s.a.dataset.clone(), s.high.clone());
         move || {
@@ -267,6 +303,7 @@ fn waits_alone(
                 .map_err(|failed| failed.to_string())
         }
     });
+    let written = asked.elapsed();
     let taken = within({
         let (url, record) = (s.a.urls[0].to_string(), s.record.to_string());
         move || {
@@ -281,11 +318,17 @@ fn waits_alone(
         }
     });
     let waiting = !asking.is_finished();
+    let done = asked.elapsed();
     drop(answer);
-    let refused = asking
-        .join()
-        .unwrap()
-        .expect_err("held, and the record silent");
+    let answered = asking.join().unwrap();
+    if !waiting {
+        return Err(format!(
+            "the sibling's write {sibling:?} {written:?} after the record was asked, the take \
+             beside it {:?} after {done:?}, the ask {answered:?} by then",
+            taken.as_ref().map(|taken| taken.is_ok())
+        ));
+    }
+    let refused = answered.expect_err("held, and the record silent");
     assert!(waiting, "it waited for the record all along: {refused}");
     assert_eq!(
         (sibling, taken.is_some()),
@@ -302,6 +345,7 @@ fn waits_alone(
         head_of(&s.a.urls[0], &lower),
     );
     assert_eq!(is, was, "neither raised nor written");
+    Ok(())
 }
 
 /// M2 3.3: a write to a held range asks the record before its transaction.
