@@ -37,7 +37,7 @@ use crate::store::{
 };
 
 mod pages;
-use pages::{merge_mark, Filled, Reached};
+use pages::{merge_mark, without_its_control, Filled, Reached};
 
 /// A book member's stores, one per database, database 0 first.
 pub struct Spread {
@@ -1067,7 +1067,9 @@ impl Store for Spread {
     fn heads(&self) -> Result<Mark> {
         let mut out = Mark::new();
         for store in &self.stores {
-            merge_mark(&mut out, store.heads()?);
+            let mut heads = store.heads()?;
+            without_its_control(store.database_number(), &mut heads);
+            merge_mark(&mut out, heads);
         }
         Ok(out)
     }

@@ -2,13 +2,14 @@
 //! in turn (step 3d; section 6.4): what a page is filled with, and the
 //! cursor naming the database it reached.
 
-use crate::store::{Mark, OrdersPage, Page, Result, StoreError};
+use crate::store::{Mark, OrdersPage, Page, Result, StoreError, CONTROL_PARTITION};
 
 /// A page some read answers, filled from one database after another.
 pub(super) trait Filled: Default {
     fn len(&self) -> usize;
     fn cursor(&self) -> &str;
     fn set_cursor(&mut self, cursor: String);
+    fn as_of(&mut self) -> &mut Mark;
     fn take(&mut self, other: Self);
 }
 
@@ -21,6 +22,9 @@ impl<T: Default> Filled for Page<T> {
     }
     fn set_cursor(&mut self, cursor: String) {
         self.next_cursor = cursor;
+    }
+    fn as_of(&mut self) -> &mut Mark {
+        &mut self.as_of
     }
     fn take(&mut self, other: Self) {
         self.records.extend(other.records);
@@ -38,12 +42,23 @@ impl Filled for OrdersPage {
     fn set_cursor(&mut self, cursor: String) {
         self.next_cursor = cursor;
     }
+    fn as_of(&mut self) -> &mut Mark {
+        &mut self.as_of
+    }
     fn take(&mut self, other: Self) {
         self.orders.extend(other.orders);
         self.placements.extend(other.placements);
         self.executions.extend(other.executions);
         self.unplaced.extend(other.unplaced);
         merge_mark(&mut self.as_of, other.as_of);
+    }
+}
+
+/// The heads `database` answered, without its `control` where it is not the
+/// first's: its row there is a writer group's own epoch, with no record.
+pub(super) fn without_its_control(database: u32, heads: &mut Mark) {
+    if database != 0 {
+        heads.remove(CONTROL_PARTITION);
     }
 }
 

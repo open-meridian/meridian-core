@@ -524,6 +524,11 @@ impl Spread {
         limit: usize,
         read: impl Fn(&PostgresStore, &str, usize) -> Result<P>,
     ) -> Result<P> {
+        let read = |store: &PostgresStore, cursor: &str, limit: usize| {
+            let mut page = read(store, cursor, limit)?;
+            super::without_its_control(store.database_number(), page.as_of());
+            Ok(page)
+        };
         if !account_id.is_empty() {
             return self.read_held(account_id, |store| read(store, cursor, limit));
         }
