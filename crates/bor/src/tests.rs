@@ -2526,21 +2526,6 @@ async fn a_readers_books_follow_the_change_log_and_it_acts_on_nothing() {
     assert!(reader.adopt().is_err());
 }
 
-/// A partition's books forgotten: those read under it, and one that says
-/// none; another partition's stay held.
-#[test]
-fn a_partitions_books_are_forgotten_with_those_that_say_none() {
-    let mut books = crate::writer::Books::default();
-    for (account, partition) in [("ACC-A", "P0"), ("ACC-B", "P1"), ("ACC-C", "")] {
-        books.put(crate::book::Book::new(account, partition), 1 << 20);
-    }
-    books.forget_partition("P0");
-    assert_eq!(books.held().0, 1);
-    assert!(books.get("ACC-B").is_some(), "another partition's, held");
-    books.forget_partition("P1");
-    assert_eq!(books.held(), (0, 0));
-}
-
 /// A book reader's reply carries the position it was answered at (contract
 /// v30, stage B; the resilience spec's section 5, approved 2026-11-10): for
 /// a read from the books it holds, what it has applied of the writer's

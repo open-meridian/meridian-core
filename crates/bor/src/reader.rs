@@ -110,10 +110,9 @@ impl ReaderStore {
         self.follow(changes);
     }
 
-    /// `partition`'s books dropped, its changes not followed: each held as
-    /// read under it, and each that says no partition.
-    pub fn forget_partition(&self, partition: &str) {
-        self.books().forget_partition(partition);
+    /// Every book dropped: a partition whose changes it did not follow.
+    pub fn forget_all(&self) {
+        *self.books() = Books::default();
         self.forgotten.fetch_add(1, Ordering::SeqCst);
     }
 

@@ -385,6 +385,66 @@ async fn an_event_not_yet_in_a_held_book_is_in_the_listing_of_every_account() {
     blocking(move || drop((bus, store, writer, beside, first, url)));
 }
 
+/// A reader's book of an account read before it was placed is empty and says
+/// the first partition, wherever the account is placed after. A reset of the
+/// partition it was placed in, whose first pages the reader never applied,
+/// drops that book too: its event is listed. Dropping that partition's books
+/// alone, the empty book was answered from until it was evicted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_readers_reset_of_a_partition_drops_a_book_read_before_its_account_was_placed() {
+    use super::crossed::events::booked;
+    use meridian_bor::reader::ReaderStore;
+    use meridian_domain::v1::{ListLifecycleEventsReply, ListLifecycleEventsRequest};
+    let url = blocking(eight_partitions);
+    let broker = broker();
+    let (bus, store, writer) =
+        blocking(|| held_member(&url, Some(Groups::new(0, 2).unwrap()), &broker));
+    let mark = Arc::new(meridian_bor::store::Mark::new);
+    let reader = ReaderStore::new(Arc::clone(&store) as Arc<dyn Store>, None, 1 << 20, mark);
+    let reader = Arc::new(reader);
+    let reads = Arc::new(Bus::single(
+        "bor-reader-test",
+        Arc::new(MemoryBackend::new()),
+        Arc::new(meridian_clock::SystemClock),
+    ));
+    serve(
+        reads.clone(),
+        reader.clone() as Arc<dyn Store>,
+        reads.clock(),
+    );
+    let partition = partition_of(0, 0);
+    let account = (0..)
+        .map(|n| unique(&format!("ACC-READ-FIRST-{n}")))
+        .find(|account| meridian_bor::store::placement_of(account, 8) == partition)
+        .unwrap();
+    let listed = || async {
+        let asked = ListLifecycleEventsRequest {
+            account_id: account.clone(),
+            ..Default::default()
+        };
+        let kind = meridian_bor::service::LIST_LIFECYCLE_EVENTS;
+        let reply = send(&reads, kind, &asked, Some(PERSON)).await;
+        let reply = ListLifecycleEventsReply::decode(&reply.expect("listed")[..]).unwrap();
+        let events = reply.events.into_iter();
+        events
+            .map(|event| event.external_event_id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(listed().await, [""; 0]);
+    let book = blocking(|| reader.book(&account)).unwrap();
+    assert_eq!((book.partition.as_str(), reader.held().0), ("P0", 1));
+
+    blocking(|| store.place_first(&account, &account)).unwrap();
+    open(&bus, &account, "INS-AAPL").await;
+    booked(&bus, &account, "C-FIRST").await;
+    let placed = blocking(|| store.partition_now(&account)).unwrap();
+    assert_eq!(placed, Some(partition.clone()));
+    // What a book reader's reset of `partition` does (bor-bin's `reset`).
+    reader.forget_all();
+    assert_eq!(listed().await, ["C-FIRST"]);
+    blocking(move || drop((bus, store, writer, reads, reader, url)));
+}
+
 /// A read that names a sequence is never answered from before it: the
 /// change is told at its commit, and the book held had not taken it.
 /// Before, the held book answered without it. Another account's sequence

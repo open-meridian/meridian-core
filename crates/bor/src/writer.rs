@@ -352,17 +352,6 @@ impl Books {
         }
     }
 
-    /// Drops the books held of `partition`'s accounts, and those that say no
-    /// partition, whose it is not known.
-    pub(crate) fn forget_partition(&mut self, partition: &str) {
-        let its = |book: &Book| book.partition == partition || book.partition.is_empty();
-        let held = self.held.iter().filter(|(_, held)| its(&held.book));
-        let accounts: Vec<String> = held.map(|(account, _)| account.clone()).collect();
-        for account in accounts {
-            self.drop_held(&account);
-        }
-    }
-
     /// Whether the book held of `account` is behind the `read_after` of the
     /// read this thread answers: a change is told at its commit, before the
     /// book it decided is taken here. One of a partition the `read_after`
