@@ -94,7 +94,7 @@ spec:
             - name: MERIDIAN_BROKER_URL
               valueFrom:
                 secretKeyRef:
-                  name: {{ include "meridian-runtime.brokerSecret" $ }}
+                  name: {{ include "meridian-runtime.brokerStoresSecret" $ }}
                   key: {{ if .Values.broker.existingSecret }}{{ .Values.broker.borKey }}{{ else }}bor{{ end }}
             {{- include "meridian-runtime.readyEnv" . | nindent 12 }}
             {{- with (include "meridian-runtime.internalTlsEnv" .) }}{{ . | nindent 12 }}{{- end }}

@@ -803,7 +803,10 @@ broker:
   # under the keys below. Empty means this chart brings one, makes the
   # credentials once and keeps them, and generates its permissions from the
   # contract at start -- which is what leaves an install with no Secret for
-  # anybody to write by hand.
+  # anybody to write by hand. The conductor's and the stores' are in two
+  # Secrets of their own, <broker's name>-stores and -stores-passwords, so
+  # that a rollback to a release without them leaves them as they are. An
+  # uninstall keeps them too, as it does the broker's others.
   existingSecret: ""
 
   # The bundled broker's own image, pinned exactly: the release

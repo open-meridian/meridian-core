@@ -1166,6 +1166,12 @@ migrate-url
 {{- .Values.broker.existingSecret | default (printf "%s-broker" (include "meridian-runtime.fullname" .)) -}}
 {{- end -}}
 
+{{- define "meridian-runtime.brokerStoresSecret" -}}
+{{- /* Where a store or the conductor reads its own: the chart's are in a
+       Secret of their own, which a rollback leaves whole (broker.yaml). */ -}}
+{{- .Values.broker.existingSecret | default (printf "%s-broker-stores" (include "meridian-runtime.fullname" .)) -}}
+{{- end -}}
+
 {{- define "meridian-runtime.databaseSecret" -}}
 {{- .Values.database.existingSecret | default (printf "%s-database" (include "meridian-runtime.fullname" .)) -}}
 {{- end -}}
