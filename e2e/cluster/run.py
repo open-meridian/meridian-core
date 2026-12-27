@@ -3449,7 +3449,8 @@ def broker_logins_held(s):
             forward.kill()
     return broker_logins.Logins(
         s, kubectl, connections, lambda: json.loads(kubectl(
-            "get", "pods", "-l", f"app.kubernetes.io/instance={RELEASE}", "-o", "json"))["items"], f"{FULL}-broker")
+            "get", "pods", "-l", f"app.kubernetes.io/instance={RELEASE}", "-o", "json"))["items"], f"{FULL}-broker",
+        run(HELM, "version", "--short"))
 
 
 def rolled_back_to_published(s, settled, before, schemas, session, across=False, logins=None):

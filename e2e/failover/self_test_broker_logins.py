@@ -4,6 +4,7 @@ self_test.py."""
 
 import json
 import unittest
+from functools import partial
 from unittest import mock
 
 from stand_ins import Checks  # noqa: E402  (first: it puts the harness on the path)
@@ -11,7 +12,8 @@ import run  # noqa: E402,F401
 import broker_logins as logins  # noqa: E402
 
 OLD = {".routes": "r", "runtime": "u0", "runtime-password": "p0", "broker": "u1", "broker-password": "p1"}
-NEW = {**OLD, **{k: f"{k}!" for store in logins.STORES for k in (store, f"{store}-password")}}
+FOUR = {k: f"{k}!" for store in logins.STORES for k in (store, f"{store}-password")}
+NEW = {**OLD, **FOUR}
 
 
 def pod(component, name=None, ip=None, image="ours", ready=True, going=False):
@@ -69,27 +71,70 @@ class TheStoresBrokerLogins(unittest.TestCase):
         self.assertEqual(faults(pods, lake="lake"), ["bor-0 is signed in as nobody"])
         self.assertEqual(faults([pod("bor", image="theirs", ready=False)], bor="runtime"), ["no store's pod is ready"])
 
-    def over(self, *secrets):
-        """The four checks over the Secret as each step finds it."""
-        s, turns = Checks(), iter(secrets)
+    def test_the_two_secrets_are_read_as_one(self):
+        def kubectl(kept, *asked):
+            if asked[2] not in kept:
+                # As kubectl says it: nothing where it is told to, or the run ends.
+                self.assertIn("--ignore-not-found", asked, f"{asked[2]} is not there")
+                return ""
+            return json.dumps({"data": kept[asked[2]]})
+        both = {"b": OLD, "b-stores": FOUR}
+        self.assertEqual(logins.held(partial(kubectl, both), "b"), logins.digests(NEW))
+        self.assertEqual(logins.held(partial(kubectl, {"b": OLD}), "b"), logins.digests(OLD), "the release before has one")
+        with self.assertRaises(AssertionError):
+            logins.held(partial(kubectl, {"b-stores": FOUR}), "b")
+
+    def over(self, *steps):
+        """The checks over the two Secrets as each step finds them: before,
+        upgraded, rolled back, upgraded again."""
+        s, turns, now = Checks(), iter(steps), {}
         pods = [pod(store, image="ghcr.io/x/meridian-runtime:1") for store in logins.STORES]
         users = [said(**OWN), said(**dict.fromkeys(OWN, "runtime")), said(**OWN)]
+
+        def kubectl(*asked):
+            if "leases.coordination.k8s.io" in asked:
+                return json.dumps({"items": []})
+            if asked[2] == "b":
+                now.clear()
+                now.update(next(turns))
+            mine = {k: v for k, v in now.items() if (k in FOUR) == (asked[2] == "b-stores")}
+            return json.dumps({"data": mine}) if mine else ""
         with mock.patch.object(logins.time, "sleep"):
-            each = logins.Logins(s, lambda *asked: json.dumps(
-                {"items": []} if "leases.coordination.k8s.io" in asked else {"data": next(turns)}), lambda: users[0], lambda: pods, "b")
+            each = logins.Logins(s, kubectl, lambda: users[0], lambda: pods, "b", "v9.9.9+gabc")
             each.upgraded()
             users.pop(0)
             each.rolled_back()
             users.pop(0)
             each.upgraded_again()
+        self.assertIn("v9.9.9+gabc", " ".join(s.notes), "Helm's version is beside the checks")
         return [what for ok, what in s.said if not ok]
 
-    def test_a_key_the_rollback_took_is_made_anew_and_one_it_kept_is_held(self):
+    def test_the_four_live_through_the_rollback_and_the_upgrade_after_it(self):
+        self.assertEqual(self.over(OLD, NEW, NEW, NEW), [])
+        taken = self.over(OLD, NEW, OLD, NEW)
+        self.assertEqual(len(taken), 1, "a rollback that took them, whatever the next upgrade made")
+        self.assertIn("bor, conductor, lake, street", taken[0])
         anew = {**NEW, "bor-password": "another"}
-        self.assertEqual(self.over(OLD, NEW, OLD, anew), [])
         self.assertEqual(len(self.over(OLD, NEW, NEW, anew)), 1)
-        self.assertEqual(len(self.over(OLD, NEW, {**OLD, "runtime": "x"}, NEW)), 1)
-        self.assertEqual(len(self.over(OLD, NEW, OLD, {**NEW, "runtime-password": "x"})), 1)
+        self.assertEqual(len(self.over(OLD, NEW, anew, NEW)), 1)
+        self.assertEqual(len(self.over(OLD, NEW, {**NEW, "runtime": "x"}, NEW)), 1)
+        self.assertEqual(len(self.over(OLD, NEW, NEW, {**NEW, "runtime-password": "x"})), 1)
+
+    def test_the_book_run_ahead_is_given_the_login_it_reads(self):
+        held, applied = {"b": OLD, "b-stores": FOUR}, []
+        env = [{"name": "MERIDIAN_BROKER_URL", "valueFrom": {"secretKeyRef": {"name": "b-stores", "key": "bor"}}}]
+        book = {"spec": {"template": {"metadata": {}, "spec": {"containers": [{"name": "bor", "env": env}]}}}}
+
+        def kubectl(*asked):
+            if asked[:2] == ("get", "secret"):
+                return json.dumps({"data": held[asked[2]]})
+            return json.dumps(book if asked[:2] == ("get", "deployment") else {"status": {}})
+        with mock.patch.object(logins.time, "sleep"):
+            ahead = logins.Ahead(Checks(), kubectl, lambda text: applied.append(json.loads(text)), lambda _: "", "b", "b-bor")
+            ahead._one("running", logins.AHEAD)
+        self.assertEqual(applied[0]["data"], {"bor": FOUR["bor"]})
+        read = applied[1]["spec"]["containers"][0]["env"][0]["valueFrom"]["secretKeyRef"]
+        self.assertEqual(read, {"name": logins.AHEAD, "key": "bor"})
 
     def test_a_lease_is_held_by_a_pod_of_the_new_release(self):
         def judged(holder):

@@ -17,6 +17,8 @@ STORES = ("bor", "conductor", "lake", "street")
 SHARED = "runtime"
 CONNECTIONS = "/connz?auth=true&limit=4096"
 PASSWORD = "-password"
+# The four stores' logins are in a Secret of their own, named after the broker's, which no release before states.
+STORES_SECRET = "-stores"
 
 
 def digests(data):
@@ -25,8 +27,11 @@ def digests(data):
 
 
 def held(kubectl, secret):
-    """The broker's Secret now, each value as its digest."""
-    return digests(json.loads(kubectl("get", "secret", secret, "-o", "json")).get("data"))
+    """The broker's Secret and the stores' own, read as one now, each value as
+    its digest. The release before has the first alone."""
+    broker = json.loads(kubectl("get", "secret", secret, "-o", "json")).get("data")
+    stores = kubectl("get", "secret", secret + STORES_SECRET, "-o", "json", "--ignore-not-found").strip()
+    return {**digests(broker), **digests(json.loads(stores).get("data") if stores else {})}
 
 
 def _passwords(kept):
@@ -34,7 +39,7 @@ def _passwords(kept):
 
 
 def upgrade_faults(before, after):
-    """What an upgrade did to the Secret that it may not: a password held
+    """What an upgrade did to the logins that it may not: a password held
     before it changed or gone, or any key added but the four stores'."""
     was, now = _passwords(before), _passwords(after)
     faults = [f"{key} {'changed' if key in now else 'gone'}" for key in sorted(was) if now.get(key) != was[key]]
@@ -147,15 +152,17 @@ def refusal_faults(pods, ours, log):
 
 class Logins:
     """The checks, over a run's own `kubectl` (its text), `connections` (each
-    broker server's CONNECTIONS answer) and `pods` (the release's)."""
+    broker server's CONNECTIONS answer), `pods` (the release's) and `helm`
+    (what `helm version --short` said: what a rollback keeps is Helm's)."""
 
-    def __init__(self, s, kubectl, connections, pods, secret):
+    def __init__(self, s, kubectl, connections, pods, secret, helm):
         self.s, self.kubectl, self.connections, self.pods, self.secret = s, kubectl, connections, pods, secret
         self.before = held(kubectl, secret)
         self.first = None
         self.theirs = {c["image"] for p in pods() for c in p["spec"]["containers"] if "/meridian-runtime:" in c["image"]}
         self.turns, _ = seats(self._leases(), [], ())
-        s.note(f"broker logins, before: the Secret holds {', '.join(k for k in sorted(self.before) if '-' not in k)}")
+        s.note(f"broker logins, over Helm {helm.strip()}: before, the Secret holds "
+               + ", ".join(k for k in sorted(self.before) if "-" not in k))
 
     def _leases(self):
         every = json.loads(self.kubectl("get", "leases.coordination.k8s.io", "-o", "json")).get("items") or []
@@ -204,22 +211,19 @@ class Logins:
         now = held(self.kubectl, self.secret)
         self.s.check(not changed(self.before, now, (SHARED,)) and now.get(SHARED) == self.before.get(SHARED),
                      f"rolled back: {SHARED}'s key is in the broker's Secret, as it was before the upgrade")
-        kept = [store for store in STORES if store in now]
-        self.s.note(f"broker logins, rolled back: of the four stores' keys the Secret holds {', '.join(kept) or 'none'}")
+        moved = changed(self.first, now)
+        self.s.check(not moved, "rolled back: each of the four stores' passwords is the one the first upgrade made"
+                     + (f" (changed or gone: {', '.join(moved)})" if moved else ""))
         faults = self._settles(lambda users, pods: shared_faults(users, pods, self.theirs))
         self.s.check(not faults, f"rolled back: every ready store's pod of the published release is signed in as "
                      f"{SHARED}" + (f" ({'; '.join(faults[:6])})" if faults else ""))
-        self.back = now
 
     def upgraded_again(self):
-        """A key the rollback kept is as it was; one it took is made anew."""
         now = held(self.kubectl, self.secret)
         was = changed(self.before, now, [k[:-len(PASSWORD)] for k in self.before if k.endswith(PASSWORD)])
-        moved = changed(self.first, now, [store for store in STORES if store in self.back])
-        self.s.check(not was + moved, "upgraded again: every broker password the rolled-back Secret held is unchanged"
-                     + (f" ({', '.join(was + moved)})" if was + moved else ""))
-        self.s.note("broker logins, upgraded again: made anew, the rollback having taken their keys: "
-                    + (", ".join(changed(self.first, now)) or "none"))
+        moved = changed(self.first, now)
+        self.s.check(not was + moved, "upgraded again: every broker password is unchanged, the four stores' as the "
+                     "first upgrade made them" + (f" ({', '.join(was + moved)})" if was + moved else ""))
         self.each_as_itself("upgraded again")
 
 
@@ -248,9 +252,9 @@ class Ahead:
 
     def __init__(self, s, kubectl, apply, psql, secret, deployment):
         self.s, self.kubectl, self.apply, self.psql = s, kubectl, apply, psql
-        self.secret, self.deployment = secret, deployment
+        self.secret, self.deployment = secret + STORES_SECRET, deployment
         self.template = json.loads(kubectl("get", "deployment", deployment, "-o", "json"))["spec"]["template"]
-        data = json.loads(kubectl("get", "secret", secret, "-o", "json"))["data"]
+        data = json.loads(kubectl("get", "secret", self.secret, "-o", "json"))["data"]
         apply(json.dumps({"apiVersion": "v1", "kind": "Secret", "metadata": {"name": AHEAD}, "data": {"bor": data["bor"]}}))
 
     def _written(self):

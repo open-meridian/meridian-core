@@ -9166,7 +9166,7 @@ def broker_logins_held(s):
         s, out, lambda: [broker_restart.frozen.read(sys.modules[__name__], server, broker_logins.CONNECTIONS)
                          for server in broker_servers()],
         lambda: json.loads(out("get", "pods", "-l", f"app.kubernetes.io/instance={RELEASE}", "-o", "json"))["items"],
-        f"{FULL}-broker")
+        f"{FULL}-broker", run("helm", "version", "--short").stdout.decode())
 
 
 def going_pods():
