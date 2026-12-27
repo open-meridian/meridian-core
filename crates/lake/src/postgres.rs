@@ -2400,6 +2400,10 @@ fn again(failed: &StoreError) -> StoreError {
             group: *group,
         },
         StoreError::Held(words) => StoreError::Held(words.clone()),
+        StoreError::MayBeRecorded { failed, refused } => StoreError::MayBeRecorded {
+            failed: failed.clone(),
+            refused: Box::new(again(refused)),
+        },
         StoreError::PastLockBudget(words) => StoreError::PastLockBudget(words.clone()),
         StoreError::KeyFixed {
             data_type,
@@ -3955,7 +3959,8 @@ impl Store for PostgresStore {
             ) => {
                 // The answer to its commit may be what was lost: a part
                 // refused before it is looked up is not known to be nowhere.
-                let unknown = matches!(failed, StoreError::Unavailable(_));
+                let unknown =
+                    matches!(failed, StoreError::Unavailable(_)).then(|| failed.to_string());
                 tracing::warn!(
                     dataset,
                     parts = each.len(),
@@ -3966,15 +3971,9 @@ impl Store for PostgresStore {
                     .enumerate()
                     .map(|(at, rows)| {
                         self.record_alone(Asks::Write, dataset, rows, shard_at(shards, at), now_ns)
-                            .map_err(|refused| match refused {
-                                StoreError::Held(_) | StoreError::PastLockBudget(_) if unknown => {
-                                    StoreError::Unavailable(format!(
-                                        "the write may be recorded: its transaction failed \
-                                         ({failed}), and there was no room yet to try it again; \
-                                         ask again"
-                                    ))
-                                }
-                                refused => refused,
+                            .map_err(|refused| match &unknown {
+                                Some(failed) => refused.after_unknown(failed),
+                                None => refused,
                             })
                     })
                     .collect()

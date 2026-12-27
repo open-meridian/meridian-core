@@ -2355,6 +2355,10 @@ impl Lake {
         // waits, as the book's held write is.
         let until = std::time::Instant::now() + meridian_changes::moves::hold_now();
         let mut again = false;
+        // The datasets a transaction of whose rows ended with no answer, and
+        // how: refused later in this loop, they are still not known to be
+        // recorded nowhere.
+        let mut unknown: BTreeMap<String, String> = BTreeMap::new();
         loop {
             let mine = if self.groups.several() {
                 match self.routed(pending, want_id, envelope, &mut said, again)? {
@@ -2366,9 +2370,14 @@ impl Lake {
             };
             let mut held = BTreeMap::new();
             for (dataset, rows) in mine {
-                let kept = self.groups.several().then(|| rows.clone());
+                let kept = rows.clone();
                 let every_row = rows.len() == keys.len();
-                let wrote = self.write_one(&dataset, rows, want_id, shard.as_ref(), now);
+                let mut wrote = self.write_one(&dataset, rows, want_id, shard.as_ref(), now);
+                if let Err(crate::store::StoreError::MayBeRecorded { failed, .. }) = &wrote {
+                    unknown.insert(dataset.clone(), failed.clone());
+                } else if let Some(failed) = unknown.get(&dataset) {
+                    wrote = wrote.map_err(|refused| refused.after_unknown(failed));
+                }
                 let held_on = std::time::Instant::now() < until;
                 // "Another group's" as the store says it is of a part, and
                 // marks the request to be handed on whole (section 6.7). A
@@ -2390,12 +2399,9 @@ impl Lake {
                 }
                 match wrote {
                     Ok(done) => self.published(&dataset, &done, &mut said),
-                    Err(
-                        failed @ (crate::store::StoreError::Held(_)
-                        | crate::store::StoreError::NotOwned { .. }),
-                    ) if held_on => {
+                    Err(failed) if held_on && failed.is_held() => {
                         tracing::debug!(dataset, %failed, "a write's rows held: routed again");
-                        held.insert(dataset, kept.unwrap_or_default());
+                        held.insert(dataset, kept);
                     }
                     // Past the hold, and handed to nobody: OVERLOADED with a
                     // retry-after, as every write whose rows are not all

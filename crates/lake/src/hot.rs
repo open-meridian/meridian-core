@@ -753,7 +753,10 @@ impl HotStore {
     ///
     /// INTERIM(v33): a write whose answer was lost and which commits only after its dataset was loaded into memory again leaves memory short of its rows, no one telling it: a latest read naming no `read_after` past them is answered without them, marked below them, so a catch-up from its mark gives them. It lasts until the write is sent again, as many later commits to the dataset as a member runs at once, or the eviction of the key or the dataset, and so has no bound in a dataset written no more; ended by comparing the dataset's place with the record's head once the write's time is over
     fn unanswered(&self, dataset: &str, failed: &StoreError) {
-        if matches!(failed, StoreError::Unavailable(_)) {
+        if matches!(
+            failed,
+            StoreError::Unavailable(_) | StoreError::MayBeRecorded { .. }
+        ) {
             self.evict_dataset(dataset);
         }
     }

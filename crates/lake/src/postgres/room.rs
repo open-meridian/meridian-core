@@ -820,8 +820,8 @@ fn too_wide(dataset: &str, asked: u64, budget: u64) -> Result<()> {
 fn never_fits(locks: u64, budget: u64) -> StoreError {
     StoreError::PastLockBudget(format!(
         "overloaded: the write may take {locks} locks, and the database's lock table has room \
-         for {budget}: nothing of it is recorded, and it may be once max_locks_per_transaction \
-         is raised (database.brought.maxLocksPerTransaction where the chart brings the database)"
+         for {budget}: this try recorded nothing, and it may be recorded once \
+         max_locks_per_transaction is raised (database.brought.maxLocksPerTransaction where the chart brings the database)"
     ))
 }
 

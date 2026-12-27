@@ -93,6 +93,13 @@ impl Lake {
         let count = self.raw().query_one(count, &[&self.datasets[0]]);
         count.unwrap().get(0)
     }
+
+    /// Its first dataset's ranges put in `state`, as a move does.
+    fn state(&self, state: &str) {
+        let puts = "UPDATE lake_partition SET state = $2 WHERE dataset = $1";
+        let put = self.raw().execute(puts, &[&self.datasets[0], &state]);
+        assert_eq!(put.unwrap(), 1);
+    }
 }
 
 /// On the direct path, each part of a batch of unknown outcome is tried
@@ -108,7 +115,39 @@ fn a_write_that_may_have_committed_is_not_said_held_where_its_retry_finds_no_roo
     assert_eq!(answered.len(), 2);
     for part in answered {
         let refused = part.expect_err("its retry found no room");
-        assert!(matches!(refused, StoreError::Unavailable(_)), "{refused:?}");
+        assert!(
+            matches!(refused, StoreError::MayBeRecorded { .. }),
+            "{refused:?}"
+        );
+    }
+}
+
+/// Where its range was let go by a move as it is tried again: refused in the
+/// move's words, as one that may be recorded, and unchanged once it opens.
+#[test]
+fn a_write_that_may_have_committed_is_said_so_in_its_refusals_own_words() {
+    let lake = Arc::new(Lake::of(1));
+    let (its, was_lost) = (Arc::clone(&lake), AtomicBool::new(false));
+    let url = losing(&lake, move || {
+        if its.recorded() < 2 || was_lost.swap(true, SeqCst) {
+            return false;
+        }
+        its.state("let-go");
+        true
+    });
+    let store = PostgresStore::connect(&url, 4).unwrap();
+    let dataset = lake.datasets[0].clone();
+    let part = |key: &str, at| vec![trade(&dataset, key, "INS-1", FROM_NS + at)];
+    let parts = vec![part("w1", 1), part("w2", 2)];
+    for answered in store.record_parts(&dataset, parts.clone(), &[], 2) {
+        let refused = answered.expect_err("its range is moving").to_string();
+        assert!(refused.contains("may be recorded"), "{refused}");
+        assert!(refused.contains("is moving between databases"), "{refused}");
+        assert!(!refused.contains("no room"), "{refused}");
+    }
+    lake.state("open");
+    for answered in store.record_parts(&dataset, parts, &[], 3) {
+        assert_eq!(answered.unwrap().unchanged, 1, "recorded the first time");
     }
 }
 

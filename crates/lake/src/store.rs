@@ -67,6 +67,18 @@ pub enum StoreError {
     #[error("{0}")]
     Held(String),
 
+    /// `refused` as it was tried again, after a transaction of it failed as
+    /// `failed` says and may have committed: said as a store that did not
+    /// answer, in the refusal's own words.
+    #[error(
+        "the lake's store is unavailable: the write may be recorded, so ask again: its \
+         transaction failed ({failed}), and tried again it was refused: {refused}"
+    )]
+    MayBeRecorded {
+        failed: String,
+        refused: Box<StoreError>,
+    },
+
     /// A write that may take more locks than its database's lock table has
     /// room for ([`crate::gate`]): refused OVERLOADED with a long
     /// retry-after, never for good, until the server's setting is raised.
@@ -111,6 +123,29 @@ pub enum StoreError {
 const RANGE_UNREAD: &str = "the ranges its rows go to could not be read";
 
 impl StoreError {
+    /// What refuses a write whose earlier transaction `failed` with its
+    /// outcome not known: one refused before it is looked up is not known to
+    /// be nowhere. Any other refusal is what it is.
+    pub(crate) fn after_unknown(self, failed: &str) -> StoreError {
+        match self {
+            StoreError::Held(_) | StoreError::PastLockBudget(_) => StoreError::MayBeRecorded {
+                failed: failed.to_string(),
+                refused: Box::new(self),
+            },
+            other => other,
+        }
+    }
+
+    /// Whether the write is routed again for as long as a move's hold lasts:
+    /// held, or another group's.
+    pub(crate) fn is_held(&self) -> bool {
+        match self {
+            StoreError::Held(_) | StoreError::NotOwned { .. } => true,
+            StoreError::MayBeRecorded { refused, .. } => refused.is_held(),
+            _ => false,
+        }
+    }
+
     /// A write of `dataset` whose rows' ranges were not read, to be asked
     /// again. Why is said in the log, not here: the bus reads a cancelled
     /// query's words as a write refused for load.
