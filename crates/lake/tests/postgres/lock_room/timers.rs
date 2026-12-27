@@ -41,6 +41,104 @@ fn retention_past_the_whole_budget_goes_alone() {
     assert_eq!(removed.unwrap(), 1);
 }
 
+/// Another session of the lake's server, holding `locks` in its lock table.
+fn holding(lake: &Lake, locks: u64) -> postgres::Client {
+    let mut other = lake.raw();
+    let sql = "SELECT pg_advisory_lock(n) FROM generate_series(1, $1::bigint) n";
+    other.query(sql, &[&(locks as i64)]).unwrap();
+    other
+}
+
+/// A store of a member whose share is an eighth of `budget`, its waits short.
+fn an_eighth_of(lake: &Lake, budget: u64) -> PostgresStore {
+    let store = lake.member(2).with_waits(Duration::from_millis(400));
+    store.among(16).with_lock_budget(budget)
+}
+
+/// One that fits the budget goes alone at the end of its wait where the
+/// server's other sessions leave it none, as one past the budget goes at
+/// once: but never where they and it would pass twice the budget.
+#[test]
+fn retention_its_server_has_no_room_for_goes_at_the_end_of_its_wait() {
+    let lake = Lake::of(2);
+    let its_own = 16 * MONTHS;
+    let budget = its_own + 40;
+    let store = an_eighth_of(&lake, budget);
+    let round = || store.remove_before(&lake.datasets[0], 2, "a test's", 3);
+    let others = holding(&lake, 2 * budget);
+    let said = round().unwrap_err().to_string();
+    assert!(said.contains(meridian_bus::OUT_OF_LOCKS), "{said}");
+    assert!(said.contains("its server's other sessions hold"), "{said}");
+    drop(others);
+    let _others = holding(&lake, budget - 40);
+    assert_eq!(round().unwrap(), 1);
+    // A read's end is its refusal, as it was.
+    let read = store.read(&latest_query(&lake.datasets[1], "INS-1", true));
+    let said = read.unwrap_err().to_string();
+    assert!(said.contains(meridian_bus::OUT_OF_LOCKS), "{said}");
+}
+
+/// The scrub's statements too.
+#[test]
+fn a_scrub_whose_server_has_no_room_for_it() {
+    let lake = Lake::of(2);
+    let budget = 16 * 2 * MONTHS + 40;
+    let store = an_eighth_of(&lake, budget);
+    let others = holding(&lake, 2 * budget);
+    let said = store.scrub().unwrap_err().to_string();
+    assert!(said.contains(meridian_bus::OUT_OF_LOCKS), "{said}");
+    drop(others);
+    let _others = holding(&lake, budget - 40);
+    assert_eq!(store.scrub().unwrap().checked, 2);
+}
+
+/// Each round refused is said at ERROR with its dataset, and that its rows
+/// are still held: the next asks again, and removes them once there is room.
+#[test]
+fn a_round_of_retention_refused_is_said_each_time_and_the_next_asks_again() {
+    // Never driven: the served lake's own timer makes no round beside these.
+    let runtime = tokio::runtime::Builder::new_current_thread();
+    let runtime = { runtime }.build().unwrap();
+    let _on = runtime.enter();
+    let lake = Lake::of(1);
+    let dataset = &lake.datasets[0][..];
+    let budget = 16 * MONTHS + 40;
+    let store: Arc<dyn Store> = Arc::new(an_eighth_of(&lake, budget));
+    let groups = meridian_changes::groups::Groups::new(0, 1).unwrap();
+    let served = ha_lake_over(Arc::clone(&store), groups, "coinbase-1", dataset);
+    let mut licensed = kept(&[dataset]);
+    licensed.licences = vec![meridian_pb::v1::DatasetLicence {
+        dataset: dataset.to_string(),
+        kept: true,
+        retention_days: 1,
+        ..Default::default()
+    }];
+    served.configured(&licensed);
+    let others = holding(&lake, 2 * budget);
+    let heard = super::super::silent::Heard::default();
+    let rounds = |n: usize| {
+        for _ in 0..n {
+            tracing::subscriber::with_default(heard.clone(), || served.apply_retention());
+        }
+        let heard = heard.0.lock().unwrap();
+        let said = heard.iter().filter(|line| {
+            line.starts_with("ERROR ")
+                && line.contains(&format!("dataset=\"{dataset}\""))
+                && line.contains("past their retention are still held")
+        });
+        said.count()
+    };
+    let removed = || {
+        let removals = store.removals().unwrap();
+        removals.iter().filter(|of| of.dataset == dataset).count()
+    };
+    assert_eq!(rounds(2), 2, "{:?}", heard.0.lock().unwrap());
+    assert_eq!(removed(), 0);
+    drop(others);
+    assert_eq!(rounds(1), 2, "removed, and nothing more said");
+    assert_eq!(removed(), 1);
+}
+
 /// The scrub reads and writes every month the lake keeps, on a store of its
 /// own beside its member's: it waits its turn at the member's gate, holding
 /// nothing. Refused room by its time, the round ends in the words of a full

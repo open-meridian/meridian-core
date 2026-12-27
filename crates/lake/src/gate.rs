@@ -34,6 +34,12 @@
 //! A write it has no room for lets those that fit the share go for one
 //! look's interval, then holds its turn again until its next look.
 //!
+//! Retention and the scrub, refused by the budget at each look, go at the
+//! end of their wait all the same, alone, where they and the server's other
+//! sessions stay within twice the budget, which is what the table holds
+//! past the 64 a connection: refused each round, rows would stay past their
+//! licence's retention.
+//!
 //! One dataset's read past the whole budget is refused before anything of it
 //! is sent (`room.rs`): no wait makes it room. So is a write sent directly,
 //! to be asked again: its caller cannot make one row's narrower, and it is
@@ -80,6 +86,9 @@ fn budget_of(setting: u64, connections: u64) -> u64 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Asks {
     Read,
+    /// The lake's own timers', retention and the scrub: a read's turn, which
+    /// it has in its wait's last interval whatever was asked since.
+    Upkeep,
     Write,
     /// The write-ahead stream's: a write no refusal can take back, so never
     /// refused for the whole budget.
@@ -139,11 +148,13 @@ struct Waiting {
     locks: u64,
     third: Duration,
     over: Deadline,
+    /// Upkeep's: when the last interval of its wait begins.
+    last: Option<Deadline>,
 }
 
 impl Waiting {
     fn keeps_its_order(&self) -> bool {
-        self.over.left().is_zero()
+        self.over.left().is_zero() || self.last.is_some_and(|last| last.left().is_zero())
     }
 }
 
@@ -176,14 +187,17 @@ impl Counts {
         let ticket = self.next;
         self.next += 1;
         match asks {
-            Asks::Read => {
+            Asks::Read | Asks::Upkeep => {
                 let third = end.left() / 3;
                 let over = Deadline::after(third);
+                let last = Deadline::after(end.left().saturating_sub(LOOKS_EVERY));
+                let last = (asks == Asks::Upkeep).then_some(last);
                 self.reads.push_back(Waiting {
                     ticket,
                     locks,
                     third,
                     over,
+                    last,
                 });
             }
             Asks::Write | Asks::Taken => self.writes.push_back(Writing {
@@ -412,7 +426,10 @@ impl Gate {
                 // nothing of it is lost, and what is said once here names
                 // the setting to raise.
                 counts.says_too_wide(locks, budget);
-            } else if came && locks > share && (others.is_none() || !end.left().is_zero()) {
+            } else if came
+                && locks > share
+                && (others.is_none() || asks == Asks::Upkeep || !end.left().is_zero())
+            {
                 // INTERIM(v33): A read past its member's share of the lock budget goes alone and holds the member's writes back for its run, a direct one refused as held where its time ends first; a write past the share goes alone too, and a read whose wait ends before the writes asked before it have run is refused as held; ended once a write names its months.
                 //
                 // The counts let go as it asks: a write that comes goes ahead
@@ -421,19 +438,23 @@ impl Gate {
                 // same: the wait bounds waiting, not the work before it.
                 drop(counts);
                 let spent = end.left().is_zero();
+                let last = asks == Asks::Upkeep && end.left() <= LOOKS_EVERY;
                 let hold = match held() {
-                    Err(_) if spent => {
-                        return Err(NoRoom::Share(self.counts().in_flight, share));
+                    Err(_) if spent || last => {
+                        return Err(match others {
+                            Some(others) => NoRoom::Server(others, budget),
+                            None => NoRoom::Share(self.counts().in_flight, share),
+                        });
                     }
                     held => held.map_err(NoRoom::Unasked)?,
                 };
                 others = Some(hold);
                 counts = self.counts();
-                let room = hold + locks <= budget;
+                let room = hold + locks <= if last { 2 * budget } else { budget };
                 came = its_turn(&counts) && room;
                 if !room {
                     match asks {
-                        Asks::Read => counts.reads_give_way(),
+                        Asks::Read | Asks::Upkeep => counts.reads_give_way(),
                         Asks::Write | Asks::Taken => counts.write_gives_way(turn.ticket, hold),
                     }
                     self.changed.notify_all();
@@ -460,9 +481,16 @@ impl Gate {
                     None => NoRoom::Share(counts.in_flight, share),
                 });
             }
+            // Upkeep is awake as its last interval begins: from then on no
+            // write enters whose leaving would wake it.
+            let to_its_last = left.saturating_sub(LOOKS_EVERY);
+            let wait = match asks == Asks::Upkeep && !to_its_last.is_zero() {
+                true => to_its_last.min(LOOKS_EVERY),
+                false => left.min(LOOKS_EVERY),
+            };
             counts = self
                 .changed
-                .wait_timeout(counts, left.min(LOOKS_EVERY))
+                .wait_timeout(counts, wait)
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
@@ -986,6 +1014,35 @@ mod tests {
             nobody()
         });
         assert_eq!(read.unwrap().locks, 200);
+    }
+
+    /// However its member's writes are asked, and no read does.
+    #[test]
+    fn upkeep_goes_alone_at_the_end_of_its_wait_within_twice_the_budget() {
+        for (asks, others, goes) in [
+            (Asks::Upkeep, 600, true),
+            (Asks::Upkeep, 601, false),
+            (Asks::Read, 201, false),
+        ] {
+            let (gate, held) = beside(others);
+            let asked = || Ok::<u64, &str>(held.load(Ordering::Relaxed));
+            let began = std::time::Instant::now();
+            std::thread::scope(|s| {
+                let wide = s.spawn(|| {
+                    let place = gate.enter(asks, 200, Deadline::after(AGES), asked);
+                    assert_eq!(gate.in_flight().0 == 200, goes, "alone");
+                    (place.is_ok(), began.elapsed())
+                });
+                waits_for(&gate, 1);
+                while !wide.is_finished() {
+                    let end = Deadline::after(4 * LOOKS_EVERY);
+                    drop(gate.enter(Asks::Write, 10, end, nobody).unwrap());
+                }
+                let (went, after) = wide.join().unwrap();
+                assert_eq!(went, goes, "{asks:?} beside {others}");
+                assert!(after >= AGES - LOOKS_EVERY, "at the end: {after:?}");
+            });
+        }
     }
 
     /// Its own, and those of the reads behind it, which wait for it: a

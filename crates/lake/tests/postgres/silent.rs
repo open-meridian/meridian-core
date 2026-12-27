@@ -947,7 +947,7 @@ pub(super) struct Heard(pub(super) Arc<std::sync::Mutex<Vec<String>>>);
 
 impl tracing::Subscriber for Heard {
     fn enabled(&self, of: &tracing::Metadata<'_>) -> bool {
-        *of.level() == tracing::Level::WARN
+        *of.level() <= tracing::Level::WARN
     }
     fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
         tracing::span::Id::from_u64(1)
@@ -961,7 +961,7 @@ impl tracing::Subscriber for Heard {
                 self.0 += &format!("{field}={said:?} ");
             }
         }
-        let mut line = Line(String::new());
+        let mut line = Line(format!("{} ", event.metadata().level()));
         event.record(&mut line);
         self.0.lock().unwrap().push(line.0);
     }

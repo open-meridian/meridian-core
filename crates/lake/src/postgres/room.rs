@@ -555,14 +555,16 @@ impl PostgresStore {
     /// A session to remove `dataset`'s rows on, and its place: for the lake's
     /// own timer, which no caller waits on, so it takes a read's turn: behind
     /// the writes asked before it, and behind later ones for a third of its
-    /// wait at most. What it is refused its next round does.
+    /// wait at most. Refused room at each look, it goes alone at the end of
+    /// its wait, within twice the budget ([`Asks::Upkeep`]); what it is
+    /// refused there its next round does.
     pub(super) fn conn_to_remove(&self, dataset: &str) -> Result<(Place, Connection)> {
         let end = self.given_up_at();
         if self.gate(end)?.share().is_none() {
             return self.conn_at(Place::uncounted(), end);
         }
         let (_, months) = self.ranges_of_it(&mut *self.conn_by(end)?, dataset)?;
-        let place = self.room(Asks::Read, months * A_MONTH_WRITTEN, end)?;
+        let place = self.room(Asks::Upkeep, months * A_MONTH_WRITTEN, end)?;
         self.conn_at(place, end)
     }
 
@@ -585,12 +587,16 @@ impl PostgresStore {
     /// A session for a statement that names no range, and its place: it
     /// locks every month the lake keeps.
     pub(super) fn conn_to_read_every_month(&self) -> Result<(Place, Connection)> {
-        self.conn_for_every_month(A_MONTH_READ)
+        self.conn_for_every_month(Asks::Read, A_MONTH_READ)
     }
 
     /// [`Self::conn_to_read_every_month`] at `a_month` each: for the scrub,
     /// one of whose statements writes, in a read's turn all the same.
-    pub(super) fn conn_for_every_month(&self, a_month: u64) -> Result<(Place, Connection)> {
+    pub(super) fn conn_for_every_month(
+        &self,
+        asks: Asks,
+        a_month: u64,
+    ) -> Result<(Place, Connection)> {
         let end = self.given_up_at();
         if self.gate(end)?.share().is_none() {
             return self.conn_at(Place::uncounted(), end);
@@ -609,7 +615,7 @@ impl PostgresStore {
                 months as u64
             }
         };
-        let place = self.room(Asks::Read, months * a_month, end)?;
+        let place = self.room(asks, months * a_month, end)?;
         self.conn_at(place, end)
     }
 
@@ -811,7 +817,9 @@ fn grown(locks: u64) -> String {
 fn no_room(asks: Asks, why: &str) -> StoreError {
     let said = format!("the database's lock table has no room yet for {why}; ask again");
     match asks {
-        Asks::Read => StoreError::Unavailable(format!("{said} {}", meridian_bus::OUT_OF_LOCKS)),
+        Asks::Read | Asks::Upkeep => {
+            StoreError::Unavailable(format!("{said} {}", meridian_bus::OUT_OF_LOCKS))
+        }
         Asks::Write | Asks::Taken => StoreError::Held(said),
     }
 }

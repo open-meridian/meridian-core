@@ -4615,6 +4615,18 @@ impl Lake {
                 Ok(removed) => {
                     tracing::info!(dataset, removed, "rows past their retention removed")
                 }
+                // Each round, so each refusal is said: the next asks again.
+                //
+                // INTERIM(v33): A round of retention refused by the database's lock budget is an error in the lake's log alone; the deployment admin is sent a notice naming the dataset once the lake can send one.
+                Err(failed) if failed.to_string().contains(meridian_bus::OUT_OF_LOCKS) => {
+                    tracing::error!(
+                        dataset,
+                        %failed,
+                        again_in_s = RETENTION_EVERY.as_secs(),
+                        "retention was refused: the dataset's rows past their retention are \
+                         still held, until a later round removes them"
+                    )
+                }
                 Err(failed) => tracing::warn!(dataset, %failed, "retention was not applied"),
             }
         }

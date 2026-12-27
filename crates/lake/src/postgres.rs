@@ -6388,7 +6388,7 @@ impl PostgresStore {
     /// says since when (batch k2, item 10) until M4 section 5.7 row 23 walks it leaf by leaf.
     fn scrub_rows(&self) -> std::result::Result<meridian_changes::integrity::Scrubbed, Unscrubbed> {
         let every_month = |a_month| {
-            let begun = self.conn_for_every_month(a_month);
+            let begun = self.conn_for_every_month(crate::gate::Asks::Upkeep, a_month);
             begun.map_err(Unscrubbed::NotBegun)
         };
         let mut filled = 0u64;
