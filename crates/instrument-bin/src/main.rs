@@ -240,7 +240,7 @@ fn run() -> Result<(), String> {
             InstrumentService::new(bus.clone(), reading, clock()).serve_reads();
             member.read(
                 &bus,
-                meridian_member::member::Followed::from_heads([]),
+                meridian_member::member::Followed::from_heads::<u64>([]),
                 Arc::new(RecordsFollow(hot.clone())),
                 // Its primary, listing every partition its log keeps: what
                 // the reader reconciles with as its writer answers it, as

@@ -62,13 +62,18 @@ fn a_readers_heads_of_a_partition_are_read_while_another_database_is_silent() {
         let primary = Arc::clone(&h.zero.1);
         let asked = tokio::task::spawn_blocking(move || {
             let partition = primary.partition_of(&account).unwrap();
-            let applied = Mark::from([(partition.clone(), 1), ("P-OTHER".to_string(), 9)]);
+            let applied = Mark::from([
+                (partition.clone(), 1.into()),
+                ("P-OTHER".to_string(), 9.into()),
+            ]);
             let reader =
                 ReaderStore::new(primary, None, 1 << 20, Arc::new(move || applied.clone()));
             let asked = std::slice::from_ref(&partition);
             begin_read();
             let here = reader.heads_of(asked).unwrap();
-            assert_eq!(here, Mark::from([(partition.clone(), 1)]));
+            // What it applied, and under no token: it is told none, and
+            // never takes the head's for it.
+            assert_eq!(here, Mark::from([(partition.clone(), 1.into())]));
             primary_answered_part();
             let heads = reader.heads_of(asked);
             (partition, heads)
@@ -76,7 +81,12 @@ fn a_readers_heads_of_a_partition_are_read_while_another_database_is_silent() {
         let answered = tokio::time::timeout(SERVED_WITHIN, asked).await;
         let (partition, heads) = answered.expect("within the bound").unwrap();
         let heads = heads.expect("the partition's own database answers");
-        assert!(heads.len() == 1 && heads[&partition] > 0, "{heads:?}");
+        let head = heads[&partition];
+        assert!(heads.len() == 1 && head.sequence > 0, "{heads:?}");
+        assert!(
+            head.generation > 0 && head.epoch > 0,
+            "the primary says its token: {heads:?}"
+        );
     });
     runtime.shutdown_background();
 }

@@ -132,7 +132,7 @@ async fn a_reader_its_writer_never_answered_is_not_ready() {
         "book",
         READY_LAG,
         Some(Following {
-            followed: Followed::from_heads([]),
+            followed: Followed::from_heads::<u64>([]),
             apply: Arc::new(Nothing),
             primary: Arc::new(Nothing),
         }),

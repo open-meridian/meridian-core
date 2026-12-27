@@ -31,7 +31,7 @@ pub(in super::super) async fn follow_as(
 ) {
     assert!(following.is_none(), "a reader has no verdict");
     let seen = seen.expect("a standby's verdict");
-    let tail = bus.subscribe_every(&meridian_changes::every_changes_topic(domain));
+    let tail = Tail::of(&bus, domain, None);
     tokio::join!(
         verdict(Arc::clone(&bus), domain, seen),
         follow_tail(bus, domain, bound, None, false, tail)

@@ -19,7 +19,8 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use meridian_bus::{read_after::answering_after, Bus};
+use meridian_bus::read_after::{answering_after, Head};
+use meridian_bus::Bus;
 use prost::Message as _;
 
 use meridian_domain::v1::{AccountAttributes, AccountFigures, BookPosition, Break};
@@ -44,7 +45,8 @@ pub fn is_command(topic: &str) -> bool {
 }
 
 /// `store`'s position, as a read's `read_after` waits on it: the heads of
-/// the partitions the read names, each where the store keeps it (M2 6.2).
+/// the partitions the read names, each where the store keeps it (M2 6.2),
+/// under the tokens the store says.
 pub fn position(store: Arc<dyn Store>) -> Arc<dyn meridian_bus::read_after::Position> {
     let every = Arc::clone(&store);
     Arc::new(meridian_bus::read_after::HeadsOf {
@@ -117,24 +119,37 @@ fn further_on(held: &Book, book: &Book) -> bool {
 
 /// Where the read this thread answers asks `partition` to have reached;
 /// none where it names other partitions and not that one.
-fn asked_of(partition: &str) -> Option<u64> {
+fn asked_of(partition: &str) -> Option<Head> {
     let asked = answering_after().map_or_else(Vec::new, |asked| asked.partitions);
     let of = asked.iter().filter(|at| at.partition == partition);
-    let most = of.map(|at| at.sequence).max();
-    most.or(asked.is_empty().then_some(0))
+    let latest = of.map(Head::from).reduce(Head::later);
+    latest.or(asked.is_empty().then_some(Head::default()))
 }
 
-/// A book held: its cost, when it was last used, where its partition had
-/// come to as it was read, where a read said, and the store databases it
-/// was read from or committed in, where a store over several noted them:
-/// what its answer from memory is gated on ([`meridian_changes::held::Seat`];
-/// verify-b2-part1-fixes V1).
+/// A book held: its cost, when it was last used, the head its partition had
+/// reached as it was read, or a lower one, where a read said, and the store
+/// databases it was read from or committed in, where a store over several
+/// noted them: what its answer from memory is gated on
+/// ([`meridian_changes::held::Seat`]; verify-b2-part1-fixes V1).
 struct HeldBook {
     book: Book,
     size: usize,
     used: u64,
-    read_at: u64,
+    read_at: Head,
     from: std::collections::BTreeSet<usize>,
+}
+
+impl HeldBook {
+    /// Where its partition had come to by the book: the head it was read
+    /// at, and the changes taken since under that token. One a commit here
+    /// decided says no token, and is compared by its sequence alone.
+    fn reached(&self) -> Head {
+        let own = reached_in_its_partition(&self.book);
+        Head {
+            sequence: self.read_at.sequence.max(own),
+            ..self.read_at
+        }
+    }
 }
 
 /// The reads of one account's book from the store that are under way: how
@@ -156,6 +171,9 @@ pub(crate) struct Books {
     by_use: BTreeMap<u64, String>,
     bytes: usize,
     tick: u64,
+    /// The raises on new database timelines these books are held past
+    /// ([`Books::follow_timelines`]).
+    timelines: u64,
 }
 
 impl Books {
@@ -171,21 +189,25 @@ impl Books {
         from: std::collections::BTreeSet<usize>,
         bound: usize,
     ) {
-        self.put_read_at(book, 0, from, bound);
+        self.put_read_at(book, Head::default(), from, bound);
     }
 
     /// The same, of a book read once its partition had reached `read_at`.
     fn put_read_at(
         &mut self,
         mut book: Book,
-        read_at: u64,
+        read_at: Head,
         from: std::collections::BTreeSet<usize>,
         bound: usize,
     ) {
         // A book held answers as the record's does: no entry's body in it.
         book.bodies = Bodies::default();
         let account = book.account_id.clone();
-        if (self.held.get(&account)).is_some_and(|held| further_on(&held.book, &book)) {
+        if self.held.get(&account).is_some_and(|held| {
+            // Its later entries lost, where this one was read at a later token.
+            let lost = held.book.partition == book.partition && !held.reached().reached(&read_at);
+            further_on(&held.book, &book) && !lost
+        }) {
             return;
         }
         self.drop_held(&account);
@@ -282,6 +304,19 @@ impl Books {
         self.bytes = 0;
     }
 
+    /// Drops every book where a store here raised its epoch on a new
+    /// database timeline since, whichever call met it (contract v30, stage
+    /// C): the record lost what a book held may hold. The raise is counted
+    /// before the look that made it settles, and every connection taken on
+    /// the new timeline waits for that: no read there comes before the count.
+    fn follow_timelines(&mut self) {
+        let raised = meridian_changes::timeline::raised();
+        if self.timelines != raised {
+            self.timelines = raised;
+            self.forget_all();
+        }
+    }
+
     fn raise(&mut self, account: &str) {
         if let Some(under_way) = self.under_way.get_mut(account) {
             under_way.raised += 1;
@@ -324,8 +359,7 @@ impl Books {
     /// account may have moved since.
     fn behind(&self, account: &str) -> bool {
         self.held.get(account).is_some_and(|held| {
-            let reached = held.read_at.max(reached_in_its_partition(&held.book));
-            asked_of(&held.book.partition).is_none_or(|asked| asked > reached)
+            asked_of(&held.book.partition).is_none_or(|asked| !held.reached().reached(&asked))
         })
     }
 }
@@ -483,8 +517,11 @@ impl Writer {
         self.stamped.clone()
     }
 
+    /// The books held, none of them from before a new database timeline.
     fn books(&self) -> std::sync::MutexGuard<'_, Books> {
-        self.books.lock().expect("the book's hot layer is poisoned")
+        let mut books = (self.books.lock()).expect("the book's hot layer is poisoned");
+        books.follow_timelines();
+        books
     }
 
     /// How many books it holds, and their bytes.
@@ -517,6 +554,7 @@ impl Store for Writer {
             let key = self.placement_key(account_id)?;
             self.inner.place_first(account_id, &key)?;
         }
+        let timelines = self.books().timelines;
         // Over one database, what this act confirms if committed; over
         // several, the spread's to confirm where it was admitted.
         let sending = self
@@ -551,13 +589,15 @@ impl Store for Writer {
                 seat.confirmed(seat.own(), sending);
             }
             // An account moving away is not held here: its next acts are
-            // another partition's, perhaps another group's (step 3d).
-            if crate::journal::closes(&decided.entry).is_some() {
-                self.books().forget(account_id);
+            // another partition's, perhaps another group's (step 3d). Nor is
+            // a book of a commit a new timeline may have lost since.
+            let mut books = self.books();
+            if crate::journal::closes(&decided.entry).is_some() || books.timelines != timelines {
+                books.forget(account_id);
             } else {
-                self.books()
-                    .put_decided(decided.book.clone(), from, self.bound);
+                books.put_decided(decided.book.clone(), from, self.bound);
             }
+            drop(books);
             // Told by the store's own commit, with the epoch it committed
             // under ([`Store::on_commit`]): never here, where only the
             // writer's epoch could be read again after the commit.
@@ -698,13 +738,8 @@ impl Store for Writer {
     }
 
     fn follow_timeline(&self) -> Result<meridian_changes::timeline::Timeline> {
-        let found = self.inner.follow_timeline()?;
-        // The record lost what a book held may hold (contract v30, stage
-        // C): none is kept past it; each is read again from the record.
-        if matches!(found, meridian_changes::timeline::Timeline::Moved(_)) {
-            self.books().forget_all();
-        }
-        Ok(found)
+        // The books held go by the raise's count ([`Books::follow_timelines`]).
+        self.inner.follow_timeline()
     }
 
     fn read_changes(
@@ -784,7 +819,7 @@ impl Store for Writer {
             .map_err(crate::store::StoreError::Unavailable)?;
         // Held only if the view stood while it was read.
         if self.inner.owner_changes() == owners {
-            let read_at = asked_of(&book.partition).unwrap_or(0);
+            let read_at = asked_of(&book.partition).unwrap_or_default();
             let mut books = self.books();
             if !books.raised_since(account_id, under_way.began) {
                 books.put_read_at(book.clone(), read_at, from, self.bound);
@@ -942,6 +977,46 @@ impl meridian_changes::ChangeLog for Log {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A book whose last entries the record lost to a restore gives way to
+    /// one read at a later token, though it is further on by its sequence;
+    /// one further on under its token stays.
+    #[test]
+    fn a_book_further_on_under_an_earlier_token_is_not_kept() {
+        let at = |epoch: u64, sequence: u64| Head {
+            generation: 1,
+            epoch,
+            sequence,
+        };
+        let book = |sequence: u64| {
+            let mut book = Book::new("ACC-1", "P0");
+            book.entries.push(crate::book::EntryIndex {
+                entry_id: format!("ENT-{sequence}"),
+                kind: String::new(),
+                effective_date: String::new(),
+                first: meridian_pb::v1::JournalRef {
+                    partition: "P0".into(),
+                    sequence,
+                    previous_sequence: sequence - 1,
+                },
+                reversed_by: None,
+                moves_positions: false,
+                reverses: String::new(),
+                acts: false,
+                rolls: false,
+            });
+            book
+        };
+        let mut books = Books::default();
+        for (put, read_at, held) in [
+            (98, at(5, 100), 98),
+            (97, at(5, 100), 98),
+            (84, at(6, 85), 84),
+        ] {
+            books.put_read_at(book(put), read_at, Default::default(), usize::MAX);
+            assert_eq!(books.get("ACC-1"), Some(book(held)));
+        }
+    }
 
     /// A count is kept while any read of its account is under way, raised
     /// by what drops the books held, and gone with the last read, however

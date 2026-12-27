@@ -19,7 +19,7 @@ use crate::store::{
 
 #[derive(Default)]
 struct State {
-    heads: Mark,
+    heads: BTreeMap<String, u64>,
     journals: BTreeMap<String, Vec<Entry>>,
     books: BTreeMap<String, Book>,
     replies: HashMap<String, Vec<u8>>,
@@ -85,6 +85,14 @@ pub(crate) type Crash = Box<dyn Fn(&str, &str) -> bool + Send>;
 /// What a test does at each read of a book, by its account.
 #[cfg(test)]
 pub(crate) type OnRead = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
+
+impl State {
+    /// Its heads as a mark: this store keeps no owner's token.
+    fn mark(&self) -> Mark {
+        let heads = self.heads.iter();
+        heads.map(|(p, at)| (p.clone(), (*at).into())).collect()
+    }
+}
 
 #[cfg(test)]
 impl MemoryStore {
@@ -637,7 +645,7 @@ impl Store for MemoryStore {
     }
 
     fn heads(&self) -> Result<Mark> {
-        Ok(self.state().heads.clone())
+        Ok(self.state().mark())
     }
 
     fn accounts_holding(&self, instrument_id: &str) -> Result<Vec<String>> {
@@ -713,7 +721,7 @@ impl Store for MemoryStore {
             records,
             read.limit,
             reads::position_cursor,
-            state.heads.clone(),
+            state.mark(),
         ))
     }
 
@@ -751,7 +759,7 @@ impl Store for MemoryStore {
             records,
             read.limit,
             reads::break_cursor,
-            state.heads.clone(),
+            state.mark(),
         ))
     }
 
@@ -788,7 +796,7 @@ impl Store for MemoryStore {
             records,
             read.limit,
             reads::figures_cursor,
-            state.heads.clone(),
+            state.mark(),
         ))
     }
 
@@ -816,7 +824,7 @@ impl Store for MemoryStore {
             records,
             read.limit,
             reads::attributes_cursor,
-            state.heads.clone(),
+            state.mark(),
         ))
     }
 
@@ -854,7 +862,11 @@ impl Store for MemoryStore {
         if self.unreadable.lock().expect("unpoisoned").as_deref() == Some(CONTROL_HEAD) {
             return Err(StoreError::Unavailable("the head did not answer".into()));
         }
-        Ok(self.heads()?.get(crate::store::CONTROL_PARTITION).copied())
+        Ok(self
+            .state()
+            .heads
+            .get(crate::store::CONTROL_PARTITION)
+            .copied())
     }
 
     fn owner(&self, record: Record, id: &str) -> Result<Option<String>> {
@@ -894,7 +906,7 @@ impl Store for MemoryStore {
                 )?);
             }
         }
-        order_reads::orders_page(items, read, state.heads.clone())
+        order_reads::orders_page(items, read, state.mark())
     }
 
     fn order_history(&self, read: &HistoryRead) -> Result<Page<meridian_domain::v1::EntryMeta>> {
@@ -935,7 +947,7 @@ impl Store for MemoryStore {
                 records.push((format!("{key}\u{1f}{}", locate.locate_record_id), locate));
             }
         }
-        order_reads::keyed_page(records, &read.cursor, read.limit, state.heads.clone())
+        order_reads::keyed_page(records, &read.cursor, read.limit, state.mark())
     }
 
     fn instructions(
@@ -947,7 +959,7 @@ impl Store for MemoryStore {
         for book in state.books.values() {
             records.extend(order_reads::instructions_of(book, read));
         }
-        order_reads::keyed_page(records, &read.cursor, read.limit, state.heads.clone())
+        order_reads::keyed_page(records, &read.cursor, read.limit, state.mark())
     }
 
     fn expiring(&self, now_ns: i64) -> Result<crate::store::Expiring> {
@@ -972,7 +984,7 @@ impl Store for MemoryStore {
                 records.push((format!("{key}\u{1f}{}", booking.booking_id), booking));
             }
         }
-        order_reads::keyed_page(records, &read.cursor, read.limit, state.heads.clone())
+        order_reads::keyed_page(records, &read.cursor, read.limit, state.mark())
     }
 
     fn alerts(&self, read: &crate::store::AlertsRead) -> Result<Page<meridian_domain::v1::Alert>> {
@@ -984,7 +996,7 @@ impl Store for MemoryStore {
                 records.push((format!("{key}\u{1f}{}", alert.alert_id), alert));
             }
         }
-        order_reads::keyed_page(records, &read.cursor, read.limit, state.heads.clone())
+        order_reads::keyed_page(records, &read.cursor, read.limit, state.mark())
     }
 
     fn blocks_naming(&self, member_order_id: &str) -> Result<Vec<(String, String)>> {

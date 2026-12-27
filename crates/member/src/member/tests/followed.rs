@@ -1,12 +1,12 @@
 //! A reader of a store in two databases, one of them silent as it starts or
 //! as it reconciles (M2 6.2): P0 is in database 0, P1 in database 1.
 
-use meridian_bus::read_after::Position;
+use meridian_bus::read_after::{Head, Position};
 use meridian_changes::not_begun::{heads_answering, Answered, NoneServes, NotBegun, Withheld};
 
 use meridian_changes::CONTROL;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
 
@@ -26,6 +26,10 @@ struct Databases {
     asked: AtomicU64,
     /// Whether the store's heads name `control`: the book's do.
     names_control: bool,
+    /// The token its heads say: none unless given.
+    token: Mutex<(u32, u64)>,
+    /// The token of a P2 in database 0 beside P0, where it holds one.
+    beside: Mutex<Option<(u32, u64)>>,
     /// Done once, after the next look read the heads and before it has them.
     then: Mutex<Option<Then>>,
 }
@@ -55,6 +59,8 @@ impl Databases {
             refuses: Mutex::default(),
             asked: AtomicU64::new(0),
             names_control: false,
+            token: Mutex::default(),
+            beside: Mutex::default(),
             then: Mutex::default(),
         }
     }
@@ -82,8 +88,11 @@ impl Databases {
         serves: impl Fn(u32) -> Result<(), Withheld> + Sync,
     ) -> Result<Answered, NoneServes> {
         self.asked.fetch_add(1, Ordering::SeqCst);
-        let named = [("P0".to_string(), Some(0)), ("P1".to_string(), Some(1))].into();
+        let mut named: BTreeMap<_, _> =
+            [("P0".to_string(), Some(0)), ("P1".to_string(), Some(1))].into();
         let every = self.record.shape.lock().unwrap().heads.clone();
+        let (token, beside) = (*self.token.lock().unwrap(), *self.beside.lock().unwrap());
+        named.extend(beside.map(|_| ("P2".to_string(), Some(0))));
         let answered = heads_answering(&named, 2, |database| {
             if database == self.which && self.silent.load(Ordering::SeqCst) {
                 return Err("no route to it".into());
@@ -91,8 +100,18 @@ impl Databases {
             serves(database)?;
             let its = format!("P{database}");
             let mut held = every.clone();
-            held.retain(|item, _| *item == its || (database == 0 && item == CONTROL));
-            Ok(held)
+            let too = |item: &str| item == CONTROL || (item == "P2" && beside.is_some());
+            held.retain(|item, _| *item == its || (database == 0 && too(item)));
+            let held = held.into_iter().map(|(item, sequence)| {
+                let (generation, epoch) = beside.filter(|_| item == "P2").unwrap_or(token);
+                let head = Head {
+                    generation,
+                    epoch,
+                    sequence,
+                };
+                (item, head)
+            });
+            Ok(held.collect::<HashMap<_, _>>())
         });
         // Let go of first: a reconcile reads meanwhile.
         let then = self.then.lock().unwrap().take();
@@ -447,7 +466,7 @@ async fn a_partition_placed_in_a_silent_database_since_is_left_to_begin_too() {
         .heads("book", &mut at, &mut gaps, &mut BTreeSet::new())
         .await
         .unwrap();
-    assert!(whole && heads == [("P0".to_string(), 2)].into());
+    assert!(whole && heads == [("P0".to_string(), 2.into())].into());
     assert!(left.refuses("P1").is_some());
 }
 
@@ -546,7 +565,7 @@ async fn a_reconcile_takes_no_position_a_start_would_not() {
         .await
         .unwrap();
     assert!(
-        whole && heads == [("P0".to_string(), 2)].into(),
+        whole && heads == [("P0".to_string(), 2.into())].into(),
         "{heads:?}"
     );
     assert!(left.is_empty());
@@ -555,7 +574,7 @@ async fn a_reconcile_takes_no_position_a_start_would_not() {
         .heads("book", &mut at, &mut gaps, &mut BTreeSet::new())
         .await
         .unwrap();
-    assert_eq!(heads.get("P1"), Some(&7));
+    assert_eq!(heads.get("P1"), Some(&7.into()));
 }
 
 /// The reconcile finds P1, placed since, and its database falls silent before
@@ -626,7 +645,7 @@ async fn an_item_found_in_a_database_that_falls_silent_is_not_taken_for_a_refuse
                 .await
                 .unwrap();
             assert_eq!(all, whole, "{said}");
-            assert_eq!(heads, [("P0".to_string(), 2)].into(), "{said}");
+            assert_eq!(heads, [("P0".to_string(), 2.into())].into(), "{said}");
         }
         assert_eq!((of(refused), of(silent)), warnings, "{said}");
     }
@@ -635,7 +654,7 @@ async fn an_item_found_in_a_database_that_falls_silent_is_not_taken_for_a_refuse
         .heads("book", &mut at, &mut gaps, &mut BTreeSet::new())
         .await
         .unwrap();
-    assert!(all && heads.get("P1") == Some(&7), "{heads:?}");
+    assert!(all && heads.get("P1") == Some(&7.into()), "{heads:?}");
 }
 
 /// A reader with no record wired, or of one database: every head it starts
@@ -752,4 +771,91 @@ fn control_begun_late_is_in_the_position_a_reader_of_the_book_answers_with() {
     databases.silent.store(false, Ordering::SeqCst);
     followed.begin().unwrap();
     assert_eq!(followed.heads().get(CONTROL), Some(&40));
+}
+
+/// A page of P0 under a later token brings a look at the rows while P1's
+/// database is silent. P1's row, lost behind that token meanwhile, is asked
+/// for again: no page and no answer of the writer says its token moved.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_a_pages_look_did_not_read_is_asked_for_again() {
+    let record = Record::of(&[("P0", 90), ("P1", 90)]);
+    let databases = Databases::of(&record, false);
+    *databases.token.lock().unwrap() = (1, 5);
+    let (bus, followed, _) = started("member-test-row-unread", &databases).await;
+    let stands = |partition: &str| {
+        let asked = [partition.to_string()];
+        followed
+            .heads_under_tokens(&asked)
+            .map(|at| at[partition].to_string())
+            .ok()
+    };
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+
+    databases.silent.store(true, Ordering::SeqCst);
+    *databases.token.lock().unwrap() = (1, 6);
+    record.head("P0", 91);
+    let page = Change {
+        epoch: 6,
+        ..record.change("P0", 91)
+    };
+    meridian_changes::publish(&bus, "book", 90, &[page]);
+    let at = |sequence| {
+        let head = Head {
+            generation: 1,
+            epoch: 6,
+            sequence,
+        };
+        Some(head.to_string())
+    };
+    until("P0 held from its row", || stands("P0") == at(91)).await;
+    record.head("P1", 85);
+    databases.silent.store(false, Ordering::SeqCst);
+    until("P1 held from its row", || stands("P1") == at(85)).await;
+}
+
+/// P0's page under a later generation has the tail subscribed to again, and
+/// P2's page, buffered, goes with the old one, while the database of a third
+/// is silent. The rows that were read find it, once for that tail; the
+/// member is unready until the silent database's are read too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_lost_with_the_tail_is_read_beside_a_silent_database() {
+    let record = Record::of(&[("P0", 90), ("P1", 90), ("P2", 90)]);
+    let databases = Databases::of(&record, false);
+    *databases.token.lock().unwrap() = (1, 5);
+    *databases.beside.lock().unwrap() = Some((1, 5));
+    let (bus, followed, _) = started("member-test-remade-silent", &databases).await;
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    until("ready", ready).await;
+
+    databases.silent.store(true, Ordering::SeqCst);
+    *databases.token.lock().unwrap() = (2, 6);
+    let written = |partition: &str, epoch| Change {
+        epoch,
+        ..record.change(partition, 91)
+    };
+    let (publishes, wrote, lost) = (bus.clone(), record.clone(), written("P2", 5));
+    *databases.then.lock().unwrap() = Some(Box::new(move || {
+        wrote.head("P2", 91);
+        meridian_changes::publish(&publishes, "book", 90, &[lost]);
+    }));
+    record.head("P0", 91);
+    meridian_changes::publish(&bus, "book", 90, &[written("P0", 6)]);
+    until("P2 read to its head", || {
+        followed.heads().get("P2") == Some(&91)
+    })
+    .await;
+
+    until("unready, past its bound", || !ready()).await;
+    let asked = databases.asked.load(Ordering::SeqCst);
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_secs(3) {
+        assert!(!ready(), "ready, a database's rows unread");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let looks = databases.asked.load(Ordering::SeqCst) - asked;
+    assert!((2..=4).contains(&looks), "a look a tick alone: {looks}");
+
+    databases.silent.store(false, Ordering::SeqCst);
+    until("ready", ready).await;
+    assert_eq!(followed.heads().get("P1"), Some(&90));
 }

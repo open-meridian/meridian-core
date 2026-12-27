@@ -24,7 +24,7 @@ pub(in super::super) fn reads_of_one() -> Vec<Read> {
         ("book", |b, a| Ok(b.book(a)?.entries.len())),
         ("book_as_of", |b, a| {
             let whole: Mark = (0..8)
-                .map(|n| (partition_named(n), u64::MAX >> 1))
+                .map(|n| (partition_named(n), (u64::MAX >> 1).into()))
                 .collect();
             Ok(b.book_as_of(a, &whole, None)?.entries.len())
         }),
@@ -261,7 +261,7 @@ async fn head_past_a_stale_map(tag: &str, further: i64) -> (u64, u64) {
     assert_eq!(heads, [(partition.clone(), head)].into());
     assert_eq!(view.of(&partition), 1, "the map read again");
     blocking(move || drop((view, h)));
-    (closed, head)
+    (closed.sequence, head.sequence)
 }
 
 /// An act on an account committed once its book was read for a listing of
@@ -278,7 +278,7 @@ async fn a_listing_of_lifecycle_events_is_marked_before_its_books_are_read() {
     let (first, last) = (held[0].clone(), held[1].clone());
     let head = |h: &TwoDatabases| {
         let heads = h.zero.1.heads_of(std::slice::from_ref(&partition)).unwrap();
-        heads[&partition]
+        heads[&partition].sequence
     };
     let before = blocking(|| head(&h));
     let (inner, runtime) = (Arc::downgrade(&h), tokio::runtime::Handle::current());
@@ -304,6 +304,10 @@ async fn a_listing_of_lifecycle_events_is_marked_before_its_books_are_read() {
     assert!(ran.load(Ordering::SeqCst), "written within the listing");
     assert_eq!(blocking(|| head(&h)), before + 1);
     let mark = meridian_bor::store::mark_of(listed.watermark.as_ref()).unwrap();
-    assert_eq!(mark.get(&partition), Some(&before), "{mark:?}");
+    assert_eq!(
+        mark.get(&partition).map(|at| at.sequence),
+        Some(before),
+        "{mark:?}"
+    );
     blocking(move || drop(h));
 }

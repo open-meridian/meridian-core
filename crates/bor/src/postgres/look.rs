@@ -303,6 +303,9 @@ impl PostgresStore {
                         );
                         return Ok(Timeline::First);
                     }
+                    // Until here, about a round trip past the raise's commit,
+                    // a book held of what was lost can still answer a read
+                    // that names the later token another member said.
                     meridian_changes::timeline::count_raised();
                     tracing::warn!(
                         epoch = token.epoch,

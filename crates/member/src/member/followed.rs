@@ -4,9 +4,10 @@
 //! starts from every database's heads, and holds nothing back.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use meridian_bus::read_after::Position;
+use meridian_bus::read_after::{Head, Position};
 use meridian_changes::not_begun::{Answered, Begun, NoneServes, NotBegun};
 
 use super::{Following, Gap};
@@ -28,9 +29,13 @@ pub fn starts_as_reader() -> Result<bool, String> {
 type Read = Arc<dyn Fn() -> Result<Answered, NoneServes> + Send + Sync>;
 
 /// A reader member's position: each partition's head as far as it has
-/// applied the change log, what its reads are held to.
+/// applied the change log, what its reads are held to, under the token its
+/// store's heads said as it began or was reset there, never one inferred
+/// from a page (`super::lineage`).
 pub struct Followed {
-    at: Mutex<HashMap<String, u64>>,
+    at: Mutex<HashMap<String, Head>>,
+    /// Whether its store's heads say tokens: one has.
+    says_tokens: AtomicBool,
     /// What it begins as its databases answer; none where it began whole.
     beginning: Option<Beginning>,
 }
@@ -79,11 +84,17 @@ impl Followed {
     /// its hot layer holds anything. Made before its store, which stamps
     /// each answer from its hot layer with it (spec section 5: a reader's
     /// reply carries its own applied position).
-    pub fn from_heads(start: impl IntoIterator<Item = (String, u64)>) -> Arc<Self> {
-        Arc::new(Self {
-            at: Mutex::new(start.into_iter().collect()),
-            beginning: None,
-        })
+    pub fn from_heads<H: Into<Head>>(start: impl IntoIterator<Item = (String, H)>) -> Arc<Self> {
+        let start = start.into_iter().map(|(item, at)| (item, at.into()));
+        Arc::new(Self::at(start.collect(), None))
+    }
+
+    fn at(start: HashMap<String, Head>, beginning: Option<Beginning>) -> Self {
+        Self {
+            says_tokens: AtomicBool::new(start.values().any(|at| at.epoch != 0)),
+            at: Mutex::new(start),
+            beginning,
+        }
     }
 
     /// [`Self::from_heads`] of the databases that answer `to_begin` now, the
@@ -106,17 +117,15 @@ impl Followed {
             BTreeMap::new(),
             "a reader starts without what a silent database holds",
         );
-        Ok(Arc::new(Self {
-            at: Mutex::new(start.heads),
-            beginning: Some(Beginning {
-                to_begin: Arc::new(to_begin),
-                to_reconcile: Arc::new(to_reconcile),
-                left,
-                begun: Mutex::default(),
-                said: Mutex::new(why),
-                not_taken: Mutex::default(),
-            }),
-        }))
+        let beginning = Beginning {
+            to_begin: Arc::new(to_begin),
+            to_reconcile: Arc::new(to_reconcile),
+            left,
+            begun: Mutex::default(),
+            said: Mutex::new(why),
+            not_taken: Mutex::default(),
+        };
+        Ok(Arc::new(Self::at(start.heads, Some(beginning))))
     }
 
     /// Begin what is left of a database that answers now: looked every few
@@ -138,7 +147,7 @@ impl Followed {
             // in another, the follower's alone until a page is applied.
             let named = answered.heads.contains_key(&begun.item);
             if named || begun.item != meridian_changes::CONTROL {
-                self.set(&begun.item, begun.head);
+                self.say(&begun.item, begun.head);
             }
             beginning.begun.lock().expect("begun poisoned").push(begun);
         });
@@ -164,16 +173,42 @@ impl Followed {
         beginning.is_some_and(|beginning| beginning.left.let_go(partition, head, held))
     }
 
-    pub(super) fn set(&self, partition: &str, head: u64) {
-        self.at
-            .lock()
-            .expect("followed poisoned")
-            .insert(partition.to_string(), head);
+    /// `partition` applied to `sequence`, under the token it was said to
+    /// stand under.
+    pub(super) fn set(&self, partition: &str, sequence: u64) {
+        let mut at = self.at.lock().expect("followed poisoned");
+        at.entry(partition.to_string()).or_default().sequence = sequence;
     }
 
-    /// Each partition's head as applied.
-    pub fn heads(&self) -> HashMap<String, u64> {
+    /// `partition` begun or reset at `head`, its head as the store's row said
+    /// it: the one way a token comes to be said.
+    pub(super) fn say(&self, partition: &str, head: Head) {
+        self.says_tokens
+            .fetch_or(head.epoch != 0, Ordering::Relaxed);
+        let mut at = self.at.lock().expect("followed poisoned");
+        at.insert(partition.to_string(), head);
+    }
+
+    pub(super) fn says_tokens(&self) -> bool {
+        self.says_tokens.load(Ordering::Relaxed)
+    }
+
+    /// Where `partition` stands, under the token said of it.
+    pub(super) fn stands(&self, partition: &str) -> Option<Head> {
+        let at = self.at.lock().expect("followed poisoned");
+        at.get(partition).copied()
+    }
+
+    /// Each partition's head as applied, under the token said of it: what a
+    /// reply's watermark says.
+    pub fn standing(&self) -> HashMap<String, Head> {
         self.at.lock().expect("followed poisoned").clone()
+    }
+
+    /// Each partition's head as applied, its sequence alone.
+    pub fn heads(&self) -> HashMap<String, u64> {
+        let at = self.standing().into_iter();
+        at.map(|(partition, at)| (partition, at.sequence)).collect()
     }
 
     fn holds(&self, partition: &str) -> bool {
@@ -194,7 +229,9 @@ impl Followed {
         primary: &dyn Position,
     ) -> Result<(Answered, BTreeSet<String>, NotTaken), String> {
         let Some(beginning) = &self.beginning else {
-            let heads = primary.all_heads().unwrap_or_else(|| Ok(HashMap::new()))?;
+            let heads = primary
+                .all_heads_under_tokens()
+                .unwrap_or_else(|| Ok(HashMap::new()))?;
             let answered = Answered {
                 heads,
                 ..Answered::default()
@@ -229,6 +266,11 @@ impl Position for Followed {
     /// Refused where one is not begun: nothing follows it, so a read of it
     /// is never held for it to catch up.
     fn heads(&self, partitions: &[String]) -> Result<HashMap<String, u64>, String> {
+        let heads = self.heads_under_tokens(partitions)?;
+        Ok(heads.into_iter().map(|(p, at)| (p, at.sequence)).collect())
+    }
+
+    fn heads_under_tokens(&self, partitions: &[String]) -> Result<HashMap<String, Head>, String> {
         if let Some(beginning) = &self.beginning {
             let mut refused = partitions.iter().filter_map(|p| beginning.left.refuses(p));
             if let Some(why) = refused.next() {
@@ -264,11 +306,11 @@ impl Following {
         let begun = std::mem::take(&mut *beginning.begun.lock().expect("begun poisoned"));
         for Begun { item, head, heard } in begun {
             self.apply.reset(&item);
-            if let Some(heard) = heard.filter(|heard| *heard > head) {
-                Gap::found(gaps, &item, Some(head), heard);
+            if let Some(heard) = heard.filter(|heard| *heard > head.sequence) {
+                Gap::found(gaps, &item, Some(head.sequence), heard);
             }
             unchecked.insert(item.clone());
-            at.insert(item, head);
+            at.insert(item, head.sequence);
         }
     }
 
@@ -281,7 +323,7 @@ impl Following {
         at: &mut HashMap<String, u64>,
         gaps: &mut HashMap<String, Gap>,
         unchecked: &mut BTreeSet<String>,
-    ) -> Option<(HashMap<String, u64>, bool)> {
+    ) -> Option<(HashMap<String, Head>, bool)> {
         // Read off the runtime's own threads: a store's record is read
         // blocking (the book's and the lake's Postgres clients refuse to be
         // driven from an async task; CI 42878357895).

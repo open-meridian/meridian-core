@@ -288,7 +288,7 @@ async fn a_child_is_withdrawn_by_a_second_read_of_its_parent_alone() {
     };
     let home = w.store.partition_of(ACC).unwrap();
     booked_to(&w, &other).await;
-    let before = w.store.heads().unwrap()[&home];
+    let before = w.store.heads().unwrap()[&home].sequence;
     booked_to(&w, &other).await;
     booked_to(&w, &other).await;
     assert_eq!(counted(&w), (0, 1), "nothing to withdraw: read once");
