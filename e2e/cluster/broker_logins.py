@@ -130,8 +130,8 @@ def refusals_on_its_connection(text):
     return [line[at:at + 200].strip() for line, at in said if at >= 0]
 
 
-def refusal_faults(pods, ours, log):
-    """Each running container of this release (`ours`, its image) the broker
+def refusal_faults(pods, own, log):
+    """Each running container of this release (on `own(component)`, its image) the broker
     still refuses, by `log((pod, container))`, None where not read; and how
     many were read."""
     faults, read = [], 0
@@ -139,6 +139,7 @@ def refusal_faults(pods, ours, log):
         if pod["metadata"].get("deletionTimestamp") or pod["status"].get("phase", "Running") != "Running":
             continue
         kept = [c for c in pod["spec"].get("initContainers", []) if c.get("restartPolicy") == "Always"]
+        ours = own((pod["metadata"].get("labels") or {}).get("meridian.dev/component", ""))
         for container in (c for c in kept + pod["spec"]["containers"] if c["image"] == ours):
             who = (pod["metadata"]["name"], container["name"])
             text = log(who)

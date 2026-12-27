@@ -8041,13 +8041,13 @@ def signed_in_at_this_release():
 
 
 def refused_nothing_on_its_connection(s):
-    """No pod of this release logged a refusal by the broker on the
-    connection it has now."""
+    """No pod of this release logged a refusal by the broker on the connection it has now."""
     def log(who):
         done = kubectl("logs", who[0], "-c", who[1], check=False)
         return done.stdout.decode(errors="replace") if done.returncode == 0 else None
     said = json.loads(out("get", "pods", "-l", f"app.kubernetes.io/instance={RELEASE}", "-o", "json"))["items"]
-    faults, read = broker_logins.refusal_faults(said, IMAGE, log)
+    faults, read = broker_logins.refusal_faults(
+        said, lambda component: upgrade_answers.own_image(component, IMAGE, NODE_IMAGES), log)
     s.check(not faults, f"after: the broker refuses no pod of this release anything on the connection it has, by the logs of "
             f"{read} containers" + (f" ({len(faults)}: {'; '.join(faults[:10])})" if faults else ""))
 

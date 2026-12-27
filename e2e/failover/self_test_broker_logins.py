@@ -168,16 +168,29 @@ class TheStoresBrokerLogins(unittest.TestCase):
         # A log that says no connection lost is judged whole.
         self.assertEqual(len(self.refusals(refused, connected, refused)), 2)
 
+        def of(component):
+            return "analytics:ours" if component == "analytics-worker" else "ours"
         ours = pod("bor", "bor-0", image="ours")
         ours["spec"]["containers"] = [{"name": "bor", "image": "ours"}, {"name": "beside", "image": "other"}]
         old, going = pod("bor", "old", image="theirs"), pod("bor", "going", image="ours", going=True)
 
         def judged(text):
-            return logins.refusal_faults([ours, old, going], "ours", {("bor-0", "bor"): text}.get)
+            return logins.refusal_faults([ours, old, going], of, {("bor-0", "bor"): text}.get)
         self.assertEqual(judged(connected), ([], 1))
         self.assertEqual(judged(f"{connected}\n{refused}")[0], [f"bor-0/bor: {self.SAID} (1 such lines)"])
         self.assertEqual(judged(None)[0], ["bor-0/bor: its log was not read"])
-        self.assertEqual(logins.refusal_faults([old], "ours", {}.get), (["no pod runs this release"], 0))
+        self.assertEqual(logins.refusal_faults([old], of, {}.get), (["no pod runs this release"], 0))
+        # Analytics has an image of its own, and is read by it.
+        its = [pod("analytics-worker", "new", image="analytics:ours"), pod("analytics-worker", "old", image="analytics:theirs"),
+               pod("analytics-worker", "odd", image="ours")]
+        for one in its:
+            one["spec"]["containers"][0]["name"] = "analytics-worker"
+
+        def read(text):
+            return logins.refusal_faults([ours, *its], of, {("bor-0", "bor"): connected, ("new", "analytics-worker"): text}.get)
+        self.assertEqual(read(connected), ([], 2))
+        self.assertEqual(read(f"{connected}\n{refused}")[0], [f"new/analytics-worker: {self.SAID} (1 such lines)"])
+        self.assertEqual(read(None)[0], ["new/analytics-worker: its log was not read"])
 
     def test_what_the_pod_said_is_kept_without_a_url(self):
         text = "INFO up\nWARN nats://bor:secret@broker:4222 refused\nWARN nats://bor:secret@broker:4222 refused\n"
