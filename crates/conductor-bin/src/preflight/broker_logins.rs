@@ -5,7 +5,7 @@
 //! before the upgrade makes its new logins.
 
 use meridian_bus::sender::RUNTIME_COMPONENTS;
-use meridian_member::member::login::is_its_own;
+use meridian_member::member::login::{held, Login, TWO_WAYS};
 
 use super::{finding, Finding, Verdict};
 
@@ -14,14 +14,8 @@ use super::{finding, Finding, Verdict};
 pub struct BrokerLogin {
     component: &'static str,
     key: String,
-    holds: Holds,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Holds {
-    Nothing,
-    AnothersLogin,
-    ItsOwn,
+    /// None where the Secret has no such key, or an empty one.
+    holds: Option<Login>,
 }
 
 /// `MERIDIAN_PREFLIGHT_BROKER_KEYS`, `<store>=<key>` apart by spaces, and
@@ -38,22 +32,17 @@ pub(super) fn read(var: impl Fn(&str) -> Option<String>) -> Vec<BrokerLogin> {
                 "MERIDIAN_PREFLIGHT_BROKER_URL_{}",
                 store.to_uppercase()
             ));
-            let holds = match url {
-                None => Holds::Nothing,
-                Some(url) if is_its_own(component, &url) => Holds::ItsOwn,
-                Some(_) => Holds::AnothersLogin,
-            };
             Some(BrokerLogin {
                 component,
                 key: key.to_string(),
-                holds,
+                holds: url.map(|url| held(component, &url)),
             })
         })
         .collect()
 }
 
-/// Blocked where a store's key is missing or holds another's login: its new
-/// member would not start. The user found is never said, since a URL written
+/// Blocked where a store's key is missing, holds another's login or reads two
+/// ways: its new member would not start. The user found is never said, since a URL written
 /// wrongly may hold part of its password there.
 ///
 /// INTERIM(v33): the words keep `runtime` and the old keys, for the members this upgrade replaces and for a rollback, and name v33 as their end
@@ -63,9 +52,10 @@ pub(super) fn judge_broker_logins(logins: &[BrokerLogin]) -> Option<Finding> {
         .filter_map(|login| {
             let BrokerLogin { component, key, .. } = login;
             let fault = match login.holds {
-                Holds::ItsOwn => return None,
-                Holds::Nothing => "is missing or empty".to_string(),
-                Holds::AnothersLogin => format!("does not sign in as `{component}`"),
+                Some(Login::ItsOwn) => return None,
+                None => "is missing or empty".to_string(),
+                Some(Login::Anothers) => format!("does not sign in as `{component}`"),
+                Some(Login::TwoWays) => TWO_WAYS.to_string(),
             };
             Some(format!("`{key}` (`broker.{component}Key`) {fault}"))
         })
@@ -155,6 +145,31 @@ mod tests {
             .contains("`street` (`broker.streetKey`) does not sign in as `street`"));
         assert!(!found.why.contains("borKey"));
         assert!(!found.why.contains("s3cret") && !found.why.contains("pa55"));
+    }
+
+    /// The bor's with its credential on each of two servers, the street's
+    /// with one password holding an at sign and a comma.
+    #[test]
+    fn a_key_that_reads_two_ways_blocks_by_its_cause() {
+        let mut users = RUNTIME_COMPONENTS.map(Some);
+        for user in &mut users {
+            match *user {
+                Some("bor") => *user = Some("bor:s3cret@acme:4222,nats://bor"),
+                Some("street") => *user = Some("street:s3cret@s,q"),
+                _ => {}
+            }
+        }
+        let found = found(KEYS, users).expect("judged");
+        assert_eq!(found.verdict, Verdict::Blocked);
+        for key in ["`bor` (`broker.borKey`)", "`street` (`broker.streetKey`)"] {
+            let said = format!("{key} holds more than one `@`");
+            assert!(found.why.contains(&said), "{said} is not in: {}", found.why);
+        }
+        assert!(found.why.contains("write the credential once"));
+        assert!(!found.why.contains("does not sign in"), "{}", found.why);
+        for held in ["pa55", "s3cret", "acme"] {
+            assert!(!found.why.contains(held), "{held} is in: {}", found.why);
+        }
     }
 
     #[test]

@@ -121,8 +121,8 @@ impl Owned {
     }
 }
 
-/// The user a broker URL names, `nats://user:password@host`.
-fn user_in(url: &str) -> Option<String> {
+/// The user a client of a broker URL presents, `nats://user:password@host`.
+pub fn user_in(url: &str) -> Option<String> {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     let (credential, _) = rest.rsplit_once('@')?;
     let user = credential
@@ -131,24 +131,13 @@ fn user_in(url: &str) -> Option<String> {
     (!user.is_empty()).then(|| user.to_string())
 }
 
-/// Every user a broker URL names: the one a client presents, and any other
-/// that a later server of a list is written with,
-/// `nats://a:pw@h1,nats://b:pw@h2`. A client presents one credential to all
-/// of its servers, so such a list signs in as nobody it names. Empty where
-/// the URL names none.
-pub fn users_in(url: &str) -> Vec<String> {
-    let later = url
-        .split(',')
-        .skip_while(|server| !server.contains('@'))
-        .skip(1)
-        // `user:password@`: a comma and an at sign in a password are not one.
-        .filter(|server| {
-            server
-                .split_once('@')
-                .is_some_and(|(it, _)| it.contains(':'))
-        })
-        .filter_map(user_in);
-    user_in(url).into_iter().chain(later).collect()
+/// Whether a broker URL can be read two ways: more than one at sign, and a
+/// comma before the last. `nats://a:pw@h1,nats://a:pw@h2` is a credential on
+/// each server to who wrote it; a client reads one credential, up to the last
+/// at sign, and a password `pw@h1,nats://a:pw`. The two can't be told apart.
+pub fn reads_two_ways(url: &str) -> bool {
+    url.rsplit_once('@')
+        .is_some_and(|(before, _)| before.contains('@') && before.contains(','))
 }
 
 #[cfg(test)]
@@ -156,16 +145,19 @@ mod owned_tests {
     use super::*;
 
     #[test]
-    fn a_urls_users_are_the_one_presented_and_any_a_later_server_is_written_with() {
-        for (url, users) in [
-            ("nats://lake:pw@h1:4222,h2:4222", vec!["lake"]),
-            ("nats://lake:pw@h1,nats://bor:pw@h2", vec!["lake", "bor"]),
-            ("nats://lake:pw@h1,bor:pw@h2", vec!["lake", "bor"]),
-            ("nats://lake:p,w@h1,h2", vec!["lake"]),
-            ("nats://lake:p@s,w@h1", vec!["lake"]),
-            ("nats://h1:4222,h2:4222", vec![]),
+    fn a_url_reads_two_ways_by_an_at_sign_and_a_comma_before_its_last_at_sign() {
+        for (url, user, two_ways) in [
+            ("nats://lake:pw@h1:4222,h2:4222", Some("lake"), false),
+            ("nats://lake:p@s@h1,h2", Some("lake"), false),
+            ("nats://lake:p,w@h1,h2", Some("lake"), false),
+            ("nats://h1:4222,h2:4222", None, false),
+            ("nats://lake:pw@h1,nats://lake:pw@h2", Some("lake"), true),
+            ("nats://lake:pw@h1,lake@h2", Some("lake"), true),
+            ("nats://lake:p@s,w@h1", Some("lake"), true),
+            ("nats://lake:p,w@s@h1", Some("lake"), true),
         ] {
-            assert_eq!(users_in(url), users, "{url}");
+            assert_eq!(user_in(url).as_deref(), user, "{url}");
+            assert_eq!(reads_two_ways(url), two_ways, "{url}");
         }
     }
 

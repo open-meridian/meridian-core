@@ -5,17 +5,39 @@
 //! subject at a time, after it had started.
 
 use meridian_bus::sender::RUNTIME_COMPONENTS;
-use meridian_bus::users_in;
+use meridian_bus::{reads_two_ways, user_in};
 
 const URL_VAR: &str = "MERIDIAN_BROKER_URL";
 
-/// Whether `url`'s login is `component`'s own: its name and no other, not
+/// What a store's broker URL holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Login {
+    ItsOwn,
+    Anothers,
+    /// More than one at sign, a comma before the last: a credential on each
+    /// server, or one password holding both ([`reads_two_ways`]).
+    TwoWays,
+}
+
+/// What is wrong with a URL that reads two ways, and how it is written.
+pub const TWO_WAYS: &str = "holds more than one `@`, with a comma before the last, so a password \
+                            can't be told from a second server's credential: write the \
+                            credential once, then the hosts, and no `@` in a password beside a \
+                            comma";
+
+/// Whose login `url` is, asked for `component`: its own is its name, not
 /// one only reserved to it, since what it asks goes out as `component` and
 /// is answered on the inboxes of its URL's user. A URL naming no user is let
 /// pass: it presents no login, and a broker that wants one refuses it itself.
 // INTERIM(v33): a URL naming no user passes here, so a store on a broker whose `no_auth_user` is `runtime` signs in as that login unseen, until the bus asks the broker at the start which user the connection is
-pub fn is_its_own(component: &str, url: &str) -> bool {
-    users_in(url).iter().all(|user| user == component)
+pub fn held(component: &str, url: &str) -> Login {
+    if reads_two_ways(url) {
+        return Login::TwoWays;
+    }
+    match user_in(url) {
+        Some(user) if user != component => Login::Anothers,
+        _ => Login::ItsOwn,
+    }
 }
 
 /// Refuses a start of `component`, one of the four that shared the login
@@ -30,18 +52,23 @@ pub(super) fn refuse_anothers(component: &str) -> Result<(), String> {
 /// Said without the user found: a URL written wrongly may hold part of its
 /// password there.
 fn judged(component: &str, url: &str) -> Result<(), String> {
-    if is_its_own(component, url) {
-        return Ok(());
+    match held(component, url) {
+        Login::ItsOwn => Ok(()),
+        Login::TwoWays => Err(format!(
+            "{URL_VAR} {TWO_WAYS}. This member does not start: the URL is read from the \
+             Secret `broker.existingSecret` names, at the key `broker.{component}Key` names \
+             (`{component}` by default)"
+        )),
+        Login::Anothers => Err(format!(
+            "{URL_VAR} does not sign in to the broker as `{component}`, so this member does not \
+             start: each store has a broker login of its own, and none signs in as `runtime` any \
+             more. The URL is read from the Secret `broker.existingSecret` names, at the key \
+             `broker.{component}Key` names (`{component}` by default). Load \
+             nats://{component}:<its password>@<your broker>:4222 under a new key and name that key \
+             in `broker.{component}Key`: the comment above `broker.conductorKey` in the chart's \
+             values.yaml gives the whole order"
+        )),
     }
-    Err(format!(
-        "{URL_VAR} does not sign in to the broker as `{component}`, so this member does not \
-         start: each store has a broker login of its own, and none signs in as `runtime` any \
-         more. The URL is read from the Secret `broker.existingSecret` names, at the key \
-         `broker.{component}Key` names (`{component}` by default). Load \
-         nats://{component}:<its password>@<your broker>:4222 under a new key and name that key \
-         in `broker.{component}Key`: the comment above `broker.conductorKey` in the chart's \
-         values.yaml gives the whole order"
-    ))
 }
 
 #[cfg(test)]
@@ -65,6 +92,30 @@ mod tests {
             ("nats://h1,nats://lake:pw@h2", false),
         ] {
             assert_eq!(judged("lake", url).is_ok(), starts, "{url}");
+        }
+    }
+
+    /// A credential on each server, or one password holding an at sign and a
+    /// comma: refused by that cause, and never as another's login.
+    #[test]
+    fn a_url_that_reads_two_ways_is_refused_by_its_cause() {
+        for url in [
+            "nats://lake:pa55@h1.acme:4222,nats://lake:pa55@h2.acme:4222",
+            "nats://lake:pa55@h1.acme,lake@h2.acme",
+            "nats://lake:pa55@s3cret,q:r@h1.acme",
+            "nats://lake:pa55@s3cret,w@h1.acme",
+        ] {
+            let said = judged("lake", url).expect_err(url);
+            for word in ["write the credential once", "no `@` in a password"] {
+                assert!(said.contains(word), "{word} is not in: {said}");
+            }
+            assert!(!said.contains("does not sign in"), "{said}");
+            for held in ["pa55", "s3cret", "acme"] {
+                assert!(!said.contains(held), "{held} is in: {said}");
+            }
+        }
+        for url in ["nats://lake:p@s@h1:4222,h2:4222", "nats://lake:p,w@h1,h2"] {
+            assert_eq!(judged("lake", url), Ok(()), "{url}");
         }
     }
 
