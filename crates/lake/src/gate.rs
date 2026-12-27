@@ -69,6 +69,9 @@ use std::time::Duration;
 use meridian_budget::WAIT;
 use meridian_clock::Deadline;
 
+mod said;
+pub(crate) use said::RAISED_BY;
+
 /// The locks a statement takes on a month's table it reads: the table's and
 /// its indexes'.
 pub(crate) const A_MONTH_READ: u64 = 14;
@@ -77,35 +80,14 @@ pub(crate) const A_MONTH_WRITTEN: u64 = 16;
 /// `max_locks_per_transaction` as Postgres ships it: what each connection's
 /// other statements are left.
 const LEFT_A_CONNECTION: u64 = 64;
-/// How a server's setting is raised, for whoever is told that it is too low.
-pub(crate) const RAISED_BY: &str = "database.brought.maxLocksPerTransaction where the chart \
-     brings the database, or the ha profile, which gives it 512";
-/// The least the chart gives its own database (`databaseMaxLocks`).
-const THE_CHARTS_LEAST: u64 = 256;
 /// The server's own processes that may hold locks, beside its connections.
 const SERVERS_OWN: u64 = 22;
-/// The months of 60 years of history in a range that was split, with its
-/// parent's: a budget short of one read of it is said at the start.
-const DEEP_MONTHS: u64 = 60 * 12 * 2;
 /// How long a wait goes between looks at what is left of its time.
 const LOOKS_EVERY: Duration = Duration::from_millis(100);
 
 /// What a server's lock table lets every member's wide statements take.
 fn budget_of(setting: u64, connections: u64) -> u64 {
     setting.saturating_sub(LEFT_A_CONNECTION) * (connections + SERVERS_OWN) / 2
-}
-
-/// How a server whose budget is `budget` is said as it is first read: not at
-/// all where one read of a deep history fits; else a warning, but only stated
-/// where its setting is one the chart gives, which asks nothing of anyone.
-fn said_at(setting: u64, budget: u64) -> Option<tracing::Level> {
-    if budget >= DEEP_MONTHS * A_MONTH_READ {
-        return None;
-    }
-    if setting >= THE_CHARTS_LEAST {
-        return Some(tracing::Level::INFO);
-    }
-    Some(tracing::Level::WARN)
 }
 
 /// What a transaction asks for: a write goes ahead of the reads waiting, but
@@ -213,14 +195,7 @@ impl Counts {
     /// `locks`, more than `budget`, go alone: said once.
     fn says_too_wide(&mut self, locks: u64, budget: u64) {
         if !std::mem::replace(&mut self.said, true) {
-            tracing::warn!(
-                locks,
-                budget,
-                "a statement may take more locks than the database's lock table has room for \
-                 beside its other sessions: it is sent alone, and it or another session's may \
-                 be refused as overloaded. Raise max_locks_per_transaction \
-                 ({RAISED_BY})"
-            );
+            said::too_wide(locks, budget);
         }
     }
 
@@ -393,44 +368,14 @@ impl Gate {
         if was == Some((setting, connections)) {
             return;
         }
-        match said_at(setting, budget) {
-            Some(tracing::Level::INFO) => tracing::info!(
-                max_locks_per_transaction = setting,
-                max_connections = connections,
-                budget,
-                a_deep_read = DEEP_MONTHS * A_MONTH_READ,
-                "the database's lock table holds {budget} locks for wide reads and writes \
-                 beside its other sessions; one read of 60 years of history in a range that \
-                 was split takes more. A higher max_locks_per_transaction holds more \
-                 ({RAISED_BY})"
-            ),
-            Some(_) => tracing::warn!(
-                max_locks_per_transaction = setting,
-                max_connections = connections,
-                budget,
-                a_deep_read = DEEP_MONTHS * A_MONTH_READ,
-                "the database's lock table has no room for one read of 60 years of history \
-                 in a range that was split, beside its other sessions: such a read may be \
-                 refused as overloaded, and other sessions' statements with it. Raise \
-                 max_locks_per_transaction to 512 \
-                 ({RAISED_BY})"
-            ),
-            None => {}
-        }
+        said::first_read(setting, connections, budget);
     }
 
     /// A write that may take `locks`, more than `budget`, was refused: said
     /// once, however often it is asked again.
     pub(crate) fn says_refused(&self, locks: u64, budget: u64) {
         if !std::mem::replace(&mut self.counts().said_refused, true) {
-            tracing::warn!(
-                locks,
-                budget,
-                "a write needs more locks than the database's lock table has room for beside \
-                 its other sessions, and is refused as overloaded each time it is sent until \
-                 there is room for it. Raise max_locks_per_transaction \
-                 ({RAISED_BY})"
-            );
+            said::refused(locks, budget);
         }
     }
 
@@ -513,7 +458,7 @@ impl Gate {
                 && locks > share
                 && (others.is_none() || asks == Asks::Upkeep || !end.left().is_zero())
             {
-                // INTERIM(v33): A read past its member's share of the lock budget goes alone and holds the member's writes back for its run, a direct one refused as held where its time ends first; a write past the share goes alone too, and a read whose wait ends before the writes asked before it have run is refused as held; ended once a write names its months.
+                // INTERIM(v33): A read past its member's share of the lock budget goes alone and holds the member's writes back for its run and for the runs of the reads asked before them that have waited a third of their wait: where each such read runs alone for about as long as a write waits, such reads asked again and again can leave direct writes refused for many seconds (23.5 s measured at 396 months and 256 locks; the cause by reading), a direct one refused as held where its time ends first; a write past the share goes alone too, and a read whose wait ends before the writes asked before it have run is refused as held; ended once a write names its months.
                 //
                 // The counts let go as it asks: a write that comes goes ahead
                 // of it, but of a read that keeps its order.
@@ -849,7 +794,7 @@ mod tests {
     #[test]
     fn a_lock_table_the_chart_sized_is_stated_and_a_smaller_one_warned_of() {
         use tracing::Level;
-        let said = |setting, of| said_at(setting, budget_of(setting, of));
+        let said = |setting, of| said::said_at(setting, budget_of(setting, of));
         assert_eq!(said(256, 107), Some(Level::INFO));
         assert_eq!(said(255, 107), Some(Level::WARN));
         assert_eq!(said(64, 107), Some(Level::WARN));

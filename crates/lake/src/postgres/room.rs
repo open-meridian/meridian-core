@@ -366,6 +366,7 @@ impl PostgresStore {
         entered.map_err(|none| match none {
             NoRoom::Share(others, share) => no_room(
                 asks,
+                others.max(locks) > share,
                 &format!(
                     "{locks} locks, beside the {others} its member's others may take of a \
                      share of {share}"
@@ -373,6 +374,8 @@ impl PostgresStore {
             ),
             NoRoom::Server(others, budget) => no_room(
                 asks,
+                // Its server is asked only of one past the share.
+                true,
                 &format!(
                     "{locks} locks, beside the {others} its server's other sessions hold, of a \
                      budget of {budget}"
@@ -525,7 +528,7 @@ impl PostgresStore {
             locks.set(locks.get() + its);
             match locks.get() <= budget {
                 true => Ok(()),
-                false => Err(no_room(Asks::Read, &grown(locks.get()))),
+                false => Err(self.no_room_grown(Asks::Read, locks.get())),
             }
         })
     }
@@ -606,7 +609,7 @@ impl PostgresStore {
         let locks = months * A_MONTH_WRITTEN;
         match place.grows_to(locks, || held_by_others(tx))? {
             true => Ok(named),
-            false => Err(no_room(Asks::Read, &grown(locks))),
+            false => Err(self.no_room_grown(Asks::Read, locks)),
         }
     }
 
@@ -672,7 +675,7 @@ impl PostgresStore {
         let locks = locks_to_read(found, place.window());
         match place.grows_to(locks, || held_by_others(client))? {
             true => Ok(()),
-            false => Err(no_room(Asks::Read, &grown(locks))),
+            false => Err(self.no_room_grown(Asks::Read, locks)),
         }
     }
 
@@ -760,9 +763,19 @@ impl PostgresStore {
                 (Asks::Write, Some(budget)) if room.locks > budget => {
                     Err(never_fits(room.locks, budget))
                 }
-                (asks, _) => Err(no_room(asks, &grown(room.locks))),
+                (asks, _) => Err(self.no_room_grown(asks, room.locks)),
             },
         }
+    }
+
+    /// Refused as it found that it takes `locks`, more than it asked for.
+    fn no_room_grown(&self, asks: Asks, locks: u64) -> StoreError {
+        let share = self.joined.gate().share();
+        no_room(
+            asks,
+            share.is_some_and(|share| locks > share),
+            &format!("{locks} locks, more than were asked for before it began"),
+        )
     }
 
     /// How many of the first of `datasets`, each a write's, one transaction
@@ -835,14 +848,18 @@ fn months_of(found: &BTreeMap<String, u64>, dataset: &str) -> BTreeMap<String, u
         .collect()
 }
 
-fn grown(locks: u64) -> String {
-    format!("{locks} locks, more than were asked for before it began")
-}
-
 /// Refused for load, before anything is sent or with nothing kept: a read
 /// in the words a full lock table is answered in, a write as one held.
-fn no_room(asks: Asks, why: &str) -> StoreError {
-    let said = format!("the database's lock table has no room yet for {why}; ask again");
+/// `alone` where it or what it waited for is past the member's share: what
+/// lets more go beside each other is said too.
+fn no_room(asks: Asks, alone: bool, why: &str) -> StoreError {
+    let mut said = format!("the database's lock table has no room yet for {why}; ask again");
+    if alone {
+        said.push_str(&format!(
+            ". A statement over a long history goes alone: a higher max_locks_per_transaction \
+             ({RAISED_BY}) lets more go beside each other"
+        ));
+    }
     match asks {
         Asks::Read | Asks::Upkeep | Asks::Scrub => {
             StoreError::Unavailable(format!("{said} {}", meridian_bus::OUT_OF_LOCKS))

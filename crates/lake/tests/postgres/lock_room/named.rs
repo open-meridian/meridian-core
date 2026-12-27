@@ -103,3 +103,76 @@ fn a_dataset_too_wide_is_named_by_its_place_in_the_request() {
         assert!(words.contains("the ha profile"), "{words}");
     }
 }
+
+/// `asked`, given up on after a tenth of a second: what it was refused with.
+fn refused<T: std::fmt::Debug>(asked: impl FnOnce() -> Result<T, StoreError>) -> StoreError {
+    let end = Deadline::after(Duration::from_millis(100));
+    answering::until(end, asked).expect_err("there is no room for it")
+}
+
+/// Whether `said` tells how more would go beside each other.
+fn says_what_holds_more(said: &str) -> bool {
+    let all = ["goes alone", "max_locks_per_transaction", "the ha profile"];
+    all.iter().all(|part| said.contains(part))
+}
+
+/// A lake whose first dataset's read passes the share of the member given,
+/// where a read or a write of the second fits it.
+fn deep_and_not() -> (Lake, Arc<PostgresStore>) {
+    let lake = Lake::of(2);
+    lake.made(&lake.datasets[0], MONTHS..3 * MONTHS);
+    let store = Arc::new(lake.member_of(A_WRITE));
+    // Its epoch adopted, which no ask with an end does.
+    let other = &lake.datasets[1];
+    let again = vec![trade(other, "m0", "INS-1", FROM_NS)];
+    store.record(other, again, 2).unwrap();
+    (lake, store)
+}
+
+#[test]
+fn a_write_refused_behind_a_lone_deep_read_is_told_what_holds_more() {
+    let (lake, store) = deep_and_not();
+    let (deep, other) = (&lake.datasets[0], &lake.datasets[1]);
+    let write = || store.record(other, vec![trade(other, "w", "INS-1", FROM_NS)], 2);
+
+    let (go, first) = held(&store, deep);
+    let said = refused(write);
+    go.send(()).unwrap();
+    first.join().unwrap();
+    assert!(matches!(said, StoreError::Held(_)), "{said:?}");
+    let said = said.on_the_bus();
+    assert!(says_what_holds_more(&said), "{said}");
+
+    // Behind one that fits the share, today's words.
+    let (go, first) = held(&store, other);
+    let said = refused(write);
+    go.send(()).unwrap();
+    first.join().unwrap();
+    assert!(matches!(said, StoreError::Held(_)), "{said:?}");
+    let said = said.on_the_bus();
+    assert!(said.contains("no room yet"), "{said}");
+    assert!(said.ends_with("; ask again"), "{said}");
+}
+
+#[test]
+fn a_read_refused_behind_a_lone_deep_read_or_deep_itself_is_told_what_holds_more() {
+    let (lake, store) = deep_and_not();
+    let (deep, other) = (&lake.datasets[0], &lake.datasets[1]);
+    for (first, asked) in [(deep, other), (other, deep)] {
+        let (go, reading) = held(&store, first);
+        let said = refused(|| read(&store, asked)).to_string();
+        go.send(()).unwrap();
+        reading.join().unwrap();
+        assert!(said.contains(meridian_bus::OUT_OF_LOCKS), "{said}");
+        assert!(says_what_holds_more(&said), "{said}");
+    }
+
+    // Behind two that fill the share between them, today's words.
+    let (one, two) = (held(&store, other), held(&store, other));
+    let said = refused(|| read(&store, other)).to_string();
+    for (go, reading) in [one, two] {
+        go.send(()).unwrap();
+        reading.join().unwrap();
+    }
+    assert!(said.contains("; ask again [sqlstate"), "{said}");
+}
