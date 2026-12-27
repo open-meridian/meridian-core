@@ -42,6 +42,22 @@
 //! turn (v32): the backfills, a page converted, and a move's statements are
 //! not.
 //!
+//! KNOWN GAP, what the gate's count leaves out:
+//!
+//! - A write to a dataset with held ranges looks its rows up before it asks
+//!   for its place (`recorded_by`). While `lake_latest` does not hold every
+//!   key, that look may read every month of the dataset, counted at none.
+//! - Months made in a write's transaction are counted as made before it
+//!   commits: a write on another thread that counts by them meanwhile may ask
+//!   for too few, by the eight a transaction makes at most. A read counts
+//!   again as it begins.
+//! - A month's table has 13 indexes, which make its 14, and 16 with its TOAST
+//!   table and that one's index; `lake_row` and a range's table have none.
+//!   Those two are in no count, 2 a range. Nor is what making a month takes
+//!   past its 16: the eight a write may make are counted at 128 locks, and
+//!   were 145 with what they share (161 rows of `pg_locks`). The 64 each
+//!   connection is left beside the budget hold both for a few ranges.
+//!
 //! | Statement of `lake_row` (`postgres.rs`) | Statements | Class | Locks |
 //! |---|---|---|---|
 //! | months made before the rows (`make_months`: write, move, legacy conversion) | by function | bounded | eight a transaction, of one range, about 19 each |
