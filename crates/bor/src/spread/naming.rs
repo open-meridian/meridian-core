@@ -204,12 +204,7 @@ impl Spread {
             match self.asked_at(partition).looked_at(partition, false) {
                 // In another of its group's databases than this member knew.
                 Err(StoreError::NotOwned { group, .. }) if group == self.groups.mine() => {
-                    PostgresStore::read_owners_from(&self.stores).map_err(
-                        |unread| match unread {
-                            StoreError::Unavailable(words) => StoreError::RecordUnread(words),
-                            unread => unread,
-                        },
-                    )?;
+                    self.owners_read_again()?;
                 }
                 looked => looked?,
             }
@@ -220,6 +215,15 @@ impl Spread {
         match store.place_first_at(account_id, key, partition) {
             Err(StoreError::Held(words)) if wired => Err(self.held_for_its_open(partition, words)?),
             placed => placed,
+        }
+    }
+
+    /// The owners read again from the record for an act, whose silence is
+    /// told as its every other is ([`StoreError::RecordUnread`]).
+    pub(super) fn owners_read_again(&self) -> Result<()> {
+        match PostgresStore::read_owners_from(&self.stores) {
+            Err(StoreError::Unavailable(words)) => Err(StoreError::RecordUnread(words)),
+            read => read.map(drop),
         }
     }
 

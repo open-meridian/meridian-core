@@ -253,22 +253,25 @@ async fn a_first_act_is_held_while_its_partitions_undone_move_is_not_reopened() 
 }
 
 /// A partition of group 1's the record placed in database 0, moved home to
-/// database 1, its member not told, and an account never placed that its key
-/// places there. With the token its member held before.
-async fn moved_home(tag: &str) -> (Arc<TwoDatabases>, String, String, Token) {
+/// database 1, its member not told; an account never placed that its key
+/// places there, and one written there. With the token its member held
+/// before.
+async fn moved_home(tag: &str) -> (Arc<TwoDatabases>, String, [String; 2], Token) {
     let partition = partition_of(1, 0);
     let h = Arc::new(blocking({
         let placed = [(partition.clone(), 0)];
         move || databases_placing(2, None, &placed)
     }));
-    let there = accounts_in(tag, &partition, 1, &h.one.0, h.one.1.as_ref()).await;
-    write_once(&h.one.0, &there[0], 1).await.unwrap();
+    let placed = accounts_in(tag, &partition, 1, &h.one.0, h.one.1.as_ref())
+        .await
+        .remove(0);
+    write_once(&h.one.0, &placed, 1).await.unwrap();
     let before = blocking(|| token_of(&h, &partition));
     let ended = blocking(|| moved_in::swept(&h));
     assert!(matches!(&ended[..], [Ended::Moved(_)]), "{ended:?}");
     assert_eq!(h.one.1.of(&partition), 0, "its member is not told");
     let first = never_placed(&format!("{tag}-NEW"), &partition);
-    (h, partition, first, before)
+    (h, partition, [first, placed], before)
 }
 
 /// Moved home between two of its group's databases, this member not told:
@@ -278,7 +281,7 @@ async fn moved_home(tag: &str) -> (Arc<TwoDatabases>, String, String, Token) {
 async fn a_first_act_is_written_where_its_partition_moved_home_its_member_not_told() {
     let mut answers = Vec::new();
     for way in ["before", "any", "own"] {
-        let (h, partition, first, before) = moved_home("ACC-S11-HOME").await;
+        let (h, partition, [first, _], before) = moved_home("ACC-S11-HOME").await;
         answers.push(blocking(move || {
             let writer = writer_of(&h.one, &first);
             let act = || seats::act_once(&writer, &first).map_err(|failed| failed.on_the_bus());
@@ -295,18 +298,23 @@ async fn a_first_act_is_written_where_its_partition_moved_home_its_member_not_to
     assert_eq!(answers, [Ok(1), Ok(1), Ok(1)], "each written there once");
 }
 
+/// From here the record is silent to `member`'s read of its owners alone.
+fn owners_unread(member: &Spread) {
+    member.database(0).names_through_record(Arc::new(|| {
+        Err(meridian_changes::generation::Unread::Failed(
+            meridian_changes::seat::CONTROL_SILENT.into(),
+        ))
+    }));
+}
+
 /// The record silent as this member reads its owners again, for a partition
 /// of its group's in a database it did not know: refused as each silence of
 /// the record is, with a retry-after (M2 6.1), and no row made.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_first_act_whose_owners_are_not_read_is_told_when_to_ask_again() {
-    let (h, partition, first, _) = moved_home("ACC-S11-UNREAD").await;
+    let (h, partition, [first, _], _) = moved_home("ACC-S11-UNREAD").await;
     blocking(move || {
-        h.one.1.database(0).names_through_record(Arc::new(|| {
-            Err(meridian_changes::generation::Unread::Failed(
-                meridian_changes::seat::CONTROL_SILENT.into(),
-            ))
-        }));
+        owners_unread(&h.one.1);
         let writer = writer_of(&h.one, &first);
         let now = token_of(&h, &partition);
         let refused = act_routed(&writer, 1, (&partition, &first), now).unwrap_err();
@@ -316,6 +324,28 @@ async fn a_first_act_whose_owners_are_not_read_is_told_when_to_ask_again() {
         );
         hold_ended(&refused);
         assert_eq!(rows_of(&h, &first), [None, None], "no row in the book");
+    });
+}
+
+/// The same silence at an act of an account placed there, which the store
+/// finds in another of its group's databases: told when to ask again, as the
+/// first act is, and nothing written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_act_whose_owners_are_not_read_again_is_told_when_to_ask_again() {
+    let (h, partition, [_, placed], _) = moved_home("ACC-S11-PLACED").await;
+    blocking(move || {
+        owners_unread(&h.one.1);
+        let entries = || [0, 1].map(|d| entries_in(&h, d, [&placed, &placed]));
+        let before = entries();
+        let now = token_of(&h, &partition);
+        let asked = (partition.as_str(), placed.as_str());
+        let refused = asked_of(&h.one.1, &routing::writer(1), asked, now).unwrap_err();
+        assert!(
+            refused.contains("writer groups cannot be read"),
+            "{refused}"
+        );
+        hold_ended(&refused);
+        assert_eq!(entries(), before, "nothing written");
     });
 }
 
