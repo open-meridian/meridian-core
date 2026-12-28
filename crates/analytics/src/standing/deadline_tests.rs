@@ -88,6 +88,31 @@ async fn the_askers_deadline_covers_both_hops() {
     }
 }
 
+/// v32 item 15: a member that refuses the hop as past its deadline says
+/// nothing of the job, which it may hold: the asker's time ran out, and the
+/// caller never takes the member for gone and holds the job itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hop_refused_as_past_its_deadline_is_the_askers_time_run_out() {
+    let bus = Arc::new(Bus::single(
+        crate::INSTANCE,
+        Arc::new(MemoryBackend::new()),
+        Arc::new(ManualClock::at(0)),
+    ));
+    bus.serve(&asked_of("c-b"), |_| {
+        let reason = meridian_pb::v1::RefusalReason::DeadlinePassed as i32;
+        Err(meridian_bus::refusal(reason, "refused at admission"))
+    });
+    let handle = tokio::runtime::Handle::current();
+    let peers = BusPeers::start(bus, handle, "c-a".into(), TIMEOUT);
+    for asked in [Asked::RunJob, Asked::RenewJobs, Asked::ReadJobAnswer] {
+        let peers = Arc::clone(&peers);
+        let refused = blocking(move || peers.ask("c-b", asked, Vec::new(), "reporting-1", &None));
+        let refused = refused.await.unwrap_err();
+        let status = meridian_bus::read_refusal_status(&refused).map(|(status, ..)| status);
+        assert_eq!(status, Some(RefusalStatus::Unavailable), "{refused}");
+    }
+}
+
 /// A member silent for the hop's own timeout did not answer, however much
 /// time its asker has left: the caller goes on without it.
 #[tokio::test(flavor = "multi_thread")]
