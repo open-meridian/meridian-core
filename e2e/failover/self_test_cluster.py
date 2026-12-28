@@ -1028,7 +1028,6 @@ class AStartOnlySettingIsLoweredUnderStandbys(unittest.TestCase):
 
         a, b, c = self.MEMBERS
         logs = {a: self.BY_HAND % (a, a), b: early, c: ""}
-        ends = iter([1, 0])
 
         def kubectl(*args, input=None, check=True, quiet=False):
             if args[:3] == ("-n", "n", "exec"):
@@ -1043,8 +1042,9 @@ class AStartOnlySettingIsLoweredUnderStandbys(unittest.TestCase):
         checks = Checks()
         with mock.patch.multiple(
                 run, SHAPE="ha", DRIVEN=driven, kubectl=kubectl, start_only_given=lambda: (303, 512),
+                migration_gave_up=lambda s, when: said.append("the migration gave up"),
                 acks_again=lambda since, seconds: True, driver_rpo_held=lambda s, when: None,
-                upgrade=lambda *sets: said.append(sets) or subprocess.CompletedProcess(sets, next(ends), b"", b""),
+                upgrade=lambda *sets: said.append(sets) or subprocess.CompletedProcess(sets, 0, b"", b""),
                 migrated=lambda s, when: said.append("migrated"), database_rolled=lambda: True,
                 start_said=lambda member: logs[member],
                 happens=lambda ready, seconds, every=2.0: bool(ready()),
@@ -1063,11 +1063,28 @@ class AStartOnlySettingIsLoweredUnderStandbys(unittest.TestCase):
         checks, said = self.lowered()
         self.assertEqual(self.failed(checks), [])
         a = self.MEMBERS[0]
-        self.assertEqual(said, [("database.brought.maxConnections=302",),
+        self.assertEqual(said, [("database.brought.maxConnections=302",), "the migration gave up",
                                 ("-n", "n", "exec", a, "-c", "postgres", "--", "patronictl", "-c", "/etc/patroni/patroni.yml",
                                  "restart", "d", a, "--force"),
                                 ("database.brought.maxConnections=302",), "migrated"])
         self.assertTrue(any("never two members down at once" in what for _, what in checks.said))
+
+    def test_the_upgrades_migration_is_read_from_its_job_not_from_helm(self):
+        """The live run of 03923fca: Helm applied the upgrade and said
+        nothing of the migration, which still waited."""
+        import subprocess
+        why = ("gave up waiting for the configuration store's database after 300s: the database allows 303 connections "
+               "at max_locks_per_transaction 512 and this release gives it 302 connections at "
+               "max_locks_per_transaction 512: the server this release starts has not taken over yet")
+        for status, said, held in (({"failed": 1}, why, True), ({"succeeded": 1}, "", False), ({}, "", False),
+                                   ({"failed": 1}, "permission denied", False)):
+            checks = Checks()
+            with mock.patch.multiple(
+                    run, revision=lambda: 2, happens=lambda ready, seconds, every=2.0: bool(ready()),
+                    out=lambda *args, check=True: json.dumps({"status": status}),
+                    kubectl=lambda *args, **how: subprocess.CompletedProcess(args, 0, said.encode(), b"")):
+                run.migration_gave_up(checks, "lowered")
+            self.assertEqual([ok for ok, _ in checks.said], [held], (status, said))
 
     def test_a_standby_restarted_again_within_the_minute_fails_it(self):
         # As before the leader restarted first: the lowest-named standby's

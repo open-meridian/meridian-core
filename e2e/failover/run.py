@@ -4395,6 +4395,25 @@ class MembersDown:
         self.thread.join(timeout=10)
 
 
+def migration_gave_up(s, when):
+    """The migration Job of the revision just applied waited out its bound
+    for the lowered count and failed, saying so. Helm does not wait for that
+    Job (no hook, no --wait), so the upgrade itself says nothing of it."""
+    job = f"{FULL}-migrate-{revision()}"
+    status = {}
+
+    def ended():
+        status.update(json.loads(out("get", "job", job, "-o", "json")).get("status", {}))
+        return status.get("succeeded") or status.get("failed")
+    happens(ended, 600, every=2)
+    said = kubectl("logs", f"job/{job}", "-c", "conductor", "--tail=40", check=False, quiet=True).stdout.decode(
+        errors="replace")
+    why = [line for line in said.splitlines() if "gave up waiting" in line and "this release gives it" in line]
+    s.check(bool(status.get("failed")) and not status.get("succeeded") and bool(why),
+            f"{when}: the upgrade's migration, job/{job}, waits for the lowered count and fails, as the register's row "
+            f"for database.sh says (its status: {status or 'not read'}; it said: {(why or said.splitlines()[-1:])[-1:]})")
+
+
 def start_setting_lowered(s):
     """max_connections lowered by an upgrade in ha, under the driver's load,
     as v32 leaves it (database.sh's INTERIM row): the upgrade's migration
@@ -4420,13 +4439,16 @@ def start_setting_lowered(s):
     with MembersDown(members) as down:
         s.check(down.first == [], f"{when}: every member runs before the change (not running: {down.first})")
         upgraded = upgrade(f"database.brought.maxConnections={lower}")
-        s.check(upgraded.returncode != 0, f"{when}: the upgrade's migration waits for the lowered count and fails, "
-                "as the register's row for database.sh says")
+        s.check(upgraded.returncode == 0, f"{when}: the upgrade applies"
+                + ("" if upgraded.returncode == 0 else f": {upgraded.stderr.decode(errors='replace')[-400:]}"))
         rolled = database_rolled()
         s.check(rolled, f"{when}: the database's roll is done (kubectl rollout status)")
         if not rolled:
             start_only_said(when)
             return
+        # Before the leader is restarted: within its bound the migration would
+        # go on by itself then, and "upgrade again" would not be walked.
+        migration_gave_up(s, when)
         waited_s = round(time.time() - began)
         said = {member: BY_HAND.findall(start_said(member)) for member in members}
         leaders = [member for member in members if said[member]]
