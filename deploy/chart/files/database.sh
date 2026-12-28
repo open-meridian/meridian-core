@@ -38,17 +38,35 @@ umask 0077
 # chart-check: the start runs as its pod's user to here (tools/chart_starts.py)
 # Patroni's REST API on this member: over TLS by the member's own name,
 # verified against the internal CA, where the chart serves it so (internal
-# TLS); in the clear on 127.0.0.1 otherwise.
+# TLS); in the clear on 127.0.0.1 otherwise. Each call is given up after the
+# seconds it is given first, and so is each question to this member's own
+# server (`asked`): one that never answered held the loop below for good,
+# and a loop held says nothing and does nothing. A read, and an act Patroni
+# answers at once, has `pass`: the ten seconds the loop waits between two
+# passes, since what it did not learn in one it asks at the next. A restart
+# or a handover has `act`: Patroni answers those only when they are done, a
+# restart within the 300 s it gives a server to start (its
+# primary_start_timeout, which the chart leaves) and a handover within 20 s,
+# so their limit is the 600 s this script already gives Patroni to answer at
+# its own start (300 tries, 2 s apart) -- above both, so an answer of
+# Patroni's comes first wherever it gives one, and a restart still under way
+# is never asked a second time for want of it.
+pass=10
+act=600
 api() {
-  path=$1
-  shift
+  within=$1
+  path=$2
+  shift 2
   if [ -n "${PATRONI_RESTAPI_CERTFILE:-}" ]; then
     host=${PATRONI_RESTAPI_CONNECT_ADDRESS%:*}
-    curl -fsS --cacert /run/meridian-tls/server/ca.crt --resolve "${host}:8008:127.0.0.1" "$@" \
+    curl -fsS --max-time "$within" --cacert /run/meridian-tls/server/ca.crt --resolve "${host}:8008:127.0.0.1" "$@" \
       "https://${host}:8008/${path}"
   else
-    curl -fsS "$@" "http://127.0.0.1:8008/${path}"
+    curl -fsS --max-time "$within" "$@" "http://127.0.0.1:8008/${path}"
   fi
+}
+asked() {
+  timeout "$pass" psql -X -At -h /var/run/postgresql -U postgres -d postgres -c "$1" 2>/dev/null
 }
 # A record-read replica (contract v30, stage C): its tags -- nosync,
 # nofailover -- laid over the static half, for this member alone.
@@ -62,8 +80,8 @@ pid=$!
 trap 'kill -TERM "$pid" 2>/dev/null; wait "$pid"; exit $?' TERM INT
 (
   for _ in $(seq 1 300); do
-    if api liveness -o /dev/null 2>/dev/null; then
-      if api config -o /dev/null -u "patroni:${PATRONI_RESTAPI_PASSWORD}" -X PATCH \
+    if api "$pass" liveness -o /dev/null 2>/dev/null; then
+      if api "$pass" config -o /dev/null -u "patroni:${PATRONI_RESTAPI_PASSWORD}" -X PATCH \
           -H 'Content-Type: application/json' --data "${PATRONI_DYNAMIC}" 2>/dev/null; then
         echo "database.sh: Patroni's dynamic settings held to the chart's"
         # A setting Postgres reads only as it starts -- max_connections,
@@ -180,16 +198,14 @@ else:
         while sleep 10; do
           # As this member's own server says it: the settings it holds
           # pending a restart, none where it does not answer.
-          here=$(psql -X -At -h /var/run/postgresql -U postgres -d postgres \
-            -c 'select count(*) from pg_settings where pending_restart' 2>/dev/null || echo 0)
+          here=$(asked 'select count(*) from pg_settings where pending_restart' || echo 0)
           # And the two settings read only at start that the chart gives,
           # as this server runs on them, and the cluster's dynamic settings
           # as Patroni holds them now.
-          runs=$(psql -X -At -h /var/run/postgresql -U postgres -d postgres \
-            -c "select name || '=' || setting from pg_settings where name in ('max_connections', 'max_locks_per_transaction')" \
-            2>/dev/null | tr '\n' ' ' || true)
-          held=$(api config 2>/dev/null || true)
-          said=$(api cluster 2>/dev/null | python3 -c "$decide" "${PATRONI_NAME}" "${here:-0}" "${runs}" "${held}" 2>/dev/null) || continue
+          runs=$(asked "select name || '=' || setting from pg_settings where name in ('max_connections', 'max_locks_per_transaction')" \
+            | tr '\n' ' ' || true)
+          held=$(api "$pass" config 2>/dev/null || true)
+          said=$(api "$pass" cluster 2>/dev/null | python3 -c "$decide" "${PATRONI_NAME}" "${here:-0}" "${runs}" "${held}" 2>/dev/null) || continue
           case "$said" in
           *-whatever)
             if [ -n "$whatever" ]; then continue; fi
@@ -201,7 +217,7 @@ else:
               echo "database.sh: this server still runs on another value of a setting read only at start than the cluster holds (${runs}), after Patroni was asked to look again or to restart; asked at each pass" >&2
               still=said
             fi
-            if api reload -o /dev/null -u "patroni:${PATRONI_RESTAPI_PASSWORD}" -X POST 2>/dev/null; then
+            if api "$pass" reload -o /dev/null -u "patroni:${PATRONI_RESTAPI_PASSWORD}" -X POST 2>/dev/null; then
               if [ -z "$looked" ]; then
                 echo "database.sh: this server runs on another value of a setting read only at start than the cluster holds (${runs}) and no restart is pending; Patroni asked to look again"
               fi
@@ -217,9 +233,17 @@ else:
           restart|restart-whatever)
             pending='{"restart_pending": true}'
             if [ "$said" = restart-whatever ]; then pending='{}'; fi
-            if api restart -o /dev/null -u "patroni:${PATRONI_RESTAPI_PASSWORD}" -X POST \
-                -H 'Content-Type: application/json' --data "$pending" 2>/dev/null; then
+            answered=0
+            api "$act" restart -o /dev/null -u "patroni:${PATRONI_RESTAPI_PASSWORD}" -X POST \
+              -H 'Content-Type: application/json' --data "$pending" 2>/dev/null || answered=$?
+            if [ "$answered" = 0 ]; then
               echo "database.sh: restarted for a setting read only at start"
+              looked=asked
+              if [ "$said" = restart-whatever ]; then whatever=asked; fi
+            elif [ "$answered" = 28 ]; then
+              # curl's own: the time ran out. Taken as asked, since Patroni
+              # may be at it still.
+              echo "database.sh: a setting read only at start is pending and Patroni did not answer the restart asked of it in ${act} s; taken as asked" >&2
               looked=asked
               if [ "$said" = restart-whatever ]; then whatever=asked; fi
             else
@@ -227,9 +251,14 @@ else:
             fi
             ;;
           switchover|switchover-whatever)
-            if api switchover -o /dev/null -u "patroni:${PATRONI_RESTAPI_PASSWORD}" -X POST \
-                -H 'Content-Type: application/json' --data "{\"leader\": \"${PATRONI_NAME}\"}" 2>/dev/null; then
+            answered=0
+            api "$act" switchover -o /dev/null -u "patroni:${PATRONI_RESTAPI_PASSWORD}" -X POST \
+              -H 'Content-Type: application/json' --data "{\"leader\": \"${PATRONI_NAME}\"}" 2>/dev/null || answered=$?
+            if [ "$answered" = 0 ]; then
               echo "database.sh: handed the leader to a standby already restarted, to restart for a setting read only at start"
+              if [ "$said" = switchover-whatever ]; then whatever=asked; fi
+            elif [ "$answered" = 28 ]; then
+              echo "database.sh: a setting read only at start is pending and Patroni did not answer the handover asked of it in ${act} s; taken as asked" >&2
               if [ "$said" = switchover-whatever ]; then whatever=asked; fi
             else
               echo "database.sh: a setting read only at start is pending and the switchover was refused; asked again" >&2

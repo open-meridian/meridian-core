@@ -265,6 +265,21 @@ def root_kept(text: str, fullname: str, named: list[str]) -> list[str]:
     return out
 
 
+def limited(line: str) -> bool:
+    """Whether a line of database.sh that calls Patroni's API, curl or psql
+    gives the call a time limit: `api` its seconds first, curl --max-time,
+    psql under `timeout`. The definition of `api` itself calls nothing."""
+    line = line.strip()
+    if line == "api() {":
+        return True
+    if "curl " in line:
+        return '--max-time "$within"' in line
+    if "psql " in line:
+        return 'timeout "$pass" psql ' in line
+    return all(part.split()[:1] in (['"$pass"'], ['"$act"'])
+               for part in (" " + line).split(" api ")[1:])
+
+
 def self_test() -> int:
     wrong = []
 
@@ -404,9 +419,15 @@ def self_test() -> int:
                "still restarts", decided([leader], "0", old, held=held) == "none"
                and decided([dict(leader, pending_restart=True)], "0", old, held=held) == "restart")
     expect("the loop gives `decide` what the server runs on and the settings Patroni holds now",
-           'held=$(api config 2>/dev/null || true)' in text and '"${here:-0}" "${runs}" "${held}"' in text)
+           'held=$(api "$pass" config 2>/dev/null || true)' in text and '"${here:-0}" "${runs}" "${held}"' in text)
     expect("and asks Patroni to look again as it asks it to restart, by its password",
-           'api reload -o /dev/null -u "patroni:${PATRONI_RESTAPI_PASSWORD}" -X POST' in text)
+           'api "$pass" reload -o /dev/null -u "patroni:${PATRONI_RESTAPI_PASSWORD}" -X POST' in text)
+    # No call of the loop without a time limit of its own: one that never
+    # answered held the loop, which then said and did nothing.
+    calls = [line.strip() for line in text.splitlines() if not line.lstrip().startswith("#")
+             and (" api " in f" {line.strip()}" or "psql " in line or "curl " in line)]
+    expect("every call to Patroni's API and to the server is given a time limit: "
+           + "; ".join(c for c in calls if not limited(c)), calls and all(limited(c) for c in calls))
 
     for name in wrong:
         print(f"chart_starts self-test FAILED: {name}", file=sys.stderr)
