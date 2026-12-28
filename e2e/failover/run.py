@@ -4286,8 +4286,10 @@ def members_down(listed, members):
 class MembersDown:
     """The database's members read every second while a change is applied
     (members_down): the most not running at once, and when. `first` is the
-    reading before the change; a reading that failed is counted, not taken
-    as anybody down."""
+    reading before the change; a reading that failed -- kubectl's own
+    failure too, which says nothing -- is counted (`unread`), not taken as
+    anybody down, and with more readings failed than made nothing was
+    watched (`read_enough`)."""
 
     def __init__(self, members):
         import threading
@@ -4301,7 +4303,9 @@ class MembersDown:
             said = kubectl("get", "pods", "-l",
                            f"app.kubernetes.io/instance={RELEASE},meridian.dev/component=database", "-o", "json",
                            check=False, quiet=True)
-            down = members_down(json.loads(said.stdout or b"{}").get("items", []), self.members)
+            if said.returncode != 0:
+                raise RuntimeError("kubectl failed")
+            down = members_down(json.loads(said.stdout)["items"], self.members)
         except (Exception, SystemExit):
             self.unread += 1
             return None
@@ -4309,6 +4313,9 @@ class MembersDown:
         if len(down) > len(self.most):
             self.most, self.at = down, time.strftime("%H:%M:%SZ", time.gmtime())
         return down
+
+    def read_enough(self):
+        return self.looks > 0 and self.looks >= self.unread
 
     def follow(self):
         while not self.done.wait(1):
@@ -4383,7 +4390,7 @@ def start_setting_lowered(s):
     s.check(took and first == again,
             f"{when}: no member restarted again over a further {LOWERED_QUIET_S} s (each server's start and the "
             f"restarts and handovers its start said: {first}, then {again})")
-    s.check(down.looks > 0 and len(down.most) < 2,
+    s.check(down.read_enough() and len(down.most) < 2,
             f"{when}: never two members down at once (read {down.looks} times, {down.unread} not read; the most "
             f"at once: {', '.join(down.most) or 'none'}{' at ' + down.at if down.at else ''})")
     figure(when, migrated_s=migrated_s, applied_s=applied_s, most_down=len(down.most),
@@ -4391,6 +4398,10 @@ def start_setting_lowered(s):
     if not (took and first == again and len(down.most) < 2):
         start_only_said(when)
     upgrade_rolled_out(s, when)
+    # Said where it is not held, never passed over: without the driver no
+    # write was acknowledged through the change.
+    s.check(DRIVEN, f"{when}: under the write driver, so that every write acknowledged before and through it is "
+            "read after")
     if DRIVEN:
         s.check(acks_again(int(time.time() * 1000), seconds=180),
                 f"{when}: the write driver acknowledged by the book and the lake again")

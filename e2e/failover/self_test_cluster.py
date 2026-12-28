@@ -1006,7 +1006,7 @@ class AStartOnlySettingIsLoweredUnderStandbys(unittest.TestCase):
         self.assertEqual(run.start_only_shown(shown), {"max_connections": "302", "max_locks_per_transaction": "512"})
         self.assertEqual(run.start_only_shown(""), {})
 
-    def lowered(self, runs=None, starts=None, readings=None, held=None):
+    def lowered(self, runs=None, starts=None, readings=None, held=None, driven=True):
         """The step over a cluster stood in for: what each member's server
         runs on, each member's start and acts at the two looks a minute
         apart, the readings of the pods, and what Patroni holds."""
@@ -1019,10 +1019,13 @@ class AStartOnlySettingIsLoweredUnderStandbys(unittest.TestCase):
         def kubectl(*args, input=None, check=True, quiet=False):
             self.assertEqual(args[:2], ("get", "pods"))
             listed = next(readings, [self.pod(m) for m in self.MEMBERS])
+            if listed is None:   # kubectl failed: nothing said, as check=False gives it
+                return subprocess.CompletedProcess(args, 1, b"", b"the server is currently unable")
             return subprocess.CompletedProcess(args, 0, json.dumps({"items": listed}).encode(), b"")
         checks = Checks()
         with mock.patch.multiple(
-                run, SHAPE="ha", DRIVEN=False, kubectl=kubectl, start_only_given=lambda: (303, 512),
+                run, SHAPE="ha", DRIVEN=driven, kubectl=kubectl, start_only_given=lambda: (303, 512),
+                acks_again=lambda since, seconds: True, driver_rpo_held=lambda s, when: None,
                 upgrade=lambda *sets: said.append(sets) or subprocess.CompletedProcess(sets, 0, b"", b""),
                 migrated=lambda s, when: None, settled_everywhere=lambda: True,
                 happens=lambda ready, seconds, every=2.0: bool(ready()),
@@ -1064,6 +1067,28 @@ class AStartOnlySettingIsLoweredUnderStandbys(unittest.TestCase):
         up = [self.pod(m) for m in self.MEMBERS]
         checks, _ = self.lowered(readings=[up, [self.pod(a), self.pod(b, "restarting"), self.pod(c, going=True)]])
         self.assertEqual(self.failed(checks), ["never two members down at once"])
+
+    def test_a_failed_kubectl_is_a_reading_not_read_never_every_member_down(self):
+        # The review's finding 3: check=False and nothing said read as no
+        # pods, so as all three down.
+        up = [self.pod(m) for m in self.MEMBERS]
+        checks, _ = self.lowered(readings=[up, None])
+        self.assertEqual(self.failed(checks), [])
+        self.assertTrue(any("1 not read; the most at once: none" in what for _, what in checks.said), checks.said)
+
+    def test_most_readings_not_read_is_not_a_pass(self):
+        import subprocess
+        said = iter([(0, json.dumps({"items": [self.pod(m) for m in self.MEMBERS]}).encode()), (1, b""), (1, b"")])
+        down = run.MembersDown(self.MEMBERS)
+        with mock.patch.object(run, "kubectl", lambda *args, **how: subprocess.CompletedProcess(args, *next(said))):
+            self.assertEqual([down.look(), down.read_enough(), down.look(), down.read_enough(), down.look()],
+                             [[], True, None, True, None])
+        self.assertEqual((down.looks, down.unread, down.most, down.read_enough()), (1, 2, [], False))
+
+    def test_without_the_write_driver_the_kept_writes_are_not_passed_over_in_silence(self):
+        checks, _ = self.lowered(driven=False)
+        self.assertEqual(self.failed(checks), ["under the write driver, so that every write acknowledged before and "
+                                               "through it is read after"])
 
     def test_a_member_down_before_the_change_and_settings_patroni_does_not_hold_fail_it(self):
         a, b, c = self.MEMBERS
