@@ -96,6 +96,25 @@ impl Mover {
         })
     }
 
+    /// Refused where `here`, whose move of `partition` is undone, let its
+    /// latest versions go, or may have: it is not opened from its own rows,
+    /// and the next sweep finds what it is owed ([`Self::open_owed`]).
+    pub(in crate::partition_moves) fn latest_kept(
+        partition: &str,
+        here: &Arc<PostgresStore>,
+        by: Deadline,
+    ) -> Result<()> {
+        let why = match Self::latest_gone(partition, here, by) {
+            Ok(false) => return Ok(()),
+            Ok(true) => "it let its latest versions go".to_string(),
+            Err(why) => why,
+        };
+        Err(StoreError::Unavailable(format!(
+            "{partition} is not opened again from its rows in {}: {why}",
+            here.named_here()
+        )))
+    }
+
     /// `partition`, its open owed to a group past the count, held where its
     /// copy in `here`, whole at the close, let its latest versions go, or may
     /// have: an earlier stay left it, or a move undone since, and one moved

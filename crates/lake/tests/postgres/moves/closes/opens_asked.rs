@@ -81,6 +81,11 @@ impl Stay {
         assert_eq!(self.latest(1).is_empty(), !kept);
     }
 
+    /// Database 0's row of the range, whole.
+    fn row(&self) -> String {
+        row_of(&self.lake.urls[0], &self.lake.range)
+    }
+
     /// Database 0 failed over to when its row was `left`, its latest
     /// versions gone.
     fn back_to(&self, left: &str) {
@@ -95,6 +100,24 @@ impl Stay {
                 &[&left],
             )
             .unwrap();
+    }
+
+    /// The record's row `moving` on to group `target`, nothing done yet.
+    fn intended(&self, target: u32) {
+        let seated = taken_of(&self.lake.record, "lake-0-intends", 3);
+        let change = assignment::Change::Intent {
+            read: now(&self.lake.record, &self.lake.range),
+            to: (target, target % 2),
+            why: "moved on".into(),
+        };
+        assignment::set(
+            &Default::default(),
+            &opener(&self.lake.record),
+            &item(&self.lake.range),
+            &change,
+            &seated().unwrap(),
+        )
+        .unwrap();
     }
 
     fn swept(&self, holder: &str, groups: u32) {
@@ -113,6 +136,19 @@ impl Stay {
         self.not_lost();
         assert_eq!(self.latest(0), self.whole, "opened without them");
         self.lake.served(0, group, self.closed);
+    }
+
+    /// Neither database's row open, and what database 0 says of the range.
+    fn held(&self) -> String {
+        let open =
+            |row: &Option<(i32, i64, String, i64)>| row.as_ref().is_some_and(|row| row.2 == "open");
+        let rows = self.lake.rows();
+        assert!(!rows.iter().any(open), "opened without them: {rows:?}");
+        let stores = self.lake.stores(0, 3);
+        let mover = self.lake.mover_over(stores.clone(), "lake-0-says", 3);
+        mover.finish_or_undo();
+        assert!(!self.lake.rows().iter().any(open), "opened without them");
+        stores[0].item_served(&self.lake.range).expect_err("held")
     }
 }
 
@@ -177,4 +213,61 @@ fn a_row_naming_another_group_is_not_moved_on_from_without_its_latest_versions()
     it.not_lost();
     it.swept("lake-0-back", 3);
     it.open_and_whole(2);
+}
+
+/// Home to group 0, database 1's latest versions `kept` or let go, and a
+/// move on to group `target` intended; database 0 then back as the range's
+/// first move left it, its writer's next take stamping that row.
+fn back_as_a_move_begins(tag: &str, kept: bool, target: u32) -> Stay {
+    let it = Stay::away(tag);
+    let left = it.row();
+    it.home_to(0, kept);
+    it.intended(target);
+    it.back_to(&left);
+    it
+}
+
+/// A move on within database 0 was finished from it, and the last copy of
+/// the latest versions, database 1's, then let go. Undone, and the range
+/// copied again from there.
+#[test]
+fn a_move_under_way_is_not_finished_from_a_source_without_its_latest_versions() {
+    let it = back_as_a_move_begins("lake-asked-finish", true, 2);
+    it.swept("lake-0-finds", 3);
+    it.not_lost();
+    it.swept("lake-0-next", 3);
+    it.open_and_whole(0);
+}
+
+/// The same undone, its target's group past the count: its source was opened
+/// again from its own rows, and the last copy let go.
+#[test]
+fn a_move_under_way_is_not_undone_onto_a_source_without_its_latest_versions() {
+    let it = back_as_a_move_begins("lake-asked-undo", true, 2);
+    it.swept("lake-0-lowered", 2);
+    it.not_lost();
+    it.swept("lake-0-next", 2);
+    it.open_and_whole(0);
+}
+
+/// A move on to database 1, which let its own go too: opened there with
+/// none. Held by name, no database having them.
+#[test]
+fn a_move_under_way_to_a_database_without_them_either_is_held() {
+    let it = back_as_a_move_begins("lake-asked-none", false, 1);
+    it.swept("lake-0-finds", 3);
+    let words = it.held();
+    for said in ["lake database 0", "lake database 1", "latest version"] {
+        assert!(words.contains(said), "{said} not said: {words}");
+    }
+}
+
+/// A move on to database 1, which holds the rows and their latest versions
+/// whole: finished, nothing owed from its source.
+#[test]
+fn a_move_under_way_to_a_database_that_has_them_is_finished() {
+    let it = back_as_a_move_begins("lake-asked-whole", true, 1);
+    it.swept("lake-0-finds", 3);
+    it.lake.served(1, 1, it.closed);
+    assert_eq!(it.latest(1), it.whole);
 }

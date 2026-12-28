@@ -976,16 +976,8 @@ impl Mover {
         source: &PostgresStore,
         here: &PostgresStore,
     ) -> Result<()> {
-        if !source.let_its_latest_go_unbounded(partition)? {
+        let Some((left, reach)) = Self::latest_in_neither(partition, source, here)? else {
             return Ok(());
-        }
-        let (reach, _) = source.range_tip_held(partition)?;
-        let (holds, _) = here.range_tip_held(partition)?;
-        let left = match holds {
-            _ if holds == reach && here.latest_whole(partition)? => return Ok(()),
-            _ if holds == reach => "its rows and not the latest version of each".to_string(),
-            0 => "no row of it".to_string(),
-            _ => format!("its rows through sequence {holds}"),
         };
         let why = format!(
             "{} holds {left}, and {}, which holds its rows through {reach}, let their latest \
@@ -998,5 +990,28 @@ impl Mover {
         let words = meridian_changes::not_served(partition, &why);
         here.hold_owed(partition, words.clone(), true);
         Err(StoreError::Unserved(words))
+    }
+
+    /// Where `source` let `partition`'s latest versions go and `here` does
+    /// not hold them whole beside its every row: what `here` holds, in
+    /// words, and the sequence `source`'s rows reach. None where a copy from
+    /// `source` brings them, or `here` needs none.
+    pub(super) fn latest_in_neither(
+        partition: &str,
+        source: &PostgresStore,
+        here: &PostgresStore,
+    ) -> Result<Option<(String, u64)>> {
+        if !source.let_its_latest_go_unbounded(partition)? {
+            return Ok(None);
+        }
+        let (reach, _) = source.range_tip_held(partition)?;
+        let (holds, _) = here.range_tip_held(partition)?;
+        let left = match holds {
+            _ if holds == reach && here.latest_whole(partition)? => return Ok(None),
+            _ if holds == reach => "its rows and not the latest version of each".to_string(),
+            0 => "no row of it".to_string(),
+            _ => format!("its rows through sequence {holds}"),
+        };
+        Ok(Some((left, reach)))
     }
 }
