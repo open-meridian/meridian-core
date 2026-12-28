@@ -2387,11 +2387,7 @@ async fn follow_tail(
                            }
                            following.take_begun(&mut at, &mut gaps, &mut unchecked);
                        }
-                       // A higher epoch than the change last applied: read back
-                       // whether the record still holds what this member applied,
-                       // before taking anything more of the partition.
                        let page_epoch = page.changes.iter().map(|c| c.epoch).max().unwrap_or(0);
-                       let rises = applied.get(&partition).is_some_and(|(_, epoch, _)| page_epoch > *epoch);
                        let last = applied.get(&partition);
                        let looks = following.as_ref().filter(|following| {
                            following.asks_rows(&partition, page_epoch, last, to_look)
@@ -2407,32 +2403,37 @@ async fn follow_tail(
                            seen = rows.is_some_and(|rows| rows.whole && rows.heads.contains_key(&partition));
                            to_look |= !seen;
                        }
-                       // The rows are read after the page was heard: what the record
-                       // holds of it is at or below them.
-                       if looked {
+                       // Where the look leaves it at or past the page, nothing of that
+                       // is left to take. Else the page is taken as any other: a look
+                       // that finds the token said moves the partition nowhere.
+                       if looked && at.get(&partition).is_some_and(|held| page.head <= *held) {
                            said().set_partitions(at.keys().cloned().collect());
                            continue;
                        }
-                       if let Some(following) = looks {
+                       if let Some(following) = looks.filter(|_| !looked) {
                            following.followed.leave_to_the_tick(&partition);
                        }
-                       if rises {
+                       // A higher epoch than the change last applied, where the look
+                       // kept it: read back whether the record still holds that,
+                       // before taking anything more of the partition.
+                       if applied.get(&partition).is_some_and(|(_, epoch, _)| page_epoch > *epoch) {
                            unchecked.insert(partition.clone());
                        }
                        if unchecked.contains(&partition) {
                            let since = behind_since(&gaps, &at, [unanswered_since, unchecked_since, Some(Instant::now())]);
                            let check = Lineage { bus: &bus, domain, following: following.as_ref() };
-                           // A mark that lost its token has the rows looked at,
-                           // but where this page's look read them all: then its
-                           // next page does.
-                           let struck = minding(
+                           // A mark that lost its token has the rows looked at, but
+                           // this partition's where its page's look read them all:
+                           // then its next page does.
+                           let mut struck = minding(
                                since,
                                bound,
                         judged,
                                check.read_back(&mut unchecked, &mut at, &mut applied, &mut chains, &mut gaps),
                            )
                            .await;
-                           to_look |= struck && !seen;
+                           struck.retain(|lost| !seen || *lost != partition);
+                           to_look |= !struck.is_empty();
                            if unchecked.is_empty() {
                                unchecked_since = None;
                            }
@@ -2598,13 +2599,14 @@ async fn follow_tail(
                                    unchecked_since.get_or_insert_with(Instant::now);
                                    let since = behind_since(&gaps, &at, [unanswered_since, unchecked_since]);
                                    let check = Lineage { bus: &bus, domain, following: following.as_ref() };
-                                   struck = minding(
+                                   struck = !minding(
                                        since,
                                        bound,
                                 judged,
                                        check.read_back(&mut unchecked, &mut at, &mut applied, &mut chains, &mut gaps),
                                    )
-                                   .await;
+                                   .await
+                                   .is_empty();
                                }
                                if unchecked.is_empty() {
                                    unchecked_since = None;

@@ -73,7 +73,7 @@ impl Following {
     /// decided nothing: that one is the tick's to look for, until a look does.
     /// And of one whose marks lost the token said of it, whatever its epoch:
     /// nothing else has its row read once a move is undone. Not where a look
-    /// is owed already (`owed`), which the next tick makes.
+    /// is owed already (`owed`), which the next tick the writer answers makes.
     pub(super) fn asks_rows(
         &self,
         partition: &str,
@@ -321,8 +321,8 @@ pub(super) struct Lineage<'a> {
 
 impl Lineage<'_> {
     // INTERIM(v33): a reader whose read-back of a partition failed once can read ready without that partition's last changes: it stays unchecked, a page on the tail can empty the unchecked set between two asks, a kept change opens no gap, and no reconcile is owed at the next ask; older than PR 254, by reading, and ended by the partition's next page or a read left behind (the review of c2c7e322..b925dfdd, finding 1; DL 2026-12-23, "PR 254, a standby's verdict on a task of its own", 6)
-    /// Each of `unchecked` read back. Answers whether a mark lost its token,
-    /// its row to be looked at.
+    /// Each of `unchecked` read back. Answers those whose marks lost their
+    /// token, their rows to be looked at.
     pub(super) async fn read_back(
         &self,
         unchecked: &mut std::collections::BTreeSet<String>,
@@ -330,9 +330,9 @@ impl Lineage<'_> {
         applied: &mut HashMap<String, Applied>,
         chains: &mut HashMap<String, meridian_changes::integrity::Chain>,
         gaps: &mut HashMap<String, Gap>,
-    ) -> bool {
+    ) -> BTreeSet<String> {
         let domain = self.domain;
-        let mut struck = false;
+        let mut struck = BTreeSet::new();
         for partition in unchecked.clone() {
             let held = at.get(&partition).copied().unwrap_or(0);
             let last = applied.get(&partition).cloned();
@@ -382,7 +382,9 @@ impl Lineage<'_> {
             );
             if let Some(following) = self.following {
                 following.apply.reset(&partition);
-                struck |= following.followed.set(&partition, head, &None);
+                if following.followed.set(&partition, head, &None) {
+                    struck.insert(partition.clone());
+                }
             }
             chains.remove(&partition);
             applied.remove(&partition);

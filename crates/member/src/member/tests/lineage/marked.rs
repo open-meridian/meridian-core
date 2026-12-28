@@ -8,8 +8,29 @@ use super::*;
 impl Reader {
     /// P0 as a reply's watermark says it.
     pub(super) fn mark(&self) -> Head {
+        self.mark_in("P0")
+    }
+
+    fn mark_in(&self, partition: &str) -> Head {
         let marks = watermark_of(&self.followed.marks()).partitions;
-        Head::from(marks.iter().find(|at| at.partition == "P0").unwrap())
+        Head::from(marks.iter().find(|at| at.partition == partition).unwrap())
+    }
+
+    /// Just after a tick, the next one a second away.
+    async fn ticked(&self) {
+        let controls = || self.rows.record.shape.lock().unwrap().controls;
+        let before = controls();
+        until("a tick", || controls() > before).await;
+    }
+
+    /// `partition`'s `sequence` heard, the record's head below what was
+    /// applied of it: left to be read back.
+    async fn diverges(&self, partition: &str, sequence: u64) {
+        let record = &self.rows.record;
+        let asked = self.read().len();
+        let page = [record.change(partition, sequence)];
+        meridian_changes::publish(&self.bus, "book", sequence - 1, &page);
+        until("the catch-up asked", || self.read().len() > asked).await;
     }
 
     /// The page of `sequence` alone, as an owner at `epoch` wrote it, heard
@@ -236,4 +257,99 @@ async fn pages_heard_while_a_look_is_owed_bring_none_of_their_own() {
     let asked = reader.asked() - asked;
     assert!(asked <= ticks, "{asked} looks in {ticks} ticks");
     assert_eq!(reader.mark(), 111.into());
+}
+
+/// The re-review of ec43c5fb, F1: a move undone, its source open again under
+/// the token it had. The look the page brings moves the reader nowhere, so
+/// the page is still to be taken.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_is_taken_where_its_look_finds_the_row_open_under_its_token() {
+    let record = Record::of(&[("P0", 90)]);
+    record.lose("P0", 91, 6);
+    let row = Head {
+        let_go: true,
+        ..at(1, 6, 90)
+    };
+    let reader = Reader::of(&record, Some((1, 6)), row, |_| {}).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    reader.rows.closed.store(false, Ordering::SeqCst);
+    for sequence in [91, 92] {
+        reader.hears(sequence, 6).await;
+        assert_eq!(reader.mark(), at(1, 6, sequence));
+    }
+    assert_eq!(reader.resets(), 0);
+}
+
+/// F1, a partition with no token marked: its row says the token said, which
+/// did not write what was applied. Each page looks, and each is taken.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_is_taken_where_its_look_gives_no_token_back() {
+    let record = Record::of(&[("P0", 90)]);
+    record.lose("P0", 91, 7);
+    let reader = Reader::of(&record, Some((1, 6)), at(1, 6, 90), |_| {}).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    reader.rows.refused.store(true, Ordering::SeqCst);
+    reader.hears(91, 7).await;
+    reader.rows.refused.store(false, Ordering::SeqCst);
+    let asked = reader.asked();
+    until("the look owed made", || reader.asked() > asked).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    for sequence in [92, 93] {
+        let asked = reader.asked();
+        reader.hears(sequence, 7).await;
+        assert!(reader.asked() > asked, "its page looked");
+        assert_eq!(reader.mark(), sequence.into());
+    }
+    assert_eq!((reader.stands(), reader.resets()), (at(1, 6, 93), 0));
+
+    *reader.rows.token.lock().unwrap() = Some((1, 7));
+    record.head("P0", 94);
+    meridian_changes::publish(&reader.bus, "book", 93, &[written(&record, 94, 7)]);
+    until("its owner's token marked", || reader.mark() == at(1, 7, 94)).await;
+}
+
+/// F2: one partition's page looks, then has another read back too, whose
+/// row was read before its token was lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_lost_as_anothers_page_is_read_back_is_back_with_no_page_of_its_own() {
+    let record = Record::of(&[("P0", 50), ("P1", 90)]);
+    let beside = [("P1", at(1, 2, 89))];
+    let reader = Reader::beside(&record, Some((1, 2)), at(1, 2, 49), &beside, |_| {}).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    for (partition, sequence) in [("P0", 50), ("P1", 90)] {
+        let page = [record.change(partition, sequence)];
+        meridian_changes::publish(&reader.bus, "book", sequence - 1, &page);
+        let applied = || reader.stands_in(partition).sequence == sequence;
+        until("its page applied", applied).await;
+    }
+    reader.rows.closed.store(true, Ordering::SeqCst);
+
+    reader.ticked().await;
+    record.lose("P1", 90, 2);
+    reader.diverges("P1", 92).await;
+    record.head("P1", 90);
+    record.head("P0", 51);
+    meridian_changes::publish(&reader.bus, "book", 50, &[written(&record, 51, 3)]);
+    until("P1 read back", || reader.resets() == 1).await;
+    let marked = || reader.mark_in("P1") == at(1, 2, 90);
+    until("P1's token marked", marked).await;
+    assert_eq!(reader.stands_in("P0").sequence, 51);
+}
+
+/// The re-review's point 4: the read-back a page brings strikes the token,
+/// and the tick looks for it, with no further page.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_lost_to_a_pages_read_back_is_back_with_no_further_page() {
+    let record = Record::of(&[("P0", 90)]);
+    let reader = Reader::of(&record, Some((1, 2)), at(1, 2, 89), |_| {}).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    reader.hears(90, 2).await;
+
+    reader.ticked().await;
+    record.lose("P0", 90, 2);
+    reader.diverges("P0", 92).await;
+    record.head("P0", 93);
+    meridian_changes::publish(&reader.bus, "book", 92, &[written(&record, 93, 2)]);
+    until("90 dropped", || reader.resets() == 1).await;
+    until("the token marked", || reader.mark() == at(1, 2, 93)).await;
 }
