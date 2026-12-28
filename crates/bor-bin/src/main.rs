@@ -468,14 +468,27 @@ fn run() -> Result<(), String> {
                     .await;
                 }
             });
+            // Told to stop, heard from its first heads' wait on: before it,
+            // nothing of this arm listens, and a signal ends the process.
+            let mut heard = None;
             let followed = match &not_begun {
                 None => {
                     meridian_member::look_every_few_seconds(look);
-                    let start =
-                        tokio::task::block_in_place(|| meridian_bor::Store::heads(record.as_ref()))
-                            .map_err(|failed| {
-                                format!("the book's heads could not be read: {failed}")
-                            })?;
+                    let told = heard.insert(meridian_member::stopping());
+                    let start = tokio::task::block_in_place(|| {
+                        meridian_member::starting::first_heads("the book's heads", told, || {
+                            meridian_bor::Store::heads(record.as_ref()).map_err(|failed| {
+                                match failed {
+                                    StoreError::Unavailable(_) => Wait::NotYet(failed.to_string()),
+                                    failed => Wait::Refused(failed.to_string()),
+                                }
+                            })
+                        })
+                    })?;
+                    let Some(start) = start else {
+                        tracing::info!("stopping");
+                        return Ok(());
+                    };
                     meridian_member::member::Followed::from_heads(start)
                 }
                 // Of the databases that answer; the rest is begun by the
@@ -509,7 +522,10 @@ fn run() -> Result<(), String> {
                 report_inward_forever(reporting, "bor", schema).await
             });
             tracing::info!(instance_id, "the book is serving reads, as a reader");
-            shutdown().await;
+            match heard {
+                Some(mut told) => drop(told.wait_for(|told| *told).await),
+                None => shutdown().await,
+            }
             tracing::info!("stopping");
             return Ok(());
         }

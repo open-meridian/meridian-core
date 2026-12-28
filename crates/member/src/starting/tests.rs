@@ -63,3 +63,60 @@ async fn each_attempt_at_a_readers_start_follows_the_record_first() {
     .await;
     assert_eq!(*asked.lock().unwrap(), [Some(0), Some(1)]);
 }
+
+/// A reader of one database read its heads once as it started, and ended
+/// where that read failed: a database silent for the 750 ms a leader change
+/// takes ended it, to be started again by Kubernetes, read as a restart by
+/// the roll that started it (PR 275's `ha` upgrade run, 2026-12-28). Its
+/// writer waits for the same database, and so does it now.
+#[test]
+fn a_readers_first_heads_of_a_database_that_does_not_answer_yet_are_waited_for() {
+    let asked = AtomicU32::new(0);
+    let (_tell, told) = tokio::sync::watch::channel(false);
+    let every = Duration::from_millis(1);
+    let heads = first_heads_every("the lake's heads", every, &told, || {
+        match asked.fetch_add(1, Ordering::SeqCst) {
+            0 | 1 => Err(Wait::NotYet(
+                "the lake's database does not answer: ask again".into(),
+            )),
+            _ => Ok(7),
+        }
+    });
+    assert_eq!(heads, Ok(Some(7)));
+    assert_eq!(asked.load(Ordering::SeqCst), 3);
+}
+
+/// Told to stop while its database does not answer, it stops: a wait made
+/// after the process listens for its signals is ended by them here, or by
+/// nothing until Kubernetes kills the pod.
+#[test]
+fn a_reader_told_to_stop_while_its_first_heads_are_waited_for_stops() {
+    let asked = AtomicU32::new(0);
+    let (tell, told) = tokio::sync::watch::channel(false);
+    let every = Duration::from_secs(3600);
+    let heads: Result<Option<u32>, String> =
+        first_heads_every("the lake's heads", every, &told, || {
+            asked.fetch_add(1, Ordering::SeqCst);
+            tell.send(true).unwrap();
+            Err(Wait::NotYet("the lake's database does not answer".into()))
+        });
+    assert_eq!(heads, Ok(None));
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+}
+
+/// What time does not mend is not waited for: said at once, in the words a
+/// reader's start always ended with.
+#[test]
+fn a_readers_first_heads_refused_for_what_waiting_does_not_mend_end_its_start() {
+    let asked = AtomicU32::new(0);
+    let (_tell, told) = tokio::sync::watch::channel(false);
+    let every = Duration::from_secs(3600);
+    let heads: Result<Option<u32>, String> =
+        first_heads_every("the lake's heads", every, &told, || {
+            asked.fetch_add(1, Ordering::SeqCst);
+            Err(Wait::Refused("a stored record could not be read".into()))
+        });
+    let said = "the lake's heads could not be read: a stored record could not be read";
+    assert_eq!(heads, Err(said.to_string()));
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+}

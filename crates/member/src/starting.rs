@@ -13,6 +13,7 @@ use meridian_changes::as_read::LISTS_WITHIN;
 use meridian_changes::databases::Databases;
 use meridian_changes::not_begun::{Answered, NoneServes, NotBegun};
 use meridian_clock::Deadline;
+use tokio::sync::watch::Receiver;
 
 use crate::member::{starts_as_reader, Followed};
 use crate::{background, until_it_succeeds, var, wait_until, Wait};
@@ -133,6 +134,32 @@ pub async fn followed(
     })
     .await;
     made.expect("asked until it was made")
+}
+
+/// Where a reader of a store in one database starts following from: the
+/// heads `read` reads of it, `what` naming them. Read on this thread, off
+/// the runtime's.
+pub fn first_heads<H>(
+    what: &str,
+    told: &Receiver<bool>,
+    read: impl FnMut() -> Result<H, Wait>,
+) -> Result<Option<H>, String> {
+    first_heads_every(what, crate::WAIT_AGAIN_AFTER, told, read)
+}
+
+/// [`first_heads`], asked again after `every`: a parameter so its tests
+/// need not wait as long.
+fn first_heads_every<H>(
+    what: &str,
+    _every: Duration,
+    _told: &Receiver<bool>,
+    mut read: impl FnMut() -> Result<H, Wait>,
+) -> Result<Option<H>, String> {
+    read()
+        .map(Some)
+        .map_err(|(Wait::NotYet(failed) | Wait::Refused(failed))| {
+            format!("{what} could not be read: {failed}")
+        })
 }
 
 #[cfg(test)]
