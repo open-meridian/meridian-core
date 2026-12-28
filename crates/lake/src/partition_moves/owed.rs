@@ -282,7 +282,7 @@ impl Mover {
         if row.writer_group < self.groups.count() {
             return Ok(owed);
         }
-        let reaches = tip.is_some_and(|tip| tip.held == tip.head);
+        let reaches = tip.is_some_and(RangeTip::reaches_head);
         let whole = reaches && row.closed_sequence == tip.map(|tip| tip.head);
         let placed = || self.database_of(self.placed(partition));
         // Its own group's place is the one its writes wait at, and the switch
@@ -506,7 +506,7 @@ impl Mover {
         }
         let stands = |tip: Option<RangeTip>, _| {
             let let_go = tip.is_some_and(|tip| {
-                tip.let_go && !tip.closed && tip.held == tip.head && tip.head == closing
+                tip.let_go && !tip.closed && tip.reaches_head() && tip.head == closing
             });
             Ok(let_go
                 && row.closed_sequence == Some(closing)
@@ -824,7 +824,7 @@ impl Mover {
             read.push((store.named_here(), tip.head));
             // No row, no copy: absent, it reads the same as a close at 0.
             let left = tip.let_go || held.is_some_and(|held| held < row.token);
-            if !Arc::ptr_eq(store, here) && left && (tip.head, tip.held) == (closed, closed) {
+            if !Arc::ptr_eq(store, here) && left && (tip.head, tip.reach()) == (closed, closed) {
                 if named.is_some_and(|named| named != d) {
                     others += 1;
                     continue;

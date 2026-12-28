@@ -114,6 +114,24 @@ impl PostgresStore {
 }
 
 impl RangeTip {
+    /// The sequence its rows here reach: the last of its own, or its head
+    /// where it has none and its row says that none is kept up to there --
+    /// a split's child not written yet, or every row removed since. A range
+    /// that lost its rows has a head past what its row says is not kept, and
+    /// reaches 0.
+    pub fn reach(&self) -> u64 {
+        if self.held == 0 && self.kept_from == self.head + 1 {
+            self.head
+        } else {
+            self.held
+        }
+    }
+
+    /// Whether its rows here reach its head.
+    pub fn reaches_head(&self) -> bool {
+        self.reach() == self.head
+    }
+
     /// This row of `place`'s, held at `token`, as the one rule reads it.
     pub(crate) fn held_in(&self, place: &str, token: meridian_changes::token::Token) -> Held {
         Held {
@@ -125,7 +143,7 @@ impl RangeTip {
                 (false, false) => State::Open,
             },
             head: self.head,
-            rows: self.held,
+            rows: self.reach(),
             token,
         }
     }

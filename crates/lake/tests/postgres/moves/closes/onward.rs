@@ -101,7 +101,10 @@ fn undone_then_moved_on(made: &Lake, named: u32, undoing: &Mover) {
 /// Let go naming group 0, its open owed to group 3; the count lowered to
 /// three, and the move on from there stopped at its intent.
 fn stopped_moving_on(tag: &str) -> Lake {
-    let made = of_four(tag);
+    stopped_from(of_four(tag))
+}
+
+fn stopped_from(made: Lake) -> Lake {
     let first = made.mover("lake-0", 4);
     let ran = first.run(&made.range, 0, &Asked::default());
     assert!(matches!(ran, Ok(Ended::Moved(_))), "{ran:?}");
@@ -120,6 +123,17 @@ fn stopped_moving_on(tag: &str) -> Lake {
 #[test]
 fn a_move_on_undone_by_a_count_lowered_again_forgets_no_place() {
     let made = stopped_moving_on("lake-onward-count");
+    undone_then_moved_on(&made, 0, &made.mover("lake-0-again", 2));
+}
+
+/// The same with every row of the range removed before it moved: its row
+/// says so, and it is moved on as one whose rows are there. Before, it was
+/// held as not let go at its last move's close.
+#[test]
+fn a_range_with_every_row_removed_is_moved_on_past_a_lowered_count() {
+    let made = of_four("lake-onward-removed");
+    super::no_rows::emptied(&made.urls[0], &made.range, true);
+    let made = stopped_from(made);
     undone_then_moved_on(&made, 0, &made.mover("lake-0-again", 2));
 }
 
