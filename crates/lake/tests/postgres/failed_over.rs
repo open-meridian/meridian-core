@@ -331,3 +331,105 @@ async fn an_assessment_after_a_failover_that_lost_control_reaches_the_readers() 
         drop((lake, bus, reader, member));
     });
 }
+
+/// A source switch a failover lost is recorded again by the next default
+/// read that passes the source over. Held as recorded still, it was listed
+/// by no one, and the switch back stood with no switch before it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_source_switch_a_failover_lost_is_recorded_again() {
+    use meridian_domain::v1::{
+        DatasetEntitlement, DatasetRef, EntitlementsChangedEvent, ListPricesReply,
+        ListPricesRequest, QualityState, SourceChoice, SourcePriority, SourceSwitchReason,
+        SubjectRef,
+    };
+    let (member, second, bus, lake) = tokio::task::block_in_place(|| {
+        let member = Member::new("lake-switch-failed-over");
+        let second = unique("kraken-1:daily");
+        let priority = SourcePriority {
+            data_type: "meridian.v1.Price".into(),
+            kind: 1,
+            datasets: vec![member.dataset.clone(), second.clone()],
+            updated_at_ns: 10,
+            ..Default::default()
+        };
+        member.store.set_priority(&priority, 0).unwrap().unwrap();
+        let now = SystemClock.now_ns();
+        for (dataset, quality) in [
+            (&member.dataset, QualityState::Invalid),
+            (&second, QualityState::Valid),
+        ] {
+            let mut row = close(dataset, "latest", &member.subject, "", 1);
+            let meta = row.meta_mut();
+            (meta.valid_from_ns, meta.valid_until_ns) = (now, 0);
+            meta.quality = quality as i32;
+            member.hot.record(dataset, vec![row], now).unwrap();
+        }
+        let price = ["meridian.v1.Price"];
+        let (bus, lake) = bounded::serve(member.hot.clone(), &member.dataset, &price, None);
+        let both = [&member.dataset, &second];
+        lake.configured(&EntitlementsChangedEvent {
+            datasets: Vec::from(both.map(|dataset| DatasetRef {
+                dataset: dataset.clone(),
+                instance_id: dataset.split(':').next().unwrap().into(),
+                declaration: Some(meridian_pb::v1::DatasetDeclaration {
+                    data_types: price.map(String::from).into(),
+                    cadence: 86_400,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+            entitlements: Vec::from(both.map(|dataset| DatasetEntitlement {
+                dataset: dataset.clone(),
+                instance_id: bounded::READER.into(),
+                allowed: true,
+                ..Default::default()
+            })),
+            changed_at_ns: now,
+            ..Default::default()
+        });
+        (member, second, bus, lake)
+    });
+    let passed_over = async || {
+        let asked = ListPricesRequest {
+            subjects: vec![SubjectRef {
+                entity_id: member.subject.clone(),
+                ..Default::default()
+            }],
+            sources: Some(SourceChoice {
+                default: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (topic, kind) = (
+            meridian_lake::service::LIST_PRICES,
+            "meridian.v1.ListPricesRequest",
+        );
+        let reply: ListPricesReply = bounded::ask(&bus, topic, kind, asked).await;
+        assert_eq!(reply.prices.len(), 1, "{:?}", reply.unanswered);
+        let from = reply.prices[0].meta.as_ref().unwrap().source.clone();
+        assert_eq!(from.unwrap().dataset, second, "served by the next source");
+    };
+    let recorded = || {
+        let switches = tokio::task::block_in_place(|| member.store.source_switches().unwrap());
+        let said = |of: &meridian_domain::v1::SourceSwitched| (of.from_dataset.clone(), of.reason);
+        switches.iter().map(said).collect::<Vec<_>>()
+    };
+    let switched = vec![(
+        member.dataset.clone(),
+        SourceSwitchReason::Quarantined as i32,
+    )];
+    let kept = tokio::task::block_in_place(|| Kept::of(&member.url));
+    passed_over().await;
+    assert_eq!(recorded(), switched);
+    tokio::task::block_in_place(|| {
+        failed_over(kept, &member.store);
+        member.store.head_epoch().unwrap();
+    });
+    assert_eq!(recorded(), [], "lost");
+    passed_over().await;
+    assert_eq!(recorded(), switched, "recorded again");
+    passed_over().await;
+    assert_eq!(recorded(), switched, "once");
+    tokio::task::block_in_place(|| drop((lake, bus, member)));
+}

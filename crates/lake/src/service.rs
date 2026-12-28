@@ -1107,11 +1107,10 @@ impl Lake {
         // holds as passed over, so it records none of them again.
         let mut switches = crate::switches::Switches::default();
         if !reads_only {
-            match store.source_switches() {
-                Ok(recorded) => switches.replay(&recorded),
-                Err(failed) => {
-                    tracing::warn!(%failed, "the source switches recorded could not be read; held as none")
-                }
+            if let Err(failed) = switches.as_recorded(meridian_changes::timeline::raised(), || {
+                store.source_switches()
+            }) {
+                tracing::warn!(%failed, "the source switches recorded could not be read; read again before one is recorded")
             }
         }
         Arc::new(Lake {
@@ -1268,6 +1267,14 @@ impl Lake {
             return;
         }
         let mut held = self.switches.lock().expect("switches poisoned");
+        // One a failover lost is recorded again, and none held as recorded
+        // that is not.
+        if let Err(failed) = held.as_recorded(meridian_changes::timeline::raised(), || {
+            self.store.source_switches()
+        }) {
+            tracing::warn!(%failed, "the source switches recorded could not be read; the next default read records this one's");
+            return;
+        }
         let made = held.observe(data_type, switching, self.clock.now_ns());
         if held.over_bound() {
             tracing::warn!(
