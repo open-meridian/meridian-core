@@ -1368,9 +1368,10 @@ impl Store for MemoryStore {
     }
 
     /// Every dataset is written at its one epoch, and none is let go: one
-    /// item, whatever its ranges.
+    /// item, whatever its ranges, once it was written.
     fn standing_ranges(&self, dataset: &str) -> Result<Vec<(String, usize)>> {
-        Ok(vec![(dataset.to_string(), 0)])
+        let written = self.lock().heads.contains_key(dataset);
+        Ok(Vec::from_iter(written.then(|| (dataset.to_string(), 0))))
     }
 
     fn range_token(&self, _: &str, _: usize) -> meridian_changes::token::Token {

@@ -216,6 +216,32 @@ fn a_commit_while_the_head_is_read_is_taken() {
     assert_eq!(marked(&hot), (2, 2, true));
 }
 
+/// First written while its first load runs, its ranges read as none: loaded
+/// again, once, with its range, and then answered from memory.
+#[test]
+fn a_dataset_first_written_as_its_first_load_runs_is_loaded_again_once() {
+    let (record, hot) = holding(0);
+    hot.forget_dataset(LIVE);
+    super::hot::held_to_a_bound(&hot, Arc::new(std::sync::Mutex::new(super::hot::HELD)));
+    let (weak, early) = (Arc::downgrade(&hot), std::sync::Once::new());
+    record.on_heads_read(move || {
+        early.call_once(|| {
+            let hot = weak.upgrade().unwrap();
+            hot.record(LIVE, quote_at(NOW + 1), NOW + 1).unwrap();
+        });
+    });
+    let loaded = || {
+        noted::begin();
+        let answer = answered(&hot);
+        hot.load_wanted();
+        answer
+    };
+    assert!(!loaded().1, "never asked for before");
+    assert_eq!(loaded(), (1, false), "its range was not known");
+    assert_eq!(loaded(), (1, true), "loaded again with it");
+    assert_eq!(loaded(), (1, true));
+}
+
 /// Rows served and not kept move the head and are never in memory.
 #[test]
 fn rows_served_and_not_kept_leave_no_gap() {

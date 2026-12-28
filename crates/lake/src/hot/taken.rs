@@ -152,6 +152,14 @@ impl Taken {
         held.at.is_some()
     }
 
+    /// Whether each partition a commit wrote while `dataset`'s places were
+    /// read is one of `ranges`.
+    fn written_within(&self, dataset: &str, ranges: &Ranges) -> bool {
+        let written = self.datasets.get(dataset).map(|held| held.above.keys());
+        let is_one = |of: &String| ranges.iter().any(|(range, _)| range == of);
+        written.is_none_or(|mut written| written.all(is_one))
+    }
+
     /// Whether memory has row `at` of `done`, a commit to `dataset`: a write
     /// sent again answers rows already recorded.
     pub(super) fn holds(&self, dataset: &str, done: &Recorded, at: usize) -> bool {
@@ -264,7 +272,13 @@ impl HotStore {
             let (heads, unread) = self.inner.heads_apart(&[dataset.to_string()]);
             unread.is_empty().then_some((ranges, heads))
         });
-        self.layer().taken.begin(dataset, begun, read)
+        let mut layer = self.layer();
+        // First written, or split, since its ranges were read: what it is
+        // held to lacks one, and its next load reads them again.
+        let read = read.filter(|(ranges, _)| {
+            self.ranges.get().is_none() || layer.taken.written_within(dataset, ranges)
+        });
+        layer.taken.begin(dataset, begun, read)
     }
 
     /// One commit's batches of a dataset, in the order they were numbered:
