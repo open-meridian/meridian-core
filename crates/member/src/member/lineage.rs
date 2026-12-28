@@ -411,9 +411,7 @@ pub(super) fn hand_to_read_back(
     partition: &str,
 ) {
     unchecked.insert(partition.to_string());
-    let since = gaps
-        .get(partition)
-        .map_or_else(Instant::now, |gap| gap.since);
+    let since = super::gap_since(gaps.get(partition));
     *unchecked_since = Some(unchecked_since.map_or(since, |was| was.min(since)));
 }
 

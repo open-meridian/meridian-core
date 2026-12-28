@@ -160,3 +160,43 @@ fn a_range_whose_source_lost_its_rows_is_not_copied_again() {
     assert_eq!(state, None, "made again from a source with no rows");
     assert!(held.contains("lake database 0"), "{held}");
 }
+
+/// Database 0's every row removed since the switch to database 1, whose own
+/// retention has not run yet, `lost` done there; after the sweep.
+fn emptied_since_its_switch(
+    tag: &str,
+    lost: impl Fn(&str, &str, i64) + Send + Sync + 'static,
+) -> (Across, String, i64) {
+    let (a, record, partition, closed) = moved_across_then(tag, lost);
+    no_stream(&a);
+    emptied(&a.urls[0], &partition, true);
+    sweep(&a, &record);
+    (a, partition, closed)
+}
+
+/// The target whole, its open owed: opened from its own rows. Before, the
+/// two were compared and differed at every sweep, and it was never opened.
+#[test]
+fn a_whole_copy_is_opened_though_its_source_has_removed_every_row() {
+    let (a, partition, closed) = emptied_since_its_switch("lake-aged-source", |_, _, _| ());
+    let held = a.zeros[1].item_served(&partition);
+    assert_eq!(range_row(&a.urls[1], &partition).3, "open", "{held:?}");
+    let tip = a.zeros[1].range_tip(&partition).unwrap().expect("a row");
+    assert_eq!((tip.head, tip.held), (closed as u64, closed as u64));
+    assert!(!latest_held(&a.urls[1], &partition).is_empty());
+}
+
+/// The target short of the close with rows of its own: no copy brings what
+/// the source removed, so it is held by name. Before, it was copied again
+/// and compared at every sweep, and refused as not alike.
+#[test]
+fn a_short_copy_is_not_made_again_from_a_source_that_removed_every_row() {
+    let (a, partition, closed) = emptied_since_its_switch("lake-aged-short", |url, of, whole| {
+        back_at(url, of, whole - 1, "let-go")
+    });
+    assert_eq!(range_row(&a.urls[1], &partition).3, "let-go");
+    assert_eq!(head_of(&a.urls[1], &partition), closed - 1);
+    let words = a.zeros[1].item_served(&partition).expect_err("held");
+    let said = "its last move came from lake database 0, which no longer holds it whole there";
+    assert!(words.contains(said), "{words}");
+}

@@ -89,9 +89,12 @@ impl PostgresStore {
     /// Whether this database holds the latest version of every key it holds
     /// a row of `partition`'s own of, none older than that row: each commit
     /// keeps both, and a removal takes both. So where it has no row of it.
+    /// Every row is looked at where each has its own, however many.
     pub(crate) fn latest_whole(&self, partition: &str) -> Result<bool> {
-        self.conn()?
-            .query_one(
+        let mut conn = self.conn()?;
+        transaction::read(&mut conn, unavailable, |tx| {
+            meridian_changes::serving::unbounded(tx).map_err(unavailable)?;
+            tx.query_one(
                 "SELECT NOT EXISTS (
                         SELECT 1 FROM lake_row r
                          WHERE r.dataset = $1 AND r.partition = $2
@@ -103,6 +106,7 @@ impl PostgresStore {
             )
             .map(|row| row.get(0))
             .map_err(unavailable)
+        })
     }
 
     /// `partition`'s latest versions here let go where the version in force

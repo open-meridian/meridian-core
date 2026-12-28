@@ -132,6 +132,16 @@ impl RangeTip {
         self.reach() == self.head
     }
 
+    /// Whether what is held here is the whole of the range at `at`, for the
+    /// copy of it whose row is `copy`, none where it has none, to be made or
+    /// opened from. Not where it has no row left and the copy has: each
+    /// database's retention removes them at its own time, and the two would
+    /// be compared and differ until the copy's were removed too.
+    pub(crate) fn whole_for(&self, at: u64, copy: Option<&RangeTip>) -> bool {
+        (self.head, self.reach()) == (at, at)
+            && (self.held > 0 || copy.is_none_or(|copy| copy.held == 0))
+    }
+
     /// This row of `place`'s, held at `token`, as the one rule reads it.
     pub(crate) fn held_in(&self, place: &str, token: meridian_changes::token::Token) -> Held {
         Held {

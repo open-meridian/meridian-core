@@ -203,6 +203,25 @@ fn a_range_is_not_moved_back_over_the_one_whole_copy_of_it() {
     held_without_its_latest(&a, &record, &partition, closed);
 }
 
+/// The same before database 0 let its latest versions go: the move back is
+/// refused, the range copied again first from the one whole copy, and it is
+/// served.
+#[test]
+fn a_range_whose_move_back_was_refused_is_copied_again_and_served() {
+    let (a, record, partition, closed) = moved_across_then("lake-lower-served", |_, _, _| ());
+    no_stream(&a);
+    before_the_let_go(&partition, || {
+        sweep(&a, &record);
+        assert_eq!(range_row(&a.urls[1], &partition).3, "open");
+        back_at_an_earlier_stay(&a.urls[1], &partition, closed - 1);
+        let ran = moved_back(&a, &record, &partition);
+        assert_eq!(head_of(&a.urls[0], &partition), closed, "lowered: {ran:?}");
+        assert!(ran.is_err(), "moved short of its close: {ran:?}");
+    });
+    still_closed_at(&record, &partition, 1, closed);
+    served_again(&a, &record, &partition, closed);
+}
+
 /// The end lost after the move's intent, so only the look under the hold
 /// can find it: aborted in the record, nothing let go.
 #[test]

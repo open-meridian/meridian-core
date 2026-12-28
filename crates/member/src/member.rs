@@ -2790,6 +2790,11 @@ struct Gap {
     warned: Option<bool>,
 }
 
+/// Since when `gap` was behind, now where there is none.
+fn gap_since(gap: Option<&Gap>) -> Instant {
+    gap.map_or_else(Instant::now, |gap| gap.since)
+}
+
 impl Gap {
     /// A read of `partition`'s gap that failed, said the first time its
     /// kind is met, and at debug after: a gap that will not close -- a chain

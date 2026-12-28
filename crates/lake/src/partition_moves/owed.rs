@@ -326,7 +326,10 @@ impl Mover {
                 let words = past_the_count(partition, row, why);
                 Owed::Hold(words, self.beside(here, Vec::new()), Found::Waits)
             }
-            Owed::Switch(source, left) if whole => {
+            // Not from a copy that names another group and is owed again from
+            // another database: it is not whole here.
+            // INTERIM(v32): a price range moved on past a lowered count from a copy that names its own group, reaches the close and has lost its latest versions (an undone move not named back, the same move again with nothing written, then a failover) is opened without them; mended before the release: asked here whether it let them go
+            Owed::Switch(source, left) if whole && (own || Arc::ptr_eq(source, here)) => {
                 Owed::On(Some(left).filter(|_| Arc::ptr_eq(source, here)))
             }
             Owed::Switch(..) | Owed::From(..) => {
@@ -670,17 +673,19 @@ impl Mover {
                 Found::Mismatch,
             ));
         }
-        let source = match tip.writer_group {
+        // Neither of these: an abort found after its source let go, or a
+        // stale mover's let-go under a row already undone.
+        let owed = match tip.writer_group {
             Some(named) if named == group => {
-                return Ok(self.let_go_here(partition, row, here, tip, &rows, source))
+                self.let_go_here(partition, row, here, tip, &rows, source)
             }
-            Some(named) => named_here(named),
-            None => None,
+            Some(named) => named_here(named).unwrap_or(Owed::Reopen),
+            None => Owed::Reopen,
         };
-        // None: an abort found after its source let go, or a stale mover's
-        // let-go under a row already undone: opened again from its own rows
-        // (4.2, Abort).
-        Ok(source.unwrap_or(Owed::Reopen))
+        Ok(match owed {
+            Owed::Reopen => self.reopened_whole(partition, row, (here, tip), &rows, by, from),
+            owed => owed,
+        })
     }
 
     /// What `partition` is owed where it is let go in `here`, the database
@@ -818,13 +823,14 @@ impl Mover {
             return hold(words, Found::Waits);
         }
         let mut why = back_open::none_past(closed, &self.as_held(&rows)).err();
+        let copy = rows[self.number_of(here)].tip().cloned();
         for (d, (store, row_there)) in self.stores.iter().zip(rows).enumerate() {
             let held = row_there.token();
             let tip = row_there.tip().cloned().unwrap_or_default();
             read.push((store.named_here(), tip.head));
             // No row, no copy: absent, it reads the same as a close at 0.
             let left = tip.let_go || held.is_some_and(|held| held < row.token);
-            if !Arc::ptr_eq(store, here) && left && (tip.head, tip.reach()) == (closed, closed) {
+            if !Arc::ptr_eq(store, here) && left && tip.whole_for(closed, copy.as_ref()) {
                 if named.is_some_and(|named| named != d) {
                     others += 1;
                     continue;
@@ -979,7 +985,8 @@ impl Mover {
         let why = format!(
             "{} holds {left}, and {}, which holds its rows through {reach}, let their latest \
              versions go once it had opened elsewhere: not copied from there, nor opened, until \
-             the latest versions are restored",
+             the latest versions are restored there, or {0} holds the rows and their latest \
+             versions both",
             here.named_here(),
             source.named_here(),
         );
