@@ -4314,6 +4314,11 @@ def members_stopped(listed, members):
     return [member for member, said in members_said(listed, members).items() if said.get("state") != "running"]
 
 
+def a_leader_runs(told):
+    return any(said.get("state") == "running" and said.get("role") in ("primary", "master", "standby_leader")
+               for said in told.values())
+
+
 def members_down(listed, members):
     """Of the database's `members`, those down in one reading of its pods,
     so every member as of the same moment: those not running
@@ -4325,8 +4330,7 @@ def members_down(listed, members):
     and counts as the one."""
     told = members_said(listed, members)
     down = members_stopped(listed, members)
-    leads = any(said.get("state") == "running" and said.get("role") in ("primary", "master", "standby_leader")
-                for said in told.values())
+    leads = a_leader_runs(told)
     apart = [member for member, said in told.items() if said.get("state") == "running"
              and said.get("role") == "replica" and said.get("replication_state") != "streaming"]
     return sorted(down + apart, key=members.index) if leads and len(down + apart) > 1 else down
@@ -4334,7 +4338,10 @@ def members_down(listed, members):
 
 class MembersDown:
     """The database's members read every second while a change is applied
-    (members_down): the most not running at once, and when. `first` is the
+    (members_down): the most down at once, and when. A standby running but
+    not streaming counts from the first standby's restart after the leader
+    was `asked` to restart by hand: in the roll before it, and as the leader
+    comes back, every standby reconnects, which is no fault. `first` is the
     reading before the change; a reading that failed -- kubectl's own
     failure too, which says nothing -- is counted (`unread`), not taken as
     anybody down, and with more readings failed than made nothing was
@@ -4344,6 +4351,7 @@ class MembersDown:
         import threading
         self.members, self.first, self.most, self.at = members, None, [], ""
         self.stopped = []   # of `most`, those not running: the rest ran and did not stream
+        self.asked = self.following = False
         self.looks = self.unread = 0
         self.done = threading.Event()
         self.thread = threading.Thread(target=self.follow, daemon=True)
@@ -4356,14 +4364,17 @@ class MembersDown:
             if said.returncode != 0:
                 raise RuntimeError("kubectl failed")
             listed = json.loads(said.stdout)["items"]
-            down = members_down(listed, self.members)
+            stopped = members_stopped(listed, self.members)
+            if self.asked and stopped and a_leader_runs(members_said(listed, self.members)):
+                self.following = True
+            down = members_down(listed, self.members) if self.following else stopped
         except (Exception, SystemExit):
             self.unread += 1
             return None
         self.looks += 1
         if len(down) > len(self.most):
             self.most, self.at = down, time.strftime("%H:%M:%SZ", time.gmtime())
-            self.stopped = members_stopped(listed, self.members)
+            self.stopped = stopped
         return down
 
     def read_enough(self):
@@ -4429,6 +4440,7 @@ def start_setting_lowered(s):
             start_only_said(when)
             return
         leader, command = leaders[0], said[leaders[0]][-1]
+        down.asked = True
         asked = kubectl(*command.split(), check=False, quiet=True)
         s.check(asked.returncode == 0, f"{when}: the message's own command restarts the leader in place (kubectl "
                 f"{command})" + ("" if asked.returncode == 0 else f": {asked.stderr.decode(errors='replace')[-300:]}"))
@@ -4462,7 +4474,7 @@ def start_setting_lowered(s):
     s.check(followed, f"{when}: each standby restarted once of itself after the leader, the leader not of itself, "
             f"and nobody handed over (restarts and handovers: {acts})")
     s.check(down.read_enough() and len(down.most) < 2,
-            f"{when}: never two members down at once, a standby not streaming beside one down counted (read "
+            f"{when}: never two members down at once, a standby not streaming counted once the standbys follow (read "
             f"{down.looks} times, {down.unread} not read; the most at once: {', '.join(down.most) or 'none'}"
             + (f", of them not running: {', '.join(down.stopped) or 'none, they ran and did not stream'}"
                if down.most else "") +

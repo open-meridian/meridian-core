@@ -1089,7 +1089,8 @@ class AStartOnlySettingIsLoweredUnderStandbys(unittest.TestCase):
         a, b, c = self.MEMBERS
         up = [self.pod(m) for m in self.MEMBERS]
         checks, _ = self.lowered(readings=[up, [self.pod(a), self.pod(b, "restarting"), self.pod(c, going=True)]])
-        self.assertEqual(self.failed(checks), ["never two members down at once, a standby not streaming beside one down counted"])
+        self.assertEqual(self.failed(checks), ["never two members down at once, a standby not streaming "
+                                               "counted once the standbys follow"])
 
     def test_a_standby_that_restarted_before_the_leader_was_restarted_by_hand_fails_it(self):
         checks, _ = self.lowered(early=self.RESTARTED)
@@ -1126,6 +1127,46 @@ class AStartOnlySettingIsLoweredUnderStandbys(unittest.TestCase):
         # The leader's own restart: no standby streams then, and it is the one down.
         self.assertEqual(run.members_down([pod(a, "primary", "restarting", None), pod(b, streams=None), pod(c, streams=None)],
                                           self.MEMBERS), [a])
+
+    def test_a_standby_not_streaming_counts_only_once_the_standbys_follow_the_leader(self):
+        """In the roll and as the leader is restarted by hand every standby
+        reconnects, which is no fault; from the first standby's own restart
+        on, two apart at once is one."""
+        import subprocess
+        a, b, c = self.MEMBERS
+
+        def pod(name, role="replica", state="running", streams="streaming"):
+            said = {"state": state, "role": role, **({"replication_state": streams} if streams else {})}
+            return {"metadata": {"name": name, "annotations": {"status": json.dumps(said)}}}
+        leader, both = pod(a, "primary", streams=None), [pod(b, streams=None), pod(c, streams=None)]
+        readings = [
+            ([leader, pod(c, streams=None)], [b]),                                 # the roll: b's pod replaced
+            ([leader, *both], []),                                                 # ... and a new leader joined
+            ([pod(a, "primary", "restarting", None), *both], [a]),                 # restarted by hand
+            ([leader, *both], []),                                                 # both reconnect
+            ([leader, pod(b, state="restarting"), pod(c)], [b]),                   # the first standby follows
+            ([leader, *both], [b, c]),                                             # from here on, a fault
+        ]
+        said = iter(listed for listed, _ in readings)
+        down = run.MembersDown(self.MEMBERS)
+        with mock.patch.object(run, "kubectl", lambda *args, **how: subprocess.CompletedProcess(
+                args, 0, json.dumps({"items": next(said)}).encode(), b"")):
+            looked = []
+            for at in range(len(readings)):
+                down.asked = at >= 2
+                looked.append(down.look())
+        self.assertEqual(looked, [expected for _, expected in readings])
+
+    def test_the_step_says_when_the_leader_is_asked_to_restart(self):
+        made = []
+
+        class Kept(run.MembersDown):
+            def __init__(self, members):
+                super().__init__(members)
+                made.append(self)
+        with mock.patch.object(run, "MembersDown", Kept):
+            checks, _ = self.lowered()
+        self.assertEqual((self.failed(checks), [down.asked for down in made]), ([], [True]))
 
     def test_a_failed_kubectl_is_a_reading_not_read_never_every_member_down(self):
         # The review's finding 3: check=False and nothing said read as no
