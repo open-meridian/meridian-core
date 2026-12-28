@@ -43,7 +43,6 @@ fn moving(
         message_id: message_id.into(),
         received_at_ns: now,
         committed_at_ns: now,
-        deadline_ns: now + waits.as_nanos() as i64,
         ..Default::default()
     };
     let request = meridian_domain::v1::MoveAccountRequest {
