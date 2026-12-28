@@ -81,6 +81,7 @@ pub use meridian_clock::Clock;
 
 mod as_routed;
 mod configuration;
+mod control;
 mod filings;
 mod paged;
 mod replacements;
@@ -552,10 +553,7 @@ pub struct Lake {
     /// Each series key's record the instrument store holds, once it holds
     /// one (W3.1): a record's ID is never another's.
     series_records: Mutex<BTreeMap<String, String>>,
-    /// The `control` partition's sequence its tail has published to (step
-    /// 3b): what an assessment, an amendment, a priority or an alias
-    /// committed after it is published from.
-    control_published: Mutex<u64>,
+    control_published: control::Published,
     /// Each gap asked again of its data plugin (W10.14), by its ID: the gap
     /// as recorded, the wants still open for it, and when it was asked.
     refetching: Mutex<BTreeMap<String, Refetching>>,
@@ -1137,11 +1135,7 @@ impl Lake {
             built: std::sync::atomic::AtomicU64::new(0),
             generation: std::sync::atomic::AtomicU64::new(0),
             series_records: Mutex::new(BTreeMap::new()),
-            control_published: Mutex::new(
-                store
-                    .read_changes(meridian_changes::CONTROL, i64::MAX as u64, 1)
-                    .map_or(0, |at| at.head),
-            ),
+            control_published: control::Published::at_the_head(store.as_ref()),
             refetching: Mutex::new(BTreeMap::new()),
             switches: Mutex::new(switches),
             lanes: Default::default(),
@@ -1381,36 +1375,6 @@ impl Lake {
             switches: switches.into_iter().skip(skip).take(page).collect(),
             next_cursor,
         })
-    }
-
-    // INTERIM(v32): after a failover of the database that loses its last commits, an assessment, a flag or a calendar's amendment recorded since is not published to the readers until as many more control changes are made as were lost; mended before the release: what was published is set back to the head
-    /// Publish what the `control` partition committed since it was last
-    /// published, after commit (step 3b; ruling 1062's carried item): read
-    /// back from the log, so a follower's quality states, flags, priorities
-    /// and aliases match the writer's whichever act wrote them.
-    fn publish_control(&self) {
-        let mut published = self.control_published.lock().expect("control poisoned");
-        loop {
-            let page = match self.store.read_changes(
-                meridian_changes::CONTROL,
-                *published,
-                meridian_changes::PAGE_MOST,
-            ) {
-                Ok(page) => page,
-                Err(failed) => {
-                    tracing::warn!(%failed, "the control partition's changes were not published");
-                    return;
-                }
-            };
-            let Some(last) = page.changes.last().map(|change| change.sequence) else {
-                return;
-            };
-            meridian_changes::publish(&self.bus, "lake", *published, &page.changes);
-            *published = last;
-            if last >= page.head {
-                return;
-            }
-        }
     }
 
     /// How many reads' answers are held for their next pages.

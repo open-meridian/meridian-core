@@ -49,8 +49,8 @@ impl Member {
         self.hot.record(&self.dataset, vec![row], day * 10).unwrap();
     }
 
-    fn latest(&self, store: &dyn Store) -> Vec<(String, u64)> {
-        let rows = store.read(&Query {
+    fn query(&self) -> Query {
+        Query {
             datasets: vec![self.dataset.clone()],
             subjects: vec![self.subject.clone()],
             data_type: DataType::Price,
@@ -60,8 +60,11 @@ impl Member {
             as_of_ns: 0,
             published_as_of_ns: 0,
             latest_only: true,
-        });
-        let rows = rows.unwrap();
+        }
+    }
+
+    fn latest(&self, store: &dyn Store) -> Vec<(String, u64)> {
+        let rows = store.read(&self.query()).unwrap();
         rows.iter()
             .map(|row| (row.meta().row_key.clone(), row.meta().sequence))
             .collect()
@@ -160,4 +163,113 @@ fn rows_taken_from_memory_before_a_raise_are_not_answered_after_it() {
     ))));
     let read = member.latest(&*member.hot);
     assert_eq!(read, [("kept".into(), 1)], "the record's");
+}
+
+/// The readers are told of what `control` commits after a failover that
+/// lost its end, though it comes under numbers told before: a reader's hot
+/// layer drops what an assessment changed. Before, nothing was told of it
+/// until as many more changes were made as were lost, and the reader went
+/// on answering the row with the state it had.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_assessment_after_a_failover_that_lost_control_reaches_the_readers() {
+    use meridian_changes::{ReadChangesReply, ReadChangesRequest, CONTROL};
+    use meridian_domain::v1::{
+        QualityAssessment, QualityReason, QualityState, RecordQualityAssessmentsReply,
+        RecordQualityAssessmentsRequest,
+    };
+    const LOST: usize = 5;
+    let (member, bus, lake) = tokio::task::block_in_place(|| {
+        let member = Member::new("lake-control-failed-over");
+        for n in 0..LOST {
+            member.record(&format!("lost-{n}"), 2);
+        }
+        member.record("watched", 3);
+        let price = ["meridian.v1.Price"];
+        let (bus, lake) = bounded::serve(member.store.clone(), &member.dataset, &price, None);
+        (member, bus, lake)
+    });
+    let mut tail = bus.subscribe_every("platform.lake.internal.changes.*");
+    // A follower asking is the interest that has the tail published.
+    let _: ReadChangesReply = bounded::ask(
+        &bus,
+        "platform.lake.internal.read-changes",
+        "meridian.v1.ReadChangesRequest",
+        ReadChangesRequest {
+            partition: CONTROL.into(),
+            after_sequence: 0,
+            page_size: 0,
+        },
+    )
+    .await;
+    let assessed = |key: String| {
+        let assessment = QualityAssessment {
+            dataset: member.dataset.clone(),
+            row_key: key,
+            version: 1,
+            state: QualityState::Invalid as i32,
+            reasons: vec![QualityReason::PriceOutlier as i32],
+            assessed_by_instance_id: bounded::READER.into(),
+            ..Default::default()
+        };
+        let bus = &bus;
+        async move {
+            let reply: RecordQualityAssessmentsReply = bounded::ask(
+                bus,
+                meridian_lake::service::RECORD_QUALITY_ASSESSMENTS,
+                "meridian.v1.RecordQualityAssessmentsRequest",
+                RecordQualityAssessmentsRequest {
+                    assessments: vec![assessment],
+                },
+            )
+            .await;
+            assert_eq!(reply.recorded, 1);
+        }
+    };
+    let mut told = async || {
+        let wait = std::time::Duration::from_secs(2);
+        let heard = tokio::time::timeout(wait, tail.recv()).await.ok()??;
+        let (kind, payload) = (&heard.envelope.payload_type, &heard.envelope.payload);
+        Some(meridian_changes::read_tail(kind, payload).unwrap())
+    };
+    let kept = tokio::task::block_in_place(|| Kept::of(&member.url));
+    let mut published = 0;
+    for n in 0..LOST {
+        assessed(format!("lost-{n}")).await;
+        published = told().await.expect("told as committed").head;
+    }
+
+    // Failed over, the epoch raised, and a reader reconciled with it.
+    let (reader, at) = tokio::task::block_in_place(|| {
+        failed_over(kept, &member.store);
+        member.store.head_epoch().unwrap();
+        let reader = Arc::new(PostgresStore::connect(&member.url, 2).unwrap());
+        let reader = HotStore::new(reader as Arc<dyn Store>, Bounds::DEFAULT);
+        member.latest(&*reader);
+        reader.load_wanted();
+        assert!(reader.held().0 .0 > 0, "held");
+        let control = member.store.read_changes(CONTROL, i64::MAX as u64, 1);
+        (reader, control.unwrap().head)
+    });
+    assert!(at < published, "{at} of {published}: control lost its end");
+    assessed("watched".into()).await;
+    let page = told().await.expect("told of the assessment");
+    let last = page.changes.last().unwrap();
+    assert_eq!((&*last.partition, page.head), (CONTROL, at + 1));
+    tokio::task::block_in_place(|| {
+        // What a reader does with it: a page after a gap is read first.
+        let missed = member
+            .store
+            .read_changes(CONTROL, at, meridian_changes::PAGE_MOST);
+        reader.follow(CONTROL, &missed.unwrap().changes);
+        let states = |store: &dyn Store| -> Vec<(String, i32)> {
+            let rows = store.read(&member.query()).unwrap();
+            rows.iter()
+                .map(|row| (row.meta().row_key.clone(), row.meta().quality))
+                .collect()
+        };
+        let read = states(&*reader);
+        assert!(read.contains(&("watched".into(), QualityState::Invalid as i32)));
+        assert_eq!(read, states(&*member.store));
+        drop((lake, bus, reader, member));
+    });
 }
