@@ -72,7 +72,7 @@ asked() {
 # This server's own control file, as pg_controldata says it: what Patroni
 # starts a standby from (below).
 control() {
-  timeout "$pass" pg_controldata "$PGDATA" 2>/dev/null
+  LC_ALL=C timeout "$pass" pg_controldata "$PGDATA" 2>/dev/null
 }
 # A record-read replica (contract v30, stage C): its tags -- nosync,
 # nofailover -- laid over the static half, for this member alone.
@@ -121,9 +121,12 @@ trap 'kill -TERM "$pid" 2>/dev/null; wait "$pid"; exit $?' TERM INT
         # gives every setting's old and new value):
         #   1. Raised only: as above.
         #   2. Lowered only -- the leader runs above the held value of some
-        #      setting and below none: no handover lowers it. It is not
-        #      restarted of itself: it waits, saying once that it must be
-        #      restarted in place by hand.
+        #      setting and below none: no handover lowers it. Beside a
+        #      standby it could hand over to it is not restarted of itself
+        #      (the row below): it waits, saying once how to see that the
+        #      roll is done and how to restart it in place by hand. With no
+        #      such standby -- alone, or beside read replicas only -- it
+        #      restarts in place, as for a raise.
         #   3. A standby that differs only by running above restarts for it
         #      only where its own control file, read in that pass
         #      (pg_controldata: `max_connections setting`,
@@ -146,8 +149,11 @@ trap 'kill -TERM "$pid" 2>/dev/null; wait "$pid"; exit $?' TERM INT
         #      lowering by 2 and 3. Never the leader first while a standby
         #      is still pending anything raised.
         # A member tagged both nosync and nofailover -- a record-read replica
-        # -- is in no quorum and holds back no leader, down or not: not a
-        # raise's handover. Every other member does (consensus 1227x, 1).
+        # -- is in no quorum: not running, it holds back no leader's
+        # handover for a raise, and pending its own restart it is waited for
+        # only where it is listed running or streaming. Patroni's list is
+        # each pod's last word, so one dead under a stale "streaming" still
+        # holds a raise, as before (consensus 1227x, 1, after its review).
         #
         # Whether a restart is pending here is asked of Postgres itself as
         # well as of Patroni (PR CI 43669650813, ha: the member the roll
@@ -256,14 +262,19 @@ if mine.get("role") in leading:
     quorum = [m for m in others if not aside(m)]
     # A standby pending only for a lowering waits for this leader, not the
     # leader for it; one pending anything else, or not saying what, first.
-    pending = [m for m in standbys if m.get("pending_restart") and ways(m) != {"lowered"}]
+    pending = [m for m in standbys if m.get("pending_restart") and ways(m) != {"lowered"}
+               and (healthy(m) or not aside(m))]
     if pending:
         print("wait: the leader, after each standby still pending its own: " + named(pending))
-    elif lowered:
-        print("wait: the leader runs above what the cluster holds, and no handover lowers it: restart it in place "
-              "by hand (patronictl restart), and its standbys follow of themselves")
     elif not any(not (m.get("tags") or {}).get("nofailover") for m in standbys):
         print(restart)
+    elif lowered:
+        # The scope is the name of the StatefulSet, as the chart gives both.
+        scope = me.rsplit("-", 1)[0]
+        print("wait: the leader runs above what the cluster holds and no handover lowers it; it is not restarted of "
+              "itself: once the roll is done (kubectl rollout status statefulset/%s), restart it in place by hand "
+              "(kubectl exec %s -c postgres -- patronictl -c /etc/patroni/patroni.yml restart %s %s --force); its "
+              "standbys then follow, one at a time" % (scope, me, scope, me))
     elif all(healthy(m) for m in quorum):
         print(switchover)
     else:
@@ -273,6 +284,8 @@ if mine.get("role") in leading:
               + named([m for m in quorum if not healthy(m)]))
 elif lowered and not mine.get("pending_restart"):
     print("reload")
+elif lowered and not all("file_" + name in runs for name in above):
+    print("wait: a standby running above what the cluster holds, its own control file not read (pg_controldata)")
 elif lowered and not all(file_holds(name) for name in above):
     print("wait: a standby running above what the cluster holds, until its own control file holds no more than "
           "the held value of: " + ", ".join(name for name in above if not file_holds(name)))
@@ -294,12 +307,15 @@ elif any(ways(m) != {"lowered"} for m in earlier):
 else:
     print(restart)
 '
+        # INTERIM(v32): lowering the database's max_connections (a lower lake.maxWriterGroups or bor.maxWriterGroups, fewer dashboard copies, a lower database.brought.maxConnections) or its max_locks_per_transaction where it runs standbys (ha) is not applied by the upgrade: the leader keeps the higher value and says once that it is to be restarted by hand; its standbys wait and none restarts; an upgrade that lowers the connections has its migration wait 300 s and fail saying the database allows more than the release gives it; one that lowers only the locks migrates; writes go on; instead, once the roll is done, restart the leader in place, the standbys follow one at a time, and upgrade again; until the leader's restart is ordered by a step that knows the roll is over
         # Where only Postgres says so, once for as long as this member
         # runs: such a restart or handover is never asked again and again.
         # Where Patroni says so itself nothing bounds a raise's; a standby's
         # restart for a lowered setting that Patroni answered and that left
         # the server above, its control file at or below, is said once and
-        # not asked again while this member runs. One Patroni did not answer
+        # not asked again while this member runs -- until a pass reads its
+        # control file above the held value again (a leader of the higher
+        # value came between), which lifts that. One Patroni did not answer
         # in time is not counted: it is asked again at the next pass. And a
         # member seen back on what the cluster holds restarts for the next
         # lowering as for the first.
@@ -346,6 +362,9 @@ else:
               fi
               continue
             fi
+            ;;
+          "wait: a standby running above what the cluster holds, until its own control file holds no more"*)
+            lowered=""
             ;;
           none)
             if [ -n "$runs" ]; then lowered=""; fi

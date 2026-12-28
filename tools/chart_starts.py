@@ -499,8 +499,11 @@ def self_test() -> int:
 
     def each(members: list, runs: dict, held: str) -> list[str]:
         return [decided(members, "0", runs[m["name"]], me=m["name"], held=held) for m in members]
-    by_hand = ("wait: the leader runs above what the cluster holds, and no handover lowers it: restart it in place by "
-               "hand (patronictl restart), and its standbys follow of themselves")
+    by_hand = ("wait: the leader runs above what the cluster holds and no handover lowers it; it is not restarted of "
+               "itself: once the roll is done (kubectl rollout status statefulset/d), restart it in place by hand "
+               "(kubectl exec d-0 -c postgres -- patronictl -c /etc/patroni/patroni.yml restart d d-0 --force); its "
+               "standbys then follow, one at a time")
+    not_read = "wait: a standby running above what the cluster holds, its own control file not read (pg_controldata)"
     file_waits = ("wait: a standby running above what the cluster holds, until its own control file holds no more "
                   "than the held value of: ")
     leader_waits = "wait: a standby running above what the cluster holds, until the leader is listed running"
@@ -518,15 +521,17 @@ def self_test() -> int:
         # Rule 2, lowered only: never a handover.
         lows = [d0] + [dict(m, **down) for m in standbys]
         said = decided([dict(d0, **down)] + lows[1:], "0", old, held=chart)
-        expect(f"{shape}, lowered: the leader is handed over to nobody: {said}", said == by_hand)
+        expect(f"{shape}, lowered: the leader is handed over to nobody; beside standbys it waits to be restarted by "
+               f"hand, its message naming both commands, and beside a read replica alone it restarts in place: {said}",
+               said == (by_hand if shape == "ha" else "restart"))
         # Rule 3: a standby restarts only once its own control file holds no
         # more than the held value of every setting it runs above.
         for file, still in ((at_old, "max_connections, max_locks_per_transaction"),
                             ("file_max_connections=107 file_max_locks_per_transaction=512 ", "max_locks_per_transaction"),
-                            ("", "max_connections, max_locks_per_transaction")):
+                            ("", None), ("file_max_connections=107 ", None)):
             said = decided(lows, "0", old + file, me="d-1", held=chart)
-            expect(f"{shape}, lowered: a standby whose control file is {file or 'not read'} waits for it: {said}",
-                   said == file_waits + still)
+            expect(f"{shape}, lowered: a standby whose control file is {file or 'not read'} waits for it, one not "
+                   f"read said as itself: {said}", said == (file_waits + still if still else not_read))
         said = each(lows, dict(dict.fromkeys(("d-1", "d-2"), old + at_low), **{"d-0": low}), chart)
         expect(f"{shape}, lowered: their control files at the held values, the standbys restart by their order: "
                f"{said}", said == ["none", "restart-lowered"] + [after_named] * (len(standbys) - 1))
@@ -591,6 +596,28 @@ def self_test() -> int:
     said = decided([dict(d0, **up), d1, dict(d2, state=""), dead], "0", low, held=high)
     expect(f"raised: a dead standby of the quorum still does: {said}",
            said == "wait: the leader, to hand over once every other member runs: d-2 ()")
+    # A leader with no standby it could hand over to restarts in place,
+    # raised or lowered, as before any of this (1227x.1 after the review,
+    # 2a): alone -- ha moved to tolerant leaves member 0 so, above on both
+    # -- or beside read replicas only.
+    said = [decided([dict(d0, **down)], "0", old), decided([d0], "2", old),
+            decided([dict(d0, **down), dict(replica, **down)], "0", old), decided([dict(d0, **up)], "0", low, held=high)]
+    expect(f"a leader with no standby to hand over to restarts in place, lowered or raised: {said}",
+           said == ["restart", "restart-whatever", "restart", "restart"])
+    # Which profiles the register's row names: where the database runs
+    # standbys (ha), a read replica beside them or not. Not tolerant, alone
+    # or with a read replica.
+    third_replica = dict(replica, name="d-3")
+    said = [decided([dict(d0, **down), d1, d2] + more, "0", old) for more in ([], [third_replica])]
+    expect(f"lowered under ha, with a read replica or without: the leader waits to be restarted by hand: {said}",
+           said == [by_hand] * 2)
+    # A read replica pending a raise is waited for only where it is listed
+    # running or streaming (2c): one that died pending keeps its last words.
+    said = [decided([dict(d0, **up), d1, d2, dict(third_replica, state=state, **up)], "0", low, held=high)
+            for state in ("", "stopped", "streaming")]
+    expect(f"raised: a read replica that died pending holds back no leader, a live one is waited for: {said}",
+           said[:2] == ["switchover"] * 2 and said[2] == "wait: the leader, after each standby still pending its own: "
+           "d-3 (streaming)")
     # The loop. The leader is never shown pending here (the review's finding
     # 2): the standby restarts at the pass its control file holds the lower
     # values, not before. Still above after a restart Patroni answered, its
@@ -610,13 +637,18 @@ def self_test() -> int:
     expect(f"one that came back on what the cluster holds is restarted for the next lowering as for the first: "
            f"{said}", [line for line in said if line.startswith("asked")]
            == ['asked restart {"restart_pending": true}'] * 2)
+    said = looped(text, "d-1", [at((107, 256)), at((303, 512)), at((107, 256)), at((107, 256))])
+    expect(f"a standby back above with its control file, a leader of the higher value having come between, is "
+           f"restarted again once the file allows (2b), and once only: {said}",
+           [line for line in said if line.startswith("asked")] == ['asked restart {"restart_pending": true}'] * 2
+           and sum("not asked again while this member runs" in line for line in said) == 1)
     said = looped(text, "d-1", [at((107, 256))] * 3, {"restart": 28})
     expect(f"a restart for a lowering that Patroni did not answer in time is not counted and is asked again at the "
            f"next pass: {said}", [line for line in said if line.startswith("asked")]
            == ['asked restart {"restart_pending": true}'] * 3 and any("asked again at the next pass" in line
                                                                       for line in said))
     expect("the loop reads this server's own control file at each pass, within the pass's time limit",
-           'timeout "$pass" pg_controldata "$PGDATA"' in text and '"${runs}${file}"' in text)
+           'LC_ALL=C timeout "$pass" pg_controldata "$PGDATA"' in text and '"${runs}${file}"' in text)
     # The loop itself, over what it is told at each pass.
     alone = {"members": [leader], "here": "2", "runs": low, "held": chart}
     said = looped(text, "d-0", [alone] * 4)
