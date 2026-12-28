@@ -973,3 +973,105 @@ class AMembersStartIsKeptWithoutItsCredentials(unittest.TestCase):
         lines, withheld = run.start_lines("\n".join(f"database.sh: {n} " + "x" * 400 for n in range(500)))
         self.assertEqual((len(lines), withheld, max(map(len, lines))), (run.START_LINES, 0, 300))
         self.assertTrue(lines[-1].startswith("database.sh: 499 "))
+
+
+class AStartOnlySettingIsLoweredUnderStandbys(unittest.TestCase):
+    """Consensus 1227v, point 2: a lowered max_connections in ha had the
+    lowest-named standby restart for good, the leader waiting for it. The
+    step lowers it by an upgrade and holds every member to what the cluster
+    holds, to no restart over a further minute and to never two down."""
+
+    MEMBERS = [f"{run.FULL}-database-{n}" for n in range(3)]
+
+    @staticmethod
+    def pod(name, state="running", going=False):
+        meta = {"name": name, "annotations": {"status": json.dumps({"state": state, "role": "replica"})}}
+        if going:
+            meta["deletionTimestamp"] = "2026-12-27T00:00:00Z"
+        return {"metadata": meta}
+
+    def test_a_member_is_down_without_a_pod_with_one_going_or_where_patroni_says_another_state(self):
+        a, b, c = self.MEMBERS
+        self.assertEqual(run.members_down([self.pod(m) for m in self.MEMBERS], self.MEMBERS), [])
+        self.assertEqual(run.members_down([self.pod(a), self.pod(b, "restarting")], self.MEMBERS), [b, c])
+        self.assertEqual(run.members_down([self.pod(a, going=True), self.pod(b, "starting"), self.pod(c, "stopped")],
+                                          self.MEMBERS), self.MEMBERS)
+        unsaid = {"metadata": {"name": a}}
+        unread = {"metadata": {"name": b, "annotations": {"status": "not json"}}}
+        self.assertEqual(run.members_down([unsaid, unread, self.pod(c)], self.MEMBERS), [a, b])
+
+    def test_patronis_settings_as_it_shows_them(self):
+        shown = ("loop_wait: 2\npostgresql:\n  parameters:\n    hot_standby: 'on'\n    max_connections: 302\n"
+                 "    max_locks_per_transaction: '512'\n  use_pg_rewind: true\nttl: 20\n")
+        self.assertEqual(run.start_only_shown(shown), {"max_connections": "302", "max_locks_per_transaction": "512"})
+        self.assertEqual(run.start_only_shown(""), {})
+
+    def lowered(self, runs=None, starts=None, readings=None, held=None):
+        """The step over a cluster stood in for: what each member's server
+        runs on, each member's start and acts at the two looks a minute
+        apart, the readings of the pods, and what Patroni holds."""
+        import subprocess
+        want = {"max_connections": "302|f", "max_locks_per_transaction": "512|f"}
+        starts = iter(starts or [("20:00:00", 1)] * 6)
+        readings = iter(readings or [])
+        said = []
+
+        def kubectl(*args, input=None, check=True, quiet=False):
+            self.assertEqual(args[:2], ("get", "pods"))
+            listed = next(readings, [self.pod(m) for m in self.MEMBERS])
+            return subprocess.CompletedProcess(args, 0, json.dumps({"items": listed}).encode(), b"")
+        checks = Checks()
+        with mock.patch.multiple(
+                run, SHAPE="ha", DRIVEN=False, kubectl=kubectl, start_only_given=lambda: (303, 512),
+                upgrade=lambda *sets: said.append(sets) or subprocess.CompletedProcess(sets, 0, b"", b""),
+                migrated=lambda s, when: None, settled_everywhere=lambda: True,
+                happens=lambda ready, seconds, every=2.0: bool(ready()),
+                member_runs=lambda member: (runs or {}).get(member, want), member_starts=lambda member: next(starts),
+                cluster_holds=lambda: held if held is not None else {
+                    "max_connections": "302", "max_locks_per_transaction": "512"},
+                figure=lambda what, **measured: None, upgrade_rolled_out=lambda s, when: None,
+                start_only_said=lambda when: said.append("said")), mock.patch.object(run.time, "sleep"):
+            run.start_setting_lowered(checks)
+        return checks, said
+
+    def failed(self, checks):
+        return [what.split(": ", 1)[1].split(" (")[0] for ok, what in checks.said if not ok]
+
+    def test_every_member_lowered_none_restarting_again_never_two_down(self):
+        checks, said = self.lowered()
+        self.assertEqual(self.failed(checks), [])
+        self.assertEqual(said, [("database.brought.maxConnections=302",)])
+        self.assertTrue(any("never two members down at once" in what for _, what in checks.said))
+
+    def test_a_standby_restarted_again_within_the_minute_fails_it(self):
+        # As before the leader restarted first: the lowest-named standby's
+        # server started again, its start saying one restart more.
+        again = [("20:00:00", 1), ("20:00:05", 4), ("20:00:00", 0),
+                 ("20:00:00", 1), ("20:00:55", 9), ("20:00:00", 0)]
+        checks, said = self.lowered(starts=again)
+        self.assertEqual(self.failed(checks), ["no member restarted again over a further 60 s"])
+        self.assertIn("said", said)
+
+    def test_a_member_still_above_what_the_cluster_holds_fails_it(self):
+        above = {self.MEMBERS[1]: {"max_connections": "303|t", "max_locks_per_transaction": "512|f"}}
+        checks, _ = self.lowered(runs=above)
+        self.assertEqual(self.failed(checks), [
+            "every member's server runs on what the cluster holds, 302 and 512, nothing pending a restart",
+            "no member restarted again over a further 60 s"])
+
+    def test_two_members_down_in_one_reading_fails_it(self):
+        a, b, c = self.MEMBERS
+        up = [self.pod(m) for m in self.MEMBERS]
+        checks, _ = self.lowered(readings=[up, [self.pod(a), self.pod(b, "restarting"), self.pod(c, going=True)]])
+        self.assertEqual(self.failed(checks), ["never two members down at once"])
+
+    def test_a_member_down_before_the_change_and_settings_patroni_does_not_hold_fail_it(self):
+        a, b, c = self.MEMBERS
+        checks, _ = self.lowered(readings=[[self.pod(a), self.pod(b)]], held={"max_connections": "303"})
+        self.assertEqual(self.failed(checks), ["every member runs before the change",
+                                               "the cluster holds the lowered setting"])
+
+    def test_asked_for_by_name_and_in_no_profiles_default(self):
+        self.assertIn("start-setting-lowered", run.FAILURES)
+        for profile, failures in run.DEFAULT_FAILURES.items():
+            self.assertNotIn("start-setting-lowered", failures, profile)

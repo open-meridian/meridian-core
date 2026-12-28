@@ -4192,6 +4192,211 @@ def under_patroni():
     return set_["spec"]["template"]["metadata"].get("labels", {}).get("meridian.dev/database-manager") == "patroni"
 
 
+# ── A setting read only at start lowered where the database runs standbys ─
+#
+# A standby cannot run below its primary, so the chart's start
+# (deploy/chart/files/database.sh) restarts the leader first, in place, and
+# each standby after it (consensus 1227v, point 2). Before that the lowest-
+# named standby restarted for good, the leader waited for it, and the
+# upgrade's migration waited its 300 s for the lowered count and failed.
+#
+# One connection fewer than the chart counts: still above what the
+# deployment's pods hold (the chart refuses less), so what runs after it has
+# the room it had.
+LOWERED_BY = 1
+# How long after every member runs on the lowered setting no member may
+# restart again: a restart asked for good came every pass, ten seconds apart.
+LOWERED_QUIET_S = 60
+# What database.sh says where it restarted its server or handed over.
+START_ACTS = ("database.sh: restarted for a setting read only at start", "database.sh: handed the leader to")
+
+
+def start_only_given():
+    """max_connections and max_locks_per_transaction as the chart gives them
+    to the database under Patroni (PATRONI_DYNAMIC, which each member's start
+    holds Patroni's settings to); (None, None) where it runs alone."""
+    set_ = json.loads(out("get", "statefulset", f"{FULL}-database", "-o", "json"))
+    container = next(c for c in set_["spec"]["template"]["spec"]["containers"] if c["name"] == "postgres")
+    for env in container.get("env", []):
+        if env["name"] == "PATRONI_DYNAMIC":
+            given = json.loads(env["value"])["postgresql"]["parameters"]
+            return int(given["max_connections"]), int(given["max_locks_per_transaction"])
+    return None, None
+
+
+def start_only_shown(shown):
+    """The two start-only settings in Patroni's dynamic settings as
+    `patronictl show-config` prints them (YAML, what GET /config holds)."""
+    held = {}
+    for line in shown.splitlines():
+        name, _, value = line.strip().partition(":")
+        value = value.strip().strip("'\"")
+        if name in START_ONLY and value.isdigit():
+            held[name] = value
+    return held
+
+
+def cluster_holds():
+    """The start-only settings the cluster holds now (Patroni's /config),
+    asked of the primary's pod; {} where it does not answer."""
+    shown = kubectl("exec", primary(), "-c", "postgres", "--",
+                    *as_postgres("patronictl", "-c", "/etc/patroni/patroni.yml", "show-config"),
+                    check=False, quiet=True)
+    return start_only_shown(shown.stdout.decode(errors="replace"))
+
+
+def member_runs(member):
+    """What a member's own server runs on, of the start-only settings, and
+    whether it holds a restart pending for one: {name: "setting|t or f"}."""
+    names = ", ".join(f"'{name}'" for name in START_ONLY)
+    said = psql(f"select name, setting, pending_restart from pg_settings where name in ({names})",
+                database="postgres", pod=member, quiet=True)
+    return {line.split("|")[0]: "|".join(line.split("|")[1:]) for line in said.splitlines() if "|" in line}
+
+
+def member_starts(member):
+    """When a member's server last started, and how many restarts and
+    handovers its start has said it made (START_ACTS) since its container
+    began: neither changes while no restart is asked."""
+    started = psql("select pg_postmaster_start_time()", database="postgres", pod=member, quiet=True)
+    log = kubectl("logs", member, "-c", "postgres", "--tail=-1", check=False, quiet=True)
+    return started, sum(log.stdout.decode(errors="replace").count(act) for act in START_ACTS)
+
+
+def members_down(listed, members):
+    """Of the database's `members`, those not running in one reading of its
+    pods (`listed`, kubectl's items): no pod, a pod going, or Patroni's own
+    state of the member -- the pod's `status` annotation, which Patroni
+    writes each cycle (its Kubernetes store) -- other than "running". One
+    reading, so every member as of the same moment."""
+    by = {pod["metadata"]["name"]: pod for pod in listed}
+    down = []
+    for member in members:
+        pod, state = by.get(member), None
+        if pod and not pod["metadata"].get("deletionTimestamp"):
+            try:
+                state = json.loads((pod["metadata"].get("annotations") or {}).get("status") or "{}").get("state")
+            except (ValueError, AttributeError):
+                state = None
+        if state != "running":
+            down.append(member)
+    return down
+
+
+class MembersDown:
+    """The database's members read every second while a change is applied
+    (members_down): the most not running at once, and when. `first` is the
+    reading before the change; a reading that failed is counted, not taken
+    as anybody down."""
+
+    def __init__(self, members):
+        import threading
+        self.members, self.first, self.most, self.at = members, None, [], ""
+        self.looks = self.unread = 0
+        self.done = threading.Event()
+        self.thread = threading.Thread(target=self.follow, daemon=True)
+
+    def look(self):
+        try:
+            said = kubectl("get", "pods", "-l",
+                           f"app.kubernetes.io/instance={RELEASE},meridian.dev/component=database", "-o", "json",
+                           check=False, quiet=True)
+            down = members_down(json.loads(said.stdout or b"{}").get("items", []), self.members)
+        except (Exception, SystemExit):
+            self.unread += 1
+            return None
+        self.looks += 1
+        if len(down) > len(self.most):
+            self.most, self.at = down, time.strftime("%H:%M:%SZ", time.gmtime())
+        return down
+
+    def follow(self):
+        while not self.done.wait(1):
+            self.look()
+
+    def __enter__(self):
+        self.first = self.look()
+        self.most, self.at = [], ""
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_):
+        self.done.set()
+        self.thread.join(timeout=10)
+
+
+def start_setting_lowered(s):
+    """max_connections lowered by an upgrade in ha, under the driver's load:
+    the migration succeeds (it waits 300 s for a primary on the lowered
+    count), every member's server comes to run on what the cluster holds
+    with nothing pending, no member restarts again over a further minute,
+    never two members down at once, and every write acknowledged before and
+    through it is read after."""
+    when = "a start-only setting lowered in ha"
+    members = [f"{FULL}-database-{n}" for n in range(database_members())]
+    counted, locks = start_only_given()
+    s.check(counted is not None and len(members) > 1,
+            f"{when}: the database runs under Patroni with standbys, its start-only settings the chart's")
+    if counted is None or len(members) < 2:
+        return
+    lower = counted - LOWERED_BY
+    want = {"max_connections": f"{lower}|f", "max_locks_per_transaction": f"{locks}|f"}
+    print(f"R: {when}: max_connections {counted} -> {lower} by database.brought.maxConnections", flush=True)
+    began = time.time()
+    with MembersDown(members) as down:
+        s.check(down.first == [], f"{when}: every member runs before the change (not running: {down.first})")
+        upgraded = upgrade(f"database.brought.maxConnections={lower}")
+        s.check(upgraded.returncode == 0, f"{when}: the upgrade applied"
+                + ("" if upgraded.returncode == 0 else f": {upgraded.stderr.decode(errors='replace')[-400:]}"))
+        if upgraded.returncode != 0:
+            return
+        migrated(s, when)
+        migrated_s = round(time.time() - began)
+        settled = happens(settled_everywhere, 900, every=5)
+        s.check(settled, f"{when}: every member ready after the upgrade")
+        if not settled:
+            not_settled(s, when)
+            start_only_said(when)
+            return
+
+        def applied():
+            return all(member_runs(member) == want for member in members)
+        took = happens(applied, 300, every=5)
+        applied_s = round(time.time() - began)
+        first = {member: member_starts(member) for member in members} if took else {}
+        if took:
+            time.sleep(LOWERED_QUIET_S)
+        again = {member: member_starts(member) for member in members} if took else {}
+        runs = {}
+        for member in members:
+            try:
+                runs[member] = member_runs(member)
+            except SystemExit:
+                runs[member] = "no answer"
+        down.look()
+    held = cluster_holds()
+    s.check(held == {"max_connections": str(lower), "max_locks_per_transaction": str(locks)},
+            f"{when}: the cluster holds the lowered setting (Patroni's settings: {held or 'not read'})")
+    s.check(took and all(ran == want for ran in runs.values()),
+            f"{when}: every member's server runs on what the cluster holds, {lower} and {locks}, nothing pending "
+            f"a restart (setting|pending: {runs})")
+    s.check(took and first == again,
+            f"{when}: no member restarted again over a further {LOWERED_QUIET_S} s (each server's start and the "
+            f"restarts and handovers its start said: {first}, then {again})")
+    s.check(down.looks > 0 and len(down.most) < 2,
+            f"{when}: never two members down at once (read {down.looks} times, {down.unread} not read; the most "
+            f"at once: {', '.join(down.most) or 'none'}{' at ' + down.at if down.at else ''})")
+    figure(when, migrated_s=migrated_s, applied_s=applied_s, most_down=len(down.most),
+           acts={member: acts for member, (_, acts) in again.items()})
+    if not (took and first == again and len(down.most) < 2):
+        start_only_said(when)
+    upgrade_rolled_out(s, when)
+    if DRIVEN:
+        s.check(acks_again(int(time.time() * 1000), seconds=180),
+                f"{when}: the write driver acknowledged by the book and the lake again")
+        driver_rpo_held(s, when)
+
+
 # How much of each container's log a failed check keeps: the Makefile's
 # E2E_K3D_LOG_LINES, which .e2e-cluster.log keeps at a run's end too. 5000
 # lines: ten minutes and more of every quiet container (a database member
@@ -4751,6 +4956,15 @@ def reconfigure(s):
             # gone by then).
             if stopped or len(s.failures) > failed_before:
                 cluster_said(f"reconfigure to {target}")
+    if DRIVEN and SHAPE == "ha":
+        failed_before = len(s.failures)
+        try:
+            start_setting_lowered(s)
+        except SystemExit as stopped:
+            s.check(False, f"a start-only setting lowered in ha: {stopped}")
+        finally:
+            if len(s.failures) > failed_before:
+                cluster_said("reconfigure's start-only setting lowered in ha")
     if DRIVEN and SHAPE == "ha":
         failed_before = len(s.failures)
         try:
@@ -9034,6 +9248,9 @@ def moves(s, dash):
 
 
 FAILURES = {
+    # Run only where asked for (FAILURE=start-setting-lowered, in ha): the
+    # reconfigure run makes it a step of its own.
+    "start-setting-lowered": lambda s: start_setting_lowered(s),
     "lake-writer": lambda s: kill_writer(s, "lake-writer", "lake"),
     "bor-writer": lambda s: kill_writer(s, "bor-writer", "bor"),
     "street-writer": lambda s: kill_writer(s, "street-writer", "street"),
