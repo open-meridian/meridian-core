@@ -1,8 +1,10 @@
 //! How a reader of a store in several databases starts beside one that does
 //! not answer (M2 6.2): its stores made without waiting for it, what the
 //! ownership record names there refused by name, and begun as it answers. A
-//! writer and a store of one database start from every database, as they
-//! always have; a reader of several with no record wired does not start.
+//! writer and a store of one database start from every database, each
+//! waited for: a reader of one waits for its first heads too
+//! ([`first_heads`]), where it read them once and ended if its database was
+//! silent then. A reader of several with no record wired does not start.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -137,8 +139,18 @@ pub async fn followed(
 }
 
 /// Where a reader of a store in one database starts following from: the
-/// heads `read` reads of it, `what` naming them. Read on this thread, off
-/// the runtime's.
+/// heads `read` reads of it, `what` naming them, waited for as its writer
+/// waits for the same database ([`crate::wait_until_unless`]). Read once,
+/// a database silent for as long as a change of its leader takes ended the
+/// reader as it started, and Kubernetes started it again (PR 275's `ha`
+/// upgrade run, 2026-12-28).
+///
+/// [`Wait::NotYet`] is asked again, the pod not ready and saying so;
+/// [`Wait::Refused`] ends the start, in the words it always ended with.
+/// None where `told` -- to stop ([`crate::stopping`]) -- says so first:
+/// the reader listens for its signals from this wait on, so a stop is
+/// heard here or nowhere until Kubernetes kills the pod. Blocking: on this
+/// thread, off the runtime's.
 pub fn first_heads<H>(
     what: &str,
     told: &Receiver<bool>,
@@ -151,15 +163,12 @@ pub fn first_heads<H>(
 /// need not wait as long.
 fn first_heads_every<H>(
     what: &str,
-    _every: Duration,
-    _told: &Receiver<bool>,
-    mut read: impl FnMut() -> Result<H, Wait>,
+    every: Duration,
+    told: &Receiver<bool>,
+    read: impl FnMut() -> Result<H, Wait>,
 ) -> Result<Option<H>, String> {
-    read()
-        .map(Some)
-        .map_err(|(Wait::NotYet(failed) | Wait::Refused(failed))| {
-            format!("{what} could not be read: {failed}")
-        })
+    crate::wait_within_unless(what, None, every, Some(told), read)
+        .map_err(|failed| format!("{what} could not be read: {failed}"))
 }
 
 #[cfg(test)]
