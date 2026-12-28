@@ -16,6 +16,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use meridian_bus::read_after::Head;
 use meridian_domain::v1::{
     AccountAttributes, AccountFigures, BookPosition, Break, BreakState, MarginAgreementRef,
     Watermark,
@@ -643,15 +644,16 @@ impl Scope {
     }
 }
 
-/// A watermark as the book reads one: a sequence per partition.
-pub type Mark = BTreeMap<String, u64>;
+/// A watermark as the book reads one: each partition's sequence, under its
+/// owner's token where one is said with it (M2 section 5, rule 1).
+pub type Mark = BTreeMap<String, Head>;
 
 pub fn mark_of(watermark: Option<&Watermark>) -> Option<Mark> {
     watermark.map(|watermark| {
         watermark
             .partitions
             .iter()
-            .map(|held| (held.partition.clone(), held.sequence))
+            .map(|held| (held.partition.clone(), held.into()))
             .collect()
     })
 }
@@ -681,14 +683,12 @@ pub fn watermark_of(mark: &Mark) -> Watermark {
     Watermark {
         partitions: mark
             .iter()
-            .map(
-                |(partition, sequence)| meridian_domain::v1::PartitionSequence {
-                    partition: partition.clone(),
-                    sequence: *sequence,
-                    epoch: 0,
-                    generation: 0,
-                },
-            )
+            .map(|(partition, head)| meridian_domain::v1::PartitionSequence {
+                partition: partition.clone(),
+                sequence: head.sequence,
+                epoch: head.epoch,
+                generation: head.generation,
+            })
             .collect(),
     }
 }
@@ -989,13 +989,29 @@ pub trait Store: Send + Sync {
         Ok(())
     }
 
+    /// The newest change of an account's row in the ownership record, by its
+    /// sequence (M2 4.5; DL 2026-12-25, "CTO batch 1225v", 1): a move reads
+    /// it before the account's journal, and names it at its switch. None
+    /// where the record holds no change of it, and where none is wired.
+    fn last_change(&self, account_id: &str) -> Result<Option<i64>> {
+        let _ = account_id;
+        Ok(None)
+    }
+
     /// An account's move switched in the ownership record (M2 4.2's last
     /// paragraph, 4.5; DL 2026-12-20, 4e option B): its row moved from
     /// `from` to `to` after its close and before its open, by the holder of
-    /// the seat of `from`'s writer group: whether this call switched it.
-    /// Nothing where no record is wired.
-    fn switch_account(&self, account_id: &str, from: &str, to: &str) -> Result<bool> {
-        let _ = (account_id, from, to);
+    /// the seat of `from`'s writer group, and only while the account's newest
+    /// change is `read` ([`Self::last_change`]): whether this call switched
+    /// it. Nothing where no record is wired.
+    fn switch_account(
+        &self,
+        account_id: &str,
+        from: &str,
+        to: &str,
+        read: Option<i64>,
+    ) -> Result<bool> {
+        let _ = (account_id, from, to, read);
         Ok(false)
     }
 
@@ -1190,6 +1206,13 @@ pub trait Store: Send + Sync {
         crate::book::Book::replay_lean(account_id, &partition, &entries)
     }
 
+    /// The same, never from a copy a writer holds, which can be behind the
+    /// head of its partition (M2 section 5, rule 5): what a read marked by
+    /// the heads is made of.
+    fn book_in_record(&self, account_id: &str) -> Result<crate::book::Book> {
+        self.book(account_id)
+    }
+
     /// The book's health per account (W9.10, contract v25; ruling 155): its
     /// journal's length, the entries a command replays after its latest
     /// snapshot, and when that snapshot was taken -- `only` that account, or
@@ -1236,7 +1259,7 @@ pub trait Store: Send + Sync {
             .first()
             .map(|entry| entry.partition.clone())
             .unwrap_or_else(|| FIRST_PARTITION.to_string());
-        let at = at.get(&partition).copied().unwrap_or(0);
+        let at = at.get(&partition).map_or(0, |at| at.sequence);
         crate::book::Book::as_of(account_id, &partition, &entries, Some(at), until)
     }
 
@@ -1270,7 +1293,7 @@ pub trait Store: Send + Sync {
     /// several, so an act on an item in one database never waits for
     /// another that is silent (M2 6.2; PR 257, run 51484592394).
     fn control_head(&self) -> Result<Option<u64>> {
-        Ok(self.heads()?.get(CONTROL_PARTITION).copied())
+        Ok(self.heads()?.get(CONTROL_PARTITION).map(|at| at.sequence))
     }
 
     /// The control sequence an entry no instruction governs records: the one

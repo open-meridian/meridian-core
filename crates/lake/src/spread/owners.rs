@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use meridian_changes::as_read::Asks;
 use meridian_changes::assignment::Assigned;
-use meridian_changes::feed::{Follower, MOST};
+use meridian_changes::feed::Follower;
 
 use super::LAKE;
 use crate::partition_moves::OpenRecord;
@@ -120,19 +120,7 @@ impl Followed {
         open: &Arc<OpenRecord>,
     ) -> std::result::Result<Arc<Items>, String> {
         let held = self.follower.clone();
-        let looked = asks.list_in_time(open, move |client| {
-            let Some(mut follower) = held else {
-                return Follower::list(client, LAKE, None);
-            };
-            // Every store's changes are in the feed: behind by more than one
-            // follow reads, it is not at the record's last yet.
-            loop {
-                let followed = follower.follow(client)?;
-                if followed.relisted || followed.read < MOST as usize {
-                    return Ok(follower);
-                }
-            }
-        });
+        let looked = asks.list_in_time(open, move |client| Follower::now(held, client, LAKE));
         let follower = looked.map_err(|failed| {
             format!("where the lake's ranges are could not be read: {failed}: ask again")
         })?;

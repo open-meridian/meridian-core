@@ -105,7 +105,7 @@ pub fn serve(bus: &Arc<meridian_bus::Bus>, store: &Arc<dyn Store>, mover: &Arc<M
             .answers_as_routed(crate::store::CONTROL_PARTITION)
             .and_then(|()| mover.check(&request))
             .map_err(|failed| failed.on_the_bus())?;
-        if !mover.begin(&request.partition) {
+        let Some(marked) = mover.mark(&request.partition) else {
             return Err(StoreError::Precondition {
                 field: "partition",
                 words: format!(
@@ -114,7 +114,7 @@ pub fn serve(bus: &Arc<meridian_bus::Bus>, store: &Arc<dyn Store>, mover: &Arc<M
                 ),
             }
             .on_the_bus());
-        }
+        };
         let started_at_ns = bus2.clock().now_ns();
         let asked = Asked {
             by_hand: true,
@@ -122,8 +122,10 @@ pub fn serve(bus: &Arc<meridian_bus::Bus>, store: &Arc<dyn Store>, mover: &Arc<M
             reason: request.reason.clone(),
         };
         let (bus3, store, mover) = (bus2.clone(), store.clone(), mover.clone());
-        std::thread::spawn(move || {
-            match mover.run(&request.partition, request.target_group, &asked) {
+        // The mark goes with the thread: not started, it is dropped, and the
+        // partition is free.
+        let started = std::thread::Builder::new().spawn(move || {
+            match mover.run_marked(&request.partition, request.target_group, &asked, marked) {
                 Ok(_) if mover.journalling.is_some() => {}
                 Ok(ended) => journal(&bus3, store.as_ref(), &ended),
                 Err(failed) => tracing::warn!(
@@ -133,6 +135,13 @@ pub fn serve(bus: &Arc<meridian_bus::Bus>, store: &Arc<dyn Store>, mover: &Arc<M
                 ),
             }
         });
+        if let Err(failed) = started {
+            return Err(meridian_bus::refusal_with_status(
+                meridian_bus::RefusalStatus::Unavailable,
+                &[],
+                format!("the move did not start ({failed}): nothing moved, ask again"),
+            ));
+        }
         Ok((
             "meridian.v1.MoveBookPartitionReply".to_string(),
             MoveBookPartitionReply {
@@ -142,31 +151,6 @@ pub fn serve(bus: &Arc<meridian_bus::Bus>, store: &Arc<dyn Store>, mover: &Arc<M
             .encode_to_vec(),
         ))
     });
-}
-
-/// A partition [`Mover::begin`] marked as under way: no more, once this is
-/// dropped, whichever way out its move took.
-pub(super) struct UnderWay<'a> {
-    mover: &'a Mover,
-    partition: &'a str,
-}
-
-impl Mover {
-    pub(super) fn freed_after<'a>(&'a self, partition: &'a str) -> UnderWay<'a> {
-        UnderWay {
-            mover: self,
-            partition,
-        }
-    }
-}
-
-impl Drop for UnderWay<'_> {
-    fn drop(&mut self) {
-        // A set of names is whole whoever panicked with it.
-        let under_way = &self.mover.under_way;
-        let mut under_way = under_way.lock().unwrap_or_else(|held| held.into_inner());
-        under_way.remove(self.partition);
-    }
 }
 
 /// The moves a changed count of writer groups calls for (section 6.8,
@@ -207,19 +191,18 @@ pub fn rebalance(bus: &meridian_bus::Bus, store: &dyn Store, mover: &Mover) -> V
     ended.extend(finished);
     for n in 0..count {
         let partition = crate::store::partition_named(n);
-        if !mover.begin(&partition) {
+        let Some(marked) = mover.mark(&partition) else {
             continue;
-        }
+        };
         // Decided and run under the one-at-a-time lock, the moves by hand
         // read then, so a move by hand that ended a moment ago is never
         // undone (the review's C8).
-        let freed = mover.freed_after(&partition);
         let alone = mover.one.lock().expect("moves poisoned");
         let done = rebalance_one(mover, &partition);
         if let Some(Ok(done)) = &done {
             journal(bus, store, done);
         }
-        drop((alone, freed));
+        drop((alone, marked));
         match done {
             Some(Ok(done)) => ended.push(done),
             Some(Err(failed)) => tracing::warn!(

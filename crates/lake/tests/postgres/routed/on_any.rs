@@ -184,9 +184,10 @@ fn a_control_command_on_any_names_the_rules_group_and_no_token() {
 
 /// The broker's offers of one member, by topic.
 #[derive(Default)]
-struct Offers {
+pub(in super::super) struct Offers {
     inner: meridian_bus::MemoryBackend,
-    offered: std::sync::Mutex<std::collections::BTreeMap<String, meridian_bus::Handler>>,
+    pub(in super::super) offered:
+        std::sync::Mutex<std::collections::BTreeMap<String, meridian_bus::Handler>>,
 }
 
 impl meridian_bus::Backend for Offers {

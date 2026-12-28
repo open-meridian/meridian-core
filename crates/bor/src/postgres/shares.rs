@@ -162,6 +162,16 @@ pub(super) fn sharing() -> bool {
     })
 }
 
+/// Whether this thread's read answers for `partition` at the database it
+/// asks: one held to no share answers for them all.
+pub(super) fn answers_for(partition: &String) -> bool {
+    WRITTEN_HERE.with(|written| {
+        let written = written.borrow();
+        let share = written.as_ref().map(|answering| &answering.share);
+        share.is_none_or(|share| share.partitions.contains(partition))
+    })
+}
+
 /// Whether a snapshot this thread's share was answered from was crossed.
 fn crossed_here() -> bool {
     WRITTEN_HERE.with(|written| {
@@ -260,12 +270,14 @@ impl PostgresStore {
     /// by its row here, which stays so after its open. One with no close here
     /// toward its partition is between no close and open of this database's,
     /// wherever it is by now: its partition moved out from under its row (DL
-    /// 2026-12-25 05:02, 2, and 05:30, 4).
+    /// 2026-12-25 05:02, 2, and 05:30, 4). Each with the partitions those
+    /// closes were made in: its source writes one, and a database it was
+    /// only copied into holds the same close.
     pub(crate) fn not_opened(
         &self,
         placed: &BTreeMap<String, String>,
         elsewhere: &PostgresStore,
-    ) -> Result<Vec<String>> {
+    ) -> Result<BTreeMap<String, Vec<String>>> {
         let accounts: Vec<&String> = placed.keys().collect();
         let moves = self
             .conn()?
@@ -277,14 +289,14 @@ impl PostgresStore {
                 &[&accounts, &crate::journal::ACCOUNT_MOVED],
             )
             .map_err(unavailable)?;
-        let mut opens: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut opens = Vec::new();
         for row in &moves {
             let entry = entry_of(row)?;
             if let Some(open) = Self::opens_toward(&entry, &placed[&entry.account_id]) {
-                opens.entry(entry.account_id).or_default().push(open);
+                opens.push((open, entry));
             }
         }
-        let keys: Vec<&String> = opens.values().flatten().collect();
+        let keys: Vec<&String> = opens.iter().map(|(open, _)| open).collect();
         let opened: BTreeSet<String> = elsewhere
             .conn()?
             .query(
@@ -297,8 +309,13 @@ impl PostgresStore {
             .iter()
             .map(|row| row.get(0))
             .collect();
-        opens.retain(|_, opens| !opens.iter().all(|open| opened.contains(open)));
-        Ok(opens.into_keys().collect())
+        opens.retain(|(open, _)| !opened.contains(open));
+        let mut closed: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (_, close) in opens {
+            let made_in = closed.entry(close.account_id).or_default();
+            made_in.push(close.partition);
+        }
+        Ok(closed)
     }
 
     /// Whether this database's head of `partition` stands open at what a

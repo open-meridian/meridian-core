@@ -260,3 +260,37 @@ fn epochs_in(conn: &mut impl GenericClient, count: u32) -> Result<Vec<(u32, i64)
     }
     Ok(seeds)
 }
+
+/// What the stamp writes, locked before it writes any of it, in the raise's
+/// order: the control head, the group rows at generation 0, then every range
+/// at generation 0 by name. A takeover waits at the control head, holding
+/// nothing. An open of a move locks its group's epoch, then its range: a
+/// stamp that took the ranges first would cross it. False, and nothing locked,
+/// where no row is left to stamp with `generation`: a raise holds the control
+/// head while its COMMIT waits, longer than a migrate's statement may.
+pub(super) fn lock_unstamped(tx: &mut transaction::Tx<'_>, generation: i32) -> Result<bool> {
+    let unstamped: bool = tx
+        .query_one(
+            "SELECT EXISTS (SELECT FROM lake_change_head WHERE generation = 0)
+                OR EXISTS (SELECT FROM lake_partition WHERE generation = 0)
+                OR EXISTS (SELECT FROM lake_writer_group WHERE generation = 0)
+                OR EXISTS (SELECT FROM lake_writer_took_over AS took WHERE generation = 0
+                            AND NOT EXISTS (SELECT FROM lake_writer_took_over AS stamped
+                                             WHERE stamped.generation = $1
+                                               AND stamped.epoch = took.epoch))",
+            &[&generation],
+        )
+        .map_err(unavailable)?
+        .get(0);
+    if !unstamped {
+        return Ok(false);
+    }
+    for locks in [
+        "SELECT 1 FROM lake_change_head WHERE partition = 'control' FOR UPDATE",
+        "SELECT 1 FROM lake_writer_group WHERE generation = 0 ORDER BY writer_group FOR UPDATE",
+        "SELECT 1 FROM lake_partition WHERE generation = 0 ORDER BY dataset FOR UPDATE",
+    ] {
+        tx.execute(locks, &[]).map_err(unavailable)?;
+    }
+    Ok(true)
+}

@@ -106,7 +106,8 @@ fn a_move_whose_source_let_go_short_of_the_close_is_not_finished() {
         why: "a test's move back".into(),
     };
     assignment::set(
-        &*opener(&record),
+        &Default::default(),
+        &opener(&record),
         &item(&partition),
         &intent,
         &mover_of(&record),

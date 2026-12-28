@@ -124,6 +124,7 @@ fn merged(dataset: &str, into: &mut Recorded, more: Recorded) {
         into.partitions.extend(named);
     }
     into.unchanged_in.extend(more.unchanged_in);
+    into.taken_from.extend(more.taken_from);
     // A range is written in one database: its epoch is that part's.
     for (range, epoch) in more.epochs {
         into.committed_under(&range, epoch);
@@ -1437,16 +1438,7 @@ impl Store for Spread {
         let shards = std::mem::take(&mut batch.shards);
         let sizes: Vec<usize> = parts.iter().map(|(_, rows)| rows.len()).collect();
         // Each counted write's parts by their places here; what its parts
-        // committed elsewhere did, counted with them (spec 6.7), each range
-        // by where its source stood when it last moved to this group.
-        // INTERIM(v32): a database that does not say where a range's source stood when it moved here is taken as holding no such move, so rows of a write found unchanged that the source counted before the move are counted again; ended by rows PR 1c
-        let taken_from = |range: &str| {
-            self.stores
-                .iter()
-                .filter_map(|store| store.taken_from(&[range.to_string()]).ok())
-                .filter_map(|taken| taken.get(range).copied())
-                .max()
-        };
+        // committed elsewhere did, counted with them (spec 6.7).
         let mut round = 0;
         loop {
             let mut places = Vec::new();
@@ -1487,7 +1479,7 @@ impl Store for Spread {
                     match (&mut answers[place], &parts[place]) {
                         (None, _) => left.push(place),
                         (Some(Ok(done)), (dataset, _)) => {
-                            let did = counted.did_and_answers(dataset, done, &taken_from);
+                            let did = counted.did_and_answers(dataset, done);
                             counted.already.add(did);
                         }
                         // Refused there by the lake's rule 5: kept with
@@ -1647,16 +1639,7 @@ impl Store for Spread {
     }
 
     fn heads(&self) -> Result<BTreeMap<String, u64>> {
-        // A range moved between databases has a head in each, its source's
-        // stopped at the switch: the furthest is its own (step 3d).
-        let mut out: BTreeMap<String, u64> = BTreeMap::new();
-        for store in &self.stores {
-            for (partition, head) in store.heads()? {
-                let at = out.entry(partition).or_insert(head);
-                *at = (*at).max(head);
-            }
-        }
-        Ok(out)
+        self.heads_over()
     }
 
     fn heads_of(&self, datasets: &[String]) -> Result<BTreeMap<String, u64>> {
@@ -1757,18 +1740,40 @@ impl Store for Spread {
     }
 
     fn keep_alias(&self, replaced: &str, stays: &str, at_ns: i64) -> Result<()> {
-        // Kept and logged in database 0, then in every other database,
-        // where rule 5 reads it in the record's own transaction; one that
-        // does not take it now is repaired by the next reconcile.
+        let alias = (replaced.to_string(), stays.to_string(), at_ns);
+        let (_, refused) = self.keep_aliases(&[alias]);
+        refused.map_or(Ok(()), Err)
+    }
+
+    fn keep_aliases(&self, aliases: &[(String, String, i64)]) -> (usize, Option<StoreError>) {
+        // Kept and logged in database 0, then those kept in every other
+        // database, where rule 5 reads them in the record's own transaction:
+        // in one ask, so a database that does not answer is waited for once.
+        // Copied as database 0 holds them: the first of a record stands
+        // there, whatever was heard of it since. What one does not take now
+        // is repaired by the next reconcile.
         // INTERIM(v32): an alias not copied into one of the databases makes routing and placement differ there until the next reconcile copies it: a row under either record of the replacement is routed by the aliases database 0 keeps and judged or placed by those of the database it is written in, so a kept row restated under the other record is refused as another record's, and a row served and not kept is placed by its own subject's hash and not its key's anchor: refused as another writer group's, or served in another range of that database; no end is ruled
-        self.home_writes()?.keep_alias(replaced, stays, at_ns)?;
-        let alias = [(replaced.to_string(), stays.to_string(), at_ns)];
+        let (kept, refused) = match self.home_writes() {
+            Ok(home) => home.keep_aliases(aliases),
+            Err(failed) => (0, Some(failed)),
+        };
+        if kept == 0 || self.stores.len() < 2 {
+            return (kept, refused);
+        }
+        let replaced: Vec<&str> = aliases[..kept].iter().map(|a| a.0.as_str()).collect();
+        let held = match self.home().alias_rows_of(&replaced) {
+            Ok(held) => held,
+            Err(failed) => {
+                tracing::warn!(aliases = kept, %failed, "aliases kept were not read to be copied into the other lake databases; the next reconcile copies them");
+                return (kept, refused);
+            }
+        };
         for (d, store) in self.stores.iter().enumerate().skip(1) {
-            if let Err(failed) = store.copy_aliases(&alias) {
-                tracing::warn!(database = d, %failed, "an alias was not copied into a lake database; the next reconcile copies it");
+            if let Err(failed) = store.copy_aliases(&held) {
+                tracing::warn!(database = d, aliases = kept, %failed, "aliases were not copied into a lake database; the next reconcile copies them");
             }
         }
-        Ok(())
+        (kept, refused)
     }
 
     fn anchors(
@@ -1861,7 +1866,12 @@ impl Store for Spread {
             }
             if databases.len() > 1 {
                 out.sort_by_key(|row| row.meta().sequence);
-                out.truncate(most);
+                // Two halves number on from one close: a chunk ends after
+                // every row at its last sequence, as one database's does.
+                if let Some(last) = most.checked_sub(1).and_then(|n| out.get(n)) {
+                    let last = last.meta().sequence;
+                    out.truncate(out.partition_point(|row| row.meta().sequence <= last));
+                }
             }
             Ok(out)
         })

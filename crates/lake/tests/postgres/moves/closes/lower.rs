@@ -80,7 +80,8 @@ fn a_move_whose_source_let_go_short_of_the_close_is_not_finished() {
     };
     let by = taken_by(&record, "lake-0-next");
     assignment::set(
-        &*opener(&record),
+        &Default::default(),
+        &opener(&record),
         &item(&dataset),
         &intent,
         &by().expect("seated"),
@@ -113,7 +114,14 @@ fn a_range_not_reopened_as_short_of_its_close_is_held_for_a_reason_read() {
     };
     let by = taken_by(&record, "lake-0-next");
     let seated = by().expect("seated");
-    assignment::set(&*opener(&record), &item(&dataset), &intent, &seated).unwrap();
+    assignment::set(
+        &Default::default(),
+        &opener(&record),
+        &item(&dataset),
+        &intent,
+        &seated,
+    )
+    .unwrap();
     mover(&zero, Settings::default())
         .through_record(opener(&record), by)
         .finish_or_undo();

@@ -38,7 +38,8 @@ tokio-postgres-rustls.workspace = true
 webpki-roots.workspace = true
 
 [features]
-# A store test's schemas and databases, dropped with it (`scratch`, PO 65):
+# A store test's schemas and databases, dropped with it (`scratch`, PO 65),
+# and read-only sessions for what is asked under a caller's time (M2 6.2):
 # tests only, turned on by the stores' dev-dependencies.
 scratch = []
 

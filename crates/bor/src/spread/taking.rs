@@ -9,18 +9,22 @@ use crate::postgres::PostgresStore;
 use crate::store::{Result, Store, StoreError};
 
 impl Spread {
+    /// Every database's store but this member's own.
+    pub(super) fn away(&self) -> impl Iterator<Item = &Arc<PostgresStore>> {
+        let own = self.own();
+        self.stores
+            .iter()
+            .filter(move |store| !Arc::ptr_eq(store, own))
+    }
+
     /// The databases past this member's own where its group holds a
     /// partition further on than at home: the database count was raised and
     /// they are not moved home yet (step 3d; ruled 2026-11-14). Its group's
     /// epoch is adopted, or taken over, in each, as at home, so a writer of
     /// its group before is fenced there too.
     pub(super) fn ahead_away(&self) -> Result<Vec<&Arc<PostgresStore>>> {
-        let own = self.own();
         let mut away = Vec::new();
-        for store in &self.stores {
-            if Arc::ptr_eq(store, own) {
-                continue;
-            }
+        for store in self.away() {
             if self.ahead_in(store)? {
                 away.push(store);
             }
@@ -56,7 +60,7 @@ impl Spread {
 
     /// Whether `store`, not home, holds one of this member's group's
     /// partitions further on than home does ([`Self::ahead_away`]).
-    fn ahead_in(&self, store: &Arc<PostgresStore>) -> Result<bool> {
+    pub(super) fn ahead_in(&self, store: &Arc<PostgresStore>) -> Result<bool> {
         let own = self.own();
         {
             let ahead = (0..self.partition_count())

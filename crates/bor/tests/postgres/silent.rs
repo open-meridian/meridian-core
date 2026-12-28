@@ -8,15 +8,21 @@ use meridian_bor::order_service::{
     ACCEPT_EXECUTION, CREATE_PLACEMENT, DONT_KNOW_EXECUTION, PROPOSE_ORDER, RELEASE_ORDER,
     REPORT_EXECUTION,
 };
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use meridian_changes::scratch::silence::Silence;
+use std::net::TcpListener;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
+#[path = "silent/answering.rs"]
+mod answering;
 #[path = "silent/control.rs"]
 mod control;
 #[path = "silent/expiry.rs"]
 mod expiry;
+#[path = "silent/handlers.rs"]
+mod handlers;
+#[path = "silent/not_begun.rs"]
+mod not_begun;
 #[path = "silent/opens.rs"]
 mod opens;
 #[path = "silent/owners.rs"]
@@ -26,95 +32,7 @@ mod places;
 #[path = "silent/reads.rs"]
 mod reads;
 #[path = "silent/record.rs"]
-mod record;
-
-/// A listener that carries each session on to a database until it
-/// [`Silence::falls`]: from then on every session, open or new, is held
-/// and never answered or closed.
-struct Silence {
-    port: u16,
-    fallen: Arc<AtomicBool>,
-    /// Set by [`Silence::breaks`]: every session closed, and none taken.
-    broken: Arc<AtomicBool>,
-}
-
-impl Silence {
-    /// Before the database `url` reaches.
-    fn before(url: &str) -> Silence {
-        let config: postgres::Config = url.parse().expect("a postgres url");
-        let host = match &config.get_hosts()[0] {
-            postgres::config::Host::Tcp(host) => host.clone(),
-            #[cfg(unix)]
-            other => panic!("the test database is not on TCP: {other:?}"),
-        };
-        let upstream = format!("{host}:{}", config.get_ports()[0]);
-        let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
-        let port = listener.local_addr().unwrap().port();
-        let fallen = Arc::new(AtomicBool::new(false));
-        let silent = Arc::clone(&fallen);
-        let broken = Arc::new(AtomicBool::new(false));
-        let closed = Arc::clone(&broken);
-        std::thread::spawn(move || {
-            for client in listener.incoming().flatten() {
-                if closed.load(Ordering::SeqCst) {
-                    continue;
-                }
-                let silent = Arc::clone(&silent);
-                let closed = Arc::clone(&closed);
-                let upstream = upstream.clone();
-                std::thread::spawn(move || {
-                    if !silent.load(Ordering::SeqCst) {
-                        if let Ok(server) = TcpStream::connect(&upstream) {
-                            let back = (server.try_clone().unwrap(), client.try_clone().unwrap());
-                            let (silent_back, closed_back) =
-                                (Arc::clone(&silent), Arc::clone(&closed));
-                            std::thread::spawn(move || {
-                                carry(back.0, back.1, &silent_back, &closed_back)
-                            });
-                            carry(client, server, &silent, &closed);
-                            return;
-                        }
-                    }
-                    // Held open, never answered.
-                    loop {
-                        std::thread::park();
-                        let _ = &client;
-                    }
-                });
-            }
-        });
-        Silence {
-            port,
-            fallen,
-            broken,
-        }
-    }
-
-    /// `url`, reached through this listener: at its address, 127.0.0.1,
-    /// whatever host the database is on (CI's is `core-postgres`).
-    fn through(&self, url: &str) -> String {
-        let config: postgres::Config = url.parse().expect("a postgres url");
-        let host = match &config.get_hosts()[0] {
-            postgres::config::Host::Tcp(host) => host.clone(),
-            #[cfg(unix)]
-            other => panic!("the test database is not on TCP: {other:?}"),
-        };
-        let at = format!("@{host}:{}/", config.get_ports()[0]);
-        assert_eq!(url.matches(&at).count(), 1, "{url}");
-        url.replace(&at, &format!("@127.0.0.1:{}/", self.port))
-    }
-
-    fn falls(&self) {
-        self.fallen.store(true, Ordering::SeqCst);
-    }
-
-    /// The database gone, as one whose sessions the network ended is (the
-    /// cluster's `tcp_user_timeout`): each session closed, none taken, so
-    /// a read of it fails where a silent one waits.
-    fn breaks(&self) {
-        self.broken.store(true, Ordering::SeqCst);
-    }
-}
+pub(super) mod record;
 
 /// A database named by a host that is not this one, as CI's is
 /// (`core-postgres:5432`; run 51527790962), is reached through the
@@ -122,13 +40,11 @@ impl Silence {
 /// as it was. It needs no database.
 #[test]
 fn a_database_on_another_host_is_reached_through_the_listener_at_its_own_address() {
-    let silence = Silence {
-        port: 49152,
-        fallen: Arc::default(),
-        broken: Arc::default(),
-    };
     assert_eq!(
-        silence.through("postgres://u:p@core-postgres:5432/x?options=-c%20search_path%3Ds"),
+        Silence::reached_at(
+            49152,
+            "postgres://u:p@core-postgres:5432/x?options=-c%20search_path%3Ds"
+        ),
         "postgres://u:p@127.0.0.1:49152/x?options=-c%20search_path%3Ds"
     );
 }
@@ -137,10 +53,10 @@ fn a_database_on_another_host_is_reached_through_the_listener_at_its_own_address
 /// never dropped, their sessions never answering, so the last clone of
 /// each database's and the record's `Scratch` never is, and the run left
 /// them behind (PO 65; `check-store-leftovers`).
-struct Swept(Vec<Scratch>);
+pub(super) struct Swept(Vec<Scratch>);
 
 impl Swept {
-    fn after(h: &TwoDatabases) -> Swept {
+    pub(super) fn after(h: &TwoDatabases) -> Swept {
         Swept(h.urls.iter().chain([&h.record]).cloned().collect())
     }
 }
@@ -153,45 +69,6 @@ impl Drop for Swept {
     }
 }
 
-/// Bytes carried from one end to the other until `silent`: then neither
-/// read nor closed. Until `broken`: then closed.
-fn carry(mut from: TcpStream, mut to: TcpStream, silent: &AtomicBool, broken: &AtomicBool) {
-    from.set_read_timeout(Some(Duration::from_millis(20)))
-        .unwrap();
-    let mut bytes = [0u8; 16 * 1024];
-    loop {
-        if broken.load(Ordering::SeqCst) {
-            let _ = from.shutdown(std::net::Shutdown::Both);
-            let _ = to.shutdown(std::net::Shutdown::Both);
-            return;
-        }
-        if silent.load(Ordering::SeqCst) {
-            loop {
-                std::thread::park();
-                let _ = (&from, &to);
-            }
-        }
-        match from.read(&mut bytes) {
-            Ok(0) => break,
-            Ok(read) => {
-                if silent.load(Ordering::SeqCst) {
-                    continue;
-                }
-                if to.write_all(&bytes[..read]).is_err() {
-                    break;
-                }
-            }
-            Err(timed)
-                if matches!(
-                    timed.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) => {}
-            Err(_) => break,
-        }
-    }
-    let _ = to.shutdown(std::net::Shutdown::Write);
-}
-
 /// The bound PR 1a's cluster proof holds a surviving database's item to.
 const SERVED_WITHIN: Duration = Duration::from_secs(10);
 
@@ -202,10 +79,6 @@ const SERVED_WITHIN: Duration = Duration::from_secs(10);
 /// items the record names there are affected; items in other databases are
 /// served). Before, every act read every database's heads for the control
 /// partition's, database 0's, and waited for the silent one.
-///
-/// A read naming the account is not held to it here: it asks the heads of
-/// its partition's owner's home and of every other database first
-/// (`Spread::follow_owner`, an interim), and waits for the silent one.
 #[test]
 fn an_item_in_the_first_database_is_served_while_its_owners_home_is_silent() {
     // A runtime of the test's own, left without waiting: its members hold
@@ -880,7 +753,7 @@ fn an_act_on_an_account_moved_out_of_the_silent_database_is_handed_to_its_owner(
 /// And for an account the record places in the silent database itself, its
 /// group's own: never answered as done, never said to be the other group's,
 /// and no row of it made in database 0 (M2 6.2: only items the record names
-/// there are affected).
+/// there are affected): refused, naming database 1, within the bound.
 #[test]
 fn an_act_on_an_account_in_the_silent_database_is_not_handed_on() {
     handed_on(Landed::InTheSilent);
@@ -996,7 +869,10 @@ async fn handed_on_beside_a_silent_database(landed: Landed) -> Result<(), String
             (Landed::InTheSilent, Ok(())) => faults.push(format!(
                 "a {act} in the silent database was answered as done in {took:?}"
             )),
-            (Landed::InTheSilent, Err(_)) => {}
+            // Refused by name within the bound, to be asked again (M2 6.2).
+            (Landed::InTheSilent, Err(why))
+                if why.contains("the book's database 1")
+                    && took < 3 * meridian_changes::as_read::ANSWERS_WITHIN => {}
             (_, Ok(())) if took < SERVED_WITHIN => done += 1,
             _ => faults.push(format!(
                 "a {act} through the silent database's group took {took:?}: {answered:?}"
@@ -1116,7 +992,7 @@ async fn unrecorded_beside_a_gone_database() -> Result<(), String> {
 }
 
 /// A fixture's body run on a runtime of its own, as each test here is.
-fn run(body: impl std::future::Future<Output = Result<(), String>>) {
+pub(super) fn run(body: impl std::future::Future<Output = Result<(), String>>) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(8)
         .enable_all()

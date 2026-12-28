@@ -178,10 +178,13 @@ impl Deployed {
         format!("{server}/{}", self.made.name)
     }
 
-    fn login(&self, login: &str, password: &str) -> postgres::Client {
+    fn url(&self, login: &str, password: &str) -> String {
         let url = self.serving.replacen(SERVING, login, 1);
-        let url = url.replacen(SERVING_PASSWORD, password, 1);
-        postgres::Client::connect(&url, postgres::NoTls)
+        url.replacen(SERVING_PASSWORD, password, 1)
+    }
+
+    fn login(&self, login: &str, password: &str) -> postgres::Client {
+        postgres::Client::connect(&self.url(login, password), postgres::NoTls)
             .unwrap_or_else(|failed| panic!("{login} could not connect: {failed}"))
     }
 }
@@ -926,7 +929,11 @@ fn only_the_books_login_writes_account_rows() {
     );
     assert_eq!(now(&mut book, "ACC-1").unwrap(), None, "nothing placed");
     assert_eq!(place(&mut book, "ACC-1", "P0").expect("the book's"), "P0");
-    let as_lake = || Ok(deployed.login("meridian_lake", SERVING_PASSWORD));
+    let lake = deployed.url("meridian_lake", SERVING_PASSWORD);
+    let as_lake: std::sync::Arc<meridian_changes::as_read::OpenRecord> =
+        std::sync::Arc::new(move || {
+            postgres::Client::connect(&lake, postgres::NoTls).map_err(|e| e.to_string())
+        });
     let anyone = meridian_changes::assignment::Mover {
         holder: "lake-0".into(),
         seat: meridian_changes::token::Token {
@@ -934,7 +941,16 @@ fn only_the_books_login_writes_account_rows() {
             epoch: 3,
         },
     };
-    match move_to(&as_lake, "ACC-1", "P0", "P1", &anyone) {
+    let read = meridian_changes::account::last_change(&mut book, "ACC-1").unwrap();
+    match move_to(
+        &Default::default(),
+        &as_lake,
+        "ACC-1",
+        "P0",
+        "P1",
+        &anyone,
+        read,
+    ) {
         Err(meridian_changes::assignment::NotSet::Refused(words)) => assert!(
             words.starts_with(MOVE_REFUSED) && words.contains("meridian_lake"),
             "{words}"

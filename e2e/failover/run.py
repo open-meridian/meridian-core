@@ -3795,10 +3795,13 @@ def broker_health(s, when):
 
 def not_settled(s, when):
     """What a wait for every member found last, where it ended unsettled:
-    the clause that did not hold, and every broker server's health."""
+    the clause that did not hold, every pod not ready with its last line,
+    and every broker server's health."""
     ago = round(time.time() - UNSETTLED["at"]) if UNSETTLED["at"] else None
     s.note(f"{when}: not settled, at the last look ({'never looked' if ago is None else f'{ago} s ago'}): "
            f"{UNSETTLED['why'] or 'every member, database member and broker server ready'}")
+    for line in rollout.not_ready_said(NAMESPACE, RELEASE):
+        s.note(f"{when}: {line}")
     broker_health(s, when)
 
 
@@ -5119,15 +5122,15 @@ def lowering_refused(s, what, asked):
 
 
 def two_groups_two_databases(s):
-    """In ha, last before the restore: two writer groups, a lowering to one
-    refused with nothing changed (PO item 103, as ruled by item 111), then a
-    database added to each store (section 15, the online conversions),
+    """In ha, last before the restore: two writer groups and the book's
+    partitions, a lowering to one refused with nothing changed (PO item 103,
+    ruled by 111), then a database added to each store (section 15),
     under the driver's load; each rollout measured, and every lease handed
     over released. The restore to a time is then across each store's two
     databases."""
     since_ns = time.time_ns()
     if not groups_upgraded(s, "ha groups raised: two writer groups in ha", 2, False,
-                           "lake.writerGroups=2", "bor.writerGroups=2"):
+                           "lake.writerGroups=2", "bor.writerGroups=2", f"bor.partitions={BOOK_PARTITIONS}"):
         return
     no_lease_lapsed(s, "ha groups raised", since_ns)
     # Lowered in ha (PO item 103, as ruled by item 111, option B): refused.
@@ -8875,19 +8878,28 @@ def lake_named_as_recorded(s):
     is its ownership record row's, in each of the lake's databases (PR CI
     51017592445, ha-2: the lake named drive-data:drive group 1 by its
     members' count while the record placed it at group 0, and a move to
-    group 0 then went by no intent)."""
+    group 0 then went by no intent). One the record holds that is let go in
+    a database and open in none is served nowhere, and said; so is a record
+    with no table, which holds nothing to compare with."""
     if psql("select to_regclass('ownership_assignment') is not null") != "t":
+        s.check(False, "rebalance: the ownership record's table, ownership_assignment, is in the control database")
         return
     recorded = {item: int(group) for item, group in (
         line.rsplit("|", 1) for line in psql(
             "select item || '|' || writer_group from ownership_assignment where store = 'lake'").splitlines() if line)}
-    rows = []
+    rows, let_go = [], []
     for d, pod in store_databases("lake"):
-        said = psql("select dataset || '|' || coalesce(writer_group::text, '') from lake_partition "
-                    f"where closed_at is null and state <> '{LET_GO}'", pod=pod)
-        rows += [(d, name, int(group) if group else None) for name, group in (
-            line.rsplit("|", 1) for line in said.splitlines() if line)]
-    differ = lake_groups_differ(recorded, rows)
+        said = psql("select dataset || '|' || coalesce(writer_group::text, '') || '|' || state from lake_partition "
+                    "where closed_at is null", pod=pod)
+        for name, group, state in (line.rsplit("|", 2) for line in said.splitlines() if line):
+            if state == LET_GO:
+                let_go.append((d, name))
+            else:
+                rows.append((d, name, int(group) if group else None))
+    is_open = {name for _, name, _ in rows}
+    differ = lake_groups_differ(recorded, rows) + [
+        f"{name} is let go in database {d} and open in none" for d, name in let_go
+        if name not in is_open and (name in recorded or name.split("/")[0] in recorded)]
     s.check(not differ, "rebalance: each open lake range's row names the ownership record's writer group for it "
             f"({'; '.join(differ) or f'{len(rows)} rows, {len(recorded)} in the record'})")
 
@@ -9395,7 +9407,7 @@ def still_serving(moved):
 UPGRADE_FLOOR = rollout.FloorHeld()
 
 
-def floor_held(s, what, written=False, rolled_back=False):
+def floor_held(s, what, written=False, rolled_back=False, due=rollout.FLOOR_READERS):
     """The generation floor, where this checkout's chart carries it
     (rollout.floor_carried). After the upgrade (`written`): the ha arm's
     members hold leases, so the first to take its seat on this chart raised
@@ -9410,7 +9422,9 @@ def floor_held(s, what, written=False, rolled_back=False):
     an identity answered -- the second upgrade's -- raises nothing, a raise
     added names an identity the database was at since, and the identity it
     is at now is one listed -- but not while `rolled_back`, when the members
-    are the published release's and know no floor. Nothing where the chart
+    are the published release's and know no floor. The right to it is held
+    with it (rollout.floor_grant), for a pod of each component of `due`:
+    after a rollback, those with a copy left up. Nothing where the chart
     has none."""
     if not rollout.floor_carried(CHART):
         return
@@ -9422,6 +9436,8 @@ def floor_held(s, what, written=False, rolled_back=False):
         s.note(f"{what}: not judged, whether the floor still lists what it did before the upgrade: {UPGRADE_FLOOR.unheld}")
     s.check(not left, f"{what}: the generation floor {'written and ' if written else ''}standing "
             f"({'; '.join(left) or 'as written'})")
+    lost, asked = rollout.floor_grant(NAMESPACE, FULL, RELEASE, due, not rolled_back)
+    s.check(not lost, f"{what}: the right to the generation floor held ({'; '.join(lost) or ', '.join(asked) or 'no pod told it'})")
 
 
 # A page the dashboard gives a deployment admin signed in, and nobody else.
@@ -10144,7 +10160,7 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, b
                 f"{', as its store recorded it' if across else ''}"
                 + (f", {len(raised)} raise(s) on a new timeline" if raised and not lost else "")
                 + (f"; {'; '.join(lost[:3])}" if lost else "") + ")")
-    floor_held(s, "rolled back", rolled_back=True)
+    floor_held(s, "rolled back", rolled_back=True, due=sorted(leases))
     if dash and not across:
         session_read(s, dash, "rolled back")
     happens(lambda: not going_pods(), 300, every=5)
@@ -10619,7 +10635,9 @@ def sweep_moves_within(in_turn):
       order (`rebalance`), each move's gate and its switch bounded by
       moves.switchSeconds apiece (`warm_and_switch`).
     A move the sweep's first try aborted is not in it: its next try is a
-    pause later, and the class says so."""
+    pause later, and the class says so. Nor is the target group's takeover:
+    its writer's pod is ready before it holds its Lease and has raised its
+    ranges, and a sweep that finds it so leaves the range to the next."""
     return SWEEP_EVERY_S + 2 * SWITCH_SECONDS * max(1, in_turn)
 
 

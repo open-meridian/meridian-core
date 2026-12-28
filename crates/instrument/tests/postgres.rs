@@ -1092,3 +1092,6 @@ mod identity;
 
 #[path = "postgres/conformance.rs"]
 mod conformance;
+
+#[path = "postgres/schema_ahead.rs"]
+mod schema_ahead;

@@ -26,10 +26,10 @@ use crate::service::{self, Lake, ReadRequest};
 
 const NOW: i64 = 1_791_417_600_000_000_000; // 2026-10-08T00:00Z
 const HOUR: i64 = 3_600 * 1_000_000_000;
-const AAPL: &str = "INS-01JC28AAPL000000000000001";
+pub(crate) const AAPL: &str = "INS-01JC28AAPL000000000000001";
 const ES: &str = "INS-01JC28ESZ6000000000000001";
 const HELD_CALL: &str = "INS-01JC28AAPLC230000000000001";
-const CHAIN: &str = "tradier-1:options";
+pub(crate) const CHAIN: &str = "tradier-1:options";
 const OSI_CALL: &str = "AAPL  261120C00230000";
 const OSI_PUT: &str = "AAPL  261218P00200000";
 const DERIVED: &str = "signal-1:derived";
@@ -109,7 +109,7 @@ fn harness_with(store: Arc<dyn crate::Store>) -> Harness {
 
 /// One options dataset serving a chain's series, quotes, trades and
 /// statistics; signal-1 entitled to every field.
-fn configuration() -> EntitlementsChangedEvent {
+pub(crate) fn configuration() -> EntitlementsChangedEvent {
     let (instance, key) = CHAIN.split_once(':').unwrap();
     let derived = DatasetRef {
         dataset: DERIVED.into(),
@@ -232,7 +232,7 @@ fn field(path: &str, value: &str) -> TemplateFieldValue {
     }
 }
 
-fn series(key: &str, put_or_call: &str, strike: &str, expiration: &str) -> ListedSeries {
+pub(crate) fn series(key: &str, put_or_call: &str, strike: &str, expiration: &str) -> ListedSeries {
     ListedSeries {
         meta: meta(&format!("series:{key}"), AAPL, osi(key), ""),
         template_id: "TPL-LISTED-OPTION".into(),
@@ -251,7 +251,7 @@ fn series(key: &str, put_or_call: &str, strike: &str, expiration: &str) -> Liste
     }
 }
 
-fn quote(key: &str, bid: &str, ask: &str, at: i64) -> Quote {
+pub(crate) fn quote(key: &str, bid: &str, ask: &str, at: i64) -> Quote {
     let mut meta = meta(&format!("quote:{key}"), AAPL, osi(key), "");
     meta.as_mut().unwrap().valid_from_ns = at;
     Quote {
@@ -1027,7 +1027,8 @@ async fn a_signal_plugins_derived_series_and_saved_scenarios_are_kept_and_read()
 /// first page, and cuts each page after it from that answer, held until the
 /// last page is read; the pages are the answer a single read gives. A change
 /// to the configuration between pages is answered afresh, never from what
-/// was held under the old one.
+/// was held under the old one: a cursor whose rows it took away is refused,
+/// and the read asked again answers none of them.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_read_in_pages_is_answered_once_and_held_until_its_last_page() {
     let h = harness();
@@ -1041,7 +1042,7 @@ async fn a_read_in_pages_is_answered_once_and_held_until_its_last_page() {
     for chunk in rows.chunks(100) {
         record(&h, "quotes", chunk.to_vec()).unwrap();
     }
-    let page = |cursor: &str, size: u32| {
+    let asked = |cursor: &str, size: u32| {
         tokio::task::block_in_place(|| {
             h.lake.read(
                 ReadRequest {
@@ -1069,8 +1070,8 @@ async fn a_read_in_pages_is_answered_once_and_held_until_its_last_page() {
                 &envelope("signal-1"),
             )
         })
-        .unwrap()
     };
+    let page = |cursor: &str, size: u32| asked(cursor, size).unwrap();
     let key_of = |row: &Observation| row.meta().series_key[0].value.clone();
     let whole: Vec<String> = page("", 500).rows.iter().map(key_of).collect();
     assert_eq!(whole.len(), 250);
@@ -1098,11 +1099,12 @@ async fn a_read_in_pages_is_answered_once_and_held_until_its_last_page() {
     let mut withdrawn = configuration();
     withdrawn.entitlements.retain(|e| e.dataset != CHAIN);
     h.lake.configured(&withdrawn);
-    let after = page(&first.next_cursor, 100);
+    let refused = asked(&first.next_cursor, 100).unwrap_err();
     assert!(
-        after.rows.is_empty(),
-        "not entitled now: nothing served from the held answer"
+        refused.contains("ask again from the first page"),
+        "not entitled now: nothing served from the held answer: {refused}"
     );
+    assert!(page("", 100).rows.is_empty(), "not entitled now");
 }
 
 /// Step 3b (ruling 1062's carried item 3): core#67's hold is the record's.
@@ -1181,31 +1183,34 @@ fn quotes_page(h: &Harness, as_of_ns: i64, cursor: &str) -> service::ReadAnswer 
 }
 
 fn quotes_asked(h: &Harness, as_of_ns: i64, cursor: &str) -> Result<service::ReadAnswer, String> {
-    h.lake.read(
-        ReadRequest {
-            data_type: DataType::Quote,
-            subjects: subjects(AAPL),
-            kinds: vec![],
-            interval_ns: 0,
-            sources: None,
-            at_ns: 0,
-            business_date: String::new(),
-            valid_from_ns: 0,
-            valid_until_ns: 0,
-            as_of_ns,
-            page_size: 100,
-            cursor: cursor.into(),
-            after: None,
-            tenors: vec![],
-            published_as_of_ns: 0,
-            series_keys: vec![],
-            all_series: true,
-            dates: None,
-            window: Default::default(),
-            fields: Vec::new(),
-        },
-        &envelope("signal-1"),
-    )
+    h.lake
+        .read(quotes_request(as_of_ns, cursor), &envelope("signal-1"))
+}
+
+/// A page of the quotes of every series of AAPL's chain.
+pub(crate) fn quotes_request(as_of_ns: i64, cursor: &str) -> ReadRequest {
+    ReadRequest {
+        data_type: DataType::Quote,
+        subjects: subjects(AAPL),
+        kinds: vec![],
+        interval_ns: 0,
+        sources: None,
+        at_ns: 0,
+        business_date: String::new(),
+        valid_from_ns: 0,
+        valid_until_ns: 0,
+        as_of_ns,
+        page_size: 100,
+        cursor: cursor.into(),
+        after: None,
+        tenors: vec![],
+        published_as_of_ns: 0,
+        series_keys: vec![],
+        all_series: true,
+        dates: None,
+        window: Default::default(),
+        fields: Vec::new(),
+    }
 }
 
 fn a_chain_of(h: &Harness, series: usize) {

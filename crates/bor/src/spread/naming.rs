@@ -7,7 +7,8 @@
 use super::shares::Found;
 use super::Spread;
 use crate::postgres::{answering_naming, Answered, NotOpened, PostgresStore, Share};
-use crate::store::{Result, StoreError, CONTROL_PARTITION};
+use crate::store::{Result, Store, StoreError, CONTROL_PARTITION};
+use meridian_bus::routing::asked;
 
 /// What the account's rows, beside its partition's head, say of an answer.
 enum Placed {
@@ -107,6 +108,144 @@ impl Spread {
             }
             read => Ok(read?),
         }
+    }
+
+    /// The store asked whose `partition` is: its database's where this
+    /// member's view holds it its group's, else its group's home's.
+    pub(super) fn asked_at(&self, partition: &str) -> &PostgresStore {
+        self.database(match self.groups.owns(partition) {
+            true => self.of(partition),
+            false => meridian_changes::databases::of_group(self.groups.mine(), self.count()),
+        })
+    }
+
+    /// `account_id` placed first, by `key`, under the hold an act of an
+    /// account placed there is under ([`Store::act_stamped`]; M5 5.3): its
+    /// partition let go, or not opened yet, is waited for within it, each
+    /// try from a fresh look, and past it the act is to be asked again.
+    pub(super) fn placed_first_held(&self, account_id: &str, key: &str) -> Result<String> {
+        let mut partition = crate::store::placement_of(key, self.partition_count());
+        let mut raised_again = false;
+        crate::moves::holding(crate::moves::hold_now(), || loop {
+            // What an earlier try was refused for is not this one's.
+            asked::forget();
+            let words = match self.placed_first_now(account_id, key, &mut partition) {
+                Err(StoreError::Unavailable(words)) if meridian_changes::is_not_served(&words) => {
+                    words
+                }
+                placed => return placed,
+            };
+            // Whose it is, before why it is not served here: a partition
+            // that left this member's group is "not the owner". Its head is
+            // asked only where a move holds it, never one in a database that
+            // may be silent (E3). A record not read names no owner.
+            let moving = meridian_changes::moves::is_opened_not_yet(&words);
+            match self.asked_at(&partition).looked_at(&partition, moving) {
+                Err(StoreError::NotOwned { group, .. }) if group == self.groups.mine() => {}
+                Err(refused) if refused.names_an_owner() => return Err(refused),
+                _ => {}
+            }
+            // Its database raised again, once an act.
+            if !std::mem::replace(&mut raised_again, true) && self.raise_again()? {
+                continue;
+            }
+            self.route_again(&partition);
+            return Err(match moving {
+                true => StoreError::Held(words),
+                false => StoreError::Unavailable(words),
+            });
+        })?
+    }
+
+    /// One try of [`Self::placed_first_held`]: in the record first, where it
+    /// is wired (M2 4.5). Its answer is the `partition`, the first
+    /// placement's where it was placed already, and the book's row is made in
+    /// that partition's database, with its journal. Placed since by
+    /// another act and moved, its newest change by the record no first
+    /// placement: nothing here is waited for, and the inner refusal says so
+    /// at once, the act itself to find the account where it is.
+    fn placed_first_now(
+        &self,
+        account_id: &str,
+        key: &str,
+        partition: &mut String,
+    ) -> Result<Result<String>> {
+        if let Err(unserved) = self.served(partition) {
+            // Placed since by another act, it may have moved off it.
+            if !matches!(self.placement_needed(account_id), Ok(false)) {
+                return Err(unserved);
+            }
+        }
+        *partition = match self.own().placed_in_record(account_id, partition) {
+            Err(moved @ StoreError::Held(_)) => return Ok(Err(moved)),
+            placed => placed?,
+        };
+        self.placed_first_in(account_id, key, partition).map(Ok)
+    }
+
+    /// `partition`'s item served here, else refused by name, its database
+    /// never waited on (E3).
+    fn served(&self, partition: &str) -> Result<()> {
+        let store = self.database(self.of(partition));
+        store.serves(partition).map_err(StoreError::Unavailable)
+    }
+
+    /// `account_id`'s first row in the book, in `partition`, where the
+    /// record placed it ([`PostgresStore::place_first_at`]). That partition
+    /// is found first as an act of an account placed there finds it, and no
+    /// row made where such an act is refused: another writer group's, for a
+    /// request the broker delivered, is "not the owner" with its facts (M5
+    /// 5.3); this one's, moved here and not opened yet, is opened from the
+    /// record (M2 4.2 step 5). Its head let go here all the same: held
+    /// ([`Self::held_for_its_open`]).
+    fn placed_first_in(&self, account_id: &str, key: &str, partition: &str) -> Result<String> {
+        let wired = self.own().looks_up_in_record();
+        if wired {
+            match self.asked_at(partition).looked_at(partition, false) {
+                // In another of its group's databases than this member knew.
+                Err(StoreError::NotOwned { group, .. }) if group == self.groups.mine() => {
+                    PostgresStore::read_owners_from(&self.stores).map_err(
+                        |unread| match unread {
+                            StoreError::Unavailable(words) => StoreError::RecordUnread(words),
+                            unread => unread,
+                        },
+                    )?;
+                }
+                looked => looked?,
+            }
+            self.served(partition)?;
+            self.database(self.of(partition)).opens_first(partition)?;
+        }
+        let store = self.database(self.of(partition));
+        match store.place_first_at(account_id, key, partition) {
+            Err(StoreError::Held(words)) if wired => Err(self.held_for_its_open(partition, words)?),
+            placed => placed,
+        }
+    }
+
+    /// What a first act is answered where `partition`'s head is let go in
+    /// the database this member holds it in (`words`): held for its open, as
+    /// an act of an account placed there is, once the record is read for
+    /// whose it is by now. Another group's: "not the owner", with its facts.
+    /// This group's in another of its databases: learnt, for the next try.
+    fn held_for_its_open(&self, partition: &str, words: String) -> Result<StoreError> {
+        let mine = self.groups.mine();
+        match self.asked_at(partition).looked_at(partition, true) {
+            Err(StoreError::NotOwned { group, .. }) if group == mine => {}
+            looked => looked?,
+        }
+        let Some(row) = self.own().row_in_record(partition)? else {
+            return Ok(StoreError::Held(words));
+        };
+        let store = self.database(self.of(partition));
+        if store.learnt_elsewhere(partition, &row)? {
+            self.route_again(partition);
+        } else if !asked::delivered() && row.moving_to.is_none() && row.writer_group != mine {
+            // The book's own jobs skip "not the owner" in silence, as its
+            // owner's to do; of an account with no row, no owner's job does.
+            return Ok(StoreError::NotPlaced(words));
+        }
+        Ok(StoreError::Held(words))
     }
 
     /// [`Self::read_held`], as the record and the databases stand now: held

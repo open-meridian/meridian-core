@@ -28,9 +28,10 @@
 //! that a committed row evicts is queued for the loader, so the next read of
 //! it is not the record's.
 //!
-//! **Same answer.** Only a read of the latest now (no `as_of_ns`, no valid
-//! time, no published-time cut, not every version) or a listing as of now is
-//! answered from memory, and only when every key it names is held; any
+//! **Same answer.** Only a read of the latest now (no `as_of_ns` but the
+//! lake's own cut-off, none a cursor carried, no valid time, no
+//! published-time cut, not every version) or a listing as of now is answered
+//! from memory, and only when every key it names is held; any
 //! other read, and a read naming a key not yet held, goes to the record --
 //! never partly from memory (DAM requirement 10).
 //!
@@ -63,7 +64,9 @@ use crate::store::{
 };
 
 mod counts;
+mod follow;
 mod lru;
+mod taken;
 
 pub use counts::{COUNTS_BEHIND_AT_MOST, COUNT_PAUSE_FIRST};
 
@@ -71,6 +74,7 @@ pub use counts::{COUNTS_BEHIND_AT_MOST, COUNT_PAUSE_FIRST};
 pub(crate) use counts::{pause_after, NO_THREAD_FOR_A_COUNT};
 use counts::{Count, Turn};
 use lru::Lru;
+pub(crate) use taken::row_place;
 
 /// The bounds of each layer, in bytes, from the chart's values.
 #[derive(Debug, Clone, Copy)]
@@ -131,6 +135,7 @@ pub mod noted {
     /// A read begins: nothing noted yet.
     pub fn begin() {
         READS.with(|held| held.set((0, 0, None)));
+        super::taken::marked_at(Default::default());
     }
 
     /// Whether every row read this read made was answered from memory, and
@@ -201,6 +206,8 @@ struct Layer {
     /// Keys asked and not held, waiting for the loader.
     wanted_latest: BTreeSet<LatestKey>,
     wanted_listings: BTreeSet<ListingKey>,
+    /// Up to where each dataset held was taken.
+    taken: taken::Taken,
 }
 
 /// What a row costs held, roughly: its slot, its boxed message, and its
@@ -279,10 +286,13 @@ fn pruned(rows: Vec<Observation>) -> Vec<Observation> {
 }
 
 /// Whether a read is one memory may answer: the latest in force at the
-/// latest valid time, as recorded by now or by a cut-off at or after every
-/// row each key held reflects (checked key by key).
+/// latest valid time, as recorded by now or by the lake's own cut-off
+/// ([`crate::reader::cut_off_its_own`]). A time its caller names, and a later
+/// page's, is the record's: memory holds what a key answers now, and an
+/// assessment, a rate, an amendment or a removal since is no row of it.
 pub(crate) fn answers_latest(query: &Query) -> bool {
     query.latest_only
+        && crate::reader::latest_cut(query.as_of_ns)
         && matches!(query.when, When::Latest { at_ns: 0 })
         && query.published_as_of_ns == 0
         && !crate::store::every_version(query)
@@ -435,6 +445,7 @@ impl HotStore {
                 loading_listings: HashMap::new(),
                 wanted_latest: BTreeSet::new(),
                 wanted_listings: BTreeSet::new(),
+                taken: taken::Taken::new(meridian_budget::permits_from_env()),
             }),
             wake: Condvar::new(),
             groups: std::sync::RwLock::new(meridian_changes::groups::Groups::one()),
@@ -614,9 +625,16 @@ impl HotStore {
         true
     }
 
+    /// Its member's place is what it has applied, not this layer's to keep.
+    pub(crate) fn followed(&self) {
+        self.layer().taken.followed = true;
+    }
+
     fn load_latest(&self, key: LatestKey) {
         let (dataset, code, subject) = key.clone();
+        let begun = self.begun(&dataset).then_some(code).ok_or(());
         let (read, from) = meridian_changes::held::noting(|| {
+            let code = begun?;
             let data_type = DataType::from_code(code).ok_or(())?;
             self.inner
                 .read(&Query {
@@ -647,14 +665,10 @@ impl HotStore {
         }
         // What the writer committed while it loaded, applied again where
         // the record already held it.
-        let held: HashSet<u64> = rows.iter().map(|row| row.meta().sequence).collect();
         let from: BTreeSet<usize> = from.into_iter().chain(loading.from).collect();
-        rows.extend(
-            loading
-                .rows
-                .into_iter()
-                .filter(|row| !held.contains(&row.meta().sequence)),
-        );
+        let held: HashSet<_> = rows.iter().map(row_place).collect();
+        let since = loading.rows.into_iter();
+        rows.extend(since.filter(|row| !held.contains(&row_place(row))));
         let newest_ns = newest(&rows);
         let rows = pruned(rows);
         let size = cost_of(&rows);
@@ -671,6 +685,7 @@ impl HotStore {
 
     fn load_listing(&self, key: ListingKey) {
         let (dataset, subject) = key.clone();
+        let begun = self.begun(&dataset);
         let (read, from) =
             meridian_changes::held::noting(|| self.inner.listing(&[dataset], &[subject], 0));
         let mut layer = self.layer();
@@ -680,7 +695,7 @@ impl HotStore {
         let Ok(listed) = read else {
             return;
         };
-        if loading.spoiled || !loading.rows.is_empty() {
+        if !begun || loading.spoiled || !loading.rows.is_empty() {
             // A series committed while it loaded: loaded again when asked.
             return;
         }
@@ -688,14 +703,19 @@ impl HotStore {
         layer.listings.put(key, Listing { listed, from }, size);
     }
 
-    /// A batch committed in the store databases `from`: its rows applied
-    /// to what each key holds, each key then held to those databases too.
-    fn committed(&self, dataset: &str, rows: &[Observation], from: &BTreeSet<usize>) {
-        let mut layer = self.layer();
-        if !rows.is_empty() {
-            self.counts_changed();
-        }
-        for row in rows {
+    /// `rows` of a dataset applied to what each key holds, each then held to
+    /// the store databases `from` too.
+    fn apply<'a>(
+        &self,
+        layer: &mut Layer,
+        dataset: &str,
+        rows: impl Iterator<Item = &'a Observation>,
+        from: &BTreeSet<usize>,
+    ) {
+        for (at, row) in rows.enumerate() {
+            if at == 0 {
+                self.counts_changed();
+            }
             let code = row.data_type().code();
             for subject in row.subjects() {
                 let key = (dataset.to_string(), code, subject.clone());
@@ -755,6 +775,7 @@ impl HotStore {
     /// added: everything held of it evicted, every load of it spoiled.
     fn evict_dataset(&self, dataset: &str) {
         let mut layer = self.layer();
+        layer.taken.drop_dataset(dataset);
         layer.latest.retain(|(held, _, _)| held != dataset);
         layer.listings.retain(|(held, _)| held != dataset);
         for (key, loading) in layer.loading_latest.iter_mut() {
@@ -770,52 +791,9 @@ impl HotStore {
         self.counts_changed();
     }
 
-    /// A reader member's following (contract v30, stage B): changes the
-    /// writer committed to `partition`, applied to what is held as the
-    /// writer's own commit applies them -- a dataset's rows added, anything
-    /// else that could change what its keys answer evicting the dataset --
-    /// and a closed day's amendment or an assessment, which can change any
-    /// dataset's rows, evicting everything held.
-    pub fn follow(&self, partition: &str, changes: &[meridian_changes::Change]) {
-        if partition == meridian_changes::CONTROL {
-            let amended = changes.iter().any(|change| {
-                change.kind == crate::store::CONTROL_CLOSED_DAY
-                    || change.kind == crate::store::CONTROL_ASSESSMENT
-            });
-            if amended {
-                self.evict_all();
-            }
-            return;
-        }
-        // A range's rows are its dataset's (step 3d).
-        let partition = crate::range::dataset_of(partition);
-        let mut rows = Vec::with_capacity(changes.len());
-        for change in changes {
-            // Rows served and not kept were never the record's, nor held.
-            if change.kind == "served" {
-                continue;
-            }
-            match DataType::named(&change.kind)
-                .and_then(|data_type| Observation::decode(data_type, &change.body).ok())
-            {
-                Some(row) => rows.push(row),
-                None => {
-                    self.evict_dataset(partition);
-                    return;
-                }
-            }
-        }
-        self.committed(partition, &rows, &BTreeSet::new());
-    }
-
-    /// Everything held of a dataset dropped: a reader's partition whose
-    /// changes it did not follow.
-    pub fn forget_dataset(&self, dataset: &str) {
-        self.evict_dataset(crate::range::dataset_of(dataset));
-    }
-
     fn evict_all(&self) {
         let mut layer = self.layer();
+        layer.taken.drop_all();
         layer.latest.retain(|_| false);
         layer.listings.retain(|_| false);
         for loading in layer.loading_latest.values_mut() {
@@ -837,7 +815,7 @@ impl HotStore {
         let datasets: BTreeSet<&String> = query.datasets.iter().collect();
         let mut missing = Vec::new();
         let mut out = Vec::new();
-        let mut seen: HashSet<(String, u64)> = HashSet::new();
+        let mut seen = HashSet::new();
         let mut from = BTreeSet::new();
         for dataset in &datasets {
             for subject in &subjects {
@@ -854,9 +832,7 @@ impl HotStore {
                                 || query.kinds.contains(&row.kind()))
                                 && (query.interval_ns == 0
                                     || row.interval_ns() == query.interval_ns);
-                            if wanted
-                                && seen.insert((row.dataset().to_string(), row.meta().sequence))
-                            {
+                            if wanted && seen.insert(row_place(row)) {
                                 out.push(row.clone());
                             }
                         }
@@ -870,16 +846,19 @@ impl HotStore {
             self.wake.notify_one();
             return None;
         }
+        if !layer.taken.answers(&query.datasets) {
+            return None;
+        }
         out.sort_by(|a, b| (a.dataset(), a.meta().sequence).cmp(&(b.dataset(), b.meta().sequence)));
         Some((out, from))
     }
 
     fn listing_from_memory(
         &self,
-        datasets: &[String],
+        named: &[String],
         subjects: &[String],
     ) -> Option<(Vec<Listed>, BTreeSet<usize>)> {
-        let mut layer = self.layer();
+        let (mut layer, datasets) = (self.layer(), named);
         let subjects: BTreeSet<&String> = subjects.iter().collect();
         let datasets: BTreeSet<&String> = datasets.iter().collect();
         let mut missing = Vec::new();
@@ -902,7 +881,7 @@ impl HotStore {
             self.wake.notify_one();
             return None;
         }
-        Some((out, from))
+        layer.taken.answers(named).then_some((out, from))
     }
 }
 
@@ -911,10 +890,9 @@ impl Store for HotStore {
         let sending = self.sending();
         let (done, from) =
             meridian_changes::held::noting(|| self.inner.record(dataset, rows, now_ns));
-        let done = done?;
+        let done = done.inspect_err(|failed| self.unanswered(dataset, failed))?;
         self.confirmed(sending);
-        // INTERIM(v32): at a writer, a read of the latest rows, or of the series listed, that is answered from memory between a row's commit and its being taken into memory lacks that row and is marked at the database's head, past it, so a caller that catches up from that mark never hears the row; ended by rows PR 1c, a mark no further than what memory has taken where memory answered
-        self.committed(dataset, &done.rows, &from);
+        self.committed(dataset, &[&done], &from);
         Ok(done)
     }
 
@@ -933,9 +911,7 @@ impl Store for HotStore {
             self.confirmed(sending);
         }
         // Held in the parts' order, as they were numbered.
-        for part in done.iter().flatten() {
-            self.committed(dataset, &part.rows, &from);
-        }
+        self.ended(dataset, done.iter(), &from);
         done
     }
 
@@ -1038,13 +1014,18 @@ impl Store for HotStore {
         let datasets: Vec<String> = batch.parts.iter().map(|(d, _)| d.clone()).collect();
         let (done, from) =
             meridian_changes::held::noting(|| self.inner.record_write_ahead(batch, now_ns));
-        let done = done?;
-        for (dataset, part) in datasets.iter().zip(&done) {
-            if let Ok(part) = part {
-                self.committed(dataset, &part.rows, &from);
+        let named: BTreeSet<&String> = datasets.iter().collect();
+        for dataset in named {
+            match &done {
+                Ok(done) => {
+                    let parts = datasets.iter().zip(done);
+                    let its = parts.filter(|(of, _)| *of == dataset);
+                    self.ended(dataset, its.map(|(_, part)| part), &from);
+                }
+                Err(failed) => self.unanswered(dataset, failed),
             }
         }
-        Ok(done)
+        done
     }
 
     fn write_ahead_found(
@@ -1080,9 +1061,13 @@ impl Store for HotStore {
         reason: &str,
         now_ns: i64,
     ) -> Result<meridian_domain::v1::PartitionSplit> {
-        // Nothing a split changes is what a key answers: its rows stay.
-        self.inner
-            .split_partition(partition, split_by, reason, now_ns)
+        // Nothing a split changes is what a key answers: its rows stay. Its
+        // places do not: a child's numbers go on from its parent's.
+        let split = self
+            .inner
+            .split_partition(partition, split_by, reason, now_ns);
+        self.evict_dataset(crate::range::dataset_of(partition));
+        split
     }
 
     fn splits(&self) -> Result<Vec<meridian_domain::v1::PartitionSplit>> {
@@ -1115,8 +1100,21 @@ impl Store for HotStore {
         shard: Option<&crate::store::ShardStamp>,
         now_ns: i64,
     ) -> Result<Recorded> {
-        self.inner
-            .serve_unkept(dataset, rows, readers, shard, now_ns)
+        let served = self
+            .inner
+            .serve_unkept(dataset, rows, readers, shard, now_ns);
+        // Kept nowhere, and numbered as any batch is: the place moves over
+        // them, or it would stay under them.
+        match &served {
+            Ok(served) => {
+                let kept = self.layer().taken.took(dataset, &[served]);
+                if !kept {
+                    self.evict_dataset(dataset);
+                }
+            }
+            Err(failed) => self.unanswered(dataset, failed),
+        }
+        served
     }
 
     fn read(&self, query: &Query) -> Result<Vec<Observation>> {
@@ -1255,7 +1253,26 @@ impl Store for HotStore {
         &self,
         datasets: &[String],
     ) -> (BTreeMap<String, u64>, BTreeMap<String, String>) {
-        self.inner.heads_apart(datasets)
+        // Of the latest, each dataset where memory stands: it reads no head,
+        // and a row committed and not taken yet is past the mark. Those
+        // memory has no place of are the store's to say.
+        let latest = !crate::reader::marks_the_past();
+        let (mut heads, mut asked) = (BTreeMap::new(), Vec::new());
+        for of in datasets.chunks(1) {
+            let held = (latest && self.holds(of)).then(|| self.layer().taken.heads_of(of));
+            match held.flatten() {
+                Some(places) => heads.extend(places),
+                None => asked.extend_from_slice(of),
+            }
+        }
+        let mut unread = BTreeMap::new();
+        if !asked.is_empty() {
+            let (rest, silent) = self.inner.heads_apart(&asked);
+            heads.extend(rest);
+            unread = silent;
+        }
+        taken::marked_at(heads.clone());
+        (heads, unread)
     }
 
     fn counts(&self) -> Result<BTreeMap<String, (u64, u64)>> {
@@ -1312,6 +1329,13 @@ impl Store for HotStore {
 
     fn keep_alias(&self, replaced: &str, stays: &str, at_ns: i64) -> Result<()> {
         self.inner.keep_alias(replaced, stays, at_ns)
+    }
+
+    fn keep_aliases(
+        &self,
+        aliases: &[(String, String, i64)],
+    ) -> (usize, Option<crate::store::StoreError>) {
+        self.inner.keep_aliases(aliases)
     }
 
     fn anchors(

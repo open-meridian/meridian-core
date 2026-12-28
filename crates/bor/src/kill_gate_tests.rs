@@ -251,7 +251,7 @@ async fn a_pause_or_a_stop_refuses_release_place_pick_and_raise_and_records_the_
     }
     let released = release(&w, &d.proposed).await.unwrap();
     // Its entry records the control sequence its gate read (K9).
-    let control = w.store.heads().unwrap()["control"];
+    let control = w.store.heads().unwrap()["control"].sequence;
     let entry = w
         .store
         .journal(ACC)
@@ -376,7 +376,7 @@ async fn the_control_sequence_recorded_is_the_one_the_gates_read_held() {
         ..Default::default()
     };
     instruct(&w, &all, TradingInstructionValue::Pause).await;
-    let paused = w.store.heads().unwrap()[crate::store::CONTROL_PARTITION];
+    let paused = w.store.heads().unwrap()[crate::store::CONTROL_PARTITION].sequence;
     match tokio::task::block_in_place(|| crate::kill_gate::read_control(&writer)) {
         crate::kill_gate::ControlRead::Read {
             sequence,

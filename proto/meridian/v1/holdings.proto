@@ -538,9 +538,10 @@ enum HoldingSide {
 message RecordHoldingReply {
   string holding_id = 1;
 
-  // True when the row carried an instrument and updated a position. False for
-  // an unresolved row, which updates nothing, because there is no position to
-  // update until the deployment knows what it holds.
+  // True when the row carried an instrument, also where the position already
+  // held what the row says and nothing moved. False for an unresolved row,
+  // which updates nothing, because there is no position to update until the
+  // deployment knows what it holds.
   bool resolved = 2;
 }
 

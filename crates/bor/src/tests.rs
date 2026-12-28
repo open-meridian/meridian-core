@@ -2493,7 +2493,7 @@ async fn a_readers_books_follow_the_change_log_and_it_acts_on_nothing() {
         crate::reader::ReaderStore::new(store.clone(), None, 1 << 20, Arc::new(Default::default));
     let before = reader.book(ACC).unwrap();
     assert_eq!(reader.held().0, 1, "held once read");
-    let head = Store::heads(store.as_ref()).unwrap()["P0"];
+    let head = Store::heads(store.as_ref()).unwrap()["P0"].sequence;
     send(
         &bus,
         RECORD_BREAK,
@@ -2515,6 +2515,10 @@ async fn a_readers_books_follow_the_change_log_and_it_acts_on_nothing() {
     reader.follow(&changes);
     assert_eq!(reader.held().0, 0, "the account's book forgotten");
     let after = reader.book(ACC).unwrap();
+    // One let go forgets it too, though it is not followed.
+    assert_eq!(reader.held().0, 1);
+    reader.let_go(&changes);
+    assert_eq!(reader.held().0, 0, "the account's book forgotten");
     assert!(after.entries.len() > before.entries.len());
     assert_eq!(after.breaks.len(), before.breaks.len() + 1);
     // Every act the writer's.
@@ -2529,7 +2533,6 @@ async fn a_readers_books_follow_the_change_log_and_it_acts_on_nothing() {
 /// answered -- a book not held, or past its wait -- the primary's.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_book_readers_reply_says_the_position_it_was_answered_at() {
-    use meridian_bus::read_after::AllHeads;
     use meridian_domain::v1::{ListLifecycleEventsReply, ListLifecycleEventsRequest};
 
     let bus = Arc::new(Bus::single(
@@ -2557,9 +2560,9 @@ async fn a_book_readers_reply_says_the_position_it_was_answered_at() {
     )
     .await
     .unwrap();
-    let ahead = Store::heads(store.as_ref()).unwrap()[&partition];
+    let ahead = Store::heads(store.as_ref()).unwrap()[&partition].sequence;
     assert!(
-        ahead > applied_to[&partition],
+        ahead > applied_to[&partition].sequence,
         "the writer committed past what the reader applied"
     );
 
@@ -2580,12 +2583,9 @@ async fn a_book_readers_reply_says_the_position_it_was_answered_at() {
     ));
     serve(reading_bus.clone(), reader, bus.clock());
     let primary = store.clone();
-    reading_bus.reads_after().keep_primary(
-        crate::writer::DOMAIN,
-        Arc::new(AllHeads(move || {
-            Store::heads(primary.as_ref()).map_err(|failed| failed.to_string())
-        })),
-    );
+    reading_bus
+        .reads_after()
+        .keep_primary(crate::writer::DOMAIN, crate::writer::position(primary));
     reading_bus
         .reads_after()
         .set_bound(std::time::Duration::from_millis(50));
@@ -2634,7 +2634,7 @@ async fn a_book_readers_reply_says_the_position_it_was_answered_at() {
     // though it did not wait (a session's next read never behind it).
     assert_eq!(events(None).await, ahead);
     // From the books it holds: its own applied position.
-    assert_eq!(events(None).await, applied_to[&partition]);
+    assert_eq!(events(None).await, applied_to[&partition].sequence);
     // Naming the writer's head, past its wait: from the primary, the
     // primary's.
     assert_eq!(events(Some(ahead)).await, ahead);

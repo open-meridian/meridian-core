@@ -5,6 +5,8 @@ use meridian_changes::{Change, ChangeLog, Page, ReadChangesReply, ReadError};
 use super::*;
 
 mod at_a_broker;
+mod followed;
+mod lineage;
 mod ready;
 pub(super) use ready::{count, follow_as};
 mod refused;
@@ -170,6 +172,7 @@ async fn a_catch_up_that_found_the_head_below_and_a_read_back_that_found_it_whol
 struct Applied {
     changes: Mutex<Vec<u64>>,
     resets: Mutex<Vec<String>>,
+    let_go: Mutex<Vec<u64>>,
 }
 
 impl Apply for Applied {
@@ -181,6 +184,10 @@ impl Apply for Applied {
     }
     fn reset(&self, partition: &str) {
         self.resets.lock().unwrap().push(partition.to_string());
+    }
+    fn let_go(&self, _: &str, changes: &[Change]) {
+        let sequences = changes.iter().map(|c| c.sequence);
+        self.let_go.lock().unwrap().extend(sequences);
     }
 }
 
@@ -271,7 +278,7 @@ async fn a_reader_holds_what_the_primary_holds_as_soon_as_its_writer_answers() {
     });
     let member = Member::reader_of("bor", "book", Duration::from_secs(5));
     // Started knowing nothing of P0.
-    let followed = crate::member::Followed::from_heads([]);
+    let followed = crate::member::Followed::from_heads::<u64>([]);
     member
         .read(&bus, followed.clone(), applied.clone(), Arc::new(heads))
         .unwrap();
@@ -309,7 +316,7 @@ async fn an_instrument_reader_started_before_its_writer_served_catches_up() {
     let primary = LogHeads::listing(log.clone(), &["P0", meridian_changes::CONTROL]);
     let member = Member::reader_of("instrument", "reference", Duration::from_secs(5));
     // Started knowing nothing, as the instrument reader starts.
-    let followed = crate::member::Followed::from_heads([]);
+    let followed = crate::member::Followed::from_heads::<u64>([]);
     member
         .read(&bus, followed.clone(), applied.clone(), Arc::new(primary))
         .unwrap();
@@ -466,6 +473,8 @@ struct Shape {
     refused: std::collections::HashSet<String>,
     /// Each catch-up asked: its partition, and the sequence it read after.
     asked: Vec<(String, u64)>,
+    /// How many catch-ups were asked by each ask of `control`, a tick's.
+    ticks: Vec<usize>,
     /// Read-backs refused: every read of one change, as a writer's reads
     /// time out under load, while its catch-ups and `control` answer.
     refuse_read_backs: bool,
@@ -597,6 +606,10 @@ impl ChangeLog for Record {
             }
             if partition == meridian_changes::CONTROL {
                 shape.controls += 1;
+            }
+            if partition == meridian_changes::CONTROL && !shape.heads.contains_key(partition) {
+                let asked = shape.asked.len();
+                shape.ticks.push(asked);
                 return Ok(ReadChangesReply {
                     head: 0,
                     epoch: shape.control_epoch,

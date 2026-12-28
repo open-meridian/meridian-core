@@ -181,11 +181,6 @@ subscriber = "crates/lake/src/service.rs"
 why = "INTERIM(v32): the lake's count of a plugin's misses loses a dropped one, which nothing sends again; until a re-sender a test shows"
 
 [[write_path_exceptions]]
-topic = "platform.reference.event.instrument-replaced"
-subscriber = "crates/lake/src/service.rs"
-why = "INTERIM(v32): the lake keeps the replaced ID's alias from the event alone, with no sweep as the street and the book have; until a re-sender a test shows"
-
-[[write_path_exceptions]]
 topic = "platform.reference.event.instrument-pulled"
 subscriber = "crates/instrument/src/lib.rs"
 why = "INTERIM(v32): kept from the conductor's answer to an ask; the store asks again at the licence list's pace (ask_again_forever), which no test shows for a pull it lost"

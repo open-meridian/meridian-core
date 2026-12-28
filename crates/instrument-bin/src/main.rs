@@ -13,6 +13,7 @@
 
 use std::sync::Arc;
 
+use meridian_instrument::store::StoreError;
 use meridian_instrument::{InstrumentService, PostgresStore};
 use meridian_member::{
     bus_from_env, clock, on_runtime, report_inward_forever, required, shutdown, var,
@@ -56,6 +57,20 @@ impl meridian_member::member::Apply for RecordsFollow {
     fn reset(&self, _: &str) {
         self.0.follow();
     }
+
+    /// Never asked: its store is in one database, and starts whole.
+    fn let_go(&self, partition: &str, _: &[meridian_changes::Change]) {
+        self.reset(partition);
+    }
+}
+
+/// The store's schema checked at a start: waited for until its migrate has
+/// finished, refused where a newer release migrated it, which no wait ends.
+fn verified(store: &PostgresStore) -> Result<(), Wait> {
+    store.verify().map_err(|failed| match failed {
+        StoreError::SchemaAhead(_) => Wait::Refused(failed.to_string()),
+        _ => Wait::NotYet(failed.to_string()),
+    })
 }
 
 fn run() -> Result<(), String> {
@@ -96,6 +111,19 @@ fn run() -> Result<(), String> {
         // The changes the migration's own writes leave dated by the
         // deployment's clock, as a serving process's are (re-review R2).
         meridian_changes::set_clock(clock());
+        // From before the ownership record: refused before anything is
+        // applied to it.
+        meridian_member::before_the_record::refused(
+            "the instrument store's database",
+            &url,
+            meridian_member::before_the_record::Before::Column {
+                first: "instrument",
+                table: "instrument_writer_took_over",
+                column: "generation",
+                begun: "instrument_schema_version",
+                latest: meridian_instrument::postgres::SCHEMA_VERSION.into(),
+            },
+        )?;
         meridian_member::migrate_once_it_answers(
             "the instrument store's database",
             &url,
@@ -129,11 +157,7 @@ fn run() -> Result<(), String> {
         "the instrument store's database",
         &url,
         |url| PostgresStore::connect(url, 8).map_err(|failed| failed.to_string()),
-        |store| {
-            store
-                .verify()
-                .map_err(|failed| Wait::NotYet(failed.to_string()))
-        },
+        verified,
     )?);
     // The deployment every change is made in, its time, and the writer's
     // epoch, adopted before it serves (step 3a; ruling 1060).
@@ -151,11 +175,7 @@ fn run() -> Result<(), String> {
             "the instrument store's read replica",
             "MERIDIAN_INSTRUMENT_READ_DATABASE_URL",
             |url| PostgresStore::connect(url, 4).map_err(|failed| failed.to_string()),
-            |store| {
-                store
-                    .verify()
-                    .map_err(|failed| Wait::NotYet(failed.to_string()))
-            },
+            verified,
         )?
         .map(Arc::new)
     } else {
@@ -220,7 +240,7 @@ fn run() -> Result<(), String> {
             InstrumentService::new(bus.clone(), reading, clock()).serve_reads();
             member.read(
                 &bus,
-                meridian_member::member::Followed::from_heads([]),
+                meridian_member::member::Followed::from_heads::<u64>([]),
                 Arc::new(RecordsFollow(hot.clone())),
                 // Its primary, listing every partition its log keeps: what
                 // the reader reconciles with as its writer answers it, as

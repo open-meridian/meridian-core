@@ -15,7 +15,9 @@
 //! has not reached waits for it, up to the member's bound (its
 //! `<store>.readyLagMs`) or the call's remaining deadline less [`MARGIN`],
 //! whichever is sooner, so the caller is told the answer or the refusal and
-//! never runs out its own deadline. Where the wait ends behind it:
+//! never runs out its own deadline. One behind by its partition's token alone
+//! has a reader's follower look at the store's rows meanwhile ([`Prompts`]).
+//! Where the wait ends behind it:
 //!
 //! - a **reader** member answers from the store's primary database (its
 //!   primary's position kept by [`Reads::keep_primary`]), the handler told
@@ -32,12 +34,178 @@
 //! eventually consistent, its reply's watermark saying how current it is.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use meridian_pb::v1::{PartitionSequence, Watermark};
+
+mod prompts;
+
+pub use prompts::Prompts;
+
+/// How far a partition is, or is asked to be: a sequence, under the token of
+/// the partition's owner when it was reached (M2 section 5, rule 1), its
+/// `generation` and `epoch`. No token is known where either is 0, as a store
+/// that says none, an acknowledged write and a delivery leave them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Head {
+    pub generation: u32,
+    pub epoch: u64,
+    pub sequence: u64,
+    /// Whether the row it was read from is let go: a copy a move left in
+    /// another database, or the partition itself from its move's close to
+    /// its open. Known in the process that read the row, and while the heads
+    /// of several databases are merged; no mark, watermark or session says it.
+    pub let_go: bool,
+}
+
+impl Head {
+    fn token(&self) -> Option<(u32, u64)> {
+        (self.generation != 0 && self.epoch != 0).then_some((self.generation, self.epoch))
+    }
+
+    /// Whether a record here holds all that one at `wanted` did: the token
+    /// compared, then the sequence, so a copy that stopped at an old token is
+    /// behind, and a sequence from before a restore names none the restored
+    /// record took again. By their sequences alone where either says no
+    /// token, as every watermark was compared before one carried it.
+    pub fn reached(&self, wanted: &Head) -> bool {
+        match (self.token(), wanted.token()) {
+            (Some(here), Some(asked)) if here != asked => here > asked,
+            _ => self.sequence >= wanted.sequence,
+        }
+    }
+
+    /// Whether a member that stands here answers a read naming `wanted`:
+    /// [`Self::reached`], but where it stands at a row let go, which decides
+    /// nothing. There it holds what a read of that row's own token, or of
+    /// none, names, and is behind any other's, higher or lower.
+    // INTERIM(v33): at a reader begun in a move's window that stands at the row let go, a read naming the new owner's token waits its bound and goes to the primary until a look there reads the owner's row: the look's next tick, or as long as the owner's database is silent to that reader; ended by a reader told the owner's token with the changes it hears
+    fn answers(&self, wanted: &Head) -> bool {
+        let anothers = wanted.token().is_some() && wanted.token() != self.token();
+        !(self.let_go && anothers) && self.reached(wanted)
+    }
+
+    /// The later of two heads of one partition, its owner's and the copy
+    /// another database let go. The one open before one let go, whatever
+    /// their sequences: an owner that lost a tail stands below a copy made
+    /// before. Of two open, by the token and then the sequence; where one
+    /// says no token, the higher sequence, and the one that says a token of
+    /// two equal. Of two let go, neither is known to be its owner's: the
+    /// higher sequence under no token, which [`Self::over`] takes only where
+    /// the record places the partition in neither.
+    // INTERIM(v32): the lake's heads say no token, so of two rows of one range both open, a stray beside its owner's, a reader stands at the higher sequence, which may be the stray's; until item A2 has the lake say its owner's token
+    pub fn later(self, other: Head) -> Head {
+        match (self.let_go, other.let_go) {
+            (false, true) => self,
+            (true, false) => other,
+            (true, true) => Self::closed_at(self.sequence.max(other.sequence)),
+            (false, false) => {
+                match other.reached(&self) && (!self.reached(&other) || other.epoch != 0) {
+                    true => other,
+                    false => self,
+                }
+            }
+        }
+    }
+
+    /// Each item's head over the `databases` that answered, by number, in
+    /// any order: the one its owner's row gives ([`Self::later`]). Where
+    /// every row of it is let go, as from a move's close to its open, that of
+    /// the database the record names for it (`named`), its move's source,
+    /// under the token it was closed under; or the highest under no token
+    /// where that gives none. Let go either way, so it decides nothing
+    /// ([`Self::is_an_owners`]). The one place several databases' heads are
+    /// merged.
+    pub fn over<H>(
+        databases: impl IntoIterator<Item = (u32, H)>,
+        named: impl Fn(&str) -> Option<u32>,
+    ) -> HashMap<String, Head>
+    where
+        H: IntoIterator<Item = (String, Head)>,
+    {
+        let mut heads: HashMap<String, Head> = HashMap::new();
+        let mut placed: HashMap<String, Head> = HashMap::new();
+        for (database, held) in databases {
+            for (item, head) in held {
+                if head.let_go && named(&item) == Some(database) {
+                    placed.insert(item.clone(), head);
+                }
+                let at = heads.entry(item).or_insert(head);
+                *at = at.later(head);
+            }
+        }
+        for (item, at) in heads.iter_mut().filter(|(_, at)| at.let_go) {
+            let unnamed = Self::closed_at(at.sequence);
+            *at = placed.remove(item).unwrap_or(unnamed);
+        }
+        heads
+    }
+
+    /// Of a row let go at `sequence`, under no token.
+    fn closed_at(sequence: u64) -> Head {
+        Head {
+            let_go: true,
+            ..sequence.into()
+        }
+    }
+
+    /// Whether it is its owner's row, under its owner's token: what a reader
+    /// holds a partition from. One let go decides nothing, whatever it says.
+    pub fn is_an_owners(&self) -> bool {
+        !self.let_go && self.epoch != 0
+    }
+
+    /// Where a session that stood here stands once it has seen `seen`: at
+    /// the later of the two. Which of them is later is not known where one
+    /// says no token and the other's sequence is not past it: it stands at
+    /// the higher sequence and says no token then, so it is held to no less
+    /// than its sequences alone would hold it to.
+    pub fn having_seen(self, seen: Head) -> Head {
+        match (self.token(), seen.token()) {
+            (Some(_), Some(_)) if self.reached(&seen) => self,
+            (Some(_), Some(_)) => seen,
+            // At or past what was held with no token: it holds that too.
+            (None, Some(_)) if seen.sequence >= self.sequence => seen,
+            _ => self.sequence.max(seen.sequence).into(),
+        }
+    }
+}
+
+impl From<u64> for Head {
+    /// A sequence with no token known.
+    fn from(sequence: u64) -> Self {
+        Self {
+            sequence,
+            ..Self::default()
+        }
+    }
+}
+
+impl From<&PartitionSequence> for Head {
+    fn from(at: &PartitionSequence) -> Self {
+        Self {
+            generation: at.generation,
+            epoch: at.epoch,
+            sequence: at.sequence,
+            let_go: false,
+        }
+    }
+}
+
+impl std::fmt::Display for Head {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.sequence)?;
+        match self.token() {
+            Some((generation, epoch)) => {
+                write!(f, " under generation {generation} epoch {epoch}")
+            }
+            None => Ok(()),
+        }
+    }
+}
 
 /// What a store's member has reached, per partition, in the record it
 /// answers from.
@@ -46,11 +214,25 @@ pub trait Position: Send + Sync {
     /// it does not hold is absent.
     fn heads(&self, partitions: &[String]) -> Result<HashMap<String, u64>, String>;
 
+    /// The same, each under its owner's token where the store says it: read
+    /// with the head, never beside it. What a read's `read_after` is held to.
+    fn heads_under_tokens(&self, partitions: &[String]) -> Result<HashMap<String, Head>, String> {
+        let heads = self.heads(partitions)?;
+        Ok(heads.into_iter().map(|(p, at)| (p, at.into())).collect())
+    }
+
     /// Every partition's head in this member's record, where it reads them
     /// whole: what a reader reconciles with each time its writer answers it
     /// again. None where its record cannot list them.
     fn all_heads(&self) -> Option<Result<HashMap<String, u64>, String>> {
         None
+    }
+
+    /// The same, each under its owner's token where the store says it, read
+    /// with the head: what a reader takes its token from.
+    fn all_heads_under_tokens(&self) -> Option<Result<HashMap<String, Head>, String>> {
+        let heads = self.all_heads()?;
+        Some(heads.map(|all| all.into_iter().map(|(p, at)| (p, at.into())).collect()))
     }
 }
 
@@ -79,22 +261,36 @@ where
 /// several is: `of` reads the heads of the partitions asked, each where it
 /// is kept, so a read's wait asks no database that holds none of them (M2
 /// 6.2); `all` reads every head, for what reconciles with the whole record.
+/// Each under its owner's token where the store's heads say it.
 pub struct HeadsOf<P, A> {
     pub of: P,
     pub all: A,
 }
 
-impl<P, A> Position for HeadsOf<P, A>
+impl<P, A, H> Position for HeadsOf<P, A>
 where
-    P: Fn(&[String]) -> Result<std::collections::BTreeMap<String, u64>, String> + Send + Sync,
-    A: Fn() -> Result<std::collections::BTreeMap<String, u64>, String> + Send + Sync,
+    P: Fn(&[String]) -> Result<std::collections::BTreeMap<String, H>, String> + Send + Sync,
+    A: Fn() -> Result<std::collections::BTreeMap<String, H>, String> + Send + Sync,
+    H: Into<Head>,
 {
     fn heads(&self, partitions: &[String]) -> Result<HashMap<String, u64>, String> {
-        Ok((self.of)(partitions)?.into_iter().collect())
+        let heads = self.heads_under_tokens(partitions)?;
+        Ok(heads.into_iter().map(|(p, at)| (p, at.sequence)).collect())
+    }
+
+    fn heads_under_tokens(&self, partitions: &[String]) -> Result<HashMap<String, Head>, String> {
+        let heads = (self.of)(partitions)?;
+        Ok(heads.into_iter().map(|(p, at)| (p, at.into())).collect())
     }
 
     fn all_heads(&self) -> Option<Result<HashMap<String, u64>, String>> {
-        Some((self.all)().map(|all| all.into_iter().collect()))
+        let heads = self.all_heads_under_tokens()?;
+        Some(heads.map(|all| all.into_iter().map(|(p, at)| (p, at.sequence)).collect()))
+    }
+
+    fn all_heads_under_tokens(&self) -> Option<Result<HashMap<String, Head>, String>> {
+        let heads = (self.all)();
+        Some(heads.map(|all| all.into_iter().map(|(p, at)| (p, at.into())).collect()))
     }
 }
 
@@ -258,37 +454,46 @@ pub fn raise(at: &mut HashMap<String, u64>, seen: impl IntoIterator<Item = (Stri
     }
 }
 
-/// A watermark of `at`, its partitions in order.
-pub fn watermark_of(at: &HashMap<String, u64>) -> Watermark {
+/// A watermark of `at`, its partitions in order, each under its owner's
+/// token where `at` says it.
+pub fn watermark_of<H: Copy + Into<Head>>(at: &HashMap<String, H>) -> Watermark {
     let mut partitions: Vec<PartitionSequence> = at
         .iter()
-        .map(|(partition, sequence)| PartitionSequence {
-            partition: partition.clone(),
-            sequence: *sequence,
-            // No owner's token is known here.
-            generation: 0,
-            epoch: 0,
+        .map(|(partition, at)| {
+            let at: Head = (*at).into();
+            PartitionSequence {
+                partition: partition.clone(),
+                sequence: at.sequence,
+                generation: at.generation,
+                epoch: at.epoch,
+            }
         })
         .collect();
     partitions.sort_by(|a, b| a.partition.cmp(&b.partition));
     Watermark { partitions }
 }
 
-/// The partitions of `asked` that `heads` has not reached, with how far
-/// each is behind.
-pub fn behind(asked: &Watermark, heads: &HashMap<String, u64>) -> Vec<(String, u64, u64)> {
+/// The partitions of `asked` that `heads` has not reached
+/// ([`Head::answers`]), with what is asked of each and where it is.
+pub fn behind<H: Copy + Into<Head>>(
+    asked: &Watermark,
+    heads: &HashMap<String, H>,
+) -> Vec<(String, Head, Head)> {
     asked
         .partitions
         .iter()
-        .filter_map(|wanted| {
-            let at = heads.get(&wanted.partition).copied().unwrap_or(0);
-            (at < wanted.sequence).then(|| (wanted.partition.clone(), wanted.sequence, at))
+        .filter_map(|asked| {
+            let wanted = Head::from(asked);
+            let at: Head = heads
+                .get(&asked.partition)
+                .map_or_else(Head::default, |at| (*at).into());
+            (!at.answers(&wanted)).then(|| (asked.partition.clone(), wanted, at))
         })
         .collect()
 }
 
 /// The heads a store's record was seen at, per partition, and when.
-type Looked = HashMap<String, (u64, Instant)>;
+type Looked = HashMap<String, (Head, Instant)>;
 
 /// A bus's part in `read_after`: the positions of the stores it serves the
 /// reads of, the bound they wait up to, and the sidecar's session where it
@@ -314,6 +519,7 @@ pub struct Reads {
     /// member's record is behind its primary there, and stays so where the
     /// partition is not written again.
     left_behind: Mutex<HashMap<String, Instant>>,
+    prompts: Prompts,
 }
 
 impl Default for Reads {
@@ -327,6 +533,7 @@ impl Default for Reads {
             waiting: AtomicUsize::new(0),
             session: RwLock::new(None),
             left_behind: Mutex::new(HashMap::new()),
+            prompts: Prompts::default(),
         }
     }
 }
@@ -362,6 +569,7 @@ impl Reads {
     }
 
     /// This process committed `partition` of `domain` to `sequence`.
+    // INTERIM(v33): a commit is told with its epoch and no generation, so it is kept by its sequence alone, and a member that committed past a mark of a later token, in a tail since lost, answers the read naming it with no look at the record, until it forgets what it committed as it finds its database's new timeline; until a commit is told under its whole token
     pub fn committed(&self, domain: &str, partition: &str, sequence: u64) {
         let mut committed = self.committed.lock().expect("committed poisoned");
         raise(
@@ -401,6 +609,12 @@ impl Reads {
             .lock()
             .expect("left behind poisoned")
             .remove(domain)
+    }
+
+    /// What the reads held here for their partition's token alone ask of
+    /// the member's follower: to look at the rows now.
+    pub fn prompts(&self) -> &Prompts {
+        &self.prompts
     }
 
     pub fn set_session(&self, session: Arc<dyn Session>) {
@@ -444,8 +658,12 @@ impl Reads {
             .iter()
             .map(|p| p.partition.clone())
             .collect();
-        let look = |position: &Arc<dyn Position>| -> Result<Vec<(String, u64, u64)>, String> {
-            let heads = position.heads(&partitions)?;
+        let look = |position: &Arc<dyn Position>| -> Result<Vec<(String, Head, Head)>, String> {
+            let mut heads = position.heads_under_tokens(&partitions)?;
+            // A record itself, a writer's or the primary, is reached by its
+            // row's token, let go or not: a reader alone stands behind one.
+            let primaries = self.primaries.read().expect("primaries poisoned");
+            (heads.values_mut()).for_each(|at| at.let_go &= primaries.contains_key(domain));
             self.saw_heads(domain, &heads);
             Ok(behind(asked, &heads))
         };
@@ -453,6 +671,8 @@ impl Reads {
         if still.is_empty() {
             return Ok(Held::Here);
         }
+        let mut asked_of = BTreeSet::new();
+        self.prompts.held(domain, &still, &mut asked_of);
         // Behind: wait the bound, or what the call's deadline leaves less
         // the margin, whichever is sooner (ruled 2026-11-10).
         let bound = self.bound();
@@ -488,6 +708,8 @@ impl Reads {
                 if still.is_empty() {
                     return Ok(Held::Here);
                 }
+                // One whose pages came since may lack its token alone now.
+                self.prompts.held(domain, &still, &mut asked_of);
             }
         }
         self.past_the_wait(topic, domain, asked, &partitions, &still, wait)
@@ -502,7 +724,7 @@ impl Reads {
         domain: &str,
         asked: &Watermark,
         partitions: &[String],
-        still: &[(String, u64, u64)],
+        still: &[(String, Head, Head)],
         waited: Duration,
     ) -> Result<Held, String> {
         let (partition, wanted, at) = still[0].clone();
@@ -513,13 +735,14 @@ impl Reads {
             .get(domain)
             .cloned();
         if let Some(primary) = primary {
-            let heads = primary.heads(partitions)?;
+            let mut heads = primary.heads_under_tokens(partitions)?;
+            heads.values_mut().for_each(|at| at.let_go = false);
             if behind(asked, &heads).is_empty() {
                 tracing::info!(
                     topic,
                     partition,
-                    wanted,
-                    at,
+                    %wanted,
+                    %at,
                     waited_ms = waited.as_millis() as u64,
                     "a reader behind its read_after past its wait: answered from the primary"
                 );
@@ -538,8 +761,8 @@ impl Reads {
         tracing::info!(
             topic,
             partition,
-            wanted,
-            at,
+            %wanted,
+            %at,
             waited_ms = waited.as_millis() as u64,
             "a read refused: the store has not reached its read_after"
         );
@@ -568,7 +791,7 @@ impl Reads {
         answering(asked, held == Held::FromPrimary, handler)
     }
 
-    fn saw_heads(&self, domain: &str, heads: &HashMap<String, u64>) {
+    fn saw_heads(&self, domain: &str, heads: &HashMap<String, Head>) {
         let now = Instant::now();
         let mut looked = self.looked.lock().expect("looked poisoned");
         let held = looked.entry(domain.to_string()).or_default();
@@ -584,7 +807,7 @@ impl Reads {
         };
         asked.partitions.iter().all(|wanted| {
             held.get(&wanted.partition)
-                .is_some_and(|(head, at)| *head >= wanted.sequence && at.elapsed() < LOOKED_FOR)
+                .is_some_and(|(head, at)| head.answers(&wanted.into()) && at.elapsed() < LOOKED_FOR)
         })
     }
 
@@ -666,6 +889,230 @@ mod tests {
                 ]
             }
         );
+    }
+
+    /// (generation, epoch, sequence), 0 and 0 for no token known.
+    fn at(generation: u32, epoch: u64, sequence: u64) -> Head {
+        Head {
+            generation,
+            epoch,
+            sequence,
+            ..Head::default()
+        }
+    }
+
+    /// M2 section 5, rule 1.
+    #[test]
+    fn a_head_is_compared_by_its_token_and_then_its_sequence() {
+        // Of one token, the sequence.
+        assert!(at(1, 5, 100).reached(&at(1, 5, 100)));
+        assert!(!at(1, 5, 99).reached(&at(1, 5, 100)));
+        // A copy that stopped at an old token is behind, however far it had
+        // come: its owner changed, or its record was restored.
+        assert!(!at(1, 5, 200).reached(&at(1, 6, 100)));
+        assert!(!at(1, 9, 200).reached(&at(2, 1, 60)));
+        // A watermark from before a failover that lost its tail, or before a
+        // restore, asks for nothing the record took again.
+        assert!(at(1, 6, 85).reached(&at(1, 5, 100)));
+        assert!(at(2, 1, 60).reached(&at(1, 9, 100)));
+        // No token on either side, or half of one: the sequences alone.
+        for (here, wanted) in [
+            (at(0, 0, 100), at(1, 6, 100)),
+            (at(1, 5, 100), at(0, 0, 100)),
+            (at(0, 7, 100), at(1, 9, 100)),
+            (at(1, 0, 100), at(1, 9, 100)),
+        ] {
+            assert!(here.reached(&wanted), "{here:?} {wanted:?}");
+            let short = Head {
+                sequence: 99,
+                ..here
+            };
+            assert!(!short.reached(&wanted), "{short:?} {wanted:?}");
+        }
+    }
+
+    /// A session never asks for less than its sequences alone would have it
+    /// ask, but where a later token says they are of a record replaced.
+    #[test]
+    fn a_session_moves_to_a_later_token_and_guesses_none() {
+        // A restore, a failover: the later token, though its sequence is
+        // lower; and never back.
+        assert_eq!(at(1, 5, 100).having_seen(at(2, 1, 60)), at(2, 1, 60));
+        assert_eq!(at(2, 1, 60).having_seen(at(1, 5, 100)), at(2, 1, 60));
+        assert_eq!(at(1, 5, 100).having_seen(at(1, 5, 90)), at(1, 5, 100));
+        // A write acknowledged at 101 says no token. It may be the next
+        // owner's, so it is not taken for this one's: a copy at that owner's
+        // 100 would then answer without it.
+        assert_eq!(at(1, 5, 100).having_seen(101.into()), at(0, 0, 101));
+        assert!(!at(1, 6, 100).reached(&at(1, 5, 100).having_seen(101.into())));
+        // Nor is one at 61 passed over: it may be a restored record's.
+        assert_eq!(at(1, 5, 100).having_seen(61.into()), at(0, 0, 100));
+        // An answer at or past it says the token again; one before it none.
+        assert_eq!(at(0, 0, 101).having_seen(at(1, 6, 101)), at(1, 6, 101));
+        assert_eq!(at(0, 0, 101).having_seen(at(1, 6, 100)), at(0, 0, 101));
+        assert_eq!(Head::from(7).having_seen(3.into()), 7.into());
+        assert_eq!(Head::from(3).having_seen(7.into()), 7.into());
+    }
+
+    /// A reader past a let-go row's sequence marks no token: a session its
+    /// write left at 92 is held to 92 still, behind at the next owner's 90.
+    /// Under the let-go row's token it would be answered there without it.
+    #[test]
+    fn a_session_that_sees_a_mark_of_no_token_is_held_to_its_sequence() {
+        let session = Head::from(92).having_seen(92.into());
+        assert_eq!(session, 92.into());
+        assert!(!at(1, 7, 90).answers(&session));
+        assert!(at(1, 7, 90).answers(&Head::from(92).having_seen(at(1, 6, 92))));
+    }
+
+    /// Every order the heads of three databases can be merged in, and the
+    /// two of them.
+    fn merged(heads: [Head; 3]) -> Vec<Head> {
+        let [a, b, c] = heads;
+        let orders = [
+            [a, b, c],
+            [a, c, b],
+            [b, a, c],
+            [b, c, a],
+            [c, a, b],
+            [c, b, a],
+        ];
+        let from_left = orders.map(|[a, b, c]| a.later(b).later(c));
+        let from_right = orders.map(|[a, b, c]| a.later(b.later(c)));
+        from_left.into_iter().chain(from_right).collect()
+    }
+
+    /// M2 section 5: an open row before any let go, whatever their sequences
+    /// and tokens and in whatever order they are merged. Before, (1,7,85)
+    /// beside a let-go (0,0,90) gave the latter, and over three the order
+    /// counted.
+    #[test]
+    fn an_open_row_is_taken_before_any_let_go_one() {
+        let let_go = |head: Head| Head {
+            let_go: true,
+            ..head
+        };
+        let owner = at(1, 7, 85);
+        for copy in [at(0, 0, 90), at(1, 0, 90), at(1, 8, 90), at(1, 6, 10)].map(let_go) {
+            assert_eq!(owner.later(copy), owner, "{copy:?}");
+            assert_eq!(copy.later(owner), owner, "{copy:?}");
+        }
+        let copies = [let_go(at(1, 5, 100)), let_go(at(0, 0, 90))];
+        for head in merged([copies[0], at(1, 6, 85), copies[1]]) {
+            assert_eq!(head, at(1, 6, 85));
+        }
+        // An owner whose store says no token yet.
+        assert_eq!(copies[0].later(7.into()), 7.into());
+        // Each let go: the furthest, under no token.
+        for head in merged([copies[0], let_go(at(1, 6, 85)), copies[1]]) {
+            assert_eq!(head, let_go(100.into()));
+        }
+    }
+
+    /// Each row let go: the one the record names keeps the token it was
+    /// closed under, in any order of the databases, and is still let go. None
+    /// named, or no row of it there, the furthest under no token.
+    #[test]
+    fn a_let_go_row_the_record_names_keeps_its_token() {
+        let let_go = |head: Head| Head {
+            let_go: true,
+            ..head
+        };
+        let (source, older) = (let_go(at(1, 6, 85)), let_go(at(1, 5, 90)));
+        for databases in [[(0, source), (1, older)], [(1, older), (0, source)]] {
+            let over = |named: Option<u32>| {
+                let held = databases.map(|(d, head)| (d, [("P0".to_string(), head)]));
+                Head::over(held, |_| named)["P0"]
+            };
+            assert_eq!(over(Some(0)), source);
+            assert!(!over(Some(0)).is_an_owners(), "it decides nothing");
+            assert_eq!(over(Some(1)), older);
+            for unnamed in [None, Some(2)] {
+                assert_eq!(over(unnamed), let_go(90.into()));
+            }
+        }
+        let alone = |named| Head::over([(0, [("P0".to_string(), source)])], |_| named)["P0"];
+        assert_eq!(alone(Some(0)), source);
+        assert_eq!(alone(None), let_go(85.into()));
+    }
+
+    /// A member that says its heads under their tokens.
+    struct UnderTokens(HashMap<String, Head>);
+
+    impl Position for UnderTokens {
+        fn heads(&self, _: &[String]) -> Result<HashMap<String, u64>, String> {
+            Err("asked without its tokens".into())
+        }
+
+        fn heads_under_tokens(&self, _: &[String]) -> Result<HashMap<String, Head>, String> {
+            Ok(self.0.clone())
+        }
+    }
+
+    fn mark_under(generation: u32, epoch: u64, sequence: u64) -> Watermark {
+        watermark_of(&HashMap::from([(
+            "P0".to_string(),
+            at(generation, epoch, sequence),
+        )]))
+    }
+
+    #[test]
+    fn a_read_is_held_to_the_token_its_read_after_names() {
+        let topic = "platform.book.query.list-positions";
+        let reads = Reads::default();
+        let here = HashMap::from([("P0".to_string(), at(1, 5, 200))]);
+        reads.keep("book", Arc::new(UnderTokens(here)));
+        reads.set_bound(Duration::from_millis(20));
+        assert_eq!(reads.hold(topic, &mark_under(1, 5, 200)), Ok(Held::Here));
+        // It stopped at an old token: behind, also by the head just seen.
+        let refused = reads.hold(topic, &mark_under(1, 6, 100)).unwrap_err();
+        assert!(
+            refused.contains(
+                "is at 200 under generation 1 epoch 5 here, \
+                 the read names 100 under generation 1 epoch 6"
+            ),
+            "{refused}"
+        );
+        // A reader's primary, restored, answers it and a session from before.
+        let primary = HashMap::from([("P0".to_string(), at(2, 1, 60))]);
+        reads.keep_primary("book", Arc::new(UnderTokens(primary)));
+        assert_eq!(
+            reads.hold(topic, &mark_under(1, 6, 100)),
+            Ok(Held::FromPrimary)
+        );
+        // One naming no token is held to its sequence, as before.
+        assert_eq!(reads.hold(topic, &mark("P0", 200)), Ok(Held::Here));
+        assert!(reads.hold(topic, &mark("P0", 201)).is_err());
+    }
+
+    /// The CTO's rule of 2026-12-27. The primary, let go itself, answers what
+    /// a reader there does not; so does a writer's record, which is its own.
+    #[test]
+    fn a_reader_at_a_row_let_go_answers_a_read_of_that_rows_own_token_or_of_none() {
+        let topic = "platform.book.query.list-positions";
+        let let_go = Head {
+            let_go: true,
+            ..at(1, 6, 90)
+        };
+        let here = || Arc::new(UnderTokens(HashMap::from([("P0".to_string(), let_go)])));
+        let reads = Reads::default();
+        reads.keep("book", here());
+        reads.set_bound(Duration::from_millis(20));
+        assert_eq!(reads.hold(topic, &mark_under(1, 5, 90)), Ok(Held::Here));
+
+        let reads = Reads::default();
+        reads.keep("book", here());
+        reads.keep_primary("book", here());
+        reads.set_bound(Duration::from_millis(20));
+        // Twice: the head just seen answers no more than a look does.
+        for _ in 0..2 {
+            let held = reads.hold(topic, &mark_under(1, 5, 90));
+            assert_eq!(held, Ok(Held::FromPrimary));
+        }
+        assert!(reads.hold(topic, &mark_under(1, 7, 90)).is_err());
+        assert_eq!(reads.hold(topic, &mark_under(1, 6, 90)), Ok(Held::Here));
+        assert_eq!(reads.hold(topic, &mark("P0", 90)), Ok(Held::Here));
+        assert!(reads.hold(topic, &mark_under(1, 6, 91)).is_err());
     }
 
     #[test]

@@ -27,6 +27,7 @@ mod shares;
 
 use std::sync::Arc;
 
+use meridian_bus::read_after::Head;
 use meridian_changes::groups::Groups;
 use meridian_domain::v1::{AccountAttributes, AccountFigures, BookPosition, Break};
 
@@ -40,7 +41,7 @@ use crate::store::{
 mod taking;
 
 mod pages;
-use pages::{merge_mark, split_cursor, Filled};
+use pages::{without_its_control, Filled, Reached};
 
 /// A book member's stores, one per database, database 0 first.
 pub struct Spread {
@@ -255,89 +256,78 @@ impl Spread {
             .retain(|(held, _)| held != partition);
     }
 
-    /// The database a read naming an account of `partition` is sent to, by
-    /// the heads it has just read, where this member's view of the
-    /// partition's owner was read before a move (step 3d; sections 5 and
-    /// 6.4; merge-queue run 45104369464, Elle). A member reads the writer
-    /// groups at its start, every few seconds and on each write handed back
-    /// to it, and a reader is handed none: until its next look, a read
-    /// naming an account went by the view to the partition's source, which
-    /// holds what it closed with until it lets its accounts go, while the
-    /// read's `read_after` had passed on the target's head.
+    /// `account_id`'s entries, each partition's read in the database the
+    /// ownership record places it in now, never where this member's view
+    /// does: an account's move decides from them, and a partition moved
+    /// since the view was read holds an open the view's database never saw.
+    /// Refused UNAVAILABLE where the record or one of those databases does
+    /// not answer, or that database does not hold the partition as far as
+    /// the record says it went there: never taken for no entry.
     ///
-    /// - **One head asked** where the partition's owner's home, by the
-    ///   view, writes it: there. On that database's pool's own wait, as
-    ///   the read itself is (the review of 2026-11-23 of this routing,
-    ///   finding 2).
-    /// - **Every other's** only where that head is a move's pointer, or the
-    ///   database has not begun the partition: the written head furthest
-    ///   on, where it is at or past every pointer read with it. A head
-    ///   left written behind a move's pointers -- a move home whose
-    ///   source's commit failed leaves one for good -- is never the
-    ///   partition's (the same review, finding 1).
-    /// - **No written head at or past every pointer**: the database of the
-    ///   pointer furthest on, which holds what the partition closed with
-    ///   there until its accounts are let go; the owner's home where its
-    ///   own pointer is as far on, or none is. Two moves between two of a
-    ///   member's looks, the second not yet opened, leave the owner's home
-    ///   by the view with the first's pointer, behind what the first's
-    ///   target wrote (the second review of 2026-11-23, N3).
-    /// - **Never by [`Self::of`]**, which asks every database where the
-    ///   partition stands, each on its pool's 30 s, until it is found at
-    ///   its owner's home: a member's first read of a partition waited
-    ///   that long on a database out of reach (the same review, finding 3).
-    /// - **Refused UNAVAILABLE** where a database that may write it cannot
-    ///   be asked within [`crate::postgres::PostgresStore::head_at`]'s
-    ///   bound: never answered from a copy a move let go, nor held for a
-    ///   pool's 30 s by another database's outage (the review of
-    ///   2026-11-23, finding 4).
-    /// - **This read's alone**: the view is never written here (the same
-    ///   review, finding 3). A reader's replicas share it with its own
-    ///   stores, and one behind a move would write the owner before it.
-    ///
-    /// INTERIM(v32): a stop-gap for a view of the owners read on a timer, with one caller left, an account's `journal`, until PR 1c reads it where the record names it
-    fn follow_owner(&self, partition: &str) -> Result<u32> {
-        if self.stores.len() == 1 || partition == crate::store::CONTROL_PARTITION {
-            return Ok(self.of(partition));
-        }
-        let sent =
-            meridian_changes::databases::of_group(self.groups.owner(partition), self.count());
-        let head = |d: u32| {
-            self.database(d)
-                .head_at(partition, d == sent)
-                .map_err(|failed| {
-                    StoreError::Unavailable(format!(
-                        "partition {partition}'s head in database {d}, which may write it, could not be read ({failed}): ask again"
+    /// INTERIM(v33): an account's journal reads every database the book's partitions are in, so while any is silent, or holds a partition short of the close the record names, no account's move is made and the sweep opens no close owed its open, the account staying closed until it answers; ended by a read of only the partitions the account was in
+    fn journal_where_recorded(
+        &self,
+        account_id: &str,
+        rows: &std::collections::BTreeMap<String, meridian_changes::assignment::Assigned>,
+    ) -> Result<Vec<crate::journal::Entry>> {
+        let unread = |what: String| {
+            StoreError::Unavailable(format!(
+                "account {account_id}'s entries cannot be read: {what}: ask again"
+            ))
+        };
+        let mut placed = vec![Vec::new(); self.stores.len()];
+        for partition in (0..self.partition_count()).map(crate::store::partition_named) {
+            let row = rows.get(&partition).ok_or_else(|| {
+                unread(format!(
+                    "the ownership record holds no row of partition {partition}"
+                ))
+            })?;
+            // None: a seed found only where a move let it go.
+            let d = row.database.ok_or_else(|| {
+                unread(format!(
+                    "the ownership record names no database for partition {partition}"
+                ))
+            })?;
+            placed
+                .get_mut(d as usize)
+                .ok_or_else(|| {
+                    unread(format!(
+                        "the ownership record names database {d} for partition {partition}, which \
+                         this member does not run"
                     ))
-                })
-        };
-        // The furthest pointer read, and its database: where a move let
-        // the partition go. The owner's home's first, so its own on a tie.
-        let mut pointed = match head(sent)? {
-            Some((at, true)) if at > 0 => return Ok(sent),
-            Some((at, false)) => (at, sent),
-            _ => (0, sent),
-        };
-        let mut furthest: Option<(u64, u32)> = None;
-        for d in (0..self.count()).filter(|d| *d != sent) {
-            match head(d)? {
-                Some((at, true)) => {
-                    if at > 0 && furthest.is_none_or(|(held, _)| at > held) {
-                        furthest = Some((at, d));
-                    }
-                }
-                Some((at, false)) => {
-                    if at > pointed.0 {
-                        pointed = (at, d);
-                    }
-                }
-                None => {}
-            }
+                })?
+                .push(partition);
         }
-        Ok(match furthest {
-            Some((at, d)) if at >= pointed.0 => d,
-            _ => pointed.1,
-        })
+        let mut entries = Vec::new();
+        for (d, partitions) in placed.iter().enumerate() {
+            if partitions.is_empty() {
+                continue;
+            }
+            // As far as each one's last move closed, opened there yet or
+            // not. One no move ever switched has every entry in the one
+            // database its row names, whatever epoch its head was raised
+            // to: its row's token rises with its group's seat, before its
+            // head does. Asked first, in bounded time and with none to ask
+            // of too: a database that does not answer refuses here.
+            let closed: Vec<(&String, u64)> = partitions
+                .iter()
+                .filter_map(|named| Some((named, rows.get(named)?.closed_sequence?)))
+                .collect();
+            let asked: Vec<String> = closed.iter().map(|(named, _)| (*named).clone()).collect();
+            let heads = self.stores[d]
+                .heads_in_time(&asked)
+                .map_err(|failed| unread(format!("database {d}: {failed}")))?;
+            for (partition, closed) in closed {
+                if heads.get(partition).is_none_or(|held| *held < closed) {
+                    return Err(unread(format!(
+                        "database {d} does not hold partition {partition} as the ownership \
+                         record places it there"
+                    )));
+                }
+            }
+            entries.extend(self.stores[d].journal_written_in(account_id, partitions)?);
+        }
+        Ok(crate::journal::in_order(entries))
     }
 
     /// The partition `account_id` is placed in, else its first; refused
@@ -458,7 +448,6 @@ impl Store for Spread {
             // A move's open in this database, the account closed in another:
             // everything that one holds of it copied here first (step 3d;
             // section 6.4, "a move between databases copies the data").
-            // INTERIM(v32): the account is copied into this member's own home before its store is asked whose partition the open is in, so where that is another group's, whose open is slow or fails, the home and the source both hold the account closed toward it, and book health, positions and attributes read of every account give it twice until it is opened and settled (seen by a test not kept here). So, by reading, do they an account copied where its partition is written, not opened, the partition moved on from there; and one whose old row, never let go, names a partition elsewhere, in a database the partition it was closed in is moved into; until rows PR 1c brings an account in only where this member's group owns the partition, and settles the other two
             if crate::moves::is_book_open(idempotency_key, &caller.sender) {
                 self.bring_in(account_id, d, idempotency_key)?;
             }
@@ -603,10 +592,20 @@ impl Store for Spread {
         to.warm_account_from(from, account_id).map(Some)
     }
 
-    fn switch_account(&self, account_id: &str, from: &str, to: &str) -> Result<bool> {
+    fn last_change(&self, account_id: &str) -> Result<Option<i64>> {
+        self.own().last_change(account_id)
+    }
+
+    fn switch_account(
+        &self,
+        account_id: &str,
+        from: &str,
+        to: &str,
+        read: Option<i64>,
+    ) -> Result<bool> {
         // Through the record, with this member's seat: each database's
         // store holds the same handle.
-        self.own().switch_account(account_id, from, to)
+        self.own().switch_account(account_id, from, to, read)
     }
 
     /// Asked of the store of the database `partition` is written in. This
@@ -614,12 +613,7 @@ impl Store for Spread {
     /// ([`Spread::act_stamped`]).
     fn answers_as_routed(&self, partition: &str) -> Result<()> {
         let mine = self.groups.mine();
-        let d = if self.groups.owns(partition) {
-            self.of(partition)
-        } else {
-            meridian_changes::databases::of_group(mine, self.count())
-        };
-        match self.database(d).answers_as_routed(partition) {
+        match self.asked_at(partition).answers_as_routed(partition) {
             Err(StoreError::NotOwned { group, .. }) if group == mine => Ok(()),
             answered => answered,
         }
@@ -657,9 +651,9 @@ impl Store for Spread {
             if d == at as usize {
                 continue;
             }
-            // INTERIM(v32): a move whose let-go failed is let go by the same request sent again or the account's next move, and no sweep does it; nor do those where a later move toward that database copied the account there and was given up, since the copy brings the open the row names: the row then stays until the account or that partition is opened there again, given by no read of every account (by reading; no test), until PR 1c gives it a sweep
+            // INTERIM(v33): an account's row in a database it left is let go by no settle where a later move toward that database copied the account there and was given up, since the copy brings the open the row names: the row then stays until the account or that partition is opened there again, given by no read of every account and deciding no act, which goes by the record (a row planted so: a_row_left_beside_a_copy_of_its_open_decides_no_act_and_is_given_by_no_read); ended by the proposal the let-go's one rule now needs before it is changed again (DL 2026-12-25 05:02)
             if let Some(partition) = store.account_row_asked(account_id)? {
-                let gone = store.forget_moved_out(account_id, &partition)?;
+                let gone = store.forget_moved_out(account_id, &partition, self.database(at))?;
                 tracing::info!(
                     account_id,
                     database = d,
@@ -755,7 +749,7 @@ impl Store for Spread {
                 // Its own database's row. Either row is read within a
                 // bound, and never taken for none while it is unread (M2
                 // section 5 rule 8; DL 2026-12-24).
-                None => self.own().placement_needed_by_row(account_id),
+                None => self.own().placement_needed_or_recorded(account_id),
             };
         }
         if self.placed_now(account_id)?.is_some() {
@@ -765,33 +759,7 @@ impl Store for Spread {
     }
 
     fn place_first(&self, account_id: &str, key: &str) -> Result<String> {
-        // In the database its partition is in, with its journal.
-        let partition = crate::store::placement_of(key, self.partition_count());
-        // Its item not served (E3): its database raised again, once, and
-        // placed there if it answers; else refused by name, never waited on
-        // -- an item a move holds too, its words naming it (M2 4.2 step 5).
-        let served = |partition: &str| -> Result<()> {
-            let store = self.database(self.of(partition));
-            if let Err(why) = store.serves(partition) {
-                if !self.raise_again()? {
-                    return Err(StoreError::Unavailable(why));
-                }
-                store.serves(partition).map_err(StoreError::Unavailable)?;
-            }
-            Ok(())
-        };
-        served(&partition)?;
-        // In the record first, where it is wired (M2 4.5): its answer is
-        // the partition, the first placement's where it was placed already,
-        // and the book's row is made in that partition's database.
-        let recorded = self.own().placed_in_record(account_id, &partition)?;
-        if recorded != partition {
-            served(&recorded)?;
-        }
-        // INTERIM(v32): placed by this member's own map, the partition's head not looked at: where the partition moved to another database and this member has not read it, the account's row is made in the database it left alone, and no read of every account names the account, which holds no entry yet, until its first act is handed to the partition's writer and places it there; one whose first act is not handed on stays unnamed until its next (seen by a test not kept here); until rows PR 1c looks at the partition's head as it places
-        let placed = self
-            .database(self.of(&recorded))
-            .place_first_at(account_id, key, &recorded)?;
+        let placed = self.placed_first_held(account_id, key)?;
         self.own().learn_placement(account_id, &placed);
         Ok(placed)
     }
@@ -818,19 +786,21 @@ impl Store for Spread {
         if self.stores.len() == 1 || account_id == CONTROL_ACCOUNT {
             return self.home().journal(account_id);
         }
-        // Its partition moved since this member last read the writer
-        // groups: by its heads, not the view, for this read alone.
-        let partition = self.placed_or_first(account_id)?;
-        self.opens_asked(&partition)?;
-        let routed = self.follow_owner(&partition)? as usize;
-        let mut written = self.written(&shares::Found::new());
-        for (d, partitions) in written.iter_mut().enumerate() {
-            partitions.retain(|held| *held != partition);
-            if d == routed {
-                partitions.push(partition.clone());
-            }
+        self.own().reaches(account_id)?;
+        // Its partition, moved to this writer and not opened yet, is opened
+        // first, for this read as for a write.
+        self.opens_asked(&self.placed_or_first(account_id)?)?;
+        if let Some(rows) = self.own().partitions_in_record()? {
+            let entries = self.journal_where_recorded(account_id, &rows)?;
+            // Nor from a partition out of reach that the account has left.
+            let of: std::collections::BTreeSet<_> = entries.iter().map(|e| &e.partition).collect();
+            of.into_iter()
+                .try_for_each(|partition| self.own().reaches_partition(partition))?;
+            return Ok(entries);
         }
+        // No record wired: where this member's map places each.
         let mut entries = Vec::new();
+        let written = self.written(&shares::Found::new());
         for (store, partitions) in self.stores.iter().zip(&written) {
             entries.extend(store.journal_written_in(account_id, partitions)?);
         }
@@ -881,18 +851,42 @@ impl Store for Spread {
 
     fn follow_timeline(&self) -> Result<meridian_changes::timeline::Timeline> {
         use meridian_changes::timeline::Timeline;
-        let mut found = self.own().follow_timeline()?;
+        let mut failed = None;
+        let mut found = self.own().follow_timeline().unwrap_or_else(|why| {
+            failed = Some(why);
+            Timeline::Same
+        });
         // And each database where its group still writes a partition
         // further on than at home (a raised database count): a new
         // timeline there raises its epoch there too, so its hot books
         // reload what that database kept (section 6.4, restore; the
-        // review's A2).
-        for store in self.ahead_away()? {
-            if let Timeline::Moved(epoch) = store.follow_timeline()? {
-                found = Timeline::Moved(epoch);
+        // review's A2). Every one is looked at, whichever failed before it.
+        for store in self.away() {
+            let looked = self.ahead_in(store).and_then(|ahead| {
+                if ahead {
+                    store.follow_timeline()
+                } else {
+                    Ok(Timeline::Same)
+                }
+            });
+            match looked {
+                Ok(Timeline::Moved(epoch)) => found = Timeline::Moved(epoch),
+                Ok(_) => {}
+                Err(why) => {
+                    failed.get_or_insert(why);
+                }
             }
         }
-        Ok(found)
+        // What was found is acted on now, since the next look finds it
+        // settled; a database that failed is looked at again then.
+        match failed {
+            Some(why) if found == Timeline::Same => Err(why),
+            Some(why) => {
+                tracing::warn!(%why, "a database's timeline could not be read; looking again");
+                Ok(found)
+            }
+            None => Ok(found),
+        }
     }
 
     fn read_changes(
@@ -901,8 +895,9 @@ impl Store for Spread {
         after: u64,
         most_bytes: usize,
     ) -> std::result::Result<meridian_changes::ReadChangesReply, meridian_changes::ReadError> {
-        self.database(self.of(partition))
-            .read_changes(partition, after, most_bytes)
+        self.changes_where_placed(partition, |store| {
+            store.read_changes(partition, after, most_bytes)
+        })
     }
 
     fn bodies(
@@ -971,11 +966,18 @@ impl Store for Spread {
     }
 
     fn heads(&self) -> Result<Mark> {
-        let mut out = Mark::new();
-        for store in &self.stores {
-            merge_mark(&mut out, store.heads()?);
+        let mut each = Vec::with_capacity(self.stores.len());
+        for (database, store) in (0..).zip(&self.stores) {
+            let mut heads = store.heads()?;
+            without_its_control(store.database_number(), &mut heads);
+            each.push((database, heads));
         }
-        Ok(out)
+        if let [(_, only)] = &mut each[..] {
+            return Ok(std::mem::take(only));
+        }
+        let recorded = self.own().looks_up_in_record();
+        let named = |partition: &str| recorded.then(|| self.of(partition));
+        Ok(Head::over(each, named).into_iter().collect())
     }
 
     fn heads_of(&self, partitions: &[String]) -> Result<Mark> {
@@ -1111,7 +1113,6 @@ impl Store for Spread {
     }
 
     fn owner(&self, record: Record, id: &str) -> Result<Option<String>> {
-        // INTERIM(v32): an account a database holds a row of and the record none -- placed before the record's seed and never written -- is acted on by the member that finds that row with no row written in the record, so another group's member, finding none, places it first by its key: the same partition unless the partition count or its owner label changed since, where two databases would journal it, until rows PR 1c writes the record's row where the own row is adopted (the review of PR 257's hand-on, finding 7)
         // An ID names one account wherever it is held, a copy a move let go
         // included, so the first database that names an owner is taken (DL
         // 2026-12-24 00:14, B).
@@ -1122,16 +1123,24 @@ impl Store for Spread {
             return self.home().owner(record, id);
         }
         let mut refused = Ok(None);
-        let looks = self.stores.iter().map(|store| {
+        let looks = self.stores.iter().enumerate().map(|(d, store)| {
             let (asked, id) = (Arc::clone(store), id.to_string());
-            (store.asks(), move || asked.owner(record, &id))
+            (store.asks(), move || (d, asked.owner(record, &id)))
         });
+        // Those not answered yet, for a refusal to name.
+        let mut waits: std::collections::BTreeSet<usize> = (0..self.stores.len()).collect();
         for answer in meridian_changes::as_read::each_in_time(looks) {
+            let answer = answer.map(|(d, owner)| {
+                waits.remove(&d);
+                owner
+            });
             match answer {
                 Ok(Ok(None)) => {}
                 Ok(Ok(owner)) => return Ok(owner),
                 Ok(Err(why)) => refused = Err(why),
                 Err(silent) => {
+                    let first = waits.first().and_then(|d| self.stores.get(*d));
+                    let silent = first.map_or(silent.clone(), |s| s.answers().given_up_on(&silent));
                     refused = Err(StoreError::Unavailable(format!(
                         "{id}'s account was not read from every database of the book ({silent}): \
                          ask again in a moment"
@@ -1188,11 +1197,25 @@ impl Store for Spread {
         &self,
         read: &InstructionsRead,
     ) -> Result<Page<meridian_domain::v1::TradingInstruction>> {
-        self.fan("", &read.cursor, read.limit, |store, cursor, limit| {
+        // `control`'s head, on every page: one from the other databases alone
+        // names none, and is not at 0 of it. Read before the page's rows, so
+        // never past what they were read at (M2 section 5, rule 3).
+        let control = match self.count() {
+            1 => Mark::new(),
+            _ => {
+                self.heads_routed(&[crate::store::CONTROL_PARTITION.to_string()])?
+                    .0
+            }
+        };
+        let page = self.fan("", &read.cursor, read.limit, |store, cursor, limit| {
             let mut part = read.clone();
             part.cursor = cursor.to_string();
             part.limit = limit;
             store.instructions(&part)
+        });
+        page.map(|mut page| {
+            page.as_of.extend(control);
+            page
         })
     }
 

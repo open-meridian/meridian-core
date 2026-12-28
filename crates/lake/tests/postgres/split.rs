@@ -311,10 +311,11 @@ fn a_split_whose_writer_stopped_before_the_record_is_made_by_the_next_take() {
 /// lost: the split is owed still, and the record isn't asked under the
 /// look, which every writer waits for. Its rows are read whole meanwhile,
 /// and the next write of this process makes it in the record (DL 2026-12-24
-/// 22:37, 4). The same by a raise held, and by a connection's own look.
+/// 22:37, 4). The same by a raise held, and by a connection's own look; and
+/// by either whose session is lost as its raise is made, asked again.
 #[test]
 fn a_split_owed_past_a_raise_made_by_a_look_is_made_by_the_next_write() {
-    for by_connection in [false, true] {
+    for (by_connection, lost) in [(false, false), (true, false), (false, true), (true, true)] {
         let lake = lake("looked");
         lake.write("held");
         lake.split_and_stopped();
@@ -345,11 +346,32 @@ fn a_split_owed_past_a_raise_made_by_a_look_is_made_by_the_next_write() {
             items: taken.items,
             ..meridian_changes::TookOver::unnamed("a look's")
         };
+        if lost {
+            points::arm(
+                "lake.hold.look",
+                &lake.dataset,
+                Arc::new(|of: &str| {
+                    points::disarm("lake.hold.look", of);
+                    Err("the session was lost".into())
+                }),
+            );
+        }
         if by_connection {
             next.hold_taken(&by);
+            if lost {
+                next.follow_timeline().expect_err("its session lost");
+            }
             let looked = next.follow_timeline().expect("looked");
-            assert!(matches!(looked, Timeline::First), "{looked:?}");
+            let found = if lost {
+                Timeline::Same
+            } else {
+                Timeline::First
+            };
+            assert_eq!(looked, found);
         } else {
+            if lost {
+                next.raise_held(&by).expect_err("its session lost");
+            }
             assert!(next.raise_held(&by).expect("raised"));
         }
         assert_eq!(
@@ -456,7 +478,14 @@ fn a_childs_split_waits_for_its_own_row_and_is_the_same_act() {
     let by = lake.held.lock().unwrap().clone().unwrap();
     let read = now(&lake.record, &lake.dataset);
     let change = |change: Change| {
-        assignment::set(&*opener(&lake.record), &item(&lake.dataset), &change, &by).unwrap()
+        assignment::set(
+            &Default::default(),
+            &opener(&lake.record),
+            &item(&lake.dataset),
+            &change,
+            &by,
+        )
+        .unwrap()
     };
     change(Change::Intent {
         read,
@@ -939,7 +968,13 @@ fn a_one_group_lakes_seeded_dataset_is_split_in_the_record_and_moves_at_two_grou
         database: 0,
     };
     let by = held.lock().unwrap().clone().unwrap();
-    match assignment::set(&*opener(&record), &item(&dataset), &begun, &by) {
+    match assignment::set(
+        &Default::default(),
+        &opener(&record),
+        &item(&dataset),
+        &begun,
+        &by,
+    ) {
         Err(assignment::NotSet::Refused(words)) => assert!(words.contains("was split"), "{words}"),
         other => panic!("begun again beside its ranges: {other:?}"),
     }
@@ -1206,4 +1241,252 @@ fn a_split_inside_one_made_is_owed_where_the_record_falls_silent_between() {
 
 fn client_of(url: &str) -> postgres::Client {
     postgres::Client::connect(url, postgres::NoTls).unwrap()
+}
+
+/// A split whose change to the record landed, its answer lost and one of its
+/// halves split on by then: not known, so owed; the next write finds the
+/// range gone from the record and owes nothing more.
+#[test]
+fn a_split_not_known_to_be_in_the_record_is_owed_and_found_made() {
+    let lake = lake("notknown");
+    let (record, dataset, halves) = (lake.record.clone(), lake.dataset.clone(), lake.halves());
+    let held = Arc::clone(&lake.held);
+    let open = meridian_changes::scratch::unanswered::once(
+        &lake.record,
+        "ownership_split_item",
+        move |client| {
+            let by = held.lock().unwrap().clone().expect("seated");
+            for (parent, children) in [
+                (dataset.clone(), halves.clone()),
+                (
+                    halves[0].clone(),
+                    ["0000-3fff", "4000-7fff"].map(|half| format!("{dataset}/{half}")),
+                ),
+            ] {
+                let read = now(&record, &parent);
+                let of = Item {
+                    store: "lake".into(),
+                    item: parent,
+                };
+                let made = assignment::call(client, &of, &Change::Split { read, children }, &by);
+                assert!(matches!(made, assignment::Set::Won(_)), "{made:?}");
+            }
+        },
+    );
+    let next = lake.one_more_of_group_0();
+    wired(&next, open, &lake.held);
+    let holder = "lake-0_b2";
+    taken_over(&next, &lake.record, (0, 2), holder, Some(&lake.held));
+    next.split_partition(&lake.dataset, "tests", "a test", 1_500)
+        .expect("split in the store");
+    let after = names(&lake.record, &lake.dataset);
+    assert_eq!(after.len(), 3, "{after:?}");
+    for key in ["first", "second"] {
+        let rows = vec![trade(&lake.dataset, key, "BTC-USD", 20)];
+        next.record(&lake.dataset, rows, 2_000).expect("written");
+        assert_eq!(names(&lake.record, &lake.dataset), after, "{key}");
+    }
+}
+
+/// The record silent on a split's change: the split stands and is owed in
+/// time, and the record answering again, a write makes it there.
+#[test]
+fn a_split_on_a_frozen_record_is_owed_in_time() {
+    let lake = lake("frozen");
+    let frozen =
+        meridian_changes::scratch::unanswered::Frozen::at(&lake.record, "ownership_split_item");
+    let next = lake.one_more_of_group_0();
+    wired(&next, frozen.open(), &lake.held);
+    taken_over(&next, &lake.record, (0, 2), "lake-0_b3", Some(&lake.held));
+    let (say, said) = std::sync::mpsc::channel();
+    let (store, dataset) = (Arc::clone(&next), lake.dataset.clone());
+    std::thread::spawn(move || {
+        say.send(
+            store
+                .split_partition(&dataset, "tests", "a test", 1_500)
+                .is_ok(),
+        )
+    });
+    let split = said.recv_timeout(std::time::Duration::from_secs(8));
+    assert_eq!(split, Ok(true), "held by a silent record");
+    assert_eq!(names(&lake.record, &lake.dataset).len(), 1);
+    frozen.answers();
+    // Tried again a while after it was not known, by a write.
+    let recorded = (0..100).any(|key| {
+        let rows = vec![trade(&lake.dataset, &key.to_string(), "BTC-USD", 20)];
+        next.record(&lake.dataset, rows, 2_000).expect("written");
+        let made = names(&lake.record, &lake.dataset).len() == 2;
+        if !made {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        made
+    });
+    assert!(recorded, "owed still");
+}
+
+/// A split's children take their numbers up from their parent's: memory
+/// reads its places again after one, or an answer from it would be marked
+/// short of each child for good (the change-record spec's section 5, rule 5).
+#[test]
+fn an_answer_from_memory_after_a_split_is_marked_at_its_children() {
+    let lake = lake("hot-split");
+    let hot = meridian_lake::hot::HotStore::new(
+        lake.zero.clone() as Arc<dyn Store>,
+        meridian_lake::hot::Bounds::DEFAULT,
+    );
+    let of = [lake.dataset.clone()];
+    let query = Query {
+        datasets: of.to_vec(),
+        subjects: vec!["INS-hot".into()],
+        data_type: DataType::Trade,
+        kinds: Vec::new(),
+        interval_ns: 0,
+        when: When::Latest { at_ns: 0 },
+        as_of_ns: 0,
+        published_as_of_ns: 0,
+        latest_only: true,
+    };
+    let written = |key: &str, at: i64| {
+        let row = trade(&lake.dataset, key, "INS-hot", at);
+        hot.record(&lake.dataset, vec![row], at).unwrap();
+        meridian_lake::hot::noted::begin();
+        let (marked, _) = hot.heads_apart(&of);
+        let rows = hot.read(&query).unwrap();
+        let memory = meridian_lake::hot::noted::take().0;
+        hot.load_wanted();
+        (marked, rows.len(), memory)
+    };
+    written("h1", 1_600);
+    assert!(written("h2", 1_601).2, "held");
+    hot.split_partition(&lake.dataset, "tests", "a test", 1_700)
+        .unwrap();
+    written("h3", 1_800);
+    let (marked, _, memory) = written("h4", 1_801);
+    assert!(memory, "held again");
+    assert_eq!(marked, lake.zero.heads_of(&of).unwrap());
+    assert!(marked.len() > 1, "{marked:?}");
+    lake.record.drop_now();
+}
+
+/// Two halves number on from one close, so a row of each can hold one
+/// sequence: read together, by two subjects or by one both name.
+struct Halves {
+    lake: Lake,
+    hot: Arc<meridian_lake::hot::HotStore>,
+    /// A subject of the lower half and one of the upper.
+    subjects: [String; 2],
+}
+
+/// What each of `Halves`' rows names after its own subject.
+const BOTH: &str = "INS-in-both";
+
+/// Memory's loader can hold the store, and the record's last clone, as the
+/// test ends.
+impl Drop for Halves {
+    fn drop(&mut self) {
+        self.lake.record.drop_now();
+    }
+}
+
+impl Halves {
+    fn new(tag: &str) -> Self {
+        let lake = lake(tag);
+        let hot = meridian_lake::hot::HotStore::new(
+            lake.zero.clone() as Arc<dyn Store>,
+            meridian_lake::hot::Bounds::DEFAULT,
+        );
+        let in_half = |upper: bool| {
+            let of = |subject: &String| (meridian_lake::range::hash(subject) >= 0x8000) == upper;
+            (0..).map(|n| format!("INS-{n}")).find(of).unwrap()
+        };
+        let subjects = [in_half(false), in_half(true)];
+        let made = Self {
+            lake,
+            hot,
+            subjects,
+        };
+        made.record("before", 0);
+        (made.hot)
+            .split_partition(&made.lake.dataset, "tests", "a test", 1_700)
+            .unwrap();
+        made
+    }
+
+    fn record(&self, key: &str, half: usize) {
+        let mut row = trade(&self.lake.dataset, key, &self.subjects[half], 1_800);
+        let both = meridian_domain::v1::SubjectRef {
+            entity_id: BOTH.into(),
+            ..Default::default()
+        };
+        row.meta_mut().subjects.push(both);
+        (self.hot)
+            .record(&self.lake.dataset, vec![row], 1_800)
+            .unwrap();
+    }
+
+    /// The sequences of `low` and `high` as a read of `subjects` answers
+    /// them, and whether memory did.
+    fn read(&self, subjects: &[String]) -> ([Option<u64>; 2], bool) {
+        let query = Query {
+            datasets: vec![self.lake.dataset.clone()],
+            subjects: subjects.to_vec(),
+            data_type: DataType::Trade,
+            kinds: Vec::new(),
+            interval_ns: 0,
+            when: When::Latest { at_ns: 0 },
+            as_of_ns: 0,
+            published_as_of_ns: 0,
+            latest_only: true,
+        };
+        meridian_lake::hot::noted::begin();
+        let rows = self.hot.read(&query).unwrap();
+        let at = |key: &str| {
+            let row = rows.iter().find(|row| row.meta().row_key == key);
+            row.map(|row| row.meta().sequence)
+        };
+        let answered = ["low", "high"].map(at);
+        (answered, meridian_lake::hot::noted::take().0)
+    }
+}
+
+#[test]
+fn two_halves_rows_of_one_sequence_are_both_read_from_memory() {
+    let halves = Halves::new("hot-halves");
+    halves.record("low", 0);
+    halves.record("high", 1);
+    let (kept, memory) = halves.read(&halves.subjects);
+    assert!(!memory, "read from the record first");
+    assert!(kept[0].is_some() && kept[0] == kept[1], "{kept:?}");
+    halves.hot.load_wanted();
+    assert_eq!(halves.read(&halves.subjects), (kept, true));
+}
+
+#[test]
+fn a_row_committed_as_the_other_halfs_of_its_sequence_loads_is_kept_in_memory() {
+    let halves = Halves::new("hot-halves-load");
+    halves.record("low", 0);
+    let of = [BOTH.to_string()];
+    let mut held = postgres::Client::connect(&halves.lake.url, postgres::NoTls).unwrap();
+    held.batch_execute("BEGIN; LOCK TABLE lake_closed_day IN ACCESS EXCLUSIVE MODE")
+        .unwrap();
+    let (kept, memory) = std::thread::scope(|scope| {
+        let read = scope.spawn(|| halves.read(&of));
+        // The read and the load it asks for: each has its snapshot, and
+        // waits to read its rows' re-checks.
+        let waiting = "SELECT 1 FROM pg_locks
+                        WHERE NOT granted AND relation = 'lake_closed_day'::regclass";
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while held.query(waiting, &[]).unwrap().len() < 2 {
+            assert!(std::time::Instant::now() < until, "the load never waited");
+        }
+        halves.record("high", 1);
+        held.batch_execute("ROLLBACK").unwrap();
+        read.join().unwrap()
+    });
+    assert!(
+        !memory && kept[0].is_some() && kept[1].is_none(),
+        "{kept:?}"
+    );
+    halves.hot.load_wanted();
+    assert_eq!(halves.read(&of), ([kept[0]; 2], true));
 }

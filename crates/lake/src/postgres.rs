@@ -15,8 +15,8 @@ use std::collections::BTreeMap;
 
 use postgres::{GenericClient, IsolationLevel, Transaction};
 use prost::Message;
-use r2d2_postgres::PostgresConnectionManager;
 
+use meridian_changes::answering::{Answers, NoSession, Session as Connection, Sessions};
 use meridian_changes::assignment::Assigned;
 use meridian_changes::timeline::IDENTITY;
 use meridian_changes::transaction;
@@ -25,8 +25,10 @@ use meridian_domain::v1::{
     EntitlementsChangedEvent, InstrumentType, ObservationsWantedEvent, SourcePriority,
 };
 
+mod answering;
 mod counted;
 mod heads;
+mod listed;
 mod look;
 mod moves;
 mod owning;
@@ -34,7 +36,6 @@ pub(crate) use owning::Routed;
 mod pinned;
 mod placing;
 pub(crate) use placing::whereabouts_unread;
-pub use placing::OpenByType;
 mod seed;
 pub(crate) mod split;
 pub(crate) use heads::at_look;
@@ -51,10 +52,6 @@ use crate::store::{
     When, WriteAheadBatch, WriteAheadPosition,
 };
 use crate::store::{shard_at, ShardFenced, ShardStamp};
-
-type Pool = r2d2::Pool<PostgresConnectionManager<meridian_changes::tls::DatabaseTls>>;
-type Connection =
-    r2d2::PooledConnection<PostgresConnectionManager<meridian_changes::tls::DatabaseTls>>;
 
 thread_local! {
     /// Whether a read on this thread is to say the heads of its own snapshot
@@ -156,7 +153,7 @@ fn note_snapshot(tx: &mut Transaction<'_>, datasets: &[String]) -> Result<()> {
 pub const SCHEMA_LOCK: i64 = 0x6c61_6b65_0000_0001_u64 as i64;
 
 pub struct PostgresStore {
-    pool: Pool,
+    pool: Sessions,
     not_connected: meridian_changes::NotConnected,
     /// The epoch this writer's batches commit under (step 3a).
     fence: meridian_changes::Fence,
@@ -229,7 +226,7 @@ pub struct PostgresStore {
     placing: std::sync::OnceLock<placing::Placing>,
     /// The sessions its pin reads the record's rows on, where set
     /// ([`Self::names_through_record`]).
-    naming: std::sync::OnceLock<std::sync::Arc<placing::OpenByType>>,
+    naming: std::sync::OnceLock<std::sync::Arc<meridian_changes::as_read::OpenByType>>,
     placed:
         std::sync::Mutex<std::collections::HashMap<String, Option<meridian_changes::token::Token>>>,
     /// The splits made here that the record does not hold yet.
@@ -454,6 +451,11 @@ impl PostgresStore {
     }
 
     pub fn connect(url: &str, pool_size: u32) -> Result<Self> {
+        Self::over(url, pool_size, Sessions::new)
+    }
+
+    /// The store over the sessions `made` makes of its pool.
+    fn over(url: &str, pool_size: u32, made: meridian_changes::answering::Made) -> Result<Self> {
         let mut config = meridian_changes::database_config(url).map_err(unavailable)?;
         // The lake's batches commit locally, never waiting on a synchronous
         // standby (step 3b, spec section 4, question 5): its rows are
@@ -470,10 +472,7 @@ impl PostgresStore {
             _ => "-c synchronous_commit=local".to_string(),
         };
         config.options(&options);
-        let manager = PostgresConnectionManager::new(
-            config,
-            meridian_changes::tls::database_tls().map_err(unavailable)?,
-        );
+        let tls = meridian_changes::tls::database_tls().map_err(unavailable)?;
         let watch = std::sync::Arc::new(meridian_changes::timeline::Watch::default());
         let not_connected = meridian_changes::NotConnected::default();
         let pool = meridian_changes::pool(pool_size)
@@ -481,9 +480,9 @@ impl PostgresStore {
             .event_handler(Box::new(not_connected.clone()))
             .connection_customizer(Box::new(meridian_changes::timeline::Watching(
                 std::sync::Arc::clone(&watch),
-            )))
-            .build(manager)
-            .map_err(unavailable)?;
+            )));
+        let pool =
+            made(pool, config, tls, Answers::of("the lake's database")).map_err(unavailable)?;
         Ok(Self {
             pool,
             not_connected,
@@ -538,15 +537,7 @@ impl PostgresStore {
     /// refused by its own rows once the stamp landed under it. Read on a
     /// connection as the pool gives it: a look that raises nothing.
     pub fn stamped(&self) -> Result<bool> {
-        let mut conn = self.pool.get().map_err(unavailable)?;
-        let generation: i32 = conn
-            .query_one(
-                "SELECT generation FROM lake_change_head WHERE partition = 'control'",
-                &[],
-            )
-            .map_err(unavailable)?
-            .get(0);
-        Ok(generation > 0)
+        Ok(self.control_stamped()?.is_some())
     }
 
     /// Stamp every head, range and writer-group row still at generation 0
@@ -560,6 +551,9 @@ impl PostgresStore {
         let mut conn = self.pool.get().map_err(unavailable)?;
         let generation = i32::try_from(generation).unwrap_or(i32::MAX);
         transaction::write(&mut conn, unavailable, |tx| {
+            if !seed::lock_unstamped(tx, generation)? {
+                return Ok(0);
+            }
             let mut stamped = 0;
             for table in ["lake_change_head", "lake_partition", "lake_writer_group"] {
                 stamped += tx
@@ -651,6 +645,11 @@ impl PostgresStore {
 
     /// What a start does instead: one read, no lock.
     pub fn verify(&self) -> Result<()> {
+        migrations::verify(self.applied()?)
+    }
+
+    /// The last version applied here, or none: one read, no lock.
+    fn applied(&self) -> Result<Option<i64>> {
         let mut conn = self.conn()?;
         let exists = conn
             .query_opt(
@@ -658,16 +657,12 @@ impl PostgresStore {
                   WHERE table_schema = current_schema() AND table_name = 'lake_schema_migration'",
                 &[],
             )
-            .map_err(unavailable)?
-            .is_some();
-        let applied = if exists {
-            conn.query_one("SELECT max(version) FROM lake_schema_migration", &[])
-                .map_err(unavailable)?
-                .get::<_, Option<i64>>(0)
-        } else {
-            None
-        };
-        migrations::verify(applied)
+            .map_err(unavailable)?;
+        if exists.is_none() {
+            return Ok(None);
+        }
+        let last = conn.query_one("SELECT max(version) FROM lake_schema_migration", &[]);
+        Ok(last.map_err(unavailable)?.get(0))
     }
 
     fn conn(&self) -> Result<Connection> {
@@ -682,11 +677,11 @@ impl PostgresStore {
             Some(within) => self.pool.get_timeout(within),
             None => self.pool.get(),
         }
-        .map_err(|failed| match self.not_connected.why() {
-            Some(why) => {
+        .map_err(|failed| match (&failed, self.not_connected.why()) {
+            (NoSession::Busy(_), Some(why)) => {
                 StoreError::Unavailable(format!("timed out waiting for connection: {why}"))
             }
-            None => unavailable(failed),
+            _ => unavailable(failed),
         })?;
         // A connection opened on a new database timeline: the epoch raised
         // before this one commits anything there (contract v30, stage C).
@@ -700,7 +695,7 @@ impl PostgresStore {
         // come here, send the record no take, and its Lease may be let go
         // of under them (`meridian_member`'s taking.rs, `let_go_reaching`).
         // After it the same calls can re-take: no attempt follows it.
-        if self.watch.moved() {
+        if self.looks_first()? {
             match self.follow_on(&mut conn) {
                 Err(failed) => {
                     self.watch.unsettled();
@@ -2788,7 +2783,7 @@ impl PostgresStore {
         let refused = crate::memory::rule_five(
             &parts,
             |row| latest.get(&key_of(row)).map(|held| held.row.clone()),
-            |was, is| crate::memory::same_record(&aliases, was, is),
+            |was, is| crate::aliases::same_record(&aliases, was, is),
         );
         // Each row's range: its key's anchor's, the first version's
         // subject's hash, held across every later version. A subject's hash
@@ -2877,6 +2872,9 @@ impl PostgresStore {
                     answer.committed_under(&partition, epoch);
                 }
             }
+        }
+        if self.groups.several() {
+            moves::say_taken_from(tx, &mut answered, (self.database, self.stream_identity()))?;
         }
         Ok(answered)
     }
@@ -3738,25 +3736,12 @@ impl PostgresStore {
             // a range moved in (`taken_from`), or this group's own earlier take
             // of a write taken again -- as many rows as its part holds
             // already, each of which this take found unchanged.
-            let taken_from = if batch.counted.is_empty() {
-                BTreeMap::new()
-            } else {
-                let ranges: Vec<String> = answered
-                    .iter()
-                    .flatten()
-                    .flat_map(|part| part.unchanged_in.iter().map(|(range, _)| range.clone()))
-                    .chain(part_datasets.iter().cloned())
-                    .collect();
-                moves::taken_from_of(&mut **tx, &ranges, self.stream_identity())?
-            };
             for counted in &mut batch.counted {
                 let mut did = counted.already;
                 for place in counted.parts.clone() {
                     match (answered.get_mut(place), part_datasets.get(place)) {
                         (Some(Ok(part)), Some(dataset)) => {
-                            did.add(counted.did_and_answers(dataset, part, &|range| {
-                                taken_from.get(range).copied()
-                            }));
+                            did.add(counted.did_and_answers(dataset, part));
                         }
                         // Refused by the lake's rule 5: kept with the part, for
                         // the group answering the write (ruled 2026-11-15).
@@ -4498,8 +4483,11 @@ impl Store for PostgresStore {
         if !several {
             self.owned(dataset)?;
         }
-        // Read before the transaction, as its rows were routed here.
-        let anchors = crate::service::anchors_of_rows(self.groups, self, dataset, &rows)?;
+        // Read before the transaction, as its rows were routed here; split
+        // or not is the database's to say where this member knows no ranges.
+        let split = !self.groups.ranges_of(dataset).is_empty()
+            || open_ranges(&mut *self.conn()?, dataset)?.len() > 1;
+        let anchors = crate::service::anchors_of_rows(split, self, dataset, &rows)?;
         self.asked_first(dataset, || Ok(anchors.iter().copied().collect()))?;
         let mut conn = self.conn()?;
         self.placed_first(&mut conn, &[dataset])?;
@@ -4520,6 +4508,11 @@ impl Store for PostgresStore {
             } else {
                 (open_ranges(&mut **tx, dataset)?, BTreeMap::new())
             };
+            if ranges.len() > 1 && !split {
+                return Err(StoreError::Unavailable(format!(
+                    "{dataset} was split as its rows were taken; send them again"
+                )));
+            }
             let mut by_range: BTreeMap<String, Vec<Observation>> = BTreeMap::new();
             for (row, anchor) in rows.into_iter().zip(anchors) {
                 by_range
@@ -4858,6 +4851,7 @@ impl Store for PostgresStore {
             .iter()
             .map(|(dataset, sequence, _)| (dataset.clone(), *sequence as i64))
             .unzip();
+        self.reaches_all_of(&datasets)?;
         let mut conn = self.conn()?;
         let mut tx = conn
             .build_transaction()
@@ -4954,13 +4948,11 @@ impl Store for PostgresStore {
     }
 
     fn heads(&self) -> Result<BTreeMap<String, u64>> {
-        Ok(self
-            .conn()?
-            .query(
-                "SELECT dataset, head FROM lake_partition ORDER BY dataset",
-                &[],
-            )
-            .map_err(unavailable)?
+        let heads = self.listed(|conn| {
+            conn.query("SELECT dataset, head FROM lake_partition", &[])
+                .map_err(unavailable)
+        })?;
+        Ok(heads
             .iter()
             .map(|r| (r.get::<_, String>(0), r.get::<_, i64>(1) as u64))
             .collect())
@@ -5214,7 +5206,8 @@ impl Store for PostgresStore {
             for held in tx
                 .query(
                     &format!(
-                        "SELECT dataset, epoch, writer_group, generation, state, {IDENTITY}
+                        "SELECT dataset, epoch, writer_group, generation, state, {IDENTITY},
+                                head
                            FROM lake_partition WHERE dataset = ANY($1)
                           ORDER BY dataset FOR UPDATE"
                     ),
@@ -5228,7 +5221,8 @@ impl Store for PostgresStore {
                     if group != self.groups.mine() {
                         // A lineage's range a move copied here, read where it
                         // stays: its copies go by the same retention, with it.
-                        if !self.serves(&partition, held.get(2)) {
+                        let here = held.get::<_, i64>(6) as u64;
+                        if !self.serves(&partition, held.get(2), here) {
                             ours.push(partition);
                         }
                         continue;
@@ -6766,7 +6760,12 @@ fn apply_migrations(conn: &mut Connection, clock: &dyn meridian_clock::Clock) ->
         }
         let mut tx = conn.transaction().map_err(unavailable)?;
         tx.batch_execute(migration.sql).map_err(unavailable)?;
-        migrations::record(&mut tx, migration, clock.now_ns())?;
+        let at_ns = clock.now_ns();
+        if meridian_changes::begun::begins(applied, migration.version) {
+            meridian_changes::begun::say(&mut tx, "lake_schema_migration", at_ns)
+                .map_err(unavailable)?;
+        }
+        migrations::record(&mut tx, migration, at_ns)?;
         tx.commit().map_err(unavailable)?;
     }
     let filled = backfill_latest_keys(conn)?;
@@ -6878,6 +6877,9 @@ impl PostgresStore {
         let _ = self
             .linked
             .set(stores.iter().map(std::sync::Arc::downgrade).collect());
+        self.pool
+            .answers()
+            .named(format!("the lake's database {}", self.database));
     }
 
     /// The lake's other databases' stores; none where it has one database.
@@ -6899,10 +6901,14 @@ impl PostgresStore {
 
     /// Whether `partition`'s group's home database, not this one, holds it
     /// at or past this one's head, named that group: moved home, or never
-    /// here. Once so, always so -- only a move home settles it.
+    /// here. Once so, always so -- only a move home settles it. `here` is this
+    /// database's head of it as the caller's own look read it (0 with no
+    /// row): a caller holds a session, and asks this database for no second
+    /// one, which a pool with none left kept it waiting for, then refused.
     ///
     /// INTERIM(v32): chosen by this member's own counts and kept in `away_settled` for its life, though the ownership record is wired, so a member of other counts reckons a moved range read where it is not and its answer is refused (`Answered::where_named`); gone when `serves` takes the database from the record's row, rows part 6 (DL 2026-12-23, "A member whose counts differ")
-    fn headed_home(&self, partition: &str, group: u32) -> bool {
+    // INTERIM(v33): a read holds its session here while it asks the home's pool for that head, so reads of ranges standing away from home in two databases can wait for each other's sessions, up to the pool's 30 s, and are then refused, never short; ended by the homes' heads asked before a session is taken, or that ask bounded
+    fn headed_home(&self, partition: &str, group: u32, here: u64) -> bool {
         let Some(home) = self.home_of(group) else {
             return true;
         };
@@ -6917,10 +6923,6 @@ impl PostgresStore {
         {
             return true;
         }
-        let here = match self.range_tip(partition) {
-            Ok(tip) => tip.map_or(0, |tip| tip.head),
-            Err(_) => return true,
-        };
         let count = self.groups.count();
         let dataset = crate::range::dataset_of(partition);
         let there = match home.range_tip(partition) {
@@ -7119,7 +7121,8 @@ impl PostgresStore {
             .map(|row| self.standing_from(row))
             .collect();
         for row in &mut rows {
-            row.served = self.serves(&row.partition, row.group.map(|group| group as i32));
+            let named = row.group.map(|group| group as i32);
+            row.served = self.serves(&row.partition, named, row.head);
         }
         // One with no row here is its group's by its dataset, as before.
         let answered: BTreeMap<&str, bool> = rows
@@ -7132,7 +7135,7 @@ impl PostgresStore {
                 answered
                     .get(partition.as_str())
                     .copied()
-                    .unwrap_or_else(|| self.serves(partition, None))
+                    .unwrap_or_else(|| self.serves(partition, None, 0))
             })
             .cloned()
             .collect();
@@ -7152,14 +7155,15 @@ impl PostgresStore {
             })
     }
 
-    /// Whether a read here answers `partition`, its row naming `named`:
-    /// where its group writes this database.
-    fn serves(&self, partition: &str, named: Option<i32>) -> bool {
+    /// Whether a read here answers `partition`, its row naming `named` and
+    /// standing at `here` by the caller's own look: where its group writes
+    /// this database.
+    fn serves(&self, partition: &str, named: Option<i32>, here: u64) -> bool {
         let group = self.group_named(partition, named);
         meridian_changes::databases::of_group(group, self.databases) == self.database
             // Held here, its group's home not at or past it yet: its head
             // is here (step 3d; ruled 2026-11-14).
-            || !self.headed_home(partition, group)
+            || !self.headed_home(partition, group, here)
     }
 
     /// Whether a read here answers each partition, of every dataset (step
@@ -7188,7 +7192,8 @@ impl PostgresStore {
             .map(|row| self.standing_from(row))
             .collect();
         for row in &mut rows {
-            row.served = self.serves(&row.partition, row.group.map(|group| group as i32));
+            let named = row.group.map(|group| group as i32);
+            row.served = self.serves(&row.partition, named, row.head);
         }
         let served: BTreeMap<String, bool> = rows
             .iter()
@@ -7204,7 +7209,7 @@ impl PostgresStore {
             served
                 .get(partition)
                 .copied()
-                .unwrap_or_else(|| self.serves(partition, None))
+                .unwrap_or_else(|| self.serves(partition, None, 0))
         }))
     }
 
@@ -7220,6 +7225,16 @@ impl PostgresStore {
             .iter()
             .map(|row| (row.get(0), row.get(1), row.get(2)))
             .collect())
+    }
+
+    /// The alias this database keeps of each of `replaced`, as
+    /// [`Self::alias_rows`] answers it.
+    pub(crate) fn alias_rows_of(&self, replaced: &[&str]) -> Result<Vec<(String, String, i64)>> {
+        let sql = "SELECT replaced, stays, heard_at_ns FROM lake_alias WHERE replaced = ANY($1)";
+        let rows = self.conn()?.query(sql, &[&replaced]);
+        let rows = rows.map_err(unavailable)?;
+        let alias = |row: &postgres::Row| (row.get(0), row.get(1), row.get(2));
+        Ok(rows.iter().map(alias).collect())
     }
 
     /// Aliases database 0 kept, copied here where missing: answers how many

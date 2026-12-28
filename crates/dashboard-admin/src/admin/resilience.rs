@@ -718,6 +718,11 @@ fn dialogs(partitions: &[PartitionOwner], token: &str) -> String {
     )
 }
 
+/// What the history leaves out, as the page and the tool both say it: the
+/// conductor may not read the instrument store's change log.
+pub const HISTORY_LACKS: &str =
+    "The instrument store's takeovers and integrity findings are not in this history.";
+
 fn history_tab(history: &[ResilienceHistoryItem], next_cursor: &str, cursor: &str) -> String {
     let older = if next_cursor.is_empty() {
         String::new()
@@ -827,8 +832,10 @@ pub fn page(
         section(
             "history",
             "History",
-            "Each takeover of a writer, move, split, integrity finding and switch of a default \
-             read's source, newest first.",
+            &format!(
+                "Each takeover of a writer, move, split, integrity finding and switch of a \
+                 default read's source, newest first. {HISTORY_LACKS}"
+            ),
             "",
             &history
         ),
@@ -982,6 +989,7 @@ mod tests {
         assert!(body.contains("street: om-street-1 took over from om-street-0, epoch 4"));
         assert!(body.contains("Quote: kraken-1:ticker to coinbase-1:ticker, stalled"));
         assert!(body.contains("?cursor=50#history"));
+        assert!(body.contains(HISTORY_LACKS));
         assert!(
             !body.contains("not listed here yet"),
             "the book's records are listed from step 3d"

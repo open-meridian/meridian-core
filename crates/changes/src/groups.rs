@@ -230,7 +230,7 @@ impl Groups {
     /// `row` where it names its item's writer: none where the group it names
     /// is past the count. That item is written by the group the count places
     /// it in ([`Groups::owner_by`]), and the row's token is not that group's:
-    /// what the owner map says of it (migration 0050).
+    /// what the owner map says of it (migration 0051).
     pub fn naming<'a>(
         &self,
         row: Option<&'a crate::assignment::Assigned>,

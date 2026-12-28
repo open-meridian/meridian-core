@@ -18,6 +18,7 @@ import rolls_login_self_test
 import rolls_self_test
 import rolls_times_self_test
 
+from last_words_self_test import a_restarted_containers_last_words_are_read_at_the_check
 from rollout import *  # noqa: F401,F403  (the helpers under test, by the names rollout.py gives them)
 
 
@@ -198,41 +199,110 @@ def across_the_grammar_each_unready_pod_is_held_to_a_named_reason(holds):
           "and across no grammar change reads no such log and holds the release to rolling out")
 
 
-def a_restarted_containers_last_words_are_read_at_the_check(holds):
-    """An in-place upgrade's "no container restarted" (PR CI 51298530781:
-    the instrument and street stores' upgraded pods restarted once, and the
-    rollback after replaced both before any log was kept): each restarted
-    container is named, and what it said before it restarted is read then,
-    by `kubectl logs --previous`."""
-    def pod(name, restarts, init=0):
-        return {"metadata": {"name": name},
-                "status": {"initContainerStatuses": [{"name": "wait", "restartCount": init}],
-                           "containerStatuses": [{"name": "store", "restartCount": restarts}]}}
-    found = restarted([pod("street-new", 1), pod("lake-new", 0), pod("instrument-new", 2, init=1), {
-        "metadata": {"name": "pending"}, "status": {}}])
-    holds(found == [("instrument-new", "store", 2), ("instrument-new", "wait", 1), ("street-new", "store", 1)], True,
-          f"each restarted container, an init container too, and no other ({found})")
-    asked = []
+def the_right_to_the_floor_is_held_with_it(holds):
+    """A rollback to a chart from before the floor (CI's first across the
+    record, 2026-12-25): the ConfigMap kept, its Role and RoleBinding
+    deleted, and the upgraded pods left up refused the floor."""
+    floor = "trial-meridian-runtime-generation-floor"
+    rules = [{"apiGroups": [""], "resources": ["configmaps"], "resourceNames": [floor], "verbs": ["get", "update"]}]
+    manifest = "".join(f"---\n# Source: x/templates/generation-floor.yaml\napiVersion: v1\nkind: {kind}\nmetadata:\n"
+                       f"  name: {floor}\n" for kind in ("ConfigMap", "Role", "RoleBinding"))
 
-    class Answered:
-        def __init__(self, stdout, stderr=""):
-            self.stdout, self.stderr, self.returncode = stdout, stderr, 0 if stdout else 1
+    def pod(component, account, told=True, going=False):
+        return {"metadata": {"name": f"{component}-0", "labels": {"meridian.dev/component": component},
+                             **({"deletionTimestamp": "now"} if going else {})},
+                "spec": {"serviceAccountName": account, "containers": [
+                    {"name": component, "env": [{"name": FLOOR_TOLD if told else "OTHER", "value": floor}]}]}}
+    kept = [pod("lake", "trial-member"), pod("bor", "trial-member"), pod("dashboard", "default", told=False)]
 
-    def logs(args, **_):
-        asked.append(args)
-        if "instrument-new" in args:
-            return Answered("", "Error from server (BadRequest): previous terminated container not found")
-        return Answered("\n".join(f"line {n}" for n in range(3))
-                        + "\n\x1b[31mERROR\x1b[0m stepping down: this member no longer writes\n")
-    said = last_words("ns", found[1:], run=logs)
-    holds(asked == [["kubectl", "--namespace", "ns", "logs", name, "-c", container, "--previous", "--timestamps",
-                     "--tail=40"] for name, container in (("instrument-new", "wait"), ("street-new", "store"))], True,
-          f"the container before this one is asked, of each restarted container alone ({asked})")
-    holds(said[-1] == "street-new/store: ERROR stepping down: this member no longer writes" and len(said) == 5, True,
-          f"its last lines kept under its name, the colours gone ({said})")
-    holds(said[0].startswith("instrument-new/wait: nothing read: ") and "not found" in said[0], True,
-          f"one whose words are gone is said so ({said[0]})")
-    holds(last_words("ns", [], run=logs) == [] and len(asked) == 2, True, "nothing restarted: nothing asked")
+    def cluster(pods=kept, gone=(), no_account=(), owner="trial", bound=("trial-member",), verbs=("get", "update"), listed=manifest,
+                live=rules):
+        def answered(args, **_):
+            done = lambda said, code=0: type("Done", (), {"returncode": code, "stdout": said, "stderr": "" if code == 0 else said})()
+            if args[1:3] == ["get", "manifest"]:
+                return done(listed)
+            verb, what = args[3], args[4]
+            if verb == "auth":
+                account, asked_for = args[-1].rsplit(":", 1)[1], args[5]
+                may = args[6] == f"configmaps/{floor}" and account in bound and asked_for in verbs
+                return done("yes\n") if may else done("no\n", 1)
+            if verb == "create":
+                return done(json.dumps({"rules": rules}))
+            if what == "pods":
+                return done(json.dumps({"items": list(pods)}))
+            if what == "serviceaccount":
+                return done("NotFound", 1) if args[5] in no_account else done(json.dumps({"metadata": {"name": args[5]}}))
+            return done("NotFound", 1) if what in gone else done(json.dumps(
+                {"metadata": {"annotations": {"meta.helm.sh/release-name": owner}}, "rules": live}))
+        return answered
+
+    def left(due=("bor", "lake"), adopted=False, **given):
+        return floor_grant("ns", "trial-meridian-runtime", "trial", due, adopted, run=cluster(**given))
+    holds(left() == ([], ["bor as trial-member", "lake as trial-member"]), True,
+          f"the right kept: held, each pod asked for named, the one told no floor not ({left()})")
+    holds(left(adopted=True)[0], False, "adopted, the manifest listing all three and the rules its own: held")
+    for what, given, words in (
+            ("the Role gone", {"gone": ("role",)}, f"no role {floor}"),
+            ("the RoleBinding gone", {"gone": ("rolebinding",)}, f"no rolebinding {floor}"),
+            ("another release's", {"owner": "other"}, "other release's"),
+            ("a binding that names another account", {"bound": ("trial-conductor",)}, "trial-member may not get"),
+            ("a Role that lost its write", {"verbs": ("get",)}, "trial-member may not update"),
+            # The API server says yes of a name, whether an account has it.
+            ("an account deleted, its name still granted", {"no_account": ("trial-member",)},
+             "no serviceaccount trial-member is read"),
+            ("no pod left up, one due", {"pods": []}, "no pod of lake is told"),
+            ("the one due going", {"pods": [pod("lake", "trial-member", going=True), pod("bor", "trial-member")]},
+             "no pod of lake is told"),
+            ("one not told", {"pods": [pod("lake", "trial-member", told=False), pod("bor", "trial-member")]},
+             "no pod of lake is told"),
+            ("a manifest without the RoleBinding", {"adopted": True, "listed": manifest.rsplit("---", 1)[0]},
+             f"lists no RoleBinding {floor}"),
+            ("rules that are not the chart's", {"adopted": True, "live": [{**rules[0], "verbs": ["get"]}]},
+             "rules are not the manifest's")):
+        why = left(**given)[0]
+        holds(any(words in line for line in why), True, f"{what}: named ({why})")
+    holds(left(due=(), pods=[]), True, "nothing due and nothing told, as a single copy's rollback: read, no pod asked for")
+    holds(left(due=(), pods=[])[0], False, "and nothing against it")
+
+
+def each_pod_not_ready_is_named_with_its_last_line(holds):
+    """A wait that ends names the clause that failed, a broker pod, and the
+    cause was in stores it did not name (CI's rollback, 2026-12-25)."""
+    def pod(name, ready, phase="Running", init=(), containers=()):
+        return {"metadata": {"name": name}, "status": {
+            "phase": phase, "conditions": [{"type": "Ready", "status": "True" if ready else "False"}],
+            "initContainerStatuses": list(init), "containerStatuses": list(containers)}}
+    waits = {"waiting": {"reason": "ImagePullBackOff", "message": "Back-off pulling image x"}}
+    finished = {"terminated": {"reason": "Completed", "exitCode": 0}}
+    pods = [pod("lake-0", False), pod("street-0", True), pod("bor-0", False, "Pending"),
+            pod("migrate", False, "Succeeded"),
+            # Its init container has ended well, and its own cannot start:
+            # kubectl prints the first's line, then fails on the second.
+            pod("config-0", False, "Pending", [{"name": "wait", "state": finished}], [{"name": "config", "state": waits}]),
+            # Started again a moment ago, nothing said yet.
+            pod("instrument-0", False, "Running", (), [{"name": "instrument", "state": {"running": {}}, "lastState": {
+                "terminated": {"reason": "OOMKilled", "exitCode": 137}}}])]
+    said = {"lake-0": ("[pod/lake-0/lake] may not read the floor\n[pod/lake-0/wait] done\n", "", 0),
+            "bor-0": ("", "no log", 0), "instrument-0": ("", "", 0),
+            "config-0": ("[pod/config-0/wait] done\n",
+                         'Error from server (BadRequest): container "config" is waiting to start: image can\'t be pulled', 1)}
+
+    def answered(args, **_):
+        out, err, code = (json.dumps({"items": pods}), "", 0) if args[3] == "get" else said[args[4]]
+        return type("Done", (), {"returncode": code, "stderr": err, "stdout": out})()
+    found = not_ready_said("ns", "trial", run=answered)
+    holds(found[:3] == ["lake-0 (Running) not ready: [pod/lake-0/lake] may not read the floor",
+                        "lake-0 (Running) not ready: [pod/lake-0/wait] done",
+                        "bor-0 (Pending) not ready: nothing read of it: no log"], True,
+          f"each pod not ready, and its last lines; the ready one and the finished Job's not ({found})")
+    holds([line for line in found if line.startswith("config-0")] == [
+        "config-0 (Pending) not ready: config waits: ImagePullBackOff (Back-off pulling image x)",
+        "config-0 (Pending) not ready: [pod/config-0/wait] done",
+        "config-0 (Pending) not ready: its logs not all read: Error from server (BadRequest): "
+        'container "config" is waiting to start: image can\'t be pulled'], True,
+        f"a container that cannot start, beside an init container's line: both, and why it waits ({found})")
+    holds("instrument-0 (Running) not ready: instrument ended before: OOMKilled, exit code 137" in found, True,
+          f"a container started again that has said nothing yet: how its last one ended ({found})")
 
 
 def self_test():
@@ -362,6 +432,22 @@ def self_test():
     holds("http://127.0.0.1:9" in hostpath, False, "host paths installs with the platform's address")
     holds('"scale", "statefulset"' in hostpath, False, "host paths never scales the database by hand")
     holds("/first-run/apply" in hostpath, True, "host paths answers the wizard")
+    # Root wrote its volumes: the published chart is installed with the
+    # conductor and the database kept as root, the first upgrade leaves that
+    # out, reusing no value, and the second puts it back.
+    helms = [hostpath.partition(begins)[2].partition(")\n")[0] for begins in (
+        'installed = helm("install"', 'up = helm("upgrade", release, CHART', 'kept = helm("upgrade", release, CHART')]
+    holds(["*kept_as_root" in said for said in helms] == [True, False, True], True,
+          "host paths keeps root at its install and its last upgrade, not at the upgrade between")
+    holds('"--reset-values"' in helms[1] and "reuse" not in helms[1], True, "and that one reuses no value")
+    kept = hostpath.partition("kept_as_root = [")[2].partition("]")[0]
+    holds(all(f'"{value}"' in kept for value in (
+        "conductor.runAsUser=0", "database.runAsUser=0", "podSecurityContext.runAsNonRoot=false")), True,
+        "host paths' root: the conductor, the database, and no pod held to runAsNonRoot")
+    makefile = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "Makefile")).read()
+    target = makefile.partition("\ne2e-cluster-host-paths:\n")[2].partition("\n\n")[0]
+    holds("E2E_UPGRADE_FROM=$(E2E_PUBLISHED_CHART)" in target and "E2E_UPGRADE_VERSION" not in target, True,
+          "host paths starts from the chart the other upgrade runs start from")
 
     # A store moved that is not ruled ends the arm before its rollback, every
     # moved store said first (amendment 5 of 2026-12-12; debug-236): each
@@ -807,6 +893,12 @@ def self_test():
     holds(none_serving(["config"], config["deployments"], ruled_stores(False)), False,
           "the switch off: nothing is ruled to stop")
     holds(none_serving(["dashboard"], config["deployments"]) == ["dashboard"], True, "one dashboard: none serving")
+    try:
+        told = none_serving(["config"], [], on)
+    except SystemExit as stopped:
+        told = str(stopped)
+    holds("copy of conductor serving: no Deployment of it was read" in str(told), True,
+          f"the Deployments not read: no copy is taken to serve ({told})")
     # The rollback's read names the StatefulSets excused (the ha arm's broker
     # set across NATS's one-way step), never the moved stores' workloads in
     # their place.
@@ -1253,13 +1345,24 @@ def self_test():
     for what, text, found, upgrade in (
             ("the cluster's", harness, "floor_found(schemas)\n", "        upgraded(s)\n"),
             ("host paths'", harness, "floor_found(schemas, namespace, full, asked)\n",
-             'up = helm("upgrade", release, CHART, "--reset-then-reuse-values"'),
+             'up = helm("upgrade", release, CHART, "--reset-values"'),
             ("the failover harness's", failover, "UPGRADE_FLOOR.found(rollout.floor_asked(NAMESPACE, FULL), "
              "schemas)\n", '    began = time.time()\n    repository, _, tag = IMAGE.rpartition(":")')):
         holds(0 <= text.find(found) < text.find(upgrade, text.find(found)) < text.find(found) + 1500, True,
               f"{what} arm reads the floor before its upgrade")
     holds("schemas_now(ask) if written else None)" in harness and "schemas=schemas_now() if written else None)"
           in failover, True, "and the stores' schemas again as it holds the floor after it")
+    # The right to the floor is held wherever the floor is, and a wait that
+    # ends unsettled names every pod not ready.
+    for what, text, call in (
+            ("the cluster's", harness, 'floor_grant(*where, release or RELEASE, () if rolled_back else ("conductor",),'),
+            ("the failover harness's", failover, "floor_grant(NAMESPACE, FULL, RELEASE, due, not rolled_back)")):
+        held = text[text.find("def floor_held("):]
+        holds(call in held[:held.find("\ndef ", 1)], True, f"{what} arm holds the right to the floor with it")
+    holds("rolled_back=True, due=sorted(leases))" in failover, True, "after a rollback, of each copy left up")
+    unsettled = failover[failover.find("def not_settled("):]
+    holds("rollout.not_ready_said(NAMESPACE, RELEASE)" in unsettled[:unsettled.find("\ndef ", 1)], True,
+          "a wait that ends unsettled names each pod not ready")
     # Which stores an upgrade moved, from each store's schema version read
     # before and after it (SCHEMAS_SQL's answer, `store|version` a line).
     holds("= 'schema_migration' then 'street'" in SCHEMAS_SQL and "or c.relname = 'schema_migration'" in SCHEMAS_SQL,
@@ -1270,6 +1373,10 @@ def self_test():
           "49121789549: relation \"street_schema_migration\" does not exist)")
     holds(migrations_sql("book").endswith(" from book_schema_migration"), True,
           "every other store's from its own <store>_schema_migration")
+    holds("= 'instrument_schema_version' then 'instrument'" in SCHEMAS_SQL and "or c.relname = "
+          "'instrument_schema_version'" in SCHEMAS_SQL, True, "the instrument store's version, which has no migration table")
+    holds(not_ruled(schemas_moved(schemas_read("instrument|19"), schemas_read("instrument|20"))) == ["instrument"], True,
+          "and an upgrade that moves it ends the arm by its name: no rollback across one is ruled")
     before = schemas_read("book|17\nconfig|35\ndashboard|17\nlake|32\nstreet|14")
     holds(before == {"book": 17, "config": 35, "dashboard": 17, "lake": 32, "street": 14}, True,
           "each store's version read")
@@ -1360,6 +1467,8 @@ def self_test():
           "a broker server not ready is said, and no time given for the last")
     across_the_grammar_each_unready_pod_is_held_to_a_named_reason(holds)
     a_restarted_containers_last_words_are_read_at_the_check(holds)
+    the_right_to_the_floor_is_held_with_it(holds)
+    each_pod_not_ready_is_named_with_its_last_line(holds)
     # The stores of these cases are refused what they ask on a connection, as
     # the instrument store is; rolls_login_self_test.py has the refused login.
     with mock.patch.object(rolls_self_test.rolls, "by_its_own_login", lambda component: False):

@@ -27,7 +27,8 @@
 #       Once the target cache is no longer mounted: put each workspace binary
 #       back at the path cargo built it at, as a link to its copy.
 #
-#   run-tests.sh [--workspace | -p <package>...] [--lib] [--test <name>...] [-- <args>]
+#   run-tests.sh [--workspace | -p <package>...] [--lib] [--test <name>...]
+#                [--partition <share>] [-- <args>]
 #       Run the selected binaries as `cargo test` selects them: every named
 #       target of every named package that has it, a test named that no
 #       package has refused, and the first that fails stopping the run with
@@ -39,7 +40,9 @@
 #       .xml; and under NEXTEST_PROFILE=ci
 #       (CI's) a failed test run once more, a test that fails and then passes
 #       named flaky there. <args> are libtest's: filters, --ignored,
-#       --include-ignored, --exact, --nocapture.
+#       --include-ignored, --exact, --nocapture. <share> is nextest's own
+#       (slice:<m>/<n>): of the tests those select in a binary, that share,
+#       which may be none.
 
 set -euo pipefail
 
@@ -91,13 +94,14 @@ fi
 
 [ -f "$MANIFEST" ] || { echo "run-tests: no $MANIFEST; this runs in the image Dockerfile.rust's compile stage made" >&2; exit 2; }
 
-packages=() tests=() lib=0 every=0
+packages=() tests=() share=() lib=0 every=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --workspace) every=1 ;;
     -p|--package) packages+=("$2"); shift ;;
     --lib) lib=1 ;;
     --test) tests+=("$2"); shift ;;
+    --partition) share=(--partition "$2"); shift ;;
     --locked) ;;  # as cargo is given it: nothing is resolved here
     --) shift; break ;;
     *) echo "run-tests: '$1' is not something this runner selects by" >&2; exit 2 ;;
@@ -153,7 +157,7 @@ while IFS=$'\t' read -r -u 3 pkg kind name dir _; do
   cargo-nextest nextest run --binaries-metadata "$DIR/binaries.json" \
     --cargo-metadata "$DIR/cargo-metadata.json" "${remap[@]+"${remap[@]}"}" \
     --workspace-remap /w --profile "$profile" --no-tests=pass -E "binary_id($id)" \
-    "${options[@]+"${options[@]}"}" ${filters[@]+-- "${filters[@]}"} || status=$?
+    "${share[@]+"${share[@]}"}" "${options[@]+"${options[@]}"}" ${filters[@]+-- "${filters[@]}"} || status=$?
   # nextest keeps its JUnit in its store, under the target directory: the
   # one cargo's metadata names or the one it was remapped to. The file
   # written by this run, whichever.

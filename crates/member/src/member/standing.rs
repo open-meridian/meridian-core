@@ -11,7 +11,7 @@ use meridian_bus::Bus;
 use super::asked::{verdict, Defers, NotTaking, NOT_ASKING};
 use super::{
     follow_tail, give_up_if_mine, member_name, report_forever, said, Asked, Count, Mode, NewerLook,
-    RELEASE_TRIED_EVERY, STEP_DOWN_RELEASE,
+    Tail, RELEASE_TRIED_EVERY, STEP_DOWN_RELEASE,
 };
 use crate::lease::{Elector, Leases, Standing};
 use crate::now_ns;
@@ -81,9 +81,7 @@ impl StandingBy {
             }
             // Subscribed before its verdict first asks the broker for it:
             // the broker answers "held" of a subject nobody subscribed to.
-            let tail = self
-                .bus
-                .subscribe_every(&meridian_changes::every_changes_topic(domain));
+            let tail = Tail::of(&self.bus, domain, None);
             let verdict = verdict(Arc::clone(&self.bus), domain, seen);
             let following = follow_tail(
                 Arc::clone(&self.bus),

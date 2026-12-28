@@ -56,7 +56,7 @@ async fn recorded_beside(lost: fn(&Silence)) -> Result<(), String> {
     write_within(bus, &account, "before", SERVED_WITHIN).await?;
     let due = call_released(bus, &account, SERVED_WITHIN).await?;
     let waiting = call_proposed(bus, &account, SERVED_WITHIN).await?;
-    let in_force = blocking(|| book.heads()).unwrap()[CONTROL_PARTITION];
+    let in_force = blocking(|| book.heads()).unwrap()[CONTROL_PARTITION].sequence;
     assert!(in_force > 0);
     lost(&silence);
 

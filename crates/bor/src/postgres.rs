@@ -22,13 +22,13 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use meridian_changes::answering::{Answers, Session as Connection, Sessions};
 use meridian_changes::as_read::AsRead;
 use meridian_changes::back_open::Owed;
 use meridian_changes::groups::Groups;
 use meridian_changes::transaction;
 use postgres::{GenericClient, Row, Transaction};
 use prost::Message;
-use r2d2_postgres::PostgresConnectionManager;
 
 use meridian_domain::v1::{
     AccountAttributes, AccountFigures, BookPosition, Break, BreakState, ChangeCause, EntryMeta,
@@ -46,6 +46,7 @@ use crate::store::{
     Record, Result, Scope, Store, StoreError, CONTROL_PARTITION, FIRST_PARTITION,
 };
 
+mod answering;
 mod closed_in;
 mod conservation;
 mod heads;
@@ -57,62 +58,15 @@ mod placing;
 pub(crate) use placing::ACCOUNTS_LET_GO;
 mod seed;
 mod shares;
+mod stamped;
 pub(crate) mod whole;
 pub use conservation::{conservation_is_on, conservation_once};
 pub(crate) use heads::{not_changed, past_the_count, raised_again};
 pub use seed::SeedHeld;
 pub(crate) use shares::{answering_for, answering_naming, Answered, Routed, Share};
 use shares::{sharing, text_array, written_here};
-
-thread_local! {
-    /// Whether a read on this thread is to say the heads of its own snapshot
-    /// (contract v30, stage C2; the resilience spec's section 5): a record
-    /// read on a read replica, stamped from the snapshot it answered from.
-    static STAMPING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// The heads its snapshots read, the lowest of each where it took more
-    /// than one.
-    static SNAPSHOT_HEADS: std::cell::RefCell<Option<Mark>> = const { std::cell::RefCell::new(None) };
-}
-
-/// The next reads on this thread each answer from one repeatable-read
-/// snapshot and say its partitions' head rows ([`snapshot_heads`]): a read
-/// replica's record read (contract v30, stage C2; the resilience spec's
-/// section 5). Its watermark is then exact, with no write position mapped:
-/// the head rows replicate with the entries, as the lake's do.
-pub fn stamp_from_snapshot() {
-    STAMPING.with(|stamping| stamping.set(true));
-    SNAPSHOT_HEADS.with(|heads| heads.borrow_mut().take());
-}
-
-/// The heads the reads since [`stamp_from_snapshot`] answered from, each the
-/// lowest any of them read; none where none read any. Stops the stamping.
-pub fn snapshot_heads() -> Option<Mark> {
-    STAMPING.with(|stamping| stamping.set(false));
-    SNAPSHOT_HEADS.with(|heads| heads.borrow_mut().take())
-}
-
-fn stamping() -> bool {
-    STAMPING.with(std::cell::Cell::get)
-}
-
-/// In a read's repeatable-read transaction: every partition's head row from
-/// the same snapshot the read answers from, kept for [`snapshot_heads`].
-fn note_snapshot(tx: &mut Transaction<'_>) -> Result<()> {
-    let heads = heads_of(tx)?;
-    SNAPSHOT_HEADS.with(|noted| {
-        let mut noted = noted.borrow_mut();
-        let noted = noted.get_or_insert_with(Mark::new);
-        for (partition, head) in heads {
-            let at = noted.entry(partition).or_insert(head);
-            *at = (*at).min(head);
-        }
-    });
-    Ok(())
-}
-
-type Pool = r2d2::Pool<PostgresConnectionManager<meridian_changes::tls::DatabaseTls>>;
-type Connection =
-    r2d2::PooledConnection<PostgresConnectionManager<meridian_changes::tls::DatabaseTls>>;
+use stamped::{heads_among, heads_of, stamping};
+pub use stamped::{snapshot_heads, stamp_from_snapshot};
 
 /// Names the schema lock: distinct from every other store's.
 const SCHEMA_LOCK: i64 = 0x626f_6f6b_0000_0001_u64 as i64;
@@ -122,7 +76,7 @@ const SCHEMA_LOCK: i64 = 0x626f_6f6b_0000_0001_u64 as i64;
 const PARTITION_LOCKS: i64 = 0x626f_6f6b_0000_0000_u64 as i64;
 
 pub struct PostgresStore {
-    pool: Pool,
+    pool: Sessions,
     /// How many entries an account's journal grows by between snapshots
     /// (contract v25, W9.10; the chart's `bor.snapshotInterval`).
     snapshot_interval: u64,
@@ -174,7 +128,7 @@ pub struct PostgresStore {
     placing: std::sync::OnceLock<placing::Placing>,
     /// The sessions its owners' read reads the record on, where set
     /// ([`Self::names_through_record`]).
-    naming: std::sync::OnceLock<Arc<placing::OpenByType>>,
+    naming: std::sync::OnceLock<Arc<meridian_changes::as_read::OpenByType>>,
 }
 
 /// How long a read waits for a connection to ask a database a partition's
@@ -218,19 +172,20 @@ const _: () = assert!(
 
 impl PostgresStore {
     pub fn connect(url: &str, pool_size: u32) -> Result<Self> {
+        Self::over(url, pool_size, Sessions::new)
+    }
+
+    /// The store over the sessions `made` makes of its pool.
+    fn over(url: &str, pool_size: u32, made: meridian_changes::answering::Made) -> Result<Self> {
         // INTERIM(v32): no notice handler is installed, so a COMMIT whose wait for the standby was cancelled warns unseen and the entry committed here alone is acknowledged (the record-store spec's section 13, row 5), until v32 item 2's own connection driver reads it
         let config = meridian_changes::database_config(url).map_err(unavailable)?;
-        let manager = PostgresConnectionManager::new(
-            config,
-            meridian_changes::tls::database_tls().map_err(unavailable)?,
-        );
+        let tls = meridian_changes::tls::database_tls().map_err(unavailable)?;
         let watch = std::sync::Arc::new(meridian_changes::timeline::Watch::default());
-        let pool = meridian_changes::pool(pool_size)
-            .connection_customizer(Box::new(meridian_changes::timeline::Watching(
-                std::sync::Arc::clone(&watch),
-            )))
-            .build(manager)
-            .map_err(unavailable)?;
+        let pool = meridian_changes::pool(pool_size).connection_customizer(Box::new(
+            meridian_changes::timeline::Watching(std::sync::Arc::clone(&watch)),
+        ));
+        let pool =
+            made(pool, config, tls, Answers::of("the book's database")).map_err(unavailable)?;
         Ok(Self {
             pool,
             snapshot_interval: crate::snapshot::DEFAULT_INTERVAL,
@@ -292,25 +247,6 @@ impl PostgresStore {
         self
     }
 
-    /// Whether the migrate has stamped the record's generation on this
-    /// database's rows ([`Self::stamp_generation`], one transaction): its
-    /// control head past generation 0. What a writer told the record waits
-    /// for before it adopts, or raises by itself, in any of its databases
-    /// (M2 2.5, 3.1; debug-245-r7): one that did at generation 0 was
-    /// refused by its own rows once the stamp landed under it. Read on a
-    /// connection as the pool gives it: a look that raises nothing.
-    pub fn stamped(&self) -> Result<bool> {
-        let mut conn = self.pool.get().map_err(unavailable)?;
-        let generation: i32 = conn
-            .query_one(
-                "SELECT generation FROM book_partition_head WHERE partition = 'control'",
-                &[],
-            )
-            .map_err(unavailable)?
-            .get(0);
-        Ok(generation > 0)
-    }
-
     /// Stamp every head and writer-group row still at generation 0
     /// (absent) with the record's `generation`, epochs unchanged: the
     /// migrate's, once it has seeded the seats (M2 2.5, 3.1; the CTO's check
@@ -322,6 +258,9 @@ impl PostgresStore {
         let mut conn = self.pool.get().map_err(unavailable)?;
         let generation = i32::try_from(generation).unwrap_or(i32::MAX);
         transaction::write(&mut conn, unavailable, |tx| {
+            if !seed::lock_unstamped(tx, generation)? {
+                return Ok(0);
+            }
             let heads = tx
                 .execute(
                     "UPDATE book_partition_head SET generation = $1 WHERE generation = 0",
@@ -454,6 +393,11 @@ impl PostgresStore {
 
     /// What a start does instead: one read, no lock.
     pub fn verify(&self) -> Result<()> {
+        migrations::verify(self.applied()?)
+    }
+
+    /// The last version applied here, or none: one read, no lock.
+    fn applied(&self) -> Result<Option<i64>> {
         let mut conn = self.conn()?;
         let exists = conn
             .query_opt(
@@ -461,20 +405,16 @@ impl PostgresStore {
                   WHERE table_schema = current_schema() AND table_name = 'book_schema_migration'",
                 &[],
             )
-            .map_err(unavailable)?
-            .is_some();
-        let applied = if exists {
-            conn.query_one("SELECT max(version) FROM book_schema_migration", &[])
-                .map_err(unavailable)?
-                .get::<_, Option<i64>>(0)
-        } else {
-            None
-        };
-        migrations::verify(applied)
+            .map_err(unavailable)?;
+        if exists.is_none() {
+            return Ok(None);
+        }
+        let last = conn.query_one("SELECT max(version) FROM book_schema_migration", &[]);
+        Ok(last.map_err(unavailable)?.get(0))
     }
 
     fn conn(&self) -> Result<Connection> {
-        // INTERIM(v32): an act on an item of a database gone silent, not held at its take, waits here as long as the pool does, and far longer on a session already open to a server that keeps its end and answers nothing, which nothing gives up on (over three minutes seen); it is refused, if at all, naming no database, so its caller's deadline answers first. A fill naming a placement and no account is such an act where `~unplaced` is in the silent database. Until rows PR 1c refuses it by name within the bound another database's read has (M2 6.2; the review of PR 257's hand-on, finding 5)
+        // One gone silent refuses by its name, within its bound (M2 6.2).
         let mut conn = self.pool.get().map_err(unavailable)?;
         // A new database timeline met, or a commit refused on one: looked at
         // before this connection is used (M2 4.6). What holds a commit to
@@ -488,7 +428,7 @@ impl PostgresStore {
         // here, send the record no take, and its Lease may be let go of
         // under them (`meridian_member`'s taking.rs, `let_go_reaching`).
         // After it the same calls can re-take: no attempt follows it.
-        if self.watch.moved() {
+        if self.looks_first()? {
             match self.follow_on(&mut conn) {
                 Err(failed) => {
                     self.watch.unsettled();
@@ -758,7 +698,7 @@ impl PostgresStore {
         transaction::read(&mut conn, unavailable, |tx| {
             // Its heads from this snapshot, where its thread asked (stage C2).
             if stamping() {
-                note_snapshot(tx)?;
+                self.note_snapshot(tx)?;
             }
             let answer = read(tx)?;
             // And whether what it answers for was written here, from the
@@ -1293,7 +1233,7 @@ fn book_as_of_in(
         .map_err(unavailable)?
         .map(|row| row.get(0))
         .unwrap_or_else(|| FIRST_PARTITION.to_string());
-    let at = at.get(&partition).copied().unwrap_or(0);
+    let at = at.get(&partition).map_or(0, |at| at.sequence);
     let (book, entries) = match snapshot_of(client, account_id, Some(at), until)? {
         Some(kept) => {
             let tail = journal_after(client, account_id, &kept, &partition)?;
@@ -1306,28 +1246,6 @@ fn book_as_of_in(
         }
     };
     Ok((book, (entries, at)))
-}
-
-fn heads_of(client: &mut impl GenericClient) -> Result<Mark> {
-    Ok(client
-        .query("SELECT partition, sequence FROM book_partition_head", &[])
-        .map_err(unavailable)?
-        .into_iter()
-        .map(|row| (row.get::<_, String>(0), row.get::<_, i64>(1).max(0) as u64))
-        .collect())
-}
-
-/// [`heads_of`], of `partitions` alone.
-fn heads_among(client: &mut impl GenericClient, partitions: &[String]) -> Result<Mark> {
-    Ok(client
-        .query(
-            "SELECT partition, sequence FROM book_partition_head WHERE partition = ANY($1)",
-            &[&partitions],
-        )
-        .map_err(unavailable)?
-        .into_iter()
-        .map(|row| (row.get::<_, String>(0), row.get::<_, i64>(1).max(0) as u64))
-        .collect())
 }
 
 /// A 32-bit hash of a partition's name, stable across releases (FNV-1a).
@@ -2061,7 +1979,7 @@ fn scope_param(scope: &Scope) -> Option<Vec<String>> {
 fn mark_params(mark: &Mark) -> (Vec<String>, Vec<i64>) {
     (
         mark.keys().cloned().collect(),
-        mark.values().map(|sequence| *sequence as i64).collect(),
+        mark.values().map(|at| at.sequence as i64).collect(),
     )
 }
 
@@ -2351,9 +2269,10 @@ impl PostgresStore {
                 },
             )
         };
-        self.asks
-            .in_time(look)
-            .unwrap_or_else(|silent| Err(refused(&silent)))
+        self.asks.in_time(look).unwrap_or_else(|silent| {
+            let named = self.pool.answers().refusal();
+            Err(refused(&named.unwrap_or(silent)))
+        })
     }
 
     /// [`Self::account_row`], asked for another database's act.
@@ -3628,8 +3547,18 @@ impl Store for PostgresStore {
         found
     }
 
-    fn switch_account(&self, account_id: &str, from: &str, to: &str) -> Result<bool> {
-        self.switched_in_record(account_id, from, to)
+    fn last_change(&self, account_id: &str) -> Result<Option<i64>> {
+        self.last_change_in_record(account_id)
+    }
+
+    fn switch_account(
+        &self,
+        account_id: &str,
+        from: &str,
+        to: &str,
+        read: Option<i64>,
+    ) -> Result<bool> {
+        self.switched_in_record(account_id, from, to, read)
             .inspect_err(|failed| self.says_owner(account_id, failed))
     }
 
@@ -3841,6 +3770,7 @@ impl Store for PostgresStore {
                         break;
                     }
                 }
+                shares::look(tx).map_err(failed)?;
                 Ok((page, head, lowest_kept, epoch))
             },
             // What the snapshot read stands whatever its end answers.
@@ -4866,7 +4796,12 @@ fn apply_migrations(conn: &mut Connection, clock: &dyn meridian_clock::Clock) ->
         }
         transaction::write(&mut *conn, unavailable, |tx| {
             tx.batch_execute(migration.sql).map_err(unavailable)?;
-            migrations::record(tx, migration, clock.now_ns())?;
+            let at_ns = clock.now_ns();
+            if meridian_changes::begun::begins(applied, migration.version) {
+                meridian_changes::begun::say(&mut **tx, "book_schema_migration", at_ns)
+                    .map_err(unavailable)?;
+            }
+            migrations::record(tx, migration, at_ns)?;
             Ok(())
         })?;
     }
@@ -5594,9 +5529,8 @@ impl PostgresStore {
     /// ([`Self::asked_or`]): one whose sessions are open and never answer
     /// refuses the read, as one that takes no session does.
     ///
-    /// Asked by [`crate::spread::Spread`]'s `follow_owner`, an interim whose
-    /// register line says what ends it, and before a read naming an account
-    /// is made again in another database.
+    /// Asked before a read naming an account is made again in another
+    /// database.
     pub fn head_at(&self, partition: &str, sent: bool) -> Result<Option<(u64, bool)>> {
         self.head_asks
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -5618,6 +5552,10 @@ impl PostgresStore {
     /// What bounds a read of this database made for another's act.
     pub(crate) fn asks(&self) -> &meridian_changes::as_read::Asks {
         &self.asks
+    }
+
+    pub(crate) fn answers(&self) -> &Answers {
+        self.pool.answers()
     }
 
     /// How many heads [`Self::head_at`] has been asked here.
@@ -7303,6 +7241,9 @@ impl PostgresStore {
         let _ = self
             .databases
             .set(stores.iter().map(Arc::downgrade).collect());
+        self.pool
+            .answers()
+            .named(format!("the book's database {}", self.database_number()));
     }
 
     /// Serve each of `items` still held for the words beside it

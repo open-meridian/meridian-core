@@ -97,6 +97,10 @@ impl PostgresStore {
         client: &mut impl GenericClient,
         by: &meridian_changes::TookOver,
     ) -> Result<()> {
+        for held in &by.items {
+            meridian_changes::moves::points::reached("lake.hold.look", &held.item)
+                .map_err(StoreError::Unavailable)?;
+        }
         let moved: Vec<&str> = by
             .items
             .iter()

@@ -112,7 +112,7 @@ fn a_range_whose_reopen_was_owed_holds_the_latest_versions_it_held() {
         read: now(&record, &partition),
     };
     let mover = seat().expect("its seat");
-    assignment::set(&*opener(&record), &item, &abort, &mover).expect("aborted");
+    assignment::set(&Default::default(), &opener(&record), &item, &abort, &mover).expect("aborted");
     assert_eq!(now(&record, &partition).moving_to, None);
     assert_eq!(range_row(&a.urls[0], &partition).3, "let-go");
     let next = undoing(&a, &record, seat);

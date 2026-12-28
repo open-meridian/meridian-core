@@ -41,14 +41,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use meridian_bus::Bus;
+use meridian_bus::{read_after::Head, Bus};
 use prost::Message as _;
 
 use crate::lease::{Elector, KubeLeases, Leases, Settings, Standing};
 use crate::{now_ns, var};
 
 pub(crate) mod asked;
+mod followed;
 mod kept;
+mod lineage;
 pub mod login;
 mod minding;
 mod refused;
@@ -57,6 +59,11 @@ mod stopping;
 mod taking;
 
 use asked::Asked;
+pub use followed::{starts_as_reader, Followed};
+pub use lineage::DROPPED;
+use lineage::{
+    applied_of, holds, timed_out, Applied, Lineage, Looked, Tail, DIVERGED, LINEAGE, REFUSED,
+};
 use minding::minding;
 #[cfg(test)]
 use minding::MINDED;
@@ -693,15 +700,7 @@ impl Member {
                 Some(settings)
             }
         };
-        let reader = match var("MERIDIAN_MEMBER_MODE").as_deref() {
-            None | Some("") => false,
-            Some("reader") => true,
-            Some(other) => {
-                return Err(format!(
-                    "MERIDIAN_MEMBER_MODE is {other:?}; \"reader\" or unset"
-                ))
-            }
-        };
+        let reader = starts_as_reader()?;
         if reader && domain.is_none() {
             return Err(format!("{component} keeps no store, and has no readers"));
         }
@@ -2177,46 +2176,11 @@ pub trait Apply: Send + Sync {
     /// Everything held of `partition` dropped: changes of it were not
     /// followed, so nothing held of it is known to be current.
     fn reset(&self, partition: &str);
-}
 
-/// A reader member's position: each partition's head as far as it has
-/// applied the change log, what its reads are held to.
-pub struct Followed {
-    at: Mutex<HashMap<String, u64>>,
-}
-
-impl Followed {
-    /// A reader's position as it starts: the primary's heads, read before
-    /// its hot layer holds anything. Made before its store, which stamps
-    /// each answer from its hot layer with it (spec section 5: a reader's
-    /// reply carries its own applied position).
-    pub fn from_heads(start: impl IntoIterator<Item = (String, u64)>) -> Arc<Self> {
-        Arc::new(Self {
-            at: Mutex::new(start.into_iter().collect()),
-        })
-    }
-
-    fn set(&self, partition: &str, head: u64) {
-        self.at
-            .lock()
-            .expect("followed poisoned")
-            .insert(partition.to_string(), head);
-    }
-
-    /// Each partition's head as applied.
-    pub fn heads(&self) -> HashMap<String, u64> {
-        self.at.lock().expect("followed poisoned").clone()
-    }
-}
-
-impl meridian_bus::read_after::Position for Followed {
-    fn heads(&self, partitions: &[String]) -> Result<HashMap<String, u64>, String> {
-        let at = self.at.lock().expect("followed poisoned");
-        Ok(partitions
-            .iter()
-            .filter_map(|partition| at.get(partition).map(|head| (partition.clone(), *head)))
-            .collect())
-    }
+    /// `changes` of `partition` let go, its database not having answered this
+    /// reader yet (M2 6.2): what they change of what is held already is
+    /// dropped. Nothing of them is recorded, and no position moves.
+    fn let_go(&self, partition: &str, changes: &[meridian_changes::Change]);
 }
 
 /// A store's position read from its change log, partition by partition: a
@@ -2327,7 +2291,7 @@ async fn follow(
     bound: Duration,
     following: Option<Following>,
 ) {
-    let tail = bus.subscribe_every(&meridian_changes::every_changes_topic(domain));
+    let tail = Tail::of(&bus, domain, following.as_ref());
     follow_tail(bus, domain, bound, following, true, tail).await
 }
 
@@ -2344,7 +2308,7 @@ async fn follow_tail(
     bound: Duration,
     following: Option<Following>,
     judged: bool,
-    mut tail: meridian_bus::Subscription,
+    mut tail: Tail,
 ) {
     let mut at: HashMap<String, u64> = following
         .as_ref()
@@ -2370,9 +2334,18 @@ async fn follow_tail(
     // (CI 44187810396; review-c5c-ci1).
     let mut gaps: HashMap<String, Gap> = HashMap::new();
     let mut unanswered_since: Option<Instant> = None;
+    // The store's rows still to be read: a token may be another than said.
+    let mut to_look = false;
+    // The tail's generation as last reconciled -- under another, pages went
+    // with the old tail -- and whether that was with a part of the rows.
+    let (mut reconciled_under, mut in_part) = (tail.generation, false);
+    // The last read a page brought timed out, and none was answered since.
+    let mut unread = false;
     // Whether the writer has answered yet: a reader reconciles with the
     // primary the first time it does, and again after each time it did not.
     let mut answered = false;
+    // Reads held for a token alone, which no page may come to say.
+    let prompts = (following.as_ref()).map(|_| bus.reads_after().prompts().follow(domain));
     let mut ask = tokio::time::interval(ASK_EVERY);
     // A tick held past the next by a read waits a second after it, never a
     // burst of the ticks missed meanwhile (review-c5i M2): reset as the held
@@ -2380,311 +2353,406 @@ async fn follow_tail(
     ask.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
-            heard = tail.recv() => {
-                let Some(delivery) = heard else { return };
-                // TEST ONLY: a reader held behind on purpose, while the file
-                // `MERIDIAN_READER_HOLD_FILE` names exists (the ha failover
-                // run's check that a reader held behind answers from the
-                // primary). Pages heard meanwhile are not applied; the next
-                // after it is gone is read from the writer, as any gap is.
-                if following.is_some() && held_on_purpose() {
-                    continue;
-                }
-                let page = match meridian_changes::read_tail(
-                    &delivery.envelope.payload_type,
-                    &delivery.envelope.payload,
-                ) {
-                    Ok(page) => page,
-                    Err(failed) => {
-                        tracing::warn!(domain, %failed, "a page on the tail could not be read");
-                        continue;
-                    }
-                };
-                let Some(partition) = page.changes.first().map(|c| c.partition.clone()) else {
-                    continue;
-                };
-                // A higher epoch than the change last applied: read back
-                // whether the record still holds what this member applied,
-                // before taking anything more of the partition.
-                let page_epoch = page.changes.iter().map(|c| c.epoch).max().unwrap_or(0);
-                if applied.get(&partition).is_some_and(|(_, epoch, _)| page_epoch > *epoch) {
-                    unchecked.insert(partition.clone());
-                }
-                if unchecked.contains(&partition) {
-                    let since = behind_since(&gaps, &at, [unanswered_since, unchecked_since, Some(Instant::now())]);
-                    let check = Lineage { bus: &bus, domain, following: following.as_ref() };
-                    minding(
-                        since,
-                        bound,
+                   heard = tail.pages.recv() => {
+                       let Some(delivery) = heard else { return };
+                       // TEST ONLY: a reader held behind on purpose, while the file
+                       // `MERIDIAN_READER_HOLD_FILE` names exists (the ha failover
+                       // run's check that a reader held behind answers from the
+                       // primary). Pages heard meanwhile are not applied; the next
+                       // after it is gone is read from the writer, as any gap is.
+                       if following.is_some() && held_on_purpose() {
+                           continue;
+                       }
+                       let page = match meridian_changes::read_tail(
+                           &delivery.envelope.payload_type,
+                           &delivery.envelope.payload,
+                       ) {
+                           Ok(page) => page,
+                           Err(failed) => {
+                               tracing::warn!(domain, %failed, "a page on the tail could not be read");
+                               continue;
+                           }
+                       };
+                       let Some(partition) = page.changes.first().map(|c| c.partition.clone()) else {
+                           continue;
+                       };
+                       // Let go where its database has not answered this reader yet;
+                       // what was begun meanwhile is taken before the page is
+                       // handled, never its position from the page.
+                       if let Some(following) = &following {
+                           let held = || following.apply.let_go(&partition, &page.changes);
+                           if following.followed.let_go(&partition, page.head, held) {
+                               continue;
+                           }
+                           following.take_begun(&mut at, &mut gaps, &mut unchecked);
+                       }
+                       // A higher epoch than the change last applied: read back
+                       // whether the record still holds what this member applied,
+                       // before taking anything more of the partition.
+                       let page_epoch = page.changes.iter().map(|c| c.epoch).max().unwrap_or(0);
+                       let rises = applied.get(&partition).is_some_and(|(_, epoch, _)| page_epoch > *epoch);
+                       let last = applied.get(&partition);
+                       let looks = following.as_ref().filter(|following| {
+                           following.asks_rows(&partition, page_epoch, last)
+                       });
+                       let mut looked = false;
+                       if let Some(following) = looks {
+                           let since = behind_since(&gaps, &at, [unanswered_since, unchecked_since]);
+                           let mut behind = Behind {
+        at: &mut at, applied: &mut applied, chains: &mut chains, gaps: &mut gaps, unchecked: &mut unchecked, unchecked_since: &mut unchecked_since, tail: &mut tail };
+                           let rows = minding(since, bound, judged, following.look(&bus, domain, &mut behind)).await;
+                           looked = rows.as_ref().is_some_and(|rows| rows.decided(&partition));
+                           // Other partitions' rows unread: the next tick reads them.
+                           to_look |= !rows.is_some_and(|rows| rows.whole && rows.heads.contains_key(&partition));
+                       }
+                       // The rows are read after the page was heard: what the record
+                       // holds of it is at or below them.
+                       if looked {
+                           said().set_partitions(at.keys().cloned().collect());
+                           continue;
+                       }
+                       if let Some(following) = looks {
+                           following.followed.leave_to_the_tick(&partition);
+                       }
+                       if rises {
+                           unchecked.insert(partition.clone());
+                       }
+                       if unchecked.contains(&partition) {
+                           let since = behind_since(&gaps, &at, [unanswered_since, unchecked_since, Some(Instant::now())]);
+                           let check = Lineage { bus: &bus, domain, following: following.as_ref() };
+                           minding(
+                               since,
+                               bound,
                         judged,
-                        check.read_back(&mut unchecked, &mut at, &mut applied, &mut chains, &mut gaps),
-                    )
-                    .await;
-                    if unchecked.is_empty() {
-                        unchecked_since = None;
-                    }
-                    if unchecked.contains(&partition) {
-                        unchecked_since.get_or_insert_with(Instant::now);
-                        // Not taken, and a gap: read once the read-back
-                        // finds the record holding what it applied, never
-                        // left unread until the partition's next page, the
-                        // member ready while behind (review-c5i L3).
-                        let held = at.get(&partition).copied();
-                        if held.is_none_or(|held| page.head > held) {
-                            Gap::found(&mut gaps, &partition, held, page.head);
-                        }
-                        continue;
-                    }
-                }
-                // Integrity at rest (step 3b): every change it takes in order
-                // verified by its digest, the book's by its chain; one that
-                // does not verify is never taken, and the standby stays
-                // behind, unready, saying so. A page after a gap is checked
-                // as the gap is read, in order.
-                let contiguous = match at.get(&partition).copied() {
-                    None => true,
-                    Some(held) => page.head > held && page.after_sequence == held,
-                };
-                if contiguous {
-                    if let Err(failed) = verified(domain, &mut chains, &page.changes) {
-                        tracing::error!(domain, partition, %failed, "a change did not verify; not followed");
-                        Gap::found(&mut gaps, &partition, at.get(&partition).copied(), page.head);
-                        continue;
-                    }
-                }
-                match at.get(&partition).copied() {
-                    None => {
-                        // Its changes before this page never followed: what
-                        // a reader holds of it is dropped, and held from here.
-                        if let Some(following) = &following {
-                            following.apply.reset(&partition);
-                        }
-                        at.insert(partition.clone(), page.head);
-                    }
-                    Some(held) if page.head <= held => {}
-                    Some(held) if page.after_sequence == held => {
-                        if let Some(following) = &following {
-                            following.apply.apply(&partition, &page.changes);
-                        }
-                        if let Some(last) = page.changes.last() {
-                            applied.insert(partition.clone(), applied_of(last));
-                        }
-                        at.insert(partition.clone(), page.head);
-                    }
-                    Some(held) => {
-                        // A page missed: read it from the writer, never infer it.
-                        Gap::found(&mut gaps, &partition, Some(held), page.head);
-                        let since = behind_since(&gaps, &at, [unanswered_since, unchecked_since]);
-                        minding(
-                            since,
-                            bound,
+                               check.read_back(&mut unchecked, &mut at, &mut applied, &mut chains, &mut gaps),
+                           )
+                           .await;
+                           if unchecked.is_empty() {
+                               unchecked_since = None;
+                           }
+                           if unchecked.contains(&partition) {
+                               unchecked_since.get_or_insert_with(Instant::now);
+                               // Not taken, and a gap: read once the read-back
+                               // finds the record holding what it applied, never
+                               // left unread until the partition's next page, the
+                               // member ready while behind (review-c5i L3).
+                               let held = at.get(&partition).copied();
+                               if held.is_none_or(|held| page.head > held) {
+                                   Gap::found(&mut gaps, &partition, held, page.head);
+                               }
+                               continue;
+                           }
+                       }
+                       // Integrity at rest (step 3b): every change it takes in order
+                       // verified by its digest, the book's by its chain; one that
+                       // does not verify is never taken, and the standby stays
+                       // behind, unready, saying so. A page after a gap is checked
+                       // as the gap is read, in order.
+                       let unheld = following.as_ref().is_some_and(|following| {
+                           let lowest = page.changes.iter().map(|c| c.epoch).min().unwrap_or(0);
+                           following.reads_from_writer(&partition, lowest, applied.get(&partition))
+                       });
+                       let contiguous = match at.get(&partition).copied() {
+                           None => true,
+                           Some(held) => page.head > held && page.after_sequence == held && !unheld,
+                       };
+                       if contiguous {
+                           if let Err(failed) = verified(domain, &mut chains, &page.changes) {
+                               tracing::error!(domain, partition, %failed, "a change did not verify; not followed");
+                               Gap::found(&mut gaps, &partition, at.get(&partition).copied(), page.head);
+                               continue;
+                           }
+                       }
+                       match at.get(&partition).copied() {
+                           None => {
+                               // Its changes before this page never followed: what
+                               // a reader holds of it is dropped, and held from here.
+                               if let Some(following) = &following {
+                                   following.apply.reset(&partition);
+                               }
+                               at.insert(partition.clone(), page.head);
+                           }
+                           Some(held) if page.head <= held => {}
+                           Some(held) if page.after_sequence == held && !unheld => {
+                               if let Some(following) = &following {
+                                   following.apply.apply(&partition, &page.changes);
+                               }
+                               if let Some(last) = page.changes.last() {
+                                   applied.insert(partition.clone(), applied_of(last));
+                               }
+                               at.insert(partition.clone(), page.head);
+                           }
+                           Some(held) => {
+                               // A page missed, or one the record may not hold: read from the writer.
+                               // The tick's, once one timed out; and with nothing applied
+                               // yet, while its gap is open: a writer that answers no read
+                               // never holds the tail its wait a partition, or a page.
+                               let first = unheld && !applied.contains_key(&partition);
+                               let read = gaps.get(&partition).is_some_and(|gap| gap.open(Some(held)));
+                               Gap::found(&mut gaps, &partition, Some(held), page.head);
+                               if unread || (first && read) {
+                                   continue;
+                               }
+                               let since = behind_since(&gaps, &at, [unanswered_since, unchecked_since]);
+                               unread = !minding(
+                                   since,
+                                   bound,
                             judged,
-                            read_gap(
-                                &bus,
-                                domain,
-                                following.as_ref(),
-                                &partition,
-                                held,
-                                page.head,
-                                &mut Behind {
-                                    at: &mut at,
-                                    applied: &mut applied,
-                                    chains: &mut chains,
-                                    gaps: &mut gaps,
-                                    unchecked: &mut unchecked,
-                                    unchecked_since: &mut unchecked_since,
-                                },
-                            ),
-                        )
-                        .await;
-                    }
-                }
-                if let (Some(following), Some(head)) = (&following, at.get(&partition)) {
-                    following.followed.set(&partition, *head);
-                }
-                said().set_partitions(at.keys().cloned().collect());
-            }
-            _ = ask.tick() => {
-                let ticked = Instant::now();
+                                   read_gap(
+                                       &bus,
+                                       domain,
+                                       following.as_ref(),
+                                       &partition,
+                                       held,
+                                       page.head,
+                                       &mut Behind {
+                                           at: &mut at,
+                                           applied: &mut applied,
+                                           chains: &mut chains,
+                                           gaps: &mut gaps,
+                                           unchecked: &mut unchecked,
+                                           unchecked_since: &mut unchecked_since,
+                                           tail: &mut tail,
+                                       },
+                                   ),
+                               )
+                               .await;
+                           }
+                       }
+                       if let (Some(following), Some(head)) = (&following, at.get(&partition)) {
+                           following.followed.set(&partition, *head);
+                       }
+                       said().set_partitions(at.keys().cloned().collect());
+                   }
+                   () = async { prompts.as_ref().expect("a reader's").notified().await }, if prompts.is_some() => {
+                       let Some(following) = &following else { continue };
+                       let since = behind_since(&gaps, &at, [unanswered_since, unchecked_since]);
+                       let mut behind = Behind {
+        at: &mut at, applied: &mut applied, chains: &mut chains, gaps: &mut gaps, unchecked: &mut unchecked, unchecked_since: &mut unchecked_since, tail: &mut tail };
+                       minding(since, bound, judged, following.look_as_asked(&bus, domain, &mut behind)).await;
+                       said().set_partitions(at.keys().cloned().collect());
+                   }
+                   _ = ask.tick() => {
+                       let ticked = Instant::now();
+                       if let Some(following) = &following {
+                           following.take_begun(&mut at, &mut gaps, &mut unchecked);
+                       }
                 match ask_writer(&bus, domain).await.map_err(|failed| failed.to_string()) {
-                    Ok(epoch) => {
-                        // The writer's epoch rose -- a takeover, or a new
-                        // database timeline (contract v30, stage C): every
-                        // partition held is read back before it is followed
-                        // further.
-                        if control_epoch.is_some_and(|seen| epoch > seen) {
-                            unchecked.extend(at.keys().cloned());
-                        }
-                        control_epoch = Some(epoch);
-                        // A partition left to read back took nothing from
-                        // the tail meanwhile, and a writer whose epoch rose
-                        // -- a new writer -- published none of what it
-                        // committed before this follower first asked it: a
-                        // reader reconciles once they are read back.
-                        let read_back = !unchecked.is_empty();
-                        if read_back {
-                            unchecked_since.get_or_insert_with(Instant::now);
-                            let since = behind_since(&gaps, &at, [unanswered_since, unchecked_since]);
-                            let check = Lineage { bus: &bus, domain, following: following.as_ref() };
-                            minding(
-                                since,
-                                bound,
+                           Ok(epoch) => {
+                               // The writer's epoch rose -- a takeover, or a new
+                               // database timeline (contract v30, stage C): every
+                               // partition held is read back before it is followed
+                               // further.
+                               // Where the store's heads say tokens, its rows are read
+                               // first, at any other epoch and before a read-back: one
+                               // that says a token decides, whatever the epoch.
+                               let rose = control_epoch.is_some_and(|seen| epoch > seen);
+                               let tokens = following.as_ref().filter(|f| f.followed.says_tokens());
+                               if control_epoch.is_some_and(|seen| epoch != seen) {
+                                   to_look = true;
+                                   bus.reads_after().prompts().epoch_changed(domain);
+                               }
+                               to_look |= !unchecked.is_empty();
+                               // A page the chain refused may be of a record restored under the
+                               // epoch it had, unsaid: where each token stands, no more is owed.
+                               // Nor of one left to this tick, but where its look moves it.
+                               let refused = gaps.values().any(|gap| gap.warned == Some(true))
+                                   || following.as_ref().is_some_and(|f| f.followed.leaves_any());
+                               let mut rows = None;
+                               if let Some(following) = tokens.filter(|_| (to_look || refused) && !held_on_purpose()) {
+                                   let since = behind_since(&gaps, &at, [unanswered_since, unchecked_since]);
+                                   let mut behind = Behind {
+        at: &mut at, applied: &mut applied, chains: &mut chains, gaps: &mut gaps, unchecked: &mut unchecked, unchecked_since: &mut unchecked_since, tail: &mut tail };
+                                   rows = minding(since, bound, judged, following.look(&bus, domain, &mut behind)).await;
+                                   to_look |= rows.as_ref().is_some_and(|rows| rows.moved);
+                                   rows = rows.filter(|_| to_look);
+                                   to_look &= rows.as_ref().is_none_or(|rows| !rows.whole);
+                               }
+                               if rose {
+                                   let decided = |p: &String| rows.as_ref().is_some_and(|rows| rows.decided(p));
+                                   unchecked.extend(at.keys().filter(|p| !decided(p)).cloned());
+                               }
+                               control_epoch = Some(epoch);
+                               // A partition left to read back took nothing from
+                               // the tail meanwhile, and a writer whose epoch rose
+                               // -- a new writer -- published none of what it
+                               // committed before this follower first asked it: a
+                               // reader reconciles once they are read back.
+                               let read_back = !unchecked.is_empty();
+                               let remade = tail.generation != reconciled_under;
+                               rows = rows.filter(|rows| (rows.whole || remade) && !read_back);
+                               let part = rows.as_ref().is_some_and(|rows| !rows.whole);
+                               if read_back {
+                                   unchecked_since.get_or_insert_with(Instant::now);
+                                   let since = behind_since(&gaps, &at, [unanswered_since, unchecked_since]);
+                                   let check = Lineage { bus: &bus, domain, following: following.as_ref() };
+                                   minding(
+                                       since,
+                                       bound,
                                 judged,
-                                check.read_back(&mut unchecked, &mut at, &mut applied, &mut chains, &mut gaps),
-                            )
-                            .await;
-                        }
-                        if unchecked.is_empty() {
-                            unchecked_since = None;
-                        }
-                        let unanswered = unanswered_since.take();
-                        let again = unanswered.is_some() || !answered;
-                        answered = true;
-                        if let Some(following) = &following {
-                            // Held behind on purpose (TEST ONLY): what it
-                            // lacks is read once it is let go.
-                            let held = held_on_purpose();
-                            let left_behind = if held {
-                                None
-                            } else {
-                                bus.reads_after().left_behind(domain)
-                            };
-                            if again || (!held && read_back) || left_behind.is_some() {
-                                // A read left behind proves the reader behind
-                                // from when that read came, which waited its
-                                // bound (review-delta A3): minded from then,
-                                // never held ready while the reconcile reads
-                                // (review-c5m2 2).
-                                let proved = Instant::now();
-                                let evidence = [unanswered, unchecked_since, left_behind];
-                                let since = behind_since(&gaps, &at, evidence);
-                                // A gap the reconcile records is behind from
-                                // this evidence alone, never from another
-                                // partition's gap (review-delta A2).
-                                let behind_from = evidence
-                                    .into_iter()
-                                    .flatten()
-                                    .min()
-                                    .unwrap_or(proved);
-                                // Minded from now where nothing says it was
-                                // behind before: every catch-up may wait its
-                                // read's timeout, and the member is never held
-                                // ready past its bound meanwhile (review-delta
-                                // A1).
-                                let reconciled = minding(
-                                    since.or(Some(proved)),
-                                    bound,
+                                       check.read_back(&mut unchecked, &mut at, &mut applied, &mut chains, &mut gaps),
+                                   )
+                                   .await;
+                               }
+                               if unchecked.is_empty() {
+                                   unchecked_since = None;
+                               }
+                               // Behind until the rest are read, and reconciled then.
+                               let waits = in_part && to_look;
+                               let unanswered = if waits { None } else { unanswered_since.take() };
+                               let again = unanswered.is_some() || !answered;
+                               answered = true;
+                               if let Some(following) = &following {
+                                   // Held behind on purpose (TEST ONLY): what it
+                                   // lacks is read once it is let go.
+                                   let held = held_on_purpose();
+                                   let left_behind = if held {
+                                       None
+                                   } else {
+                                       bus.reads_after().left_behind(domain)
+                                   };
+                                   if again || (!held && (read_back || remade || rows.is_some())) || left_behind.is_some() {
+                                       // A read left behind proves the reader behind
+                                       // from when that read came, which waited its
+                                       // bound (review-delta A3): minded from then,
+                                       // never held ready while the reconcile reads
+                                       // (review-c5m2 2).
+                                       let proved = Instant::now();
+                                       let evidence = [unanswered, unchecked_since, left_behind];
+                                       let since = behind_since(&gaps, &at, evidence);
+                                       // A gap the reconcile records is behind from
+                                       // this evidence alone, never from another
+                                       // partition's gap (review-delta A2).
+                                       let behind_from = evidence
+                                           .into_iter()
+                                           .flatten()
+                                           .min()
+                                           .unwrap_or(proved);
+                                       // Minded from now where nothing says it was
+                                       // behind before: every catch-up may wait its
+                                       // read's timeout, and the member is never held
+                                       // ready past its bound meanwhile (review-delta
+                                       // A1).
+                                       let reconciled = minding(
+                                           since.or(Some(proved)),
+                                           bound,
                                     judged,
-                                    reconcile(
-                                        &bus,
-                                        domain,
-                                        following,
-                                        behind_from,
-                                        &mut Behind {
-                                            at: &mut at,
-                                            applied: &mut applied,
-                                            chains: &mut chains,
-                                            gaps: &mut gaps,
-                                            unchecked: &mut unchecked,
-                                            unchecked_since: &mut unchecked_since,
-                                        },
-                                    ),
-                                )
-                                .await;
-                                // The primary's heads unread: the proof of
-                                // being behind carried on, as the writer's
-                                // silence is, so the lag counts it and the
-                                // next tick reconciles again (review c5w
-                                // R1) -- never ready while proven behind.
-                                if !reconciled {
-                                    unanswered_since = Some(
-                                        unanswered_since.map_or(behind_from, |since| {
-                                            since.min(behind_from)
-                                        }),
-                                    );
-                                }
-                            }
-                        }
-                        // A gap still open is read again as the writer
-                        // answers: a catch-up that failed while it did -- a
-                        // read timed out under load -- is otherwise read
-                        // again only by its partition's next page, which a
-                        // partition seldom written may not send for hours
-                        // (review-c5c-ci1 M2). The gap read least recently
-                        // goes first, and none is begun a second into the
-                        // pass: a read that times out holds the loop 5 s,
-                        // and reading every gap held it 5 s a gap, the tail
-                        // undrained (review-c5i M2).
-                        if !(following.is_some() && held_on_purpose()) {
-                            let mut open: Vec<(Option<Instant>, String, Option<u64>, u64)> = gaps
-                                .iter()
-                                .filter(|(partition, _)| !unchecked.contains(*partition))
-                                .filter_map(|(partition, gap)| {
-                                    let held = at.get(partition).copied();
-                                    gap.open(held)
-                                        .then(|| (gap.tried, partition.clone(), held, gap.to))
-                                })
-                                .collect();
-                            open.sort();
-                            let pass = Instant::now();
-                            for (_, partition, held, to) in open {
-                                if pass.elapsed() >= ASK_EVERY {
-                                    break;
-                                }
-                                let since = behind_since(&gaps, &at, [unchecked_since]);
-                                minding(
-                                    since,
-                                    bound,
+                                           reconcile(
+                                               &bus,
+                                               domain,
+                                               following,
+                                               behind_from,
+                                               rows,
+                                               &mut Behind {
+                                                   at: &mut at,
+                                                   applied: &mut applied,
+                                                   chains: &mut chains,
+                                                   gaps: &mut gaps,
+                                                   unchecked: &mut unchecked,
+                                                   unchecked_since: &mut unchecked_since,
+                                                   tail: &mut tail,
+                                               },
+                                           ),
+                                       )
+                                       .await;
+                                       (reconciled_under, in_part) = (tail.generation, part);
+                                       // The primary's heads unread: the proof of
+                                       // being behind carried on, as the writer's
+                                       // silence is, so the lag counts it and the
+                                       // next tick reconciles again (review c5w
+                                       // R1) -- never ready while proven behind.
+                                       if !reconciled {
+                                           unanswered_since = Some(
+                                               unanswered_since.map_or(behind_from, |since| {
+                                                   since.min(behind_from)
+                                               }),
+                                           );
+                                       }
+                                   }
+                               }
+                               // A gap still open is read again as the writer
+                               // answers: a catch-up that failed while it did -- a
+                               // read timed out under load -- is otherwise read
+                               // again only by its partition's next page, which a
+                               // partition seldom written may not send for hours
+                               // (review-c5c-ci1 M2). The gap read least recently
+                               // goes first, and none is begun a second into the
+                               // pass: a read that times out holds the loop 5 s,
+                               // and reading every gap held it 5 s a gap, the tail
+                               // undrained (review-c5i M2).
+                               if !(following.is_some() && held_on_purpose()) {
+                                   let mut open: Vec<(Option<Instant>, String, Option<u64>, u64)> = gaps
+                                       .iter()
+                                       .filter(|(partition, _)| !unchecked.contains(*partition))
+                                       .filter_map(|(partition, gap)| {
+                                           let held = at.get(partition).copied();
+                                           gap.open(held)
+                                               .then(|| (gap.tried, partition.clone(), held, gap.to))
+                                       })
+                                       .collect();
+                                   open.sort();
+                                   let pass = Instant::now();
+                                   for (_, partition, held, to) in open {
+                                       if pass.elapsed() >= ASK_EVERY {
+                                           break;
+                                       }
+                                       let since = behind_since(&gaps, &at, [unchecked_since]);
+                                       let answered = minding(
+                                           since,
+                                           bound,
                                     judged,
-                                    read_again(
-                                        &bus,
-                                        domain,
-                                        following.as_ref(),
-                                        &partition,
-                                        held,
-                                        to,
-                                        &mut Behind {
-                                            at: &mut at,
-                                            applied: &mut applied,
-                                            chains: &mut chains,
-                                            gaps: &mut gaps,
-                                            unchecked: &mut unchecked,
-                                            unchecked_since: &mut unchecked_since,
-                                        },
-                                    ),
-                                )
-                                .await;
-                                if let Some(gap) = gaps.get_mut(&partition) {
-                                    gap.tried = Some(Instant::now());
-                                }
-                            }
-                            said().set_partitions(at.keys().cloned().collect());
-                        }
-                    }
-                    Err(failed) => {
-                        if unanswered_since.is_none() {
-                            tracing::warn!(domain, %failed, "the writer's change log did not answer");
-                        }
-                        unanswered_since.get_or_insert_with(Instant::now);
-                    }
-                }
-                gaps.retain(|partition, gap| gap.open(at.get(partition).copied()));
-                let lag = behind_since(&gaps, &at, [unanswered_since, unchecked_since])
-                    .map_or(0, |since| since.elapsed().as_millis() as u64);
-                said().set_lag_ms(lag);
+                                           read_again(
+                                               &bus,
+                                               domain,
+                                               following.as_ref(),
+                                               &partition,
+                                               held,
+                                               to,
+                                               &mut Behind {
+                                                   at: &mut at,
+                                                   applied: &mut applied,
+                                                   chains: &mut chains,
+                                                   gaps: &mut gaps,
+                                                   unchecked: &mut unchecked,
+                                                   unchecked_since: &mut unchecked_since,
+                                                   tail: &mut tail,
+                                               },
+                                           ),
+                                       )
+                                       .await;
+                                       unread &= !answered;
+                                       if let Some(gap) = gaps.get_mut(&partition) {
+                                           gap.tried = Some(Instant::now());
+                                       }
+                                   }
+                                   said().set_partitions(at.keys().cloned().collect());
+                               }
+                           }
+                           Err(failed) => {
+                               if unanswered_since.is_none() {
+                                   tracing::warn!(domain, %failed, "the writer's change log did not answer");
+                               }
+                               unanswered_since.get_or_insert_with(Instant::now);
+                               in_part = false;
+                           }
+                       }
+                       gaps.retain(|partition, gap| gap.open(at.get(partition).copied()));
+                       let lag = behind_since(&gaps, &at, [unanswered_since, unchecked_since])
+                           .map_or(0, |since| since.elapsed().as_millis() as u64);
+                       said().set_lag_ms(lag);
                 if judged {
                     crate::mark_ready(Duration::from_millis(lag) < bound);
                 }
-                // Held past the next tick by a read: the next a second from
-                // now. Fired at once, it began another read before a page
-                // heard meanwhile was taken from the tail, and held the loop a
-                // tick and two reads, past review-c5i M2's pass of a second
-                // and one read.
-                if ticked.elapsed() >= ASK_EVERY {
-                    ask.reset();
-                }
-            }
-        }
+                       // Held past the next tick by a read: the next a second from
+                       // now. Fired at once, it began another read before a page
+                       // heard meanwhile was taken from the tail, and held the loop a
+                       // tick and two reads, past review-c5i M2's pass of a second
+                       // and one read.
+                       if ticked.elapsed() >= ASK_EVERY {
+                           ask.reset();
+                       }
+                   }
+               }
     }
 }
 
@@ -2798,6 +2866,7 @@ struct Behind<'a> {
     gaps: &'a mut HashMap<String, Gap>,
     unchecked: &'a mut std::collections::BTreeSet<String>,
     unchecked_since: &'a mut Option<Instant>,
+    tail: &'a mut Tail,
 }
 
 /// `partition` handed to the read-back, the member behind since its gap was
@@ -2835,7 +2904,7 @@ async fn read_again(
     held: Option<u64>,
     to: u64,
     behind: &mut Behind<'_>,
-) {
+) -> bool {
     if let Some(held) = held {
         return read_gap(bus, domain, following, partition, held, to, behind).await;
     }
@@ -2849,7 +2918,7 @@ async fn read_again(
                 &failed,
                 "a partition first heard whose page was refused could not be held from the record's head",
             );
-            return;
+            return !timed_out(&failed);
         }
     };
     if let Some(following) = following {
@@ -2860,13 +2929,15 @@ async fn read_again(
     behind.applied.remove(partition);
     behind.gaps.remove(partition);
     behind.at.insert(partition.to_string(), head);
+    true
 }
 
 /// A gap of `partition` read from the writer, from `held` where it stands
 /// to its end, `heard` the head of the latest page heard past it: read
 /// and let go; handed to the read-back where the record no longer reaches
 /// what was applied, or the page heard; held again from `heard` past the
-/// writer's retention; or left open, to be read again.
+/// writer's retention; or left open, to be read again. Says whether the
+/// writer answered, a refusal too.
 async fn read_gap(
     bus: &Bus,
     domain: &'static str,
@@ -2875,8 +2946,7 @@ async fn read_gap(
     held: u64,
     heard: u64,
     behind: &mut Behind<'_>,
-) {
-    let applying = following.map(|f| f.apply.as_ref());
+) -> bool {
     let last = behind.applied.get(partition).cloned();
     let (reached, read) = catch_up(
         bus,
@@ -2885,7 +2955,7 @@ async fn read_gap(
         held,
         last.as_ref(),
         behind.chains,
-        applying,
+        following,
     )
     .await;
     // What it applied before any failure is held: the partition stands there.
@@ -2893,6 +2963,7 @@ async fn read_gap(
         behind.applied.insert(partition.to_string(), last);
         behind.at.insert(partition.to_string(), reached.head);
     }
+    let answered = !read.as_ref().is_err_and(|failed| timed_out(failed));
     match read {
         // Held at the record's head, never at the page heard past it: where
         // the record's head is below that page, the record lost it -- a
@@ -2933,6 +3004,19 @@ async fn read_gap(
         // page heard, by a reader and a standby alike -- a standby left with
         // the gap open was unready until a takeover or an epoch rise, the gap
         // read again every second (review-c5i L2).
+        // Under a token, from the record's head as the read-back finds it: the
+        // page heard may be a deposed writer's, past what the record holds.
+        Err(failed)
+            if meridian_changes::is_behind(&failed)
+                && following.is_some_and(|f| f.followed.says_tokens()) =>
+        {
+            hand_to_read_back(
+                behind.unchecked,
+                behind.unchecked_since,
+                behind.gaps,
+                partition,
+            );
+        }
         Err(failed) if meridian_changes::is_behind(&failed) => {
             if let Some(following) = following {
                 following.apply.reset(partition);
@@ -2953,6 +3037,7 @@ async fn read_gap(
     if let (Some(following), Some(head)) = (following, behind.at.get(partition)) {
         following.followed.set(partition, *head);
     }
+    answered
 }
 
 /// A reader reconciled with its store's primary, as its writer answers it
@@ -2985,8 +3070,8 @@ async fn read_gap(
 /// (review-c5c-ci1 M3: a stale one read back as kept, and the reader held
 /// what the record had lost, ready).
 ///
-/// Says whether it read the primary's heads: where it could not, nothing
-/// was reconciled, and its caller carries `behind_from` on (review c5w R1).
+/// Says whether it read the primary's heads, of every partition begun: where
+/// it could not, its caller carries `behind_from` on (review c5w R1).
 ///
 /// [`Reads::left_behind`]: meridian_bus::read_after::Reads::left_behind
 async fn reconcile(
@@ -2994,8 +3079,16 @@ async fn reconcile(
     domain: &'static str,
     following: &Following,
     behind_from: Instant,
+    rows: Option<Looked>,
     behind: &mut Behind<'_>,
 ) -> bool {
+    let rows = match rows {
+        None => following.look(bus, domain, behind).await,
+        rows => rows,
+    };
+    let Some(Looked { heads, whole, .. }) = rows else {
+        return false;
+    };
     let Behind {
         at,
         applied,
@@ -3003,27 +3096,9 @@ async fn reconcile(
         gaps,
         unchecked,
         unchecked_since,
+        ..
     } = behind;
-    // Read off the runtime's own threads: a store's record is read blocking
-    // (the book's and the lake's Postgres clients refuse to be driven from
-    // an async task; CI 42878357895).
-    let primary = Arc::clone(&following.primary);
-    let heads = match tokio::task::spawn_blocking(move || primary.all_heads()).await {
-        Ok(Some(heads)) => heads,
-        Ok(None) => return true,
-        Err(failed) => {
-            tracing::warn!(domain, %failed, "the primary's heads could not be read to reconcile with");
-            return false;
-        }
-    };
-    let heads = match heads {
-        Ok(heads) => heads,
-        Err(failed) => {
-            tracing::warn!(domain, %failed, "the primary's heads could not be read to reconcile with");
-            return false;
-        }
-    };
-    for (partition, head) in heads {
+    for (partition, Head { sequence: head, .. }) in heads {
         // A gap ends at the record's head at the latest: a page past it was
         // lost with the record's tail (review-c5c-ci1 M1).
         Gap::ends_at(gaps, &partition, head);
@@ -3031,7 +3106,15 @@ async fn reconcile(
             continue;
         }
         let reached = match at.get(&partition).copied() {
-            Some(held) if held >= head => continue,
+            Some(held) if held == head => continue,
+            // The record lost what the partition stands on, and the epoch may
+            // show no rise: this follower's first ask came after it. The heads
+            // are the primary's, read in this follower's own turn, so no page
+            // was taken meanwhile; one begun since is still `unchecked`.
+            Some(held) if held > head => {
+                hand_to_read_back(unchecked, unchecked_since, gaps, &partition);
+                continue;
+            }
             Some(held) => {
                 let last = applied.get(&partition).cloned();
                 let (reached, read) = catch_up(
@@ -3041,7 +3124,7 @@ async fn reconcile(
                     held,
                     last.as_ref(),
                     chains,
-                    Some(following.apply.as_ref()),
+                    Some(following),
                 )
                 .await;
                 let progressed = reached.last.is_some();
@@ -3098,7 +3181,7 @@ async fn reconcile(
         following.followed.set(&partition, reached);
     }
     said().set_partitions(at.keys().cloned().collect());
-    true
+    whole
 }
 
 /// Whether a reader is held behind on purpose: TEST ONLY, by the file
@@ -3131,177 +3214,6 @@ async fn ask_writer(bus: &Bus, domain: &str) -> Result<u64, meridian_bus::BusErr
             topic: meridian_changes::read_changes_topic(domain),
             detail: failed.to_string(),
         })
-}
-
-/// What a follower last applied of a partition: the change's sequence, its
-/// epoch and its body's digest (contract v30, stage C).
-type Applied = (u64, u64, Vec<u8>);
-
-fn applied_of(change: &meridian_changes::Change) -> Applied {
-    (
-        change.sequence,
-        change.epoch,
-        meridian_changes::integrity::digest(&change.body),
-    )
-}
-
-/// The words a catch-up refuses with where the record's head is below what
-/// the follower holds: the record lost what it applied.
-const DIVERGED: &str = "the record's head is below what this member applied";
-
-/// The words a catch-up refuses with where the record no longer holds the
-/// change the follower last applied, as a change of a higher epoch than it
-/// showed: a database failover lost a tail it applied, and the writer took
-/// those sequences again.
-const LINEAGE: &str = "the record no longer holds the change this member last applied";
-
-/// A catch-up's page refused by a change's digest, or the book's chain: a
-/// change corrupt, said as such ([`Gap::failed`]; review-c5m2 5).
-const REFUSED: &str = "a change did not verify";
-
-/// Changes followers of this process dropped, held past what the record
-/// holds after a database failover or restore lost them (contract v30,
-/// stage C): what `status` says of the lost committed tail.
-pub static DROPPED: AtomicU64 = AtomicU64::new(0);
-
-/// A follower reading back what it applied, once the writer's epoch rose
-/// (contract v30, stage C; the resilience spec's section 3; Kafka's
-/// KIP-101). The record keeps every change's epoch; where it still holds
-/// the change this member last applied of a partition -- its sequence,
-/// epoch and body -- nothing it applied was lost, and it follows on. Where
-/// it does not -- the database's failover or restore lost a tail this
-/// member had applied, and the writer took those sequences again -- what
-/// it holds of the partition is dropped and the partition reloaded at the
-/// record's head (a reader's hot layer holds each key's latest, never the
-/// changes, so it cannot keep what came before and drop only the rest),
-/// so it never holds a change the record does not.
-struct Lineage<'a> {
-    bus: &'a Bus,
-    domain: &'static str,
-    following: Option<&'a Following>,
-}
-
-impl Lineage<'_> {
-    // INTERIM(v33): a reader whose read-back of a partition failed once can read ready without that partition's last changes: it stays unchecked, a page on the tail can empty the unchecked set between two asks, a kept change opens no gap, and no reconcile is owed at the next ask; older than PR 254, by reading, and ended by the partition's next page or a read left behind (the review of c2c7e322..b925dfdd, finding 1; DL 2026-12-23, "PR 254, a standby's verdict on a task of its own", 6)
-    async fn read_back(
-        &self,
-        unchecked: &mut std::collections::BTreeSet<String>,
-        at: &mut HashMap<String, u64>,
-        applied: &mut HashMap<String, Applied>,
-        chains: &mut HashMap<String, meridian_changes::integrity::Chain>,
-        gaps: &mut HashMap<String, Gap>,
-    ) {
-        let domain = self.domain;
-        for partition in unchecked.clone() {
-            let held = at.get(&partition).copied().unwrap_or(0);
-            let last = applied.get(&partition).cloned();
-            let found = match holds(self.bus, domain, &partition, held, last.as_ref()).await {
-                Ok(found) => found,
-                // The writer refused to read it back -- a change of the
-                // record no longer matching its digest (bit rot), say --
-                // so what this member applied cannot be shown to be the
-                // record's: held from the record's head, as one lost is
-                // (CI 42965355676: the conductor's standby, asking for ever,
-                // stayed unready).
-                Err(failed) if failed.contains("handler for") => {
-                    match holds(self.bus, domain, &partition, i64::MAX as u64, None).await {
-                        Ok((_, head)) => {
-                            tracing::warn!(domain, partition, %failed, "what this member applied could not be read back from the record: held from its head");
-                            (false, head)
-                        }
-                        Err(again) => {
-                            tracing::warn!(domain, partition, %again, "what this member applied could not be read back; asking again");
-                            continue;
-                        }
-                    }
-                }
-                Err(failed) => {
-                    tracing::warn!(domain, partition, %failed, "what this member applied could not be read back; asking again");
-                    continue;
-                }
-            };
-            unchecked.remove(&partition);
-            let (kept, head) = found;
-            // Kept or reloaded, the partition holds all the record does to
-            // its head, and a gap found before ends there at the latest: a
-            // page past it was lost with the record's tail, and is never
-            // waited for (review-c5c-ci1 M1).
-            Gap::ends_at(gaps, &partition, head);
-            if kept {
-                continue;
-            }
-            let dropped = held.saturating_sub(head).max(1);
-            DROPPED.fetch_add(dropped, Ordering::Relaxed);
-            tracing::warn!(
-                domain,
-                partition,
-                held,
-                head,
-                "the record no longer holds what this member applied (a database failover or restore lost it): dropped, the partition reloaded at the record's head"
-            );
-            if let Some(following) = self.following {
-                following.apply.reset(&partition);
-                following.followed.set(&partition, head);
-            }
-            chains.remove(&partition);
-            applied.remove(&partition);
-            at.insert(partition, head);
-        }
-    }
-}
-
-/// Whether the record still holds what a follower stands at in a partition,
-/// and its head: the change it last applied read back from the writer, the
-/// same sequence, epoch and body, and the record's head not below where it
-/// stands; or where it applied none, that head alone. Past the record's
-/// retention, not held.
-async fn holds(
-    bus: &Bus,
-    domain: &str,
-    partition: &str,
-    at: u64,
-    applied: Option<&Applied>,
-) -> Result<(bool, u64), String> {
-    let ask = |after: u64| meridian_changes::ReadChangesRequest {
-        partition: partition.to_string(),
-        after_sequence: after,
-        page_size: 1,
-    };
-    let call = |asked: meridian_changes::ReadChangesRequest| async move {
-        let (_, body) = bus
-            .call(
-                &meridian_changes::read_changes_topic(domain),
-                "meridian.v1.ReadChangesRequest",
-                asked.encode_to_vec(),
-                None,
-                Some(Duration::from_secs(5)),
-            )
-            .await
-            .map_err(|failed| failed.to_string())?;
-        meridian_changes::ReadChangesReply::decode(body.as_slice())
-            .map_err(|failed| failed.to_string())
-    };
-    let after = applied.map_or(at, |(sequence, _, _)| sequence.saturating_sub(1));
-    let reply = match call(ask(after)).await {
-        Ok(reply) => reply,
-        Err(failed) if meridian_changes::is_behind(&failed) => {
-            let head = call(ask(i64::MAX as u64)).await?.head;
-            return Ok((false, head));
-        }
-        Err(failed) => return Err(failed),
-    };
-    let kept = match applied {
-        Some((sequence, epoch, digest)) => {
-            reply.head >= at
-                && reply.changes.first().is_some_and(|change| {
-                    change.sequence == *sequence
-                        && change.epoch == *epoch
-                        && meridian_changes::integrity::digest(&change.body) == *digest
-                })
-        }
-        None => reply.head >= at,
-    };
-    Ok((kept, reply.head))
 }
 
 /// Each change verified by its digest, and the book's by its chain too: the
@@ -3360,7 +3272,7 @@ async fn catch_up(
     from: u64,
     applied: Option<&Applied>,
     chains: &mut HashMap<String, meridian_changes::integrity::Chain>,
-    apply: Option<&dyn Apply>,
+    following: Option<&Following>,
 ) -> (Reached, Result<(), String>) {
     let mut reached = Reached {
         head: from,
@@ -3373,7 +3285,7 @@ async fn catch_up(
         from,
         applied,
         chains,
-        apply,
+        following,
         &mut reached,
     )
     .await;
@@ -3388,13 +3300,16 @@ async fn read_to_head(
     from: u64,
     applied: Option<&Applied>,
     chains: &mut HashMap<String, meridian_changes::integrity::Chain>,
-    apply: Option<&dyn Apply>,
+    following: Option<&Following>,
     reached: &mut Reached,
 ) -> Result<(), String> {
     let mut after = from;
     // The epoch through which the record is known to hold what this member
     // applied: the change it last applied's, at first.
     let mut known = applied.map(|(_, epoch, _)| *epoch);
+    if let Some(said) = following.and_then(|f| f.followed.stands(partition)) {
+        known = known.max((said.epoch != 0).then_some(said.epoch));
+    }
     loop {
         let asked = meridian_changes::ReadChangesRequest {
             partition: partition.to_string(),
@@ -3434,6 +3349,11 @@ async fn read_to_head(
         let rising = page.changes.iter().map(|change| change.epoch).max();
         if let (Some(through), Some(rising)) = (known, rising) {
             if rising > through {
+                if let Some(following) = following {
+                    if !following.under_its_token(partition).await {
+                        return Err(format!("{LINEAGE}: its owner's token is another"));
+                    }
+                }
                 let last = reached.last.as_ref().or(applied);
                 let (kept, head) = holds(bus, domain, partition, after, last).await?;
                 if !kept {
@@ -3446,8 +3366,8 @@ async fn read_to_head(
             }
         }
         verified(domain, chains, &page.changes).map_err(|failed| format!("{REFUSED}: {failed}"))?;
-        if let Some(apply) = apply {
-            apply.apply(partition, &page.changes);
+        if let Some(following) = following {
+            following.apply.apply(partition, &page.changes);
         }
         after = next;
         known = known.max(rising);

@@ -33,7 +33,7 @@ use std::sync::{Arc, Mutex};
 
 use meridian_bus::read_after::{
     answered_by_primary, answering_after, answering_from_primary, behind, primary_answered_part,
-    this_read,
+    this_read, Head,
 };
 use meridian_domain::v1::{AccountAttributes, AccountFigures, BookPosition, Break};
 
@@ -46,7 +46,8 @@ use crate::store::{
 use crate::writer::Books;
 
 /// A reader member's applied position: each partition's head as far as it
-/// has applied the writer's change log.
+/// has applied the writer's change log, under the token said of it: the one
+/// its row had as the partition was last held from it.
 pub type Applied = Arc<dyn Fn() -> Mark + Send + Sync>;
 
 /// A reader member's book: its books held over the primary, the primary,
@@ -102,9 +103,19 @@ impl ReaderStore {
         self.forgotten.fetch_add(1, Ordering::SeqCst);
     }
 
+    /// Changes a reader lets go, their partition's database not having
+    /// answered it yet: an account moved there since its book was held is
+    /// forgotten, and its next read refused by name.
+    pub fn let_go(&self, changes: &[meridian_changes::Change]) {
+        self.follow(changes);
+    }
+
     /// Every book dropped: a partition whose changes it did not follow.
+    /// Counted under the lock, as [`Self::follow`] counts: a load begun
+    /// before finds the count moved, and holds nothing.
     pub fn forget_all(&self) {
-        *self.books() = Books::default();
+        let mut books = self.books();
+        *books = Books::default();
         self.forgotten.fetch_add(1, Ordering::SeqCst);
     }
 
@@ -118,17 +129,26 @@ impl ReaderStore {
     /// replica, where set, in one snapshot whose head rows have reached the
     /// read's `read_after` and `at` (a watermark it is read at), stamped with
     /// them; from the primary otherwise, which the read's watermark then
-    /// says (contract v30, stage C2).
+    /// says (contract v30, stage C2). One answered under two tokens of a
+    /// partition, twice, is refused to be asked again.
     fn past<T>(&self, at: Option<&Mark>, read: impl Fn(&dyn Store) -> Result<T>) -> Result<T> {
         if let Some(replica) = self.replica.as_ref().filter(|_| !answering_from_primary()) {
-            crate::postgres::stamp_from_snapshot();
-            let answered = read(replica.as_ref());
-            let snapshot = crate::postgres::snapshot_heads();
+            let snapshots = || {
+                crate::postgres::stamp_from_snapshot();
+                let answered = read(replica.as_ref());
+                (answered, crate::postgres::snapshot_heads())
+            };
+            let (mut answered, mut snapshot) = snapshots();
+            if answered.is_ok() && snapshot.is_err() {
+                // Read under two tokens of one partition: thrown away and
+                // read again, once (M2 section 5, rule 4).
+                (answered, snapshot) = snapshots();
+            }
             match answered {
                 Ok(answer) => {
                     // A store that keeps no snapshot -- in memory, as a
                     // test's -- says its heads after the read.
-                    match snapshot.map_or_else(|| replica.heads(), Ok) {
+                    match snapshot?.map_or_else(|| replica.heads(), Ok) {
                         Ok(heads) if reached(&heads, at) => {
                             REPLICA_STAMP
                                 .with(|kept| *kept.borrow_mut() = Some((this_read(), heads)));
@@ -147,6 +167,20 @@ impl ReaderStore {
         }
         primary_answered_part();
         read(self.primary.as_ref())
+    }
+
+    /// Where the read this thread answers was answered from: `heads` of the
+    /// primary, where it answered any of it; the replica's snapshot's; else
+    /// what this member has applied.
+    fn answered_at(&self, heads: impl Fn(&dyn Store) -> Result<Mark>) -> Result<Mark> {
+        if answered_by_primary() {
+            return heads(self.primary.as_ref());
+        }
+        // The record's past answered by the replica: its snapshot's heads.
+        if let Some(stamped) = replica_stamp() {
+            return Ok(stamped);
+        }
+        Ok((self.applied)())
     }
 }
 
@@ -169,14 +203,15 @@ fn replica_stamp() -> Option<Mark> {
 /// Whether a replica's snapshot at `heads` has reached the read's
 /// `read_after`, and `at` where the read is at a watermark.
 fn reached(heads: &Mark, at: Option<&Mark>) -> bool {
-    let heads: std::collections::HashMap<String, u64> = heads
+    let heads: std::collections::HashMap<String, Head> = heads
         .iter()
         .map(|(partition, head)| (partition.clone(), *head))
         .collect();
     let after = answering_after().is_none_or(|asked| behind(&asked, &heads).is_empty());
     let at_reached = at.is_none_or(|at| {
-        at.iter()
-            .all(|(partition, wanted)| heads.get(partition).copied().unwrap_or(0) >= *wanted)
+        at.iter().all(|(partition, wanted)| {
+            heads.get(partition).map_or(0, |at| at.sequence) >= wanted.sequence
+        })
     });
     after && at_reached
 }
@@ -263,6 +298,11 @@ impl Store for ReaderStore {
         self.past(None, |store| store.bodies(account_id, entry_ids))
     }
 
+    /// None: its books are its writer's, as far as it applied them.
+    fn writes(&self, _account_id: &str) -> bool {
+        false
+    }
+
     fn book(&self, account_id: &str) -> Result<crate::book::Book> {
         if answering_from_primary() {
             return self.primary.book(account_id);
@@ -315,14 +355,15 @@ impl Store for ReaderStore {
     /// or past the read's wait. A page read from a store carries that
     /// store's own.
     fn heads(&self) -> Result<Mark> {
-        if answered_by_primary() {
-            return self.primary.heads();
-        }
-        // The record's past answered by the replica: its snapshot's heads.
-        if let Some(stamped) = replica_stamp() {
-            return Ok(stamped);
-        }
-        Ok((self.applied)())
+        self.answered_at(|store| store.heads())
+    }
+
+    /// The same of `partitions`: the primary's asked of each one's own
+    /// database and no other, so one silent refuses only its own.
+    fn heads_of(&self, partitions: &[String]) -> Result<Mark> {
+        let mut heads = self.answered_at(|store| store.heads_of(partitions))?;
+        heads.retain(|partition, _| partitions.contains(partition));
+        Ok(heads)
     }
 
     fn accounts_holding(&self, instrument_id: &str) -> Result<Vec<String>> {

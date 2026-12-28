@@ -42,6 +42,7 @@ import moved as ruled_moved
 from broker_logins import by_its_own_login
 from refusals import (DISCONNECTED, LOGIN_REFUSED, REFUSED_AT_THE_LOGIN, of_a_login, on_its_connection,
                       said_of_a_login)
+from rolled_forward import longest_run, ready_at, rolled_forward  # noqa: F401  (named here by the runs)
 from rolls import REFUSED_BY_THE_BROKER, SCHEMA_AHEAD, STEPPED_DOWN
 
 
@@ -84,12 +85,14 @@ def pod_ready(pod):
 # INTERIM(v33): the rollback arms excuse the conductor's workload, and the dashboard waiting on it, when the checkout carries a config migration
 # INTERIM(v33): the rollback arms excuse the lake's workload (and its readers') when the checkout carries a lake migration
 # INTERIM(v33): the rollback arms excuse the street store's workload when the checkout carries a street migration
+# INTERIM(v33): rolled back to a release that has the ownership record and is from before contract 32, the broker holds the older release's permissions and refuses the copies left up six subscriptions: config's record-sign-in, record-external-accounts and record-venue-catalogue, the street store's record-sync-status and the lake's list-dataset-subjects, which answer UNIMPLEMENTED where they are heard, so a caller waits its limit in place of that answer; and access-changed, so an access change reaches the dashboard at its 30-second read, as its health says. A copy that starts to serve meanwhile is not ready until the upgrade is made again
 # The config store's ruling is the PO's (Q70, yes on 2026-12-12); off, the
 # map is without it. The lake's and the street store's are the PO's too
-# (Q78, 2026-12-13). The instrument store keeps no migration table, so
-# SCHEMAS_SQL reads no version for it and nothing here names it: its start
-# checks its newest table and column alone, and a release before serves on
-# a schema ahead of it.
+# (Q78, 2026-12-13). The instrument store is not ruled: its start and its
+# migrate refuse a schema ahead of them too, from the release that keeps its
+# version (INSTRUMENT_VERSION), so an upgrade that moves it ends its arm by
+# name until a ruling adds it here. The upgrade that first keeps the version
+# moves nothing read before it, and the release before that one checks none.
 CONFIG_RULED = True
 
 
@@ -137,15 +140,21 @@ WAITING = ("street", "bor", "lake")
 UNPREFIXED = {"street": "schema_migration"}
 assert len(UNPREFIXED) == 1, "SCHEMAS_SQL reads one table with no prefix"
 (_STORE, _TABLE), = UNPREFIXED.items()
+# The instrument store keeps no migration table, but its version, one row
+# (crates/instrument/src/postgres/schema_version.rs).
+INSTRUMENT_VERSION = "instrument_schema_version"
 # Each store's schema version, `store|version` a line: the newest row of
 # every <store>_schema_migration table in the database's public schema,
-# and of `schema_migration`, the street store's, which carries no prefix.
+# of `schema_migration`, the street store's, which carries no prefix, and
+# of INSTRUMENT_VERSION.
 SCHEMAS_SQL = (
     f"select case when c.relname = '{_TABLE}' then '{_STORE}' "
+    f"when c.relname = '{INSTRUMENT_VERSION}' then 'instrument' "
     "else replace(c.relname, '_schema_migration', '') end || '|' || (xpath('/row/v/text()', query_to_xml(format("
     "'select coalesce(max(version), 0) as v from public.%I', c.relname), false, true, '')))[1]::text "
     "from pg_class c where c.relnamespace = 'public'::regnamespace and c.relkind = 'r' "
-    f"and (c.relname like '%\\_schema\\_migration' or c.relname = '{_TABLE}') order by 1"
+    f"and (c.relname like '%\\_schema\\_migration' or c.relname = '{_TABLE}' "
+    f"or c.relname = '{INSTRUMENT_VERSION}') order by 1"
 )
 
 
@@ -297,9 +306,14 @@ def none_serving(moved, deployments, ruled=None):
     """The moved stores' workloads (`moved`, each in the ruled map) that a
     rollback across their migrations leaves with no copy serving, their
     strategy keeping none (`left_by_a_stalled_rollout`): from the release's
-    Deployments as the API answers them."""
+    Deployments as the API answers them. Where one of them is not among
+    those, the run stops and says so: it would pass for serving."""
     ruled = RULED_AHEAD if ruled is None else ruled
     workloads = {ruled[store] for store in moved if store in ruled}
+    unread = workloads - {d["metadata"].get("labels", {}).get("meridian.dev/component") for d in deployments}
+    if unread:
+        raise SystemExit(f"not told whether a rollback leaves a copy of {', '.join(sorted(unread))} serving: "
+                         f"no Deployment of it was read")
     return sorted(d["metadata"].get("labels", {}).get("meridian.dev/component") for d in deployments
                   if d["metadata"].get("labels", {}).get("meridian.dev/component") in workloads
                   and not left_by_a_stalled_rollout(d)[0])
@@ -1126,6 +1140,123 @@ def floor_asked(namespace, full, write=False, run=subprocess.run):
     return said
 
 
+# What the chart tells a container the floor's ConfigMap by, and the
+# components it tells in the ha profile, every one with a lease; with none,
+# the conductor alone (tools/check_kubernetes_rights.py holds the render to it).
+FLOOR_TOLD = "MERIDIAN_GENERATION_FLOOR_CONFIG_MAP"
+FLOOR_READERS = ("bor", "conductor", "instrument", "lake", "street")
+
+
+def floor_grant(namespace, full, release, due, adopted, run=subprocess.run, helm="helm"):
+    """The right to the generation floor, kept with it: `(why it is not
+    held, "component as account" of each pod asked for)`. The floor's Role
+    and RoleBinding stand, `release`'s by Helm's annotation; and the API
+    server says each account a pod told the floor runs under may get and
+    update it (`kubectl auth can-i`: over every binding, so one naming the
+    wrong account is not a pass), and that account is there: `can-i` answers
+    of a name, whether or not an account has it. Each component of `due` has such a pod, so
+    nothing found is no pass either. Where the release renders the floor
+    (`adopted`; not after a rollback to a chart from before it), its manifest
+    lists all three, and the Role's rules are the manifest's."""
+    name, left = f"{full}-generation-floor", []
+
+    def asked(*args, **given):
+        return run(["kubectl", "--namespace", namespace, *args], capture_output=True, text=True, errors="replace", **given)
+
+    def read(*args, **given):
+        done = asked(*args, "-o", "json", **given)
+        try:
+            return json.loads(done.stdout) if done.returncode == 0 else None
+        except ValueError:
+            return None
+    live = {kind: read("get", kind, name) for kind in ("role", "rolebinding")}
+    for kind, item in live.items():
+        owner = ((item or {}).get("metadata", {}).get("annotations") or {}).get("meta.helm.sh/release-name")
+        if item is None:
+            left.append(f"no {kind} {name} is read")
+        elif owner != release:
+            left.append(f"the {kind} {name} is {owner or 'no'} release's, {release}'s wanted")
+    pods = read("get", "pods", "-l", f"app.kubernetes.io/instance={release}")
+    if pods is None:
+        left.append("the release's pods are not read")
+    told = sorted({(p["metadata"].get("labels", {}).get("meridian.dev/component", "?"),
+                    p["spec"].get("serviceAccountName") or "default")
+                   for p in (pods or {}).get("items", []) if not p["metadata"].get("deletionTimestamp")
+                   and any(e.get("name") == FLOOR_TOLD for c in p["spec"].get("containers", []) for e in c.get("env") or [])})
+    left += [f"no pod of {component} is told the floor" for component in due if component not in {c for c, _ in told}]
+    for account in sorted({account for _, account in told}):
+        if read("get", "serviceaccount", account) is None:
+            left.append(f"no serviceaccount {account} is read")
+        for verb in ("get", "update"):
+            may = asked("auth", "can-i", verb, f"configmaps/{name}", f"--as=system:serviceaccount:{namespace}:{account}")
+            if may.stdout.strip() != "yes":
+                left.append(f"{account} may not {verb} the floor: {(may.stdout + may.stderr).strip()[-160:] or 'nothing said'}")
+    if adopted:
+        done = run([helm, "get", "manifest", release, "--namespace", namespace],
+                   capture_output=True, text=True, errors="replace")
+        ours = {kind.group(1): doc for doc in re.split(r"^---\s*$", done.stdout, flags=re.M)
+                if re.search(rf"^  name: \"?{re.escape(name)}\"?$", doc, re.M)
+                and (kind := re.search(r"^kind: (\S+)$", doc, re.M))}
+        left += [f"the release's manifest lists no {kind} {name}: not adopted"
+                 + (f" ({done.stderr.strip()[-160:]})" if done.returncode != 0 else "")
+                 for kind in ("ConfigMap", "Role", "RoleBinding") if kind not in ours]
+        if "Role" in ours and live["role"]:
+            wanted = read("create", "--dry-run=client", "-f", "-", input=ours["Role"])
+            if wanted is None or live["role"].get("rules") != wanted.get("rules"):
+                left.append(f"the role {name}'s rules are not the manifest's: {live['role'].get('rules')}, "
+                            f"{(wanted or {}).get('rules')} wanted")
+    return left, [f"{component} as {account}" for component, account in told]
+
+
+def container_stops(pod):
+    """What each container of `pod` waits for, and how it or the one before
+    it ended, by the pod's status. An init container that ended well is not
+    said: every pod past it has one."""
+    said = []
+    status = pod.get("status", {})
+    for init, container in [(True, c) for c in status.get("initContainerStatuses") or []] + [
+            (False, c) for c in status.get("containerStatuses") or []]:
+        state, last = container.get("state") or {}, container.get("lastState") or {}
+        if waiting := state.get("waiting"):
+            why = f" ({waiting['message'].strip()[:200]})" if waiting.get("message") else ""
+            said.append(f"{container['name']} waits: {waiting.get('reason', 'no reason said')}{why}")
+        for words, ended in (("ended", state.get("terminated")), ("ended before", last.get("terminated"))):
+            if ended and not (init and ended.get("exitCode") == 0):
+                said.append(f"{container['name']} {words}: {ended.get('reason', 'no reason said')}, "
+                            f"exit code {ended.get('exitCode')}")
+    return said
+
+
+def not_ready_said(namespace, release, run=subprocess.run):
+    """Each pod of `release` that is not ready, for a wait that ended
+    unsettled: the clause a wait stops at names one, and the cause may be in
+    another. A line for what each of its containers waits for or ended with
+    (`container_stops`), one for each container's last (`kubectl logs`), and
+    what kubectl says where it could not read them all: it prints the ones
+    it read first. A Job's finished pod is not one."""
+    def asked(*args):
+        return run(["kubectl", "--namespace", namespace, *args], capture_output=True, text=True, errors="replace")
+    listed = asked("get", "pods", "-l", f"app.kubernetes.io/instance={release}", "-o", "json")
+    if listed.returncode != 0:
+        return [f"the release's pods not read: {listed.stderr.strip()[-200:]}"]
+    said = []
+    for pod in json.loads(listed.stdout)["items"]:
+        phase = pod.get("status", {}).get("phase")
+        if phase == "Succeeded" or pod_ready(pod):
+            continue
+        name = pod["metadata"]["name"]
+        done = asked("logs", name, "--all-containers", "--prefix", "--tail=1")
+        lines = [line for line in re.sub(r"\x1b\[[0-9;]*m", "", done.stdout).splitlines() if line.strip()]
+        unread = done.stderr.strip()[-200:]
+        if not lines:
+            lines = [f"nothing read of it: {unread}"]
+        elif done.returncode != 0:
+            lines.append(f"its logs not all read: {unread}")
+        said += [f"{name} ({phase}{', going' if pod['metadata'].get('deletionTimestamp') else ''}) not ready: {line[:500]}"
+                 for line in container_stops(pod) + lines]
+    return said
+
+
 def rollback_settled(namespace, release, moved, ours, seconds, every=5, read=rollback_read, sleep=time.sleep,
                      excused=(), across=False, unraised=(), leased=()):
     """A rollback waited for, within `seconds`, until every workload of the
@@ -1317,74 +1448,6 @@ def hook_never_ran(names, pods, events):
 RECREATE = {"type": "Recreate"}
 NO_SURGE = {"type": "RollingUpdate", "rollingUpdate": {"maxSurge": 0, "maxUnavailable": 1}}
 SURGE = {"type": "RollingUpdate", "rollingUpdate": {"maxSurge": 1, "maxUnavailable": 0}}
-
-
-def ready_at(pod):
-    """When a pod (as the API answers it) last turned Ready, in unix
-    seconds, or None while it is not."""
-    for c in pod.get("status", {}).get("conditions") or []:
-        if c.get("type") == "Ready" and c.get("status") == "True" and c.get("lastTransitionTime"):
-            return calendar.timegm(time.strptime(c["lastTransitionTime"], "%Y-%m-%dT%H:%M:%SZ"))
-    return None
-
-
-def longest_run(times_ms, apart_ms):
-    """The longest run of `times_ms`, each within `apart_ms` of the one
-    before: (when it began, when it ended, how many runs there are), or
-    (None, None, 0) for no times."""
-    best, runs, began, last = (None, None), 0, None, None
-    for at in sorted(times_ms):
-        if last is None or at - last > apart_ms:
-            runs, began = runs + 1, at
-        last = at
-        if best[0] is None or at - began > best[1] - best[0]:
-            best = (began, at)
-    return best[0], best[1], runs
-
-
-def rolled_forward(began, servers, members, unanswered, apart_ms=5000):
-    """An upgrade as it went forward, for the job's log, each time counted
-    in seconds from `began`, the upgrade's start (unix seconds): when the
-    broker's last server turned ready, as the pods now there say (`servers`);
-    when each member did (`members`: each component and its pods); and the
-    stop for serving as callers met it (`unanswered`: each kind of write,
-    the component serving it, and the unix ms of each write not answered
-    since `began`), its longest run. PR 247: new members were ready only
-    once the broker's servers were this release's too, so the stop ends at
-    the first member ready and not at the first seat taken (M2 2.5).
-    Returned as (the lines, the same as a figure)."""
-    def since(at):
-        return "not ready" if at is None else ("ready since before the upgrade began" if at < began
-                                               else f"ready +{round(at - began)}s")
-
-    def named(pods):
-        return ", ".join(f"{p['metadata']['name']} {since(ready_at(p))}" for p in pods) or "no pod running"
-
-    lines, measured = [], {}
-    rolled = [ready_at(p) for p in servers]
-    if servers and None not in rolled:
-        measured["broker_last_server_ready_s"] = round(max(rolled) - began)
-        last = f"its last server ready +{measured['broker_last_server_ready_s']}s after the upgrade began"
-    else:
-        last = "not every server is ready"
-    lines.append(f"the broker: {last} ({named(servers)})")
-    for component, pods in members:
-        turned = [at for at in map(ready_at, pods) if at is not None and at >= began]
-        if turned:
-            measured[f"{component}_first_ready_s"] = round(min(turned) - began)
-        lines.append(f"{component}: {named(pods)}")
-    for kind, component, times_ms in unanswered:
-        first, last, runs = longest_run(times_ms, apart_ms)
-        if first is None:
-            lines.append(f"the stop for serving, {kind} ({component}): every write was answered")
-            measured[f"{component}_stop_s"] = 0
-            continue
-        measured[f"{component}_stop_s"] = round((last - first) / 1000, 1)
-        lines.append(f"the stop for serving, {kind} ({component}): writes not answered from "
-                     f"+{round(first / 1000 - began)}s to +{round(last / 1000 - began)}s, "
-                     f"{measured[f'{component}_stop_s']}s, the longest of {runs} run(s) and "
-                     f"{len(times_ms)} write(s) not answered")
-    return lines, measured
 
 
 def restarted(pods):

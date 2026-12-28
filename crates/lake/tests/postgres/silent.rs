@@ -14,25 +14,41 @@ use meridian_changes::seat::Seat;
 use meridian_lake::spread::Spread;
 use meridian_lake::store::StoreError;
 
+#[path = "silent/asked.rs"]
+mod asked;
+#[path = "silent/frozen.rs"]
+mod frozen;
 #[path = "silent/heads.rs"]
 mod heads;
+#[path = "silent/let_go_heads.rs"]
+mod let_go_heads;
+#[path = "silent/not_begun.rs"]
+mod not_begun;
 #[path = "silent/passed_over.rs"]
 mod passed_over;
 #[path = "silent/record.rs"]
 mod record;
+#[path = "silent/starting.rs"]
+mod starting;
 #[path = "silent/sweeps.rs"]
 mod sweeps;
+#[path = "silent/taken_from.rs"]
+mod taken_from;
 
 /// Two lake databases, the second's sessions of the fresh member's giving up
 /// after a second: writer group 0's home is the first.
 struct Lake {
     urls: Vec<Scratch>,
+    /// Where the fresh member reaches each.
+    reached: Vec<String>,
 }
 
 impl Lake {
     fn new() -> Lake {
         clocked();
-        Lake { urls: databases(2) }
+        let urls = databases(2);
+        let reached = urls.iter().map(|url| url.to_string()).collect();
+        Lake { urls, reached }
     }
 
     /// Writer group 0's stores of both databases, in a member that has
@@ -41,7 +57,7 @@ impl Lake {
         let groups = Groups::new(0, 2).unwrap();
         let stores: Vec<Arc<PostgresStore>> = (0..2)
             .map(|d| {
-                let url = &self.urls[d as usize];
+                let url = &self.reached[d as usize];
                 let joined = if url.contains('?') { '&' } else { '?' };
                 let bounded = format!("{url}{joined}options=-c%20statement_timeout%3D1000");
                 Arc::new(
@@ -126,15 +142,9 @@ fn write(member: &Spread, dataset: &str, subject: &str, n: i64) -> Result<(), St
         .map(drop)
 }
 
-/// The keys every read of `dataset` that looks for where it is written
-/// answers, by the read's name; or its refusal.
-fn reads(member: &Spread, dataset: &str, subject: &str) -> Vec<(&'static str, String)> {
-    let said = |answer: Result<bool, String>| match answer {
-        Ok(true) => "rows".to_string(),
-        Ok(false) => "empty".to_string(),
-        Err(refused) => format!("refused: {refused}"),
-    };
-    let query = Query {
+/// The prices of `dataset` on the day [`Lake::standing_in`] made one.
+fn first_day(dataset: &str, subject: &str) -> Query {
+    Query {
         datasets: vec![dataset.to_string()],
         subjects: vec![subject.to_string()],
         data_type: DataType::Price,
@@ -144,7 +154,18 @@ fn reads(member: &Spread, dataset: &str, subject: &str) -> Vec<(&'static str, St
         as_of_ns: 0,
         published_as_of_ns: 0,
         latest_only: false,
+    }
+}
+
+/// The keys every read of `dataset` that looks for where it is written
+/// answers, by the read's name; or its refusal.
+fn reads(member: &Spread, dataset: &str, subject: &str) -> Vec<(&'static str, String)> {
+    let said = |answer: Result<bool, String>| match answer {
+        Ok(true) => "rows".to_string(),
+        Ok(false) => "empty".to_string(),
+        Err(refused) => format!("refused: {refused}"),
     };
+    let query = first_day(dataset, subject);
     let place = (dataset.to_string(), 1, meridian_lake::range::key_hash("k1"));
     let words = |failed: StoreError| failed.to_string();
     vec![
@@ -284,7 +305,8 @@ fn seated(
     let assign = |placed: &[(&str, u32)], seat| {
         for (dataset, database) in placed {
             assignment::set(
-                &*open,
+                &Default::default(),
+                &open,
                 &assignment::Item {
                     store: "lake".into(),
                     item: dataset.to_string(),

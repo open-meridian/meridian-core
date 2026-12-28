@@ -16,7 +16,7 @@ COMPOSE_TEST := $(COMPOSE) -f docker-compose.yaml -f e2e/postgres-for-tests.yaml
 DOCKER := DOCKER_BUILDKIT=1 docker
 
 .PHONY: check-structure check-structure-selftest check-layers report-build check-interims check-pins check-licences check-size check-failing-first check-quarantine check-blocking check-transactions check-conformance check-write-paths check-hand-on check-baselines bench-book ci-tier-check migrate test-broker test-jetstream test-reference-fuzz serve-home-page test-by-hand nats-permissions check-nats-permissions help ci-local ci-local-deep pre-push pre-push-run fast-rust install-hooks ci-mirror-check licence-check-test gate-start check-leftovers check-leftovers-end \
-        gate-mark-broker gate-mark-tests gate-mark-stores-1 gate-mark-stores-2 ci-stage images runtime-images test-images ci-images runtime-image analytics-image harness-image interop-image version-check-image tests-image settings-binary-image backup-cli-image stage-checks stage-images stage-compile stage-stores-1 stage-stores-2 stage-broker stage-tests stage-settings-page stage-sdk stage-dashboards stage-harness stage-first-run stage-image stage-lint \
+        gate-mark-broker gate-mark-tests gate-mark-stores-1 gate-mark-stores-2 gate-mark-stores-3 ci-stage images runtime-images test-images ci-images runtime-image analytics-image harness-image interop-image version-check-image tests-image settings-binary-image backup-cli-image stage-checks stage-images stage-compile stage-stores-1 stage-stores-2 stage-stores-3 stage-broker stage-tests stage-settings-page stage-sdk stage-dashboards stage-harness stage-first-run stage-image stage-lint \
         e2e-first-run-brought e2e-first-run-oidc e2e-cluster e2e-cluster-external e2e-cluster-backup e2e-cluster-reconfigure \
         test-directory e2e-dashboard-oidc e2e-dashboard-ldap e2e-dashboard-accounts e2e-plugin-page e2e-settings-page harness-check e2e-tickets e2e-activity e2e-access-per-role e2e-archive e2e-plugin-area e2e-prepared e2e-service-account e2e-lake e2e-recorded e2e-orders e2e-one-id e2e-harness \
         build test test-store test-database store-suites check-store-leftovers check-image-version chart-check check-crate-boundaries check-one-clock check-test-targets check-local-storage \
@@ -120,8 +120,8 @@ help:
 GATE := $(PY) tools/gate.py
 #                    stage=GB: the most each stage may hold above where the gate started
 #                    (after the compile: above where the compile left the disk)
-GATE_BUDGETS_LOCAL ?= checks=4 images=9  compile=9  stores-1=13 stores-2=13 sim-1=4 sim-2=4 broker=13 tests=13 settings-page=7  sdk=7  dashboards=7  harness=7  first-run=7  image=7  lint=7
-GATE_BUDGETS_CI    ?= checks=7 images=12 compile=12.5 stores-1=15 stores-2=15 sim-1=7 sim-2=7 broker=15 tests=15 settings-page=15 sdk=13 dashboards=13 harness=13 first-run=13 image=14 lint=13
+GATE_BUDGETS_LOCAL ?= checks=4 images=9  compile=9  stores-1=13 stores-2=13 stores-3=13 sim-1=4 sim-2=4 broker=13 tests=13 settings-page=7  sdk=7  dashboards=7  harness=7  first-run=7  image=7  lint=7
+GATE_BUDGETS_CI    ?= checks=7 images=12 compile=12.5 stores-1=15 stores-2=15 stores-3=15 sim-1=7 sim-2=7 broker=15 tests=15 settings-page=15 sdk=13 dashboards=13 harness=13 first-run=13 image=14 lint=13
 # CI's compile budget is 12.5 (the product owner, 2026-11-10): contract 30
 # adds about 0.1 GB to a compile measured at 12.1 on ubuntu-24.04, past the
 # 12.0 it had.
@@ -152,7 +152,7 @@ endif
 # are pushed, each pulling what it runs (.github/workflows/ci.yaml); the
 # harness stage's suites are the e2e-harness jobs. ci-mirror-check holds
 # that to this list: every stage in exactly one CI job.
-ci-local: gate-start stage-checks stage-images stage-compile stage-stores-1 stage-stores-2 stage-sim-1 stage-sim-2 stage-broker stage-tests stage-settings-page stage-sdk stage-dashboards stage-harness stage-first-run stage-image stage-lint
+ci-local: gate-start stage-checks stage-images stage-compile stage-stores-1 stage-stores-2 stage-stores-3 stage-sim-1 stage-sim-2 stage-broker stage-tests stage-settings-page stage-sdk stage-dashboards stage-harness stage-first-run stage-image stage-lint
 	@$(GATE) finish
 	@echo
 	@echo "ci-local: GREEN"
@@ -166,7 +166,7 @@ ci-stage: gate-start $(addprefix stage-,$(STAGE))
 # and build none again, a submake included (IMAGES, above). Only within
 # ci-local: a stage run alone, or by CI, says where its images come from.
 ifneq ($(filter ci-local ci-local-deep,$(MAKECMDGOALS)),)
-stage-stores-1 stage-stores-2 stage-sim-1 stage-sim-2 stage-broker stage-tests stage-settings-page stage-sdk stage-dashboards stage-harness stage-first-run stage-image stage-lint: export IMAGES = built
+stage-stores-1 stage-stores-2 stage-stores-3 stage-sim-1 stage-sim-2 stage-broker stage-tests stage-settings-page stage-sdk stage-dashboards stage-harness stage-first-run stage-image stage-lint: export IMAGES = built
 endif
 
 stage-checks:     gate-begin-checks check-leftovers contract-diff check-structure ci-mirror-check ci-tier-check licence-check-test check-crate-boundaries check-one-clock check-test-targets session-script check-local-storage check-contract check-breaking advisories chart-check claims-check e2e-harness-check
@@ -193,17 +193,21 @@ stage-sim-2:      gate-begin-sim-2
 	@$(GATE) end sim-2
 # The stores' Postgres suites (test-store), beside the tests stage and before
 # it, so the test binaries' image they run is still there: the tests stage
-# drops that image as it ends. Two stages, STORE_LEG_1's and STORE_LEG_2's, as
-# the searches above. The budget of each is the tests stage's, which held
-# test-store before: the most a stage may hold does not grow.
+# drops that image as it ends. Three stages, each a third of every suite,
+# which CI runs side by side. The budget of each is the tests stage's: the
+# most a stage may hold does not grow.
 stage-stores-1:   gate-begin-stores-1 gate-mark-stores-1
-	@$(MAKE) --no-print-directory test-store STORE_LEG=1
+	@$(MAKE) --no-print-directory test-store STORE_LEG=1/3
 	@$(GATE) release stores-1
 	@$(GATE) end stores-1
 stage-stores-2:   gate-begin-stores-2 gate-mark-stores-2
-	@$(MAKE) --no-print-directory test-store STORE_LEG=2
+	@$(MAKE) --no-print-directory test-store STORE_LEG=2/3
 	@$(GATE) release stores-2
 	@$(GATE) end stores-2
+stage-stores-3:   gate-begin-stores-3 gate-mark-stores-3
+	@$(MAKE) --no-print-directory test-store STORE_LEG=3/3
+	@$(GATE) release stores-3
+	@$(GATE) end stores-3
 # The broker's suite, a stage of its own so CI runs it beside the tests stage
 # and not after it (tools/ci_tier.py STAGE_LEGS), and before it here, for the
 # tests image, as the stores' are. Its budget is the tests stage's too.
@@ -461,7 +465,7 @@ gate-mark-broker:
 	@$(GATE) mark broker postgres nats
 gate-mark-tests:
 	@$(GATE) mark tests postgres jetstream-a jetstream-b jetstream-c ldap ldap-tls
-gate-mark-stores-1 gate-mark-stores-2: gate-mark-%:
+gate-mark-stores-1 gate-mark-stores-2 gate-mark-stores-3: gate-mark-%:
 	@$(GATE) mark $* postgres
 gate-mark-store:
 	@$(GATE) mark store postgres
@@ -898,23 +902,18 @@ sim-tests-image:
 # another, on the one test database, under the default test groups, every
 # test; here every suite, from the tests image.
 #
-# `make test-store` runs every suite; STORE_LEG=1 or STORE_LEG=2, that leg's
-# alone, which CI runs side by side. Each suite is in exactly one leg
-# (ci-tier-check fails on one in neither or in both). One after another they
-# took up to 23.7 minutes of the CI job's 30 (run 51584223733), and more than
-# 30 once a hundred tests each had joined the book's and the lake's (run
-# 51691676917). A suite added joins the shorter leg.
-STORE_LEG_1 := meridian-instrument meridian-street meridian-bor meridian-config meridian-dashboard-bin meridian-member meridian-conductor-bin
-STORE_LEG_2 := meridian-lake
+# `make test-store` runs every suite whole; STORE_LEG=<m>/<n>, share m of n of
+# each, which CI's n legs run side by side: one suite can take longer than a
+# leg may. ci-tier-check holds the legs to being every share of one n, so a
+# test or a suite added is always in one. STORE_LEG_SUITES="<package>..." runs
+# those suites alone.
 STORE_LEG ?=
-STORE_LEG_SUITES = $(STORE_LEG_$(STORE_LEG))
-STORE_LOG = .test-store$(STORE_LEG:%=-%).log
+STORE_LEG_SUITES =
+STORE_LOG = .test-store$(if $(STORE_LEG),-$(subst /,-of-,$(STORE_LEG))).log
 test-store: network tests-image test-database
-	@[ -z "$(STORE_LEG)" ] || [ $(words $(STORE_LEG_SUITES)) -gt 0 ] \
-		|| { echo "test-store FAILED: STORE_LEG=$(STORE_LEG) is no leg; they are 1 and 2, and none runs every suite" >&2; exit 1; }
 	@mkdir -p .junit
 	@status=0; \
-	$(COMPOSE_TEST) run --rm -T tests store-suites $(STORE_LEG_SUITES) >$(STORE_LOG) 2>&1 || status=$$?; \
+	$(COMPOSE_TEST) run --rm -T tests store-suites $(STORE_LEG:%=--leg %) $(STORE_LEG_SUITES) >$(STORE_LOG) 2>&1 || status=$$?; \
 	grep -h '^store-suites: ' $(STORE_LOG) || true; \
 	if [ $$status != 0 ]; then \
 		echo "test-store FAILED. The last 40 lines, and the whole of it in $(STORE_LOG):" >&2; \
@@ -924,7 +923,7 @@ test-store: network tests-image test-database
 	$(COMPOSE_TEST) down >/dev/null 2>&1 \
 		|| { echo "test-store FAILED: its test database could not be taken down after the run" >&2; status=1; }; \
 	exit $$status
-	@[ -z "$(STORE_LEG)" ] || echo "test-store OK, leg $(STORE_LEG): $(STORE_LEG_SUITES) pass against Postgres, and the tests left no schema or database behind"
+	@[ -z "$(STORE_LEG)" ] || echo "test-store OK, leg $(STORE_LEG): that share of $(or $(STORE_LEG_SUITES),every suite) passes against Postgres, and the tests left no schema or database behind"
 	@[ -n "$(STORE_LEG)" ] || echo "test-store OK: the five stores and the dashboard's tables pass against Postgres, the migration grants the serving role what it made, a component started before its database or its migration waits for it, the upgrade preflight reads every store as ready and a newer one as blocked, a failed test's schemas and databases are dropped as it unwinds, and the tests left no schema or database behind"
 
 # A fresh test database, and what it held before the run in
@@ -1399,7 +1398,7 @@ e2e-cluster-oidc:
 # ha install where restricted is enforced; and in each a rollback to the
 # published chart, written to, and a second upgrade. The base is the latest
 # published chart, which runs each volume pod as this checkout's does: it
-# stands for the chart dev runs. The host paths run's base is pinned below.
+# stands for the chart dev runs. The host paths run starts from it too.
 #
 # The chart comes from where `publish` pushes it, the latest version unless
 # E2E_UPGRADE_VERSION names one, and its image from the registry it names: the
@@ -1434,17 +1433,15 @@ e2e-cluster-upgrade:
 # upgraded again with root kept. It runs in e2e-cluster's harness, the
 # platform beside it, and goes through first run by the wizard.
 #
-# Its base is the last published chart whose pods ran as root and wrote
-# those volumes as root, the crossing it tests, whatever E2E_UPGRADE_VERSION
-# the other upgrade runs are given.
-# INTERIM(v33): the host paths run's base pinned to 0.1.852, the last chart whose pods wrote its volumes as root, until storage that takes no group is ruled, by the proposal due before v33's plan, and built in v33 items 9 and 10 (K2b known gaps, row 5)
+# Its base is the published chart the other upgrade runs start from, its
+# conductor and database set to run as root: what wrote those volumes as
+# root, and what the upgrade then leaves out.
+# INTERIM(v33): the host paths run keeps the conductor and the database as root on storage that takes no group (conductor.runAsUser and database.runAsUser 0), until storage that takes no group is ruled, by the proposal due before v33's plan, and built in v33 items 9 and 10 (K2b known gaps, row 5)
 #
 #   make e2e-cluster-k3d E2E_CLUSTER_TARGET=e2e-cluster-host-paths
-E2E_HOST_PATHS_BASE = 0.1.852
 .PHONY: e2e-cluster-upgrade e2e-cluster-host-paths
 e2e-cluster-host-paths:
-	@$(MAKE) --no-print-directory e2e-cluster E2E_CLUSTER_METRICS_PORT= E2E_UPGRADE_FROM=$(E2E_PUBLISHED_CHART) \
-	 E2E_UPGRADE_VERSION=$(E2E_HOST_PATHS_BASE) E2E_HOST_PATHS=1
+	@$(MAKE) --no-print-directory e2e-cluster E2E_CLUSTER_METRICS_PORT= E2E_UPGRADE_FROM=$(E2E_PUBLISHED_CHART) E2E_HOST_PATHS=1
 
 # Any of the five cluster runs, on a k3d cluster made for it and removed after:
 # what CI runs, and what anybody with Docker and k3d can run to reproduce it.
@@ -4307,7 +4304,7 @@ chart-check:
 	[ "$$(echo "$$two" | awk '/^# Source: /{job = ($$0 ~ /templates\/migrate-job\.yaml$$/)} !job' \
 		| grep -A1 'name: MERIDIAN_WRITER_GROUPS$$' | grep -c 'value: "2"')" = 4 ] \
 		|| { echo "chart-check FAILED: each writer group's member of the lake and the book is not told the count, 2 (MERIDIAN_WRITER_GROUPS)" >&2; exit 1; }; \
-	migrate="$$($(HELM_TEMPLATE) check deploy/chart $$base --set lake.writerGroups=2 --set lake.databases=2 --set bor.writerGroups=2 --set bor.databases=2 --show-only templates/migrate-job.yaml 2>/dev/null)" \
+	migrate="$$($(HELM_TEMPLATE) check deploy/chart $$base --set lake.writerGroups=2 --set lake.databases=2 --set bor.partitions=2 --set bor.writerGroups=2 --set bor.databases=2 --show-only templates/migrate-job.yaml 2>/dev/null)" \
 		|| { echo "chart-check FAILED: the migrate Job did not render at two writer groups and two databases for the lake and the book" >&2; exit 1; }; \
 	for container in bor lake bor-database-1 lake-database-1; do \
 		echo "$$migrate" | awk -v c="$$container" '/^        - name: /{mine = ($$3 == c)} mine && /name: MERIDIAN_WRITER_GROUPS$$/{getline; if ($$0 ~ /value: "2"$$/) told = 1} END{exit !told}' \
@@ -4378,7 +4375,7 @@ chart-check:
 	one="$$($(HELM_TEMPLATE) check deploy/chart $$base 2>/dev/null)"; \
 	echo "$$one" | grep -Eq "database-[1-9][0-9]*$$|_DATABASES$$|DATABASE_URL_[0-9]" \
 		&& { echo "chart-check FAILED: one database, the default, renders a database past the first or its environment (step 3d: nothing changes)" >&2; exit 1; }; \
-	two="$$($(HELM_TEMPLATE) check deploy/chart $$base --set lake.writerGroups=2 --set lake.databases=2 --set bor.writerGroups=2 --set bor.databases=2 2>/dev/null)" \
+	two="$$($(HELM_TEMPLATE) check deploy/chart $$base --set lake.writerGroups=2 --set lake.databases=2 --set bor.partitions=2 --set bor.writerGroups=2 --set bor.databases=2 2>/dev/null)" \
 		|| { echo "chart-check FAILED: the chart did not render two databases for the lake and the book" >&2; exit 1; }; \
 	for store in lake bor; do \
 		name="check-meridian-runtime-$$store-database-1"; \
@@ -4412,7 +4409,7 @@ chart-check:
 		|| { echo "chart-check FAILED: a database somebody else runs is not read from the Secret lake.database.groupSecrets names, or one is brought" >&2; exit 1; }; \
 	$(HELM_TEMPLATE) check deploy/chart $$base --set lake.databases=2 >/dev/null 2>&1 \
 		&& { echo "chart-check FAILED: lake.databases=2 rendered with one writer group; at most one database for each" >&2; exit 1; }; \
-	$(HELM_TEMPLATE) check deploy/chart $$base --set database.brought.enabled=false --set database.existingSecret=d --set bor.writerGroups=2 --set bor.databases=2 >/dev/null 2>&1 \
+	$(HELM_TEMPLATE) check deploy/chart $$base --set database.brought.enabled=false --set database.existingSecret=d --set bor.partitions=2 --set bor.writerGroups=2 --set bor.databases=2 >/dev/null 2>&1 \
 		&& { echo "chart-check FAILED: bor.databases=2 rendered on a database somebody else runs with no group Secret named" >&2; exit 1; }; \
 	$(HELM_TEMPLATE) check deploy/chart $$base --set bor.databases=0 >/dev/null 2>&1 \
 		&& { echo "chart-check FAILED: bor.databases=0 rendered; one database at least" >&2; exit 1; }; true

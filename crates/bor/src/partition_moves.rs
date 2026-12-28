@@ -27,13 +27,14 @@
 //! The record -- `PartitionMoved` or `PartitionMoveAborted` -- is the
 //! book's own act on `~control`, keyed by the move.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use meridian_changes::assignment::{self, Assigned, Change, Item, NotSet, Seated};
 use meridian_changes::back_open;
 use meridian_changes::groups::Groups;
+use meridian_changes::under_way::{Marked, UnderWay};
 use meridian_domain::v1::{
     IntegrityFinding, MoveAbortCause, MoveBookPartitionReply, MoveBookPartitionRequest,
     PartitionMoveAborted, PartitionMoved,
@@ -56,6 +57,7 @@ pub const MOVED: &str = "meridian.v1.PartitionMoved";
 pub const ABORTED: &str = "meridian.v1.PartitionMoveAborted";
 
 mod as_read;
+mod changed;
 mod opens;
 mod owed;
 mod serving;
@@ -82,7 +84,7 @@ pub struct Mover {
     /// How many partitions were last said to stand open past the count.
     standing: Mutex<usize>,
     /// The partitions a move is under way of.
-    under_way: Mutex<BTreeSet<String>>,
+    under_way: UnderWay,
     /// One move at a time (section 6.8).
     one: Mutex<()>,
     /// The deployment's clock, its records' times.
@@ -102,6 +104,8 @@ pub struct Mover {
     /// and abort are the record's compare-and-sets, won only by the holder
     /// of the store's group-0 seat at its token.
     record: Option<(Arc<OpenRecord>, Arc<Seated>)>,
+    /// The record's changes not answered yet.
+    asks: meridian_changes::as_read::Asks,
     /// Its writer has no record named to it: no move is run.
     refuses: bool,
 }
@@ -131,7 +135,7 @@ impl Mover {
             stores,
             groups,
             settings,
-            under_way: Mutex::default(),
+            under_way: UnderWay::default(),
             standing: Mutex::default(),
             one: Mutex::new(()),
             clock,
@@ -139,6 +143,7 @@ impl Mover {
             rollout: None,
             switched: Mutex::default(),
             record: None,
+            asks: Default::default(),
             refuses: false,
         }
     }
@@ -186,7 +191,7 @@ impl Mover {
         to_database: u32,
         asked: &Asked,
     ) -> Result<Option<Intended>> {
-        let Some((open, seated)) = &self.record else {
+        let Some((_, seated)) = &self.record else {
             if self.refuses {
                 return Err(StoreError::Precondition {
                     field: "partition",
@@ -228,7 +233,7 @@ impl Mover {
             to,
             why,
         };
-        assignment::set(&**open, &item, &intent, &mover).map_err(not_set)?;
+        self.set(&item, &intent, &mover).map_err(not_set)?;
         Ok(Some(Intended {
             item,
             moving: Assigned {
@@ -297,50 +302,14 @@ impl Mover {
         intended: &Intended,
         closed_sequence: u64,
     ) -> std::result::Result<meridian_changes::token::Token, String> {
-        let (open, seated) = self.record.as_ref().expect("intended through the record");
+        let (_, seated) = self.record.as_ref().expect("intended through the record");
         let switch = Change::Switch {
             read: intended.moving.clone(),
             kind: assignment::Moved::Partition,
             closed_sequence,
         };
-        assignment::set(&**open, &intended.item, &switch, &Self::seated(seated)?)
+        self.set(&intended.item, &switch, &Self::seated(seated)?)
             .map_err(|failed| failed.to_string())
-    }
-
-    /// The record's abort of an intended move that did not let go (M2 4.2,
-    /// Abort): open under its group again, its token as the record holds it. Not made,
-    /// the row stays `moving`, for the mover or the next holder of its seat
-    /// to undo from the record (Crashes); said.
-    fn abort_record(&self, intended: &Intended) {
-        let (open, seated) = self.record.as_ref().expect("intended through the record");
-        let abort = Change::Abort {
-            read: intended.moving.clone(),
-        };
-        let aborted = Self::seated(seated).and_then(|mover| {
-            let set = |change: &Change| assignment::set(&**open, &intended.item, change, &mover);
-            let refused = match set(&abort) {
-                Ok(_) => return Ok(()),
-                Err(refused) => refused.to_string(),
-            };
-            // Its source's seat taken since: the same move under a new
-            // token, undone as it is now.
-            let now = self.assigned_now(&intended.item.item);
-            match now.map_err(|failed| failed.to_string())? {
-                Some(read) if intended.moving.only_taken_since(&read) => {
-                    set(&Change::Abort { read }).map_err(|failed| failed.to_string())?;
-                    Ok(())
-                }
-                _ => Err(refused),
-            }
-        });
-        if let Err(failed) = aborted {
-            tracing::warn!(
-                partition = intended.item.item,
-                %failed,
-                "a move that did not switch is not aborted in the record yet: it stays moving, \
-                 undone from the record"
-            );
-        }
     }
 
     /// Each move of the book the record holds `moving` -- intended by a
@@ -378,9 +347,8 @@ impl Mover {
             return Vec::new();
         };
         let _alone = self.one.lock().expect("moves poisoned");
-        let listed = open()
-            .map_err(|failed| meridian_changes::seat::silent(&failed))
-            .and_then(|mut client| assignment::list(&mut client, "bor", None));
+        // Under the lock every move takes: given up on in time.
+        let listed = (self.asks).list_in_time(open, |client| assignment::list(client, "bor", None));
         let listed = match listed {
             Ok(listed) => listed,
             Err(failed) => {
@@ -514,7 +482,7 @@ impl Mover {
         (target, to_database): (u32, u32),
         undo: bool,
     ) -> Result<Option<Ended>> {
-        let (open, seated) = self.record.as_ref().expect("moves through the record");
+        let (_, seated) = self.record.as_ref().expect("moves through the record");
         let mover = Self::seated(seated).map_err(StoreError::Unavailable)?;
         let item = Item {
             store: "bor".into(),
@@ -541,7 +509,7 @@ impl Mover {
         };
         if !tip.let_go {
             let abort = Change::Abort { read: read.clone() };
-            assignment::set(&**open, &item, &abort, &mover).map_err(not_set)?;
+            self.set(&item, &abort, &mover).map_err(not_set)?;
             if across {
                 self.let_go_aborted(
                     source,
@@ -620,7 +588,7 @@ impl Mover {
                 source.mark_source(partition, &reading, closing, whole::Before::Undo)?;
             }
             let abort = Change::Abort { read: read.clone() };
-            assignment::set(&**open, &item, &abort, &mover).map_err(not_set)?;
+            self.set(&item, &abort, &mover).map_err(not_set)?;
             if across && !unreconciled {
                 self.let_go_aborted(
                     source,
@@ -677,7 +645,7 @@ impl Mover {
             kind: assignment::Moved::Partition,
             closed_sequence: closing,
         };
-        let token = assignment::set(&**open, &item, &switch, &mover).map_err(not_set)?;
+        let token = self.set(&item, &switch, &mover).map_err(not_set)?;
         self.groups.assign(partition, Some(target));
         // Another group's: its writer opens it from the record (4.2 step 5;
         // DL 2026-12-20, ruling A). The mover never opens at another group's
@@ -780,13 +748,14 @@ impl Mover {
         if let Some(words) = row.short_of_close(partition, &source.named_here(), holds) {
             return Err(source.hold_as_found(partition, read.as_ref(), tip.as_ref(), words));
         }
+        let from = read.as_ref().map_or(Ok(None), |read| read.moved_from());
         meridian_changes::moves::points::reached("book.reopen.asked", partition)
             .map_err(StoreError::Unavailable)?;
         let settled = || {
             let tip = tip.as_ref().ok_or_else(|| {
                 StoreError::Unavailable(format!("{partition} has no head to reopen"))
             })?;
-            self.open_nowhere_else(partition, row, here, tip)
+            self.open_nowhere_else(partition, row, here, tip, &from)
         };
         let reopened = source.reopen_settled(
             partition,
@@ -1036,12 +1005,7 @@ impl Mover {
                 format!("writer group {from} owns {partition} already"),
             ));
         }
-        if self
-            .under_way
-            .lock()
-            .expect("moves poisoned")
-            .contains(partition)
-        {
+        if self.under_way.contains(partition) {
             return Err(StoreError::Precondition {
                 field: "partition",
                 words: format!("a move of {partition} is under way: ask again once it ends"),
@@ -1058,17 +1022,32 @@ impl Mover {
     /// `partition` marked as under way: refused another move until
     /// [`Mover::run`] ends.
     pub fn begin(&self, partition: &str) -> bool {
-        self.under_way
-            .lock()
-            .expect("moves poisoned")
-            .insert(partition.to_string())
+        self.under_way.mark_kept(partition)
+    }
+
+    /// `partition` marked as [`Self::begin`] marks it, held by what is
+    /// answered: free once that is dropped, before its move or by
+    /// [`Self::run_marked`]. None where a move is under way in it.
+    pub fn mark(&self, partition: &str) -> Option<Marked> {
+        self.under_way.mark(partition)
     }
 
     /// The move, start to end, after [`Mover::check`] and [`Mover::begin`]:
     /// how it ended, its record made, not yet journalled. However it ends,
     /// `partition` is under way no more.
     pub fn run(&self, partition: &str, target: u32, asked: &Asked) -> Result<Ended> {
-        let _freed = self.freed_after(partition);
+        let marked = self.under_way.taken_over(partition);
+        self.run_marked(partition, target, asked, marked)
+    }
+
+    /// [`Self::run`], after [`Self::mark`], whose mark it takes over.
+    pub fn run_marked(
+        &self,
+        partition: &str,
+        target: u32,
+        asked: &Asked,
+        _marked: Marked,
+    ) -> Result<Ended> {
         // To another database than the one it is written in, the record's
         // where its row names one: once every member reads both.
         if self.rollout.is_some() && self.stores.len() > 1 {

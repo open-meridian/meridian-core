@@ -257,7 +257,7 @@ fn each_read_replys_watermark_is_read_from_its_own_field() {
     for (name, bytes) in replies {
         assert_eq!(
             answered_at(&format!("meridian.v1.{name}"), &bytes),
-            vec![("p".to_string(), 7)],
+            vec![("p".to_string(), 7.into())],
             "{name}"
         );
     }
@@ -270,7 +270,7 @@ fn each_read_replys_watermark_is_read_from_its_own_field() {
     };
     assert_eq!(
         answered_at("meridian.v1.ListQuotesReply", &page.encode_to_vec()),
-        vec![("fx".to_string(), 11)]
+        vec![("fx".to_string(), 11.into())]
     );
     assert!(answered_at("meridian.v1.ListQuotesReply", &[]).is_empty());
     assert!(answered_at("meridian.v1.Unknown", &page.encode_to_vec()).is_empty());
@@ -288,7 +288,7 @@ fn a_book_writes_journal_is_what_its_acknowledgement_counts() {
     };
     assert_eq!(
         acknowledged("meridian.v1.OrderReply", &reply.encode_to_vec()),
-        vec![("P0".to_string(), 41)]
+        vec![("P0".to_string(), 41.into())]
     );
     assert!(acknowledged("meridian.v1.Unknown", &[]).is_empty());
 }
@@ -307,4 +307,55 @@ fn the_session_holds_at_most_its_bound() {
     assert!(held.bytes <= MOST_BYTES);
     let count = held.stores["lake"].len();
     assert!(count > 1000 && count < 10_000, "{count}");
+}
+
+/// A read's watermark names every partition of its store, one nothing was
+/// written to at 0: there is nothing to hold of it, and it takes no room,
+/// however many reads say so. Counted on each, the session was full after a
+/// few thousand reads and held no partition it had not seen by then, so a
+/// read after a write there named nothing and was answered from behind it.
+#[test]
+fn a_partition_at_nothing_takes_no_room_in_the_session() {
+    let seen = Seen::default();
+    for _ in 0..MOST_BYTES / PER_PARTITION {
+        seen.delivered("platform.book.event.x", "control", 0);
+    }
+    assert_eq!(seen.at.lock().unwrap().bytes, 0);
+    seen.delivered("platform.book.event.x", "P0", 5);
+    assert_eq!(seen.read_after("book"), Some(mark("P0", 5)));
+}
+
+/// What an answer says of its owner's token is kept and named on the next
+/// read, so a session from before a restore asks the restored record for
+/// what it answered since. A delivery says no token, and none is guessed.
+#[test]
+fn a_session_names_the_token_it_was_answered_under() {
+    let under = |generation, epoch, sequence| Watermark {
+        partitions: vec![PartitionSequence {
+            partition: "P0".into(),
+            sequence,
+            generation,
+            epoch,
+        }],
+    };
+    let seen = Seen::default();
+    let answered = |mark: Watermark| {
+        let reply = domain::ListPositionsReply {
+            watermark: Some(mark),
+            ..Default::default()
+        };
+        seen.answered(
+            "platform.book.query.list-positions",
+            "meridian.v1.ListPositionsReply",
+            &reply.encode_to_vec(),
+        );
+        seen.read_after("book")
+    };
+    assert_eq!(answered(under(1, 5, 100)), Some(under(1, 5, 100)));
+    assert_eq!(answered(under(2, 1, 60)), Some(under(2, 1, 60)));
+    // Late, from before the restore.
+    assert_eq!(answered(under(1, 5, 100)), Some(under(2, 1, 60)));
+    seen.delivered("platform.book.event.x", "P0", 61);
+    assert_eq!(seen.read_after("book"), Some(mark("P0", 61)));
+    assert_eq!(answered(under(2, 1, 61)), Some(under(2, 1, 61)));
 }

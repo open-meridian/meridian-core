@@ -35,17 +35,11 @@ impl Mover {
     /// The database `partition` is open in, by its row in the record, asked
     /// by the mover holding its seat.
     fn written_in(&self, partition: &str) -> Result<Written> {
-        let Some((open, seated)) = &self.record else {
+        let Some((_, seated)) = &self.record else {
             return Ok(Written::Unwired);
         };
         Self::seated(seated).map_err(StoreError::Unavailable)?;
-        let mut client = open()
-            .map_err(|failed| StoreError::Unavailable(meridian_changes::seat::silent(&failed)))?;
-        let item = Item {
-            store: "lake".into(),
-            item: partition.to_string(),
-        };
-        let row = assignment::now(&mut client, &item).map_err(StoreError::Unavailable)?;
+        let row = self.assigned_now(partition)?;
         let named = row
             .filter(|row| row.moving_to.is_none())
             .and_then(|row| Some((row.database? as usize, row.token)));
@@ -57,15 +51,16 @@ impl Mover {
 
     /// Whether `partition` is open and served in database `d`: once its
     /// move's target has opened, never while the open is owed, which is
-    /// made from the source.
+    /// made from the source. Whether it is held is asked last: the read of
+    /// its row may look at a new timeline first and hold it there.
     fn is_open(&self, d: usize, partition: &str) -> Result<bool> {
         let Some(store) = self.stores.get(d) else {
             return Ok(false);
         };
-        Ok(store.item_served(partition).is_ok()
-            && store
-                .range_tip(partition)?
-                .is_some_and(|tip| !tip.let_go && !tip.closed))
+        let open = store
+            .range_tip(partition)?
+            .is_some_and(|tip| !tip.let_go && !tip.closed);
+        Ok(open && store.item_served(partition).is_ok())
     }
 
     /// `partition`'s latest versions let go in database `d`, its caller

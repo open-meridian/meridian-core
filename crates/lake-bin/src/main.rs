@@ -15,6 +15,8 @@
 //! takes its dataset's head in Postgres, so a rolling update running two of
 //! these still numbers each partition one batch at a time.
 
+mod starting;
+
 use std::sync::Arc;
 
 use meridian_lake::store::StoreError;
@@ -48,6 +50,10 @@ impl meridian_member::member::Apply for LakeFollows {
     fn reset(&self, partition: &str) {
         self.0.forget_dataset(partition);
     }
+
+    fn let_go(&self, partition: &str, changes: &[meridian_changes::Change]) {
+        self.0.let_go(partition, changes);
+    }
 }
 
 fn run() -> Result<(), String> {
@@ -72,6 +78,18 @@ fn run() -> Result<(), String> {
             if let Some(serving) = var("MERIDIAN_SERVING_DATABASE_URL") {
                 meridian_member::provision::provision_brought(&serving, &url)?;
             }
+            // From before the ownership record: refused before any of its
+            // schema is applied. After it is provisioned, which makes the
+            // database this reads and its login where they are not there.
+            meridian_member::before_the_record::refused(
+                "the lake's database",
+                &url,
+                meridian_member::before_the_record::Before::Version {
+                    history: "lake_schema_migration",
+                    last: meridian_lake::migrations::LAST_BEFORE_THE_RECORD,
+                    latest: meridian_lake::migrations::latest(),
+                },
+            )?;
             meridian_member::migrate_once_it_answers(
                 "the lake's database",
                 &url,
@@ -99,8 +117,9 @@ fn run() -> Result<(), String> {
             // database's heads and journals (M2 2.5): the conductor's
             // migrate, which made the record's functions, ran before.
             // Then its heads still at generation 0 stamped with the
-            // record's (M2 2.5, 3.1): no head sits at 0 with a live epoch.
-            let generation = meridian_member::record::seed_groups(
+            // record's (M2 2.5, 3.1), before the store's seed passes: no
+            // head sits at 0 with a live epoch once a take is let through.
+            meridian_member::record::seed_groups(
                 "lake",
                 &url,
                 // Read before the seed: every session made of it is the
@@ -132,23 +151,12 @@ fn run() -> Result<(), String> {
                         ..Default::default()
                     })
                 },
+                |generation| {
+                    PostgresStore::connect(&url, 1)
+                        .and_then(|store| store.stamp_generation(generation))
+                        .map_err(|failed| failed.to_string())
+                },
             )?;
-            if let Some(generation) = generation {
-                // Waited for and made again as the seed is: the stamp
-                // writes only heads still at generation 0.
-                meridian_member::seed_once_it_answers(
-                    "the lake's database",
-                    &[("the lake's database", url.as_str())],
-                    || {
-                        PostgresStore::connect(&url, 1)
-                            .and_then(|store| store.stamp_generation(generation))
-                            .map_err(|failed| failed.to_string())
-                    },
-                )
-                .map_err(|failed| {
-                    format!("the heads could not be stamped with generation {generation}: {failed}")
-                })?;
-            }
             return Ok(());
         }
         // One scrub at once, from inside the pod (step 3b): what it found,
@@ -195,6 +203,15 @@ fn run() -> Result<(), String> {
     // writes to database `group mod count`, and reads fan out over them all.
     let databases = meridian_changes::databases::Databases::from_env("lake", &url)?;
     let own = databases.of_group(groups.mine());
+    // Its own database's pool, with the write-ahead writer's; every other's
+    // for its reads.
+    let pool_of = |d: u32| if d == own { pool } else { 8 };
+    let placed = |d: u32, store: PostgresStore| {
+        store
+            .with_groups(groups)
+            .with_databases(databases.count())
+            .in_database(d)
+    };
     let connect = |d: u32, url: &str| {
         let what = if d == 0 {
             "the lake's database".to_string()
@@ -205,15 +222,8 @@ fn run() -> Result<(), String> {
             &what,
             url,
             |url| {
-                // Its own database's pool, with the write-ahead writer's;
-                // every other's for its reads.
-                PostgresStore::connect(url, if d == own { pool } else { 8 })
-                    .map(|store| {
-                        store
-                            .with_groups(groups)
-                            .with_databases(databases.count())
-                            .in_database(d)
-                    })
+                PostgresStore::connect(url, pool_of(d))
+                    .map(|store| placed(d, store))
                     .map_err(|failed| failed.to_string())
             },
             |store| {
@@ -227,7 +237,16 @@ fn run() -> Result<(), String> {
     // Every database's store, database 0 first: what the lake writes and
     // reads through, and what a move warms and switches (step 3d).
     let mut every_database: Vec<Arc<PostgresStore>> = Vec::new();
-    if databases.several() {
+    // INTERIM(v33): a writer's or a standby's start waits, not ready, until every lake database has connected and verified, so while one of several does not answer no member started again comes up, though its own group's database answers: the ranges of a group with no other member running wait for the silent database, their writes refused or unanswered and sent again by their writers; one already running goes on, and nothing is lost; a member already running takes the seat meanwhile and serves what the others hold (seats.rs::a_lake_database_silent_at_the_raise_refuses_its_datasets_by_name_and_serves_the_rest), and a group left with no running member is not served until the silent one answers; ended by v33's first store item, a writer's start on the readers' second constructor (DL 2026-12-25)
+    let not_begun = meridian_member::starting::not_begun("lake", &databases);
+    if not_begun.is_some() {
+        for (d, url) in (0..).zip(databases.urls()) {
+            let store = PostgresStore::connect_without_waiting(url, pool_of(d))
+                .map_err(|failed| failed.to_string())?;
+            every_database.push(Arc::new(placed(d, store)));
+        }
+        starting::one_answers(&every_database)?;
+    } else if databases.several() {
         for (d, url) in databases.urls().iter().enumerate() {
             every_database.push(Arc::new(connect(d as u32, url)?));
         }
@@ -318,7 +337,7 @@ fn run() -> Result<(), String> {
     // block_in_place after PR CI 43014977978's "Cannot start a runtime from
     // within a runtime").
     let replica = if member.is_reader() {
-        lake_replica(&databases, groups)?
+        lake_replica(&databases, groups, not_begun.is_none())?
     } else {
         None
     };
@@ -417,12 +436,21 @@ fn run() -> Result<(), String> {
             // raised). Read from the ownership record, by its replicas too,
             // which take no seat; a record that does not answer, or names no
             // raise yet, is waited for.
+            // INTERIM(v33): a reader whose login lacks a right on the ownership record says that the control database does not answer, the record's own words after it, and asks again each second, not ready, until it is granted (by reading; no test); ended by a reader's sessions on the record being refused by type, as a seat's are
             let through = meridian_member::record::reading_from_env()?;
             let (replica, replicas) = replica.clone().unzip();
             let mut reads = every_database.clone();
             reads.extend(replicas.into_iter().flatten());
             let unseated: Arc<meridian_changes::assignment::Seated> = Arc::new(|| None);
             PostgresStore::all_through_record(&reads, through.clone().map(|open| (open, unseated)));
+            // Refused by every store it reads, its replicas' too, before its
+            // first read: what it has not begun.
+            for (store, left) in reads
+                .iter()
+                .flat_map(|s| not_begun.iter().map(move |l| (s, l)))
+            {
+                store.refuse_not_begun(left);
+            }
             let where_read = || {
                 tokio::task::block_in_place(|| -> Result<(), String> {
                     if groups.several() {
@@ -456,16 +484,53 @@ fn run() -> Result<(), String> {
                 });
             }
             // What is in a database it does not run is refused by name, as a
-            // writer's is.
-            meridian_member::look_every_few_seconds(move || {
-                reads.iter().try_for_each(|store| store.look_out_of_reach())
-            });
+            // writer's is. The look reads the data configuration too, where the
+            // lake below could not as it was made. That failing is not the
+            // look failing: the next would wait longer.
+            let serving: Arc<std::sync::OnceLock<Arc<meridian_lake::service::Lake>>> =
+                Arc::default();
+            let configured = Arc::clone(&serving);
+            let look = move || {
+                let looked = reads.iter().try_for_each(|store| store.look_out_of_reach());
+                if let Some(Err(failed)) =
+                    configured.get().map(|lake| lake.read_configuration_again())
+                {
+                    tracing::debug!(%failed, "the data configuration was not read yet: tried again");
+                }
+                looked
+            };
             // Where it starts following from: the primary's heads before its
             // hot layer holds anything.
-            // INTERIM(v32): a reader that starts while one of several lake databases does not answer ends, and is started again, until it does, so it serves no read of the datasets in those that answer either; one already started goes on; ended by rows PR 1c, a start from the databases that answer, whose follower takes up the silent one's partitions, refused retryably by name until then, once it answers
-            let start = tokio::task::block_in_place(|| record.heads())
-                .map_err(|failed| format!("the lake's heads could not be read: {failed}"))?;
-            let followed = meridian_member::member::Followed::from_heads(start);
+            // Told to stop, heard from its first heads' wait on: before it,
+            // nothing of this arm listens, and a signal ends the process.
+            let mut heard = None;
+            let followed = match &not_begun {
+                None => {
+                    meridian_member::look_every_few_seconds(look);
+                    let told = heard.insert(meridian_member::stopping());
+                    let start = tokio::task::block_in_place(|| {
+                        meridian_member::starting::first_heads("the lake's heads", told, || {
+                            record.heads().map_err(|failed| match failed {
+                                StoreError::Unavailable(_) => Wait::NotYet(failed.to_string()),
+                                failed => Wait::Refused(failed.to_string()),
+                            })
+                        })
+                    })?;
+                    let Some(start) = start else {
+                        tracing::info!("stopping");
+                        return Ok(());
+                    };
+                    meridian_member::member::Followed::from_heads(start)
+                }
+                // Of the databases that answer; the rest is begun by the
+                // look, once each does.
+                Some(left) => {
+                    let followed = starting::followed(&every_database, left).await;
+                    meridian_member::look_every_few_seconds(look);
+                    meridian_member::starting::begins_every_few_seconds(&followed);
+                    followed
+                }
+            };
             // Its replies' watermarks: what it has applied, for an answer
             // from its hot layer (spec section 5).
             let applied = Arc::clone(&followed);
@@ -475,7 +540,11 @@ fn run() -> Result<(), String> {
                 replica,
                 Arc::new(move || applied.heads().into_iter().collect()),
             );
+            if let Some(left) = &not_begun {
+                reading.refuse_not_begun(left);
+            }
             let lake = meridian_lake::service::serve(bus.clone(), reading, clock());
+            let _ = serving.set(Arc::clone(&lake));
             lake.build_at_most(answers_at_once);
             // It reads every writer group's database, so it answers what is
             // addressed to the readers of each (M5 4.2).
@@ -507,7 +576,10 @@ fn run() -> Result<(), String> {
                 answers_at_once,
                 "the lake is serving reads, as a reader"
             );
-            shutdown().await;
+            match heard {
+                Some(mut told) => drop(told.wait_for(|told| *told).await),
+                None => shutdown().await,
+            }
             tracing::info!("stopping");
             return Ok(());
         }
@@ -1106,10 +1178,12 @@ type Replicas = (Arc<dyn meridian_lake::Store>, Vec<Arc<PostgresStore>>);
 /// its own replica where the chart names one -- database 0's from
 /// `MERIDIAN_LAKE_READ_DATABASE_URL`, each past it from
 /// `MERIDIAN_LAKE_READ_DATABASE_URL_<d>` -- and from the database itself
-/// where it names none.
+/// where it names none. Each is waited for where `waits`; else one that does
+/// not answer is left to the reads, which the primary answers meanwhile.
 fn lake_replica(
     databases: &meridian_changes::databases::Databases,
     groups: meridian_changes::groups::Groups,
+    waits: bool,
 ) -> Result<Option<Replicas>, String> {
     let verify = |store: &PostgresStore| {
         store
@@ -1117,16 +1191,22 @@ fn lake_replica(
             .map_err(|failed| Wait::NotYet(failed.to_string()))
     };
     let connect = |url: &str| {
-        PostgresStore::connect(url, 4)
+        let connect = match waits {
+            true => PostgresStore::connect,
+            false => PostgresStore::connect_without_waiting,
+        };
+        connect(url, 4)
             .map(|store| store.with_groups(groups).with_databases(databases.count()))
             .map_err(|failed| failed.to_string())
     };
-    let first = meridian_member::read_replica(
-        "the lake's read replica",
-        &meridian_changes::databases::read_url_var("lake", 0),
-        connect,
-        verify,
-    )?;
+    let made = |what: &str, url: &str| match waits {
+        true => wait_for_store(what, url, connect, verify),
+        false => connect(url),
+    };
+    let named = meridian_changes::databases::read_url_var("lake", 0);
+    let first = meridian_member::read_database_url(&named)
+        .map(|url| made("the lake's read replica", &url))
+        .transpose()?;
     if !databases.several() {
         return Ok(first.map(|store| {
             let store = Arc::new(store);
@@ -1145,11 +1225,9 @@ fn lake_replica(
             .unwrap_or_else(|| url.clone());
         // Each answering the ranges its database's groups write (step 3d).
         stores.push(Arc::new(
-            wait_for_store(
+            made(
                 &format!("the lake's read replica of database {d}"),
                 &replica,
-                connect,
-                verify,
             )?
             .in_database(d as u32),
         ));

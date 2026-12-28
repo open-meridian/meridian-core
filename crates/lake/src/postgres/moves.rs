@@ -15,10 +15,12 @@ mod reopen;
 mod strays;
 mod switching;
 mod take_back;
+mod taken_from;
 
 pub use switching::Switching;
 pub(super) use take_back::least_point;
 use take_back::{stream_position, take_back, TakeBack};
+pub(crate) use taken_from::{say_taken_from, taken_from_of};
 
 /// Where a range stands in one database, as a move reads it: its head, the
 /// last row of its own this database holds (its sequence, digest and
@@ -266,14 +268,13 @@ impl PostgresStore {
     /// to it is written under an epoch a takeover recorded. Group 0's is
     /// the control partition's, always there.
     pub fn group_ready(&self, group: u32) -> Result<bool> {
-        Ok(own_epoch(&mut *self.conn()?, group)?.is_some())
+        self.listed(|conn| Ok(own_epoch(&mut **conn, group)?.is_some()))
     }
 
     /// `partition` (a dataset's full range or one split from it) as this
     /// database holds it; none where it has no row.
     pub fn range_tip(&self, partition: &str) -> Result<Option<RangeTip>> {
-        let mut conn = self.conn()?;
-        range_tip_of(&mut *conn, partition)
+        self.listed(|conn| range_tip_of(&mut **conn, partition))
     }
 
     /// The last row of `partition`'s own this database holds: its sequence
@@ -953,32 +954,6 @@ fn digest_at_once(
     Ok((row.get(0), row.get(1)))
 }
 
-/// Each of `ranges` that last moved to its group from another, with the
-/// stream sequence its source had committed through then
-/// (`lake_partition.taken_from`), where that is a place in the write-ahead
-/// stream `stream`, the one the lake's writer takes from
-/// (`lake_partition.taken_in`; item 202): a place in another stream, or
-/// with none (`tolerant`), leaves nothing uncounted.
-pub(crate) fn taken_from_of(
-    client: &mut impl GenericClient,
-    ranges: &[String],
-    stream: Option<i64>,
-) -> Result<BTreeMap<String, u64>> {
-    let Some(stream) = stream else {
-        return Ok(BTreeMap::new());
-    };
-    Ok(client
-        .query(
-            "SELECT dataset, taken_from FROM lake_partition
-              WHERE dataset = ANY($1) AND taken_from IS NOT NULL AND taken_in = $2",
-            &[&ranges, &stream],
-        )
-        .map_err(unavailable)?
-        .iter()
-        .map(|row| (row.get(0), row.get::<_, i64>(1) as u64))
-        .collect())
-}
-
 impl PostgresStore {
     /// This member seen in the lake's members (step 3d; ruled 2026-11-15):
     /// its row in this database, the lake's database 0, made or brought up
@@ -1055,7 +1030,7 @@ impl PostgresStore {
     /// whose last move was by a changed count is not named.
     /// `partition` and every range it was split from, itself first.
     pub fn lineage_of(&self, partition: &str) -> Result<Vec<String>> {
-        lineage(&mut *self.conn()?, partition)
+        self.listed(|conn| lineage(&mut **conn, partition))
     }
 
     /// [`taken_from_of`], in this database, in the stream its writer takes

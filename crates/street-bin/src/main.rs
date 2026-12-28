@@ -69,6 +69,17 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
     if std::env::args().nth(1).as_deref() == Some("migrate") {
+        // From before the ownership record: refused before anything is
+        // applied to it.
+        meridian_member::before_the_record::refused(
+            "the street store's database",
+            &url,
+            meridian_member::before_the_record::Before::Version {
+                history: "schema_migration",
+                last: meridian_street::migrations::LAST_BEFORE_THE_RECORD,
+                latest: meridian_street::migrations::latest(),
+            },
+        )?;
         meridian_member::migrate_once_it_answers(
             "the street store's database",
             &url,

@@ -21,6 +21,13 @@ use std::time::{Duration, Instant};
 
 use meridian_changes::scratch::Scratch;
 
+mod before_the_record;
+mod broker;
+mod readers;
+mod rolled_back;
+mod silent;
+mod stamped;
+
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn base_url() -> String {
@@ -960,6 +967,12 @@ impl Unstamped {
     /// Database `d`'s migrate container, with the record named: its seats
     /// seeded and its rows stamped with the record's generation.
     fn stamp(&self, d: usize) {
+        self.stamp_with(d, &[]);
+    }
+
+    /// [`Self::stamp`], with `more` in its environment.
+    fn stamp_with(&self, d: usize, more: &[(&str, &str)]) {
+        let more = more.iter().map(|(name, value)| (*name, value.to_string()));
         let mut migration = Running::start_with(
             &self.binary,
             &["migrate"],
@@ -970,7 +983,10 @@ impl Unstamped {
                 ),
                 (meridian_changes::groups::COUNT_VAR, "2".into()),
                 (meridian_member::record::URL_VAR, self.record_url.clone()),
-            ],
+            ]
+            .into_iter()
+            .chain(more)
+            .collect::<Vec<_>>(),
         );
         let exited = migration.exited(Duration::from_secs(120));
         assert!(

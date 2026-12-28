@@ -219,15 +219,15 @@ impl PostgresStore {
             return Ok(Vec::new());
         };
         let of_a_group = format!("{stream}.group-");
-        let kept = self
-            .conn()?
-            .query(
+        let kept = self.listed(|conn| {
+            conn.query(
                 "SELECT stream, split_part(stream, $1, 2) FROM lake_write_ahead
                   WHERE strpos(stream, $1) > 0
                     AND (starts_with(stream, $2) OR starts_with(stream, $3))",
                 &[&TAKES_BACK, &point_key(&stream, ""), &of_a_group],
             )
-            .map_err(unavailable)?;
+            .map_err(unavailable)
+        })?;
         Ok(kept.iter().map(|row| (row.get(0), row.get(1))).collect())
     }
 

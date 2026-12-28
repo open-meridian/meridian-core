@@ -1908,8 +1908,6 @@ dependencies = [
  "meridian-pb",
  "postgres",
  "prost 0.13.5",
- "r2d2",
- "r2d2_postgres",
  "rand 0.8.8",
  "serde",
  "serde_json",
@@ -2367,8 +2365,6 @@ dependencies = [
  "meridian-pb",
  "postgres",
  "prost 0.13.5",
- "r2d2",
- "r2d2_postgres",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
@@ -2419,6 +2415,7 @@ dependencies = [
  "bcrypt",
  "libc",
  "meridian-analytics",
+ "meridian-bor-migrations",
  "meridian-budget",
  "meridian-bus",
  "meridian-changes",
@@ -2447,7 +2444,7 @@ dependencies = [
 [[package]]
 name = "meridian-pb"
 version = "0.1.0"
-source = "git+https://github.com/open-meridian/meridian-schema.git?rev=d2593254fa7f639717437784d4049001219b2b95#d2593254fa7f639717437784d4049001219b2b95"
+source = "git+https://github.com/open-meridian/meridian-schema.git?rev=4b919bd58be5103f85657734030257aaa628e24b#4b919bd58be5103f85657734030257aaa628e24b"
 dependencies = [
  "prost 0.13.5",
  "tonic",

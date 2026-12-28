@@ -96,15 +96,17 @@ pub fn attributes_cursor(record: &AccountAttributes) -> String {
 
 /// Whether a record's last change is above the watermark a read is since: a
 /// partition the watermark does not name is read from its start.
+// INTERIM(v33): a `since` is compared by its sequences alone, so after a failover or a restore that lost a tail, one taken before it leaves out the records written at the sequences taken again, and nothing says so; until a caller sends its token and an older one reads the partition from its start
 pub fn above(last_change: Option<&JournalRef>, since: &Mark) -> bool {
     let Some(change) = last_change else {
         return false;
     };
-    change.sequence > since.get(&change.partition).copied().unwrap_or(0)
+    change.sequence > since.get(&change.partition).map_or(0, |at| at.sequence)
 }
 
 /// A page of records already in key order and within the read: the first
 /// `limit`, and the cursor of the last when more follow.
+// INTERIM(v33): a cursor carries a record's key and no head, so a page made after a restore, or after a takeover that lost records, is answered from the record as it then is and may repeat a row or leave one out; the token in its watermark, another than the first page's, is all that says so; until a cursor carries the token it was read under
 pub fn paged<T>(
     records: Vec<T>,
     limit: usize,
@@ -126,12 +128,22 @@ pub fn paged<T>(
     }
 }
 
+/// What a replayed read answers as of: `at` where it names one, its sequences
+/// alone, since the token it names is the asker's word and not this record's;
+/// else the heads, read before what is replayed.
+// INTERIM(v33): analytics names an `at` by its sequences and no token, so after a restore, or a takeover that lost a tail, a past book asked for at one is answered from the records written at the sequences taken again, as if it were the book of then; until it names the token and an older one is refused
+fn as_of(store: &dyn Store, at: Option<&Mark>) -> Result<Mark> {
+    let heads = store.heads()?;
+    let Some(at) = at else { return Ok(heads) };
+    let sequences = at.iter().map(|(p, at)| (p.clone(), at.sequence.into()));
+    Ok(sequences.collect())
+}
+
 /// W9.10 by replay (Q22): the positions at the end of a business date as
 /// known at a watermark, or now, from the journal, since no dated projection
 /// exists in step 4. A re-run at the same watermark reproduces it.
 pub fn positions_as_of(store: &dyn Store, read: &PositionsRead) -> Result<Page<BookPosition>> {
-    let heads = store.heads()?;
-    let as_of = read.at.clone().unwrap_or_else(|| heads.clone());
+    let as_of = as_of(store, read.at.as_ref())?;
     let until = (!read.business_date.is_empty()).then_some(read.business_date.as_str());
     let after = if read.cursor.is_empty() {
         None
@@ -175,8 +187,7 @@ pub fn positions_as_of(store: &dyn Store, read: &PositionsRead) -> Result<Page<B
 
 /// W9.12 at a watermark: each agreement's figures as they stood then.
 pub fn figures_as_of(store: &dyn Store, read: &FiguresRead) -> Result<Page<AccountFigures>> {
-    let heads = store.heads()?;
-    let as_of = read.at.clone().unwrap_or_else(|| heads.clone());
+    let as_of = as_of(store, read.at.as_ref())?;
     let after = if read.cursor.is_empty() {
         None
     } else {
@@ -228,12 +239,18 @@ fn accounts_from(mut accounts: Vec<String>, from: Option<&str>) -> Vec<String> {
     accounts
 }
 
-/// Whole books read one after another, marked by their partitions' heads as
-/// they were before the books were read: what is written meanwhile is past
-/// the mark, so a caller that asks again since it is given that again, and
-/// never misses it (M2 section 5, rule 3; DL 2026-12-25 03:47, 4).
+/// Whole books read one after another, marked so that what is written
+/// meanwhile is past the mark: a caller that asks again since it is given
+/// that again, and never misses it (M2 section 5, rule 3; DL 2026-12-25
+/// 03:47, 4). One account's is marked by its writer as far as its own book
+/// goes, and no head is read: a book held can be behind its partition's
+/// (rule 5). Any other is marked by the heads as they were before the books,
+/// each then read from the record and never as its writer holds it: a
+/// reader's heads are what it applied, and the books it holds are there.
 pub struct MarkedBefore<'a> {
     store: &'a dyn Store,
+    /// One account's, at its writer: marked by its book, never by a head.
+    by_book: bool,
     asked: std::collections::BTreeSet<String>,
     heads: Mark,
     /// The partitions of the books read, and of each lifecycle event in
@@ -244,38 +261,55 @@ pub struct MarkedBefore<'a> {
 impl<'a> MarkedBefore<'a> {
     /// Before the books of `named`, or of every account where it is empty.
     pub fn reading(store: &'a dyn Store, named: &str) -> Result<Self> {
-        let partitions: Vec<String> = if named.is_empty() {
-            let all = 0..store.partition_count();
-            all.map(crate::store::partition_named).collect()
-        } else {
-            store.partition_of(named).into_iter().collect()
-        };
-        Ok(MarkedBefore {
+        let mut read = MarkedBefore {
             store,
-            heads: store.heads_of(&partitions)?,
-            asked: partitions.into_iter().collect(),
+            by_book: !named.is_empty() && store.writes(named),
+            heads: Mark::new(),
+            asked: Default::default(),
             mark: Mark::new(),
-        })
+        };
+        if !read.by_book {
+            let partitions: Vec<String> = if named.is_empty() {
+                let all = 0..store.partition_count();
+                all.map(crate::store::partition_named).collect()
+            } else {
+                store.partition_of(named).into_iter().collect()
+            };
+            read.heads = store.heads_of(&partitions)?;
+            read.asked = partitions.into_iter().collect();
+        }
+        Ok(read)
     }
 
     /// `account`'s book: read again where it is in a partition whose head
     /// was not read before it. One moved again by then leaves its partition
     /// out of the mark, which is then read from its start.
     pub fn book(&mut self, account: &str) -> Result<crate::book::Book> {
-        let mut book = self.store.book(account)?;
-        if self.asked.insert(book.partition.clone()) {
+        let mut book = match self.by_book {
+            true => self.store.book(account)?,
+            false => self.store.book_in_record(account)?,
+        };
+        if self.by_book {
+            // As far as its last entry in the partition it is in: none yet
+            // leaves that out of the mark. It says no token: a book held is
+            // marked by its entries, which name none.
+            let mut last = book.entries.iter().rev().map(|entry| &entry.first);
+            if let Some(last) = last.find(|at| at.partition == book.partition) {
+                self.mark
+                    .insert(last.partition.clone(), last.sequence.into());
+            }
+        } else if self.asked.insert(book.partition.clone()) {
             let heads = self.store.heads_of(std::slice::from_ref(&book.partition))?;
             self.heads.extend(heads);
-            book = self.store.book(account)?;
+            book = self.store.book_in_record(account)?;
         }
         if let Some(head) = self.heads.get(&book.partition) {
             self.mark.insert(book.partition.clone(), *head);
         }
         // An event stays numbered in the partition it was written in, its
         // account moved on since. A listing of every account read that one's
-        // head too. One naming this account did not, and does not ask now:
-        // its database may be silent, and the account's own last event there
-        // is as far as its book goes.
+        // head too. One naming this account did not, and is marked there by
+        // the account's own last event: its database may be silent.
         for event in book.lifecycle_events.values() {
             let Some(change) = &event.last_change else {
                 continue;
@@ -283,10 +317,12 @@ impl<'a> MarkedBefore<'a> {
             let read = match self.heads.get(&change.partition) {
                 Some(head) => *head,
                 None if self.asked.contains(&change.partition) => continue,
-                None => change.sequence,
+                None => change.sequence.into(),
             };
             let marked = self.mark.entry(change.partition.clone()).or_insert(read);
-            *marked = read.max(*marked);
+            if read.reached(marked) {
+                *marked = read;
+            }
         }
         Ok(book)
     }

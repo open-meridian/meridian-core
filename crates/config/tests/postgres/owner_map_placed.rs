@@ -60,7 +60,7 @@ fn a_row_past_a_lowered_count_is_told_for_the_group_the_count_places_it_in() {
 
 /// A store at one writer group has no row past its count: what the map
 /// answers of it, after a take too, is byte for byte what it answered
-/// before configuration migration 0050.
+/// before configuration migration 0051.
 #[test]
 fn a_one_group_stores_entries_are_what_they_were() {
     let (_url, _store, mut record) = mapped("map_one_group");
@@ -83,7 +83,7 @@ fn a_one_group_stores_entries_are_what_they_were() {
 }
 
 /// The lake's entries of [`mapped`] after its seat's take, as answered at
-/// 0b9a11b2, before 0050.
+/// 0b9a11b2, before 0051.
 const ONE_GROUP: &str = concat!(
     "0a1f0a046c616b651207636f6e74726f6c1a0267302001280a3001400f4a0272300a2e0a046c616b",
     "651216666565642d313a6461696c792f303030302d376666661a0267302001280a3001400f4a0272",
@@ -141,7 +141,7 @@ fn a_lake_range_past_the_count_is_placed_by_its_dataset() {
     assert_eq!(told(&page, "control").map(|told| told.0), Some("g0"));
 }
 
-/// 0050's rights: a login that could read the map before it reads both of
+/// 0051's rights: a login that could read the map before it reads both of
 /// its functions after, and one that could not reads neither, nor does
 /// PUBLIC.
 #[test]
@@ -150,7 +150,7 @@ fn who_read_the_map_reads_the_seats_too_and_nobody_else() {
     let mut record = client(&url);
     let tag = unique();
     let (schema, reads, other) = (
-        format!("before_50_{tag}"),
+        format!("before_51_{tag}"),
         format!("map_reads_{tag}"),
         format!("map_other_{tag}"),
     );
@@ -163,7 +163,7 @@ fn who_read_the_map_reads_the_seats_too_and_nobody_else() {
     let versions = meridian_changes::scratch::OWNERSHIP_RECORD;
     let at = versions
         .iter()
-        .position(|(version, _)| *version == 50)
+        .position(|(version, _)| *version == 51)
         .expect("the migration");
     for (version, sql) in &versions[..at] {
         record
@@ -201,4 +201,46 @@ fn who_read_the_map_reads_the_seats_too_and_nobody_else() {
         .unwrap();
     let both = ["ownership_map_items", "ownership_map_seats"].map(|f| (reads.clone(), f.into()));
     assert_eq!(may, both);
+}
+
+/// The account's switch of migration 0048, which names the newest change
+/// its move read, beside the map: once made, the account is answered its
+/// new partition's entry, and the map's position stays, since no listing
+/// shows an account. One refused, the account changed since, leaves the
+/// answer.
+#[test]
+fn an_account_switched_by_its_newest_change_is_answered_where_it_went() {
+    use meridian_changes::account;
+    let (url, store, mut record) = mapped("map_account_switched");
+    let holder = mover(&mut record, "bor-0", (None, 4));
+    account::place(&mut record, "ACC-1", "P0").unwrap();
+    let position = read(&mut record, None, &all()).unwrap().position;
+    let open = crate::assignment::opener(&url);
+    let newest = || account::last_change(&mut client(&url), "ACC-1").unwrap();
+    let switch = |from: &str, to: &str, read: Option<i64>| {
+        account::move_to(&Default::default(), &open, "ACC-1", from, to, &holder, read)
+    };
+    let held = || {
+        let request = ReadOwnerMapRequest {
+            store: "bor".into(),
+            account_id: "ACC-1".into(),
+            ..Default::default()
+        };
+        let entries = asks(&store, request).unwrap();
+        assert_eq!(entries.len(), 1);
+        (entries[0].item.clone(), entries[0].owner_segment.clone())
+    };
+    let entry = |item: &str, owner: &str| (item.to_string(), owner.to_string());
+    assert_eq!(held(), entry("P0", "g0"));
+    let placed = newest();
+    assert_eq!(switch("P0", "P1", placed).unwrap(), "P1");
+    assert_eq!(held(), entry("P1", "g0"));
+    assert!(
+        switch("P1", "P2", placed).is_err(),
+        "changed since it was read"
+    );
+    assert_eq!(held(), entry("P1", "g0"));
+    assert_eq!(switch("P1", "P2", newest()).unwrap(), "P2");
+    assert_eq!(held(), entry("P2", "g1"));
+    assert_eq!(read(&mut record, None, &all()).unwrap().position, position);
 }

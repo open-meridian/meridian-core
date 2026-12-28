@@ -109,6 +109,7 @@ async fn a_standby_answered_by_one_holder_is_ready_beside_the_next_that_never_an
 struct Nothing;
 
 impl Apply for Nothing {
+    fn let_go(&self, _: &str, _: &[meridian_changes::Change]) {}
     fn apply(&self, _: &str, _: &[meridian_changes::Change]) {}
     fn reset(&self, _: &str) {}
 }
@@ -131,7 +132,7 @@ async fn a_reader_its_writer_never_answered_is_not_ready() {
         "book",
         READY_LAG,
         Some(Following {
-            followed: Followed::from_heads([]),
+            followed: Followed::from_heads::<u64>([]),
             apply: Arc::new(Nothing),
             primary: Arc::new(Nothing),
         }),

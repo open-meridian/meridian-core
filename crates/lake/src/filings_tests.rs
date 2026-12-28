@@ -41,6 +41,8 @@ const RATINGS: &str = "credit-ratings-1:ratings_moodys";
 struct Harness {
     bus: Arc<Bus>,
     lake: Arc<Lake>,
+    store: Arc<crate::MemoryStore>,
+    clock: Arc<ManualClock>,
 }
 
 fn harness() -> Harness {
@@ -112,9 +114,14 @@ fn harness() -> Harness {
         ))
     });
     let store = Arc::new(crate::MemoryStore::new());
-    let lake = service::serve(bus.clone(), store, clock);
+    let lake = service::serve(bus.clone(), store.clone(), clock.clone());
     lake.configured(&configuration());
-    Harness { bus, lake }
+    Harness {
+        bus,
+        lake,
+        store,
+        clock,
+    }
 }
 
 /// EDGAR's three datasets and one agency's history, signal-1 entitled to
@@ -915,4 +922,35 @@ async fn what_w10_4_refuses_of_the_filings_slice_is_refused_naming_the_field() {
     })
     .unwrap_err();
     assert!(reads.starts_with("kinds[0]"), "{reads}");
+}
+
+/// A holding recorded as ListHoldings asks the heads it is marked at is in
+/// its answer: the cut-off was fixed first, left the holding out, and the
+/// mark counted it, so no catch-up from there ever gave it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_holding_a_lists_mark_counts_is_in_its_answer() {
+    let h = harness();
+    let q3 = "0001067983-26-000045";
+    let held = |of: &str| Observation::Holding(Box::new(holding(q3, of, "1", NOW)));
+    assert_eq!(record(&h, "holdings", vec![held(AAPL)]).unwrap(), (1, 0, 0));
+    let (once, clock) = (std::sync::Once::new(), h.clock.clone());
+    let (writer, late) = (Arc::downgrade(&h.store), held(KO));
+    h.store.on_heads_read(move || {
+        once.call_once(|| {
+            clock.advance(1_000);
+            let store = writer.upgrade().unwrap();
+            let at = meridian_clock::Clock::now_ns(clock.as_ref());
+            crate::store::Store::record(store.as_ref(), THIRTEEN_F, vec![late.clone()], at)
+                .unwrap();
+        })
+    });
+    let request = ListHoldingsRequest {
+        subjects: vec![subject(BERKSHIRE, SubjectRole::Holder)],
+        ..Default::default()
+    };
+    let reply = tokio::task::block_in_place(|| h.lake.list_holdings(request, &reader())).unwrap();
+    let mark = reply.watermark.unwrap().partitions;
+    let at = mark.iter().find(|at| at.partition == THIRTEEN_F).unwrap();
+    assert_eq!(at.sequence, 2);
+    assert_eq!(reply.holdings.len(), 2, "counted by its mark, and left out");
 }

@@ -35,14 +35,18 @@ use std::sync::{Arc, OnceLock};
 
 use meridian_bus::Bus;
 pub use meridian_domain::v1::{Change, ReadChangesReply, ReadChangesRequest};
+pub use not_connected::{pool, NotConnected};
 use prost::Message;
 
 pub mod account;
+pub mod answering;
 pub mod as_read;
 pub mod assignment;
 pub mod back_open;
+pub mod begun;
 pub mod busy;
 pub mod captured;
+mod changed;
 #[cfg(feature = "scratch")]
 pub mod conformance;
 pub mod databases;
@@ -54,8 +58,11 @@ pub mod groups;
 mod heads_written;
 pub mod held;
 pub mod integrity;
+pub mod last_switch;
 pub mod members;
 pub mod moves;
+pub mod not_begun;
+mod not_connected;
 pub mod owner_map;
 pub mod owning;
 pub mod reach;
@@ -69,6 +76,7 @@ pub mod timeline;
 pub mod tls;
 pub mod token;
 pub mod transaction;
+pub mod under_way;
 #[cfg(feature = "scratch")]
 pub mod unheard;
 mod unserved;
@@ -127,46 +135,6 @@ pub(crate) fn gives_up(config: &mut postgres::Config) {
 /// pool still opens more, up to its size, as they are wanted, and each it
 /// opens reads the database's timeline first ([`timeline::Watching`]).
 pub const IDLE_CONNECTIONS: u32 = 2;
-
-/// A store's pool of at most `size` connections, keeping
-/// [`IDLE_CONNECTIONS`] open while idle (fewer where it is smaller). Before
-/// PO 67 a pool kept its whole size open from its start.
-pub fn pool<M: r2d2::ManageConnection>(size: u32) -> r2d2::Builder<M> {
-    let size = size.max(1);
-    r2d2::Pool::builder()
-        .max_size(size)
-        .min_idle(Some(IDLE_CONNECTIONS.min(size)))
-}
-
-/// Why a pool's last attempt to connect failed, by the database's own
-/// words and SQLSTATE ([`serving::described`]), until one is made: the pool
-/// itself keeps an error's first line, which for every refusal is "db
-/// error", and gives it to one waiter only. The pool's error handler, its
-/// log line kept, and its event handler.
-#[derive(Clone, Debug, Default)]
-pub struct NotConnected(std::sync::Arc<std::sync::Mutex<Option<String>>>);
-
-impl r2d2::HandleError<postgres::Error> for NotConnected {
-    fn handle_error(&self, failed: postgres::Error) {
-        let why = serving::described(&failed);
-        tracing::error!(target: "r2d2", "{why}");
-        *self.0.lock().expect("not poisoned") = Some(why);
-    }
-}
-
-impl r2d2::HandleEvent for NotConnected {
-    fn handle_acquire(&self, _made: r2d2::event::AcquireEvent) {
-        *self.0.lock().expect("not poisoned") = None;
-    }
-}
-
-impl NotConnected {
-    /// The words, where no connection was made since; none where the last
-    /// attempt made one.
-    pub fn why(&self) -> Option<String> {
-        self.0.lock().expect("not poisoned").clone()
-    }
-}
 
 /// Where a store's members ask a partition's changes after a sequence.
 pub fn read_changes_topic(domain: &str) -> String {
@@ -676,7 +644,9 @@ struct Held {
     /// present there (3.3).
     good_on: Option<String>,
     /// That take, while its raise here is still to commit: what a look
-    /// raises, under the member and the reason it was taken with.
+    /// raises, under the member and the reason it was taken with. Once it
+    /// has, the take whose holds here are still to be made
+    /// ([`Fence::owe_holds`]).
     awaiting: Option<TookOver>,
     /// The identity a raise of it was sent on whose answer was lost: it may
     /// stand there ([`Fence::raise_sent`]).
@@ -860,6 +830,32 @@ impl Fence {
         if by.token.is_some() {
             self.unserved().clear();
             self.name_items(by);
+        }
+    }
+
+    /// The raise of `by` has committed here, and what it passed by is still
+    /// to be held (M2 4.2 step 5): kept until it is ([`Fence::holds_made`]),
+    /// whatever ends the raise's session. Nothing where a later take is held
+    /// here since, whose own raise holds anew.
+    pub fn owe_holds(&self, token: token::Token, by: TookOver) {
+        let mut held = self.held();
+        if held.token == token && held.good_on.is_some() {
+            held.awaiting = Some(by);
+        }
+    }
+
+    /// The take raised here whose holds are still to be made
+    /// ([`Fence::owe_holds`]).
+    pub fn holds_owed(&self) -> Option<TookOver> {
+        let held = self.held().clone();
+        held.awaiting.filter(|_| held.good_on.is_some())
+    }
+
+    /// Those holds are made. A later take held here since stays to be raised.
+    pub fn holds_made(&self) {
+        let mut held = self.held();
+        if held.good_on.is_some() {
+            held.awaiting = None;
         }
     }
 

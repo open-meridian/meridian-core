@@ -322,25 +322,34 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("../migrations/0047_ownership_split.sql"),
         then: None,
     },
+    // An item's last switch, read by the item (M2 4.2 step 5), and an
+    // account's move naming the newest change its request read (4.5; rows
+    // PR 1c).
     Migration {
         version: 48,
-        name: "ownership_map",
-        sql: include_str!("../migrations/0048_ownership_map.sql"),
+        name: "ownership_last_switch",
+        sql: include_str!("../migrations/0048_ownership_last_switch.sql"),
         then: None,
     },
     Migration {
         version: 49,
+        name: "ownership_map",
+        sql: include_str!("../migrations/0049_ownership_map.sql"),
+        then: None,
+    },
+    Migration {
+        version: 50,
         name: "entitlements_by_instance",
-        sql: include_str!("../migrations/0049_entitlements_by_instance.sql"),
+        sql: include_str!("../migrations/0050_entitlements_by_instance.sql"),
         then: None,
     },
     // The owner map past a lowered count of writer groups (CTO batch
     // 1226d): a row is answered its store's count too, and the seats are
     // read beside it, so the map names the group that writes the row.
     Migration {
-        version: 50,
+        version: 51,
         name: "ownership_map_placed",
-        sql: include_str!("../migrations/0050_ownership_map_placed.sql"),
+        sql: include_str!("../migrations/0051_ownership_map_placed.sql"),
         then: None,
     },
 ];
@@ -918,6 +927,9 @@ CREATE TABLE IF NOT EXISTS config_schema_migration (
     name        text   NOT NULL,
     applied_at_ns bigint NOT NULL
 )";
+
+/// The last version a release before the ownership record left (v31).
+pub const LAST_BEFORE_THE_RECORD: i64 = 35;
 
 pub fn latest() -> i64 {
     MIGRATIONS.last().map(|m| m.version).unwrap_or(0)

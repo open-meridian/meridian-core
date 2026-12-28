@@ -218,7 +218,7 @@ fn an_account_is_read_once_after_an_aborted_move_copied_it_and_it_moved_on() {
         assert_eq!(client.execute(set, &[&on]).unwrap(), 1);
     }
     stores[0]
-        .forget_moved_out(&account, &left)
+        .forget_moved_out(&account, &left, &stores[2])
         .expect("let go at its source");
     assert_eq!(naming(&urls[0], &left), [] as [String; 0]);
     assert_eq!(naming(&urls[1], &left), std::slice::from_ref(&account));

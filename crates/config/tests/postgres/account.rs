@@ -348,7 +348,7 @@ fn a_placement_and_a_miss_on_a_silent_record_name_the_control_database() {
 /// The book's partitions P0 and P2 in writer group 0 and P1 in group 1,
 /// each group's seat taken (`bor-0`, `bor-1`), and ACC-1 placed in P0:
 /// the record, and each seat's holder at its token.
-fn moving_accounts(tag: &str) -> (Scratch, PostgresStore, [assignment::Mover; 2]) {
+pub(super) fn moving_accounts(tag: &str) -> (Scratch, PostgresStore, [assignment::Mover; 2]) {
     use meridian_changes::account;
     let (url, kept) = store_at(tag);
     let mut record = client(&url);
@@ -373,6 +373,11 @@ fn moving_accounts(tag: &str) -> (Scratch, PostgresStore, [assignment::Mover; 2]
     (url, kept, holders)
 }
 
+/// ACC-1's newest change, as its mover reads it.
+pub(super) fn newest(url: &str) -> Option<i64> {
+    meridian_changes::account::last_change(&mut client(url), "ACC-1").unwrap()
+}
+
 fn refused_move(answer: Result<String, assignment::NotSet>) -> String {
     match answer {
         Err(assignment::NotSet::Refused(words)) => words,
@@ -389,11 +394,20 @@ fn refused_move(answer: Result<String, assignment::NotSet>) -> String {
 fn an_accounts_move_is_one_compare_and_set_won_by_the_source_groups_seat_holder() {
     use meridian_changes::account;
     let (url, _store, [zero, one]) = moving_accounts("own_account_move");
-    let open = || postgres::Client::connect(&url, postgres::NoTls).map_err(|e| e.to_string());
+    let open = super::assignment::opener(&url);
     let mut record = client(&url);
     let before = last_change(&mut record);
     assert_eq!(
-        account::move_to(&open, "ACC-1", "P0", "P1", &zero).unwrap(),
+        account::move_to(
+            &Default::default(),
+            &open,
+            "ACC-1",
+            "P0",
+            "P1",
+            &zero,
+            newest(&url)
+        )
+        .unwrap(),
         "P1"
     );
     assert_eq!(
@@ -411,7 +425,16 @@ fn an_accounts_move_is_one_compare_and_set_won_by_the_source_groups_seat_holder(
     );
     // From P1, group 1's: its seat's holder moves it on.
     assert_eq!(
-        account::move_to(&open, "ACC-1", "P1", "P2", &one).unwrap(),
+        account::move_to(
+            &Default::default(),
+            &open,
+            "ACC-1",
+            "P1",
+            "P2",
+            &one,
+            newest(&url)
+        )
+        .unwrap(),
         "P2"
     );
 }
@@ -426,7 +449,7 @@ fn an_accounts_move_is_one_compare_and_set_won_by_the_source_groups_seat_holder(
 fn an_accounts_move_is_refused_by_name_for_each_row_or_seat_not_as_read() {
     use meridian_changes::account::{self, MOVE_REFUSED};
     let (url, _store, [zero, one]) = moving_accounts("own_account_move_no");
-    let open = || postgres::Client::connect(&url, postgres::NoTls).map_err(|e| e.to_string());
+    let open = super::assignment::opener(&url);
     let mut record = client(&url);
     let before = last_change(&mut record);
     for (account, from, to, holder, says) in [
@@ -460,7 +483,15 @@ fn an_accounts_move_is_refused_by_name_for_each_row_or_seat_not_as_read() {
         ),
         ("ACC-1", "P0", "P0", &zero, "not P0 and P0"),
     ] {
-        let words = refused_move(account::move_to(&open, account, from, to, holder));
+        let words = refused_move(account::move_to(
+            &Default::default(),
+            &open,
+            account,
+            from,
+            to,
+            holder,
+            account::last_change(&mut record, account).unwrap(),
+        ));
         assert!(
             words.starts_with(MOVE_REFUSED) && words.contains(says),
             "{says}: {words}"

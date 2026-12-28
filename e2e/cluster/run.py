@@ -844,8 +844,9 @@ def floor_held(s, what, written=False, namespace=None, full=None, release=None, 
     release's (rollout.floor_stands), with the config database's identity
     read at each look (`ask`): a raise added names an identity it was seen
     at since, and where a member with a lease raised, the identity now is
-    one listed while this chart's members run (not `rolled_back`). Nothing
-    where the chart has none."""
+    one listed while this chart's members run (not `rolled_back`). The right
+    to it is held with it (rollout.floor_grant). Nothing where the chart has
+    none."""
     if not rollout.floor_carried(CHART):
         return
     where = (namespace or NAMESPACE, full or FULL)
@@ -864,6 +865,10 @@ def floor_held(s, what, written=False, namespace=None, full=None, release=None, 
         s.note(f"{what}: not judged, whether the floor still lists what it did before the upgrade: {arm.unheld}")
     s.check(not left, f"{what}: the generation floor {'written and ' if written else ''}standing "
             f"({'; '.join(left) or 'as written'})")
+    # With no lease the conductor alone is told it, and a rollback leaves none.
+    lost, asked = rollout.floor_grant(*where, release or RELEASE, () if rolled_back else ("conductor",),
+                                      not rolled_back, helm=HELM)
+    s.check(not lost, f"{what}: the right to the generation floor held ({'; '.join(lost) or ', '.join(asked) or 'no pod told it'})")
 
 
 def none_serving(moved, namespace=None):
@@ -3588,11 +3593,13 @@ def on_host_paths(s):
     """Host paths: storage where the kubelet gives a volume no group. A
     deployment of the published chart of its own, with a deployment of its
     own on the platform, taken through first run by the wizard as this
-    run's own is, its key and its database's data on hostPath volumes (as
-    local-path's `volumeType: hostPath` makes them), written by its root
+    run's own is, its conductor and its database run as root
+    (kept_as_root), its key and its database's data on hostPath volumes (as
+    local-path's `volumeType: hostPath` makes them), written by those root
     pods, its backups on backup.path, a directory on the node, with the WAL
     archive beside them, and an edge plugin whose image names no user
-    (postgres:16-alpine's); upgraded to this checkout's chart, whose conductor (10001) can't read
+    (postgres:16-alpine's); upgraded to this checkout's chart without those
+    settings, whose conductor (10001) can't read
     the key root wrote and stops naming it, so the upgrade's rollout never
     completes, while a backup is still written to backup.path by root
     beside a database now running as 70, and the plugin's container, held
@@ -3717,6 +3724,11 @@ def on_host_paths(s):
     claims = {"key": f"{full}-key", "data": f"data-{full}-database-0"}
     repository, _, tag = IMAGE.rpartition(":")
     ours = ["--set", f"image.repository={repository}", "--set", f"image.tag={tag}"]
+    # What storage that takes no group needs of a chart whose pods run as
+    # users of their own: the published one is installed so, the upgrade
+    # leaves it out, and the last puts it back.
+    kept_as_root = ["--set", "conductor.runAsUser=0", "--set", "database.runAsUser=0",
+                    "--set", "podSecurityContext.runAsNonRoot=false"]
     try:
         run("kubectl", "create", "namespace", namespace)
         apply(f"""
@@ -3752,8 +3764,9 @@ volumeBindingMode: WaitForFirstConsumer
                   "--set", f"sidecars[0].instanceId={STORE_INSTANCE}", "--set", "sidecars[0].roles={custody}",
                   "--set", f"sidecars[0].plugin.image={rootless}", "--set", "sidecars[0].plugin.pullPolicy=IfNotPresent",
                   "--set", "sidecars[0].plugin.args={sh,-c,exec sleep infinity}"]
-        installed = helm("install", release, *PUBLISHED, *values)
-        s.check(installed.returncode == 0, "host paths: the published chart installed, its key and data on hostPath"
+        installed = helm("install", release, *PUBLISHED, *values, *kept_as_root)
+        s.check(installed.returncode == 0, "host paths: the published chart installed, its conductor and database as "
+                "root, its key and data on hostPath"
                 + ("" if installed.returncode == 0 else f": {installed.stderr.strip()[-300:]}"))
         if installed.returncode != 0:
             return
@@ -3817,9 +3830,12 @@ volumeBindingMode: WaitForFirstConsumer
         across = across_the_grammar(s, "host paths: ", namespace, release)
         floor_found(schemas, namespace, full, asked)
         images_on_every_node(s, "host paths: before the upgrade")
-        up = helm("upgrade", release, CHART, "--reset-then-reuse-values", "--timeout", "10m",
-                  *helm_conflicts(release, namespace), *ours)
-        s.check(up.returncode == 0, "host paths: this chart applied"
+        # The values it was installed with, all but kept_as_root: reused, those
+        # would come along, and runAsNonRoot true in their place would hold
+        # backup.path's root pods to it.
+        up = helm("upgrade", release, CHART, "--reset-values", "--timeout", "10m",
+                  *helm_conflicts(release, namespace), *values, *ours)
+        s.check(up.returncode == 0, "host paths: this chart applied without the settings that keep root"
                 + ("" if up.returncode == 0 else f": {up.stderr.strip()[-300:]}"))
 
         def stopped():
@@ -3921,8 +3937,7 @@ volumeBindingMode: WaitForFirstConsumer
         images_on_every_node(s, "host paths: before the second upgrade")
         wrote = tuple(int(part) for part in asked(rollout.STREET_HEAD_SQL).split("|") if part.isdigit())
         kept = helm("upgrade", release, CHART, "--reset-then-reuse-values", "--timeout", "10m",
-                    *helm_conflicts(release, namespace), *ours, "--set", "conductor.runAsUser=0", "--set", "database.runAsUser=0",
-                    "--set", "podSecurityContext.runAsNonRoot=false")
+                    *helm_conflicts(release, namespace), *ours, *kept_as_root)
         s.check(kept.returncode == 0, "host paths: this chart applied with conductor.runAsUser and database.runAsUser 0 "
                 "and podSecurityContext.runAsNonRoot false"
                 + ("" if kept.returncode == 0 else f": {kept.stderr.strip()[-300:]}"))

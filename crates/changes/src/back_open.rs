@@ -84,6 +84,26 @@ pub fn source_of(row: &Assigned, here: usize, held: &[Option<Held>]) -> Result<u
     Ok(d)
 }
 
+/// Whether what database `d` holds, `held`, counts where the copy an item's
+/// last move made in database `here`, whole at `closed`, is opened. All
+/// counts where the record doesn't say which database that move left; where
+/// it does, `source`, the open rests on those two, and any other's head at
+/// or below the close is an earlier move's, judged once the copy is open
+/// ([`stray_of`]). A third is asked at all because the sweep judges open
+/// heads only: one let go past the close, by a move the record lost, would
+/// be found by nobody, and acknowledged writes with it.
+// INTERIM(v32): a third database silent as the copy is opened, holding the item let go past its last move's close, is found by nobody afterwards, the acknowledged writes it holds with it; it takes a record that lost a move, and is ended by the restore reconciling each item with every database before it is served
+pub fn counts_for_the_open(
+    d: usize,
+    here: usize,
+    source: Option<usize>,
+    closed: u64,
+    held: Option<&Held>,
+) -> bool {
+    source.is_none_or(|source| d == here || d == source)
+        || held.is_some_and(|held| held.head.max(held.rows) > closed)
+}
+
 /// Why `source`, a head open beside the one the record's `row` names, is
 /// not the last move's source as it stood when it let go (conditions 3, 4
 /// and 8): asked as the finish is decided, and again under its own lock
@@ -231,6 +251,11 @@ pub fn of_this_generation(row: &Assigned, place: &str, token: Token) -> Result<(
     Ok(())
 }
 
+/// Said beside the name of a database that holds an item past its last
+/// move's close: what ends the hold.
+// INTERIM(v32): an item one of its store's databases holds past its last move's close stays held, its writes refused, and no command settles which history stands; ended by lane B4's admin act
+pub const NO_COMMAND_YET: &str = "no command settles this yet";
+
 /// Why the item is not brought to `closed`, its last move's close
 /// (condition 7): a database holds it past there, let go or not, so it was
 /// written on after a move the record does not hold.
@@ -243,7 +268,7 @@ pub fn none_past(closed: u64, held: &[Option<Held>]) -> Result<(), String> {
         None => Ok(()),
         Some(held) => Err(format!(
             "{} holds it through {}, past its last move's close {closed}: written after a move the \
-             record does not hold",
+             record does not hold ({NO_COMMAND_YET})",
             held.place,
             held.head.max(held.rows)
         )),
@@ -278,6 +303,17 @@ mod tests {
             rows: at,
             token,
         }
+    }
+
+    #[test]
+    fn a_third_database_counts_for_an_open_only_past_the_close() {
+        let at = |head: u64| open("database 0", head, token(2, 1));
+        let counts = |d, source, head| counts_for_the_open(d, 1, source, 7, Some(&at(head)));
+        assert!(counts(0, Some(2), 8));
+        assert!(!counts(0, Some(2), 7));
+        assert!(!counts_for_the_open(0, 1, Some(2), 7, None));
+        // The two it rests on, and every one where the source is not known.
+        assert!(counts(1, Some(2), 7) && counts(2, Some(2), 7) && counts(0, None, 7));
     }
 
     fn named() -> Held {

@@ -122,6 +122,17 @@ fn run() -> Result<(), String> {
         // deployment's clock, as a serving process's are (re-review R2).
         meridian_changes::set_clock(clock());
         let url = required("MERIDIAN_CONFIG_DATABASE_URL")?;
+        // From before the ownership record: refused before anything is
+        // applied to it.
+        meridian_member::before_the_record::refused(
+            "the configuration store's database",
+            &url,
+            meridian_member::before_the_record::Before::Version {
+                history: "config_schema_migration",
+                last: meridian_config::migrations::LAST_BEFORE_THE_RECORD,
+                latest: meridian_config::migrations::latest(),
+            },
+        )?;
         meridian_member::migrate_once_it_answers(
             "the configuration store's database",
             &url,
