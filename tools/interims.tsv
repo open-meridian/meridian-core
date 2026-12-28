@@ -65,7 +65,7 @@ v32	crates/dashboard-admin/src/tools.rs	row 16's read, held until its build afte
 v32	crates/domain/src/declaration.rs	an upload's egress_hosts are not read, so its version
 v32	crates/instrument/src/hot.rs	after a failover of the database that loses its last commits, a held record can be a version the store no longer has, until the instrument is written again or the store restarts; mended before the release: this layer follows the database's timeline as the lake's does
 v32	crates/lake-bin/src/main.rs	the lake's hand-on of a write of rows, and the pre-route before it, are set up here, until A2 (v32.2) has each write's asker address its owners.
-v32	crates/lake/src/hot.rs	after a failover of the database that loses its last commits, a price acknowledged since can be missing from a latest read, until another write of its dataset is held; and a member cut off from the ownership record goes on answering a moved range from memory; mended before the release: memory asks whether the timeline was raised, and its range's head confirmed within one lease duration
+v32	crates/lake/src/hot.rs	a member cut off from the ownership record goes on answering a moved range from memory; mended before the release: its range's head confirmed within one lease duration
 v32	crates/lake/src/hot/counts.rs	the read off the asker's path, with [`Count`] and [`Turn`], is deleted by M4 stage 2, whose catalogue keeps the counts bounded by keys and answers them.
 v32	crates/lake/src/memory.rs	a write of rows is marked to be handed on, as the lake's Postgres store marks one, until A2 (v32.2).
 v32	crates/lake/src/memory.rs	the lost stream's test's, gone with the stream on the

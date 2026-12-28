@@ -53,6 +53,7 @@ use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::Duration;
 
 use meridian_changes::assignment::Assigned;
+use meridian_changes::timeline::raised;
 use meridian_changes::{ReadChangesReply, ReadError};
 use meridian_domain::v1::{EntitlementsChangedEvent, SourcePriority};
 
@@ -208,6 +209,56 @@ struct Layer {
     wanted_listings: BTreeSet<ListingKey>,
     /// Up to where each dataset held was taken.
     taken: taken::Taken,
+    /// The raises on a new database timeline this layer has followed
+    /// ([`Layer::follow_timelines`]).
+    timelines: u64,
+}
+
+impl Layer {
+    /// Nothing held, and what a load under way reads is not to be.
+    fn drop_all(&mut self) {
+        self.taken.drop_all();
+        self.latest.retain(|_| false);
+        self.listings.retain(|_| false);
+        let latest = self.loading_latest.values_mut();
+        for loading in latest.chain(self.loading_listings.values_mut()) {
+            loading.spoiled = true;
+        }
+    }
+
+    /// Drops everything where a store here raised its epoch on a new
+    /// database timeline since, whichever call met it (contract v30, stage
+    /// C): the record lost what is held here may hold. The raise is counted
+    /// before the look that made it settles, and every connection taken on
+    /// the new timeline waits for that: no read there comes before the
+    /// count. Whether it dropped.
+    fn follow_timelines(&mut self) -> bool {
+        let raised = raised();
+        let moved = self.timelines != raised;
+        if moved {
+            self.timelines = raised;
+            self.drop_all();
+        }
+        moved
+    }
+}
+
+/// What a read or a commit came of: the store databases, and the raises on
+/// a new database timeline counted before it began. One a raise came after
+/// may hold what the record lost.
+#[derive(Default)]
+pub(crate) struct Came {
+    from: BTreeSet<usize>,
+    timelines: u64,
+}
+
+impl Came {
+    /// `done`, and what it came of.
+    fn of<T>(done: impl FnOnce() -> T) -> (T, Self) {
+        let timelines = raised();
+        let (done, from) = meridian_changes::held::noting(done);
+        (done, Self { from, timelines })
+    }
 }
 
 /// What a row costs held, roughly: its slot, its boxed message, and its
@@ -440,6 +491,7 @@ impl HotStore {
                 wanted_latest: BTreeSet::new(),
                 wanted_listings: BTreeSet::new(),
                 taken: taken::Taken::new(meridian_budget::permits_from_env()),
+                timelines: raised(),
             }),
             wake: Condvar::new(),
             groups: std::sync::RwLock::new(meridian_changes::groups::Groups::one()),
@@ -489,15 +541,16 @@ impl HotStore {
         }
     }
 
-    // INTERIM(v32): after a failover of the database that loses its last commits, a price acknowledged since can be missing from a latest read, until another write of its dataset is held; and a member cut off from the ownership record goes on answering a moved range from memory; mended before the release: memory asks whether the timeline was raised, and its range's head confirmed within one lease duration
-    /// The last check before an answer from memory of items read from or
-    /// committed in the store databases `from`: within the bound of each,
-    /// if held to one. A head showing a higher token drops everything held
-    /// first (review-b2-part1 F3).
-    fn answers_from_memory(&self, from: &BTreeSet<usize>) -> bool {
+    // INTERIM(v32): a member cut off from the ownership record goes on answering a moved range from memory; mended before the release: its range's head confirmed within one lease duration
+    /// The last check before an answer from memory of what `came` says it
+    /// came of: within the bound of each of its store databases, if held to
+    /// one. A head showing a higher token drops everything held
+    /// first (review-b2-part1 F3). The bound's own read of the head can
+    /// meet a new database timeline: nothing taken before it is answered.
+    fn answers_from_memory(&self, came: &Came) -> bool {
         use meridian_changes::held::Answer;
-        match self.bound.get().map(|seat| seat.answers_for(from)) {
-            None | Some(Answer::Memory) => true,
+        match self.bound.get().map(|seat| seat.answers_for(&came.from)) {
+            None | Some(Answer::Memory) => came.timelines == raised(),
             Some(Answer::Record) => false,
             Some(Answer::Dropped) => {
                 self.evict_all();
@@ -507,7 +560,11 @@ impl HotStore {
     }
 
     fn layer(&self) -> std::sync::MutexGuard<'_, Layer> {
-        self.layer.lock().expect("the hot layer is poisoned")
+        let mut layer = self.layer.lock().expect("the hot layer is poisoned");
+        if layer.follow_timelines() {
+            self.counts_changed();
+        }
+        layer
     }
 
     /// A commit may have changed the listing's counts: each is behind from
@@ -789,23 +846,14 @@ impl HotStore {
     }
 
     fn evict_all(&self) {
-        let mut layer = self.layer();
-        layer.taken.drop_all();
-        layer.latest.retain(|_| false);
-        layer.listings.retain(|_| false);
-        for loading in layer.loading_latest.values_mut() {
-            loading.spoiled = true;
-        }
-        for loading in layer.loading_listings.values_mut() {
-            loading.spoiled = true;
-        }
+        self.layer().drop_all();
         self.counts_changed();
     }
 
-    /// The latest now, from memory where every key asked is held, and the
-    /// store databases those keys came from. Its caller asks
-    /// [`HotStore::answers_from_memory`] of them last, before it answers.
-    fn latest_from_memory(&self, query: &Query) -> Option<(Vec<Observation>, BTreeSet<usize>)> {
+    /// The latest now, from memory where every key asked is held, and what
+    /// those keys came of. Its caller asks
+    /// [`HotStore::answers_from_memory`] of it last, before it answers.
+    fn latest_from_memory(&self, query: &Query) -> Option<(Vec<Observation>, Came)> {
         let code = query.data_type.code();
         let mut layer = self.layer();
         let subjects: BTreeSet<&String> = query.subjects.iter().collect();
@@ -847,14 +895,15 @@ impl HotStore {
             return None;
         }
         out.sort_by(|a, b| (a.dataset(), a.meta().sequence).cmp(&(b.dataset(), b.meta().sequence)));
-        Some((out, from))
+        let timelines = layer.timelines;
+        Some((out, Came { from, timelines }))
     }
 
     fn listing_from_memory(
         &self,
         named: &[String],
         subjects: &[String],
-    ) -> Option<(Vec<Listed>, BTreeSet<usize>)> {
+    ) -> Option<(Vec<Listed>, Came)> {
         let (mut layer, datasets) = (self.layer(), named);
         let subjects: BTreeSet<&String> = subjects.iter().collect();
         let datasets: BTreeSet<&String> = datasets.iter().collect();
@@ -878,18 +927,18 @@ impl HotStore {
             self.wake.notify_one();
             return None;
         }
-        layer.taken.answers(named).then_some((out, from))
+        let timelines = layer.timelines;
+        (layer.taken.answers(named)).then_some((out, Came { from, timelines }))
     }
 }
 
 impl Store for HotStore {
     fn record(&self, dataset: &str, rows: Vec<Observation>, now_ns: i64) -> Result<Recorded> {
         let sending = self.sending();
-        let (done, from) =
-            meridian_changes::held::noting(|| self.inner.record(dataset, rows, now_ns));
+        let (done, came) = Came::of(|| self.inner.record(dataset, rows, now_ns));
         let done = done.inspect_err(|failed| self.unanswered(dataset, failed))?;
         self.confirmed(sending);
-        self.committed(dataset, &[&done], &from);
+        self.committed(dataset, &[&done], &came);
         Ok(done)
     }
 
@@ -901,14 +950,12 @@ impl Store for HotStore {
         now_ns: i64,
     ) -> Vec<Result<Recorded>> {
         let sending = self.sending();
-        let (done, from) = meridian_changes::held::noting(|| {
-            self.inner.record_parts(dataset, parts, shards, now_ns)
-        });
+        let (done, came) = Came::of(|| self.inner.record_parts(dataset, parts, shards, now_ns));
         if done.iter().any(std::result::Result::is_ok) {
             self.confirmed(sending);
         }
         // Held in the parts' order, as they were numbered.
-        self.ended(dataset, done.iter(), &from);
+        self.ended(dataset, done.iter(), &came);
         done
     }
 
@@ -1013,15 +1060,14 @@ impl Store for HotStore {
         now_ns: i64,
     ) -> Result<Vec<Result<Recorded>>> {
         let datasets: Vec<String> = batch.parts.iter().map(|(d, _)| d.clone()).collect();
-        let (done, from) =
-            meridian_changes::held::noting(|| self.inner.record_write_ahead(batch, now_ns));
+        let (done, came) = Came::of(|| self.inner.record_write_ahead(batch, now_ns));
         let named: BTreeSet<&String> = datasets.iter().collect();
         for dataset in named {
             match &done {
                 Ok(done) => {
                     let parts = datasets.iter().zip(done);
                     let its = parts.filter(|(of, _)| *of == dataset);
-                    self.ended(dataset, its.map(|(_, part)| part), &from);
+                    self.ended(dataset, its.map(|(_, part)| part), &came);
                 }
                 Err(failed) => self.unanswered(dataset, failed),
             }
@@ -1076,13 +1122,7 @@ impl Store for HotStore {
     }
 
     fn follow_timeline(&self) -> Result<meridian_changes::timeline::Timeline> {
-        let found = self.inner.follow_timeline()?;
-        // The record lost what this layer may hold (contract v30, stage C):
-        // nothing held is kept past it; each key is loaded again.
-        if matches!(found, meridian_changes::timeline::Timeline::Moved(_)) {
-            self.evict_all();
-        }
-        Ok(found)
+        self.inner.follow_timeline()
     }
 
     fn record_switches(&self, switches: &[meridian_domain::v1::SourceSwitched]) -> Result<()> {
@@ -1101,14 +1141,18 @@ impl Store for HotStore {
         shard: Option<&crate::store::ShardStamp>,
         now_ns: i64,
     ) -> Result<Recorded> {
-        let served = self
-            .inner
-            .serve_unkept(dataset, rows, readers, shard, now_ns);
+        let (served, came) = Came::of(|| {
+            self.inner
+                .serve_unkept(dataset, rows, readers, shard, now_ns)
+        });
         // Kept nowhere, and numbered as any batch is: the place moves over
         // them, or it would stay under them.
         match &served {
             Ok(served) => {
-                let kept = self.layer().taken.took(dataset, &[served]);
+                let mut layer = self.layer();
+                let kept =
+                    came.timelines == layer.timelines && layer.taken.took(dataset, &[served]);
+                drop(layer);
                 if !kept {
                     self.evict_dataset(dataset);
                 }
@@ -1120,8 +1164,8 @@ impl Store for HotStore {
 
     fn read(&self, query: &Query) -> Result<Vec<Observation>> {
         if answers_latest(query) && self.holds(&query.datasets) {
-            if let Some((rows, from)) = self.latest_from_memory(query) {
-                if self.answers_from_memory(&from) {
+            if let Some((rows, came)) = self.latest_from_memory(query) {
+                if self.answers_from_memory(&came) {
                     noted::memory("latest");
                     return Ok(rows);
                 }
@@ -1137,8 +1181,8 @@ impl Store for HotStore {
         each: &mut dyn FnMut(Observation) -> Result<()>,
     ) -> Result<()> {
         if answers_latest(query) && self.holds(&query.datasets) {
-            if let Some((rows, from)) = self.latest_from_memory(query) {
-                if self.answers_from_memory(&from) {
+            if let Some((rows, came)) = self.latest_from_memory(query) {
+                if self.answers_from_memory(&came) {
                     noted::memory("latest");
                     for row in rows {
                         each(row)?;
@@ -1169,8 +1213,8 @@ impl Store for HotStore {
         as_of_ns: i64,
     ) -> Result<Vec<Listed>> {
         if as_of_ns == 0 && self.holds(datasets) {
-            if let Some((listed, from)) = self.listing_from_memory(datasets, subjects) {
-                if self.answers_from_memory(&from) {
+            if let Some((listed, came)) = self.listing_from_memory(datasets, subjects) {
+                if self.answers_from_memory(&came) {
                     noted::memory("listings");
                     return Ok(listed);
                 }

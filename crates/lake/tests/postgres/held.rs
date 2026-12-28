@@ -2,6 +2,8 @@
 //! latest row gated on the bound of the database it came from, whatever
 //! order a takeover raises them in (verify-b2-part1-fixes V1).
 
+mod failed_over;
+
 use super::*;
 use meridian_changes::groups::Groups;
 use meridian_changes::held::{Bound, Seat, Shown};

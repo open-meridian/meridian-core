@@ -15,11 +15,11 @@
 //!   (`HotStore::unanswered`'s INTERIM).
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 
 use meridian_bus::read_after::{answering_after, behind};
 
-use super::HotStore;
+use super::{Came, HotStore};
 use crate::range::{is_of, is_of_any};
 use crate::row::Observation;
 use crate::service::met_by_children;
@@ -255,12 +255,17 @@ impl HotStore {
         self.layer().taken.begin(dataset, begun, heads)
     }
 
-    /// One commit's batches of a dataset in the store databases `from`, in
-    /// the order they were numbered: their rows applied to what each key
-    /// holds, but those memory has already, each key then held to those
-    /// databases too, and its place moved on.
-    pub(crate) fn committed(&self, dataset: &str, parts: &[&Recorded], from: &BTreeSet<usize>) {
+    /// One commit's batches of a dataset, in the order they were numbered:
+    /// their rows applied to what each key holds, but those memory has
+    /// already, each key then held to the store databases it came of too,
+    /// and its place moved on. One a raise on a new database timeline came
+    /// after is not held: the record may have lost it.
+    pub(crate) fn committed(&self, dataset: &str, parts: &[&Recorded], came: &Came) {
         let mut layer = self.layer();
+        if came.timelines != layer.timelines {
+            drop(layer);
+            return self.evict_dataset(dataset);
+        }
         for done in parts {
             let new = |at: &usize| !layer.taken.holds(dataset, done, *at);
             let new: Vec<usize> = (0..done.rows.len()).filter(new).collect();
@@ -268,7 +273,7 @@ impl HotStore {
                 &mut layer,
                 dataset,
                 new.iter().map(|at| &done.rows[*at]),
-                from,
+                &came.from,
             );
         }
         let kept = layer.taken.took(dataset, parts);
@@ -278,20 +283,19 @@ impl HotStore {
         }
     }
 
-    /// The parts of one commit to `dataset` ended, each as it did, in the
-    /// store databases `from`.
+    /// The parts of one commit to `dataset` ended, each as it did.
     pub(super) fn ended<'a>(
         &self,
         dataset: &str,
         parts: impl Iterator<Item = &'a Result<Recorded>>,
-        from: &BTreeSet<usize>,
+        came: &Came,
     ) {
         let (mut done, mut failed) = (Vec::new(), Vec::new());
         parts.for_each(|part| match part {
             Ok(part) => done.push(part),
             Err(why) => failed.push(why),
         });
-        self.committed(dataset, &done, from);
+        self.committed(dataset, &done, came);
         for failed in failed {
             self.unanswered(dataset, failed);
         }
