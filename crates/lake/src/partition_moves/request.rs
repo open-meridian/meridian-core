@@ -160,6 +160,7 @@ pub fn serve(bus: &Arc<meridian_bus::Bus>, mover: &Arc<Mover>) {
         // The mark goes with the thread: not started, it is dropped, and the
         // dataset is free.
         let started = std::thread::Builder::new().spawn(move || {
+            // INTERIM(v32): a move asked by hand that stops with its row still moving is taken up by the next sweep, up to a minute on, and until then its item is refused with "ask again", until the thread that ran it wakes the sweep
             match mover.run_marked(&request.partition, request.target_group, &asked, marked) {
                 Ok(_) if mover.logs => {}
                 Ok(ended) => mover.log(&ended),
