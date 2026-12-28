@@ -4,6 +4,34 @@
 use super::*;
 use crate::store::Store as _;
 
+/// A move's request refused: its status, the field it names, its words.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Refused {
+    pub status: meridian_bus::RefusalStatus,
+    pub field: &'static str,
+    pub words: String,
+}
+
+impl Refused {
+    /// As the bus says it. One a database or the record did not answer, or
+    /// the record refused for a right its login lacks, with a retry-after:
+    /// the check only reads, so the whole request is safe to send again.
+    pub fn on_the_bus(&self) -> String {
+        use meridian_changes::{moves, serving};
+        let unread = self.status == meridian_bus::RefusalStatus::Unavailable;
+        if unread
+            && (serving::is_silence(&self.words) || self.words.contains(serving::LACKS_A_RIGHT))
+        {
+            return meridian_bus::refusal_status_retrying(
+                self.status,
+                moves::HELD_RETRY_SECONDS,
+                &self.words,
+            );
+        }
+        meridian_bus::refusal_with_status(self.status, &[self.field.to_string()], &self.words)
+    }
+}
+
 impl Mover {
     /// The move's request checked (fixtures/lake/move-lake-partition.yaml):
     /// answers the group that owns the range now.

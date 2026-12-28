@@ -7,6 +7,7 @@ use super::moves::{now, opener};
 use super::*;
 use meridian_changes::assignment;
 use meridian_changes::groups::{owner, Groups};
+use meridian_changes::scratch::silence::Silence;
 use meridian_changes::seat::Seat;
 use meridian_domain::v1::MoveLakePartitionRequest;
 use meridian_lake::partition_moves::{Asked, Ended, Mover, Refused, Settings};
@@ -677,4 +678,48 @@ impl tracing::Subscriber for Said {
     }
     fn enter(&self, _: &tracing::span::Id) {}
     fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// A move by hand whose check one of the lake's databases does not answer:
+/// refused UNAVAILABLE with a retry-after, nothing recorded, and answered
+/// asked again of one that does. What asking again does not end, a relation
+/// the database does not have, has none.
+#[test]
+fn a_move_checked_with_a_database_silent_is_told_when_to_ask_again() {
+    clocked();
+    let urls = databases(2);
+    let record = recorded("lake-told", &urls, 2);
+    let members = all(&urls, 2, &record);
+    let whole = owned("told", &[(2, 0)]);
+    let row = vec![trade(&whole, "t0", "BTC-USD", 10)];
+    members[0].lake.record(&whole, row, 1_000).unwrap();
+    let status = |refused: &Refused| {
+        let said = refused.on_the_bus();
+        let (status, ..) = meridian_bus::read_refusal_status(&said).expect(&said);
+        assert_eq!(status, meridian_bus::RefusalStatus::Unavailable, "{said}");
+        meridian_bus::refusal_retry_after(&said)
+    };
+    let silence = Silence::before(&urls[0]);
+    let reached = [silence.through(&urls[0]), urls[1].to_string()];
+    let stores = stores_of(&reached, Groups::new(0, 2).unwrap(), 2);
+    // Never dropped: a session with a server that never answers waits for
+    // it as it ends.
+    std::mem::forget(stores.clone());
+    let groups = stores[0].groups();
+    let over = Mover::new(stores, groups, Settings::default(), Arc::new(SystemClock))
+        .through_record(opener(&record), Arc::clone(&members[0].seated));
+    silence.falls();
+    let refused = asked(&over, &whole, 1).unwrap_err();
+    assert_eq!(status(&refused), Some(1), "{refused:?}");
+    let mover = mover(&members, &record);
+    let run = |sql: &str| {
+        let mut client = postgres::Client::connect(&urls[0], postgres::NoTls).unwrap();
+        client.batch_execute(sql).unwrap();
+    };
+    run("ALTER TABLE lake_partition RENAME TO lake_partition_away");
+    let refused = asked(&mover, &whole, 1).unwrap_err();
+    run("ALTER TABLE lake_partition_away RENAME TO lake_partition");
+    assert!(refused.words.contains("[sqlstate 42P01]"), "{refused:?}");
+    assert_eq!(status(&refused), None, "{refused:?}");
+    assert_eq!(asked(&mover, &whole, 1), Ok(0), "asked once it answers");
 }

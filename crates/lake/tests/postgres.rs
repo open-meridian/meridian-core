@@ -8210,7 +8210,7 @@ struct Members {
 
 /// A member's stores of both databases, sharing `groups`.
 fn stores_of(
-    urls: &[Scratch],
+    urls: &[impl std::ops::Deref<Target = str>],
     groups: meridian_changes::groups::Groups,
     pool: u32,
 ) -> Vec<Arc<PostgresStore>> {
