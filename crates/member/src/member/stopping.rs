@@ -60,6 +60,24 @@ impl Default for Drain {
     }
 }
 
+/// A drain under way, by which what this process holds is answered sooner
+/// ([`moves::draining`]): over as it ends, and where the task that waits on
+/// it is dropped, or every later hold would end at this one's bound.
+struct UnderWay;
+
+impl UnderWay {
+    fn until(ends: std::time::Instant) -> Self {
+        moves::draining(Some(ends));
+        Self
+    }
+}
+
+impl Drop for UnderWay {
+    fn drop(&mut self) {
+        moves::draining(None);
+    }
+}
+
 impl Drain {
     fn leave_owners(&self) {
         if let Some(bus) = self.bus.get() {
@@ -85,9 +103,10 @@ impl Drain {
             }
             let mut left = self.left.lock().await;
             let began = meridian_clock::moment();
-            moves::draining(Some(meridian_clock::steady_moment() + *left));
-            let unanswered = bus.answered(*left).await;
-            moves::draining(None);
+            let unanswered = {
+                let _under_way = UnderWay::until(meridian_clock::steady_moment() + *left);
+                bus.answered(*left).await
+            };
             *left = left.saturating_sub(began.elapsed());
             if unanswered > 0 {
                 tracing::warn!(

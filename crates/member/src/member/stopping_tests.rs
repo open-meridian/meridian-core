@@ -157,6 +157,22 @@ async fn a_drain_ends_at_its_bound_whatever_is_unanswered() {
     assert_eq!(holds[1], Duration::ZERO, "{holds:?}");
 }
 
+/// A drain whose task is dropped as it waits is over: what is held after it
+/// is held for its whole hold (the review of the landing's members, F1).
+#[tokio::test(start_paused = true)]
+async fn a_drain_dropped_as_it_waits_ends_no_later_hold() {
+    let (told, _, _, serving_on) = a_leased_writer().await;
+    told.unanswered.store(1, Ordering::SeqCst);
+    let draining = tokio::spawn(async move { serving_on.drain().await });
+    meridian_clock::wait(Duration::from_millis(50)).await;
+    let until = meridian_clock::steady_moment() + super::DRAINS_AT_MOST;
+    let held = meridian_changes::moves::held_until;
+    assert!(held(until) < until, "its drain is under way");
+    draining.abort();
+    assert!(draining.await.unwrap_err().is_cancelled());
+    assert_eq!(held(until), until);
+}
+
 /// A handler that never returns, the next renewal due as the drain begins,
 /// and a standby beside it, all at the chart's default durations: the
 /// lease is renewed through the whole drain, and its standby takes nothing.
