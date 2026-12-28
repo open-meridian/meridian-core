@@ -186,6 +186,25 @@ fn an_open_owed_past_a_lowered_count_is_moved_on_from_its_copy() {
     }
 }
 
+/// Its row there back as an earlier stay left it, at the close and with none
+/// of its latest versions: no copy to move it on from. Held as it is, and
+/// once the count is raised again copied from its source and opened.
+#[test]
+fn an_open_owed_past_a_lowered_count_is_not_moved_on_without_its_latest_versions() {
+    let (made, closed) = owed_to_group_2("lake-lowered-stay", NO_STREAM);
+    let latest = |d: usize| super::latest_lost::latest_rows(&made.urls[d], &made.range);
+    let whole = latest(0);
+    set(&made.urls[2], &made.range, "writer_group = 0");
+    super::latest_lost::latest_as(&made.urls[2], &made.range, &[]);
+    let stores = made.stores(0, 2);
+    let mover = made.mover_over(stores.clone(), "lake-0-lowered", 2);
+    let words = made.unchanged(&mover, &stores, 2);
+    assert!(words.contains("writer groups to 3 again"), "{words}");
+    made.mover("lake-0-back", 3).finish_or_undo();
+    made.served(2, 2, closed);
+    assert_eq!(latest(2), whole);
+}
+
 /// The same by hand, to the group the count places it in.
 #[test]
 fn an_open_owed_past_a_lowered_count_is_moved_on_by_hand() {

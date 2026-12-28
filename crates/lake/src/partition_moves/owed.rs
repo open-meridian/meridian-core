@@ -326,7 +326,9 @@ impl Mover {
                 let words = past_the_count(partition, row, why);
                 Owed::Hold(words, self.beside(here, Vec::new()), Found::Waits)
             }
-            Owed::Switch(source, left) if whole => {
+            // Not from a copy that names another group and is owed again from
+            // another database: it is not whole here.
+            Owed::Switch(source, left) if whole && (own || Arc::ptr_eq(source, here)) => {
                 Owed::On(Some(left).filter(|_| Arc::ptr_eq(source, here)))
             }
             Owed::Switch(..) | Owed::From(..) => {
@@ -670,17 +672,19 @@ impl Mover {
                 Found::Mismatch,
             ));
         }
-        let source = match tip.writer_group {
+        // Neither of these: an abort found after its source let go, or a
+        // stale mover's let-go under a row already undone.
+        let owed = match tip.writer_group {
             Some(named) if named == group => {
-                return Ok(self.let_go_here(partition, row, here, tip, &rows, source))
+                self.let_go_here(partition, row, here, tip, &rows, source)
             }
-            Some(named) => named_here(named),
-            None => None,
+            Some(named) => named_here(named).unwrap_or(Owed::Reopen),
+            None => Owed::Reopen,
         };
-        // None: an abort found after its source let go, or a stale mover's
-        // let-go under a row already undone: opened again from its own rows
-        // (4.2, Abort).
-        Ok(source.unwrap_or(Owed::Reopen))
+        Ok(match owed {
+            Owed::Reopen => self.reopened_whole(partition, row, (here, tip), &rows, by, from),
+            owed => owed,
+        })
     }
 
     /// What `partition` is owed where it is let go in `here`, the database

@@ -34,6 +34,8 @@ mod let_go_again;
 mod looks;
 #[path = "closes/lower.rs"]
 mod lower;
+#[path = "closes/moved_home.rs"]
+mod moved_home;
 #[path = "closes/no_rows.rs"]
 mod no_rows;
 #[path = "closes/not_known.rs"]

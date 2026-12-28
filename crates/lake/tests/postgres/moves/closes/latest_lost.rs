@@ -8,14 +8,14 @@ use super::*;
 use crate::moved_reads::{priced_at, rated, written_on};
 
 /// `dataset`'s every row of `lake_latest` at `url`, each whole.
-fn latest_rows(url: &str, dataset: &str) -> Vec<String> {
+pub(super) fn latest_rows(url: &str, dataset: &str) -> Vec<String> {
     let sql = "SELECT to_jsonb(l)::text FROM lake_latest l WHERE dataset = $1 ORDER BY row_key";
     let rows = session(url).query(sql, &[&dataset]).unwrap();
     rows.iter().map(|row| row.get(0)).collect()
 }
 
 /// `latest` all that `lake_latest` holds of `dataset` at `url`.
-fn latest_as(url: &str, dataset: &str, latest: &[String]) {
+pub(super) fn latest_as(url: &str, dataset: &str, latest: &[String]) {
     let mut client = session(url);
     client
         .execute("DELETE FROM lake_latest WHERE dataset = $1", &[&dataset])
