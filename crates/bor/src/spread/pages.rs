@@ -15,8 +15,9 @@ pub(super) trait Filled: Default {
     fn set_cursor(&mut self, cursor: String);
     fn as_of(&mut self) -> &mut Mark;
     fn take(&mut self, other: Self);
-    /// The accounts whose rows it holds, of a page a replica may answer:
-    /// none of another, whose answers are the primary's alone.
+    /// The accounts its rows name, where a replica may answer it: none of an
+    /// order's history, which replicas answer too and whose rows name none,
+    /// nor of a page that is the primary's alone.
     fn accounts(&self) -> BTreeSet<&str> {
         BTreeSet::new()
     }
