@@ -329,9 +329,8 @@ impl Mover {
             // Not from a copy that names another group and is owed again from
             // another database: it is not whole here.
             Owed::Switch(source, left) if whole && (own || Arc::ptr_eq(source, here)) => {
-                let without = own.then(|| self.without_latest(partition, row, here, by));
                 let on = Owed::On(Some(left).filter(|_| Arc::ptr_eq(source, here)));
-                without.flatten().unwrap_or(on)
+                self.without_latest(partition, row, here, by).unwrap_or(on)
             }
             Owed::Switch(..) | Owed::From(..) => {
                 let open = match owed {
@@ -683,10 +682,15 @@ impl Mover {
             Some(named) => named_here(named).unwrap_or(Owed::Reopen),
             None => Owed::Reopen,
         };
-        Ok(match owed {
-            Owed::Reopen => self.reopened_whole(partition, row, (here, tip), &rows, by, from),
-            owed => owed,
-        })
+        // Opened from the rows it has here: they are asked for first.
+        let from_here = match &owed {
+            Owed::Reopen => true,
+            Owed::Switch(source, _) => Arc::ptr_eq(source, here),
+            _ => false,
+        };
+        let instead =
+            from_here.then(|| self.not_from_here(partition, row, (here, tip), &rows, by, from));
+        Ok(instead.flatten().unwrap_or(owed))
     }
 
     /// What `partition` is owed where it is let go in `here`, the database

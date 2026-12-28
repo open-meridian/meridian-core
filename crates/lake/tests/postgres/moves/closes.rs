@@ -42,6 +42,8 @@ mod no_rows;
 mod not_known;
 #[path = "closes/onward.rs"]
 mod onward;
+#[path = "closes/opens_asked.rs"]
+mod opens_asked;
 #[path = "closes/source_token.rs"]
 mod source_token;
 #[path = "closes/strays.rs"]
