@@ -149,6 +149,9 @@ struct Reading<T> {
     of: Arc<Count<T>>,
     changes: u64,
     began: Instant,
+    /// Whether another writer group commits to what it counts, which no one
+    /// tells this one.
+    several: bool,
     ended: bool,
 }
 
@@ -163,8 +166,10 @@ impl<T> Reading<T> {
                 now.failed = None;
                 now.failed_in_a_row = 0;
                 now.paused_until = None;
-                // Behind already where a batch committed while it was read.
-                now.behind_since = (now.changes != self.changes).then_some(self.began);
+                // Behind already where a batch committed while it was read,
+                // or where one may have that this member is not told of.
+                let behind = self.several || now.changes != self.changes;
+                now.behind_since = behind.then_some(self.began);
                 now.held = Some(read);
             }
             Err(why) => now.failed(why),
@@ -222,10 +227,13 @@ impl<T: Clone> Count<T> {
     /// record, `read`, begun here where none is under way and run off this
     /// asker's path, in its `turn` among the counts. A wait for that answer
     /// is one of its request's `waits`: what the request did before it is not
-    /// counted.
+    /// counted. `several` writer groups: what is held is behind from the
+    /// moment its read began, since no commit of another group's says so
+    /// here.
     pub(super) fn asked(
         self: &Arc<Self>,
         turn: &Arc<Turn>,
+        several: bool,
         waits: &Waits,
         behind_at_most: Duration,
         read: impl FnOnce() -> Result<T> + Send + 'static,
@@ -239,7 +247,7 @@ impl<T: Clone> Count<T> {
             if behind.is_none_or(|since| since.elapsed() <= behind_at_most) {
                 let held = held.clone();
                 if behind.is_some() && now.may_begin() {
-                    self.read_off_the_askers_path(&mut now, turn, read);
+                    self.read_off_the_askers_path(&mut now, turn, several, read);
                 }
                 noted::memory("catalogue");
                 return Ok(held);
@@ -259,7 +267,7 @@ impl<T: Clone> Count<T> {
                     now.failed.as_deref().unwrap_or("its last read failed")
                 )));
             }
-            self.read_off_the_askers_path(&mut now, turn, read);
+            self.read_off_the_askers_path(&mut now, turn, several, read);
         }
         if now.ended == ended {
             now = waits.for_room(|until| self.once_ended(now, ended, until))?;
@@ -312,6 +320,7 @@ impl<T: Clone> Count<T> {
         self: &Arc<Self>,
         now: &mut Counted<T>,
         turn: &Arc<Turn>,
+        several: bool,
         read: impl FnOnce() -> Result<T> + Send + 'static,
     ) where
         T: Send + 'static,
@@ -325,6 +334,7 @@ impl<T: Clone> Count<T> {
                     of: count.clone(),
                     changes: 0,
                     began: Instant::now(),
+                    several,
                     ended: false,
                 };
                 let _turn = turn.take();

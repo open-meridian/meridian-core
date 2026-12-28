@@ -11,8 +11,10 @@
 //! - **Listings**: a chain's series per underlying and dataset, as of now.
 //! - **The catalogue's counts**, which `list-datasets` answers beside the
 //!   configuration the lake already holds: from memory while no batch has
-//!   changed a dataset since they were read. Once one has, what is held is
-//!   still answered, at most [`COUNTS_BEHIND_AT_MOST`] behind the batch,
+//!   changed a dataset since they were read. Once one has -- with several
+//!   writer groups, whose commits no one tells it, from the moment the read
+//!   of them began -- what is held is still answered, at most
+//!   [`COUNTS_BEHIND_AT_MOST`] behind the batch,
 //!   and the asking begins a read of it from the record off the asker's
 //!   path: one read of each count at a time ([`Count`]) and one read of any
 //!   of them at a time ([`Turn`]). An asker waits for that read only where
@@ -530,6 +532,11 @@ impl HotStore {
         self.quality.changed();
     }
 
+    /// Whether another writer group commits to the lake beside this one.
+    fn several(&self) -> bool {
+        self.groups.read().expect("groups poisoned").several()
+    }
+
     /// The quality counts, a wait for another's read of them ending at
     /// `until`, and what is held answered while no further behind than
     /// `behind_at_most`: what a test of either bound asks.
@@ -542,6 +549,7 @@ impl HotStore {
         let inner = self.inner.clone();
         self.quality.asked(
             &self.counts_turn,
+            self.several(),
             &Waits::of_one_until(until),
             behind_at_most,
             move || inner.quality_counts(),
@@ -1188,6 +1196,7 @@ impl Store for HotStore {
         let inner = self.inner.clone();
         self.unconverted.asked(
             &self.counts_turn,
+            self.several(),
             &Waits::of_this_request(),
             COUNTS_BEHIND_AT_MOST,
             move || inner.unconverted_counts(),
@@ -1218,6 +1227,7 @@ impl Store for HotStore {
         let inner = self.inner.clone();
         self.closed_day.asked(
             &self.counts_turn,
+            self.several(),
             &Waits::of_this_request(),
             COUNTS_BEHIND_AT_MOST,
             move || inner.closed_day_counts(),
@@ -1228,6 +1238,7 @@ impl Store for HotStore {
         let inner = self.inner.clone();
         self.quality.asked(
             &self.counts_turn,
+            self.several(),
             &Waits::of_this_request(),
             COUNTS_BEHIND_AT_MOST,
             move || inner.quality_counts(),
