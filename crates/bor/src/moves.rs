@@ -657,12 +657,11 @@ fn moved_by(
     // The partitions the book holds a head of, as its databases say -- never
     // this member's count alone, which a member started before a raised
     // `bor.partitions` still holds (CI 43636763392, ha: "the book has no
-    // partition P1: P0 to P0" after the raise to four).
+    // partition P1: P0 to P0" after the raise to four). One that does not
+    // answer is never read as "no such partition" (M2 section 5, rule 8).
     let count = store.partition_count();
     let held = (0..count).any(|n| crate::store::partition_named(n) == target)
-        || store.heads().is_ok_and(|heads| {
-            heads.contains_key(target) && target != crate::store::CONTROL_PARTITION
-        });
+        || (target != crate::store::CONTROL_PARTITION && store.heads()?.contains_key(target));
     if !held {
         return Err(invalid(
             "target_partition",
