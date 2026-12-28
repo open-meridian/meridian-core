@@ -174,10 +174,8 @@ async fn a_token_lost_beside_a_let_go_row_is_back_with_the_next_page() {
 }
 
 /// Finding 1 (b): a page missed, the writer read past the page heard to
-/// another owner's change, the one row read for it unanswered. Its page is
-/// then of no higher epoch than what was applied, and `control`'s is as it was.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_token_lost_as_a_catch_up_runs_ahead_is_back_with_a_look() {
+/// another owner's change, the one row read for it unanswered.
+async fn read_past_the_page_heard() -> (Arc<Record>, Reader) {
     let record = Record::of(&[("P0", 90)]);
     record.lose("P0", 93, 7);
     record.head("P0", 90);
@@ -190,7 +188,42 @@ async fn a_token_lost_as_a_catch_up_runs_ahead_is_back_with_a_look() {
     meridian_changes::publish(&reader.bus, "book", 91, &heard);
     until("read to 93", || reader.changes() == [91, 92, 93]).await;
     reader.rows.named_refused.store(false, Ordering::SeqCst);
+    (record, reader)
+}
+
+/// The last change's page is then of no higher epoch than what was applied,
+/// and `control`'s is as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_lost_as_a_catch_up_runs_ahead_is_back_with_a_look() {
+    let (record, reader) = read_past_the_page_heard().await;
     meridian_changes::publish(&reader.bus, "book", 92, &[written(&record, 93, 7)]);
+    until("the owner's token marked", || reader.mark() == at(1, 7, 93)).await;
+}
+
+/// That page never heard, the partition quiet from then on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_lost_as_a_catch_up_runs_ahead_is_back_with_no_further_page() {
+    let (_, reader) = read_past_the_page_heard().await;
+    until("the owner's token marked", || reader.mark() == at(1, 7, 93)).await;
+}
+
+/// The same, the page's own read refused: the tick reads the gap.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_lost_as_the_tick_reads_a_gap_is_back_with_no_further_page() {
+    let record = Record::of(&[("P0", 90)]);
+    record.lose("P0", 93, 7);
+    record.head("P0", 90);
+    let reader = Reader::of(&record, Some((1, 2)), at(1, 2, 90), |_| {}).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    reader.rows.named_refused.store(true, Ordering::SeqCst);
+    record.refuse("P0", true);
+    let asked = reader.read().len();
+    meridian_changes::publish(&reader.bus, "book", 91, &[written(&record, 92, 2)]);
+    until("its read refused", || reader.read().len() > asked).await;
+    *reader.rows.token.lock().unwrap() = Some((1, 7));
+    record.head("P0", 93);
+    record.refuse("P0", false);
+    until("read to 93", || reader.changes() == [91, 92, 93]).await;
     until("the owner's token marked", || reader.mark() == at(1, 7, 93)).await;
 }
 
