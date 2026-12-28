@@ -21,6 +21,8 @@ mod control;
 mod expiry;
 #[path = "silent/handlers.rs"]
 mod handlers;
+#[path = "silent/held_books.rs"]
+mod held_books;
 #[path = "silent/not_begun.rs"]
 mod not_begun;
 #[path = "silent/opens.rs"]

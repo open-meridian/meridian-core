@@ -1161,6 +1161,20 @@ pub trait Store: Send + Sync {
         held: meridian_changes::token::Token,
     ) -> Result<meridian_changes::held::Shown>;
 
+    /// The token its commits in `partition` go under in store database
+    /// `database` (M2 2.3: a token per item); absent where it has none.
+    fn partition_token(&self, partition: &str, database: usize) -> meridian_changes::token::Token;
+
+    /// [`Store::head_shows`], of `partition`'s own head in store database
+    /// `database`: never `Held` where a move let it go
+    /// ([`meridian_changes::held::items`]).
+    fn partition_shows(
+        &self,
+        partition: &str,
+        database: usize,
+        held: meridian_changes::token::Token,
+    ) -> Result<meridian_changes::held::Shown>;
+
     /// Follow the database's timeline (contract v30, stage C; the
     /// resilience spec's section 3): on a new one every partition's epoch
     /// raised as a takeover raises it and adopted, the takeover recorded
