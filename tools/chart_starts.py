@@ -405,9 +405,9 @@ def self_test() -> int:
     leader = {"name": "d-0", "role": "leader", "state": "running"}
     standby = {"name": "d-1", "role": "sync_standby", "state": "streaming"}
 
-    def decided(members: list, pending: str, runs: str, me: str = "d-0", held: str = chart) -> str:
+    def decided(members: list, pending: str, runs: str, me: str = "d-0", held: str = chart, **cluster) -> str:
         return subprocess.run([sys.executable, "-c", decide, me, pending, runs, held], text=True,
-                              input=json.dumps({"members": members}), capture_output=True).stdout.strip()
+                              input=json.dumps(dict(cluster, members=members)), capture_output=True).stdout.strip()
     old = "max_connections=303 max_locks_per_transaction=512 "
     low = "max_connections=107 max_locks_per_transaction=256 "
     high = json.dumps({"postgresql": {"parameters": {"max_connections": 303, "max_locks_per_transaction": 512}}})
@@ -499,8 +499,7 @@ def self_test() -> int:
 
     def each(members: list, runs: dict, held: str) -> list[str]:
         return [decided(members, "0", runs[m["name"]], me=m["name"], held=held) for m in members]
-    by_hand = ("wait: the leader runs above what the cluster holds, and no handover lowers it: restart it in place by "
-               "hand (patronictl restart), and its standbys follow of themselves")
+    in_place = "wait: the leader, to restart in place for a lowered setting once "
     file_waits = ("wait: a standby running above what the cluster holds, until its own control file holds no more "
                   "than the held value of: ")
     leader_waits = "wait: a standby running above what the cluster holds, until the leader is listed running"
@@ -518,7 +517,8 @@ def self_test() -> int:
         # Rule 2, lowered only: never a handover.
         lows = [d0] + [dict(m, **down) for m in standbys]
         said = decided([dict(d0, **down)] + lows[1:], "0", old, held=chart)
-        expect(f"{shape}, lowered: the leader is handed over to nobody: {said}", said == by_hand)
+        expect(f"{shape}, lowered: the leader is handed over to nobody, and beside pods that publish no tag (a "
+               f"release before this one) it waits: {said}", said.startswith(in_place + "its own pod"))
         # Rule 3: a standby restarts only once its own control file holds no
         # more than the held value of every setting it runs above.
         for file, still in ((at_old, "max_connections, max_locks_per_transaction"),
@@ -591,6 +591,61 @@ def self_test() -> int:
     said = decided([dict(d0, **up), d1, dict(d2, state=""), dead], "0", low, held=high)
     expect(f"raised: a dead standby of the quorum still does: {said}",
            said == "wait: the leader, to hand over once every other member runs: d-2 ()")
+    # Rule 2 (1227x): the leader above only restarts in place, first, only
+    # where the roll that lowered the setting is over -- by the tag each
+    # member publishes of its own pod: the two values its pod was made with
+    # and the members it was made for -- the cluster is not paused, and its
+    # own pg_stat_replication (`streams`) shows streaming every listed member
+    # of the quorum.
+    def pod(connections=107, locks=256, count=3) -> dict:
+        return {"meridian-pod": f"max_connections={connections} max_locks_per_transaction={locks} members={count}"}
+
+    def tagged(members: list, **made) -> list:
+        return [dict(m, tags=dict(m.get("tags") or {}, **pod(**made))) for m in members]
+    streams = old + "streams=d-1,d-2 "
+    ha = tagged([dict(d0, **down), dict(d1, **down), dict(d2, **down)])
+    said = [decided(ha, "0", streams), decided(tagged([dict(d0, **down), d1, d2]), "0", streams),
+            decided(tagged([d0, dict(d1, **down), d2]), "2", streams)]
+    expect(f"lowered, the roll over: the leader restarts in place, first, its standbys pending for it or not, as "
+           f"Patroni's own pending or for whatever it holds: {said}", said == ["restart", "restart", "restart-whatever"])
+    said = decided(ha[:2] + tagged([dict(d2, **down)], connections=303, locks=512), "0", streams)
+    expect(f"lowered: a member whose pod is still the old release's holds the leader (the review's finding 5): {said}",
+           said == in_place + "every listed member's pod is of the release its own is: d-2 (streaming)")
+    said = decided(ha[:2] + [dict(d2, **down)], "0", streams)
+    expect(f"lowered: so does a member that publishes no tag: {said}", said.startswith(in_place + "every listed"))
+    said = [decided([dict(d0, **down)] + ha[1:], "0", streams),
+            decided(tagged([dict(d0, **down)], connections=303, locks=512) + ha[1:], "0", streams)]
+    expect(f"lowered: a leader whose own pod publishes no tag, or the old release's, waits: {said}",
+           all(one.startswith(in_place + "its own pod") for one in said))
+    led = tagged([dict(d1, role="leader", state="running", **down), dict(d2, **down)], count=2)
+    said = decided(led, "0", old + "streams=d-2 ", me="d-1")
+    expect(f"lowered: member 0 not listed, the roll is not over: {said}", said == in_place + "member 0 is listed")
+    said = decided(ha[:2], "0", old + "streams=d-1 ")
+    expect(f"lowered: fewer members listed than the pod was made for: {said}",
+           said == in_place + "as many members are listed as its pod was made for: 2 of 3")
+    said = decided(ha, "0", streams, pause=True)
+    expect(f"lowered: a paused cluster's leader is not restarted: {said}", said == in_place + "the cluster is not paused")
+    said = [decided(ha, "0", old + "streams=d-1 "), decided(ha, "0", old)]
+    expect(f"lowered: a listed member this server does not show streaming holds the leader: {said}",
+           said == [in_place + "this server shows them streaming from it: d-2 (streaming)",
+                    in_place + "this server shows them streaming from it: d-1 (streaming), d-2 (streaming)"])
+    four = tagged([dict(d0, **down), d1, d2, dead], count=4)
+    said = [decided(four, "0", streams), decided(tagged([dict(d0, **down), dict(replica, state="")], count=2), "0",
+                                                 old + "streams= ")]
+    expect(f"lowered: a dead read replica, listed, holds back no leader: {said}", said == ["restart"] * 2)
+    locks = why(max_locks_per_transaction=(512, 256))
+    mixed = json.dumps({"postgresql": {"parameters": {"max_connections": 400, "max_locks_per_transaction": 256}}})
+    after = tagged([dict(d0, role="quorum_standby", state="streaming", **locks),
+                    dict(d1, role="leader", state="running", **locks), dict(d2, **locks)], connections=400)
+    said = [decided(after, "0", "max_connections=400 max_locks_per_transaction=512 streams=d-0,d-2 " + at_old, me=me,
+                    held=mixed) for me in ("d-0", "d-1", "d-2")]
+    expect(f"one raised and one lowered: after the handover the lowering goes by rules 2 and 3: {said}",
+           said == [file_waits + "max_locks_per_transaction", "restart", file_waits + "max_locks_per_transaction"])
+    expect("the loop asks this server whom it shows streaming, and the start publishes its pod's tag in the one tags "
+           "block of the config it starts Patroni on, never in the mounted one",
+           "from pg_stat_replication where state = 'streaming'" in text and "  meridian-pod: " in text
+           and "} > /tmp/patroni.yml" in text and "config=/tmp/patroni.yml" in text
+           and "config=/etc/patroni/patroni.yml" not in text)
     # The loop. The leader is never shown pending here (the review's finding
     # 2): the standby restarts at the pass its control file holds the lower
     # values, not before. Still above after a restart Patroni answered, its

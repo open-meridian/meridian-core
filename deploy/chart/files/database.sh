@@ -76,11 +76,30 @@ control() {
 }
 # A record-read replica (contract v30, stage C): its tags -- nosync,
 # nofailover -- laid over the static half, for this member alone.
-config=/etc/patroni/patroni.yml
-if [ -f "/etc/patroni/read-replica-${POD_NAME}" ]; then
-  cat /etc/patroni/patroni.yml "/etc/patroni/read-replica-${POD_NAME}" > /tmp/patroni.yml
-  config=/tmp/patroni.yml
-fi
+# And for every member one tag of its own pod (consensus 1227x, point 1):
+# the two settings read only at start as this pod's own environment gives
+# them (PATRONI_DYNAMIC), and the number of members the release had this
+# pod started under (the chart's `members`, read once, here). GET /cluster
+# lists it of each member, and by it a leader knows the roll that lowered
+# such a setting is over (below). Written in the one `tags` block of the
+# config Patroni is started on, never in the mounted patroni.yml: that is
+# the release's, not this pod's, and Patroni reads its file again at each
+# reload, so an old pod would publish the new release's values.
+made=$(python3 -c '
+import json, sys
+held = (json.loads(sys.argv[1]).get("postgresql") or {}).get("parameters") or {}
+print("max_connections=%s max_locks_per_transaction=%s members=%s" % (
+    held.get("max_connections"), held.get("max_locks_per_transaction"), "".join(sys.argv[2].split())))
+' "${PATRONI_DYNAMIC}" "$(cat /etc/patroni/members 2>/dev/null || true)" 2>/dev/null || true)
+config=/tmp/patroni.yml
+{
+  cat /etc/patroni/patroni.yml
+  echo "tags:"
+  if [ -f "/etc/patroni/read-replica-${POD_NAME}" ]; then
+    grep -v '^tags:' "/etc/patroni/read-replica-${POD_NAME}" || true
+  fi
+  echo "  meridian-pod: \"${made}\""
+} > /tmp/patroni.yml
 patroni "$config" &
 pid=$!
 trap 'kill -TERM "$pid" 2>/dev/null; wait "$pid"; exit $?' TERM INT
@@ -121,9 +140,18 @@ trap 'kill -TERM "$pid" 2>/dev/null; wait "$pid"; exit $?' TERM INT
         # gives every setting's old and new value):
         #   1. Raised only: as above.
         #   2. Lowered only -- the leader runs above the held value of some
-        #      setting and below none: no handover lowers it. It is not
-        #      restarted of itself: it waits, saying once that it must be
-        #      restarted in place by hand.
+        #      setting and below none: the leader restarts in place, first,
+        #      no handover, not waiting for a standby pending only for a
+        #      lowering. Only where the roll that lowered it is over: its
+        #      own pod's tag (above) gives the held values, every listed
+        #      member carries that same tag, member 0 -- the last a roll
+        #      replaces -- is listed with it, and as many members are listed
+        #      as the tag counts. And only where /cluster does not say
+        #      pause, and this server's own pg_stat_replication shows in
+        #      state streaming, by application_name (Patroni gives a standby
+        #      its member's name), every listed member not tagged both
+        #      nosync and nofailover: Patroni's list is each pod's last
+        #      word, which a pod on a dead node keeps.
         #   3. A standby that differs only by running above restarts for it
         #      only where its own control file, read in that pass
         #      (pg_controldata: `max_connections setting`,
@@ -147,7 +175,8 @@ trap 'kill -TERM "$pid" 2>/dev/null; wait "$pid"; exit $?' TERM INT
         #      is still pending anything raised.
         # A member tagged both nosync and nofailover -- a record-read replica
         # -- is in no quorum and holds back no leader, down or not: not a
-        # raise's handover. Every other member does (consensus 1227x, 1).
+        # raise's handover, not a lowering's restart in place. Every other
+        # member does (consensus 1227x, 1).
         #
         # Whether a restart is pending here is asked of Postgres itself as
         # well as of Patroni (PR CI 43669650813, ha: the member the roll
@@ -184,7 +213,8 @@ trap 'kill -TERM "$pid" 2>/dev/null; wait "$pid"; exit $?' TERM INT
         decide='
 import json, sys
 me = sys.argv[1]
-members = json.load(sys.stdin).get("members", [])
+cluster = json.load(sys.stdin)
+members = cluster.get("members", [])
 here = len(sys.argv) > 2 and sys.argv[2] not in ("", "0")
 # What this server runs on ("name=value ...", nothing where it does not
 # answer) against the dynamic settings the cluster holds now, of the same
@@ -260,8 +290,27 @@ if mine.get("role") in leading:
     if pending:
         print("wait: the leader, after each standby still pending its own: " + named(pending))
     elif lowered:
-        print("wait: the leader runs above what the cluster holds, and no handover lowers it: restart it in place "
-              "by hand (patronictl restart), and its standbys follow of themselves")
+        once = "wait: the leader, to restart in place for a lowered setting once "
+        tag = (mine.get("tags") or {}).get("meridian-pod")
+        made = dict(pair.split("=", 1) for pair in str(tag or "").split() if "=" in pair)
+        apart = [m for m in others if (m.get("tags") or {}).get("meridian-pod") != tag]
+        shown = set(runs.get("streams", "").split(","))
+        unshown = [m for m in quorum if m.get("name") not in shown]
+        if not tag or any(made.get(name) != str(given.get(name)) for name in both):
+            print(once + "its own pod is of the release that lowered it (its tag: %s)" % (tag,))
+        elif apart:
+            print(once + "every listed member\x27s pod is of the release its own is: " + named(apart))
+        elif not any(m.get("name") == me.rsplit("-", 1)[0] + "-0" for m in members):
+            print(once + "member 0 is listed")
+        elif made.get("members") != str(len(members)):
+            print(once + "as many members are listed as its pod was made for: %d of %s"
+                  % (len(members), made.get("members")))
+        elif cluster.get("pause"):
+            print(once + "the cluster is not paused")
+        elif unshown:
+            print(once + "this server shows them streaming from it: " + named(unshown))
+        else:
+            print(restart)
     elif not any(not (m.get("tags") or {}).get("nofailover") for m in standbys):
         print(restart)
     elif all(healthy(m) for m in quorum):
@@ -318,7 +367,9 @@ else:
           # And the two settings read only at start that the chart gives,
           # as this server runs on them, and the cluster's dynamic settings
           # as Patroni holds them now.
-          runs=$(asked "select name || '=' || setting from pg_settings where name in ('max_connections', 'max_locks_per_transaction')" \
+          # With the members it shows streaming from it, by the names
+          # Patroni gives them (none on a standby).
+          runs=$(asked "select name || '=' || setting from pg_settings where name in ('max_connections', 'max_locks_per_transaction') union all select 'streams=' || coalesce(string_agg(application_name, ','), '') from pg_stat_replication where state = 'streaming'" \
             | tr '\n' ' ' || true)
           # And the same two as this server's control file holds them
           # (`file_...`), nothing where it is not read.

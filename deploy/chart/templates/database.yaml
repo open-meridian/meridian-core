@@ -292,6 +292,11 @@ metadata:
 data:
   database.sh: |
     {{- .Files.Get "files/database.sh" | nindent 4 }}
+  # The members the release runs this database with (the StatefulSet's
+  # replicas): each member's start reads it once, into the tag it publishes
+  # of its own pod (files/database.sh). Here, not in the pod's environment,
+  # so that a change of the count alone restarts no member, as before.
+  members: {{ ternary 1 (add 1 $standbys $readReplicas) $converting | quote }}
   {{- range $i := until $readReplicas }}
   # A record-read replica (contract v30, stage C): its own Patroni tags,
   # laid over the static half by database.sh for this member alone.
