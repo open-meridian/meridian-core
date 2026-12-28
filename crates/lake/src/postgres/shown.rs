@@ -9,15 +9,15 @@ use super::{unavailable, PostgresStore};
 use crate::store::Result;
 
 impl PostgresStore {
-    /// The seat's head, for [`crate::Store::head_shows`].
+    /// The seat's head, for [`crate::Store::head_shows`]: its group's own
+    /// row in this database ([`super::look::own_row`]).
     pub(super) fn seat_head_shows(&self, held: Token) -> Result<Shown> {
-        if self.groups.holds_control() {
-            let control = meridian_changes::CONTROL;
-            self.shown("lake_change_head WHERE partition = $3", &control, held)
-        } else {
-            // A group past the first: its own row's (step 3d).
-            let mine = self.groups.mine() as i32;
-            self.shown("lake_writer_group WHERE writer_group = $3", &mine, held)
+        match super::look::own_row(self.groups, self.database) {
+            None => {
+                let control = meridian_changes::CONTROL;
+                self.shown("lake_change_head WHERE partition = $3", &control, held)
+            }
+            Some(mine) => self.shown("lake_writer_group WHERE writer_group = $3", &mine, held),
         }
     }
 

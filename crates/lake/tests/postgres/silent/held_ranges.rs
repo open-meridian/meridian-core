@@ -6,7 +6,7 @@
 
 use super::super::moved_reads::split_on;
 use super::super::moves::closes::take_items_of;
-use super::super::moves::{opener, record_of};
+use super::super::moves::{now, opener, record_of};
 use super::super::split::seeded;
 use super::record::Record;
 use super::*;
@@ -235,4 +235,44 @@ fn a_dataset_first_written_after_it_was_asked_for_is_held_with_its_range() {
     let row = trade(&begun, "first", &a.low, 10);
     deaf.hot.record(&begun, vec![row], 9_000).unwrap();
     assert_eq!(deaf.held(&begun, &a.low), vec!["first"]);
+}
+
+/// A dataset of group 0's in database 1, whose `control` head is another
+/// group's: held there by group 0's own row. Moved home to database 0 by
+/// another process, which wrote a later row in it, none of the rows held
+/// from before the move are answered past a lease duration by the member
+/// whose map of the owners is from before it.
+#[test]
+fn a_dataset_moved_home_unheard_is_not_answered_from_memory_past_a_lease_duration() {
+    let a = across("lake-held-home", false);
+    let homing = another_of_zero("held-home");
+    let row = trade(&homing, "first", &a.low, 10);
+    a.zeros[1].record(&homing, vec![row], 1_000).unwrap();
+    for store in &a.zeros {
+        store.pin_owners().unwrap();
+        store.read_owners().unwrap();
+    }
+    let record = record_of("lake_held_home", &homing, 2, (0, 1));
+    let open = Record::behind(&record);
+    let (by, seated) = seat_of_zero(&a, &record);
+    for store in &a.zeros {
+        store.places_through_record(opener(&record), Arc::clone(&seated));
+    }
+    let deaf = Deaf::of(&a, &open, &by, &seated);
+    assert_eq!(deaf.held(&homing, &a.low), vec!["first"]);
+    let mover = a.mover().through_record(opener(&record), seated);
+    drop(mover.sweep());
+    assert_eq!(now(&record, &homing).database, Some(0), "moved home");
+    let later = trade(&homing, "later", &a.low, 9_000);
+    a.zero.record(&homing, vec![later], 9_000).unwrap();
+
+    deaf.clock.advance(LEASE);
+    for asked in 0..3 {
+        let (keys, _) = deaf.latest(&homing, &a.low).unwrap();
+        assert!(
+            keys.contains(&"later".to_string()),
+            "asked {asked}: the rows held from before the move were answered: {keys:?}"
+        );
+        deaf.hot.load_wanted();
+    }
 }
