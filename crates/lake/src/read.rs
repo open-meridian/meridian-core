@@ -1154,7 +1154,7 @@ pub fn rows_of(
     } else {
         store
             .rows_at(read.data_type, &kept, read.as_of_ns)
-            .map_err(|failed| failed.to_string())?
+            .map_err(|failed| failed.of_a_read(&read.sources))?
     }
     .into_iter();
     if found.len() != kept.len() {
@@ -1292,7 +1292,7 @@ pub fn choose(store: &dyn Store, read: &Read, against: &Against<'_>) -> Result<C
     if let Some(over) = refused {
         return Err(meridian_bus::overloaded(&over));
     }
-    stopped.map_err(|failed| failed.to_string())?;
+    stopped.map_err(|failed| failed.of_a_read(&read.sources))?;
     let Gather {
         tenor_seen,
         tenor_asked,

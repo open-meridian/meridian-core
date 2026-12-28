@@ -155,7 +155,7 @@ const LAKE: Store = Store {
                 ),
                 (
                     "postgres.rs",
-                    "remove_before",
+                    "remove_past",
                     2,
                     "retention's own raise, and its count of rows",
                 ),
@@ -239,7 +239,7 @@ const LAKE: Store = Store {
             named: &[
                 ("postgres.rs", "convert_page", 1, "a migration's page"),
                 ("postgres.rs", "offer_latest", 1, "the commit"),
-                ("postgres.rs", "remove_before", 2, "retention's"),
+                ("postgres.rs", "remove_past", 2, "retention's"),
                 (
                     "postgres/moves.rs",
                     "copy_range_from",

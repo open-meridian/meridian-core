@@ -282,7 +282,7 @@ pub const CANCELLED_QUERY: &str = "[sqlstate 57014]";
 /// What a store's error carries in its words when the database had no room
 /// in its shared lock table for the statement's locks (SQLSTATE 53200, out
 /// of shared memory): the statements beside it hold them until they commit.
-const OUT_OF_LOCKS: &str = "[sqlstate 53200]";
+pub const OUT_OF_LOCKS: &str = "[sqlstate 53200]";
 
 /// How long a request whose query was cancelled is told to wait.
 const CANCELLED_RETRY_AFTER_SECONDS: u32 = 5;
@@ -329,7 +329,7 @@ pub(crate) fn cancelled_for_load(topic: &str, answered: HandlerReply) -> Handler
         // The database's lock table full under the statements beside this
         // one (SQLSTATE 53200, out of shared memory): the same refusal for
         // load, the statement tried again once theirs commit (v31a.17).
-        // INTERIM(v32): past the history depth and reader count at which the commit-curve bench first met the lock shortage, a caller is answered overloaded here and a retry can't succeed, until v32 item 2's stage 2 closes the lake's recorded statement gaps (M4 section 2, row e)
+        // INTERIM(v33): a read of more months of history than the database's lock table can hold is refused, and no retry of it succeeds until database.brought.maxLocksPerTransaction is raised, until the read names the months it needs (M4 section 2, row e)
         Err(said) if said.contains(OUT_OF_LOCKS) => {
             tracing::warn!(
                 topic,

@@ -32,6 +32,7 @@
 
 pub mod aliases;
 pub mod config;
+pub(crate) mod gate;
 pub mod hot;
 pub(crate) mod leaves;
 pub mod migrations;
@@ -64,6 +65,7 @@ mod rates_tests;
 #[cfg(test)]
 mod tests;
 
+pub use gate::LockTables;
 pub use memory::MemoryStore;
 pub use postgres::PostgresStore;
 pub use store::{Store, StoreError};

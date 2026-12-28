@@ -32,6 +32,7 @@ mod budget;
 mod gate;
 mod settings;
 pub mod sweep;
+mod waits;
 
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -41,6 +42,7 @@ pub use gate::{Class, Gate, Turn};
 pub use settings::{
     Settings, BUDGET_PERCENT, BUDGET_PERCENT_ENV, LIMIT_ENV, SHED_PERCENT, SHED_PERCENT_ENV,
 };
+pub use waits::{Wait, Waits};
 
 /// A request refused for load: it waited its while for a turn or for room
 /// in the budget and found none, or it was the largest in flight above the
@@ -133,6 +135,8 @@ pub struct Admitted {
     caller: String,
     /// When its wait ends: [`WAIT`] after it came.
     waits_until: std::time::Instant,
+    /// What it waits for from here on.
+    waits: std::sync::Arc<Waits>,
 }
 
 impl Admitted {
@@ -144,6 +148,7 @@ impl Admitted {
             held.replace(Some(Waiting {
                 caller: self.caller.clone(),
                 until: self.waits_until,
+                waits: std::sync::Arc::clone(&self.waits),
             }))
         });
         struct Restore(Option<Waiting>);
@@ -160,11 +165,14 @@ impl Admitted {
 /// The request a thread answers, for whatever else it must wait for once
 /// admitted (the lake's place to build a whole answer): whose it is, and
 /// when its wait ends. A request waits [`WAIT`] in all from when it came,
-/// its turn and its room included, never that long again for each.
+/// its turn and its room included, never that long again for each: `until`
+/// is for a wait before it does anything, and one it may come to after it
+/// worked is counted by its `waits`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Waiting {
     pub caller: String,
     pub until: std::time::Instant,
+    pub waits: std::sync::Arc<Waits>,
 }
 
 thread_local! {
@@ -260,11 +268,13 @@ impl Process {
             .budget
             .reserve_async(FLOOR_BYTES + bytes, what, left)
             .await?;
+        let waits_until = started + WAIT;
         Ok(Admitted {
             turn,
             reservation,
             caller: caller.to_string(),
-            waits_until: started + WAIT,
+            waits_until,
+            waits: std::sync::Arc::new(Waits::of_one_whose_first_ends(waits_until)),
         })
     }
 }

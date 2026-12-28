@@ -1952,6 +1952,7 @@ name = "meridian-budget"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "meridian-clock",
  "tokio",
  "tracing",
 ]
@@ -2365,6 +2366,7 @@ dependencies = [
  "meridian-pb",
  "postgres",
  "prost 0.13.5",
+ "r2d2",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",

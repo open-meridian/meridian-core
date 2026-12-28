@@ -1,9 +1,12 @@
 //! The catalogue's counts as the hot layer holds them: each count's one read
 //! at a time ([`Count`]), and one read of any of them at a time ([`Turn`]).
 
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use meridian_clock::Deadline;
+
+use crate::postgres::Waits;
 use crate::store::{Result, StoreError};
 
 use super::noted;
@@ -218,11 +221,12 @@ impl<T: Clone> Count<T> {
     /// `behind_at_most`, or the answer of the one read of it from the
     /// record, `read`, begun here where none is under way and run off this
     /// asker's path, in its `turn` among the counts. A wait for that answer
-    /// ends at `until`, where the asker's request has an end to its wait.
+    /// is one of its request's `waits`: what the request did before it is not
+    /// counted.
     pub(super) fn asked(
         self: &Arc<Self>,
         turn: &Arc<Turn>,
-        until: Option<Instant>,
+        waits: &Waits,
         behind_at_most: Duration,
         read: impl FnOnce() -> Result<T> + Send + 'static,
     ) -> Result<T>
@@ -257,21 +261,8 @@ impl<T: Clone> Count<T> {
             }
             self.read_off_the_askers_path(&mut now, turn, read);
         }
-        while now.ended == ended {
-            now = match until {
-                None => self.landed.wait(now).expect("a count is poisoned"),
-                Some(until) => {
-                    let left = until.saturating_duration_since(Instant::now());
-                    if left.is_zero() {
-                        return Err(self
-                            .again("are being read, and this request waited its while for them"));
-                    }
-                    self.landed
-                        .wait_timeout(now, left)
-                        .expect("a count is poisoned")
-                        .0
-                }
-            };
+        if now.ended == ended {
+            now = waits.for_room(|until| self.once_ended(now, ended, until))?;
         }
         if let Some(why) = &now.failed {
             return Err(self.again(&format!(
@@ -285,6 +276,33 @@ impl<T: Clone> Count<T> {
             }
             None => Err(self.again("could not be read by the read this request waited for")),
         }
+    }
+
+    /// The count once a read of it ended after the `ended`th, waited for
+    /// until `until`, where the asker's request has an end to its wait.
+    fn once_ended<'a>(
+        &self,
+        mut now: MutexGuard<'a, Counted<T>>,
+        ended: u64,
+        until: Option<Deadline>,
+    ) -> Result<MutexGuard<'a, Counted<T>>> {
+        while now.ended == ended {
+            now = match until.map(|until| until.left()) {
+                None => self.landed.wait(now).expect("a count is poisoned"),
+                Some(left) if left.is_zero() => {
+                    return Err(
+                        self.again("are being read, and this request waited its while for them")
+                    )
+                }
+                Some(left) => {
+                    self.landed
+                        .wait_timeout(now, left)
+                        .expect("a count is poisoned")
+                        .0
+                }
+            };
+        }
+        Ok(now)
     }
 
     /// Begin the one read of it, on a thread of its own: it waits its `turn`

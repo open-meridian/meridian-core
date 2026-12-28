@@ -3895,6 +3895,7 @@ def migrated(s, when):
                            check=False).stdout.decode(errors="replace")
             print(f"R: {pod} said:\n{said}", flush=True)
         database_said(s, when)
+        start_only_said(when)
 
 
 def tls_turned_on(s):
@@ -3947,6 +3948,69 @@ def database_said(s, when):
            + (out("get", "endpoints", f"{FULL}-database", "-o", "jsonpath={.subsets}", check=False) or "none"))
     logs = kubectl("logs", f"job/{FULL}-preflight", "--all-containers", "--timestamps", "--tail=20", check=False)
     s.note(f"{when}: the preflight said: {logs.stdout.decode(errors='replace').strip()[-2000:] or 'nothing'}")
+
+
+START_ONLY = ("max_connections", "max_locks_per_transaction")
+# What of a member's log says how it came to its start-only settings: the
+# chart's own start (deploy/chart/files/database.sh), Patroni's lines, and
+# Postgres's on a start, a reload and a setting it cannot take.
+START_SAID = ("database.sh:", " INFO: ", " WARNING: ", " ERROR: ", " CRITICAL: ", "starting PostgreSQL",
+              "received SIGHUP", "cannot be changed without restarting", "database system is ",
+              "shutdown request")
+# Never an environment, a Secret or a connection string: a line that could
+# hold one (Patroni's own on a clone or a rewind, a traceback's) is withheld
+# whole, and counted.
+START_WITHHELD = ("password", "passwd", "secret", "token", "://", "conninfo", "dsn", "pgpass", "authorization",
+                  "user=", "environ", "bearer", "basic ")
+START_LINES = 160
+
+
+def start_lines(log):
+    """The lines of a database member's container log that say how its
+    server came to the settings it reads only at start (START_SAID), the
+    last START_LINES of them, each cut at 300 characters, and how many were
+    withheld because they could hold a credential (START_WITHHELD)."""
+    kept, withheld = [], 0
+    for line in log.splitlines():
+        if not any(word in line for word in START_SAID):
+            continue
+        if any(word in line.lower() for word in START_WITHHELD):
+            withheld += 1
+            continue
+        kept.append(line[:300])
+    return kept[-START_LINES:], withheld
+
+
+def start_only_said(when):
+    """Where a migration failed, or a member runs on another start-only
+    setting than the chart's (PR CI 52164723681, ha -> tolerant: member 0
+    at ha's 303 and 512 to the end, and no line of its pod kept to say
+    why): for each member, what its own start, Patroni and Postgres said
+    since its container began (start_lines), Patroni's list of the cluster,
+    and what its server holds of the two settings and whether pending a
+    restart. Printed, never asserted."""
+    members = [p["metadata"]["name"] for p in json.loads(out(
+        "get", "pods", "-l", f"app.kubernetes.io/instance={RELEASE},meridian.dev/component=database",
+        "-o", "json", check=False) or '{"items": []}')["items"]]
+    for member in sorted(members):
+        log = kubectl("logs", member, "-c", "postgres", "--timestamps", "--tail=-1", check=False, quiet=True)
+        lines, withheld = start_lines(log.stdout.decode(errors="replace"))
+        print(f"R: {when}: {member}'s start, Patroni and Postgres said (the last {len(lines)} such lines, "
+              f"{withheld} withheld):\n" + "\n".join(lines), flush=True)
+        names = ", ".join(f"'{name}'" for name in START_ONLY)
+        holds = kubectl("exec", "-i", member, "-c", "postgres", "--", "psql", "-X", "-q", "-At", "-U", "postgres",
+                        "-d", "postgres", check=False, quiet=True, input=(
+                            "select name, setting, pending_restart from pg_settings "
+                            f"where name in ({names}) order by name").encode())
+        print(f"R: {when}: {member}'s server holds (name|setting|pending_restart): "
+              + (" ".join(holds.stdout.decode(errors="replace").split()) or "no answer"), flush=True)
+    for member in sorted(members)[:1]:
+        listed = kubectl("exec", member, "-c", "postgres", "--",
+                         *as_postgres("patronictl", "-c", "/etc/patroni/patroni.yml", "list", "-e"),
+                         check=False, quiet=True)
+        print(f"R: {when}: Patroni's list, asked of {member}:\n"
+              + (listed.stdout.decode(errors="replace").strip()[-3000:] or f"no answer ({listed.returncode})"),
+              flush=True)
 
 
 def rollout_unfinished():
@@ -4115,13 +4179,16 @@ def connections_held(s, when):
     for -- refuses the new pods' connections once they pass it."""
     set_ = json.loads(out("get", "statefulset", f"{FULL}-database", "-o", "json"))
     container = next(c for c in set_["spec"]["template"]["spec"]["containers"] if c["name"] == "postgres")
-    counted = None
+    counted = locks = None
     for arg in container.get("args", []):
         if arg.startswith("max_connections="):
             counted = int(arg.split("=", 1)[1])
+        if arg.startswith("max_locks_per_transaction="):
+            locks = int(arg.split("=", 1)[1])
     for env in container.get("env", []):
         if env["name"] == "PATRONI_DYNAMIC":
-            counted = int(json.loads(env["value"])["postgresql"]["parameters"]["max_connections"])
+            given = json.loads(env["value"])["postgresql"]["parameters"]
+            counted, locks = int(given["max_connections"]), int(given["max_locks_per_transaction"])
     members = [p["metadata"]["name"] for p in json.loads(out(
         "get", "pods", "-l", f"app.kubernetes.io/instance={RELEASE},meridian.dev/component=database",
         "-o", "json"))["items"] if not p["metadata"].get("deletionTimestamp")]
@@ -4131,6 +4198,11 @@ def connections_held(s, when):
           f"{', '.join(f'{m} {n}' for m, n in allowed.items())}; {in_use} in use", flush=True)
     s.check(counted is not None and all(n == str(counted) for n in allowed.values()),
             f"{when}: every database member allows the {counted} connections the chart counted")
+    held = {member: psql("show max_locks_per_transaction", pod=member, quiet=True) for member in sorted(members)}
+    s.check(locks is not None and all(n == str(locks) for n in held.values()),
+            f"{when}: every database member runs on the chart's max_locks_per_transaction, {locks}: {held}")
+    if not (all(n == str(counted) for n in allowed.values()) and all(n == str(locks) for n in held.values())):
+        start_only_said(when)
     s.check(counted is not None and int(in_use or 0) < counted,
             f"{when}: {in_use} connections in use, under the {counted} allowed")
 

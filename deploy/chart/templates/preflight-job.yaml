@@ -201,6 +201,13 @@ spec:
                   name: {{ .Values.lake.database.existingSecret | default (include "meridian-runtime.databaseSecret" $) }}
                   key: {{ .Values.lake.database.key | default .Values.database.key }}
                   optional: true
+            {{- $lakes := int (include "meridian-runtime.storeDatabases" (dict "top" $ "component" "lake" "values" .Values.lake)) }}
+            {{- if gt $lakes 1 }}
+            # Its databases, of which the check reads this first alone: it
+            # says that the others' months were not counted.
+            - name: MERIDIAN_LAKE_DATABASES
+              value: {{ $lakes | quote }}
+            {{- end }}
             - name: MERIDIAN_DATABASE_URL
               valueFrom:
                 secretKeyRef:
@@ -246,10 +253,12 @@ spec:
             - name: MERIDIAN_PREFLIGHT_DATABASE_FILESYSTEM
               value: /database-volume
             {{- end }}
-            # And the connections it will allow once this upgrade is
-            # applied, which the memory is judged by.
+            # And the connections and the locks a transaction it will allow
+            # once this upgrade is applied, which the memory is judged by.
             - name: MERIDIAN_PREFLIGHT_DATABASE_MAX_CONNECTIONS
               value: {{ include "meridian-runtime.databaseMaxConnections" . | quote }}
+            - name: MERIDIAN_PREFLIGHT_DATABASE_MAX_LOCKS
+              value: {{ include "meridian-runtime.databaseMaxLocks" . | quote }}
             {{- with (include "meridian-runtime.databaseMemoryLimit" .) }}
             - name: MERIDIAN_PREFLIGHT_DATABASE_MEMORY
               value: {{ . | quote }}

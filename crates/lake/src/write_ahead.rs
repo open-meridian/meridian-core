@@ -503,8 +503,9 @@ impl Writer {
     /// The answers of a batch a move's switch held past the hold, or past
     /// the earliest of its callers' waits (spec 6.8; review c5r M2): each
     /// write this group answers refused OVERLOADED with a retry-after, as
-    /// a held write is. Nothing of it was committed and the stream keeps
-    /// it: taken again, its rows are committed then, and its plugin's
+    /// a held write is. It is not all recorded, though a part of it in
+    /// another of the lake's databases may be, and the stream keeps it:
+    /// taken again, its other rows are committed then, and its plugin's
     /// retry finds them unchanged.
     pub fn held_refusals(&self, batch: &[Taken]) -> Answers {
         self.answered(batch)
@@ -514,12 +515,32 @@ impl Writer {
                     Err(meridian_bus::refusal_retrying(
                         meridian_pb::v1::RefusalReason::Overloaded as i32,
                         meridian_changes::moves::HELD_RETRY_SECONDS,
-                        "a range of this write is held by a move's switch past the hold or its \
-                         caller's wait: nothing of it is committed yet; ask again",
+                        "this write is held, by a move's switch or for room in its database, \
+                         past the hold or its caller's wait: it is not all recorded yet; ask \
+                         again",
                     )),
                 )
             })
             .collect()
+    }
+
+    /// One write of a batch that failed, taken alone, and what it answers
+    /// where it is refused as held: nothing where the batch is of `unknown`
+    /// outcome and the lake's place is past the writer's, or could not be
+    /// read, for the write may be committed. The writer then goes on from
+    /// the lake's place.
+    pub fn take_alone(
+        &mut self,
+        write: Taken,
+        unknown: bool,
+    ) -> (Result<Answers, StoreError>, Answers) {
+        let mut held = self.held_refusals(std::slice::from_ref(&write));
+        let took = self.take(vec![write]);
+        let refused = matches!(took, Err(StoreError::Held(_)));
+        if refused && unknown && !matches!(self.taken_back(), Ok(false)) {
+            held.clear();
+        }
+        (took, held)
     }
 
     /// Whether the store's place in the stream is no longer the one the
@@ -1303,21 +1324,23 @@ async fn answer_when_settled(
 
 /// A batch taken, tried again while a range of it is held by a move's
 /// switch (step 3d; spec 6.8): refused whole while held, nothing committed,
-/// and taken again once the switch is done -- at most moves.holdSeconds, and
-/// never past the earliest of its callers' waits less the answer's way
-/// back -- then refused as held, and the writer answers each write of it
-/// that it answers OVERLOADED with a retry-after and goes on from its
-/// position (review c5r M2). Every
-/// dataset this group takes waits with it: a switch takes milliseconds. A
-/// batch refused for a range another group owns since the view was read is
-/// taken again at once on the corrected view.
+/// and taken again once the switch is done. It is begun again for at most
+/// moves.holdSeconds, and never past the earliest of its callers' waits less
+/// the answer's way back; then it is refused as held, and the writer answers
+/// each write of it that it answers OVERLOADED with a retry-after and goes on
+/// from its position (review c5r M2). Every dataset this group takes waits
+/// with it: a switch takes milliseconds. A batch refused for a range another
+/// group owns since the view was read is taken again at once on the corrected
+/// view.
+///
+/// INTERIM(v32): neither bound holds within one taking, which may wait as long as the store's pool does for room in the database's lock table or for a session: a caller whose own wait ends first is told its write's outcome is not known, as it is, since the write is published and may yet commit; ended by A2, which takes the stream off the write path
 pub async fn taken_past_a_switch(
     writer: &mut Writer,
     batch: Vec<Taken>,
 ) -> Result<Answers, StoreError> {
     let hold = meridian_changes::moves::hold();
     let began = std::time::Instant::now();
-    // Held for at most the hold, and never past the earliest of its
+    // Begun again for at most the hold, and never past the earliest of its
     // callers' waits less the answer's way back (spec 6.8; review c5r M2):
     // past that, refused Held, and the writer answers each such write
     // OVERLOADED with a retry-after ([`Writer::held_refusals`]).
@@ -1675,11 +1698,21 @@ async fn written_until_gone(
             }
         };
         let mut stall = Stall::new(STALL_AFTER);
+        // Taken from the stream and left to the next transaction.
+        let mut left = Vec::new();
         loop {
             let next = writer.next();
             place.store(next, Ordering::Relaxed);
-            let batch = match read(&mut messages, &mut stall, next, &mut stream, &writer).await {
-                Read::Batch(batch) => batch,
+            let came = if left.is_empty() {
+                read(&mut messages, &mut stall, next, &mut stream, &writer).await
+            } else {
+                Read::Batch(std::mem::take(&mut left))
+            };
+            let batch = match came {
+                Read::Batch(mut batch) => {
+                    left = cut(&lake, &mut batch).await;
+                    batch
+                }
                 Read::TakenBack => {
                     tracing::info!(
                         next,
@@ -1713,7 +1746,7 @@ async fn written_until_gone(
             // INTERIM(v32): a write to a dataset wholly in a lake database that answers waits in the stream behind one to a database that does not: its caller hears DEADLINE_EXCEEDED, or OVERLOADED with a retry-after, and a write not acknowledged may have been recorded; so do a write to a dataset whose ranges span writer groups, kept by the lake or not, or to one it keeps whose ranges span databases, and every write behind it, while database 0 is silent, its aliases read there, or, for a key about a record that replaced another, while a database holding one of the dataset's open ranges is, and any other too while those do not hold all of them, as before a range has moved home; one to a dataset not kept whose ranges are one writer group's and span databases holds nothing behind it, its rows passed over meanwhile with a warning and served to no reader; such a write sent to a member itself, kept or not, is refused UNAVAILABLE meanwhile, to be sent again; ended by A2, which lands with the lake's test a_write_to_the_first_database_is_acknowledged_while_the_second_is_silent green; the cluster check's pause of the lake is not asserted while this stands, and a run that keeps its bound says the registered gap was not met here, never that it is closed
             // Where a move's switch holds it past its bound, each write
             // this group answers is refused for it (review c5r M2).
-            let held = writer.held_refusals(&batch);
+            let mut held = writer.held_refusals(&batch);
             let took = taken_past_a_switch(&mut writer, batch).await;
             let took = match (took, each) {
                 // An unexpected database error: each write tried alone, in the
@@ -1722,21 +1755,30 @@ async fn written_until_gone(
                 // INTERIM(v32): a write to a range this writer holds and does not serve is refused here each time it is taken, with every row written beside it to its dataset's other ranges, so nothing behind it in the stream is recorded for this writer's group, its other ranges' writes too, until that range is served again; gone when v32 takes the stream off the write path
                 (
                     Err(
-                        StoreError::Unavailable(failed)
-                        | StoreError::Unserved(failed)
-                        | StoreError::RecordUnread(failed),
+                        failed @ (StoreError::Unavailable(_)
+                        | StoreError::Unserved(_)
+                        | StoreError::RecordUnread(_)),
                     ),
                     Some(each),
                 ) => {
+                    // Whether it may have committed, its answer lost.
+                    let mut unknown = matches!(failed, StoreError::Unavailable(_));
                     tracing::warn!(
-                        failed,
+                        %failed,
                         writes = each.len(),
                         "a batch from the write-ahead stream failed: each of its writes is tried alone"
                     );
                     let mut alone = Ok(Vec::new());
                     for write in each {
-                        match tokio::task::block_in_place(|| writer.take(vec![write])) {
+                        // Refused for it, those before it recorded.
+                        let took;
+                        (took, held) =
+                            tokio::task::block_in_place(|| writer.take_alone(write, unknown));
+                        match took {
                             Ok(answers) => {
+                                // Recorded from the writer's place: the
+                                // batch was not.
+                                unknown = false;
                                 answer_when_settled(&lake, &client, &mut writer, answers).await
                             }
                             Err(failed) => {
@@ -1771,6 +1813,34 @@ async fn written_until_gone(
                     break;
                 }
             }
+        }
+    }
+}
+
+/// `batch` cut to the writes one transaction records
+/// ([`Store::writes_a_transaction`]): the rest, left to the next.
+///
+/// [`Store::writes_a_transaction`]: crate::store::Store::writes_a_transaction
+pub async fn cut(lake: &Arc<Lake>, batch: &mut Vec<Taken>) -> Vec<Taken> {
+    if batch.len() < 2 {
+        return Vec::new();
+    }
+    let named: Vec<String> = batch.iter().map(|write| write.dataset.clone()).collect();
+    let lake = Arc::clone(lake);
+    let most = tokio::task::spawn_blocking(move || {
+        let named: Vec<&str> = named.iter().map(String::as_str).collect();
+        lake.writes_a_transaction(&named)
+    });
+    match most.await {
+        Ok(Ok(most)) => batch.split_off(most.max(1).min(batch.len())),
+        Ok(Err(failed)) => {
+            // Whole, as it came: its transaction says why.
+            tracing::debug!(%failed, "a write-ahead batch was not cut");
+            Vec::new()
+        }
+        Err(failed) => {
+            tracing::warn!(%failed, "a write-ahead batch was not cut");
+            Vec::new()
         }
     }
 }

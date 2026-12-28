@@ -1038,3 +1038,30 @@ class TheReadersCheckHoldsEveryReadAnsweredNotSomeHandedOn(unittest.TestCase):
 
     def test_too_few_reads_answered_the_price_served_is_a_fault(self):
         self.assertEqual(len(self.heard(run.UNKEPT_READS - 1)[0]), 1)
+
+class AMembersStartIsKeptWithoutItsCredentials(unittest.TestCase):
+    """PR CI 52164723681 (reconfigure, ha -> tolerant): member 0 ran on ha's
+    start-only settings to the end and no line of its pod was kept. What is
+    printed now is its start's, Patroni's and Postgres's lines alone, and
+    never one that could hold a credential."""
+
+    def test_the_lines_that_say_how_a_server_came_to_its_settings(self):
+        log = "\n".join([
+            "2026-12-27T20:38:01Z database.sh: Patroni's dynamic settings held to the chart's",
+            "2026-12-27T20:38:01Z 2026-12-27 20:38:01,100 INFO: No PostgreSQL configuration items changed, nothing to reload.",
+            "2026-12-27T20:38:02Z 2026-12-27 20:38:02.000 UTC [36] LOG:  parameter \"max_connections\" cannot be changed "
+            "without restarting the server",
+            "2026-12-27T20:38:02Z 2026-12-27 20:38:02.000 UTC [40] LOG:  statement: select 1",
+            "2026-12-27T20:38:03Z 2026-12-27 20:38:03,000 INFO: running pg_rewind from dbname=postgres user=u host=h",
+            "2026-12-27T20:38:03Z 2026-12-27 20:38:03,000 ERROR: could not connect to postgres://u:p@h/d",
+            "2026-12-27T20:38:03Z 2026-12-27 20:38:03,000 WARNING: PATRONI_SUPERUSER_PASSWORD is set",
+        ])
+        lines, withheld = run.start_lines(log)
+        self.assertEqual([line.split("Z ", 1)[1][:24] for line in lines],
+                         ["database.sh: Patroni's d", "2026-12-27 20:38:01,100 ", "2026-12-27 20:38:02.000 "])
+        self.assertEqual(withheld, 3)
+
+    def test_bounded(self):
+        lines, withheld = run.start_lines("\n".join(f"database.sh: {n} " + "x" * 400 for n in range(500)))
+        self.assertEqual((len(lines), withheld, max(map(len, lines))), (run.START_LINES, 0, 300))
+        self.assertTrue(lines[-1].startswith("database.sh: 499 "))

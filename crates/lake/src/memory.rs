@@ -79,6 +79,10 @@ pub struct MemoryStore {
     #[cfg(test)]
     #[allow(clippy::type_complexity)]
     written: Mutex<Option<std::sync::Arc<dyn Fn(&str) -> Result<()> + Send + Sync>>>,
+    /// The dataset whose next write commits and loses its answer, and how
+    /// long its writes are held from then.
+    #[cfg(test)]
+    unknown_then_held: Mutex<Option<(String, std::time::Duration)>>,
     /// What reading the ranges' owners again does, as a store's record
     /// corrects a member's view.
     #[cfg(test)]
@@ -157,6 +161,14 @@ impl MemoryStore {
     #[cfg(test)]
     pub(crate) fn on_write(&self, write: impl Fn(&str) -> Result<()> + Send + Sync + 'static) {
         *self.written.lock().unwrap() = Some(std::sync::Arc::new(write));
+    }
+
+    /// `dataset`'s next write commits, its answer lost, and its try again is
+    /// the first refused as held for `long`: a commit of unknown outcome as a
+    /// move begins its switch.
+    #[cfg(test)]
+    pub(crate) fn lose_answer_then_hold(&self, dataset: &str, long: std::time::Duration) {
+        *self.unknown_then_held.lock().unwrap() = Some((dataset.to_string(), long));
     }
 
     /// `read` run whenever the ranges' owners are read again: the record
@@ -532,6 +544,21 @@ impl Store for MemoryStore {
             .map(|at| crate::store::shard_at(shards, at))
             .collect();
         let fenced = self.shards.check(&stamps);
+        #[cfg(test)]
+        {
+            let mut lost = self.unknown_then_held.lock().unwrap();
+            if let Some((_, long)) = lost.take_if(|(of, _)| of == dataset) {
+                for rows in &parts {
+                    self.record(dataset, rows.clone(), now_ns).unwrap();
+                }
+                self.hold_for(dataset, long);
+                let again = parts.into_iter().map(|rows| {
+                    let tried = self.record(dataset, rows, now_ns);
+                    tried.map_err(|refused| refused.after_unknown("connection closed"))
+                });
+                return again.collect();
+            }
+        }
         parts
             .into_iter()
             .zip(fenced)
@@ -1001,13 +1028,19 @@ impl Store for MemoryStore {
         Ok(self.lock().served.clone())
     }
 
-    fn remove_before(
+    fn remove_past(
         &self,
         dataset: &str,
-        recorded_before_ns: i64,
-        why: &str,
+        past: &dyn Fn() -> Option<crate::store::Past>,
         now_ns: i64,
     ) -> Result<u64> {
+        let Some(crate::store::Past {
+            recorded_before_ns,
+            why,
+        }) = past()
+        else {
+            return Ok(0);
+        };
         let mut held = self.lock();
         self.fenced(&mut held)?;
         let last_gone = held

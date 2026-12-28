@@ -105,6 +105,11 @@ spec:
                   key: {{ .Values.lake.database.key | default .Values.database.key }}
             {{- /* Its databases past the first (step 3d; section 6.4). */}}
             {{- with (include "meridian-runtime.databasesEnv" (dict "top" $ "component" "lake" "values" .Values.lake)) }}{{ . | nindent 12 }}{{- end }}
+            # The connections the lake's members may hold to a database in all:
+            # each keeps to its share, by its own, of the locks its reads and
+            # writes of a long history may take there.
+            - name: MERIDIAN_LAKE_DATABASE_CONNECTIONS
+              value: {{ include "meridian-runtime.storeConnections" (dict "top" $ "component" "lake") | quote }}
             - name: MERIDIAN_BROKER_URL
               valueFrom:
                 secretKeyRef:

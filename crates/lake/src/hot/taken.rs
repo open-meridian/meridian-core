@@ -304,7 +304,9 @@ impl HotStore {
     pub(super) fn unanswered(&self, dataset: &str, failed: &StoreError) {
         if matches!(
             failed,
-            StoreError::Unavailable(_) | StoreError::RecordUnread(_)
+            StoreError::Unavailable(_)
+                | StoreError::RecordUnread(_)
+                | StoreError::MayBeRecorded { .. }
         ) {
             self.evict_dataset(dataset);
         }

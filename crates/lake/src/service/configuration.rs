@@ -86,6 +86,7 @@ impl Lake {
         *self.config.write().expect("config poisoned") = Ok(DataConfig::from_event(event));
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.heard.send_replace(true);
         // A reader holds it; the writer keeps it, group 0's (step 3d).
         if !self.keeps() {
             return;

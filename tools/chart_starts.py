@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import fnmatch
 import io
+import json
 import pathlib
 import subprocess
 import sys
@@ -332,6 +333,63 @@ def self_test() -> int:
     expect("a start said no key", private("chart_starts: ran to its mark") == (0, []))
     expect("the keys are listed at the mark, under each emptyDir", "for d in '/run/t'" in keys_said(["/run/t"])
            and keys_said([]) == "")
+
+    # database.sh's `decide`: what a member does for a setting read only at
+    # start, from Patroni's view of the cluster, what its own server says is
+    # pending, and what that server runs on against the chart's.
+    text = (pathlib.Path(__file__).resolve().parent.parent / "deploy/chart/files/database.sh").read_text()
+    decide = text.split("decide='\n", 1)[1].split("\n'\n", 1)[0]
+    chart = json.dumps({"postgresql": {"parameters": {"max_connections": 107, "max_locks_per_transaction": 256}}})
+    leader = {"name": "d-0", "role": "leader", "state": "running"}
+    standby = {"name": "d-1", "role": "sync_standby", "state": "streaming"}
+
+    def decided(members: list, pending: str, runs: str, me: str = "d-0", held: str = chart) -> str:
+        return subprocess.run([sys.executable, "-c", decide, me, pending, runs, held], text=True,
+                              input=json.dumps({"members": members}), capture_output=True).stdout.strip()
+    old = "max_connections=303 max_locks_per_transaction=512 "
+    low = "max_connections=107 max_locks_per_transaction=256 "
+    # A difference Patroni and Postgres say nothing of is this member's own
+    # knowledge: it restarts and hands over nothing, and asks Patroni to look
+    # again (PR CI 52164723681).
+    expect("a lone leader running on another start-only setting than the cluster holds, nothing pending, asks "
+           "Patroni to look again", decided([leader], "0", old) == "reload")
+    expect("one of the two is enough", decided([leader], "0", "max_connections=107 max_locks_per_transaction=512 ")
+           == "reload")
+    expect("a leader beside a standby hands nothing over for it", decided([leader, standby], "0", old) == "reload")
+    roll = [dict(leader, pending_restart=True), {"name": "d-1", "role": "replica", "state": ""},
+            {"name": "d-2", "role": "quorum_standby", "state": "streaming"}]
+    expect("a standby silently on another value, a member down and the leader pending, restarts nothing",
+           decided(roll, "0", old, me="d-2") == "reload")
+    silent = [leader, standby, {"name": "d-2", "role": "quorum_standby", "state": "streaming"}]
+    expect("two silent members both ask Patroni to look again and nobody restarts",
+           [decided(silent, "0", old, me=me) for me in ("d-0", "d-1", "d-2")] == ["reload"] * 3)
+    expect("a server running on what the cluster holds is left alone", decided([leader], "0", low) == "none")
+    expect("so is one that does not answer", decided([leader], "0", "") == "none")
+    expect("a member Patroni does not list is left alone", decided([standby], "0", old) == "none")
+    # What only Postgres says is pending, as before: asked whatever Patroni holds.
+    expect("what only Postgres says is pending is restarted for whatever Patroni holds, differing or not",
+           [decided([leader], "2", runs) for runs in (old, low, "")] == ["restart-whatever"] * 3
+           and decided([leader, standby], "2", old) == "switchover-whatever")
+    # Unchanged by what the server runs on: a member Patroni says is pending
+    # decides as it did, whichever way its server differs or not.
+    pending = [dict(leader, pending_restart=True), dict(standby, pending_restart=True)]
+    expect("what Patroni says is pending is asked of it as before",
+           decided([dict(leader, pending_restart=True)], "0", old) == "restart")
+    expect("a leader Patroni says is pending waits for its pending standby, differing or not",
+           decided(pending, "0", old).startswith("wait: the leader, after each standby")
+           and decided(pending, "0", old) == decided(pending, "0", low))
+    expect("and hands over as Patroni's own pending, never whatever",
+           decided([dict(leader, pending_restart=True), standby], "0", old) == "switchover")
+    # Patroni's settings not answered, or holding no parameters: nothing is
+    # compared and the member still decides.
+    for held in ("", "{}", '{"postgresql": null}', '{"postgresql": {"parameters": null}}', "[]"):
+        expect(f"with Patroni's settings {held or 'not answered'} a silent member is left alone and a pending one "
+               "still restarts", decided([leader], "0", old, held=held) == "none"
+               and decided([dict(leader, pending_restart=True)], "0", old, held=held) == "restart")
+    expect("the loop gives `decide` what the server runs on and the settings Patroni holds now",
+           'held=$(api config 2>/dev/null || true)' in text and '"${here:-0}" "${runs}" "${held}"' in text)
+    expect("and asks Patroni to look again as it asks it to restart, by its password",
+           'api reload -o /dev/null -u "patroni:${PATRONI_RESTAPI_PASSWORD}" -X POST' in text)
 
     for name in wrong:
         print(f"chart_starts self-test FAILED: {name}", file=sys.stderr)

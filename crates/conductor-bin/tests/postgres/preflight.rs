@@ -78,6 +78,8 @@ fn inputs(url: &str) -> Inputs {
         filesystem: None,
         memory_limit: None,
         max_connections: None,
+        max_locks: None,
+        lakes_not_read: 0,
         max_payload: 1024 * 1024,
         backups: None,
         backup_configured: false,
@@ -133,12 +135,67 @@ fn the_memory_is_judged_by_the_connections_the_upgrade_allows() {
     let mut asked = inputs(&url);
     asked.memory_limit = Some(1024 * 1024 * 1024);
     asked.max_connections = Some(213);
+    asked.max_locks = Some(777);
     let findings = run(&asked);
     let memory = findings
         .iter()
         .find(|f| f.check == "database_memory")
         .unwrap();
     assert!(memory.why.contains("each of 213 connections"), "{memory:?}");
+    // And by the lock table the upgrade gives it.
+    assert!(memory.why.contains("(777 a transaction)"), "{memory:?}");
+}
+
+/// Counted in the lake's own database, against the lock table the upgrade
+/// gives the database this chart brings, and another's own.
+#[test]
+fn the_lakes_months_are_counted_before_the_migration_locks_them() {
+    let url = migrated("months");
+    let judged = |inputs: &Inputs| {
+        let found = run(inputs).into_iter();
+        let of: Vec<_> = found.filter(|f| f.check == "lake_months").collect();
+        assert_eq!(of.len(), 1, "{of:?}");
+        (of[0].verdict, of[0].why.clone())
+    };
+    let mut given = inputs(&url);
+    (given.max_connections, given.max_locks) = (Some(10), Some(67));
+    assert_eq!(judged(&given).0, Verdict::Ready, "no month yet");
+    let mut raw = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    raw.execute("SELECT lake_make_range('room')", &[]).unwrap();
+    for month in ["2026-10", "2026-11"] {
+        raw.execute("SELECT lake_make_month('room', $1)", &[&month])
+            .unwrap();
+    }
+    let (verdict, why) = judged(&given);
+    assert_eq!(verdict, Verdict::Warning, "{why}");
+    assert!(why.contains("2 months"), "{why}");
+    // The server's own 22 processes have their places too: 23, for the 28
+    // the two months take to be read.
+    (given.max_connections, given.max_locks) = (Some(1), Some(1));
+    assert_eq!(judged(&given).0, Verdict::Blocked, "past the whole table");
+    (given.max_connections, given.max_locks) = (Some(10), Some(68));
+    assert_eq!(judged(&given).0, Verdict::Ready);
+    // Another's own: what the chart gives its own database says nothing.
+    given.max_locks = Some(64);
+    assert_eq!(judged(&given).0, Verdict::Warning);
+    given.brought_host = None;
+    let of: i64 = raw
+        .query_one(
+            "SELECT setting::bigint FROM pg_settings WHERE name = 'max_locks_per_transaction'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    let own = if of > 64 {
+        Verdict::Ready
+    } else {
+        Verdict::Warning
+    };
+    assert_eq!(judged(&given).0, own);
+    given.lakes_not_read = 1;
+    let found = run(&given).into_iter();
+    let of: Vec<_> = found.filter(|f| f.check == "lake_months").collect();
+    assert_eq!(of.len(), 2, "its other database is said: {of:?}");
 }
 
 #[test]

@@ -148,16 +148,93 @@ fn a_filesystem_is_read_where_it_is_mounted() {
 #[test]
 fn memory_past_its_limit_warns_and_connections_near_the_max_warn() {
     assert_eq!(
-        judge_memory(128 * MIB, 4 * MIB, 100, Some(GIB)).verdict,
+        judge_memory(128 * MIB, 4 * MIB, 100, 64, Some(GIB)).verdict,
         Verdict::Ready
     );
     assert_eq!(
-        judge_memory(512 * MIB, 16 * MIB, 100, Some(GIB)).verdict,
+        judge_memory(512 * MIB, 16 * MIB, 100, 64, Some(GIB)).verdict,
         Verdict::Warning
     );
-    assert_eq!(judge_memory(1, 1, 1, None).verdict, Verdict::NotChecked);
+    assert_eq!(judge_memory(1, 1, 1, 64, None).verdict, Verdict::NotChecked);
     assert_eq!(judge_connections(10, 100).verdict, Verdict::Ready);
     assert_eq!(judge_connections(95, 100).verdict, Verdict::Warning);
+}
+
+/// The chart's own database under the default profile, 256 locks for each of
+/// 107 connections: warned past 1,284 months and stopped past 2,358, and
+/// what it is told to raise to is more than the least the chart takes there.
+#[test]
+fn the_default_profiles_database_is_warned_and_stopped_by_its_own_lock_table() {
+    let judged = |months| judge_lake_months(Ok(months), 107, 256);
+    // 256 x 129 = 33,024 locks in all; 192 x 107 = 20,544 past 64 a connection.
+    assert_eq!(judged(1_284).verdict, Verdict::Ready);
+    let tight = judged(1_285);
+    assert_eq!(tight.verdict, Verdict::Warning);
+    let past = judged(2_359);
+    assert_eq!(judged(2_358).verdict, Verdict::Warning);
+    assert_eq!(past.verdict, Verdict::Blocked);
+    for (found, raise) in [(&tight, "to 257 or more"), (&past, "to 417 or more")] {
+        for said in [raise, "maxLocksPerTransaction", "the ha profile"] {
+            assert!(found.why.contains(said), "{said}: {}", found.why);
+        }
+    }
+    let at_has = judge_lake_months(Ok(100_000), 303, 512);
+    assert!(!at_has.why.contains("the ha profile"), "{}", at_has.why);
+}
+
+/// The migration's backfills lock every month the lake keeps, 14 locks a
+/// month to read them and 16 where they write, beside the 64 each connection
+/// is left (v32). Only what the server's whole table can't hold blocks.
+#[test]
+fn a_lake_of_more_months_than_the_lock_table_holds_is_not_migrated() {
+    // 512 x 122 = 62,464 locks in all, the server's own 22 processes' too;
+    // 44,800 of them are past 64 a connection.
+    let judged = |months, locks| judge_lake_months(Ok(months), 100, locks);
+    let says = |found: &Finding, all: &[&str]| {
+        for said in all {
+            assert!(found.why.contains(said), "{said}: {}", found.why);
+        }
+    };
+    assert_eq!(judged(2_800, 512).verdict, Verdict::Ready);
+    let tight = judged(2_801, 512);
+    assert_eq!(tight.verdict, Verdict::Warning);
+    let raise = "max_locks_per_transaction to 513";
+    says(
+        &tight,
+        &["2801 months", "39214", "44816", "62464", "44800", raise],
+    );
+    assert_eq!(judged(2_801, 513).verdict, Verdict::Ready);
+    assert_eq!(judged(4_461, 512).verdict, Verdict::Warning);
+    let past = judged(4_462, 512);
+    assert_eq!(past.verdict, Verdict::Blocked);
+    let raise = "max_locks_per_transaction to 778";
+    says(
+        &past,
+        &["4462 months", "62468", "71392", "62464", "44800", raise],
+    );
+    // As Postgres ships it, with ten months and with more than it holds.
+    let shipped = judged(10, 64);
+    assert_eq!(shipped.verdict, Verdict::Warning);
+    says(&shipped, &["max_locks_per_transaction to 66"]);
+    // 64 x 122 = 7,808: 557 months are read in 7,798 and 558 in 7,812.
+    assert_eq!(judged(450, 64).verdict, Verdict::Warning);
+    assert_eq!(judged(557, 64).verdict, Verdict::Warning);
+    assert_eq!(judged(558, 64).verdict, Verdict::Blocked);
+    assert_eq!(judge_lake_months(Ok(0), 100, 64).verdict, Verdict::Ready);
+    let unread = judge_lake_months(Err("no answer".to_string()), 100, 512);
+    assert_eq!(unread.verdict, Verdict::Warning);
+    assert!(unread.why.contains("no answer"), "{}", unread.why);
+}
+
+#[test]
+fn the_lakes_other_databases_are_said_not_to_be_counted() {
+    assert!(lakes_not_counted(0).is_none());
+    let said = lakes_not_counted(2).unwrap();
+    assert_eq!(
+        (said.check, said.verdict),
+        ("lake_months", Verdict::Warning)
+    );
+    assert!(said.why.contains("2 other database(s)"), "{}", said.why);
 }
 
 /// Ruled 2026-11-08, built in contract v30's stage E: the brought ha
@@ -165,20 +242,53 @@ fn memory_past_its_limit_warns_and_connections_near_the_max_warn() {
 /// chart derives with the lake's write-ahead writer counted, and since PO
 /// items 104 and 106 the lake's and the book's members at the most writer
 /// groups they allow, 2 by default -- 303, Postgres's default shared buffers
-/// and work memory -- with a quarter's room, rounded up to 64 MiB: 1728Mi
-/// (the chart's databaseMemoryLimit). Before stage E, 1 GiB held 213
-/// connections' count at 96%.
+/// and work memory -- and its lock table at 512 locks a transaction, with a
+/// quarter's room, rounded up to 64 MiB: 1792Mi (the chart's
+/// databaseMemoryLimit). Before stage E, 1 GiB held 213 connections' count
+/// at 96%.
 #[test]
 fn the_ha_databases_memory_is_this_judges_count_with_a_quarters_room() {
-    let counted = 128 * MIB + 4 * MIB * 303;
-    assert_eq!(counted, 1340 * MIB);
+    // The lock table, 66.02 MiB, counted by the chart in whole MiB.
+    let counted = 128 * MIB + 4 * MIB * 303 + 67 * MIB;
+    assert_eq!(counted, 1407 * MIB);
     let limit = (counted * 5 / 4).div_ceil(64 * MIB) * 64 * MIB;
-    assert_eq!(limit, 1728 * MIB, "the chart's 1728Mi");
-    let judged = judge_memory(128 * MIB, 4 * MIB, 303, Some(limit));
+    assert_eq!(limit, 1792 * MIB, "the chart's 1792Mi");
+    let judged = judge_memory(128 * MIB, 4 * MIB, 303, 512, Some(limit));
     assert_eq!(judged.verdict, Verdict::Ready);
     assert!(judged.why.contains("(78%)"), "{}", judged.why);
-    let before = judge_memory(128 * MIB, 4 * MIB, 213, Some(GIB));
+    let before = judge_memory(128 * MIB, 4 * MIB, 213, 64, Some(GIB));
     assert!(before.why.contains("(96%)"), "{}", before.why);
+}
+
+/// The lock table is counted, at the size Postgres 16 gave it when measured
+/// at 107 and 303 connections and at 64, 512 and 1,024 locks a transaction.
+/// So 1 GiB at 512 locks holds 212 connections' count, where without the
+/// table it held 224.
+#[test]
+fn the_lock_table_counts_toward_the_databases_memory() {
+    // What raising 64 to 512, and 64 to 1,024, added to shared memory.
+    for (connections, locks, added) in [
+        (107, 512, 22.8),
+        (107, 1024, 48.8),
+        (303, 512, 55.9),
+        (303, 1024, 119.8),
+    ] {
+        let counted = (lock_table(locks, connections) - lock_table(64, connections)) as f64;
+        let over = counted / MIB as f64 / added;
+        assert!(
+            (1.0..1.05).contains(&over),
+            "{connections}, {locks}: {over}"
+        );
+    }
+    let at = |connections| judge_memory(128 * MIB, 4 * MIB, connections, 512, Some(GIB));
+    assert_eq!(at(107).verdict, Verdict::Ready);
+    assert_eq!(at(212).verdict, Verdict::Ready);
+    assert_eq!(at(213).verdict, Verdict::Warning);
+    assert!(
+        at(107).why.contains("(512 a transaction)"),
+        "{}",
+        at(107).why
+    );
 }
 
 #[test]

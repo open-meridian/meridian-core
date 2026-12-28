@@ -20,7 +20,7 @@ mod starting;
 use std::sync::Arc;
 
 use meridian_lake::store::StoreError;
-use meridian_lake::PostgresStore;
+use meridian_lake::{LockTables, PostgresStore};
 use meridian_member::waited::Settled;
 use meridian_member::{
     bus_from_env, clock, now_ns, on_runtime, report_inward_forever, required, shutdown, var,
@@ -203,6 +203,9 @@ fn run() -> Result<(), String> {
     // writes to database `group mod count`, and reads fan out over them all.
     let databases = meridian_changes::databases::Databases::from_env("lake", &url)?;
     let own = databases.of_group(groups.mine());
+    let among = lakes_connections()?;
+    // The databases themselves; the read replicas have others.
+    let lock_tables = LockTables::default();
     // Its own database's pool, with the write-ahead writer's; every other's
     // for its reads.
     let pool_of = |d: u32| if d == own { pool } else { 8 };
@@ -211,6 +214,8 @@ fn run() -> Result<(), String> {
             .with_groups(groups)
             .with_databases(databases.count())
             .in_database(d)
+            .among(among)
+            .sharing(&lock_tables)
     };
     let connect = |d: u32, url: &str| {
         let what = if d == 0 {
@@ -337,7 +342,7 @@ fn run() -> Result<(), String> {
     // block_in_place after PR CI 43014977978's "Cannot start a runtime from
     // within a runtime").
     let replica = if member.is_reader() {
-        lake_replica(&databases, groups, not_begun.is_none())?
+        lake_replica(&databases, groups, not_begun.is_none(), &lock_tables)?
     } else {
         None
     };
@@ -872,17 +877,20 @@ fn run() -> Result<(), String> {
         }
         // The scrub, under the lease (step 3b, integrity at rest): the
         // control partition's group's, which reads every dataset, in every
-        // database (each database's findings in its own journal).
+        // database (each database's findings in its own journal). Its own
+        // store takes its turn among this member's others on the server.
         for scrubbing in databases.urls().to_vec() {
             if !groups.holds_control() {
                 break;
             }
+            let lock_tables = lock_tables.clone();
             meridian_member::scrub::forever("lake", move || {
                 meridian_member::scrub::run_once(
                     "lake",
                     || {
                         let store = PostgresStore::connect(&scrubbing, 1)
-                            .map_err(|failed| failed.to_string())?;
+                            .map_err(|failed| failed.to_string())?
+                            .sharing(&lock_tables);
                         store.scrub().map_err(|failed| failed.to_string())
                     },
                     |scrubbed, member, started, finished| {
@@ -1178,25 +1186,36 @@ type Replicas = (Arc<dyn meridian_lake::Store>, Vec<Arc<PostgresStore>>);
 /// its own replica where the chart names one -- database 0's from
 /// `MERIDIAN_LAKE_READ_DATABASE_URL`, each past it from
 /// `MERIDIAN_LAKE_READ_DATABASE_URL_<d>` -- and from the database itself
-/// where it names none. Each is waited for where `waits`; else one that does
-/// not answer is left to the reads, which the primary answers meanwhile.
+/// where it names none, whose lock tables are `databases_own`. Each is waited
+/// for where `waits`; else one that does not answer is left to the reads,
+/// which the primary answers meanwhile.
 fn lake_replica(
     databases: &meridian_changes::databases::Databases,
     groups: meridian_changes::groups::Groups,
     waits: bool,
+    databases_own: &LockTables,
 ) -> Result<Option<Replicas>, String> {
     let verify = |store: &PostgresStore| {
         store
             .verify()
             .map_err(|failed| Wait::NotYet(failed.to_string()))
     };
+    let among = lakes_connections()?;
+    let replicas = LockTables::default();
     let connect = |url: &str| {
         let connect = match waits {
             true => PostgresStore::connect,
             false => PostgresStore::connect_without_waiting,
         };
+        let replica = !databases.urls().iter().any(|own| own == url);
         connect(url, 4)
-            .map(|store| store.with_groups(groups).with_databases(databases.count()))
+            .map(|store| {
+                store
+                    .with_groups(groups)
+                    .with_databases(databases.count())
+                    .among(among)
+                    .sharing(if replica { &replicas } else { databases_own })
+            })
             .map_err(|failed| failed.to_string())
     };
     let made = |what: &str, url: &str| match waits {
@@ -1234,6 +1253,20 @@ fn lake_replica(
     }
     let lake = meridian_lake::spread::Spread::new(stores.clone(), groups);
     Ok(Some((Arc::new(lake), stores)))
+}
+
+/// The connections the lake's members may hold to one of its databases in
+/// all, as the chart counts them: 0 where unset, a member alone on it.
+const LAKES_CONNECTIONS_VAR: &str = "MERIDIAN_LAKE_DATABASE_CONNECTIONS";
+
+fn lakes_connections() -> Result<u32, String> {
+    match std::env::var(LAKES_CONNECTIONS_VAR) {
+        Err(_) => Ok(0),
+        Ok(said) => said
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| format!("{LAKES_CONNECTIONS_VAR} is {said:?}; a whole number")),
+    }
 }
 
 /// The book's count of writer groups, as the chart gives the lake

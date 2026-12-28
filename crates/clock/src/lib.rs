@@ -89,6 +89,11 @@ impl Deadline {
         Self(tokio::time::Instant::now() + wait)
     }
 
+    /// The deadline another took as `at`.
+    pub fn at(at: std::time::Instant) -> Self {
+        Self(tokio::time::Instant::from_std(at))
+    }
+
     /// What is left of it: zero once it has passed.
     pub fn left(&self) -> std::time::Duration {
         self.0

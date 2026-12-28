@@ -1604,6 +1604,30 @@ spec:
 {{- end -}}
 
 {{/*
+The connections one store's members hold on its database at most, as
+databaseConnections counts them. Takes a dict of `top`, the chart, and
+`component`, the store's.
+*/}}
+{{- define "meridian-runtime.storeConnections" -}}
+{{- $component := .component -}}
+{{- $values := index .top.Values $component -}}
+{{- $writeAhead := gt (int (include "meridian-runtime.jetstreamReplicas" .top)) 0 -}}
+{{- $members := int (include "meridian-runtime.memberCount" (dict "top" .top "component" $component "values" $values)) -}}
+{{- if and (gt $members 0) (include "meridian-runtime.leased" (dict "top" .top "component" $component "values" $values)) -}}
+{{- $members = add1 $members -}}
+{{- end -}}
+{{- /* Each writer group's members (step 3d), counted at the most groups
+       the store allows, so a count changed within
+       it never changes max_connections and never restarts the database. */ -}}
+{{- if has $component (list "lake" "bor") -}}
+{{- $members = mul $members (int (include "meridian-runtime.maxWriterGroups" (dict "top" .top "component" $component "values" $values))) -}}
+{{- end -}}
+{{- $each := 10 -}}
+{{- if and $writeAhead (eq $component "lake") }}{{ $each = 12 }}{{ end -}}
+{{- mul $members $each -}}
+{{- end -}}
+
+{{/*
 The connections the deployment's own pods and jobs hold on the brought
 database at most, counted from what this chart deploys:
 each store member -- the instrument store, the conductor's configuration
@@ -1622,23 +1646,9 @@ stage E). Kept in step with the pools the binaries open
 */}}
 {{- define "meridian-runtime.databaseConnections" -}}
 {{- $held := 6 -}}
-{{- $writeAhead := gt (int (include "meridian-runtime.jetstreamReplicas" .)) 0 -}}
 {{- range $component := list "instrument" "conductor" "street" "bor" "lake" -}}
-{{- $values := index $.Values $component -}}
-{{- if not (dig "database" "existingSecret" "" $values) -}}
-{{- $members := int (include "meridian-runtime.memberCount" (dict "top" $ "component" $component "values" $values)) -}}
-{{- if and (gt $members 0) (include "meridian-runtime.leased" (dict "top" $ "component" $component "values" $values)) -}}
-{{- $members = add1 $members -}}
-{{- end -}}
-{{- /* Each writer group's members (step 3d), counted at the most groups
-       the store allows, so a count changed within
-       it never changes max_connections and never restarts the database. */ -}}
-{{- if has $component (list "lake" "bor") -}}
-{{- $members = mul $members (int (include "meridian-runtime.maxWriterGroups" (dict "top" $ "component" $component "values" $values))) -}}
-{{- end -}}
-{{- $each := 10 -}}
-{{- if and $writeAhead (eq $component "lake") }}{{ $each = 12 }}{{ end -}}
-{{- $held = add $held (mul $members $each) -}}
+{{- if not (dig "database" "existingSecret" "" (index $.Values $component)) -}}
+{{- $held = add $held (int (include "meridian-runtime.storeConnections" (dict "top" $ "component" $component))) -}}
 {{- end -}}
 {{- end -}}
 {{- if .Values.dashboard.enabled -}}
@@ -1671,13 +1681,37 @@ found as connections refused while the new pods start. Takes the chart.
 {{- end -}}
 
 {{/*
+The brought database's max_locks_per_transaction by the profile, 256
+tolerant and 512 ha, since a read locks each month of history it covers, and
+at Postgres's own 64 one read of a long history filled the table every
+session shares and failed the others' writes. Tolerant's is the smaller for
+its memory's sake; ha's holds longer histories read beside writes.
+database.brought.maxLocksPerTransaction raises it; one below the profile's
+is refused here. Takes the chart.
+*/}}
+{{- define "meridian-runtime.databaseMaxLocks" -}}
+{{- $least := int (include "meridian-runtime.byProfile" (dict "top" . "value" nil "tolerant" 256 "ha" 512)) -}}
+{{- $set := index .Values.database.brought "maxLocksPerTransaction" -}}
+{{- if or (kindIs "invalid" $set) (eq (toString $set) "") -}}
+{{- $least -}}
+{{- else if lt (int $set) $least -}}
+{{- fail (printf "database.brought.maxLocksPerTransaction is %v, and %d is the least under the %s profile: with fewer, one read of a long history can fill the database's lock table and fail other sessions' writes. Leave it empty for %d, or set it to more." $set $least (include "meridian-runtime.profile" .) $least) -}}
+{{- else -}}
+{{- int $set -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 The brought database's memory limit: where it runs with
 standbys -- the ha profile -- what the preflight's memory judge counts it
-may use, shared buffers and work memory for every connection it allows
-(crates/conductor-bin/src/preflight.rs, judge_memory), with a quarter's room as
-max_connections keeps, rounded up to 64 MiB; database.brought.resources'
-own where that is more. Postgres's defaults, which this chart leaves as they
-are: shared_buffers 128 MiB, work_mem 4 MiB. Alone, its own limit, as set.
+may use, shared buffers, its lock table and work memory for every connection
+it allows (crates/conductor-bin/src/preflight.rs, judge_memory), with a
+quarter's room as max_connections keeps, rounded up to 64 MiB;
+database.brought.resources' own where that is more. Postgres's defaults,
+which this chart leaves as they are: shared_buffers 128 MiB, work_mem 4 MiB.
+The lock table (lock_table there): 416 bytes for each lock a transaction is
+allowed, for each connection and the server's own 22 processes, in whole
+MiB. Alone, its own limit, as set.
 Takes the chart.
 */}}
 {{- define "meridian-runtime.databaseMemoryLimit" -}}
@@ -1686,7 +1720,9 @@ Takes the chart.
        server of its own held to the same max_connections (a hot standby
        takes no fewer than its primary), so each is given the same count. */}}
 {{- if gt (add (int (include "meridian-runtime.databaseStandbys" .)) (int (include "meridian-runtime.databaseReadReplicas" .))) 0 -}}
-{{- $judged := add 128 (mul 4 (int (include "meridian-runtime.databaseMaxConnections" .))) -}}
+{{- $connections := int (include "meridian-runtime.databaseMaxConnections" .) -}}
+{{- $locks := mul (int (include "meridian-runtime.databaseMaxLocks" .)) (add $connections 22) 416 -}}
+{{- $judged := add 128 (mul 4 $connections) (div (add $locks 1048575) 1048576) -}}
 {{- $roomy := div (add (mul $judged 5) 3) 4 -}}
 {{- $mib := mul (div (add $roomy 63) 64) 64 -}}
 {{- $setMib := 0 -}}
@@ -1715,14 +1751,17 @@ shared ones), its memory limit as databaseMemoryLimit says. Takes the chart.
 
 {{/*
 The brought database as this release runs it, for the migration
-(MERIDIAN_BROUGHT_DATABASE; meridian_member::migrate_once_it_answers): its
-Service's name and the connections this release gives it, where it runs.
-The migration waits for a server allowing that count, so it migrates on the
+(MERIDIAN_BROUGHT_DATABASE and MERIDIAN_BROUGHT_DATABASE_MAX_LOCKS;
+meridian_member::migrate_once_it_answers): its Service's name and the
+connections this release gives it, and its max_locks_per_transaction, where
+it runs. The migration waits for a server at both, so it migrates on the
 server this release starts and not on one an upgrade is about to replace:
 moving from ha back to tolerant, the primary is replaced only after its
 standbys have gone, and a migration that reached it there was cut (step 3b
 part 6); its replacement starts on the count it last ran with, and restarts
-once on a lower one (files/database.sh). Nothing where the database is not brought or not running (an
+once on a lower one (files/database.sh). And a migration that reached one
+whose lock setting alone is to be raised is refused for want of room in its
+lock table, which is not tried again. Nothing where the database is not brought or not running (an
 install, before first run chooses it): the migration's database is then
 another's, or none yet.
 */}}
@@ -1733,6 +1772,8 @@ another's, or none yet.
 {{- if gt (int (dig "spec" "replicas" 0 (default (dict) $live))) 0 }}
 - name: MERIDIAN_BROUGHT_DATABASE
   value: {{ printf "%s=%s" $name (include "meridian-runtime.databaseMaxConnections" .) | quote }}
+- name: MERIDIAN_BROUGHT_DATABASE_MAX_LOCKS
+  value: {{ include "meridian-runtime.databaseMaxLocks" . | quote }}
 {{- end }}
 {{- end }}
 {{- end -}}
@@ -1746,8 +1787,8 @@ cut off from every standby cannot acknowledge a commit on its own. With
 none, neither: a database alone has nothing to wait for. Pages written
 whole after a checkpoint (full_page_writes) and hint bits logged, so a
 torn write is replayed and a rejoining primary rewound. And the
-connections the deployment holds (databaseMaxConnections). Takes a dict:
-top, standbys.
+connections the deployment holds (databaseMaxConnections) and the locks its
+lock table is sized by (databaseMaxLocks). Takes a dict: top, standbys.
 */}}
 {{- define "meridian-runtime.patroniDynamic" -}}
 ttl: 20
@@ -1780,6 +1821,7 @@ postgresql:
     max_replication_slots: 10
     wal_keep_size: 128MB
     max_connections: {{ include "meridian-runtime.databaseMaxConnections" .top }}
+    max_locks_per_transaction: {{ include "meridian-runtime.databaseMaxLocks" .top }}
 {{- end -}}
 
 {{/*
