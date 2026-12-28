@@ -91,7 +91,8 @@ pub enum StoreError {
     RecordUnread(String),
 
     /// Refused for load, OVERLOADED with a retry-after whatever it was
-    /// addressed to: a batch refused twice for more month tables than its
+    /// addressed to: a write its database's lock table has no room for yet
+    /// ([`crate::gate`]); a batch refused twice for more month tables than its
     /// transaction makes (v31a.17), made before it is asked again; and a
     /// count of the listing that is being read or could not be.
     #[error("{0}")]

@@ -851,7 +851,9 @@ fn months_of(found: &BTreeMap<String, u64>, dataset: &str) -> BTreeMap<String, u
 }
 
 /// Refused for load, before anything is sent or with nothing kept: a read
-/// in the words a full lock table is answered in, a write as one held.
+/// in the words a full lock table is answered in, a write as
+/// [`StoreError::Overloaded`], and one the stream's writer took as
+/// [`StoreError::Held`], the one kind it waits on and tells its callers of.
 /// `alone` where it or what it waited for is past the member's share: what
 /// lets more go beside each other is said too.
 fn no_room(asks: Asks, alone: bool, why: &str) -> StoreError {
@@ -866,7 +868,8 @@ fn no_room(asks: Asks, alone: bool, why: &str) -> StoreError {
         Asks::Read | Asks::Upkeep | Asks::Scrub => {
             StoreError::Unavailable(format!("{said} {}", meridian_bus::OUT_OF_LOCKS))
         }
-        Asks::Write | Asks::Taken => StoreError::Held(said),
+        Asks::Write => StoreError::Overloaded(said),
+        Asks::Taken => StoreError::Held(said),
     }
 }
 
