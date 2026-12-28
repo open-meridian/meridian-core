@@ -1006,7 +1006,9 @@ impl Mover {
     }
 
     /// The move's request checked (fixtures/book/move-book-partition.yaml):
-    /// answers the group that owns the partition now.
+    /// answers the group that owns the partition now. It only reads: one a
+    /// database or the record does not answer is to be asked again
+    /// ([`StoreError::nothing_recorded`]).
     pub fn check(&self, request: &MoveBookPartitionRequest) -> Result<u32> {
         let partition = request.partition.as_str();
         let count = self.stores[0].partition_count().max(1);
@@ -1031,7 +1033,8 @@ impl Mover {
                 ),
             ));
         }
-        let from = self.owner_now(partition)?;
+        let unread = StoreError::nothing_recorded;
+        let from = self.owner_now(partition).map_err(unread)?;
         if from == request.target_group {
             return Err(invalid(
                 "target_group",
@@ -1044,8 +1047,9 @@ impl Mover {
                 words: format!("a move of {partition} is under way: ask again once it ends"),
             });
         }
-        if let Some(row) = self.assigned_now(partition)? {
-            if let Some(refused) = self.open_past_the_count(partition, &row)? {
+        if let Some(row) = self.assigned_now(partition).map_err(unread)? {
+            let past = self.open_past_the_count(partition, &row);
+            if let Some(refused) = past.map_err(unread)? {
                 return Err(refused);
             }
         }

@@ -55,7 +55,7 @@ use meridian_domain::v1::{
     PartitionMoveAborted, PartitionMoved,
 };
 use prost::Message;
-pub use request::serve;
+pub use request::{serve, Refused};
 
 use crate::postgres::{Head, PostgresStore, RangeTip, Switched, Switching};
 use crate::store::{Result, StoreError};
@@ -115,21 +115,6 @@ impl Ended {
             Self::Moved(moved) => Some(moved.to_group),
             Self::Aborted(..) => None,
         }
-    }
-}
-
-/// A move's request refused: its status, the field it names, its words.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Refused {
-    pub status: meridian_bus::RefusalStatus,
-    pub field: &'static str,
-    pub words: String,
-}
-
-impl Refused {
-    /// As the bus says it.
-    pub fn on_the_bus(&self) -> String {
-        meridian_bus::refusal_with_status(self.status, &[self.field.to_string()], &self.words)
     }
 }
 

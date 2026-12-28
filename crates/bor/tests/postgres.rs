@@ -10344,7 +10344,7 @@ async fn review_c5_a_read_during_the_switch_reads_each_account_once() {
                 counts.iter().all(|n| *n == 1),
                 "{step}: the accounts read {counts:?} times"
             ),
-            Err(StoreError::Unavailable(why)) if *step != "opened" => {
+            Err(StoreError::RecordUnread(why)) if *step != "opened" => {
                 assert!(why.contains(&partition), "{step}: {why}")
             }
             Err(failed) => panic!("{step}: {failed}"),
@@ -10642,7 +10642,7 @@ async fn review_elle_an_account_between_its_close_and_its_open_reads_whole() {
                     !page.records.is_empty(),
                     "{name} read the account as empty between its close and its open"
                 ),
-                Err(meridian_bor::store::StoreError::Unavailable(words)) => assert!(
+                Err(meridian_bor::store::StoreError::RecordUnread(words)) => assert!(
                     words.contains(&account) && words.contains("under way"),
                     "{name}: {words}"
                 ),
@@ -11765,7 +11765,7 @@ async fn a_database_out_of_reach_slows_no_read_of_a_partition_written_in_another
         let refused = Store::book(&view, &gone).map(|book| book.entries.len());
         let took = started.elapsed();
         assert!(
-            matches!(refused, Err(StoreError::Unavailable(_))),
+            matches!(refused, Err(StoreError::RecordUnread(_))),
             "{refused:?}"
         );
         assert!(
@@ -12068,7 +12068,7 @@ async fn a_database_out_of_reach_slows_no_first_read_of_a_partition_written_in_a
         let refused = Store::book(&view, &gone).map(|book| book.entries.len());
         let took = started.elapsed();
         assert!(
-            matches!(refused, Err(StoreError::Unavailable(_))),
+            matches!(refused, Err(StoreError::RecordUnread(_))),
             "{refused:?}"
         );
         assert!(

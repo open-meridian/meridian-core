@@ -123,7 +123,7 @@ async fn an_account_switched_and_not_opened_yet_is_refused_by_name_then_read_onc
         let began = Instant::now();
         let read = blocking(|| member.1.book(&account).map(|book| book.entries.len()));
         assert!(
-            matches!(&read, Err(StoreError::Unavailable(why))
+            matches!(&read, Err(StoreError::RecordUnread(why))
                 if why.contains(&account) && why.contains("move") && why.contains(&to)),
             "refused, naming the account and its move: {read:?}"
         );
