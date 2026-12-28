@@ -261,9 +261,9 @@ impl Mover {
     /// [`Self::owed`], and what follows where the group its open is owed to
     /// is past the count, lowered since: nobody writes for that group, so
     /// nothing is opened for it. Its copy `here`, whole at the close, is
-    /// what the range is moved on from; one that is not, one open there with
-    /// its let-go lost, or a source back open, is held until the group is
-    /// back. An undone move's reopen is
+    /// what the range is moved on from; one that is not, one without its
+    /// latest versions, one open there with its let-go lost, or a source back
+    /// open, is held until the group is back. An undone move's reopen is
     /// moved on too where the count places the range in this database: open
     /// under its old group, it would be the placed one's at once, whose
     /// place is past writes the old group never took. Not one whose row
@@ -328,9 +328,10 @@ impl Mover {
             }
             // Not from a copy that names another group and is owed again from
             // another database: it is not whole here.
-            // INTERIM(v32): a price range moved on past a lowered count from a copy that names its own group, reaches the close and has lost its latest versions (an undone move not named back, the same move again with nothing written, then a failover) is opened without them; mended before the release: asked here whether it let them go
             Owed::Switch(source, left) if whole && (own || Arc::ptr_eq(source, here)) => {
-                Owed::On(Some(left).filter(|_| Arc::ptr_eq(source, here)))
+                let without = own.then(|| self.without_latest(partition, row, here, by));
+                let on = Owed::On(Some(left).filter(|_| Arc::ptr_eq(source, here)));
+                without.flatten().unwrap_or(on)
             }
             Owed::Switch(..) | Owed::From(..) => {
                 let open = match owed {

@@ -81,6 +81,42 @@ impl Mover {
             })
     }
 
+    /// Whether `here` let `partition`'s latest versions go, answered by
+    /// `by`; and in words where that is not known.
+    pub(super) fn latest_gone(
+        partition: &str,
+        here: &Arc<PostgresStore>,
+        by: Deadline,
+    ) -> std::result::Result<bool, String> {
+        read_by(here, partition, by, |here, of| here.let_its_latest_go(of)).map_err(|failed| {
+            format!(
+                "whether {} holds its latest versions still is not known: {failed}",
+                here.named_here()
+            )
+        })
+    }
+
+    /// `partition`, its open owed to a group past the count, held where its
+    /// copy in `here`, whole at the close and naming that group, let its
+    /// latest versions go, or may have: an earlier stay left it, or a move
+    /// undone since, and one moved on from it would bring none of them.
+    pub(super) fn without_latest(
+        &self,
+        partition: &str,
+        row: &Assigned,
+        here: &Arc<PostgresStore>,
+        by: Deadline,
+    ) -> Option<Owed<'_>> {
+        let why = match Self::latest_gone(partition, here, by) {
+            Ok(false) => return None,
+            Ok(true) => "its copy there let its latest versions go".to_string(),
+            Err(why) => why,
+        };
+        let words = past_the_count(partition, row, &why);
+        let stores = self.beside(here, Vec::new());
+        Some(Owed::Hold(words, stores, Found::Waits))
+    }
+
     /// `partition`, let go in `here` at `tip`, opened again from its own
     /// rows: only where `here` did not let its latest versions go
     /// ([`PostgresStore::let_its_latest_go`]). It did where the range moved
@@ -105,17 +141,10 @@ impl Mover {
             let words = meridian_changes::not_served(partition, why);
             Owed::Hold(words, self.beside(here, Vec::new()), found)
         };
-        let gone = read_by(here, partition, by, |here, of| here.let_its_latest_go(of));
-        match gone {
+        match Self::latest_gone(partition, here, by) {
             Ok(false) => return Owed::Reopen,
             Ok(true) => {}
-            Err(failed) => {
-                let why = format!(
-                    "whether {} holds its latest versions still is not known: {failed}",
-                    here.named_here()
-                );
-                return held(&why, Found::Waits);
-            }
+            Err(why) => return held(&why, Found::Waits),
         }
         let source = match last_switch::reached(from, self.stores.len(), "lake") {
             Ok(source) => source,
