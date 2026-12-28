@@ -38,17 +38,41 @@ umask 0077
 # chart-check: the start runs as its pod's user to here (tools/chart_starts.py)
 # Patroni's REST API on this member: over TLS by the member's own name,
 # verified against the internal CA, where the chart serves it so (internal
-# TLS); in the clear on 127.0.0.1 otherwise.
+# TLS); in the clear on 127.0.0.1 otherwise. Each call is given up after the
+# seconds it is given first, and so is each question to this member's own
+# server (`asked`): one that never answered held the loop below for good,
+# and a loop held says nothing and does nothing. A read, and an act Patroni
+# answers at once, has `pass`: the ten seconds the loop waits between two
+# passes, since what it did not learn in one it asks at the next. A restart
+# or a handover has `act`: Patroni answers those only when they are done, and
+# their limit is the 600 s this script already gives Patroni to answer at
+# its own start (300 tries, 2 s apart). A handover is answered within 20 s
+# and a server's start within the 300 s Patroni gives it (its
+# primary_start_timeout, which the chart leaves), but the stop before a
+# start has no limit of Patroni's own (4.0.6, postgresql/__init__.py
+# restart: a checkpoint, then stop with no timeout), so a restart can pass
+# the 600 s: what is then asked again while it is under way Patroni refuses.
+pass=10
+act=600
 api() {
-  path=$1
-  shift
+  within=$1
+  path=$2
+  shift 2
   if [ -n "${PATRONI_RESTAPI_CERTFILE:-}" ]; then
     host=${PATRONI_RESTAPI_CONNECT_ADDRESS%:*}
-    curl -fsS --cacert /run/meridian-tls/server/ca.crt --resolve "${host}:8008:127.0.0.1" "$@" \
+    curl -fsS --max-time "$within" --cacert /run/meridian-tls/server/ca.crt --resolve "${host}:8008:127.0.0.1" "$@" \
       "https://${host}:8008/${path}"
   else
-    curl -fsS "$@" "http://127.0.0.1:8008/${path}"
+    curl -fsS --max-time "$within" "$@" "http://127.0.0.1:8008/${path}"
   fi
+}
+asked() {
+  timeout "$pass" psql -X -At -h /var/run/postgresql -U postgres -d postgres -c "$1" 2>/dev/null
+}
+# This server's own control file, as pg_controldata says it: what Patroni
+# starts a standby from (below).
+control() {
+  LC_ALL=C timeout "$pass" pg_controldata "$PGDATA" 2>/dev/null
 }
 # A record-read replica (contract v30, stage C): its tags -- nosync,
 # nofailover -- laid over the static half, for this member alone.
@@ -62,8 +86,8 @@ pid=$!
 trap 'kill -TERM "$pid" 2>/dev/null; wait "$pid"; exit $?' TERM INT
 (
   for _ in $(seq 1 300); do
-    if api liveness -o /dev/null 2>/dev/null; then
-      if api config -o /dev/null -u "patroni:${PATRONI_RESTAPI_PASSWORD}" -X PATCH \
+    if api "$pass" liveness -o /dev/null 2>/dev/null; then
+      if api "$pass" config -o /dev/null -u "patroni:${PATRONI_RESTAPI_PASSWORD}" -X PATCH \
           -H 'Content-Type: application/json' --data "${PATRONI_DYNAMIC}" 2>/dev/null; then
         echo "database.sh: Patroni's dynamic settings held to the chart's"
         # A setting Postgres reads only as it starts -- max_connections,
@@ -78,10 +102,58 @@ trap 'kill -TERM "$pid" 2>/dev/null; wait "$pid"; exit $?' TERM INT
         # pending). So the cluster applies it, as an upgrade's own work,
         # for as long as this member runs: a standby restarts, one at a
         # time -- every other member running, the lowest name first -- and
-        # the leader last, by a switchover to a standby already restarted,
-        # then restarts as a standby itself; a leader with no standby to
+        # the leader last, by a switchover to a standby already restarted
+        # -- only while every other member runs -- then restarts as a
+        # standby itself; a leader with no standby to
         # hand over to restarts in place. Each member decides for itself
         # from the cluster's own view (`decide`), so no two act at once.
+        #
+        # That order applies a setting raised. One lowered goes the other
+        # way round, because a standby cannot run below its primary: Patroni
+        # starts it on the higher value its control file holds of the
+        # primary and holds its restart pending again, so no handover
+        # applies a lowering -- whichever standby is promoted still runs
+        # high -- and a standby restarted before its leader restarts for
+        # nothing, each time (consensus 1227v, point 2; shown over Patroni
+        # 4.0.6 in the image). So, each member comparing what its own
+        # server runs on with the settings the cluster holds, and reading
+        # of the others why Patroni says each is pending (GET /cluster
+        # gives every setting's old and new value):
+        #   1. Raised only: as above.
+        #   2. Lowered only -- the leader runs above the held value of some
+        #      setting and below none: no handover lowers it. Beside a
+        #      standby it could hand over to it is not restarted of itself
+        #      (the row below): it waits, saying once how to see that the
+        #      roll is done and how to restart it in place by hand. With no
+        #      such standby -- alone, or beside read replicas only -- it
+        #      restarts in place, as for a raise.
+        #   3. A standby that differs only by running above restarts for it
+        #      only where its own control file, read in that pass
+        #      (pg_controldata: `max_connections setting`,
+        #      `max_locks_per_xact setting`), holds no more than the held
+        #      value of every setting it runs above: Patroni starts it from
+        #      that file (4.0.6, postgresql/config.py 1348-1363), and the
+        #      file takes the leader's lower value when the standby has
+        #      replayed the restarted leader's record of it (shown over two
+        #      servers in the image). Until then it waits, saying why once,
+        #      whoever says pending. It is never restarted for whatever
+        #      Patroni holds: where Patroni says nothing pending it is asked
+        #      to look again. And it restarts only while the leader is
+        #      listed running and every other standby not tagged both nosync
+        #      and nofailover is listed streaming, then by the standbys'
+        #      order. Still above after a restart Patroni answered, its
+        #      control file at or below, it says so once and is not asked
+        #      again while this member runs (`lowered`, below).
+        #   4. One raised, one lowered: the raise first by 1, a standby
+        #      pending only for the lowering holding up nobody, then the
+        #      lowering by 2 and 3. Never the leader first while a standby
+        #      is still pending anything raised.
+        # A member tagged both nosync and nofailover -- a record-read replica
+        # -- is in no quorum: not running, it holds back no leader's
+        # handover for a raise, and pending its own restart it is waited for
+        # only where it is listed running or streaming. Patroni's list is
+        # each pod's last word, so one dead under a stale "streaming" still
+        # holds a raise, as before (consensus 1227x, 1, after its review).
         #
         # Whether a restart is pending here is asked of Postgres itself as
         # well as of Patroni (PR CI 43669650813, ha: the member the roll
@@ -116,7 +188,7 @@ trap 'kill -TERM "$pid" 2>/dev/null; wait "$pid"; exit $?' TERM INT
         # (PATRONI_DYNAMIC), which in a roll is the old release's on every
         # member not yet replaced, long after it restarted onto the new.
         decide='
-import json, sys
+import json, os, sys
 me = sys.argv[1]
 members = json.load(sys.stdin).get("members", [])
 here = len(sys.argv) > 2 and sys.argv[2] not in ("", "0")
@@ -124,71 +196,189 @@ here = len(sys.argv) > 2 and sys.argv[2] not in ("", "0")
 # answer) against the dynamic settings the cluster holds now, of the same
 # names (Patroni, asked for its /config; nothing where it does not answer,
 # or holds no parameters).
+# Which way a setting goes for a server: "lowered" where it runs above what
+# it is to run on, "raised" where below, "?" where that cannot be told.
+def way(runs_on, held):
+    try:
+        runs_on, held = int(str(runs_on)), int(str(held))
+    except (TypeError, ValueError):
+        return "?"
+    return "lowered" if runs_on > held else "raised" if runs_on < held else "?"
+# And the ways of everything Patroni says a member is pending for, by the old
+# and new value it gives of each setting; "?" where it gives none.
+def ways(m):
+    if not m.get("pending_restart"):
+        return set()
+    reason = m.get("pending_restart_reason")
+    if not isinstance(reason, dict) or not reason:
+        return {"?"}
+    return {way(v.get("old_value"), v.get("new_value")) if isinstance(v, dict) else "?" for v in reason.values()}
 differs = False
+runs = {}
+given = {}
+apart = set()
 try:
     given = (json.loads(sys.argv[4]).get("postgresql") or {}).get("parameters") or {}
     runs = dict(pair.split("=", 1) for pair in sys.argv[3].split() if "=" in pair)
-    differs = any(name in given and str(given[name]) != value for name, value in runs.items())
+    apart = {way(value, given[name]) for name, value in runs.items()
+             if name in given and str(given[name]) != value}
+    differs = bool(apart)
 except (IndexError, ValueError, AttributeError, TypeError):
     pass
 mine = next((m for m in members if m.get("name") == me), None)
 if not mine or not (mine.get("pending_restart") or here):
     print("reload" if mine and differs else "none"); sys.exit()
+# Patroni saying nothing pending for this member, and its settings or those
+# of this server not read in this pass: which way it differs is not known, so
+# it does nothing this pass (a standby above was otherwise restarted for
+# whatever Patroni holds, its control file still high, and a leader handed
+# over for nothing). A raise in that state is one pass later.
+if not mine.get("pending_restart") and not (given and any(
+        name in runs for name in ("max_connections", "max_locks_per_transaction"))):
+    print("unread"); sys.exit()
+# This member differs only by running above: by its own server against the
+# settings held, and by the reason Patroni gives (all there is where the
+# server does not answer).
+lowered = (apart | ways(mine)) == {"lowered"}
 # Asked of Patroni where it says so itself; where only Postgres does, a
 # restart Patroni is asked for whatever it holds pending.
 restart = "restart" if mine.get("pending_restart") else "restart-whatever"
 switchover = "switchover" if mine.get("pending_restart") else "switchover-whatever"
 others = [m for m in members if m.get("name") != me]
+leading = ("leader", "standby_leader")
 def healthy(m):
     return m.get("state") in ("running", "streaming")
 def named(some):
     return ", ".join("%s (%s)" % (m.get("name"), m.get("state")) for m in some)
-if mine.get("role") in ("leader", "standby_leader"):
-    standbys = [m for m in others if m.get("role") not in ("leader", "standby_leader")]
-    pending = [m for m in standbys if m.get("pending_restart")]
+# In no quorum, so holding back no leader: tagged both nosync and nofailover.
+def aside(m):
+    tags = m.get("tags") or {}
+    return bool(tags.get("nosync") and tags.get("nofailover"))
+# The two settings the control file holds, as this server runs above them:
+# both where it does not answer.
+both = ("max_connections", "max_locks_per_transaction")
+above = [name for name in both if way(runs.get(name), given.get(name)) == "lowered"] or list(both)
+def file_holds(name):
+    try:
+        return int(runs["file_" + name]) <= int(str(given[name]))
+    except (KeyError, TypeError, ValueError):
+        return False
+leaders = [m for m in others if m.get("role") in leading]
+earlier = [m for m in others if m.get("pending_restart") and m.get("role") not in leading and m.get("name", "") < me]
+if mine.get("role") in leading:
+    standbys = [m for m in others if m.get("role") not in leading]
+    quorum = [m for m in others if not aside(m)]
+    # A standby pending only for a lowering waits for this leader, not the
+    # leader for it; one pending anything else, or not saying what, first.
+    pending = [m for m in standbys if m.get("pending_restart") and ways(m) != {"lowered"}
+               and (healthy(m) or not aside(m))]
     if pending:
         print("wait: the leader, after each standby still pending its own: " + named(pending))
-    elif any(healthy(m) and not (m.get("tags") or {}).get("nofailover") for m in standbys):
-        print(switchover)
     elif not any(not (m.get("tags") or {}).get("nofailover") for m in standbys):
         print(restart)
+    elif lowered:
+        # The scope is the name of the StatefulSet, as the chart gives both.
+        scope = me.rsplit("-", 1)[0]
+        space = os.environ.get("PATRONI_KUBERNETES_NAMESPACE")
+        kubectl = "kubectl -n %s" % space if space else "kubectl"
+        print("wait: the leader runs above what the cluster holds and no handover lowers it; it is not restarted of "
+              "itself: once the roll is done (%s rollout status statefulset/%s), restart it in place by hand (%s "
+              "exec %s -c postgres -- patronictl -c /etc/patroni/patroni.yml restart %s %s --force); writes stop "
+              "for seconds during the restart; its standbys then follow, one at a time; then upgrade again"
+              % (kubectl, scope, kubectl, me, scope, me))
+    elif all(healthy(m) for m in quorum):
+        print(switchover)
     else:
-        print("wait: the leader, with no standby running to hand over to: " + named(standbys))
+        # Every other member of the quorum, not one of them: the leader
+        # stepping down beside a member already down would be the second.
+        print("wait: the leader, to hand over once every other member runs: "
+              + named([m for m in quorum if not healthy(m)]))
+elif lowered and not mine.get("pending_restart"):
+    print("reload")
+elif lowered and not all("file_" + name in runs for name in above):
+    print("wait: a standby running above what the cluster holds, its own control file not read (pg_controldata)")
+elif lowered and not all(file_holds(name) for name in above):
+    print("wait: a standby running above what the cluster holds, until its own control file holds no more than "
+          "the held value of: " + ", ".join(name for name in above if not file_holds(name)))
+elif lowered and not (leaders and all(m.get("state") == "running" for m in leaders)):
+    print("wait: a standby running above what the cluster holds, until the leader is listed running"
+          + (": " + named(leaders) if leaders else ""))
+elif lowered and not all(m.get("state") == "streaming" for m in others if m not in leaders and not aside(m)):
+    print("wait: a standby running above what the cluster holds, until every other standby streams: "
+          + named([m for m in others if m not in leaders and not aside(m) and m.get("state") != "streaming"]))
+elif lowered:
+    print("wait: a standby, after the standbys named before it" if earlier else "restart-lowered")
 elif not all(healthy(m) for m in others):
     print("wait: a standby, until every other member runs: "
           + named([m for m in others if not healthy(m)]))
-elif any(m.get("pending_restart") and m.get("role") not in ("leader", "standby_leader")
-         and m.get("name", "") < me for m in others):
+elif any(ways(m) != {"lowered"} for m in earlier):
+    # For a raise, one named before that is pending only for a lowering is
+    # not waited for: it waits itself, for its control file.
     print("wait: a standby, after the standbys named before it")
 else:
     print(restart)
 '
-        # INTERIM(v32): lowering the database's max_connections (a lower lake.maxWriterGroups or bor.maxWriterGroups, fewer dashboard copies, a lower database.brought.maxConnections) or its max_locks_per_transaction where it runs standbys (ha) or a read replica (readReplicas: 1) is not applied: the lowest-named standby restarts for good, each time ten seconds after it is back, onto the higher value its primary still runs on, and the leader waits for it; an upgrade that lowers the connections has its migration wait 300 s and fail saying the database allows more than the release gives it, and one that lowers only the locks migrates while the standby still restarts for good; writes go on, in ha the other standby acknowledging them; instead, upgrade to the tolerant profile with readReplicas 0 and the lower setting, then back; until the leader restarts first for a lowered setting
+        # INTERIM(v33): lowering the database's max_connections (a lower lake.maxWriterGroups or bor.maxWriterGroups, fewer dashboard copies, a lower database.brought.maxConnections) or its max_locks_per_transaction where it runs standbys (ha) is not applied by the upgrade: the leader keeps the higher value and says once that it is to be restarted by hand; its standbys wait and none restarts; an upgrade that lowers the connections has its migration wait 300 s and fail saying the database allows more than the release gives it; one that lowers only the locks migrates; writes go on; instead, once the roll is done, restart the leader in place, the standbys follow one at a time, and upgrade again; until the leader's restart is ordered by a step of the upgrade that knows the roll is over
         # Where only Postgres says so, once for as long as this member
         # runs: such a restart or handover is never asked again and again.
-        # Where Patroni says so itself nothing bounds it (the row above).
+        # Where Patroni says so itself nothing bounds a raise's; a standby's
+        # restart for a lowered setting that Patroni answered and that left
+        # the server above, its control file at or below, is said once and
+        # not asked again while this member runs -- until a pass reads its
+        # control file above the held value again (a leader of the higher
+        # value came between), which lifts that. One Patroni did not answer
+        # in time is not counted: it is asked again at the next pass. And a
+        # member seen back on what the cluster holds restarts for the next
+        # lowering as for the first.
         # And a server still on another value after Patroni looked again,
-        # or after a restart, is said once.
+        # or after a restart, is said once; so is one whose Postgres still
+        # says pending after the one restart or handover asked for that.
         waited=""
         whatever=""
+        lowered=""
         looked=""
         still=""
         while sleep 10; do
           # As this member's own server says it: the settings it holds
           # pending a restart, none where it does not answer.
-          here=$(psql -X -At -h /var/run/postgresql -U postgres -d postgres \
-            -c 'select count(*) from pg_settings where pending_restart' 2>/dev/null || echo 0)
+          here=$(asked 'select count(*) from pg_settings where pending_restart' || echo 0)
           # And the two settings read only at start that the chart gives,
           # as this server runs on them, and the cluster's dynamic settings
           # as Patroni holds them now.
-          runs=$(psql -X -At -h /var/run/postgresql -U postgres -d postgres \
-            -c "select name || '=' || setting from pg_settings where name in ('max_connections', 'max_locks_per_transaction')" \
-            2>/dev/null | tr '\n' ' ' || true)
-          held=$(api config 2>/dev/null || true)
-          said=$(api cluster 2>/dev/null | python3 -c "$decide" "${PATRONI_NAME}" "${here:-0}" "${runs}" "${held}" 2>/dev/null) || continue
+          runs=$(asked "select name || '=' || setting from pg_settings where name in ('max_connections', 'max_locks_per_transaction')" \
+            | tr '\n' ' ' || true)
+          # And the same two as this server's control file holds them
+          # (`file_...`), nothing where it is not read.
+          file=$(control | sed -n 's/^max_connections setting: */file_max_connections=/p; s/^max_locks_per_xact setting: */file_max_locks_per_transaction=/p' \
+            | tr '\n' ' ' || true)
+          held=$(api "$pass" config 2>/dev/null || true)
+          said=$(api "$pass" cluster 2>/dev/null | python3 -c "$decide" "${PATRONI_NAME}" "${here:-0}" "${runs}${file}" "${held}" 2>/dev/null) || continue
           case "$said" in
           *-whatever)
-            if [ -n "$whatever" ]; then continue; fi
+            if [ -n "$whatever" ]; then
+              if [ "$whatever" = asked ]; then
+                echo "database.sh: this server's Postgres still says a setting read only at start is pending, after the restart or handover asked for it once; not asked again" >&2
+                whatever=said
+              fi
+              continue
+            fi
+            ;;
+          esac
+          case "$said" in
+          restart-lowered)
+            if [ -n "$lowered" ]; then
+              if [ "$lowered" = asked ]; then
+                echo "database.sh: this standby still runs above what the cluster holds after its restart for a lowered setting, its control file at or below (${runs}${file}); not asked again while this member runs" >&2
+                lowered=said
+              fi
+              continue
+            fi
+            ;;
+          "wait: a standby running above what the cluster holds, until its own control file holds no more"*)
+            lowered=""
+            ;;
+          none)
+            if [ -n "$runs" ]; then lowered=""; fi
             ;;
           esac
           case "$said" in
@@ -197,7 +387,7 @@ else:
               echo "database.sh: this server still runs on another value of a setting read only at start than the cluster holds (${runs}), after Patroni was asked to look again or to restart; asked at each pass" >&2
               still=said
             fi
-            if api reload -o /dev/null -u "patroni:${PATRONI_RESTAPI_PASSWORD}" -X POST 2>/dev/null; then
+            if api "$pass" reload -o /dev/null -u "patroni:${PATRONI_RESTAPI_PASSWORD}" -X POST 2>/dev/null; then
               if [ -z "$looked" ]; then
                 echo "database.sh: this server runs on another value of a setting read only at start than the cluster holds (${runs}) and no restart is pending; Patroni asked to look again"
               fi
@@ -210,12 +400,23 @@ else:
               waited=$said
             fi
             ;;
-          restart|restart-whatever)
+          restart|restart-whatever|restart-lowered)
             pending='{"restart_pending": true}'
             if [ "$said" = restart-whatever ]; then pending='{}'; fi
-            if api restart -o /dev/null -u "patroni:${PATRONI_RESTAPI_PASSWORD}" -X POST \
-                -H 'Content-Type: application/json' --data "$pending" 2>/dev/null; then
+            answered=0
+            api "$act" restart -o /dev/null -u "patroni:${PATRONI_RESTAPI_PASSWORD}" -X POST \
+              -H 'Content-Type: application/json' --data "$pending" 2>/dev/null || answered=$?
+            if [ "$answered" = 0 ]; then
               echo "database.sh: restarted for a setting read only at start"
+              looked=asked
+              if [ "$said" = restart-whatever ]; then whatever=asked; fi
+              if [ "$said" = restart-lowered ]; then lowered=asked; waited=""; fi
+            elif [ "$answered" = 28 ] && [ "$said" = restart-lowered ]; then
+              # curl's own: the time ran out. For a lowering not counted.
+              echo "database.sh: a setting read only at start is pending and Patroni did not answer the restart asked of it in ${act} s; asked again at the next pass" >&2
+            elif [ "$answered" = 28 ]; then
+              # Taken as asked, since Patroni may be at it still.
+              echo "database.sh: a setting read only at start is pending and Patroni did not answer the restart asked of it in ${act} s; taken as asked" >&2
               looked=asked
               if [ "$said" = restart-whatever ]; then whatever=asked; fi
             else
@@ -223,9 +424,14 @@ else:
             fi
             ;;
           switchover|switchover-whatever)
-            if api switchover -o /dev/null -u "patroni:${PATRONI_RESTAPI_PASSWORD}" -X POST \
-                -H 'Content-Type: application/json' --data "{\"leader\": \"${PATRONI_NAME}\"}" 2>/dev/null; then
+            answered=0
+            api "$act" switchover -o /dev/null -u "patroni:${PATRONI_RESTAPI_PASSWORD}" -X POST \
+              -H 'Content-Type: application/json' --data "{\"leader\": \"${PATRONI_NAME}\"}" 2>/dev/null || answered=$?
+            if [ "$answered" = 0 ]; then
               echo "database.sh: handed the leader to a standby already restarted, to restart for a setting read only at start"
+              if [ "$said" = switchover-whatever ]; then whatever=asked; fi
+            elif [ "$answered" = 28 ]; then
+              echo "database.sh: a setting read only at start is pending and Patroni did not answer the handover asked of it in ${act} s; taken as asked" >&2
               if [ "$said" = switchover-whatever ]; then whatever=asked; fi
             else
               echo "database.sh: a setting read only at start is pending and the switchover was refused; asked again" >&2
