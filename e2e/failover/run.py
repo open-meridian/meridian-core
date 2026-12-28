@@ -4214,7 +4214,7 @@ LOWERED_QUIET_S = 60
 START_ACTS = ("database.sh: restarted for a setting read only at start", "database.sh: handed the leader to")
 # The restart in place a lowered leader's start says is a person's, as it
 # says it: the step runs that very command.
-BY_HAND = re.compile(r"restart it in place by hand \(kubectl (exec \S+ -c postgres -- patronictl -c \S+ restart \S+ \S+ "
+BY_HAND = re.compile(r"restart it in place by hand \(kubectl (-n \S+ exec \S+ -c postgres -- patronictl -c \S+ restart \S+ \S+ "
                      r"--force)\)")
 
 
@@ -4290,33 +4290,46 @@ def database_rolled():
                    quiet=True).returncode == 0
 
 
-def members_down(listed, members):
-    """Of the database's `members`, those not running in one reading of its
-    pods (`listed`, kubectl's items): no pod, a pod going, or Patroni's own
-    state of the member -- the pod's `status` annotation, which Patroni
-    writes each cycle (its Kubernetes store) -- other than "running". And,
-    beside a member so down while a leader runs, each standby running but
-    not streaming: nobody restarts for a lowering while another standby
-    does not stream. (With no leader running no standby streams, which is
-    the leader's restart itself and counts as the one.) One reading, so
-    every member as of the same moment."""
+def members_said(listed, members):
+    """Patroni's own word of each of the database's `members` in one reading
+    of its pods (`listed`, kubectl's items) -- the pod's `status`
+    annotation, which Patroni writes each cycle (its Kubernetes store);
+    nothing of a member with no pod, a pod going, or no such word."""
     by = {pod["metadata"]["name"]: pod for pod in listed}
-    down, apart, leads = [], [], False
+    told = {}
     for member in members:
         pod, said = by.get(member), {}
         if pod and not pod["metadata"].get("deletionTimestamp"):
             try:
                 said = json.loads((pod["metadata"].get("annotations") or {}).get("status") or "{}")
-                said = said if isinstance(said, dict) else {}
             except ValueError:
                 said = {}
-        if said.get("state") != "running":
-            down.append(member)
-        elif said.get("role") in ("primary", "master", "standby_leader"):
-            leads = True
-        elif said.get("role") == "replica" and said.get("replication_state") != "streaming":
-            apart.append(member)
-    return down + (apart if down and leads else [])
+        told[member] = said if isinstance(said, dict) else {}
+    return told
+
+
+def members_stopped(listed, members):
+    """Of the database's `members`, those not running in one reading: no
+    pod, a pod going, or Patroni's state of the member other than "running"."""
+    return [member for member, said in members_said(listed, members).items() if said.get("state") != "running"]
+
+
+def members_down(listed, members):
+    """Of the database's `members`, those down in one reading of its pods,
+    so every member as of the same moment: those not running
+    (members_stopped), and while a leader runs each standby running but not
+    streaming, where it is not the only member so: beside a member not
+    running (nobody restarts for a lowering while another standby does not
+    stream), or two of them (nobody then acknowledges a commit). With no
+    leader running no standby streams, which is the leader's restart itself
+    and counts as the one."""
+    told = members_said(listed, members)
+    down = members_stopped(listed, members)
+    leads = any(said.get("state") == "running" and said.get("role") in ("primary", "master", "standby_leader")
+                for said in told.values())
+    apart = [member for member, said in told.items() if said.get("state") == "running"
+             and said.get("role") == "replica" and said.get("replication_state") != "streaming"]
+    return sorted(down + apart, key=members.index) if leads and len(down + apart) > 1 else down
 
 
 class MembersDown:
@@ -4330,6 +4343,7 @@ class MembersDown:
     def __init__(self, members):
         import threading
         self.members, self.first, self.most, self.at = members, None, [], ""
+        self.stopped = []   # of `most`, those not running: the rest ran and did not stream
         self.looks = self.unread = 0
         self.done = threading.Event()
         self.thread = threading.Thread(target=self.follow, daemon=True)
@@ -4341,13 +4355,15 @@ class MembersDown:
                            check=False, quiet=True)
             if said.returncode != 0:
                 raise RuntimeError("kubectl failed")
-            down = members_down(json.loads(said.stdout)["items"], self.members)
+            listed = json.loads(said.stdout)["items"]
+            down = members_down(listed, self.members)
         except (Exception, SystemExit):
             self.unread += 1
             return None
         self.looks += 1
         if len(down) > len(self.most):
             self.most, self.at = down, time.strftime("%H:%M:%SZ", time.gmtime())
+            self.stopped = members_stopped(listed, self.members)
         return down
 
     def read_enough(self):
@@ -4448,6 +4464,8 @@ def start_setting_lowered(s):
     s.check(down.read_enough() and len(down.most) < 2,
             f"{when}: never two members down at once, a standby not streaming beside one down counted (read "
             f"{down.looks} times, {down.unread} not read; the most at once: {', '.join(down.most) or 'none'}"
+            + (f", of them not running: {', '.join(down.stopped) or 'none, they ran and did not stream'}"
+               if down.most else "") +
             f"{' at ' + down.at if down.at else ''})")
     figure(when, waited_s=waited_s, applied_s=applied_s, most_down=len(down.most), acts=acts)
     if not (took and first == again and followed and len(down.most) < 2):

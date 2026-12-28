@@ -1008,8 +1008,9 @@ class AStartOnlySettingIsLoweredUnderStandbys(unittest.TestCase):
 
     BY_HAND = ("database.sh: a setting read only at start is pending here; wait: the leader runs above what the "
                "cluster holds and no handover lowers it; it is not restarted of itself: once the roll is done "
-               "(kubectl rollout status statefulset/d), restart it in place by hand (kubectl exec %s -c postgres -- "
-               "patronictl -c /etc/patroni/patroni.yml restart d %s --force); its standbys then follow, one at a time\n")
+               "(kubectl -n n rollout status statefulset/d), restart it in place by hand (kubectl -n n exec %s -c "
+               "postgres -- patronictl -c /etc/patroni/patroni.yml restart d %s --force); writes stop for seconds "
+               "during the restart; its standbys then follow, one at a time; then upgrade again\n")
     RESTARTED = "database.sh: restarted for a setting read only at start\n"
 
     def lowered(self, runs=None, starts=None, readings=None, held=None, driven=True, early="", after=None):
@@ -1030,7 +1031,7 @@ class AStartOnlySettingIsLoweredUnderStandbys(unittest.TestCase):
         ends = iter([1, 0])
 
         def kubectl(*args, input=None, check=True, quiet=False):
-            if args[0] == "exec":
+            if args[:3] == ("-n", "n", "exec"):
                 said.append(args)
                 logs.update(after or {b: early + self.RESTARTED, c: self.RESTARTED})
                 return subprocess.CompletedProcess(args, 0, b"", b"")
@@ -1063,7 +1064,7 @@ class AStartOnlySettingIsLoweredUnderStandbys(unittest.TestCase):
         self.assertEqual(self.failed(checks), [])
         a = self.MEMBERS[0]
         self.assertEqual(said, [("database.brought.maxConnections=302",),
-                                ("exec", a, "-c", "postgres", "--", "patronictl", "-c", "/etc/patroni/patroni.yml",
+                                ("-n", "n", "exec", a, "-c", "postgres", "--", "patronictl", "-c", "/etc/patroni/patroni.yml",
                                  "restart", "d", a, "--force"),
                                 ("database.brought.maxConnections=302",), "migrated"])
         self.assertTrue(any("never two members down at once" in what for _, what in checks.said))
@@ -1115,6 +1116,13 @@ class AStartOnlySettingIsLoweredUnderStandbys(unittest.TestCase):
         self.assertEqual(run.members_down([leader, pod(b, state="restarting"), pod(c, streams=None)], self.MEMBERS), [b, c])
         self.assertEqual(run.members_down([leader, pod(b, state="restarting"), pod(c)], self.MEMBERS), [b])
         self.assertEqual(run.members_down([leader, pod(b, streams="in archive recovery"), pod(c)], self.MEMBERS), [])
+        # Both standbys running and not streaming beside a running leader:
+        # nobody acknowledges a commit, though no member is stopped (the
+        # review of 725a8ef7, section 4). One of them alone is not two.
+        apart = [leader, pod(b, streams=None), pod(c, streams="in archive recovery")]
+        self.assertEqual(run.members_down(apart, self.MEMBERS), [b, c])
+        self.assertEqual(run.members_stopped(apart, self.MEMBERS), [])
+        self.assertEqual(run.members_stopped([leader, pod(b, state="restarting"), pod(c, streams=None)], self.MEMBERS), [b])
         # The leader's own restart: no standby streams then, and it is the one down.
         self.assertEqual(run.members_down([pod(a, "primary", "restarting", None), pod(b, streams=None), pod(c, streams=None)],
                                           self.MEMBERS), [a])
