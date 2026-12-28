@@ -66,6 +66,7 @@ impl Mover {
     /// and `to` does not hold the range whole: a copy from there brings
     /// none, nor has an open within its database. Asked under no lock,
     /// however long the look takes.
+    // INTERIM(v33): a source is asked for a range's latest versions once, before the copy of a move finished from the record, and before the intent of one on from a group past the count; a failover of it between that look and the move's switch, back to a row an earlier stay left, is not seen, so the range can be opened with its every row and without their latest versions, its latest reads short; ended by a range's latest versions made again from its rows
     pub(super) fn undone_without_latest(
         partition: &str,
         source: &PostgresStore,

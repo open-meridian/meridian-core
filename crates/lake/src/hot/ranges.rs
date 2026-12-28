@@ -47,6 +47,7 @@ impl HotStore {
     /// `dataset`'s ranges now, each under the token held for it: before a
     /// key of it is loaded. None where they could not be read; empty where
     /// this layer is held to no bound.
+    // INTERIM(v33): a dataset held in memory whose range another process moved home between two databases of its writer group, this member told nothing, is answered by the store alone from a lease's duration on, right and never from memory, until this member's next commit in it or its eviction: each ask costs a head read and a store read; ended by dropping a dataset the record answers from none of the databases its ranges are held in
     pub(super) fn ranges_now(&self, dataset: &str) -> Option<Ranges> {
         let Some(items) = self.ranges.get() else {
             return Some(Ranges::default());
