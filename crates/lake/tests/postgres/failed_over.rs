@@ -78,6 +78,24 @@ impl Member {
         self.latest(&*self.hot)
     }
 
+    /// Memory held to a bound whose own read of the head is a look at the
+    /// database's timeline.
+    fn held_by_a_look(&self) {
+        let looking = self.store.clone();
+        self.hot.held_to(Arc::new(Seat::one(Bound::new(
+            Arc::new(SystemClock),
+            std::time::Duration::from_secs(60),
+            || meridian_changes::token::Token {
+                generation: 1,
+                epoch: 1,
+            },
+            move |_| {
+                looking.head_epoch().map_err(|failed| failed.to_string())?;
+                Ok(Shown::Held)
+            },
+        ))));
+    }
+
     /// Where a read of the latest is marked.
     fn mark(&self) -> Option<u64> {
         let (heads, unread) = self.hot.heads_apart(std::slice::from_ref(&self.dataset));
@@ -148,21 +166,61 @@ fn rows_taken_from_memory_before_a_raise_are_not_answered_after_it() {
     member.record("lost", 2);
     assert_eq!(member.loaded(), [("lost".into(), 2)]);
     failed_over(kept, &member.store);
-    let looking = member.store.clone();
-    member.hot.held_to(Arc::new(Seat::one(Bound::new(
-        Arc::new(SystemClock),
-        std::time::Duration::from_secs(60),
-        || meridian_changes::token::Token {
-            generation: 1,
-            epoch: 1,
-        },
-        move |_| {
-            looking.head_epoch().map_err(|failed| failed.to_string())?;
-            Ok(Shown::Held)
-        },
-    ))));
+    member.held_by_a_look();
     let read = member.latest(&*member.hot);
     assert_eq!(read, [("kept".into(), 1)], "the record's");
+}
+
+/// A list's mark is memory's, and its own look at the head meets the new
+/// timeline: its rows are the record's, and what the record has next is at
+/// the mark. Refused, and marked where the record stands once asked again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_marked_before_its_look_meets_a_failover_is_asked_again() {
+    use meridian_domain::v1::{ListPricesReply, ListPricesRequest, SubjectRef};
+    use prost::Message;
+    let (member, bus, lake) = tokio::task::block_in_place(|| {
+        let member = Member::new("lake-marked-before-the-look");
+        let price = ["meridian.v1.Price"];
+        let (bus, lake) = bounded::serve(member.hot.clone(), &member.dataset, &price, None);
+        (member, bus, lake)
+    });
+    let list = async || {
+        let asked = ListPricesRequest {
+            subjects: vec![SubjectRef {
+                entity_id: member.subject.clone(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let stamp = meridian_bus::Stamp {
+            account_scope: Some(vec![]),
+            ..Default::default()
+        };
+        let (topic, kind) = (
+            meridian_lake::service::LIST_PRICES,
+            "meridian.v1.ListPricesRequest",
+        );
+        let asked = asked.encode_to_vec();
+        let answered = bus.call_stamped(topic, kind, asked, None, None, &stamp);
+        let (_, reply) = answered.await.map_err(|refused| refused.to_string())?;
+        let reply = ListPricesReply::decode(&reply[..]).unwrap();
+        let marks = reply.watermark.unwrap().partitions;
+        let marks: Vec<_> = marks.into_iter().map(|at| at.sequence).collect();
+        let rows = reply.prices.into_iter().map(|row| row.meta.unwrap());
+        let rows: Vec<_> = rows.map(|row| row.row_key).collect();
+        Ok::<_, String>((rows, marks))
+    };
+    tokio::task::block_in_place(|| {
+        let kept = Kept::of(&member.url);
+        member.record("lost", 2);
+        assert_eq!(member.loaded(), [("lost".into(), 2)]);
+        failed_over(kept, &member.store);
+        member.held_by_a_look();
+    });
+    let refused = list().await.expect_err("marked at 2, the record at 1");
+    assert!(refused.contains("ask again"), "{refused}");
+    assert_eq!(list().await.unwrap(), (vec!["kept".to_string()], vec![1]));
+    tokio::task::block_in_place(|| drop((lake, bus, member)));
 }
 
 /// The readers are told of what `control` commits after a failover that

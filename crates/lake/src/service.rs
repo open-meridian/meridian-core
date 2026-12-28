@@ -5613,6 +5613,8 @@ impl Lake {
             .ok()
             .flatten()
             .map_or(0, |(_, kind)| kind);
+        crate::pages::chosen(readable.iter().map(String::as_str))?;
+        let heads = marks.of(&readable)?;
         let held: BTreeSet<String> = listing.iter().map(|l| l.dataset.clone()).collect();
         let mut by_date: BTreeMap<meridian_domain::date::Date, BTreeSet<&str>> = BTreeMap::new();
         for entry in &listing {
@@ -6069,6 +6071,7 @@ impl Lake {
                 "latest_recorded: {instance} declares no dataset of trades, and reads only its own rows"
             ));
         }
+        let raised = meridian_changes::timeline::raised();
         let heads = self.store.heads_of(&own);
         let mut heads = heads.map_err(|failed| failed.to_string())?;
         // One with no head was never written: no read of it, each of which
@@ -6137,6 +6140,7 @@ impl Lake {
             }
         }
         crate::pages::chosen(own.iter().map(String::as_str))?;
+        crate::pages::stand(raised)?;
         crate::reader::answered(&mut heads);
         Ok(ListTradesReply {
             trades: latest.into_values().collect(),
@@ -6217,7 +6221,8 @@ impl Lake {
         readable.retain(|dataset| named.is_empty() || named.contains(dataset));
         let past = request.as_of_ns != 0 || matches!(when, When::After(_));
         let before = || crate::pages::Marks::before(self.store.as_ref(), readable.clone(), past);
-        let mut heads = marks.unwrap_or_else(before).of(&readable)?.clone();
+        let mut marks = marks.unwrap_or_else(before);
+        marks.of(&readable)?;
         let as_of = if request.as_of_ns == 0 {
             let now = self.clock.now_ns();
             crate::reader::cut_off_its_own(now);
@@ -6266,7 +6271,8 @@ impl Lake {
             },
         )?;
         crate::pages::chosen(readable.iter().map(String::as_str))?;
-        crate::reader::answered(&mut heads);
+        crate::reader::answered(&mut marks.heads);
+        let heads = marks.of(&readable)?;
         let readable: BTreeSet<String> = readable.into_iter().collect();
         let mut barred = answered.not_served;
         barred.retain(|said| named.contains(&said.dataset) && !readable.contains(&said.dataset));
@@ -6279,7 +6285,7 @@ impl Lake {
                     _ => None,
                 })
                 .collect(),
-            watermark: Some(watermark(&heads, &readable)),
+            watermark: Some(watermark(heads, &readable)),
         };
         Ok((reply, barred))
     }

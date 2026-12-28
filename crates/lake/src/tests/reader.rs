@@ -555,7 +555,7 @@ async fn a_reader_answering_from_the_primary_unwaited_says_the_primarys_position
 
 /// `then` run once, on this thread, as an answer of `dataset` made on it has
 /// its rows and is not given yet; and `read` meanwhile.
-fn as_its_rows_are_chosen<T>(
+pub(super) fn as_its_rows_are_chosen<T>(
     dataset: &str,
     then: impl Fn() + Send + Sync + 'static,
     read: impl FnOnce() -> T,

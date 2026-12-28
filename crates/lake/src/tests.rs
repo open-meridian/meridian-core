@@ -29,6 +29,7 @@ mod hot;
 mod lists;
 mod not_served;
 mod quality;
+mod raised;
 mod read_from_writer;
 mod reader;
 mod replacements;
