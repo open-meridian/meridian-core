@@ -972,7 +972,7 @@ impl Mover {
         source: &PostgresStore,
         here: &PostgresStore,
     ) -> Result<()> {
-        if !source.let_its_latest_go(partition)? {
+        if !source.let_its_latest_go_unbounded(partition)? {
             return Ok(());
         }
         let (reach, _) = source.range_tip_held(partition)?;

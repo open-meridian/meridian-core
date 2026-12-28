@@ -62,6 +62,40 @@ pub(super) fn release_row(
     Ok(())
 }
 
+/// Whether `partition`'s latest versions were let go here, told by the last
+/// of its own rows that says so either way. One whose key has no latest
+/// version here, or an older one, had it let go: each commit keeps both, and
+/// a removal takes both. One whose key's latest version and version in force
+/// are both in the range has what a let-go takes. One in force in a range it
+/// was split from, or whose latest version is in another, says neither, and
+/// the row before it is asked: a split's child whose every key is so let
+/// none go, nor did a range with no row of its own.
+///
+/// Its cost is the rows it looks at before one says, each one probe by its
+/// key, and never the dataset's: `lake_latest` has no index on the range. So
+/// sorts are set aside: with no statistics, or few, the planner sorted every
+/// row to find the last.
+// INTERIM(v33): a range of a rate dataset that a split made, let go by a move and not opened, is held by name while the look for its own latest versions passes 750 ms: past some 70,000 rows, the last it was written, whose every key is in force in the range it was split from; what an operator can do while it is held: none before v33; ended by a range's latest versions made again from its rows
+fn gone(tx: &mut Transaction<'_>, partition: &str) -> Result<bool> {
+    tx.batch_execute("SET LOCAL enable_sort = off; SET LOCAL jit = off")
+        .map_err(unavailable)?;
+    tx.query_opt(
+        "SELECT l.version IS NULL
+           FROM lake_row r
+           LEFT JOIN LATERAL (
+                SELECT version, partition, force_partition FROM lake_latest
+                 WHERE dataset = r.dataset AND data_type = r.data_type
+                   AND row_key = r.row_key AND version >= r.version
+                OFFSET 0) l ON true
+          WHERE r.dataset = $1 AND r.partition = $2
+            AND (l.version IS NULL OR (l.partition = $2 AND l.force_partition = $2))
+          ORDER BY r.sequence DESC LIMIT 1",
+        &[&crate::range::dataset_of(partition), &partition],
+    )
+    .map(|row| row.is_some_and(|row| row.get(0)))
+    .map_err(unavailable)
+}
+
 impl PostgresStore {
     /// Whether this database holds a latest version of `partition`'s own
     /// that [`Self::let_latest_go`] would take.
@@ -78,12 +112,20 @@ impl PostgresStore {
     }
 
     /// Whether this database let `partition`'s latest versions go
-    /// ([`Self::let_latest_go`], one transaction): it has none left to take,
-    /// and does not hold its rows' whole. A split's child whose keys are all
-    /// in force in its parent has none to take either, and let none go: it
-    /// holds each key's latest version still.
+    /// ([`Self::let_latest_go`], one transaction), read within a serving
+    /// session's bound: [`gone`].
     pub(crate) fn let_its_latest_go(&self, partition: &str) -> Result<bool> {
-        Ok(!self.holds_latest(partition)? && !self.latest_whole(partition)?)
+        self.listed(|conn| transaction::read(conn, unavailable, |tx| gone(tx, partition)))
+    }
+
+    /// [`Self::let_its_latest_go`], however long the look takes: never asked
+    /// under a row's lock.
+    pub(crate) fn let_its_latest_go_unbounded(&self, partition: &str) -> Result<bool> {
+        let mut conn = self.conn()?;
+        transaction::read(&mut conn, unavailable, |tx| {
+            meridian_changes::serving::unbounded(tx).map_err(unavailable)?;
+            gone(tx, partition)
+        })
     }
 
     /// Whether this database holds the latest version of every key it holds
