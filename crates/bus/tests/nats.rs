@@ -259,7 +259,8 @@ async fn nothing_serving_is_distinct_from_nobody_answering() {
             "meridian.test.Question",
             vec![],
             None,
-            Some(Duration::from_millis(200)),
+            // Longer than an answer's way back, or it is refused unserved.
+            Some(Duration::from_millis(300)),
         )
         .await
         .expect_err("the handler is slower than the timeout");
@@ -3371,7 +3372,9 @@ async fn a_passed_write_keeps_its_callers_identity_and_wait() {
                 "meridian.test.Question",
                 n.to_string().into_bytes(),
                 None,
-                Some(Duration::from_millis(250)),
+                // Less than the member takes to decide, and longer than an
+                // answer's way back, or it is refused unread.
+                Some(Duration::from_millis(300)),
             )
             .await
             .is_err()
@@ -3467,6 +3470,8 @@ fn cluster_as(user: &str) -> String {
 
 #[path = "nats/answered.rs"]
 mod answered;
+#[path = "nats/late.rs"]
+mod late;
 #[path = "nats/login_refused.rs"]
 mod login_refused;
 #[path = "nats/named_owner.rs"]

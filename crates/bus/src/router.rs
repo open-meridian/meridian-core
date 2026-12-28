@@ -152,9 +152,9 @@ pub fn caller_of(meta: Option<&MessageMeta>) -> String {
     caller
 }
 
-/// Requests dropped because their caller's deadline passed while they
-/// waited for their turn, since the process started: counted apart from
-/// the refusals for load (the research batch's item 5).
+/// Requests refused because their caller's deadline had passed by their
+/// turn, on their way or waiting for it, since the process started: counted
+/// apart from the refusals for load (the research batch's item 5).
 static EXPIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// [`EXPIRED`]'s count.
@@ -162,19 +162,23 @@ pub fn expired_requests() -> u64 {
     EXPIRED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// A request dropped, its caller gone: counted and said, and answered to
-/// nobody waiting.
+/// A request whose caller's time was over by its turn, or left too little
+/// for an answer: counted and said, and refused as final, nothing recorded
+/// (M3 4.5, check 1). No retry-after: its caller has stopped waiting, or a
+/// clock behind this one would be told to ask again without end.
 fn expired(topic: &str, caller: &str) -> String {
     EXPIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     tracing::info!(
         topic,
         caller,
-        "a request dropped: its caller's deadline passed while it waited for its turn"
+        "a request refused at admission: its caller's deadline had passed by its turn"
     );
-    crate::backend::refusal_with_status(
-        crate::backend::RefusalStatus::Unavailable,
-        &[],
-        format!("{topic} was dropped: its caller's deadline passed while it waited for its turn"),
+    crate::backend::refusal(
+        meridian_pb::v1::RefusalReason::DeadlinePassed as i32,
+        format!(
+            "{topic} was refused at admission: its caller's deadline had passed by its turn, or \
+             left no time for an answer; nothing was recorded"
+        ),
     )
 }
 
@@ -1362,7 +1366,14 @@ mod expired_tests {
         .await
         .0
         .unwrap();
-        assert!(answered.unwrap_err().contains("dropped"));
+        let refused = answered.unwrap_err();
+        let reason = meridian_pb::v1::RefusalReason::DeadlinePassed as i32;
+        assert_eq!(
+            crate::backend::read_refusal(&refused).map(|(reason, _)| reason),
+            Some(reason),
+            "{refused}"
+        );
+        assert_eq!(crate::backend::refusal_retry_after(&refused), None);
         assert!(!ran.load(Ordering::SeqCst), "never run");
         assert_eq!(expired_requests(), before + 1);
         assert_eq!(

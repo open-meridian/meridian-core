@@ -65,9 +65,10 @@ pub fn header_words(words: &str) -> String {
 }
 
 /// How long a request's caller waits for its answer, in milliseconds, carried
-/// beside the request as gRPC's own `grpc-timeout` is: relative, so no two
-/// clocks are compared. The answering side holds a read to its `read_after`
-/// no longer than its caller waits (contract v30, ruled 2026-11-10).
+/// beside the request as gRPC's own `grpc-timeout` is. A receiver reads it
+/// where the envelope names no deadline ([`crate::time_left`]). The answering
+/// side holds a read to its `read_after` no longer than its caller waits
+/// (contract v30, ruled 2026-11-10).
 pub(crate) const TIMEOUT_HEADER: &str = "Meridian-Timeout-Ms";
 
 /// How often a client asks its server to hand a message back to it, and how
@@ -1265,15 +1266,18 @@ impl NatsBackend {
                     continue;
                 }
 
-                // When its caller stops waiting, from what it said as it
-                // asked, counted from now (contract v30, ruled 2026-11-10).
-                // INTERIM(v32): a request that reaches its server late is served after its caller stopped waiting, its time counted from its delivery and not from its sending, until v32 item 15 reads the deadline its sender states
-                let deadline = message
+                // When its caller stops waiting (M3 4.3): what is left of its
+                // time, turned once into this process's own moment. A request
+                // with nothing left is refused at its turn, never served.
+                let received = std::time::Instant::now();
+                let said_ms = message
                     .headers
                     .as_ref()
                     .and_then(|headers| headers.get(TIMEOUT_HEADER))
-                    .and_then(|said| said.to_string().parse::<u64>().ok())
-                    .map(|ms| std::time::Instant::now() + Duration::from_millis(ms));
+                    .and_then(|said| said.as_str().parse().ok());
+                let now_ns = clock.get().map(|clock| clock.now_ns());
+                let deadline = crate::time_left::at_receipt(asked.meta.as_ref(), said_ms, now_ns)
+                    .map(|left| received + left);
 
                 let counted = crate::sender::Counted::of(bound, clock.get());
                 let handler = Arc::clone(&handler);
