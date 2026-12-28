@@ -782,7 +782,7 @@ fn the_sweep_with_one_writer_group_undoes_a_move_left_moving() {
         &record,
         taken_by(&record, "bor-0-one"),
     );
-    meridian_bor::partition_moves::sweep_one_group(&bus, stores[0].as_ref(), &one);
+    meridian_bor::partition_moves::look(&bus, stores[0].as_ref(), &one);
     let row = now(&record, &partition);
     assert_eq!(
         (row.writer_group, row.database, row.moving_to),

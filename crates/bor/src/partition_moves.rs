@@ -27,13 +27,15 @@
 //! The record -- `PartitionMoved` or `PartitionMoveAborted` -- is the
 //! book's own act on `~control`, keyed by the move.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use meridian_changes::assignment::{self, Assigned, Change, Item, NotSet, Seated};
 use meridian_changes::back_open;
 use meridian_changes::groups::Groups;
+use meridian_changes::moves::looks::{self, Swept};
+use meridian_changes::seat::Seat;
 use meridian_changes::under_way::{Marked, UnderWay};
 use meridian_domain::v1::{
     IntegrityFinding, MoveAbortCause, MoveBookPartitionReply, MoveBookPartitionRequest,
@@ -63,7 +65,7 @@ mod owed;
 mod serving;
 mod strays;
 pub use opens::{follow_owners, refuse_moves};
-pub use serving::{journal, rebalance, serve, sweep_one_group};
+pub use serving::{journal, look, rebalance, serve};
 
 /// How the mover opens a session on the ownership record.
 pub type OpenRecord = dyn Fn() -> std::result::Result<postgres::Client, String> + Send + Sync;
@@ -343,8 +345,14 @@ impl Mover {
     /// journals; answers them. Nothing where the moves are not run through
     /// the record.
     pub fn finish_or_undo(&self) -> Vec<Ended> {
+        self.finished_or_left().0
+    }
+
+    /// [`Self::finish_or_undo`], and the partitions the record held `moving`
+    /// that it did not finish, none where they were not read.
+    fn finished_or_left(&self) -> (Vec<Ended>, Option<BTreeSet<String>>) {
         let Some((open, _)) = &self.record else {
-            return Vec::new();
+            return (Vec::new(), Some(BTreeSet::new()));
         };
         let _alone = self.one.lock().expect("moves poisoned");
         // Under the lock every move takes: given up on in time.
@@ -353,7 +361,7 @@ impl Mover {
             Ok(listed) => listed,
             Err(failed) => {
                 tracing::warn!(%failed, "the record's moves were not read: none finished or undone");
-                return Vec::new();
+                return (Vec::new(), None);
             }
         };
         let count = self.stores[0].partition_count().max(1);
@@ -365,7 +373,7 @@ impl Mover {
         // this time of a partition whose database is not read.
         let heads = self.listed();
         let mut finished = Vec::new();
-        let mut standing = Vec::new();
+        let (mut standing, mut left) = (Vec::new(), BTreeSet::new());
         for held in listed.items {
             let partition = held.item;
             if !(0..count).any(|n| crate::store::partition_named(n) == partition) {
@@ -411,7 +419,9 @@ impl Mover {
                     }
                     finished.push(ended);
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    left.insert(partition);
+                }
                 Err(failed) => {
                     let databases = [held.assigned.database, Some(to.1)];
                     for database in databases.into_iter().flatten() {
@@ -425,11 +435,34 @@ impl Mover {
                         "a move the record holds moving was not finished or undone: it stays \
                          moving"
                     );
+                    left.insert(partition);
                 }
             }
         }
         self.stand_past_the_count(standing);
-        finished
+        (finished, Some(left))
+    }
+
+    /// How many of `left`, the partitions a sweep did not finish the moves
+    /// of, it leaves standing ([`looks::left_standing`]): asked under the
+    /// lock every move takes, so none of this mover's own is under way.
+    fn left_standing(&self, left: Option<BTreeSet<String>>) -> Option<usize> {
+        let left = left?;
+        let Some((open, seated)) = self.record.as_ref().filter(|_| !left.is_empty()) else {
+            return Some(0);
+        };
+        let _alone = self.one.lock().expect("moves poisoned");
+        let item = |item| Item {
+            store: "bor".into(),
+            item,
+        };
+        let seat = Seat {
+            store: "bor".into(),
+            writer_group: 0,
+            writer_groups: self.groups.count(),
+        };
+        let left = left.into_iter().map(item).collect();
+        Some(looks::left_standing(open, seat, seated(), left))
     }
 
     /// Whether `row` names a writer group past the count of them.
