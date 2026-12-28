@@ -693,7 +693,7 @@ impl Mover {
         // batch 1219b item 1).
         let across = !Arc::ptr_eq(source, to);
         let generation = reading.generation();
-        let at_close = tip.held == tip.head && read.closed_sequence == Some(tip.head);
+        let at_close = tip.reaches_head() && read.closed_sequence == Some(tip.head);
         if read.writer_group >= self.groups.count() && !at_close {
             let why = "its row there was let go past its last move's close";
             let words = owed::past_the_count(partition, read, why);

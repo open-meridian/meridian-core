@@ -96,7 +96,7 @@ impl Lake {
         };
         assert_eq!(rows.iter().filter(open).count(), 1, "{rows:?}");
         let tip = self.stores(0, 3)[d].range_tip(&self.range).unwrap();
-        assert_eq!(tip.unwrap().held, head as u64, "its rows");
+        assert_eq!(tip.unwrap().reach(), head as u64, "its rows");
     }
 
     /// The rows database 0 holds of the range past `closed` are the trades

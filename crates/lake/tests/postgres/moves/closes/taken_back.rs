@@ -84,7 +84,7 @@ pub(super) fn state_of(url: &str, partition: &str) -> String {
 /// says why, and group 1's place is left where it is.
 fn not_opened_bare(tag: &str, lost: impl Fn(&Across, &str, i64)) {
     let (a, record, partition) = streamed(tag);
-    moved(&a, &record, &partition);
+    before_the_let_go(&partition, || moved(&a, &record, &partition));
     assert_eq!(place(&a.urls[1], 1), Some(1), "taken back with the open");
     assert_eq!(
         point(&a.urls[0], 1, &partition),

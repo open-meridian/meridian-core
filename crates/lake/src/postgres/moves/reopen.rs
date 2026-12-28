@@ -65,8 +65,7 @@ impl PostgresStore {
                 short = Some(words.clone());
                 return Err(StoreError::Unavailable(words));
             }
-            // INTERIM(v32): a price range with no row of its own (a split's child, or one retention emptied) is not opened again after a move of it is undone, and every write to it is refused; mended before the release: a row that says it keeps none says its rows reach its head
-            if tip.held != tip.head {
+            if !tip.reaches_head() {
                 return Err(StoreError::Unavailable(format!(
                     "{partition}'s row in lake database {database} is at sequence {} and its rows \
                      here reach {}: not reopened",
@@ -138,7 +137,7 @@ impl PostgresStore {
                 .held;
             let (tip, row) = (range_tip_of(&mut **tx, partition)?, read.row());
             let whole = tip.is_some_and(|tip| {
-                !tip.closed && tip.held == tip.head && row.closed_sequence == Some(tip.head)
+                !tip.closed && tip.reaches_head() && row.closed_sequence == Some(tip.head)
             });
             if !whole || !held.is_some_and(|held| held.let_go && held.token < row.token) {
                 tx.undo();

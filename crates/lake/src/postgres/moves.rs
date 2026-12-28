@@ -34,6 +34,9 @@ pub struct RangeTip {
     /// Let go by a move (M2 3.3): nothing commits under it.
     pub let_go: bool,
     pub held: u64,
+    /// The first sequence its log here still reaches: past the last row
+    /// removed, or past the close of the range it was split from.
+    pub kept_from: u64,
     pub held_digest: Vec<u8>,
     pub held_at_ns: i64,
 }
@@ -139,7 +142,8 @@ const STANDING_CHECKOUT: std::time::Duration = std::time::Duration::from_secs(1)
 fn range_tip_of(client: &mut impl GenericClient, partition: &str) -> Result<Option<RangeTip>> {
     let Some(row) = client
         .query_opt(
-            "SELECT head, epoch, writer_group, closed_at, state FROM lake_partition WHERE dataset = $1",
+            "SELECT head, epoch, writer_group, closed_at, state, kept_from FROM lake_partition
+              WHERE dataset = $1",
             &[&partition],
         )
         .map_err(unavailable)?
@@ -154,6 +158,7 @@ fn range_tip_of(client: &mut impl GenericClient, partition: &str) -> Result<Opti
         closed: row.get::<_, Option<i64>>(3).is_some(),
         let_go: row.get::<_, &str>(4) == meridian_changes::moves::LET_GO,
         held,
+        kept_from: row.get::<_, i64>(5).max(0) as u64,
         held_digest,
         held_at_ns,
     }))
