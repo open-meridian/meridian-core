@@ -407,7 +407,8 @@ def self_test() -> int:
 
     def decided(members: list, pending: str, runs: str, me: str = "d-0", held: str = chart) -> str:
         return subprocess.run([sys.executable, "-c", decide, me, pending, runs, held], text=True,
-                              input=json.dumps({"members": members}), capture_output=True).stdout.strip()
+                              input=json.dumps({"members": members}), capture_output=True,
+                              env=dict(os.environ, PATRONI_KUBERNETES_NAMESPACE="n")).stdout.strip()
     old = "max_connections=303 max_locks_per_transaction=512 "
     low = "max_connections=107 max_locks_per_transaction=256 "
     high = json.dumps({"postgresql": {"parameters": {"max_connections": 303, "max_locks_per_transaction": 512}}})
@@ -431,10 +432,24 @@ def self_test() -> int:
     expect("a member Patroni does not list is left alone", decided([standby], "0", old) == "none")
     # What only Postgres says is pending, as before: asked whatever Patroni holds.
     expect("what only Postgres says is pending is restarted for whatever Patroni holds, differing or not",
-           [decided([leader], "2", runs, held=held) for runs, held in ((low, high), (low, chart), ("", chart))]
-           == ["restart-whatever"] * 3
+           [decided([leader], "2", runs, held=held) for runs, held in ((low, high), (low, chart))]
+           == ["restart-whatever"] * 2
            and [decided([leader, standby], "2", runs, held=held) for runs, held in ((low, chart), (low, high))]
            == ["switchover-whatever"] * 2)
+    # Where Patroni says nothing pending for this member and /config or the
+    # server's own settings were not read in this pass, the member does
+    # nothing that pass: it cannot tell which way it differs, and a standby
+    # above was restarted for whatever Patroni holds, its control file still
+    # high (the review of 725a8ef7, A; 1227x.1's last ruling). The leader
+    # too, which handed over for nothing by the same path.
+    file_old = "file_max_connections=303 file_max_locks_per_transaction=512 "
+    trio = [leader, dict(standby, role="quorum_standby"), {"name": "d-2", "role": "quorum_standby", "state": "streaming"}]
+    said = [decided(trio, "2", runs, me=me, held=held) for me in ("d-1", "d-0")
+            for runs, held in ((old + file_old, ""), (file_old, chart), ("", ""))]
+    expect(f"only Postgres saying pending, Patroni's settings or the server's own not read in the pass: a standby "
+           f"and a leader do nothing that pass: {said}", said == ["unread"] * 6)
+    expect("a lone leader below what the cluster holds, of which only Postgres says pending, its reads made, restarts "
+           "as before", decided([leader], "2", low, held=high) == "restart-whatever")
     # Unchanged by what the server runs on: a member Patroni says is pending
     # decides as it did, whichever way its server differs or not.
     pending = [dict(leader, pending_restart=True), dict(standby, pending_restart=True)]
@@ -500,9 +515,10 @@ def self_test() -> int:
     def each(members: list, runs: dict, held: str) -> list[str]:
         return [decided(members, "0", runs[m["name"]], me=m["name"], held=held) for m in members]
     by_hand = ("wait: the leader runs above what the cluster holds and no handover lowers it; it is not restarted of "
-               "itself: once the roll is done (kubectl rollout status statefulset/d), restart it in place by hand "
-               "(kubectl exec d-0 -c postgres -- patronictl -c /etc/patroni/patroni.yml restart d d-0 --force); its "
-               "standbys then follow, one at a time")
+               "itself: once the roll is done (kubectl -n n rollout status statefulset/d), restart it in place by "
+               "hand (kubectl -n n exec d-0 -c postgres -- patronictl -c /etc/patroni/patroni.yml restart d d-0 "
+               "--force); writes stop for seconds during the restart; its standbys then follow, one at a time; then "
+               "upgrade again")
     not_read = "wait: a standby running above what the cluster holds, its own control file not read (pg_controldata)"
     file_waits = ("wait: a standby running above what the cluster holds, until its own control file holds no more "
                   "than the held value of: ")

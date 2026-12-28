@@ -188,7 +188,7 @@ trap 'kill -TERM "$pid" 2>/dev/null; wait "$pid"; exit $?' TERM INT
         # (PATRONI_DYNAMIC), which in a roll is the old release's on every
         # member not yet replaced, long after it restarted onto the new.
         decide='
-import json, sys
+import json, os, sys
 me = sys.argv[1]
 members = json.load(sys.stdin).get("members", [])
 here = len(sys.argv) > 2 and sys.argv[2] not in ("", "0")
@@ -228,6 +228,14 @@ except (IndexError, ValueError, AttributeError, TypeError):
 mine = next((m for m in members if m.get("name") == me), None)
 if not mine or not (mine.get("pending_restart") or here):
     print("reload" if mine and differs else "none"); sys.exit()
+# Patroni saying nothing pending for this member, and its settings or those
+# of this server not read in this pass: which way it differs is not known, so
+# it does nothing this pass (a standby above was otherwise restarted for
+# whatever Patroni holds, its control file still high, and a leader handed
+# over for nothing). A raise in that state is one pass later.
+if not mine.get("pending_restart") and not (given and any(
+        name in runs for name in ("max_connections", "max_locks_per_transaction"))):
+    print("unread"); sys.exit()
 # This member differs only by running above: by its own server against the
 # settings held, and by the reason Patroni gives (all there is where the
 # server does not answer).
@@ -271,10 +279,13 @@ if mine.get("role") in leading:
     elif lowered:
         # The scope is the name of the StatefulSet, as the chart gives both.
         scope = me.rsplit("-", 1)[0]
+        space = os.environ.get("PATRONI_KUBERNETES_NAMESPACE")
+        kubectl = "kubectl -n %s" % space if space else "kubectl"
         print("wait: the leader runs above what the cluster holds and no handover lowers it; it is not restarted of "
-              "itself: once the roll is done (kubectl rollout status statefulset/%s), restart it in place by hand "
-              "(kubectl exec %s -c postgres -- patronictl -c /etc/patroni/patroni.yml restart %s %s --force); its "
-              "standbys then follow, one at a time" % (scope, me, scope, me))
+              "itself: once the roll is done (%s rollout status statefulset/%s), restart it in place by hand (%s "
+              "exec %s -c postgres -- patronictl -c /etc/patroni/patroni.yml restart %s %s --force); writes stop "
+              "for seconds during the restart; its standbys then follow, one at a time; then upgrade again"
+              % (kubectl, scope, kubectl, me, scope, me))
     elif all(healthy(m) for m in quorum):
         print(switchover)
     else:
