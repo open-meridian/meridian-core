@@ -77,17 +77,31 @@ impl PostgresStore {
         })
     }
 
-    /// Whether this database holds a row of `partition`'s, and whether it
-    /// holds a latest version of one: a range with rows has some wherever
-    /// it is whole, each commit keeping both.
-    pub(crate) fn rows_and_latest(&self, partition: &str) -> Result<(bool, bool)> {
+    /// Whether this database let `partition`'s latest versions go
+    /// ([`Self::let_latest_go`], one transaction): it has none left to take,
+    /// and does not hold its rows' whole. A split's child whose keys are all
+    /// in force in its parent has none to take either, and let none go: it
+    /// holds each key's latest version still.
+    pub(crate) fn let_its_latest_go(&self, partition: &str) -> Result<bool> {
+        Ok(!self.holds_latest(partition)? && !self.latest_whole(partition)?)
+    }
+
+    /// Whether this database holds the latest version of every key it holds
+    /// a row of `partition`'s own of, none older than that row: each commit
+    /// keeps both, and a removal takes both. So where it has no row of it.
+    pub(crate) fn latest_whole(&self, partition: &str) -> Result<bool> {
         self.conn()?
             .query_one(
-                "SELECT EXISTS (SELECT 1 FROM lake_row WHERE dataset = $1 AND partition = $2),
-                        EXISTS (SELECT 1 FROM lake_latest WHERE dataset = $1 AND partition = $2)",
+                "SELECT NOT EXISTS (
+                        SELECT 1 FROM lake_row r
+                         WHERE r.dataset = $1 AND r.partition = $2
+                           AND NOT EXISTS (
+                               SELECT 1 FROM lake_latest l
+                                WHERE l.dataset = r.dataset AND l.data_type = r.data_type
+                                  AND l.row_key = r.row_key AND l.version >= r.version))",
                 &[&crate::range::dataset_of(partition), &partition],
             )
-            .map(|row| (row.get(0), row.get(1)))
+            .map(|row| row.get(0))
             .map_err(unavailable)
     }
 

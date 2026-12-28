@@ -4,7 +4,8 @@
 //! step 5; 4.1 step 2). The writer asks the record again at its next write.
 
 use super::closes::{
-    back_at, head_of, moved_across_then, no_stream, row_gone, session, sweep, take_items_of,
+    back_at, before_the_let_go, head_of, moved_across_then, no_stream, row_gone, session, sweep,
+    take_items_of,
 };
 use super::*;
 
@@ -71,7 +72,7 @@ struct Repaired {
 fn repaired(tag: &str, component: &'static str) -> Repaired {
     let (a, record, partition, closed) = moved_across_then(tag, |_, _, _| {});
     no_stream(&a);
-    sweep(&a, &record);
+    before_the_let_go(&partition, || sweep(&a, &record));
     back_at(&a.urls[1], &partition, closed - 1, "open");
     let by = take_items_of(&record, 1, "lake-1");
     let seated = Arc::new(std::sync::Mutex::new(seat_of(&by)));
@@ -110,7 +111,7 @@ fn a_range_copied_again_by_the_mover_is_written_by_its_own_writer() {
 fn a_range_whose_row_was_lost_is_written_once_it_is_copied_again() {
     let (a, record, partition, closed) = moved_across_then("lake_repair_lost", |_, _, _| {});
     no_stream(&a);
-    sweep(&a, &record);
+    before_the_let_go(&partition, || sweep(&a, &record));
     let by = take_items_of(&record, 1, "lake-1");
     let seated = Arc::new(std::sync::Mutex::new(seat_of(&by)));
     let stores = writer_of(&a, &record, 1, "lake-repair-test-lost", &seated);

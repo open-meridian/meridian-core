@@ -70,14 +70,10 @@ fn a_moved_range_whose_row_was_lost_is_not_begun_again_after_a_take() {
 fn a_moved_range_whose_row_was_lost_under_its_writer_is_not_begun_again() {
     let (a, record, partition, closed) = moved_across_then("lake-begun-live", |_, _, _| {});
     no_stream(&a);
-    sweep(&a, &record);
+    before_the_let_go(&partition, || sweep(&a, &record));
     let one = member(&a, &record);
     write(&one, &partition, "first", "BTC-USD").expect("written");
     row_gone(&a.urls[1], &partition);
-    // The write lost whole, its latest version with it.
-    let first = "DELETE FROM lake_latest WHERE dataset = $1 AND row_key = 'first'";
-    let lost = session(&a.urls[1]).execute(first, &[&partition]).unwrap();
-    assert_eq!(lost, 1);
     copied_never_begun(&a, &record, &one, &partition, closed);
 }
 

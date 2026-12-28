@@ -887,8 +887,8 @@ impl Mover {
         let token = row.token;
         let closed = row.closed_sequence;
         let across = !Arc::ptr_eq(source, here);
-        // Of the copy before its open, and at each sweep after of the copy
-        // the first one made: not copied again.
+        // Before anything is copied, and again before the open: the source
+        // may let them go between, and what the copy left is asked of then.
         if across {
             Self::hold_without_latest(partition, source, here)?;
         }
@@ -950,22 +950,35 @@ impl Mover {
         }
     }
 
-    /// Refused, and `partition` held unserved by name in `here`, where the
-    /// copy there has rows and none of their latest versions: `source` let
-    /// them go once `here` had opened the range, and `here` lost its copy
-    /// since (M2 4.2 step 5; DL 2026-12-24 22:37, 2). Opened, its latest
-    /// reads would miss those keys and say nothing.
+    /// Refused, and `partition` held unserved by name in `here`, where
+    /// `source` let its latest versions go, as it does once the range has
+    /// opened elsewhere, and `here` lost some of its copy since (M2 4.2 step
+    /// 5; DL 2026-12-24 22:37, 2): a copy from there brings rows and not
+    /// their latest versions. Opened, its latest reads would miss those keys,
+    /// or answer an older version, and say nothing. Not where `here` holds
+    /// all `source` does, and the latest versions of it: its open alone was
+    /// lost. Asked of the source, whose let-go is one transaction: while it
+    /// holds them a copy brings each, whatever `here` was left with.
     fn hold_without_latest(
         partition: &str,
         source: &PostgresStore,
         here: &PostgresStore,
     ) -> Result<()> {
-        if here.rows_and_latest(partition)? != (true, false) {
+        if !source.let_its_latest_go(partition)? {
             return Ok(());
         }
+        let (reach, _) = source.range_tip_held(partition)?;
+        let (holds, _) = here.range_tip_held(partition)?;
+        let left = match holds {
+            _ if holds == reach && here.latest_whole(partition)? => return Ok(()),
+            _ if holds == reach => "its rows and not the latest version of each".to_string(),
+            0 => "no row of it".to_string(),
+            _ => format!("its rows through sequence {holds}"),
+        };
         let why = format!(
-            "{} lost it after its move there had ended, and {}, which holds its rows, let their \
-             latest versions go when it had: not opened until the latest versions are restored",
+            "{} holds {left}, and {}, which holds its rows through {reach}, let their latest \
+             versions go once it had opened elsewhere: not copied from there, nor opened, until \
+             the latest versions are restored",
             here.named_here(),
             source.named_here(),
         );
