@@ -4194,11 +4194,14 @@ def under_patroni():
 
 # ── A setting read only at start lowered where the database runs standbys ─
 #
-# A standby cannot run below its primary, so the chart's start
-# (deploy/chart/files/database.sh) restarts the leader first, in place, and
-# each standby after it (consensus 1227v, point 2). Before that the lowest-
-# named standby restarted for good, the leader waited for it, and the
-# upgrade's migration waited its 300 s for the lowered count and failed.
+# A standby cannot run below its primary, so no handover lowers a leader.
+# In v32 the chart's start (deploy/chart/files/database.sh) leaves a leader
+# beside standbys to be restarted by hand, saying how (its INTERIM row;
+# consensus 1227x point 1, after its review): its standbys wait and none
+# restarts, the upgrade's migration waits its 300 s for the lowered count
+# and fails, and after the leader's restart in place each standby follows
+# once its own control file holds the lower value. Before that the lowest-
+# named standby restarted for good.
 #
 # One connection fewer than the chart counts: still above what the
 # deployment's pods hold (the chart refuses less), so what runs after it has
@@ -4209,6 +4212,10 @@ LOWERED_BY = 1
 LOWERED_QUIET_S = 60
 # What database.sh says where it restarted its server or handed over.
 START_ACTS = ("database.sh: restarted for a setting read only at start", "database.sh: handed the leader to")
+# The restart in place a lowered leader's start says is a person's, as it
+# says it: the step runs that very command.
+BY_HAND = re.compile(r"restart it in place by hand \(kubectl (exec \S+ -c postgres -- patronictl -c \S+ restart \S+ \S+ "
+                     r"--force)\)")
 
 
 def start_only_given():
@@ -4263,24 +4270,53 @@ def member_starts(member):
     return started, sum(log.stdout.decode(errors="replace").count(act) for act in START_ACTS)
 
 
+def start_said(member):
+    """What a member's start (database.sh) and its server have said since
+    its container began."""
+    return kubectl("logs", member, "-c", "postgres", "--tail=-1", check=False,
+                   quiet=True).stdout.decode(errors="replace")
+
+
+def start_acts(member):
+    """The restarts and the handovers a member's start has said it made."""
+    said = start_said(member)
+    return said.count(START_ACTS[0]), said.count(START_ACTS[1])
+
+
+def database_rolled():
+    """The roll of the database's members done, as the lowered leader's
+    message says to see it."""
+    return kubectl("rollout", "status", f"statefulset/{FULL}-database", "--timeout=600s", check=False,
+                   quiet=True).returncode == 0
+
+
 def members_down(listed, members):
     """Of the database's `members`, those not running in one reading of its
     pods (`listed`, kubectl's items): no pod, a pod going, or Patroni's own
     state of the member -- the pod's `status` annotation, which Patroni
-    writes each cycle (its Kubernetes store) -- other than "running". One
-    reading, so every member as of the same moment."""
+    writes each cycle (its Kubernetes store) -- other than "running". And,
+    beside a member so down while a leader runs, each standby running but
+    not streaming: nobody restarts for a lowering while another standby
+    does not stream. (With no leader running no standby streams, which is
+    the leader's restart itself and counts as the one.) One reading, so
+    every member as of the same moment."""
     by = {pod["metadata"]["name"]: pod for pod in listed}
-    down = []
+    down, apart, leads = [], [], False
     for member in members:
-        pod, state = by.get(member), None
+        pod, said = by.get(member), {}
         if pod and not pod["metadata"].get("deletionTimestamp"):
             try:
-                state = json.loads((pod["metadata"].get("annotations") or {}).get("status") or "{}").get("state")
-            except (ValueError, AttributeError):
-                state = None
-        if state != "running":
+                said = json.loads((pod["metadata"].get("annotations") or {}).get("status") or "{}")
+                said = said if isinstance(said, dict) else {}
+            except ValueError:
+                said = {}
+        if said.get("state") != "running":
             down.append(member)
-    return down
+        elif said.get("role") in ("primary", "master", "standby_leader"):
+            leads = True
+        elif said.get("role") == "replica" and said.get("replication_state") != "streaming":
+            apart.append(member)
+    return down + (apart if down and leads else [])
 
 
 class MembersDown:
@@ -4333,12 +4369,16 @@ class MembersDown:
 
 
 def start_setting_lowered(s):
-    """max_connections lowered by an upgrade in ha, under the driver's load:
-    the migration succeeds (it waits 300 s for a primary on the lowered
-    count), every member's server comes to run on what the cluster holds
-    with nothing pending, no member restarts again over a further minute,
-    never two members down at once, and every write acknowledged before and
-    through it is read after."""
+    """max_connections lowered by an upgrade in ha, under the driver's load,
+    as v32 leaves it (database.sh's INTERIM row): the upgrade's migration
+    waits for the lowered count and fails; the leader alone says it is to be
+    restarted by hand, its standbys wait, nobody restarts or hands over, and
+    writes go on. Then the step restarts the leader by the message's own
+    command: every member's server comes to run on what the cluster holds
+    with nothing pending, each standby by one restart of its own and one at
+    a time, nobody restarts again over a further minute, the upgrade made
+    again migrates, and every write acknowledged before and through it is
+    read after."""
     when = "a start-only setting lowered in ha"
     members = [f"{FULL}-database-{n}" for n in range(database_members())]
     counted, locks = start_only_given()
@@ -4353,18 +4393,29 @@ def start_setting_lowered(s):
     with MembersDown(members) as down:
         s.check(down.first == [], f"{when}: every member runs before the change (not running: {down.first})")
         upgraded = upgrade(f"database.brought.maxConnections={lower}")
-        s.check(upgraded.returncode == 0, f"{when}: the upgrade applied"
-                + ("" if upgraded.returncode == 0 else f": {upgraded.stderr.decode(errors='replace')[-400:]}"))
-        if upgraded.returncode != 0:
-            return
-        migrated(s, when)
-        migrated_s = round(time.time() - began)
-        settled = happens(settled_everywhere, 900, every=5)
-        s.check(settled, f"{when}: every member ready after the upgrade")
-        if not settled:
-            not_settled(s, when)
+        s.check(upgraded.returncode != 0, f"{when}: the upgrade's migration waits for the lowered count and fails, "
+                "as the register's row for database.sh says")
+        rolled = database_rolled()
+        s.check(rolled, f"{when}: the database's roll is done (kubectl rollout status)")
+        if not rolled:
             start_only_said(when)
             return
+        waited_s = round(time.time() - began)
+        said = {member: BY_HAND.findall(start_said(member)) for member in members}
+        leaders = [member for member in members if said[member]]
+        waiting = {member: start_acts(member) for member in members}
+        s.check(len(leaders) == 1 and all(acts == (0, 0) for acts in waiting.values()),
+                f"{when}: after {waited_s} s the leader alone says it is to be restarted by hand, its standbys wait "
+                f"and nobody restarted or handed over (said by: {leaders}; restarts and handovers: {waiting})")
+        if DRIVEN:
+            s.check(acks_again(int(time.time() * 1000), seconds=60), f"{when}: writes go on while the leader waits")
+        if len(leaders) != 1:
+            start_only_said(when)
+            return
+        leader, command = leaders[0], said[leaders[0]][-1]
+        asked = kubectl(*command.split(), check=False, quiet=True)
+        s.check(asked.returncode == 0, f"{when}: the message's own command restarts the leader in place (kubectl "
+                f"{command})" + ("" if asked.returncode == 0 else f": {asked.stderr.decode(errors='replace')[-300:]}"))
 
         def applied():
             return all(member_runs(member) == want for member in members)
@@ -4374,6 +4425,7 @@ def start_setting_lowered(s):
         if took:
             time.sleep(LOWERED_QUIET_S)
         again = {member: member_starts(member) for member in members} if took else {}
+        acts = {member: start_acts(member) for member in members}
         runs = {}
         for member in members:
             try:
@@ -4390,13 +4442,21 @@ def start_setting_lowered(s):
     s.check(took and first == again,
             f"{when}: no member restarted again over a further {LOWERED_QUIET_S} s (each server's start and the "
             f"restarts and handovers its start said: {first}, then {again})")
+    followed = all(acts[member] == ((0, 0) if member == leader else (1, 0)) for member in members)
+    s.check(followed, f"{when}: each standby restarted once of itself after the leader, the leader not of itself, "
+            f"and nobody handed over (restarts and handovers: {acts})")
     s.check(down.read_enough() and len(down.most) < 2,
-            f"{when}: never two members down at once (read {down.looks} times, {down.unread} not read; the most "
-            f"at once: {', '.join(down.most) or 'none'}{' at ' + down.at if down.at else ''})")
-    figure(when, migrated_s=migrated_s, applied_s=applied_s, most_down=len(down.most),
-           acts={member: acts for member, (_, acts) in again.items()})
-    if not (took and first == again and len(down.most) < 2):
+            f"{when}: never two members down at once, a standby not streaming beside one down counted (read "
+            f"{down.looks} times, {down.unread} not read; the most at once: {', '.join(down.most) or 'none'}"
+            f"{' at ' + down.at if down.at else ''})")
+    figure(when, waited_s=waited_s, applied_s=applied_s, most_down=len(down.most), acts=acts)
+    if not (took and first == again and followed and len(down.most) < 2):
         start_only_said(when)
+    upgraded = upgrade(f"database.brought.maxConnections={lower}")
+    s.check(upgraded.returncode == 0, f"{when}: the upgrade made again applies"
+            + ("" if upgraded.returncode == 0 else f": {upgraded.stderr.decode(errors='replace')[-400:]}"))
+    if upgraded.returncode == 0:
+        migrated(s, when)
     upgrade_rolled_out(s, when)
     # Said where it is not held, never passed over: without the driver no
     # write was acknowledged through the change.
@@ -4967,7 +5027,7 @@ def reconfigure(s):
             # gone by then).
             if stopped or len(s.failures) > failed_before:
                 cluster_said(f"reconfigure to {target}")
-    if DRIVEN and SHAPE == "ha":
+    if SHAPE == "ha":
         failed_before = len(s.failures)
         try:
             start_setting_lowered(s)

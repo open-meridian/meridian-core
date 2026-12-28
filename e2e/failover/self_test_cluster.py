@@ -1006,7 +1006,16 @@ class AStartOnlySettingIsLoweredUnderStandbys(unittest.TestCase):
         self.assertEqual(run.start_only_shown(shown), {"max_connections": "302", "max_locks_per_transaction": "512"})
         self.assertEqual(run.start_only_shown(""), {})
 
-    def lowered(self, runs=None, starts=None, readings=None, held=None, driven=True):
+    BY_HAND = ("database.sh: a setting read only at start is pending here; wait: the leader runs above what the "
+               "cluster holds and no handover lowers it; it is not restarted of itself: once the roll is done "
+               "(kubectl rollout status statefulset/d), restart it in place by hand (kubectl exec %s -c postgres -- "
+               "patronictl -c /etc/patroni/patroni.yml restart d %s --force); its standbys then follow, one at a time\n")
+    RESTARTED = "database.sh: restarted for a setting read only at start\n"
+
+    def lowered(self, runs=None, starts=None, readings=None, held=None, driven=True, early="", after=None):
+        """`early`: what the first standby's start said before the leader
+        was restarted by hand; `after`: what each member's said once it was
+        (the leader's message, then each standby's one restart)."""
         """The step over a cluster stood in for: what each member's server
         runs on, each member's start and acts at the two looks a minute
         apart, the readings of the pods, and what Patroni holds."""
@@ -1016,7 +1025,15 @@ class AStartOnlySettingIsLoweredUnderStandbys(unittest.TestCase):
         readings = iter(readings or [])
         said = []
 
+        a, b, c = self.MEMBERS
+        logs = {a: self.BY_HAND % (a, a), b: early, c: ""}
+        ends = iter([1, 0])
+
         def kubectl(*args, input=None, check=True, quiet=False):
+            if args[0] == "exec":
+                said.append(args)
+                logs.update(after or {b: early + self.RESTARTED, c: self.RESTARTED})
+                return subprocess.CompletedProcess(args, 0, b"", b"")
             self.assertEqual(args[:2], ("get", "pods"))
             listed = next(readings, [self.pod(m) for m in self.MEMBERS])
             if listed is None:   # kubectl failed: nothing said, as check=False gives it
@@ -1026,8 +1043,9 @@ class AStartOnlySettingIsLoweredUnderStandbys(unittest.TestCase):
         with mock.patch.multiple(
                 run, SHAPE="ha", DRIVEN=driven, kubectl=kubectl, start_only_given=lambda: (303, 512),
                 acks_again=lambda since, seconds: True, driver_rpo_held=lambda s, when: None,
-                upgrade=lambda *sets: said.append(sets) or subprocess.CompletedProcess(sets, 0, b"", b""),
-                migrated=lambda s, when: None, settled_everywhere=lambda: True,
+                upgrade=lambda *sets: said.append(sets) or subprocess.CompletedProcess(sets, next(ends), b"", b""),
+                migrated=lambda s, when: said.append("migrated"), database_rolled=lambda: True,
+                start_said=lambda member: logs[member],
                 happens=lambda ready, seconds, every=2.0: bool(ready()),
                 member_runs=lambda member: (runs or {}).get(member, want), member_starts=lambda member: next(starts),
                 cluster_holds=lambda: held if held is not None else {
@@ -1043,7 +1061,11 @@ class AStartOnlySettingIsLoweredUnderStandbys(unittest.TestCase):
     def test_every_member_lowered_none_restarting_again_never_two_down(self):
         checks, said = self.lowered()
         self.assertEqual(self.failed(checks), [])
-        self.assertEqual(said, [("database.brought.maxConnections=302",)])
+        a = self.MEMBERS[0]
+        self.assertEqual(said, [("database.brought.maxConnections=302",),
+                                ("exec", a, "-c", "postgres", "--", "patronictl", "-c", "/etc/patroni/patroni.yml",
+                                 "restart", "d", a, "--force"),
+                                ("database.brought.maxConnections=302",), "migrated"])
         self.assertTrue(any("never two members down at once" in what for _, what in checks.said))
 
     def test_a_standby_restarted_again_within_the_minute_fails_it(self):
@@ -1066,7 +1088,36 @@ class AStartOnlySettingIsLoweredUnderStandbys(unittest.TestCase):
         a, b, c = self.MEMBERS
         up = [self.pod(m) for m in self.MEMBERS]
         checks, _ = self.lowered(readings=[up, [self.pod(a), self.pod(b, "restarting"), self.pod(c, going=True)]])
-        self.assertEqual(self.failed(checks), ["never two members down at once"])
+        self.assertEqual(self.failed(checks), ["never two members down at once, a standby not streaming beside one down counted"])
+
+    def test_a_standby_that_restarted_before_the_leader_was_restarted_by_hand_fails_it(self):
+        checks, _ = self.lowered(early=self.RESTARTED)
+        self.assertEqual(self.failed(checks), [
+            "after 0 s the leader alone says it is to be restarted by hand, its standbys wait and nobody restarted or "
+            "handed over", "each standby restarted once of itself after the leader, the leader not of itself, and "
+            "nobody handed over"])
+
+    def test_a_handover_or_a_second_restart_of_a_server_fails_it(self):
+        a, b, c = self.MEMBERS
+        for said in ({a: "database.sh: handed the leader to a standby already restarted\n"}, {b: self.RESTARTED * 2},
+                     {c: ""}):
+            checks, _ = self.lowered(after=dict({a: "", b: self.RESTARTED, c: self.RESTARTED}, **said))
+            self.assertEqual(self.failed(checks), ["each standby restarted once of itself after the leader, the leader "
+                                                   "not of itself, and nobody handed over"], said)
+
+    def test_a_standby_not_streaming_beside_a_member_down_counts_as_down_while_a_leader_runs(self):
+        a, b, c = self.MEMBERS
+
+        def pod(name, role="replica", state="running", streams="streaming"):
+            said = {"state": state, "role": role, **({"replication_state": streams} if streams else {})}
+            return {"metadata": {"name": name, "annotations": {"status": json.dumps(said)}}}
+        leader = pod(a, "primary", streams=None)
+        self.assertEqual(run.members_down([leader, pod(b, state="restarting"), pod(c, streams=None)], self.MEMBERS), [b, c])
+        self.assertEqual(run.members_down([leader, pod(b, state="restarting"), pod(c)], self.MEMBERS), [b])
+        self.assertEqual(run.members_down([leader, pod(b, streams="in archive recovery"), pod(c)], self.MEMBERS), [])
+        # The leader's own restart: no standby streams then, and it is the one down.
+        self.assertEqual(run.members_down([pod(a, "primary", "restarting", None), pod(b, streams=None), pod(c, streams=None)],
+                                          self.MEMBERS), [a])
 
     def test_a_failed_kubectl_is_a_reading_not_read_never_every_member_down(self):
         # The review's finding 3: check=False and nothing said read as no
