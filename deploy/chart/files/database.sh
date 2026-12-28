@@ -190,7 +190,8 @@ else:
         # runs: such a restart or handover is never asked again and again.
         # Where Patroni says so itself nothing bounds it (the row above).
         # And a server still on another value after Patroni looked again,
-        # or after a restart, is said once.
+        # or after a restart, is said once; so is one whose Postgres still
+        # says pending after the one restart or handover asked for that.
         waited=""
         whatever=""
         looked=""
@@ -208,7 +209,13 @@ else:
           said=$(api "$pass" cluster 2>/dev/null | python3 -c "$decide" "${PATRONI_NAME}" "${here:-0}" "${runs}" "${held}" 2>/dev/null) || continue
           case "$said" in
           *-whatever)
-            if [ -n "$whatever" ]; then continue; fi
+            if [ -n "$whatever" ]; then
+              if [ "$whatever" = asked ]; then
+                echo "database.sh: this server's Postgres still says a setting read only at start is pending, after the restart or handover asked for it once; not asked again" >&2
+                whatever=said
+              fi
+              continue
+            fi
             ;;
           esac
           case "$said" in

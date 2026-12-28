@@ -49,10 +49,12 @@ from __future__ import annotations
 import fnmatch
 import io
 import json
+import os
 import pathlib
 import subprocess
 import sys
 import tarfile
+import tempfile
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from chart_restricted import FULLNAME, RENDER_ENDS, containers, load, pods  # noqa: E402
@@ -280,6 +282,47 @@ def limited(line: str) -> bool:
                for part in (" " + line).split(" api ")[1:])
 
 
+def looped(text: str, name: str, passes: list[dict], answers: dict | None = None) -> list[str]:
+    """database.sh's loop for a setting read only at start, run by sh over
+    `passes`: at each, what Patroni's /cluster lists (`members`), what this
+    member's server says is pending (`here`) and runs on (`runs`), and the
+    settings Patroni holds (`held`). Patroni's API and the server are stood
+    in for; `answers` gives curl's exit for an act (restart, switchover,
+    reload), 0 otherwise. What it said and asked, a line each: its own
+    `database.sh: ...`, and `asked <act> <body>`."""
+    loop = "        decide='\n" + text.split("        decide='\n", 1)[1].split("\n        exit 0\n", 1)[0]
+    stand_ins = r"""
+at=0
+sleep() { at=$((at + 1)); [ -f "$DIR/$at.members" ]; }
+asked() { case "$1" in *count*) cat "$DIR/$at.here";; *) cat "$DIR/$at.runs";; esac; }
+api() {
+  path=$2
+  shift 2
+  case "$path" in
+  config) cat "$DIR/$at.held";;
+  cluster) cat "$DIR/$at.members";;
+  *) body=""; while [ $# -gt 0 ]; do if [ "$1" = --data ]; then body=$2; fi; shift; done
+     echo "asked $path $body"; return "$(cat "$DIR/$path.answer" 2>/dev/null || echo 0)";;
+  esac
+}
+pass=10
+act=600
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        for at, given in enumerate(passes, 1):
+            for kind, default in (("members", []), ("here", "0"), ("runs", ""), ("held", "")):
+                value = given.get(kind, default)
+                pathlib.Path(tmp, f"{at}.{kind}").write_text(
+                    json.dumps({"members": value}) if kind == "members" else
+                    "\n".join(value.split()) + "\n" if kind == "runs" else str(value))
+        for act, answer in (answers or {}).items():
+            pathlib.Path(tmp, f"{act}.answer").write_text(str(answer))
+        ran = subprocess.run(["sh", "-eu", "-c", stand_ins + loop], text=True, capture_output=True,
+                             env={"PATH": os.environ["PATH"], "DIR": tmp, "PATRONI_NAME": name,
+                                  "PATRONI_RESTAPI_PASSWORD": "not-a-password"})
+    return [line for line in (ran.stdout + ran.stderr).splitlines() if line.strip()]
+
+
 def self_test() -> int:
     wrong = []
 
@@ -428,6 +471,19 @@ def self_test() -> int:
              and (" api " in f" {line.strip()}" or "psql " in line or "curl " in line)]
     expect("every call to Patroni's API and to the server is given a time limit: "
            + "; ".join(c for c in calls if not limited(c)), calls and all(limited(c) for c in calls))
+
+    # The loop itself, over what it is told at each pass.
+    alone = {"members": [leader], "here": "2", "runs": low, "held": chart}
+    said = looped(text, "d-0", [alone] * 4)
+    expect("what only Postgres says is pending is asked once, and where Postgres still says so after, that is "
+           f"said once and nothing asked again: {said}",
+           said == ['asked restart {}', "database.sh: restarted for a setting read only at start",
+                    "database.sh: this server's Postgres still says a setting read only at start is pending, after "
+                    "the restart or handover asked for it once; not asked again"])
+    said = looped(text, "d-0", [alone] * 3, {"restart": 28})
+    expect(f"a restart Patroni did not answer in time is taken as asked, never asked again: {said}",
+           [line for line in said if line.startswith("asked")] == ["asked restart {}"]
+           and any("did not answer the restart" in line for line in said))
 
     for name in wrong:
         print(f"chart_starts self-test FAILED: {name}", file=sys.stderr)
