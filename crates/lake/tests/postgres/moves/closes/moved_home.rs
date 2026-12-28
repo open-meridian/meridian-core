@@ -136,7 +136,8 @@ fn a_range_lost_once_home_and_open_is_held_where_no_database_has_its_latest_vers
         for said in [
             "lake database 0 holds its rows and not the latest version of each",
             "lake database 1",
-            "until the latest versions are restored",
+            "until the latest versions are restored there, or lake database 0 holds the rows and \
+             their latest versions both",
             &it.partition,
         ] {
             assert!(words.contains(said), "{said} not said: {words}");

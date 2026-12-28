@@ -983,7 +983,8 @@ impl Mover {
         let why = format!(
             "{} holds {left}, and {}, which holds its rows through {reach}, let their latest \
              versions go once it had opened elsewhere: not copied from there, nor opened, until \
-             the latest versions are restored",
+             the latest versions are restored there, or {0} holds the rows and their latest \
+             versions both",
             here.named_here(),
             source.named_here(),
         );
