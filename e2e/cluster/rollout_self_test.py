@@ -12,6 +12,7 @@ import sys
 from unittest import mock
 
 import ended_ahead_self_test
+import footprint_pods
 import moved_self_test
 import rolls_lapsed_self_test
 import rolls_login_self_test
@@ -1478,6 +1479,7 @@ def self_test():
     rolls_login_self_test.self_test(holds)
     ended_ahead_self_test.self_test(holds)
     moved_self_test.self_test(holds)
+    footprint_pods.self_test(holds)
     for line in failed:
         print(f"rollout self-test: {line}", file=sys.stderr)
     if not failed:
