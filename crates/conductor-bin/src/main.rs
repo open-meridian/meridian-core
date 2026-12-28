@@ -439,7 +439,7 @@ fn run() -> Result<(), String> {
         // schemes to it (contract v25, W3.28); read below as before.
         let licence: meridian_conductor::reference::Licence = Arc::default();
 
-        // INTERIM(v32): the owner map's tail (meridian_config::owner_map::spawn_tail) is not started until bundle 32.1 carries its scoped subject; an asker reads the map on a timer
+        // INTERIM(v32): the owner map's tail (meridian_config::owner_map::spawn_tail) is not started: bundle 32.1 carries its scoped subject, and starting it is the first change after B2 and B3 land; an asker reads the map on a timer
         // The config domain: registered and subscribed before the loop
         // starts, so nothing the dashboard or a sidecar asks is missed.
         meridian_config::serve_with(

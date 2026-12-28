@@ -37,6 +37,7 @@ pub fn bytes_from_mib(said: Option<&str>) -> std::result::Result<usize, String> 
     }
 }
 
+// INTERIM(v32): after a failover of the database that loses its last commits, a held record can be a version the store no longer has, until the instrument is written again or the store restarts; mended before the release: this layer follows the database's timeline as the lake's does
 #[derive(Default)]
 struct Layer {
     records: BTreeMap<String, (Option<Instrument>, usize, u64)>,

@@ -767,6 +767,7 @@ impl Store for Writer {
         self.inner.bodies(account_id, entry_ids)
     }
 
+    // INTERIM(v32): a member cut off from the ownership record goes on answering, and deciding acts, from the books it holds of a partition that has moved to another group since, stamped with its old token, for as long as the record is silent to it; mended before the release: a held book answers only while its own partition's head was confirmed within one lease duration
     fn book(&self, account_id: &str) -> Result<crate::book::Book> {
         // Its view of the writer groups changed (the review of 2026-11-23,
         // finding 5): a partition moved away and back was another group's

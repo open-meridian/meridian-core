@@ -489,6 +489,7 @@ impl HotStore {
         }
     }
 
+    // INTERIM(v32): after a failover of the database that loses its last commits, a price acknowledged since can be missing from a latest read, until another write of its dataset is held; and a member cut off from the ownership record goes on answering a moved range from memory; mended before the release: memory asks whether the timeline was raised, and its range's head confirmed within one lease duration
     /// The last check before an answer from memory of items read from or
     /// committed in the store databases `from`: within the bound of each,
     /// if held to one. A head showing a higher token drops everything held

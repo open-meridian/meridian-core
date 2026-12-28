@@ -1383,6 +1383,7 @@ impl Lake {
         })
     }
 
+    // INTERIM(v32): after a failover of the database that loses its last commits, an assessment, a flag or a calendar's amendment recorded since is not published to the readers until as many more control changes are made as were lost; mended before the release: what was published is set back to the head
     /// Publish what the `control` partition committed since it was last
     /// published, after commit (step 3b; ruling 1062's carried item): read
     /// back from the log, so a follower's quality states, flags, priorities

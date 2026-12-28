@@ -206,7 +206,7 @@ impl StoreError {
     /// What refuses a write whose earlier transaction `failed` with its
     /// outcome not known: one refused before it is looked up is not known to
     /// be nowhere. Any other refusal is what it is.
-    // INTERIM(v33): A part of a write refused as another writer group's after a transaction of it whose outcome is not known is said plainly, not as one that may be recorded; sent again it is found unchanged. Ended when the unknown outcome is carried beside the refusal.
+    // INTERIM(v33): A write, or a part of it, refused as another writer group's, as fenced, or as its rows' ranges could not be read, after a transaction of it whose outcome is not known, is said plainly, not as one that may be recorded; sent again it is found unchanged. Ended when the unknown outcome is carried beside the refusal.
     pub(crate) fn after_unknown(self, failed: &str) -> StoreError {
         match self {
             for_now if for_now.is_for_now() => StoreError::MayBeRecorded {

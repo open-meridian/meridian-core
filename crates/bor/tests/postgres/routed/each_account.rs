@@ -206,7 +206,8 @@ fn kept_whole(url: &str, account: &str, call: &ProposeLifecycleEventsRequest) {
 /// entries had a sender, and that account's part sent again under the key by
 /// the same sender: refused as another request under a held key, before the
 /// sender's backfill as after it, and never recorded again. Another sender's
-/// under the key is its own.
+/// under the key is its own. Reachable only across an unreleased roll, and the
+/// refusal stands because it never records twice.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_part_of_a_call_kept_whole_before_senders_is_never_recorded_twice() {
     let (url, store) = blocking(isolated);
