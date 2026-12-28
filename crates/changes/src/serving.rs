@@ -66,6 +66,46 @@ pub const STATEMENT_TIMEOUT: Duration = Duration::from_secs(5);
 /// it with the component's own refusal for load.
 pub const CANCELLED: &str = meridian_bus::CANCELLED_QUERY;
 
+/// What [`described`] says of a failure the server gave no SQLSTATE for,
+/// by the standard's own: its connection lost ...
+const LOST: &str = "08006";
+
+/// ... and one not made, a pool's that gave no session in time among them.
+const NOT_MADE: &str = "08001";
+
+/// Whether a refusal's words are a database's silence, by the SQLSTATE they
+/// carry ([`described`]): its connection lost or not made (class 08), or
+/// its server stopping, crashed or starting (57P01 to 57P03); or the
+/// ownership record's, by its own words. Never a query cancelled
+/// ([`CANCELLED`]), nor any other answer of the server's: those stand.
+pub fn is_silence(words: &str) -> bool {
+    ["08", "57P01]", "57P02]", "57P03]"]
+        .iter()
+        .any(|state| words.contains(&format!("[sqlstate {state}")))
+        || words.contains(crate::seat::CONTROL_SILENT)
+}
+
+/// `words` of a database given up on unanswered, marked so
+/// ([`is_silence`]).
+pub fn unanswered(words: &str) -> String {
+    format!("{words} [sqlstate {LOST}]")
+}
+
+/// The SQLSTATE of `failed` where it is a connection lost or not made: the
+/// client types neither but by its words.
+fn silence_of(failed: &(dyn std::error::Error + 'static)) -> Option<&'static str> {
+    if failed.is::<crate::answering::NoSession>() {
+        return Some(NOT_MADE);
+    }
+    let failed = failed.downcast_ref::<postgres::Error>()?;
+    match failed.to_string().as_str() {
+        _ if failed.is_closed() => Some(LOST),
+        "error communicating with the server" => Some(LOST),
+        "error connecting to server" => Some(NOT_MADE),
+        _ => None,
+    }
+}
+
 /// The least and the most `work_mem` a component's session is given.
 const WORK_MEM_LEAST_KIB: u64 = 1024;
 const WORK_MEM_MOST_KIB: u64 = 4 * 1024;
@@ -299,11 +339,13 @@ fn may_not_create(config: &postgres::Config) -> Option<bool> {
     }
 }
 
-/// A database error's words, with each cause's, and its SQLSTATE where the
-/// server gave one: a cancelled query's carries [`CANCELLED`].
+/// A database error's words, with each cause's, and its SQLSTATE: the
+/// server's where it gave one, so a cancelled query's carries [`CANCELLED`];
+/// else the standard's for a connection lost or not made ([`is_silence`]).
 pub fn described(failed: &(dyn std::error::Error + 'static)) -> String {
     let mut detail = failed.to_string();
     let mut code = None;
+    let mut silence = None;
     let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(failed);
     let mut first = true;
     while let Some(next) = cause {
@@ -315,6 +357,7 @@ pub fn described(failed: &(dyn std::error::Error + 'static)) -> String {
                 code.get_or_insert_with(|| said.code().to_string());
             }
         }
+        silence = silence.or_else(|| silence_of(next));
         if !first {
             detail.push_str(": ");
             detail.push_str(&next.to_string());
@@ -322,7 +365,7 @@ pub fn described(failed: &(dyn std::error::Error + 'static)) -> String {
         first = false;
         cause = next.source();
     }
-    if let Some(code) = code {
+    if let Some(code) = code.or_else(|| silence.map(str::to_string)) {
         detail.push_str(&format!(" [sqlstate {code}]"));
     }
     detail
@@ -670,6 +713,10 @@ pub fn logins_refused(missing: &[String], serving_role: &str) -> Option<String> 
 /// that failure alone.
 pub const NO_EXECUTE: &str = "this login holds no EXECUTE on";
 
+/// What a store's read of the ownership record, refused for a right its
+/// login lacks, says of it.
+pub const LACKS_A_RIGHT: &str = "this login lacks a right the read needs";
+
 /// Why `client`'s session can take no seat for `component`, by name, where
 /// it may not call the ownership record's functions: the component's own
 /// login not made, so the serving role stands in (on a database somebody
@@ -711,6 +758,55 @@ pub fn seat_holder_refused(client: &mut postgres::Client, component: &str) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A connection refused, and one its server closed under a question,
+    /// carry the standard's own states, for the server gave none; a pool
+    /// that gave no session does too, and all three are a silence.
+    #[test]
+    fn a_connection_not_made_or_lost_says_the_standards_own_state() {
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = taken.local_addr().unwrap().port();
+        let to = |port| format!("postgres://m:m@127.0.0.1:{port}/m?sslmode=disable");
+        let served = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut session, _) = taken.accept().unwrap();
+            let mut said = [0; 1024];
+            assert!(session.read(&mut said).unwrap() > 0, "its startup message");
+            // AuthenticationOk, ReadyForQuery.
+            session
+                .write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")
+                .unwrap();
+            assert!(session.read(&mut said).unwrap() > 0, "its question");
+        });
+        let mut client = postgres::Client::connect(&to(port), postgres::NoTls).unwrap();
+        let lost = described(&client.simple_query("SELECT 1").unwrap_err());
+        served.join().unwrap();
+        assert!(lost.ends_with(" [sqlstate 08006]"), "{lost}");
+        // Its listener gone with the thread: refused.
+        let refused = postgres::Client::connect(&to(port), postgres::NoTls);
+        let refused = described(&refused.err().expect("nothing listens"));
+        assert!(refused.ends_with(" [sqlstate 08001]"), "{refused}");
+        let none = crate::answering::NoSession::Busy("the book: timed out".into());
+        let none = described(&none);
+        assert_eq!(none, "the book: timed out [sqlstate 08001]");
+        for words in [lost, refused, none, unanswered("no answer")] {
+            assert!(is_silence(&words), "{words}");
+        }
+    }
+
+    /// Only a silence is one: not a query cancelled, a full lock table, a
+    /// relation missing, a right lacked, nor a record that does not decode.
+    #[test]
+    fn an_answer_of_the_servers_is_no_silence() {
+        for state in ["57P01", "57P02", "57P03", "08006", "08P01"] {
+            assert!(is_silence(&format!("db error [sqlstate {state}]")));
+        }
+        for state in ["57014", "53200", "42P01", "42501", "28P01", "40P01"] {
+            assert!(!is_silence(&format!("db error [sqlstate {state}]")));
+        }
+        assert!(!is_silence("a record of the book did not read: 08006"));
+        assert!(is_silence(&crate::seat::silent("no route to host")));
+    }
 
     /// A server that lets a session in and ends before it answers its first
     /// question says nothing of the role: not that it may create, which
