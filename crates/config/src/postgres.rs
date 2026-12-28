@@ -186,10 +186,9 @@ impl PostgresStore {
             meridian_changes::tls::database_tls().map_err(unavailable)?,
         );
         let writer = meridian_changes::captured::Writer::new(&CHANGES);
-        let pool = meridian_changes::pool(pool_size)
-            .connection_customizer(Box::new(writer.watching()))
-            .build(manager)
-            .map_err(unavailable)?;
+        let pool =
+            meridian_changes::pool(pool_size).connection_customizer(Box::new(writer.watching()));
+        let pool = meridian_changes::built(pool, manager).map_err(unavailable)?;
         Ok(Self { pool, writer })
     }
 

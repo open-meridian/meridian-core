@@ -294,7 +294,7 @@ impl Sessions {
         answers: Arc<Answers>,
     ) -> Result<Self, r2d2::Error> {
         let opens = Opens::new(config, tls, Some(Arc::clone(&answers)));
-        let pool = pool.test_on_check_out(true).build(opens.clone())?;
+        let pool = crate::built(pool.test_on_check_out(true), opens.clone())?;
         Ok(Self::of(pool, opens, answers))
     }
 
