@@ -38,7 +38,8 @@ impl Spread {
     /// its partition than this member's map: made again there, once.
     /// Switched in the record and not opened yet: waited for
     /// within the hold, as an act on it is, then refused to be asked again,
-    /// naming the account and its move -- never answered empty. Over replicas
+    /// naming the account and its move -- never answered empty; and so is one
+    /// a database, or the record, does not answer. Over replicas
     /// nothing is waited for: the primary answers what its replica refuses.
     ///
     /// The book's own `~control` is the control partition's, database 0's
@@ -50,7 +51,7 @@ impl Spread {
         read: impl Fn(&PostgresStore) -> Result<T>,
     ) -> Result<T> {
         if self.count() == 1 {
-            return read(self.home());
+            return read(self.home()).map_err(StoreError::nothing_recorded);
         }
         let hold = if self.replicas {
             std::time::Duration::ZERO
@@ -59,8 +60,8 @@ impl Spread {
         };
         crate::moves::holding(hold, || self.read_where_placed(account_id, &read)).map_err(
             |refused| match refused {
-                StoreError::Held(words) => StoreError::Unavailable(words),
-                refused => refused,
+                StoreError::Held(words) => StoreError::RecordUnread(words),
+                refused => refused.nothing_recorded(),
             },
         )
     }

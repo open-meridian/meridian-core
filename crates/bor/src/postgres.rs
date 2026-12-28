@@ -26,6 +26,7 @@ use meridian_changes::answering::{Answers, Session as Connection, Sessions};
 use meridian_changes::as_read::AsRead;
 use meridian_changes::back_open::Owed;
 use meridian_changes::groups::Groups;
+use meridian_changes::serving;
 use meridian_changes::transaction;
 use postgres::{GenericClient, Row, Transaction};
 use prost::Message;
@@ -2252,7 +2253,18 @@ impl PostgresStore {
             + Send
             + 'static,
     ) -> Result<T> {
-        let (pool, failed) = (self.pool.clone(), refused.clone());
+        // A connection lost or not made says so by its state; any other
+        // failure, a cancelled read of this short bound among them, by its
+        // words alone, as before.
+        let told = move |why: &(dyn std::error::Error + 'static)| {
+            let said = serving::described(why);
+            match serving::is_silence(&said) {
+                true => said,
+                false => why.to_string(),
+            }
+        };
+        let (pool, words) = (self.pool.clone(), refused.clone());
+        let failed = move |why: &(dyn std::error::Error + 'static)| words(&told(why));
         let look = move || {
             let mut conn = pool
                 .get_timeout(HEAD_CHECKOUT)
@@ -2272,7 +2284,7 @@ impl PostgresStore {
         };
         self.asks.in_time(look).unwrap_or_else(|silent| {
             let named = self.pool.answers().refusal();
-            Err(refused(&named.unwrap_or(silent)))
+            Err(refused(&serving::unanswered(&named.unwrap_or(silent))))
         })
     }
 
