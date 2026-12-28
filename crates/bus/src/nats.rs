@@ -1267,6 +1267,7 @@ impl NatsBackend {
 
                 // When its caller stops waiting, from what it said as it
                 // asked, counted from now (contract v30, ruled 2026-11-10).
+                // INTERIM(v32): a request that reaches its server late is served after its caller stopped waiting, its time counted from its delivery and not from its sending, until v32 item 15 reads the deadline its sender states
                 let deadline = message
                     .headers
                     .as_ref()
