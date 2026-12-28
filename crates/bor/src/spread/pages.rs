@@ -2,6 +2,10 @@
 //! in turn (step 3d; section 6.4): what a page is filled with, and the
 //! cursor naming the database it reached.
 
+use std::collections::BTreeSet;
+
+use meridian_domain::v1;
+
 use crate::store::{Mark, OrdersPage, Page, Result, StoreError, CONTROL_PARTITION};
 
 /// A page some read answers, filled from one database after another.
@@ -11,9 +15,37 @@ pub(super) trait Filled: Default {
     fn set_cursor(&mut self, cursor: String);
     fn as_of(&mut self) -> &mut Mark;
     fn take(&mut self, other: Self);
+    /// The accounts whose rows it holds, of a page a replica may answer:
+    /// none of another, whose answers are the primary's alone.
+    fn accounts(&self) -> BTreeSet<&str> {
+        BTreeSet::new()
+    }
 }
 
-impl<T: Default> Filled for Page<T> {
+/// A row of a [`Page`], and the account it is of where [`Filled::accounts`]
+/// asks for it.
+pub(super) trait Row {
+    fn account(&self) -> Option<&str> {
+        None
+    }
+}
+
+impl Row for v1::BookPosition {
+    fn account(&self) -> Option<&str> {
+        Some(&self.account_id)
+    }
+}
+
+impl Row for v1::Break {}
+impl Row for v1::AccountFigures {}
+impl Row for v1::AccountAttributes {}
+impl Row for v1::EntryMeta {}
+impl Row for v1::Locate {}
+impl Row for v1::TradingInstruction {}
+impl Row for v1::Booking {}
+impl Row for v1::Alert {}
+
+impl<T: Default + Row> Filled for Page<T> {
     fn len(&self) -> usize {
         self.records.len()
     }
@@ -29,6 +61,9 @@ impl<T: Default> Filled for Page<T> {
     fn take(&mut self, other: Self) {
         self.records.extend(other.records);
         merge_mark(&mut self.as_of, other.as_of);
+    }
+    fn accounts(&self) -> BTreeSet<&str> {
+        self.records.iter().filter_map(Row::account).collect()
     }
 }
 

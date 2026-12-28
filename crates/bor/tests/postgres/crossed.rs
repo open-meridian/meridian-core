@@ -22,6 +22,8 @@ mod first;
 mod listed;
 #[path = "crossed/one.rs"]
 pub(super) mod one;
+#[path = "crossed/twice.rs"]
+mod twice;
 
 /// `read` made of a book of two databases while a partition of group 0's,
 /// holding an account, moves to database 1 between the read's look at which
