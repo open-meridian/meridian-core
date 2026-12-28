@@ -5,9 +5,12 @@
 
 use meridian_bus::routing::{self, asked};
 use meridian_bus::{
-    refusal_retrying, refusal_status_retrying, refusal_with_status, BusError, RefusalStatus,
+    refusal_retrying, refusal_status_retrying, refusal_status_with_facts, refusal_with_facts,
+    refusal_with_status, BusError, RefusalStatus,
 };
-use meridian_pb::v1::RefusalReason;
+use meridian_pb::v1::refusal_facts::Kind;
+use meridian_pb::v1::{OwnershipFacts, Refusal, RefusalFacts, RefusalReason};
+use prost::Message;
 use tonic::{Code, Status};
 
 use super::each_account::{owned, propose, propose_keyed, recorded, retry_after, scope, served};
@@ -41,6 +44,53 @@ async fn an_ownership_refusal_reaches_the_plugin_unavailable_with_a_retry_after(
     ] {
         let said = refused_with(detail).await;
         assert_eq!((said.code(), retry_after(&said)), (Code::Unavailable, 1));
+    }
+}
+
+/// The facts an owner's member answers with (M5 5.3), its "not the owner" and
+/// its fenced writer's refusal, reach the plugin beside the retry-after (M5
+/// 5.4, "with the reason and the facts"); a refusal that carries none says
+/// none.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ownership_refusal_reaches_the_plugin_with_its_facts() {
+    let owned_elsewhere = RefusalFacts {
+        kind: Some(Kind::Ownership(OwnershipFacts {
+            item: "P0".into(),
+            owner_segment: "g1".into(),
+            owner_generation: 1,
+            owner_epoch: 7,
+            ..Default::default()
+        })),
+    };
+    let not_the_owner = RefusalReason::NotTheOwner;
+    let unavailable = RefusalStatus::Unavailable;
+    for (detail, reason, facts) in [
+        (
+            refusal_with_facts(not_the_owner as i32, &owned_elsewhere, "not the owner"),
+            not_the_owner,
+            Some(&owned_elsewhere),
+        ),
+        (
+            refusal_status_with_facts(unavailable, 1, &owned_elsewhere, routing::FENCED),
+            RefusalReason::Unspecified,
+            Some(&owned_elsewhere),
+        ),
+        (
+            refusal_status_retrying(unavailable, 1, routing::FENCED),
+            RefusalReason::Unspecified,
+            None,
+        ),
+    ] {
+        let said = refused_with(detail).await;
+        let carried = said.metadata().get_bin(super::super::REFUSAL_METADATA);
+        let bytes = carried.expect("a refusal").to_bytes().unwrap();
+        let refusal = Refusal::decode(bytes.as_ref()).unwrap();
+        assert_eq!(
+            (said.code(), refusal.retry_after_seconds),
+            (Code::Unavailable, 1)
+        );
+        assert_eq!(refusal.reason, reason as i32);
+        assert_eq!(refusal.facts.as_ref(), facts, "{said}");
     }
 }
 

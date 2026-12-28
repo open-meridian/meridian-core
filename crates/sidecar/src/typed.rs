@@ -1635,7 +1635,7 @@ pub(crate) fn refused(failed: BusError) -> Status {
                 RefusalReason::Unspecified,
                 fields,
                 meridian_bus::refusal_retry_after(&detail).unwrap_or(0),
-                None,
+                meridian_bus::refusal_facts(&detail),
             )
         }
         BusError::HandlerFailed { detail, .. } => match meridian_bus::read_refusal(&detail)
@@ -1669,8 +1669,8 @@ pub(crate) fn refused(failed: BusError) -> Status {
             // A reason whose every refusal carries the retry-after the
             // contract's refusals table fixes for it
             // ([`crate::refusals::retry_after_seconds`]): that figure, with
-            // the status the table gives the reason. Never a figure the
-            // component's refusal carried.
+            // the status the table gives the reason, and the facts it
+            // carried. Never a figure the component's refusal carried.
             Some((reason, words)) if crate::refusals::retry_after_seconds(reason).is_some() => {
                 refused_with(
                     crate::refusals::status_of(reason).unwrap_or(Code::Aborted),
@@ -1678,7 +1678,7 @@ pub(crate) fn refused(failed: BusError) -> Status {
                     reason,
                     meridian_bus::refusal_fields(&detail),
                     crate::refusals::retry_after_seconds(reason).expect("matched above"),
-                    None,
+                    meridian_bus::refusal_facts(&detail),
                 )
             }
             // Every other refusal of a component's: the status the

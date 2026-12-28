@@ -64,6 +64,45 @@ fn a_move_delivered_with_the_record_silent_is_told_to_be_asked_again_and_closes_
     });
 }
 
+/// `bor.partitions` raised after this member started, and one of the book's
+/// databases not saying which heads it holds: an account's move to a
+/// partition past the member's count is refused as unread, to be asked
+/// again, never as one the book does not have (M2 section 5, rule 8). Once
+/// it answers, only a partition no database holds is. Before, the database's
+/// error was taken for no such partition, a final answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_move_to_a_partition_a_silent_database_may_hold_is_never_told_there_is_none() {
+    let h = blocking(two_databases);
+    let from = partition_of(0, 0);
+    let account = accounts_in("ACC-MOVE-HEADS", &from, 1, &h.zero.0, h.zero.1.as_ref())
+        .await
+        .remove(0);
+    blocking(|| {
+        for url in &h.urls {
+            let raised = PostgresStore::connect(url, 1).unwrap();
+            raised.make_partitions(9).unwrap();
+        }
+        let ask = |to: &str| moved_at(&h, "g0", &account, to).unwrap_err();
+        let none_such = |refused: &str| refused.contains("the book has no partition");
+        let mut one = postgres::Client::connect(&h.urls[1], postgres::NoTls).unwrap();
+        one.batch_execute("ALTER TABLE book_partition_head RENAME TO heads_unread")
+            .unwrap();
+        let unread = ask("P8");
+        let control = ask(meridian_bor::store::CONTROL_PARTITION);
+        one.batch_execute("ALTER TABLE heads_unread RENAME TO book_partition_head")
+            .unwrap();
+        assert!(!none_such(&unread), "{unread}");
+        assert!(unread.contains("the book is unavailable"), "{unread}");
+        assert!(
+            none_such(&control),
+            "no account's, whoever answers: {control}"
+        );
+        let absent = ask("P9");
+        assert!(none_such(&absent), "{absent}");
+    });
+    blocking(move || drop(h));
+}
+
 /// A read delivered to a member that has not heard yet where the book's
 /// partitions are, and one that asks where its accounts are, a partition out
 /// of the member's reach: refused UNAVAILABLE with a retry-after, the control

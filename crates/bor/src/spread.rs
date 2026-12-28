@@ -491,7 +491,7 @@ impl Store for Spread {
                     // 2026-12-25).
                     if !read_again && self.own().looks_up_in_record() {
                         read_again = true;
-                        PostgresStore::read_owners_from(&self.stores)?;
+                        self.owners_read_again()?;
                     }
                     placed = Some(partition);
                     routed += 1;

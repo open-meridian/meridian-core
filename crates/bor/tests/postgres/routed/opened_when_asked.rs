@@ -319,6 +319,48 @@ async fn two_askers_at_once_open_a_moved_partition_once_and_hold_no_lane() {
     });
 }
 
+/// A head read open by a look, then moved away and back before the look is
+/// over, this member told of the move back: its head is let go here again,
+/// and the follower's next look opens it. Before, the look kept the tokens
+/// it read after the move as those the head was found open at, so no look
+/// of the follower's opened it until an act asked for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_partition_moved_out_and_back_during_a_look_is_looked_at_again() {
+    let h = Arc::new(blocking(two_databases));
+    let partition = partition_of(1, 0);
+    blocking(move || {
+        let (looked, reached) = std::sync::mpsc::channel();
+        let (go, going) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::Mutex::new((looked, going));
+        let hold = Arc::new(move |_: &str| {
+            let held = held.lock().unwrap();
+            let _ = held.0.send(());
+            let _ = held.1.recv_timeout(Duration::from_secs(60));
+            Ok(())
+        });
+        let stores = [h.one.1.database(0).clone(), h.one.1.database(1).clone()];
+        std::thread::scope(|looks| {
+            points::arm("book.open.looked", &partition, hold);
+            let look = looks.spawn(|| stores[1].opens_owned());
+            reached
+                .recv_timeout(Duration::from_secs(10))
+                .expect("its head read");
+            points::disarm("book.open.looked", &partition);
+            for to in [0, 1] {
+                let (ended, _) = moved_in::moved_counting_opens(&h, &partition, to);
+                assert!(matches!(ended, Ended::Moved(..)), "{ended:?}");
+            }
+            PostgresStore::read_owners_from(&stores).unwrap();
+            assert!(let_go_at_one(&h, &partition), "not opened yet");
+            drop(go);
+            look.join().unwrap();
+        });
+        assert!(let_go_at_one(&h, &partition), "the look opened nothing");
+        followed_once(&h.one.1);
+        assert!(!let_go_at_one(&h, &partition), "opened by the next look");
+    });
+}
+
 /// The source not let go yet: a write, a read and a look of the follower's
 /// open nothing at the target.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
