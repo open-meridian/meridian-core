@@ -219,3 +219,60 @@ fn a_child_with_every_key_in_force_in_its_parent_is_copied_again() {
     assert_eq!(range_row(&a.urls[1], &child).3, "open", "{held:?}");
     assert_eq!(of_the_child(&a.urls[1]), kept, "copied whole");
 }
+
+/// The target whole, its open alone lost once the source had let its latest
+/// versions go, and the look at every row for its latest version slower than
+/// a serving session's statement may run: opened all the same. Before, that
+/// look was cancelled at every sweep, and the range never opened.
+#[test]
+fn a_whole_copy_is_opened_however_long_the_look_at_its_latest_versions_takes() {
+    let (a, record, partition, _) = moved_across_then("lake-long-look", |_, _, _| ());
+    no_stream(&a);
+    sweep(&a, &record);
+    assert_eq!(latest_rows(&a.urls[0], &partition).len(), 0, "let go");
+    session(&a.urls[1])
+        .execute(
+            "UPDATE lake_partition SET state = 'let-go' WHERE dataset = $1",
+            &[&partition],
+        )
+        .unwrap();
+    let bounded = |(d, url): (usize, &Scratch)| {
+        let joined = if url.contains('?') { "&" } else { "?" };
+        let url = format!("{}{joined}options=-c%20statement_timeout%3D1000", &**url);
+        let store = PostgresStore::connect(&url, 4).unwrap();
+        let store = store.with_groups(Groups::new(0, 2).unwrap());
+        let store = store.with_databases(2).in_database(d as u32);
+        meridian_lake::Store::in_stream(&store, meridian_lake::postgres::NO_STREAM);
+        store.read_owners().unwrap();
+        Arc::new(store)
+    };
+    let stores: Vec<_> = a.urls.iter().enumerate().map(bounded).collect();
+    let settings = Settings {
+        switch: std::time::Duration::from_secs(5),
+        ..Default::default()
+    };
+    let groups = stores[0].groups();
+    let mover = Mover::new(stores, groups, settings, Arc::new(SystemClock))
+        .through_record(opener(&record), taken_by(&record, "lake-0-next"));
+    let at = a.urls[1].to_string();
+    points::arm(
+        "lake.owed.listed",
+        &partition,
+        Arc::new(move |_: &str| -> Result<(), String> {
+            let (locked, waited) = std::sync::mpsc::channel();
+            let at = at.clone();
+            std::thread::spawn(move || {
+                let mut slow = session(&at);
+                let lock = "BEGIN; LOCK TABLE lake_latest IN ACCESS EXCLUSIVE MODE";
+                slow.batch_execute(lock).unwrap();
+                locked.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(1_500));
+                slow.batch_execute("ROLLBACK").unwrap();
+            });
+            waited.recv().map_err(|failed| failed.to_string())
+        }),
+    );
+    mover.finish_or_undo();
+    points::disarm("lake.owed.listed", &partition);
+    assert_eq!(range_row(&a.urls[1], &partition).3, "open");
+}
