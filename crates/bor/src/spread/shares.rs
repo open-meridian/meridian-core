@@ -456,15 +456,14 @@ impl Spread {
             Ok(found)
         });
         opened.map_err(|refused| match refused {
-            StoreError::Held(partition) => {
-                StoreError::Unavailable(self.past_the_count(&partition).unwrap_or_else(|| {
-                    format!(
-                        "partition {partition} moved, or was taken over, while every account was \
+            StoreError::Held(partition) => match self.past_the_count(&partition) {
+                Some(words) => StoreError::Unavailable(words),
+                None => StoreError::RecordUnread(format!(
+                    "partition {partition} moved, or was taken over, while every account was \
                          read, and is not open again yet: ask again"
-                    )
-                }))
-            }
-            refused => refused,
+                )),
+            },
+            refused => refused.nothing_recorded(),
         })
     }
 

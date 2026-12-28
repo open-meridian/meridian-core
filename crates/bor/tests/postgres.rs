@@ -10344,7 +10344,7 @@ async fn review_c5_a_read_during_the_switch_reads_each_account_once() {
                 counts.iter().all(|n| *n == 1),
                 "{step}: the accounts read {counts:?} times"
             ),
-            Err(StoreError::Unavailable(why)) if *step != "opened" => {
+            Err(StoreError::RecordUnread(why)) if *step != "opened" => {
                 assert!(why.contains(&partition), "{step}: {why}")
             }
             Err(failed) => panic!("{step}: {failed}"),

@@ -67,7 +67,9 @@ async fn crossed(
     assert!(
         matches!(
             answered,
-            Ok(1) | Err(meridian_bor::store::StoreError::Unavailable(_))
+            Ok(1)
+                | Err(meridian_bor::store::StoreError::Unavailable(_))
+                | Err(meridian_bor::store::StoreError::RecordUnread(_))
         ),
         "answered once, or refused to be asked again: {answered:?}"
     );
@@ -154,7 +156,8 @@ async fn a_read_a_partition_left_and_came_back_within_is_made_again() {
             assert!(accounts.contains(&account), "{accounts:?}");
             assert_eq!(looks.load(Ordering::SeqCst), 2, "made again");
         }
-        Err(meridian_bor::store::StoreError::Unavailable(_)) => {}
+        Err(meridian_bor::store::StoreError::Unavailable(_))
+        | Err(meridian_bor::store::StoreError::RecordUnread(_)) => {}
         Err(failed) => panic!("{failed:?}"),
     }
     blocking(move || drop(h));
@@ -573,7 +576,7 @@ async fn a_read_of_a_partition_that_does_not_open_is_refused_by_the_hold_and_the
     let pause = Duration::from_millis(200);
     for ((read, began, ended, tries), waits) in refused.into_iter().zip([None, Some(caller)]) {
         assert!(
-            matches!(&read, Err(meridian_bor::store::StoreError::Unavailable(why))
+            matches!(&read, Err(meridian_bor::store::StoreError::RecordUnread(why))
                 if why.contains(&partition)),
             "{read:?}"
         );

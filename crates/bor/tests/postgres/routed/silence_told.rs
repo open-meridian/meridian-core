@@ -149,3 +149,27 @@ async fn a_read_its_database_answers_in_error_is_not_told_to_be_asked_again() {
     });
     blocking(move || drop(h));
 }
+
+/// A partition let go and not opened: a read of every account, past its
+/// hold. Its row naming a writer group past the count, asking again does not
+/// help, and no retry-after says it does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_read_of_every_account_is_told_when_to_ask_again_but_not_past_the_count() {
+    let h = blocking(two_databases);
+    let partition = partition_of(1, 0);
+    accounts_in("ACC-TOLD-ALL", &partition, 1, &h.one.0, h.one.1.as_ref()).await;
+    blocking(|| {
+        let shut = "UPDATE book_partition_head SET state = 'let-go' WHERE partition";
+        run(&h.urls[1], &format!("{shut} = '{partition}'"));
+        let every = |book: &Spread| Store::accounts(book).map(drop);
+        let said = refused(&h.zero.1, every);
+        assert!(said.contains("is not open again yet"), "{said}");
+        hold_ended(&said);
+        let past = "UPDATE ownership_assignment SET writer_group = 2 WHERE store = 'bor' AND item";
+        run(&h.record, &format!("{past} = '{partition}'"));
+        let said = refused(&h.zero.1, every);
+        assert!(said.contains("past the count"), "{said}");
+        stands(&said);
+    });
+    blocking(move || drop(h));
+}
