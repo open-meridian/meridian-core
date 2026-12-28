@@ -1877,10 +1877,14 @@ e2e-cluster-scaled:
 # by upgrades in tolerant and a base backup taken there; after ha, back and
 # ha again, the database restored to a time in ha, under Patroni with TLS
 # on, replaying ha's raise of its settings past the base backup's (step 3b
-# parts 6 and 7). Three agents in zones, as the HA runs:
+# parts 6 and 7). Three agents in zones, as the HA runs. CI runs it in two,
+# E2E_RECONFIGURE_PART=1 and 2, each on an install of its own, every step in
+# one of them but the setup both need (e2e/failover/reconfigure_parts.py);
+# without a part, the whole run on one install:
 #
 #   make e2e-cluster-k3d E2E_CLUSTER_TARGET=e2e-cluster-reconfigure \
 #     E2E_K3D_AGENTS=3 E2E_K3D_ZONES="zone-a zone-b zone-c"
+E2E_RECONFIGURE_PART ?=
 e2e-cluster-reconfigure:
 	@$(MAKE) --no-print-directory e2e-cluster-failover PROFILE=reconfigure FAILURE=
 
@@ -1903,7 +1907,7 @@ e2e-cluster-failover: $(if $(E2E_FAILOVER_RUNTIME),,runtime-image analytics-imag
 	@rm -f .e2e-failover-claims.jsonl .e2e-failover-figures.jsonl .e2e-failover-history.edn .e2e-failover-book.log .e2e-elle-*.log .e2e-said-*.log .e2e-shards-*.log
 	@E2E_NAMESPACE=$(E2E_FAILOVER_NAMESPACE) E2E_INTEROP_IMAGE=$(E2E_DRIVER_IMAGE) E2E_IMAGE=$(or $(E2E_FAILOVER_RUNTIME),$(RUNTIME_IMAGE)) \
 	 E2E_POSTGRES_IMAGE=$(E2E_POSTGRES_IMAGE) PROFILE=$(PROFILE) FAILURE=$(FAILURE) E2E_K3D_CLUSTER=$(E2E_K3D_CLUSTER) E2E_K3D_SUBNET=$(E2E_K3D_SUBNET) \
-	 E2E_K3D_LOG_LINES=$(E2E_K3D_LOG_LINES) \
+	 E2E_K3D_LOG_LINES=$(E2E_K3D_LOG_LINES) E2E_RECONFIGURE_PART=$(E2E_RECONFIGURE_PART) \
 	 E2E_SHARED_PATH=$(if $(E2E_K3D_SHARED),$(E2E_K3D_SHARED_PATH)) E2E_BROKER_DISK=$(E2E_K3D_BROKER_DISK) \
 	 E2E_UPGRADE_FROM=$(E2E_UPGRADE_FROM) E2E_UPGRADE_VERSION=$(E2E_UPGRADE_VERSION) \
 	 E2E_NODE_IMAGES="$(or $(E2E_FAILOVER_RUNTIME),$(RUNTIME_IMAGE)) $(if $(E2E_FAILOVER_RUNTIME),,$(ANALYTICS_IMAGE))" \

@@ -163,6 +163,7 @@ import claims as claims_tool  # noqa: E402
 import broker_restart  # noqa: E402
 import frozen_holder  # noqa: E402
 import one_outcome  # noqa: E402
+import reconfigure_parts  # noqa: E402
 import second_database  # noqa: E402
 import shard_accounts  # noqa: E402
 import chart_restricted  # noqa: E402
@@ -215,8 +216,15 @@ TLS = PROFILE == "ha"
 # The live install moved between the profiles, in order (e2e-cluster-
 # reconfigure): up to ha, back, and up again, where it is restored to a time
 # from a base backup taken in tolerant before the first move (step 3b part
-# 7: the order the CLI's rehearsal failed in).
-RECONFIGURE = ["ha", "tolerant", "ha"]
+# 7: the order the CLI's rehearsal failed in). Each with its step's name, by
+# which a part of the run takes it (reconfigure_parts.py).
+RECONFIGURE = [("to ha", "ha"), ("to tolerant", "tolerant"), ("back to ha", "ha")]
+RECONFIGURE_PART = os.environ.get("E2E_RECONFIGURE_PART", "")
+
+
+def takes(step):
+    return reconfigure_parts.takes(RECONFIGURE_PART, step)
+
 
 # The store-level write driver (step 3b part 5; driver.py): test-only plugin
 # instances in the chart's sidecars[], set here at install and in no values
@@ -4939,15 +4947,19 @@ def floor_stands(s, target, settled=False):
 def reconfigure(s):
     global SHAPE
     failed_before = len(s.failures)
-    tls_turned_on(s)
-    archived_in_tolerant(s)
+    if takes("internal TLS"):
+        tls_turned_on(s)
+    if takes("the archive"):
+        archived_in_tolerant(s)
     if len(s.failures) > failed_before:
         cluster_said("reconfigure's internal TLS and archive")
     print("R: the live install moved between the profiles, under the write driver's load", flush=True)
     identities_before = None
     left_ha_ns = 0
     floor_written(s)
-    for target in RECONFIGURE:
+    for step, target in RECONFIGURE:
+        if not takes(step):
+            continue
         failed_before = len(s.failures)
         # Ended early -- a wait that stopped the move, or a return after a
         # failed check -- unless the move's last line is reached.
@@ -5088,7 +5100,7 @@ def reconfigure(s):
             kept = all(set(before[store].splitlines()) <= set(after[store].splitlines()) for store in before)
             s.check(kept, f"reconfigure: each store's change log as it was before the move, added to and nothing else")
             properties(s, f"reconfigure to {target}")
-            if target == "tolerant" and DRIVEN:
+            if target == "tolerant" and DRIVEN and takes("the group counts"):
                 # Stage T: the writer-group count raised and lowered, here,
                 # where one member of each group serves and never surges.
                 group_counts(s)
@@ -5101,7 +5113,7 @@ def reconfigure(s):
             # gone by then).
             if stopped or len(s.failures) > failed_before:
                 cluster_said(f"reconfigure to {target}")
-    if SHAPE == "ha":
+    if SHAPE == "ha" and takes("the start setting lowered"):
         failed_before = len(s.failures)
         try:
             start_setting_lowered(s)
@@ -5110,7 +5122,7 @@ def reconfigure(s):
         finally:
             if len(s.failures) > failed_before:
                 cluster_said("reconfigure's start-only setting lowered in ha")
-    if DRIVEN and SHAPE == "ha":
+    if DRIVEN and SHAPE == "ha" and takes("two groups, two databases"):
         failed_before = len(s.failures)
         try:
             two_groups_two_databases(s)
@@ -11292,6 +11304,8 @@ def main():
     if UPGRADE_FROM and PROFILE != "ha":
         raise SystemExit(f"the upgrade from the published chart runs in the ha profile, not {PROFILE}: "
                          "make e2e-cluster-k3d E2E_CLUSTER_TARGET=e2e-cluster-upgrade PROFILE=ha ...")
+    if said := reconfigure_parts.refused(RECONFIGURE_PART, PROFILE):
+        raise SystemExit(said)
     # The ha upgrade injects no class: what it holds is the upgrade.
     failures = asked or ([] if UPGRADE_FROM else DEFAULT_FAILURES[PROFILE])
     # Rebalance (step 3d) runs after the two writer groups, last: asked for
@@ -11380,6 +11394,7 @@ def main():
         except SystemExit as stopped:
             s.check(False, f"served, not kept: {stopped}")
     if PROFILE == "reconfigure":
+        print(f"R: {reconfigure_parts.said(RECONFIGURE_PART)}", flush=True)
         try:
             reconfigure(s)
         except SystemExit as stopped:
@@ -11450,7 +11465,7 @@ def main():
             driver_history(s)
         except SystemExit as stopped:
             s.check(False, f"the write driver's record could not be read: {stopped}")
-    if PROFILE == "reconfigure":
+    if PROFILE == "reconfigure" and takes("the restore"):
         # Last: a restore to a time takes back what the driver wrote after
         # it, which every reading above holds kept.
         try:

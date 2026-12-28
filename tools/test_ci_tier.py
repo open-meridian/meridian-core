@@ -599,9 +599,10 @@ def self_test() -> int:
     queue = plan("merge_group", None)
     assert queue["full"] == "true" and len(json.loads(queue["clusters"])["include"]) == len(CLUSTERS)
     assert queue["clusters_left_any"] == "false" and queue["harness_left_any"] == "false"
-    # CI-1: the plan's runs in two, the five longest made first, every other
-    # after; a pull request without one of the five makes no first job.
-    assert len(FIRST) == 5 and queue["clusters_first_any"] == queue["clusters_short_any"] == "true"
+    # CI-1: the plan's runs in two, the longest made first (five, one of them
+    # in two parts), every other after; a pull request without one of them
+    # makes no first job.
+    assert len(FIRST) == 6 and queue["clusters_first_any"] == queue["clusters_short_any"] == "true"
     first, short = (json.loads(queue[f"clusters_{part}"])["include"] for part in ("first", "short"))
     assert [cluster_name(r) for r in first] == [name for name in ALL_CLUSTERS if name in FIRST], first
     assert sorted(map(json.dumps, first + short)) == sorted(map(json.dumps, bare(CLUSTERS)))
@@ -730,6 +731,10 @@ def self_test() -> int:
     workflow = (here / ".github/workflows/ci.yaml").read_text(encoding="utf-8")
     stages = makefile_stages(here / "Makefile")
     assert check_text(workflow, stages) == [], check_text(workflow, stages)
+    # Each part of the reconfigure run keeps its claims and its history under
+    # its own name: one name's second upload is refused, and said by no job.
+    for kept in ("claims", "history"):
+        assert f"format('reconfigure-{kept}-{{0}}', matrix.part)" in workflow, kept
     # CI-1: the short cluster runs made only once e2e-cluster-order has
     # ended, on the first job's steps, under its name; run where that job
     # failed; and waited on by the judges. Each planted otherwise, refused.
