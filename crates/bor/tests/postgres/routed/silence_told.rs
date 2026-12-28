@@ -137,6 +137,11 @@ async fn a_read_its_database_answers_in_error_is_not_told_to_be_asked_again() {
         let said = refused(&h.one.1, whole);
         assert!(said.contains("did not read"), "{said}");
         stands(&said);
+        // The account's move reads its entries too, and does not decode one.
+        let to = partition_of(0, 0);
+        let said = asked::within_any(|| moved_at(&h, "g1", &account, &to)).unwrap_err();
+        assert!(said.contains("did not read"), "{said}");
+        stands(&said);
         run(
             &h.urls[1],
             "ALTER TABLE book_entry RENAME TO book_entry_away",
@@ -217,4 +222,40 @@ fn a_listings_first_page_with_the_record_silent_is_told_when_to_ask_again() {
     let said = refused(&member, listed);
     assert!(said.contains("[sqlstate 42501]"), "{said}");
     hold_ended(&said);
+}
+
+/// An account's move whose source, or target, went silent: nothing closed,
+/// and told when to ask again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_move_a_silent_database_stops_before_its_close_is_told_when_to_ask_again() {
+    for silent in 0..2 {
+        let silence = Arc::new(Silence::before(&url()));
+        let h = blocking({
+            let silence = Arc::clone(&silence);
+            move || reached(&silence, silent)
+        });
+        let _swept = Swept::after(&h);
+        let (from, to) = (partition_of(0, 0), partition_of(1, 0));
+        let account = accounts_in("ACC-TOLD-MOVE", &from, 1, &h.zero.0, h.zero.1.as_ref())
+            .await
+            .remove(0);
+        blocking(|| {
+            let entries = |partition: &str| -> i64 {
+                let mut client = postgres::Client::connect(&h.urls[0], postgres::NoTls).unwrap();
+                let count = "SELECT count(*) FROM book_entry WHERE account_id = $1
+                              AND partition = $2";
+                let row = client.query_one(count, &[&account, &partition]).unwrap();
+                row.get(0)
+            };
+            let before = entries(&from);
+            silence.falls();
+            let until = Some(Instant::now() + Duration::from_secs(4));
+            let said = meridian_bus::read_after::within_deadline(until, || {
+                asked::within_any(|| moved_at(&h, "g0", &account, &to))
+            });
+            let said = said.unwrap_err();
+            hold_ended(&said);
+            assert_eq!(entries(&from), before, "database {silent}: nothing closed");
+        });
+    }
 }

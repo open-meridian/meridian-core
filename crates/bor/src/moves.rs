@@ -661,7 +661,11 @@ fn moved_by(
     // answer is never read as "no such partition" (M2 section 5, rule 8).
     let count = store.partition_count();
     let held = (0..count).any(|n| crate::store::partition_named(n) == target)
-        || (target != crate::store::CONTROL_PARTITION && store.heads()?.contains_key(target));
+        || (target != crate::store::CONTROL_PARTITION
+            && store
+                .heads()
+                .map_err(StoreError::nothing_recorded)?
+                .contains_key(target));
     if !held {
         return Err(invalid(
             "target_partition",
@@ -674,8 +678,11 @@ fn moved_by(
     // Before the journal, so that a close opened already is seen there, or
     // the account's newest change is no longer this one and its switch
     // below is refused (M2 4.5; DL 2026-12-25, "CTO batch 1225v", 1).
-    let read = store.last_change(account)?;
-    let journal = store.journal(account)?;
+    // Until the close nothing of the move is recorded: a database that does
+    // not answer a read here is to be asked again, the whole move with it.
+    let unread = StoreError::nothing_recorded;
+    let read = store.last_change(account).map_err(unread)?;
+    let journal = store.journal(account).map_err(unread)?;
     if journal.is_empty() {
         return Err(invalid(
             "account_id",
@@ -748,7 +755,8 @@ fn moved_by(
             // complete (ruled 2026-11-15): until then nothing is closed,
             // and it is answered OVERLOADED with a retry-after, as a move
             // aborted for lag is.
-            if let Some(behind) = store.rollout_holds(account, target)? {
+            let holds = store.rollout_holds(account, target);
+            if let Some(behind) = holds.map_err(unread)? {
                 return Err(StoreError::Overloaded(format!(
                     "the move of account {account} to {target} waits for a rollout in \
                      progress: {behind}; the account stays in {placed}; ask again"
@@ -797,7 +805,8 @@ fn moved_by(
                 )
             };
             let acted = loop {
-                let warmed = store.warm_account(account, target)?;
+                // The copy is no record of the move: made again with it.
+                let warmed = store.warm_account(account, target).map_err(unread)?;
                 if settings.digest_differs() || warmed.as_ref().is_some_and(|w| w.source != w.copy)
                 {
                     let mut warmed = warmed.unwrap_or_default();
