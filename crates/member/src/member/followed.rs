@@ -35,17 +35,38 @@ type Read = Arc<dyn Fn() -> Result<Answered, NoneServes> + Send + Sync>;
 pub struct Followed {
     /// Each says whether its row was let go, no owner's read since: what a
     /// read held here goes by, and no watermark says.
-    at: Mutex<HashMap<String, Head>>,
+    at: Mutex<HashMap<String, Stands>>,
     /// Those that stand at a row let go, no owner's row read since: that
     /// row's token says nothing of who owns the partition now, and an open
-    /// may be under one no higher. With each, the row's sequence, and whether
-    /// a look its page brought decided nothing, and it is left to the tick's.
-    at_let_go: Mutex<BTreeMap<String, (u64, bool)>>,
+    /// may be under one no higher. With each, whether a look its page brought
+    /// decided nothing, and it is left to the tick's.
+    at_let_go: Mutex<BTreeMap<String, bool>>,
     /// Whether its store's heads say tokens: one has.
     says_tokens: AtomicBool,
     /// What it begins as its databases answer; none where it began whole.
     beginning: Option<Beginning>,
 }
+
+/// Where a partition stands.
+struct Stands {
+    /// Its sequence as applied, under the token its row last said.
+    head: Head,
+    /// Whether a mark says that token: only while every change applied since
+    /// the row was read carries its epoch.
+    marked: bool,
+}
+
+impl From<Head> for Stands {
+    /// As its row was read.
+    fn from(head: Head) -> Self {
+        Self { head, marked: true }
+    }
+}
+
+/// The epoch of each change applied to a partition, empty where none was;
+/// none where it stands at a sequence it did not come to by its changes, and
+/// who wrote what it holds is not known.
+pub(super) type Epochs = Option<BTreeSet<u64>>;
 
 struct Beginning {
     /// What the start and the look read: a database not at this binary's
@@ -100,13 +121,13 @@ impl Followed {
         let mut at_let_go = BTreeMap::new();
         for (item, at) in &start {
             if at.let_go {
-                at_let_go.insert(item.clone(), (at.sequence, false));
+                at_let_go.insert(item.clone(), false);
             }
         }
         Self {
             at_let_go: Mutex::new(at_let_go),
             says_tokens: AtomicBool::new(start.values().any(|at| at.epoch != 0)),
-            at: Mutex::new(start),
+            at: Mutex::new(start.into_iter().map(|(p, at)| (p, at.into())).collect()),
             beginning,
         }
     }
@@ -187,12 +208,32 @@ impl Followed {
         beginning.is_some_and(|beginning| beginning.left.let_go(partition, head, held))
     }
 
-    /// `partition` applied to `sequence`, under the token it was said to
-    /// stand under.
-    // INTERIM(v32): a reader that applies changes of a higher epoch while its partition's rows cannot be read keeps the token its row last said, and its replies' marks say that token over sequences it never wrote; a session that takes such a mark is answered by another reader that stands under the higher token at a lower sequence, without the session's own write; likewise at a let-go row whose sequence the reader reached again after a read-back; until this reader's next look reads the rows; by reading, no test; ended by a mark that says a token only where the change it ends at was written under it
-    pub(super) fn set(&self, partition: &str, sequence: u64) {
+    /// `partition` applied to `sequence` by changes of `epochs`, under the
+    /// token it was said to stand under. Its marks say that token no more
+    /// once one is of another epoch than the row's, or is not known; nor once
+    /// any was applied past a row let go, whose owner wrote none of them.
+    /// Answers whether this struck a token a look may give back: not one that
+    /// stands at a row let go, which its next page has read.
+    pub(super) fn set(&self, partition: &str, sequence: u64, epochs: &Epochs) -> bool {
         let mut at = self.at.lock().expect("followed poisoned");
-        at.entry(partition.to_string()).or_default().sequence = sequence;
+        let at = at
+            .entry(partition.to_string())
+            .or_insert_with(|| Head::default().into());
+        let said = at.marked && at.head.is_an_owners();
+        at.marked &= match epochs {
+            Some(none) if none.is_empty() => sequence == at.head.sequence,
+            Some(epochs) => !at.head.let_go && epochs.iter().all(|epoch| *epoch == at.head.epoch),
+            None => false,
+        };
+        at.head.sequence = sequence;
+        said && !at.marked
+    }
+
+    /// Whether the marks of `partition` do not say the token said of it.
+    pub(super) fn unmarked(&self, partition: &str) -> bool {
+        let at = self.at.lock().expect("followed poisoned");
+        at.get(partition)
+            .is_some_and(|at| !at.marked && at.head.epoch != 0)
     }
 
     /// `partition` begun or reset at `head`, its head as the store's row said
@@ -200,14 +241,14 @@ impl Followed {
     pub(super) fn say(&self, partition: &str, head: Head) {
         // Before the rest: no read finds a let-go row's token as an owner's.
         let mut at = self.at.lock().expect("followed poisoned");
-        at.insert(partition.to_string(), head);
+        at.insert(partition.to_string(), head.into());
         drop(at);
         match head.let_go {
             true => {
                 let mut at = self.at_let_go.lock().expect("at let go poisoned");
-                at.insert(partition.to_string(), (head.sequence, false));
+                at.insert(partition.to_string(), false);
             }
-            false => self.decided(partition),
+            false => self.decided(partition, Some(head.sequence)),
         }
         self.says_tokens
             .fetch_or(head.epoch != 0, Ordering::Relaxed);
@@ -217,7 +258,7 @@ impl Followed {
     /// and if so, whether it is left to the tick's look.
     pub(super) fn at_let_go(&self, partition: &str) -> Option<bool> {
         let at = self.at_let_go.lock().expect("at let go poisoned");
-        at.get(partition).map(|(_, left)| *left)
+        at.get(partition).copied()
     }
 
     /// The look a page of `partition` brought read no owner's row of it:
@@ -225,21 +266,26 @@ impl Followed {
     pub(super) fn leave_to_the_tick(&self, partition: &str) {
         let mut at = self.at_let_go.lock().expect("at let go poisoned");
         at.entry(partition.to_string())
-            .and_modify(|(_, left)| *left = true);
+            .and_modify(|left| *left = true);
     }
 
     /// Whether any partition is left so.
     pub(super) fn leaves_any(&self) -> bool {
         let at = self.at_let_go.lock().expect("at let go poisoned");
-        at.values().any(|(_, left)| *left)
+        at.values().any(|left| *left)
     }
 
-    /// The owner's row of `partition` was read, and it stands under its token.
-    pub(super) fn decided(&self, partition: &str) {
+    /// The owner's row of `partition` was read, and it stands under its
+    /// token: its marks say it again up to `wrote`, none where that token did
+    /// not write what was last applied.
+    pub(super) fn decided(&self, partition: &str, wrote: Option<u64>) {
         let mut at = self.at_let_go.lock().expect("at let go poisoned");
         at.remove(partition);
         let mut at = self.at.lock().expect("followed poisoned");
-        (at.entry(partition.to_string())).and_modify(|at| at.let_go = false);
+        (at.entry(partition.to_string())).and_modify(|at| {
+            at.head.let_go = false;
+            at.marked |= wrote.is_some_and(|row| at.head.sequence <= row);
+        });
     }
 
     pub(super) fn says_tokens(&self) -> bool {
@@ -249,26 +295,27 @@ impl Followed {
     /// Where `partition` stands, under the token said of it.
     pub(super) fn stands(&self, partition: &str) -> Option<Head> {
         let at = self.at.lock().expect("followed poisoned");
-        at.get(partition).copied()
+        at.get(partition).map(|at| at.head)
     }
 
     /// What a reply's watermark says: each partition's head as applied, under
-    /// the token said of it; under none past the sequence of a row let go,
-    /// whose token never wrote what follows.
+    /// the token said of it only while every change applied since its row was
+    /// read carries that row's epoch; else its sequence alone.
     pub fn marks(&self) -> HashMap<String, Head> {
-        let rows = self.at_let_go.lock().expect("at let go poisoned");
-        let mut marks = self.standing();
-        for (partition, at) in marks.iter_mut().filter(|(_, at)| at.let_go) {
-            if rows.get(partition).map(|(row, _)| *row) != Some(at.sequence) {
-                *at = at.sequence.into();
-            }
-        }
-        marks
+        self.each(|at| match at.marked {
+            true => at.head,
+            false => at.head.sequence.into(),
+        })
     }
 
     /// Each partition's head as applied, under the token said of it.
     pub fn standing(&self) -> HashMap<String, Head> {
-        self.at.lock().expect("followed poisoned").clone()
+        self.each(|at| at.head)
+    }
+
+    fn each(&self, head: impl Fn(&Stands) -> Head) -> HashMap<String, Head> {
+        let at = self.at.lock().expect("followed poisoned");
+        at.iter().map(|(p, at)| (p.clone(), head(at))).collect()
     }
 
     /// Each partition's head as applied, its sequence alone.
@@ -346,7 +393,7 @@ impl Position for Followed {
         let at = self.at.lock().expect("followed poisoned");
         Ok(partitions
             .iter()
-            .filter_map(|partition| at.get(partition).map(|head| (partition.clone(), *head)))
+            .filter_map(|partition| at.get(partition).map(|at| (partition.clone(), at.head)))
             .collect())
     }
 }

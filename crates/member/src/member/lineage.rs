@@ -12,14 +12,15 @@
 //! ([`Lineage::read_back`]), as one does whose rows could not be read or say
 //! no token, under its old token.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use meridian_bus::read_after::Head;
 use meridian_bus::{Bus, Subscription};
 use prost::Message as _;
 
+use super::followed::Epochs;
 use super::{Behind, Following, Gap};
 
 /// The change log's tail as subscribed to, and the generation of the record
@@ -70,28 +71,35 @@ impl Following {
     /// takes its group's epoch in the target, which where the move goes by no
     /// record is held above nothing of the source's. Not where such a look
     /// decided nothing: that one is the tick's to look for, until a look does.
+    /// And of one whose marks lost the token said of it, whatever its epoch:
+    /// nothing else has its row read once a move is undone. Not where a look
+    /// is owed already (`owed`), which the next tick the writer answers makes.
     pub(super) fn asks_rows(
         &self,
         partition: &str,
         page_epoch: u64,
         applied: Option<&Applied>,
+        owed: bool,
     ) -> bool {
         let stands = self.followed.stands(partition);
         let rises = |at: Head| page_epoch > at.epoch.max(applied.map_or(0, |last| last.1));
         self.followed.says_tokens()
             && match self.followed.at_let_go(partition) {
                 Some(left) => !left,
-                None => stands.is_none_or(rises),
+                None => stands.is_none_or(rises) || (!owed && self.followed.unmarked(partition)),
             }
     }
 
     /// Whether a page of `partition` whose lowest epoch is `page_epoch` is
     /// read from the writer, never applied from the tail, since the record
     /// may not hold it: a deposed writer's, of an owner before the one whose
-    /// token is said; and, in a store whose heads say tokens, any heard
-    /// before a change was applied since its start, begin or reset. A writer
-    /// frozen through a restore that minted its epoch again publishes a page
-    /// only what was applied before it tells from the record's.
+    /// token is said, or of an epoch below that of the change last applied,
+    /// which is all that tells one in a store whose heads say no token; and,
+    /// in a store whose heads say tokens, any heard before a change was
+    /// applied since its start, begin or reset. A writer frozen through a
+    /// restore that minted its epoch again publishes a page only what was
+    /// applied before it tells from the record's. A partition that goes on
+    /// under a lower epoch costs one read: its change is then the last.
     pub(super) fn reads_from_writer(
         &self,
         partition: &str,
@@ -100,6 +108,7 @@ impl Following {
     ) -> bool {
         let stands = self.followed.stands(partition);
         stands.is_some_and(|at| page_epoch < at.epoch)
+            || applied.is_some_and(|last| page_epoch < last.1)
             || (self.followed.says_tokens() && applied.is_none())
     }
 
@@ -170,7 +179,10 @@ impl Following {
                 continue;
             }
             if (row.generation, row.epoch) == (said.generation, said.epoch) {
-                self.followed.decided(partition);
+                let last = behind.applied.get(partition);
+                let wrote = last.is_none_or(|last| last.1 <= row.epoch);
+                self.followed
+                    .decided(partition, wrote.then_some(row.sequence));
             } else {
                 self.hold_from(domain, partition, *row, behind);
                 moved = true;
@@ -232,6 +244,43 @@ pub(super) fn applied_of(change: &meridian_changes::Change) -> Applied {
     )
 }
 
+/// How far a catch-up came: where the partition stands, and the change it
+/// last applied, where it applied any, with the epochs of all it did.
+pub(super) struct Reached {
+    pub(super) head: u64,
+    pub(super) last: Option<Applied>,
+    pub(super) epochs: Epochs,
+}
+
+impl Reached {
+    /// Where one begins, nothing applied yet.
+    pub(super) fn at(head: u64) -> Self {
+        Self {
+            head,
+            last: None,
+            epochs: Some(BTreeSet::new()),
+        }
+    }
+
+    /// `changes` applied, in order, from where it stands.
+    pub(super) fn by(&mut self, changes: &[meridian_changes::Change]) {
+        let Some(last) = changes.last() else { return };
+        self.head = last.sequence;
+        self.last = Some(applied_of(last));
+        let epochs = changes.iter().map(|change| change.epoch);
+        self.epochs.get_or_insert_default().extend(epochs);
+    }
+
+    /// The record's head read at `head`: past the last change it said, who
+    /// wrote up to there is not known.
+    pub(super) fn ends_at(&mut self, head: u64) {
+        if head > self.head {
+            self.head = head;
+            self.epochs = None;
+        }
+    }
+}
+
 /// The words a catch-up refuses with where the record's head is below what
 /// the follower holds: the record lost what it applied.
 pub(super) const DIVERGED: &str = "the record's head is below what this member applied";
@@ -276,6 +325,8 @@ pub(super) struct Lineage<'a> {
 
 impl Lineage<'_> {
     // INTERIM(v33): a reader whose read-back of a partition failed once can read ready without that partition's last changes: it stays unchecked, a page on the tail can empty the unchecked set between two asks, a kept change opens no gap, and no reconcile is owed at the next ask; older than PR 254, by reading, and ended by the partition's next page or a read left behind (the review of c2c7e322..b925dfdd, finding 1; DL 2026-12-23, "PR 254, a standby's verdict on a task of its own", 6)
+    /// Each of `unchecked` read back. Answers those whose marks lost their
+    /// token, their rows to be looked at.
     pub(super) async fn read_back(
         &self,
         unchecked: &mut std::collections::BTreeSet<String>,
@@ -283,8 +334,9 @@ impl Lineage<'_> {
         applied: &mut HashMap<String, Applied>,
         chains: &mut HashMap<String, meridian_changes::integrity::Chain>,
         gaps: &mut HashMap<String, Gap>,
-    ) {
+    ) -> BTreeSet<String> {
         let domain = self.domain;
+        let mut struck = BTreeSet::new();
         for partition in unchecked.clone() {
             let held = at.get(&partition).copied().unwrap_or(0);
             let last = applied.get(&partition).cloned();
@@ -334,13 +386,35 @@ impl Lineage<'_> {
             );
             if let Some(following) = self.following {
                 following.apply.reset(&partition);
-                following.followed.set(&partition, head);
+                if following.followed.set(&partition, head, &None) {
+                    struck.insert(partition.clone());
+                }
             }
             chains.remove(&partition);
             applied.remove(&partition);
             at.insert(partition, head);
         }
+        struck
     }
+}
+
+/// `partition` handed to the read-back, the member behind since its gap was
+/// found where it had one: the read-back's own wait measured from now, the
+/// lag fell to nothing, and the member said it was ready while it held what
+/// the record lost and the read-back went unanswered -- a gap the reconcile
+/// then ended at the record's head, below where the partition stood, gone
+/// too (review-c5i L1).
+pub(super) fn hand_to_read_back(
+    unchecked: &mut BTreeSet<String>,
+    unchecked_since: &mut Option<Instant>,
+    gaps: &HashMap<String, Gap>,
+    partition: &str,
+) {
+    unchecked.insert(partition.to_string());
+    let since = gaps
+        .get(partition)
+        .map_or_else(Instant::now, |gap| gap.since);
+    *unchecked_since = Some(unchecked_since.map_or(since, |was| was.min(since)));
 }
 
 /// Whether the record still holds what a follower stands at in a partition,
