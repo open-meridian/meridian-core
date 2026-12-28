@@ -82,3 +82,24 @@ async fn a_partition_that_goes_on_under_a_lower_epoch_costs_one_read() {
     );
     until("no gap left", || said().lag_ms() == 0).await;
 }
+
+/// The same review, question 3: the lost page is heard first, and the look
+/// it brings holds the partition from a row below it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_page_whose_look_moves_the_reader_below_it_costs_one_read() {
+    let record = Record::of(&[("P0", 90)]);
+    let reader = Reader::of(&record, Some((1, 6)), at(1, 6, 90), |_| {}).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let lost = written(&record, 91, 7);
+    record.lose("P0", 90, 8);
+    *reader.rows.token.lock().unwrap() = Some((1, 8));
+    meridian_changes::publish(&reader.bus, "book", 90, &[lost]);
+    until("the writer read", || !reader.read().is_empty()).await;
+    assert_eq!(reader.stands(), at(1, 8, 89));
+    until("no gap left", || said().lag_ms() == 0).await;
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    assert_eq!(said().lag_ms(), 0);
+    assert_eq!(reader.read(), [("P0".to_string(), 89)]);
+    assert_eq!((reader.mark(), reader.resets()), (at(1, 8, 89), 1));
+    assert!(reader.changes().is_empty());
+}
