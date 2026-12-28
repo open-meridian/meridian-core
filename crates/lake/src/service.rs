@@ -526,6 +526,9 @@ pub struct Lake {
     store: Arc<dyn Store>,
     pub(crate) clock: Arc<dyn Clock>,
     config: RwLock<DataConfig>,
+    /// Whether a data configuration was heard since this lake started:
+    /// until then `config` is the one its store kept from before.
+    heard: tokio::sync::watch::Sender<bool>,
     wants: Mutex<Wants>,
     /// The reads waiting on each want of a dataset served, not kept (W10.7;
     /// ruling 734), by want ID: what is served for the want is handed to
@@ -1132,6 +1135,7 @@ impl Lake {
             reads_only,
             clock,
             config: RwLock::new(config),
+            heard: tokio::sync::watch::Sender::new(false),
             wants: Mutex::new(Wants::default()),
             waiting: Mutex::new(BTreeMap::new()),
             declined: Mutex::new(Arc::new(BTreeMap::new())),
@@ -1544,8 +1548,8 @@ impl Lake {
             }
             Err(meridian_bus::BusError::HandlerFailed { .. }) => Ok(false),
             Err(failed) => Err(format!(
-                "the instrument store did not say whether it holds {entity}, and nothing was \
-                 recorded: {failed}"
+                "the instrument store did not say whether it holds {entity}, and what \
+                 names it was not recorded: {failed}"
             )),
         }
     }
@@ -1580,7 +1584,7 @@ impl Lake {
                     as_of_ns: self.clock.now_ns(),
                 },
             )
-            .map_err(|failed| format!("the instrument store did not say whether it holds {entity}, and nothing was recorded: {failed}"))?;
+            .map_err(|failed| format!("the instrument store did not say whether it holds {entity}, and what names it was not recorded: {failed}"))?;
         let Some(record) = reply.instrument.filter(|_| reply.found) else {
             return Ok(None);
         };
@@ -1629,7 +1633,7 @@ impl Lake {
                     ..Default::default()
                 },
             )
-            .map_err(|failed| format!("the instrument store did not resolve {code}, and nothing was recorded: {failed}"))?;
+            .map_err(|failed| format!("the instrument store did not resolve {code}, and what names it was not recorded: {failed}"))?;
         if !reply.found || reply.instrument_id.is_empty() {
             return Err(format!(
                 "{code} names no one cash instrument the deployment holds ({})",
@@ -2355,6 +2359,10 @@ impl Lake {
         // waits, as the book's held write is.
         let until = std::time::Instant::now() + meridian_changes::moves::hold_now();
         let mut again = false;
+        // The datasets a transaction of whose rows ended with no answer, and
+        // how: refused later in this loop, they are still not known to be
+        // recorded nowhere.
+        let mut unknown: BTreeMap<String, String> = BTreeMap::new();
         loop {
             let mine = if self.groups.several() {
                 match self.routed(pending, want_id, envelope, &mut said, again)? {
@@ -2366,9 +2374,14 @@ impl Lake {
             };
             let mut held = BTreeMap::new();
             for (dataset, rows) in mine {
-                let kept = self.groups.several().then(|| rows.clone());
+                let kept = rows.clone();
                 let every_row = rows.len() == keys.len();
-                let wrote = self.write_one(&dataset, rows, want_id, shard.as_ref(), now);
+                let mut wrote = self.write_one(&dataset, rows, want_id, shard.as_ref(), now);
+                if let Err(crate::store::StoreError::MayBeRecorded { failed, .. }) = &wrote {
+                    unknown.insert(dataset.clone(), failed.clone());
+                } else if let Some(failed) = unknown.get(&dataset) {
+                    wrote = wrote.map_err(|refused| refused.after_unknown(failed));
+                }
                 let held_on = std::time::Instant::now() < until;
                 // "Another group's" as the store says it is of a part, and
                 // marks the request to be handed on whole (section 6.7). A
@@ -2390,12 +2403,9 @@ impl Lake {
                 }
                 match wrote {
                     Ok(done) => self.published(&dataset, &done, &mut said),
-                    Err(
-                        failed @ (crate::store::StoreError::Held(_)
-                        | crate::store::StoreError::NotOwned { .. }),
-                    ) if held_on => {
+                    Err(failed) if held_on && failed.is_held() => {
                         tracing::debug!(dataset, %failed, "a write's rows held: routed again");
-                        held.insert(dataset, kept.unwrap_or_default());
+                        held.insert(dataset, kept);
                     }
                     // Past the hold, and handed to nobody: OVERLOADED with a
                     // retry-after, as every write whose rows are not all
@@ -3015,6 +3025,15 @@ impl Lake {
         }
         reply.watermark = Some(self.places(&datasets)?);
         Ok(reply.encode_to_vec())
+    }
+
+    /// How many of the first of `datasets`, each a write's in the stream's
+    /// order, one transaction records ([`crate::store::Store`]'s).
+    pub(crate) fn writes_a_transaction(
+        &self,
+        datasets: &[&str],
+    ) -> Result<usize, crate::store::StoreError> {
+        self.store.writes_a_transaction(datasets)
     }
 
     /// What the lake found its write-ahead stream `stream` dropped, and each
@@ -4581,30 +4600,56 @@ impl Lake {
     }
 
     /// Rows past each dataset's retention removed, each removal recorded.
+    /// None before a data configuration is heard: a licence lengthened while
+    /// no lake ran is not in the one kept from before.
     pub fn apply_retention(&self) {
+        if !*self.heard.borrow() {
+            return;
+        }
         for (dataset, rows) in self.rows_per_dataset() {
             tracing::info!(dataset, lake_rows_per_dataset = rows, "rows in force");
         }
         let now = self.clock.now_ns();
         let config = self.config();
+        // INTERIM(v33): A dataset whose plugin is stopped has left the configuration, so its rows past their licence's retention stay for as long as it is stopped. Ended by a ruling on retention for a stopped plugin's datasets.
         for dataset in config.datasets.keys() {
-            let licence = config.licence(dataset);
+            // Read again as its rows are about to go: each may wait its turn
+            // for as long as its store waits, and a licence lengthened or
+            // set to keep for ever meanwhile keeps them, as does its dataset
+            // named no longer.
+            let past = || {
+                let config = self.config();
+                let days = config.licence(dataset).retention_days;
+                (days != 0 && config.datasets.contains_key(dataset)).then(|| crate::store::Past {
+                    recorded_before_ns: now - i64::from(days) * 86_400 * 1_000_000_000,
+                    why: format!(
+                        "retention under the dataset's licence: {days} days from when each row \
+                         was recorded"
+                    ),
+                })
+            };
             // Each writer group its own ranges', in its own database, as
             // the store's rows name them (step 3d): a dataset's ranges may
             // sit in several groups and databases.
-            if licence.retention_days == 0 || !(self.groups.several() || self.groups.owns(dataset))
-            {
+            if past().is_none() || !(self.groups.several() || self.groups.owns(dataset)) {
                 continue;
             }
-            let before = now - i64::from(licence.retention_days) * 86_400 * 1_000_000_000;
-            let why = format!(
-                "retention under the dataset's licence: {} days from when each row was recorded",
-                licence.retention_days
-            );
-            match self.store.remove_before(dataset, before, &why, now) {
+            match self.store.remove_past(dataset, &past, now) {
                 Ok(0) => {}
                 Ok(removed) => {
                     tracing::info!(dataset, removed, "rows past their retention removed")
+                }
+                // Each round, so each refusal is said: the next asks again.
+                //
+                // INTERIM(v33): A round of retention refused by the database's lock budget is an error in the lake's log alone; the deployment admin is sent a notice naming the dataset once the lake can send one.
+                Err(failed) if failed.to_string().contains(meridian_bus::OUT_OF_LOCKS) => {
+                    tracing::error!(
+                        dataset,
+                        %failed,
+                        again_in_s = RETENTION_EVERY.as_secs(),
+                        "retention was refused: the dataset's rows past their retention are \
+                         still held, until a later round removes them"
+                    )
                 }
                 Err(failed) => tracing::warn!(dataset, %failed, "retention was not applied"),
             }
@@ -5105,10 +5150,16 @@ impl Lake {
         // retry-after (the resilience spec's section 10a): it holds one of
         // the member's turns while it waits, and with every turn taken by
         // reads waiting here a caller heard nothing until its own deadline.
+        // It may come after a read (a page whose rows were removed as it was
+        // read is made again), and is one of the request's waits.
+        let waits = crate::postgres::Waits::of_this_request();
         let building = match meridian_budget::waiting() {
-            Some(waiting) => self
-                .building
-                .enter_by(&waiting.caller, waiting.until)
+            Some(waiting) => waits
+                .for_room(|until| {
+                    let until =
+                        until.unwrap_or_else(|| meridian_clock::Deadline::at(waiting.until));
+                    self.building.enter_by(&waiting.caller, until)
+                })
                 .map_err(|over| {
                     tracing::info!(
                         caller = waiting.caller,
@@ -7270,6 +7321,7 @@ impl Lake {
         *self.config.write().expect("config poisoned") = DataConfig::from_event(event);
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.heard.send_replace(true);
         // A reader holds it; the writer keeps it, group 0's (step 3d).
         if !self.keeps() {
             return;
@@ -8125,8 +8177,9 @@ fn to_the_writer() -> String {
 }
 
 /// What a read handed to the writer leaves of its caller's deadline for its
-/// answer's way back from the writer through this member.
-const HANDED_BACK: Duration = Duration::from_millis(250);
+/// answer's way back from the writer through this member; and what a read
+/// made in runs leaves of it (`postgres/room.rs`).
+pub(crate) const HANDED_BACK: Duration = Duration::from_millis(250);
 
 impl Lake {
     /// A reader member's read of `topic` handed on, unchanged, to the writer
@@ -9095,19 +9148,36 @@ pub fn serve_grouped(
             counting.log_trades_recorded(TRADES_LOGGED_EVERY);
         }
     });
-    let keeping = Arc::clone(&lake);
-    tokio::spawn(async move {
-        if keeping.reads_only {
-            return;
-        }
-        let mut every = tokio::time::interval(RETENTION_EVERY);
-        loop {
-            every.tick().await;
-            let lake = Arc::clone(&keeping);
-            let _ = tokio::task::spawn_blocking(move || lake.apply_retention()).await;
-        }
-    });
+    if !lake.reads_only {
+        tokio::spawn(keep_to_retention(Arc::clone(&lake)));
+    }
     lake
+}
+
+/// Retention's rounds, one each [`RETENTION_EVERY`]. The first is the
+/// configuration's to begin, as it is heard; until then each hour says so.
+pub(crate) async fn keep_to_retention(keeping: Arc<Lake>) {
+    tracing::info!("retention waits for the data configuration: no row is removed before it");
+    let since_ns = keeping.clock.now_ns();
+    let mut heard = keeping.heard.subscribe();
+    let mut every = tokio::time::interval(RETENTION_EVERY);
+    every.tick().await;
+    loop {
+        tokio::select! {
+            _ = heard.wait_for(|heard| *heard) => break,
+            _ = every.tick() => tracing::warn!(
+                since_ns,
+                "retention has not begun: no row is removed until the conductor's data \
+                 configuration is heard, and none was since this lake started"
+            ),
+        }
+    }
+    every.reset_immediately();
+    loop {
+        every.tick().await;
+        let lake = Arc::clone(&keeping);
+        let _ = tokio::task::spawn_blocking(move || lake.apply_retention()).await;
+    }
 }
 
 impl Lake {

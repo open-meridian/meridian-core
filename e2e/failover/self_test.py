@@ -1443,6 +1443,7 @@ class OldMembersFollowed(unittest.TestCase):
 
 # The broker, disk, node and upgrade cases, run from here as before.
 from self_test_cluster import (  # noqa: E402,F401
+    AMembersStartIsKeptWithoutItsCredentials,
     ADatabaseIsAddedToABookOfSeveralPartitions,
     BrokerRolledLate,
     MovedHomeReadsLetGo,

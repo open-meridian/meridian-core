@@ -31,6 +31,13 @@ pub enum StoreError {
     #[error("the lake's store is unavailable: {0}")]
     Unserved(String),
 
+    /// A read of one dataset that no wait makes room for in its database's
+    /// lock table: refused TOO_WIDE with its facts, in the bus's own words.
+    /// Its service names the dataset's place in the request
+    /// ([`StoreError::of_a_read`]).
+    #[error("{words}")]
+    TooWide { dataset: String, words: String },
+
     #[error("{0}")]
     SchemaAhead(String),
 
@@ -59,6 +66,24 @@ pub enum StoreError {
     /// transaction makes (v31a.17): they are made before it is asked again.
     #[error("{0}")]
     Held(String),
+
+    /// `refused` as it was tried again, after a transaction of it failed as
+    /// `failed` says and may have committed: said as a store that did not
+    /// answer, in the refusal's own words.
+    #[error(
+        "the lake's store is unavailable: the write may be recorded, so ask again: its \
+         transaction failed ({failed}), and tried again it was refused: {refused}"
+    )]
+    MayBeRecorded {
+        failed: String,
+        refused: Box<StoreError>,
+    },
+
+    /// A write that may take more locks than its database's lock table has
+    /// room for ([`crate::gate`]): refused OVERLOADED with a long
+    /// retry-after, never for good, until the server's setting is raised.
+    #[error("{0}")]
+    PastLockBudget(String),
 
     /// A restatement that changes its row key's valid time or first subject
     /// (step 3d; the-lake rule 5, ruled 2026-11-12): refused
@@ -93,11 +118,56 @@ pub enum StoreError {
     FailedPrecondition { field: &'static str, words: String },
 }
 
+/// The rows a removal takes: those recorded before a time, and why.
+#[derive(Debug, Clone)]
+pub struct Past {
+    pub recorded_before_ns: i64,
+    pub why: String,
+}
+
 /// What a write is refused with where its rows' ranges could not be read
 /// ([`crate::service::ranges_of_rows`]).
 const RANGE_UNREAD: &str = "the ranges its rows go to could not be read";
 
 impl StoreError {
+    /// What refuses a write whose earlier transaction `failed` with its
+    /// outcome not known: one refused before it is looked up is not known to
+    /// be nowhere. Any other refusal is what it is.
+    // INTERIM(v33): A part of a write refused as another writer group's after a transaction of it whose outcome is not known is said plainly, not as one that may be recorded; sent again it is found unchanged. Ended when the unknown outcome is carried beside the refusal.
+    pub(crate) fn after_unknown(self, failed: &str) -> StoreError {
+        match self {
+            StoreError::Held(_) | StoreError::PastLockBudget(_) => StoreError::MayBeRecorded {
+                failed: failed.to_string(),
+                refused: Box::new(self),
+            },
+            other => other,
+        }
+    }
+
+    /// What a transaction of the write failed as where it may have
+    /// committed: none for one refused before it was sent.
+    pub(crate) fn unknown(&self) -> Option<String> {
+        match self {
+            StoreError::MayBeRecorded { failed, .. } => Some(failed.clone()),
+            StoreError::Unavailable(words)
+                if !meridian_changes::is_not_served(words) && !words.contains(RANGE_UNREAD) =>
+            {
+                Some(words.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the write is routed again for as long as a move's hold lasts:
+    /// held, or another group's.
+    pub(crate) fn is_held(&self) -> bool {
+        match self {
+            StoreError::Held(_) | StoreError::NotOwned { .. } => true,
+            StoreError::MayBeRecorded { refused, .. } => refused.is_held(),
+            _ => false,
+        }
+    }
+
     /// A write of `dataset` whose rows' ranges were not read, to be asked
     /// again. Why is said in the log, not here: the bus reads a cancelled
     /// query's words as a write refused for load.
@@ -107,6 +177,20 @@ impl StoreError {
             "dataset {dataset}: {RANGE_UNREAD}, so nothing says which writer group records them: \
              ask again"
         ))
+    }
+
+    /// As the bus carries it to the caller of a read of `sources`: one too
+    /// wide names the dataset's own place in the request, where the request
+    /// named it, and no field where it did not. Every read's request keeps
+    /// its choice in the same field.
+    pub(crate) fn of_a_read(&self, sources: &meridian_domain::v1::SourceChoice) -> String {
+        let words = self.to_string();
+        let StoreError::TooWide { dataset, .. } = self else {
+            return words;
+        };
+        let at = sources.named_datasets.iter().position(|of| of == dataset);
+        let at = at.map(|n| format!("sources.named_datasets[{n}]"));
+        meridian_bus::refusal_also_naming(&words, at.as_slice())
     }
 
     /// As the bus carries it to the writer's caller: held past the hold,
@@ -125,6 +209,11 @@ impl StoreError {
             StoreError::Held(words) => meridian_bus::refusal_retrying(
                 meridian_pb::v1::RefusalReason::Overloaded as i32,
                 meridian_changes::moves::HELD_RETRY_SECONDS,
+                words,
+            ),
+            StoreError::PastLockBudget(words) => meridian_bus::refusal_retrying(
+                meridian_pb::v1::RefusalReason::Overloaded as i32,
+                PAST_LOCK_BUDGET_RETRY_SECONDS,
                 words,
             ),
             StoreError::ShardFenced(fenced) => {
@@ -149,6 +238,10 @@ impl StoreError {
         }
     }
 }
+
+/// The retry-after of a write past its database's whole lock budget: an
+/// admin raises a setting and starts the server again before it is recorded.
+const PAST_LOCK_BUDGET_RETRY_SECONDS: u32 = 60;
 
 /// The shard stamp of a batch's part at `place`: none where the part was
 /// sent by no shard, or the batch names none ([`WriteAheadBatch::shards`]).
@@ -978,6 +1071,13 @@ pub trait Store: Send + Sync {
         Err(no_write_ahead())
     }
 
+    /// How many of the first of `datasets`, each a write's from the
+    /// write-ahead stream in its order, one transaction records: every one,
+    /// where the store bounds none.
+    fn writes_a_transaction(&self, datasets: &[&str]) -> Result<usize> {
+        Ok(datasets.len())
+    }
+
     /// What the write-ahead stream dropped that the lake has found, and each
     /// dataset's latest valid time recorded from it (W10.14): what a writer
     /// that starts goes on with.
@@ -1259,15 +1359,35 @@ pub trait Store: Send + Sync {
     /// What has been served, not kept.
     fn served(&self) -> Result<Vec<Served>>;
 
-    /// Remove a dataset's rows recorded before a time, under its licence,
-    /// and record the removal (decisions/031).
+    /// Remove the rows of a dataset its licence keeps no longer, and record
+    /// the removal (decisions/031). `past` says which they are, asked once
+    /// the removal has its place and holds the dataset, right before the
+    /// rows go: a licence that changed as it waited keeps what it now keeps.
+    /// None: nothing is removed. Asked again before the removal is committed:
+    /// one that came to keep more takes it back, for the next round.
+    fn remove_past(
+        &self,
+        dataset: &str,
+        past: &dyn Fn() -> Option<Past>,
+        now_ns: i64,
+    ) -> Result<u64>;
+
+    /// [`Self::remove_past`] of the rows recorded before a time.
     fn remove_before(
         &self,
         dataset: &str,
         recorded_before_ns: i64,
         why: &str,
         now_ns: i64,
-    ) -> Result<u64>;
+    ) -> Result<u64> {
+        let past = || {
+            Some(Past {
+                recorded_before_ns,
+                why: why.to_string(),
+            })
+        };
+        self.remove_past(dataset, &past, now_ns)
+    }
 
     fn removals(&self) -> Result<Vec<Removal>>;
 

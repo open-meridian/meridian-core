@@ -546,7 +546,7 @@ async fn sent(
 }
 
 /// `payload`, a request to record trades, sent to a member itself.
-async fn sent_rows(
+pub(super) async fn sent_rows(
     bus: &meridian_bus::Bus,
     payload: Vec<u8>,
 ) -> Result<meridian_domain::v1::RecordObservationsReply, String> {
@@ -947,7 +947,7 @@ pub(super) struct Heard(pub(super) Arc<std::sync::Mutex<Vec<String>>>);
 
 impl tracing::Subscriber for Heard {
     fn enabled(&self, of: &tracing::Metadata<'_>) -> bool {
-        *of.level() == tracing::Level::WARN
+        *of.level() <= tracing::Level::WARN
     }
     fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
         tracing::span::Id::from_u64(1)
@@ -961,7 +961,7 @@ impl tracing::Subscriber for Heard {
                 self.0 += &format!("{field}={said:?} ");
             }
         }
-        let mut line = Line(String::new());
+        let mut line = Line(format!("{} ", event.metadata().level()));
         event.record(&mut line);
         self.0.lock().unwrap().push(line.0);
     }
@@ -1120,12 +1120,51 @@ fn one_group_in_two_databases(tag: &str) -> (Across, String, Spread) {
             )
         })
         .collect();
-    let member = Spread::new(stores.clone(), groups);
+    let member = Spread::new(stores.clone(), stores[0].groups());
     member.adopt().unwrap();
     for store in &stores {
         store.read_owners().unwrap();
     }
     (a, high, member)
+}
+
+/// A write's rows in two databases, a move holding those in the first and
+/// the second failing over its own, which it may have recorded: held, and
+/// said to be perhaps recorded. Before, it was said held alone.
+#[test]
+fn a_write_held_in_one_database_says_what_another_may_have_recorded() {
+    let (a, high, member) = one_group_in_two_databases("held-unknown");
+    let on = |d: usize, sql: &str| {
+        let mut on = postgres::Client::connect(&a.urls[d], postgres::NoTls).unwrap();
+        on.batch_execute(sql).unwrap();
+    };
+    on(
+        0,
+        &format!(
+            "UPDATE lake_partition SET state = 'let-go' WHERE dataset LIKE '{}/8%'",
+            a.dataset
+        ),
+    );
+    on(
+        1,
+        "CREATE FUNCTION fails() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'an answer that is lost'; END $$;
+         CREATE TRIGGER fails BEFORE INSERT ON lake_row FOR EACH ROW EXECUTE FUNCTION fails();",
+    );
+    // The key the second database holds, with other terms.
+    let mut restated = trade(&a.dataset, "p1", &a.low, 7_001);
+    if let Observation::Trade(trade) = &mut restated {
+        trade.quantity.as_mut().unwrap().low += 1;
+    }
+    let rows = vec![trade(&a.dataset, "u1", &high, 7_002), restated];
+    let refused = member.record(&a.dataset, rows, 2_700).unwrap_err();
+    assert!(
+        matches!(refused, StoreError::MayBeRecorded { .. }),
+        "{refused:?}"
+    );
+    let said = refused.to_string();
+    assert!(said.contains("an answer that is lost"), "{said}");
+    assert!(said.contains("is moving between databases"), "{said}");
 }
 
 /// A dataset one group writes in two databases, a key of it restated after a

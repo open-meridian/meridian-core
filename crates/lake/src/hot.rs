@@ -51,11 +51,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 #[cfg(test)]
 use std::time::Duration;
-use std::time::Instant;
 
 use meridian_changes::{ReadChangesReply, ReadError};
 use meridian_domain::v1::{EntitlementsChangedEvent, SourcePriority};
 
+use crate::postgres::Waits;
 use crate::row::{DataType, Observation};
 use crate::store::{
     invalid, Assessment, ClosedDayAmendment, Listed, Query, Recorded, Removal, Result, Served,
@@ -430,12 +430,6 @@ fn restated_in_place(held: &Held, row: &Observation) -> Option<usize> {
     restates.then_some(at)
 }
 
-/// When the wait of the request this thread answers ends, where it answers
-/// one ([`meridian_budget::waiting`]): none for the lake's own work.
-fn waits_until() -> Option<Instant> {
-    meridian_budget::waiting().map(|waiting| waiting.until)
-}
-
 /// The lake's store, with its hot layer in front.
 pub struct HotStore {
     inner: Arc<dyn Store>,
@@ -548,14 +542,16 @@ impl HotStore {
     #[cfg(test)]
     pub(crate) fn quality_counts_within(
         &self,
-        until: Option<Instant>,
+        until: Option<std::time::Instant>,
         behind_at_most: Duration,
     ) -> Result<BTreeMap<String, (u64, u64, u64)>> {
         let inner = self.inner.clone();
-        self.quality
-            .asked(&self.counts_turn, until, behind_at_most, move || {
-                inner.quality_counts()
-            })
+        self.quality.asked(
+            &self.counts_turn,
+            &Waits::of_one_until(until),
+            behind_at_most,
+            move || inner.quality_counts(),
+        )
     }
 
     /// The first pause after a count's failed read, for a test of it.
@@ -757,7 +753,10 @@ impl HotStore {
     ///
     /// INTERIM(v33): a write whose answer was lost and which commits only after its dataset was loaded into memory again leaves memory short of its rows, no one telling it: a latest read naming no `read_after` past them is answered without them, marked below them, so a catch-up from its mark gives them. It lasts until the write is sent again, as many later commits to the dataset as a member runs at once, or the eviction of the key or the dataset, and so has no bound in a dataset written no more; ended by comparing the dataset's place with the record's head once the write's time is over
     fn unanswered(&self, dataset: &str, failed: &StoreError) {
-        if matches!(failed, StoreError::Unavailable(_)) {
+        if matches!(
+            failed,
+            StoreError::Unavailable(_) | StoreError::MayBeRecorded { .. }
+        ) {
             self.evict_dataset(dataset);
         }
     }
@@ -1029,6 +1028,10 @@ impl Store for HotStore {
         self.inner.range_between(dataset)
     }
 
+    fn writes_a_transaction(&self, datasets: &[&str]) -> Result<usize> {
+        self.inner.writes_a_transaction(datasets)
+    }
+
     fn record_write_ahead(
         &self,
         batch: crate::store::WriteAheadBatch,
@@ -1199,22 +1202,19 @@ impl Store for HotStore {
         let inner = self.inner.clone();
         self.unconverted.asked(
             &self.counts_turn,
-            waits_until(),
+            &Waits::of_this_request(),
             COUNTS_BEHIND_AT_MOST,
             move || inner.unconverted_counts(),
         )
     }
 
-    fn remove_before(
+    fn remove_past(
         &self,
         dataset: &str,
-        recorded_before_ns: i64,
-        why: &str,
+        past: &dyn Fn() -> Option<crate::store::Past>,
         now_ns: i64,
     ) -> Result<u64> {
-        let removed = self
-            .inner
-            .remove_before(dataset, recorded_before_ns, why, now_ns);
+        let removed = self.inner.remove_past(dataset, past, now_ns);
         self.evict_dataset(dataset);
         removed
     }
@@ -1232,7 +1232,7 @@ impl Store for HotStore {
         let inner = self.inner.clone();
         self.closed_day.asked(
             &self.counts_turn,
-            waits_until(),
+            &Waits::of_this_request(),
             COUNTS_BEHIND_AT_MOST,
             move || inner.closed_day_counts(),
         )
@@ -1242,7 +1242,7 @@ impl Store for HotStore {
         let inner = self.inner.clone();
         self.quality.asked(
             &self.counts_turn,
-            waits_until(),
+            &Waits::of_this_request(),
             COUNTS_BEHIND_AT_MOST,
             move || inner.quality_counts(),
         )

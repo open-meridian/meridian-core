@@ -372,6 +372,25 @@ fn a_count_whose_turn_does_not_come_within_its_askers_wait_is_asked_again() {
     assert_eq!(reads.load(Ordering::SeqCst), 2);
 }
 
+/// What a request did before it asked for a count is no wait: one that read
+/// for longer than a request may wait has what is left of its wait for the
+/// count's read, and is answered it.
+#[test]
+fn a_count_asked_after_a_long_read_is_waited_for() {
+    use meridian_budget::{Class, Process, WAIT};
+    let hot = HotStore::new(Arc::new(MemoryStore::new()), Bounds::DEFAULT);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let process = Process::unbounded(1);
+    let admitted = process.admit(Class::Rest, "a caller", 0, "a read");
+    let counts = runtime.block_on(admitted).unwrap().within(|| {
+        let waits = meridian_budget::waiting().unwrap().waits;
+        drop(waits.begin());
+        std::thread::sleep(WAIT + std::time::Duration::from_millis(50));
+        hot.quality_counts()
+    });
+    counts.expect("waited for what its request has left");
+}
+
 /// A count held and behind, asked while another count is read, is answered
 /// what is held, while that is no further behind than it may be: its asker
 /// neither reads it beside the other nor waits its turn, to be refused

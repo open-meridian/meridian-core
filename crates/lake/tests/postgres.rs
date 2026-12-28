@@ -6626,6 +6626,23 @@ fn a_restatement_keeps_its_keys_valid_time_and_first_subject() {
 /// behind a page at a time while a writer records; every read of them
 /// answers the same before, between every page, and after; nothing the
 /// writer recorded meanwhile is missed; and once the default is empty it is
+/// Every row the lake keeps in the release before's table, as a migration
+/// leaves them until they are converted.
+fn unconverted(sql: &mut postgres::Client) {
+    sql.batch_execute(
+        "CREATE TABLE lake_row_legacy (LIKE lake_row INCLUDING DEFAULTS);
+         WITH moved AS (DELETE FROM lake_row RETURNING *)
+         INSERT INTO lake_row_legacy SELECT * FROM moved;
+         UPDATE lake_row_legacy SET partition = NULL, anchor = NULL;
+         ALTER TABLE lake_row_legacy
+           ADD CONSTRAINT lake_row_unpartitioned CHECK (partition IS NULL);
+         ALTER TABLE lake_row ATTACH PARTITION lake_row_legacy DEFAULT;
+         DELETE FROM lake_latest;
+         UPDATE lake_conversion SET latest_all = false;",
+    )
+    .unwrap();
+}
+
 /// let go and `lake_latest` holds every key.
 #[test]
 fn lake_rows_are_partitioned_online_under_write_load_with_equal_answers() {
@@ -6662,18 +6679,7 @@ fn lake_rows_are_partitioned_online_under_write_load_with_equal_answers() {
         .collect();
     migrated.record(&dataset, restated, 2_000).unwrap();
     let mut sql = postgres::Client::connect(&url, postgres::NoTls).unwrap();
-    sql.batch_execute(
-        "CREATE TABLE lake_row_legacy (LIKE lake_row INCLUDING DEFAULTS);
-         WITH moved AS (DELETE FROM lake_row RETURNING *)
-         INSERT INTO lake_row_legacy SELECT * FROM moved;
-         UPDATE lake_row_legacy SET partition = NULL, anchor = NULL;
-         ALTER TABLE lake_row_legacy
-           ADD CONSTRAINT lake_row_unpartitioned CHECK (partition IS NULL);
-         ALTER TABLE lake_row ATTACH PARTITION lake_row_legacy DEFAULT;
-         DELETE FROM lake_latest;
-         UPDATE lake_conversion SET latest_all = false;",
-    )
-    .unwrap();
+    unconverted(&mut sql);
     drop(migrated);
     let store = Arc::new(PostgresStore::connect(&url, 4).unwrap());
     let legacy_rows = |sql: &mut postgres::Client| -> i64 {
@@ -12018,6 +12024,9 @@ async fn a_batch_held_by_a_switch_is_refused_before_its_caller_stops_waiting() {
         refusal.contains(&overloaded) && meridian_bus::refusal_retry_after(&refusal).is_some(),
         "OVERLOADED with a retry-after: {refusal}"
     );
+    // A part of it may be in another of the lake's databases.
+    assert!(refusal.contains("not all recorded yet"), "{refusal}");
+    assert!(!refusal.contains("nothing of it"), "{refusal}");
 }
 
 /// A write split across two writer groups, in ha (step 3d; spec 6.7): the
@@ -16892,6 +16901,9 @@ mod never_split;
 #[path = "postgres/moves.rs"]
 mod moves;
 
+#[path = "postgres/lock_room.rs"]
+mod lock_room;
+
 #[path = "postgres/moved_in.rs"]
 mod moved_in;
 
@@ -16903,6 +16915,9 @@ mod out_of_reach;
 
 #[path = "postgres/other_counts.rs"]
 mod other_counts;
+
+#[path = "postgres/places.rs"]
+mod places;
 
 #[path = "postgres/placing.rs"]
 mod placing;

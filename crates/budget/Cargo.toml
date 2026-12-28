@@ -8,6 +8,7 @@ description = "A component's working memory (stage M): its budget, each request'
 
 # Nothing of any component's: every component and the bus depend on this.
 [dependencies]
+meridian-clock.workspace = true
 tokio = { workspace = true }
 tracing.workspace = true
 

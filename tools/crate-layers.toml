@@ -14,7 +14,7 @@ deps = []
 
 [crates.meridian-budget]
 kind = "library"
-deps = []
+deps = ["meridian-clock"]
 
 [crates.meridian-domain]
 kind = "library"

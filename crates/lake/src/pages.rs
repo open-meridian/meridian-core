@@ -31,6 +31,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use meridian_clock::Deadline;
 use meridian_domain::v1::SourceChoice;
 use meridian_pb::v1::Watermark;
 
@@ -434,7 +435,7 @@ impl Building {
     pub fn enter_by(
         &self,
         caller: &str,
-        until: Instant,
+        until: Deadline,
     ) -> Result<Permit<'_>, meridian_budget::Overloaded> {
         self.wait(caller, Some(until))
     }
@@ -442,7 +443,7 @@ impl Building {
     fn wait(
         &self,
         caller: &str,
-        until: Option<Instant>,
+        until: Option<Deadline>,
     ) -> Result<Permit<'_>, meridian_budget::Overloaded> {
         let mut now = self.now.lock().expect("building poisoned");
         let number = now.join(caller);
@@ -461,7 +462,7 @@ impl Building {
             now = match until {
                 None => self.freed.wait(now).expect("building poisoned"),
                 Some(until) => {
-                    let left = until.saturating_duration_since(Instant::now());
+                    let left = until.left();
                     if left.is_zero() {
                         now.leave(caller, number);
                         let waiting = now.waiting();
@@ -826,7 +827,7 @@ mod tests {
             .enumerate()
         {
             let (waits, order) = (Arc::clone(&building), Arc::clone(&order));
-            let until = Instant::now() + Duration::from_secs(10);
+            let until = Deadline::after(Duration::from_secs(10));
             threads.push(std::thread::spawn(move || {
                 let _permit = waits.enter_by(caller, until).expect("its place comes");
                 order.lock().unwrap().push(caller);
@@ -855,7 +856,7 @@ mod tests {
         let taken = building.enter();
         let began = Instant::now();
         let refused = building
-            .enter_by("flood", began + Duration::from_millis(60))
+            .enter_by("flood", Deadline::at(began + Duration::from_millis(60)))
             .err()
             .expect("no place came");
         assert!(began.elapsed() >= Duration::from_millis(60));
@@ -864,7 +865,7 @@ mod tests {
         assert_eq!(building.now.lock().unwrap().waiting(), 0, "it left");
         drop(taken);
         let _next = building
-            .enter_by("other", Instant::now() + Duration::from_millis(60))
+            .enter_by("other", Deadline::after(Duration::from_millis(60)))
             .expect("the place is free");
         assert_eq!(building.peak(), 1);
     }

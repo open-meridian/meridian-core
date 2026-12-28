@@ -51,13 +51,23 @@ pub(super) fn by_dataset<const N: usize>(
 }
 
 impl PostgresStore {
-    /// `statement`'s counts by dataset, each row's range tested in the one
-    /// snapshot it is counted in.
+    /// [`Self::counted_on`] a session of a statement of `lake_row`, which
+    /// names no range of it.
     pub(super) fn counted<const N: usize>(
         &self,
         statement: impl Fn(&str, bool) -> String,
     ) -> Result<BTreeMap<String, [u64; N]>> {
-        let mut conn = self.conn()?;
+        let (_place, conn) = self.conn_to_read_every_month()?;
+        self.counted_on(conn, statement)
+    }
+
+    /// `statement`'s counts by dataset, each row's range tested in the one
+    /// snapshot it is counted in.
+    pub(super) fn counted_on<const N: usize>(
+        &self,
+        mut conn: Connection,
+        statement: impl Fn(&str, bool) -> String,
+    ) -> Result<BTreeMap<String, [u64; N]>> {
         transaction::read(&mut conn, unavailable, |tx| {
             let superseded = self.superseded(&mut **tx)?;
             let served = self.served_everywhere(&mut **tx)?;

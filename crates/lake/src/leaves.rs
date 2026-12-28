@@ -21,15 +21,47 @@
 //! another table's rows, a lateral join -- or names none locks every month
 //! it could read. Measured on Postgres 16 over 360 to 424 months where a
 //! figure is given, and classed by reading the statement where none is.
-//! "Statements" counts each naming of `lake_row` in the file's SQL: 59 in
-//! `postgres.rs` and 6 in `postgres/moves.rs`, of which 6 are bounded, 1 is
-//! latest, 34 are a range's gap and 24 the lake's.
+//! "Statements" counts each naming of `lake_row` in the file's SQL: 58 in
+//! `postgres.rs`, 1 in `postgres/places.rs` and 6 in `postgres/moves.rs`,
+//! of which 6 are bounded, 1 is latest, 38 are a range's gap and 20 the
+//! lake's.
 //!
 //! The classes: **bounded** (its months named, or few by rule), **latest**
 //! (served by `lake_latest` or the catalogue; no month, or the months it
 //! names), and **KNOWN GAP**, either *range* (14 x the months of the ranges
 //! the statement reads) or *lake* (14 x every month the lake keeps). None
 //! is walked a month a transaction yet.
+//!
+//! A member holds its reads and writes to its share of that table
+//! ([`crate::gate`], v32): one of the *range* class is counted at 14 a month
+//! of its ranges (16 where it writes) before it is begun, and waits its turn
+//! where there is no room; a read by its window at the window's months of
+//! each, once that passes thirteen months of one range (182 locks, the most
+//! a year is). One of the *lake* class is counted at every month the lake
+//! keeps. Past the share, either goes alone. KNOWN GAP: nothing here that no
+//! caller waits on is counted but retention and the scrub, which wait their
+//! turn (v32): the backfills, a page converted, and a move's statements are
+//! not.
+//!
+//! KNOWN GAP, what the gate's count leaves out:
+//!
+//! - A write to a dataset with held ranges looks its rows up before it asks
+//!   for its place (`recorded_by`). While `lake_latest` does not hold every
+//!   key, that look may read every month of the dataset, counted at none.
+//! - A read by its window that is within thirteen months of one range is
+//!   counted at none, by the ranges this member knows of without asking: a
+//!   dataset split since, or not yet known, is counted as one range where
+//!   its window is short.
+//! - Months made in a write's transaction are counted as made before it
+//!   commits: a write on another thread that counts by them meanwhile may ask
+//!   for too few, by the eight a transaction makes at most. A read counts
+//!   again as it begins.
+//! - A month's table has 13 indexes, which make its 14, and 16 with its TOAST
+//!   table and that one's index; `lake_row` and a range's table have none.
+//!   Those two are in no count, 2 a range. Nor is what making a month takes
+//!   past its 16: the eight a write may make are counted at 128 locks, and
+//!   were 145 with what they share (161 rows of `pg_locks`). The 64 each
+//!   connection is left beside the budget hold both for a few ranges.
 //!
 //! | Statement of `lake_row` (`postgres.rs`) | Statements | Class | Locks |
 //! |---|---|---|---|
@@ -45,17 +77,17 @@
 //! | the latest read (`LATEST`, `LATEST_BY_PUBLISHED`, `LATEST_NOW`) | 7 | KNOWN GAP, range | a row naming the subject after its first is found in the rows alone: `lake_latest` keeps no later subject |
 //! | a series listing (`LISTING`) | 2 | KNOWN GAP, range | |
 //! | whether a counted row is superseded, before `lake_latest` holds every key (`SUPERSEDED`) | 1 | KNOWN GAP, lake | within the counts below |
-//! | rows after a watermark (`read_each`, `When::After`) | 3 | KNOWN GAP, lake | its ranges are named by a join; it cuts at a sequence |
-//! | rows at their places (`rows_at`) | 1 | KNOWN GAP, lake | names no range |
+//! | rows after a watermark (`read_each`, `When::After`) | 3 | KNOWN GAP, range | it cuts at a sequence |
+//! | rows at their places (`rows_at`, in `postgres/places.rs`) | 1 | KNOWN GAP, range | |
 //! | `counts` | 2 | KNOWN GAP, lake | no timer reads it now |
 //! | `unconverted_counts`, `closed_day_counts` | 4 | KNOWN GAP, lake | the datasets' listing; the catalogue keeps no such figure |
 //! | `quality_counts` | 3 | KNOWN GAP, lake | 5,986 over 424 months; `lake_latest` keeps each key's quality in force, and would serve it by an index it lacks |
 //! | `lowest_kept`, `dated_range`, `dated_on`, `row_version` | 5 | KNOWN GAP, range | |
 //! | a dataset read whole (`read_dataset`, `read_dataset_each`, `read_dataset_versions`) | 4 | KNOWN GAP, range | |
 //! | the change log's page (`read_changes`) | 1 | KNOWN GAP, range | one range; it cuts at a sequence |
-//! | retention (`remove_before`) | 5 | KNOWN GAP, range | by recorded time, not valid time |
+//! | retention (`remove_past`) | 5 | KNOWN GAP, range | 16 a month written, of its dataset's ranges: by recorded time, not valid time. Lake, while the release before's table is converted or where the table of one of its ranges has no row of `lake_partition` |
 //! | the backfills at every start (`backfill_latest_keys`, `backfill_listing`, `backfill_published`) | 6 | KNOWN GAP, lake | |
-//! | the scrub (`scrub_rows`) | 4 | KNOWN GAP, lake | |
+//! | the scrub (`scrub_rows`) | 4 | KNOWN GAP, lake | 16 a month for the digests it fills in, 14 for each read; each statement its own transaction and turn, within the budget or its run ends there, the digests filled in kept |
 //!
 //! | Statement of `lake_row` (`postgres/moves.rs`) | Statements | Class | Locks |
 //! |---|---|---|---|
@@ -112,6 +144,19 @@ impl Month {
         let days = (i128::from(valid_from_ns)).div_euclid(NS_PER_DAY) as i64;
         let (year, month, _) = civil_from_days(days);
         Month { year, month }
+    }
+
+    /// How many months hold a valid time from `from_ns` up to `until_ns`, not
+    /// in it: the tables of each range a read by that window locks.
+    pub(crate) fn in_window(from_ns: i64, until_ns: i64) -> u64 {
+        let nth = |ns: i64| {
+            let Month { year, month } = Month::of(ns);
+            year * 12 + i64::from(month)
+        };
+        if until_ns <= from_ns {
+            return 0;
+        }
+        (nth(until_ns - 1) - nth(from_ns) + 1) as u64
     }
 
     #[cfg(test)]
@@ -380,6 +425,22 @@ pub fn analyse_month(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_is_of_the_months_it_touches() {
+        let at = |year, month, day| days_from_civil(year, month, day) * NS_PER_DAY as i64;
+        let of = Month::in_window;
+        assert_eq!(of(at(2026, 11, 13), at(2026, 11, 14)), 1);
+        assert_eq!(of(at(2026, 11, 1), at(2026, 12, 1)), 1, "not the next");
+        assert_eq!(of(at(2026, 11, 1), at(2026, 12, 1) + 1), 2);
+        assert_eq!(of(at(2026, 11, 30), at(2027, 1, 2)), 3);
+        // 366 days: thirteen months, wherever they begin.
+        assert_eq!(of(at(2026, 1, 31), at(2027, 2, 1)), 13);
+        assert_eq!(of(at(2026, 1, 1), at(2027, 1, 2)), 13);
+        assert_eq!(of(-1, 1), 2, "either side of 1970");
+        assert_eq!((of(5, 5), of(5, 4)), (0, 0));
+        assert_eq!(of(i64::MIN, i64::MAX), 584 * 12 + 8);
+    }
 
     #[test]
     fn a_month_holds_its_valid_times_and_its_bounds_meet_the_next() {

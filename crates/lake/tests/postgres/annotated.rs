@@ -192,10 +192,28 @@ fn a_split_datasets_annotations_go_where_the_record_names_its_ranges() {
     split_in(&urls[1], &record, &dataset);
     let zero = zero_of(&urls, opener(&record));
     let silent = silenced(&urls[2]);
-    zero.assess(&[assessed(&dataset, 7)]).expect("kept");
-    assert_eq!(kept(&urls[1], &dataset), [7]);
+    let heard = Heard::default();
+    tracing::subscriber::with_default(heard.clone(), || {
+        zero.assess(&[assessed(&dataset, 7)]).expect("kept")
+    });
+    // An assessment is answered once database 0 keeps it. Its copy beside
+    // the rows is tried once, each step within its own time, and one not
+    // made is only logged: the next reconcile makes it. So a copy a busy
+    // server kept back is asked for again, a set number of times and never
+    // for longer, and one routed anywhere else is not there after any.
+    let mut reconciled = Vec::new();
+    while kept(&urls[1], &dataset) != [7] && reconciled.len() < 3 {
+        reconciled.push(format!("{:?}", zero.reconcile()));
+    }
+    let said = heard.0.lock().unwrap().clone();
+    assert_eq!(
+        kept(&urls[1], &dataset),
+        [7],
+        "said as it was assessed: {said:?}; reconciled since: {reconciled:?}"
+    );
     assert_eq!(zero.lowest_kept(&dataset).expect("read there"), Some(1));
     drop(silent);
+    assert_eq!(kept(&urls[2], &dataset), Vec::<i64>::new());
 }
 
 /// The database that holds the dataset silent, or the record: what is kept

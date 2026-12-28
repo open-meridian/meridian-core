@@ -394,14 +394,17 @@ const _: () = assert!(
 /// lock: what is left of the bound (review c5s, L3).
 ///
 /// And, on the database the chart brings, the server this release starts:
-/// one allowing the connections the release gives it ([`BROUGHT_DATABASE`]).
+/// one allowing the connections the release gives it ([`BROUGHT_DATABASE`]),
+/// at the `max_locks_per_transaction` it gives it: the backfills lock every
+/// month of the lake at once, and on the server before a raise of that alone
+/// they were refused for want of room, which nothing here tries again.
 /// An upgrade that moves that database between profiles replaces its
 /// primary after it has let its standbys go, and a migration that reached
 /// the one being replaced was cut there: on the move from ha back to
 /// tolerant, its grant waited on a synchronous standby that had gone and
 /// ended with the primary (step 3b part 6). The server that replaces it
 /// starts on the count its data was last run with, and restarts once on
-/// the lower one (files/database.sh): the count is what tells them apart.
+/// the lower one (files/database.sh): the two settings tell them apart.
 pub fn migrate_once_it_answers<S>(
     what: &str,
     url: &str,
@@ -427,11 +430,37 @@ pub fn migrate_once_it_answers<S>(
 /// name, `=`, the count (`<release>-meridian-runtime-database=82`).
 pub const BROUGHT_DATABASE: &str = "MERIDIAN_BROUGHT_DATABASE";
 
-/// [`BROUGHT_DATABASE`], read: the Service's name and the count.
-pub fn brought_database() -> Option<(String, u32)> {
-    let said = std::env::var(BROUGHT_DATABASE).ok()?;
-    let (name, count) = said.trim().split_once('=')?;
-    Some((name.to_string(), count.parse().ok()?)).filter(|(name, _)| !name.is_empty())
+/// The `max_locks_per_transaction` this release gives it, set beside
+/// [`BROUGHT_DATABASE`].
+pub const BROUGHT_DATABASE_MAX_LOCKS: &str = "MERIDIAN_BROUGHT_DATABASE_MAX_LOCKS";
+
+/// The database the chart brings, as this release runs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Brought {
+    /// Its Service's name.
+    name: String,
+    connections: u32,
+    /// Its `max_locks_per_transaction`: none where the chart said none.
+    max_locks: Option<u32>,
+}
+
+impl Brought {
+    /// What the two variables say, `None` where they name no database.
+    fn said(database: &str, max_locks: Option<&str>) -> Option<Self> {
+        let (name, connections) = database.trim().split_once('=')?;
+        Some(Self {
+            name: name.to_string(),
+            connections: connections.parse().ok()?,
+            max_locks: max_locks.and_then(|said| said.trim().parse().ok()),
+        })
+        .filter(|brought| !brought.name.is_empty())
+    }
+}
+
+/// [`BROUGHT_DATABASE`] and [`BROUGHT_DATABASE_MAX_LOCKS`], read.
+pub fn brought_database() -> Option<Brought> {
+    let max_locks = std::env::var(BROUGHT_DATABASE_MAX_LOCKS).ok();
+    Brought::said(&std::env::var(BROUGHT_DATABASE).ok()?, max_locks.as_deref())
 }
 
 /// Whether `host` is the brought database's Service, `name`, by any of the
@@ -444,25 +473,41 @@ fn is_brought(host: &str, name: &str) -> bool {
 }
 
 /// Whether the server reached allows what this release gives it: `Ok` where
-/// the URL is not the brought database's or the counts agree, and why it is
-/// waited for where they do not.
+/// the URL is not the brought database's or its settings are this release's
+/// (`allows`: its `max_connections` and its `max_locks_per_transaction`),
+/// and why it is waited for where they are not. A lock setting past this
+/// release's is enough: a larger table holds all a migration locks, and a
+/// primary keeps it while a standby is still to restart on the lower one.
 fn as_released(
     hosts: &[String],
-    brought: Option<&(String, u32)>,
-    allows: Option<&str>,
+    brought: Option<&Brought>,
+    allows: Option<(i64, i64)>,
 ) -> Result<(), String> {
-    let Some((name, given)) = brought else {
+    let Some(brought) = brought else {
         return Ok(());
     };
-    if !hosts.iter().any(|host| is_brought(host, name)) {
+    if !hosts.iter().any(|host| is_brought(host, &brought.name)) {
         return Ok(());
     }
+    let given = (
+        i64::from(brought.connections),
+        brought.max_locks.map(i64::from),
+    );
+    let says = |(connections, max_locks): (i64, i64)| match given.1 {
+        Some(_) => format!("{connections} connections at max_locks_per_transaction {max_locks}"),
+        None => format!("{connections} connections"),
+    };
     match allows {
-        Some(allowed) if allowed.trim() == given.to_string() => Ok(()),
+        Some((connections, max_locks))
+            if connections == given.0 && given.1.is_none_or(|given| max_locks >= given) =>
+        {
+            Ok(())
+        }
         allowed => Err(format!(
-            "the database allows {} connections and this release gives it {given}: the server \
-             this release starts has not taken over yet",
-            allowed.unwrap_or("an unknown number of")
+            "the database allows {} and this release gives it {}: the server this release \
+             starts has not taken over yet",
+            allowed.map_or("an unknown number of connections".into(), says),
+            says((given.0, given.1.unwrap_or_default())),
         )),
     }
 }
@@ -492,7 +537,7 @@ fn a_primary(in_recovery: bool) -> Result<(), Wait> {
 
 /// [`database_answers`], and on the database the chart brings, the server
 /// this release starts ([`as_released`]): one connection, made and closed.
-fn database_as_released(url: &str, brought: Option<&(String, u32)>) -> Result<(), Wait> {
+fn database_as_released(url: &str, brought: Option<&Brought>) -> Result<(), Wait> {
     as_released_or(url, brought, Wait::NotYet)
 }
 
@@ -506,7 +551,7 @@ fn database_as_released(url: &str, brought: Option<&(String, u32)>) -> Result<()
 fn seeds_database_as_released(
     named: &str,
     url: &str,
-    brought: Option<&(String, u32)>,
+    brought: Option<&Brought>,
 ) -> Result<(), Wait> {
     as_released_or(url, brought, |refused| {
         Wait::Refused(format!("{named} refused the login: {refused}"))
@@ -517,7 +562,7 @@ fn seeds_database_as_released(
 /// `login_refused` says.
 fn as_released_or(
     url: &str,
-    brought: Option<&(String, u32)>,
+    brought: Option<&Brought>,
     login_refused: impl FnOnce(String) -> Wait,
 ) -> Result<(), Wait> {
     let attempt = attempt_at(url)?;
@@ -535,12 +580,15 @@ fn as_released_or(
             if in_recovery || as_released(&hosts, brought, None).is_ok() {
                 return Ok((in_recovery, None));
             }
-            let allows: String = client
-                .query_one("show max_connections", &[])
+            let allows = client
+                .query_one(
+                    "select current_setting('max_connections')::bigint,
+                            current_setting('max_locks_per_transaction')::bigint",
+                    &[],
+                )
                 .await
-                .map_err(|failed| reach::with_causes(&failed))?
-                .get(0);
-            Ok((in_recovery, Some(allows)))
+                .map_err(|failed| reach::with_causes(&failed))?;
+            Ok((in_recovery, Some((allows.get(0), allows.get(1)))))
         })
         .map_err(|failed| match failed.login_refused {
             Some(code) => login_refused(format!("{} [sqlstate {code}]", failed.said)),
@@ -549,7 +597,7 @@ fn as_released_or(
     a_primary(in_recovery)?;
     match allows {
         None => Ok(()),
-        allows => as_released(&hosts, brought, allows.as_deref()).map_err(Wait::NotYet),
+        allows => as_released(&hosts, brought, allows).map_err(Wait::NotYet),
     }
 }
 
@@ -765,7 +813,7 @@ pub fn seed_once_it_answers<T>(
 fn seed_once_connected<T>(
     what: &str,
     urls: &[(&str, &str)],
-    brought: Option<&(String, u32)>,
+    brought: Option<&Brought>,
     since: std::time::Instant,
     at_most: Duration,
     every: Duration,
@@ -2263,42 +2311,63 @@ mod tests {
     /// waited past; any other database is the administrator's own.
     #[test]
     fn a_migration_waits_for_the_brought_database_this_release_starts() {
-        let brought = ("fo-meridian-runtime-database".to_string(), 82);
-        let at = |host: &str| vec![host.to_string()];
-        let full = at("fo-meridian-runtime-database.ns.svc.cluster.local");
-        assert_eq!(
-            super::as_released(&full, Some(&brought), Some("82")),
-            Ok(())
-        );
-        assert_eq!(
-            super::as_released(
-                &at("fo-meridian-runtime-database"),
-                Some(&brought),
-                Some("82")
-            ),
-            Ok(())
-        );
-        let older = super::as_released(&full, Some(&brought), Some("213")).unwrap_err();
+        let name = "fo-meridian-runtime-database";
+        let brought = super::Brought::said(&format!("{name}=82"), None).unwrap();
+        let full = format!("{name}.ns.svc.cluster.local");
+        let at = |host: &str, brought: Option<&super::Brought>, allows| {
+            super::as_released(&[host.to_string()], brought, allows)
+        };
+        assert_eq!(at(&full, Some(&brought), Some((82, 64))), Ok(()));
+        assert_eq!(at(name, Some(&brought), Some((82, 64))), Ok(()));
+        let older = at(&full, Some(&brought), Some((213, 64))).unwrap_err();
         assert!(
             older.contains("allows 213 connections") && older.contains("gives it 82"),
             "{older}"
         );
-        assert!(super::as_released(&full, Some(&brought), None).is_err());
+        assert!(at(&full, Some(&brought), None).is_err());
         // Not the brought database: another's, or one named like it.
+        let replica = format!("{name}-replica");
         assert_eq!(
-            super::as_released(&at("db.example.com"), Some(&brought), Some("500")),
+            at("db.example.com", Some(&brought), Some((500, 64))),
             Ok(())
         );
-        assert_eq!(
-            super::as_released(
-                &at("fo-meridian-runtime-database-replica"),
-                Some(&brought),
-                Some("500")
-            ),
-            Ok(())
-        );
+        assert_eq!(at(&replica, Some(&brought), Some((500, 64))), Ok(()));
         // Nothing said: no brought database running.
-        assert_eq!(super::as_released(&full, None, Some("500")), Ok(()));
+        assert_eq!(at(&full, None, Some((500, 64))), Ok(()));
+    }
+
+    /// An upgrade that raises only the brought database's lock setting
+    /// restarts it too: a migration on the server it replaces was refused
+    /// for want of room in its lock table, and the upgrade failed for good.
+    /// One that lowers it is not waited for: a larger table has the room, and
+    /// under ha the primary keeps it while a standby is still to restart.
+    #[test]
+    fn a_migration_waits_for_the_brought_databases_lock_setting_too() {
+        let name = "fo-meridian-runtime-database";
+        let brought = super::Brought::said(&format!("{name}=82"), Some("1024")).unwrap();
+        let at = |host: &str, allows| super::as_released(&[host.into()], Some(&brought), allows);
+        assert_eq!(at(name, Some((82, 1024))), Ok(()));
+        assert_eq!(at(name, Some((82, 2048))), Ok(()));
+        for (allows, said) in [
+            ((82, 512), "82 connections at max_locks_per_transaction 512"),
+            (
+                (213, 1024),
+                "213 connections at max_locks_per_transaction 1024",
+            ),
+            (
+                (213, 2048),
+                "213 connections at max_locks_per_transaction 2048",
+            ),
+        ] {
+            let waits = at(name, Some(allows)).unwrap_err();
+            assert!(waits.contains(said), "{waits}");
+            assert!(
+                waits.contains("gives it 82 connections at max_locks_per_transaction 1024"),
+                "{waits}"
+            );
+        }
+        // Any other database is at its owner's setting.
+        assert_eq!(at("db.example.com", Some((82, 64))), Ok(()));
     }
 
     #[test]
