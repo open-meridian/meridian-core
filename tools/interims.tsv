@@ -63,7 +63,6 @@ v32	crates/dashboard-admin/src/component_health.rs	both notices go when v32 take
 v32	crates/dashboard-admin/src/tools.rs	row 1's widget catalogue, held until L2's core build serves it
 v32	crates/dashboard-admin/src/tools.rs	row 16's read, held until its build after the lake lane (A4) serves it
 v32	crates/domain/src/declaration.rs	an upload's egress_hosts are not read, so its version
-v32	crates/instrument/src/hot.rs	after a failover of the database that loses its last commits, a held record can be a version the store no longer has, until the instrument is written again or the store restarts; mended before the release: this layer follows the database's timeline as the lake's does
 v32	crates/lake-bin/src/main.rs	the lake's hand-on of a write of rows, and the pre-route before it, are set up here, until A2 (v32.2) has each write's asker address its owners.
 v32	crates/lake/src/hot.rs	a member cut off from the ownership record goes on answering a moved range from memory; mended before the release: its range's head confirmed within one lease duration
 v32	crates/lake/src/hot/counts.rs	the read off the asker's path, with [`Count`] and [`Turn`], is deleted by M4 stage 2, whose catalogue keeps the counts bounded by keys and answers them.

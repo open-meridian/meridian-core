@@ -15,6 +15,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+use meridian_changes::timeline::raised;
 use prost::Message;
 
 use crate::store::*;
@@ -37,7 +38,6 @@ pub fn bytes_from_mib(said: Option<&str>) -> std::result::Result<usize, String> 
     }
 }
 
-// INTERIM(v32): after a failover of the database that loses its last commits, a held record can be a version the store no longer has, until the instrument is written again or the store restarts; mended before the release: this layer follows the database's timeline as the lake's does
 #[derive(Default)]
 struct Layer {
     records: BTreeMap<String, (Option<Instrument>, usize, u64)>,
@@ -49,9 +49,33 @@ struct Layer {
     /// evicted is answered and not held, as it may be older than the write
     /// that evicted it.
     evicted: u64,
+    /// The raises on a new database timeline this layer has followed
+    /// ([`Layer::follow_timelines`]).
+    timelines: u64,
 }
 
 impl Layer {
+    fn clear(&mut self) {
+        *self = Layer {
+            evicted: self.evicted + 1,
+            timelines: self.timelines,
+            ..Layer::default()
+        };
+    }
+
+    /// Drops everything where a store here raised its epoch on a new
+    /// database timeline since, whichever call met it (contract v30, stage
+    /// C): the record lost what is held here may hold. The raise is counted
+    /// before the look that made it settles, and every connection taken on
+    /// the new timeline waits for that: no read there comes before the count.
+    fn follow_timelines(&mut self) {
+        let raised = raised();
+        if self.timelines != raised {
+            self.timelines = raised;
+            self.clear();
+        }
+    }
+
     fn touch(&mut self, record: bool, id: &str) -> u64 {
         self.tick += 1;
         self.by_use.insert(self.tick, (record, id.to_string()));
@@ -101,7 +125,9 @@ impl HotStore {
     }
 
     fn layer(&self) -> std::sync::MutexGuard<'_, Layer> {
-        self.layer.lock().expect("the hot layer is poisoned")
+        let mut layer = self.layer.lock().expect("the hot layer is poisoned");
+        layer.follow_timelines();
+        layer
     }
 
     /// Hold a writer's records to M2 section 5 rule 5's bound, its seat's
@@ -132,16 +158,19 @@ impl HotStore {
         }
     }
 
-    /// The last check before an answer from memory. A head showing a
-    /// higher token drops everything held first (review-b2-part1 F3).
-    fn answers_from_memory(&self) -> bool {
+    /// The last check before an answer from memory of what was taken there
+    /// once the layer had followed `timelines` raises. A head showing a
+    /// higher token drops everything held first (review-b2-part1 F3). The
+    /// bound's own read of the head can meet a new database timeline:
+    /// nothing taken before it is answered.
+    fn answers_from_memory(&self, timelines: u64) -> bool {
         use meridian_changes::held::Answer;
         match self
             .held_bound
             .get()
             .map(meridian_changes::held::Bound::answers)
         {
-            None | Some(Answer::Memory) => true,
+            None | Some(Answer::Memory) => timelines == raised(),
             Some(Answer::Record) => false,
             Some(Answer::Dropped) => {
                 self.clear();
@@ -157,12 +186,7 @@ impl HotStore {
     }
 
     fn clear(&self) {
-        let mut layer = self.layer();
-        let evicted = layer.evicted + 1;
-        *layer = Layer {
-            evicted,
-            ..Layer::default()
-        };
+        self.layer().clear();
     }
 
     fn evict(&self, id: &str) {
@@ -191,13 +215,13 @@ impl Store for HotStore {
                 if let Some(entry) = layer.records.get_mut(instrument_id) {
                     entry.2 = tick;
                 }
-                Some(held)
+                Some((held, layer.timelines))
             } else {
                 None
             }
         };
-        if let Some(held) = held {
-            if self.answers_from_memory() {
+        if let Some((held, timelines)) = held {
+            if self.answers_from_memory(timelines) {
                 return Ok(held);
             }
         }
@@ -232,13 +256,13 @@ impl Store for HotStore {
                 if let Some(entry) = layer.became.get_mut(instrument_id) {
                     entry.1 = tick;
                 }
-                Some(held)
+                Some((held, layer.timelines))
             } else {
                 None
             }
         };
-        if let Some(held) = held {
-            if self.answers_from_memory() {
+        if let Some((held, timelines)) = held {
+            if self.answers_from_memory(timelines) {
                 return Ok(held);
             }
         }
