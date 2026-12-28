@@ -78,8 +78,9 @@ trap 'kill -TERM "$pid" 2>/dev/null; wait "$pid"; exit $?' TERM INT
         # pending). So the cluster applies it, as an upgrade's own work,
         # for as long as this member runs: a standby restarts, one at a
         # time -- every other member running, the lowest name first -- and
-        # the leader last, by a switchover to a standby already restarted,
-        # then restarts as a standby itself; a leader with no standby to
+        # the leader last, by a switchover to a standby already restarted
+        # -- only while every other member runs -- then restarts as a
+        # standby itself; a leader with no standby to
         # hand over to restarts in place. Each member decides for itself
         # from the cluster's own view (`decide`), so no two act at once.
         #
@@ -148,12 +149,15 @@ if mine.get("role") in ("leader", "standby_leader"):
     pending = [m for m in standbys if m.get("pending_restart")]
     if pending:
         print("wait: the leader, after each standby still pending its own: " + named(pending))
-    elif any(healthy(m) and not (m.get("tags") or {}).get("nofailover") for m in standbys):
-        print(switchover)
     elif not any(not (m.get("tags") or {}).get("nofailover") for m in standbys):
         print(restart)
+    elif all(healthy(m) for m in others):
+        print(switchover)
     else:
-        print("wait: the leader, with no standby running to hand over to: " + named(standbys))
+        # Every other member, not one of them: the leader stepping down
+        # beside a member already down would be the second.
+        print("wait: the leader, to hand over once every other member runs: "
+              + named([m for m in others if not healthy(m)]))
 elif not all(healthy(m) for m in others):
     print("wait: a standby, until every other member runs: "
           + named([m for m in others if not healthy(m)]))

@@ -380,6 +380,23 @@ def self_test() -> int:
            and decided(pending, "0", old) == decided(pending, "0", low))
     expect("and hands over as Patroni's own pending, never whatever",
            decided([dict(leader, pending_restart=True), standby], "0", old) == "switchover")
+    # A handover goes only where every other member runs, not where one
+    # does: with a member down, the leader stepping down for its restart
+    # would be the second (the review of PR 274, F1).
+    third = {"name": "d-2", "role": "quorum_standby", "state": "streaming"}
+    expect("a leader hands over only where every other member runs, not where one of them does",
+           decided([dict(leader, pending_restart=True), standby, dict(third, state="")], "0", old)
+           == "wait: the leader, to hand over once every other member runs: d-2 ()"
+           and decided([dict(leader, pending_restart=True), standby, dict(third, state="starting")], "2", old)
+           .startswith("wait: the leader, to hand over once every other member runs")
+           and decided([dict(leader), standby, dict(third, state="stopped")], "2", old)
+           .startswith("wait: the leader, to hand over once every other member runs"))
+    expect("and hands over where they all do", decided([dict(leader, pending_restart=True), standby, third], "0", old)
+           == "switchover")
+    replica = {"name": "d-1", "role": "replica", "state": "streaming", "tags": {"nofailover": True, "nosync": True}}
+    expect("a leader beside a read replica alone still restarts in place, the replica running or not",
+           [decided([dict(leader, pending_restart=True), dict(replica, state=state)], "0", old)
+            for state in ("streaming", "")] == ["restart"] * 2)
     # Patroni's settings not answered, or holding no parameters: nothing is
     # compared and the member still decides.
     for held in ("", "{}", '{"postgresql": null}', '{"postgresql": {"parameters": null}}', "[]"):
