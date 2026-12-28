@@ -291,3 +291,35 @@ async fn a_want_whose_own_dataset_a_write_left_stays_open() {
     let kinds = want_after_a_write_of("coinbase-1:close", DAILY).await;
     assert!(matches!(kinds[..], [WantChangeKind::Asked]), "{kinds:?}");
 }
+
+/// A routed write whose first try's outcome is not known, refused after it in
+/// words of its own: by its range's look, and by a try that is refused for
+/// load. Never by a retry-after, which says that nothing was recorded.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_routed_write_of_unknown_outcome_is_said_so_whatever_refuses_it_after() {
+    let load = || StoreError::Overloaded("overloaded: its sessions".into());
+    let unread = || StoreError::RecordUnread("its owner".into());
+    for by_its_look in [true, false] {
+        let g = two_groups();
+        let looks = AtomicUsize::new(0);
+        g.store.answer_as_routed(move |_, _| {
+            match by_its_look && looks.fetch_add(1, Ordering::SeqCst) > 0 {
+                true => Err(unread()),
+                false => Ok(()),
+            }
+        });
+        let writes = AtomicUsize::new(0);
+        g.store
+            .on_write(move |_| match writes.fetch_add(1, Ordering::SeqCst) {
+                0 => Ok(()),
+                _ => Err(load()),
+            });
+        g.store.lose_answer_then_hold(DAILY, Duration::ZERO);
+        let until = Some(Instant::now() + Duration::from_millis(1_500));
+        let rows = vec![price(DAILY, "k", "7")];
+        let refused = addressed_until(&g, 0, rows, "", until).await.unwrap_err();
+        assert!(refused.contains("the write may be recorded"), "{refused}");
+        assert_eq!(meridian_bus::refusal_retry_after(&refused), None);
+        assert!(recorded(&g, DAILY));
+    }
+}

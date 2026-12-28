@@ -2366,7 +2366,9 @@ impl Lake {
                 BTreeMap::new()
             } else if self.groups.several() {
                 let routed = self.routed(pending, want_id, envelope, &mut said, again);
-                match routed.map_err(|refused| as_routed::in_part(refused, &said))? {
+                match routed
+                    .map_err(|refused| as_routed::in_part(refused, &said, !unknown.is_empty()))?
+                {
                     Some(mine) => mine,
                     None => return Err("handed to the lake's writer group 0".into()),
                 }
@@ -2420,7 +2422,8 @@ impl Lake {
                         ));
                     }
                     Err(failed) => {
-                        return Err(as_routed::in_part(refusal_of(failed, field, &keys), &said))
+                        let refused = refusal_of(failed, field, &keys);
+                        return Err(as_routed::in_part(refused, &said, !unknown.is_empty()));
                     }
                 }
             }

@@ -76,14 +76,18 @@ fn left_to_ask(left: &[(String, StoreError)], said: &Said, sent: &AsSent) -> Str
 /// as it is said once some of its rows are recorded, here or by the group
 /// they were handed to: a retry-after with no reason says that nothing was,
 /// so it is left out, and the words say that some are. A reason's own figure
-/// stays: OVERLOADED is sent again whole (ruled 2026-11-15).
-pub(super) fn in_part(refused: String, said: &Said) -> String {
-    if said.datasets.is_empty() && !said.taken_short {
-        return refused;
-    }
+/// stays: OVERLOADED is sent again whole (ruled 2026-11-15). `unknown`:
+/// whether a transaction of some of them ended with no answer.
+pub(super) fn in_part(refused: String, said: &Said, unknown: bool) -> String {
+    let recorded = !said.datasets.is_empty() || said.taken_short;
+    let some = match (recorded, unknown) {
+        (true, _) => "are recorded, and others not",
+        (false, true) => "may be recorded",
+        (false, false) => return refused,
+    };
     match meridian_bus::read_refusal_status(&refused) {
         Some((status, fields, why)) if meridian_bus::refusal_retry_after(&refused).is_some() => {
-            let words = format!("some of this write's rows are recorded, and others not: {why}");
+            let words = format!("some of this write's rows {some}: {why}");
             meridian_bus::refusal_with_status(status, &fields, words)
         }
         _ => refused,
@@ -252,8 +256,29 @@ impl Lake {
     /// over: where a range is held, or the store's row of it says
     /// another group's, the store says whose it is by now -- the record's
     /// word, so a range its row has not caught up with is held until its
-    /// head opens.
+    /// head opens. A try whose outcome is not known is said in what refuses
+    /// it after ([`StoreError::after_unknown`]).
     fn held_as_routed<T>(
+        &self,
+        hold: &Hold,
+        ranges: impl Fn() -> StoreResult<Vec<String>>,
+        mut act: impl FnMut() -> StoreResult<T>,
+    ) -> StoreResult<T> {
+        let mut unknown = None;
+        self.tried_as_routed(hold, ranges, || {
+            let tried = act();
+            if let Err(StoreError::MayBeRecorded { failed, .. }) = &tried {
+                unknown = Some(failed.clone());
+            }
+            tried
+        })
+        .map_err(|refused| match &unknown {
+            Some(failed) => refused.after_unknown(failed),
+            None => refused,
+        })
+    }
+
+    fn tried_as_routed<T>(
         &self,
         hold: &Hold,
         ranges: impl Fn() -> StoreResult<Vec<String>>,
@@ -321,5 +346,23 @@ impl Lake {
             self.store.answers_as_routed(range, tried)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A write of several datasets, one of which may be recorded, refused
+    /// for another: no retry-after, which says that nothing was recorded.
+    #[test]
+    fn a_write_some_of_whose_rows_may_be_recorded_is_not_said_recorded_nowhere() {
+        let status = meridian_bus::RefusalStatus::Unavailable;
+        let refused = || meridian_bus::refusal_status_retrying(status, 1, "its owner is not read");
+        let nothing = Said::default();
+        assert_eq!(in_part(refused(), &nothing, false), refused());
+        let said = in_part(refused(), &nothing, true);
+        assert!(said.contains("rows may be recorded"), "{said}");
+        assert_eq!(meridian_bus::refusal_retry_after(&said), None, "{said}");
     }
 }

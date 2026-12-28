@@ -112,12 +112,10 @@ const ROUTED_AGAIN: usize = 3;
 /// first.
 fn refused(answer: &mut Option<Result<Recorded>>, failed: StoreError) {
     let holds = |failed: &StoreError| crate::postgres::write_ahead_refusal([failed]).is_some();
-    let for_now =
-        |of: &StoreError| matches!(of, StoreError::Held(_) | StoreError::PastLockBudget(_));
     let kept = match answer.take() {
         Some(Err(held)) => match (held.unknown(), failed.unknown()) {
-            (Some(lost), _) if for_now(&failed) => failed.after_unknown(&lost),
-            (_, Some(lost)) if for_now(&held) => held.after_unknown(&lost),
+            (Some(lost), _) if failed.is_for_now() => failed.after_unknown(&lost),
+            (_, Some(lost)) if held.is_for_now() => held.after_unknown(&lost),
             _ if holds(&held) || !holds(&failed) => held,
             _ => failed,
         },
@@ -2101,6 +2099,8 @@ mod tests {
         let again = || StoreError::Held("held".into()).after_unknown("connection closed");
         let held = || StoreError::Held("a move's".into());
         let never = || StoreError::PastLockBudget("too many".into());
+        let unread = || StoreError::RecordUnread("its owner".into());
+        let load = || StoreError::Overloaded("its counts".into());
         for (first, then) in [
             (lost(), held()),
             (held(), lost()),
@@ -2108,6 +2108,10 @@ mod tests {
             (held(), again()),
             (lost(), never()),
             (never(), lost()),
+            (lost(), unread()),
+            (unread(), lost()),
+            (lost(), load()),
+            (load(), lost()),
         ] {
             let words = format!("{first:?}, {then:?}");
             let said = answered(first, then);

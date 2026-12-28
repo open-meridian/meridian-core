@@ -168,10 +168,19 @@ impl StoreError {
     /// This refusal of a part of a dataset's rows, another database having
     /// recorded the rest: one that would say nothing was recorded, by a
     /// retry-after with no reason, says that some are and carries none. One
-    /// held stays so, since it is tried again within the hold.
+    /// held, or refused for load, stays so, since it is tried again within
+    /// the hold.
     pub(crate) fn in_part(self) -> Self {
         match self {
             StoreError::Held(words) => StoreError::Held(format!("{IN_PART}: {words}")),
+            StoreError::Overloaded(words) => StoreError::Overloaded(format!("{IN_PART}: {words}")),
+            StoreError::PastLockBudget(words) => {
+                StoreError::Unavailable(format!("{IN_PART}: {words}"))
+            }
+            StoreError::MayBeRecorded { failed, refused } => StoreError::MayBeRecorded {
+                failed,
+                refused: Box::new(refused.in_part()),
+            },
             StoreError::Unavailable(words) if !words.contains(RANGE_UNREAD) => {
                 StoreError::Unavailable(words)
             }
@@ -181,15 +190,28 @@ impl StoreError {
             other => other,
         }
     }
+
+    /// Whether it refuses a write for now, before it is looked up, by a
+    /// retry-after that says nothing of it was recorded.
+    pub(crate) fn is_for_now(&self) -> bool {
+        matches!(
+            self,
+            StoreError::Held(_)
+                | StoreError::Overloaded(_)
+                | StoreError::RecordUnread(_)
+                | StoreError::PastLockBudget(_)
+        )
+    }
+
     /// What refuses a write whose earlier transaction `failed` with its
     /// outcome not known: one refused before it is looked up is not known to
     /// be nowhere. Any other refusal is what it is.
     // INTERIM(v33): A part of a write refused as another writer group's after a transaction of it whose outcome is not known is said plainly, not as one that may be recorded; sent again it is found unchanged. Ended when the unknown outcome is carried beside the refusal.
     pub(crate) fn after_unknown(self, failed: &str) -> StoreError {
         match self {
-            StoreError::Held(_) | StoreError::PastLockBudget(_) => StoreError::MayBeRecorded {
+            for_now if for_now.is_for_now() => StoreError::MayBeRecorded {
                 failed: failed.to_string(),
-                refused: Box::new(self),
+                refused: Box::new(for_now),
             },
             other => other,
         }
@@ -275,9 +297,14 @@ impl StoreError {
                     words,
                 )
             }
-            StoreError::Held(words) if asked && words.contains(IN_PART) => {
+            StoreError::Held(words) | StoreError::Overloaded(words)
+                if asked && words.contains(IN_PART) =>
+            {
                 StoreError::Unavailable(words).on_the_bus()
             }
+            // The bus reads a cancelled query's mark, or a full lock
+            // table's, as a write recorded nowhere, to be sent again.
+            StoreError::MayBeRecorded { .. } => self.to_string().replace("[sqlstate ", "["),
             // A request the broker delivered, its hold ended first (M5 5.5).
             StoreError::Held(words) if meridian_bus::routing::asked::delivered() => {
                 meridian_bus::refusal_status_retrying(

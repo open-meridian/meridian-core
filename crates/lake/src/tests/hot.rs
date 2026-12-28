@@ -9,6 +9,7 @@ use super::*;
 use crate::hot::{noted, Bounds, HotStore};
 
 mod counts;
+mod unanswered;
 
 const SUBJECTS: [&str; 3] = [BTC, USDC, AAPL];
 
