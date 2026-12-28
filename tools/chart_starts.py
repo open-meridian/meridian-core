@@ -406,6 +406,7 @@ def self_test() -> int:
                               input=json.dumps({"members": members}), capture_output=True).stdout.strip()
     old = "max_connections=303 max_locks_per_transaction=512 "
     low = "max_connections=107 max_locks_per_transaction=256 "
+    high = json.dumps({"postgresql": {"parameters": {"max_connections": 303, "max_locks_per_transaction": 512}}})
     # A difference Patroni and Postgres say nothing of is this member's own
     # knowledge: it restarts and hands over nothing, and asks Patroni to look
     # again (PR CI 52164723681).
@@ -427,7 +428,8 @@ def self_test() -> int:
     # What only Postgres says is pending, as before: asked whatever Patroni holds.
     expect("what only Postgres says is pending is restarted for whatever Patroni holds, differing or not",
            [decided([leader], "2", runs) for runs in (old, low, "")] == ["restart-whatever"] * 3
-           and decided([leader, standby], "2", old) == "switchover-whatever")
+           and [decided([leader, standby], "2", runs, held=held) for runs, held in ((low, chart), (low, high))]
+           == ["switchover-whatever"] * 2)
     # Unchanged by what the server runs on: a member Patroni says is pending
     # decides as it did, whichever way its server differs or not.
     pending = [dict(leader, pending_restart=True), dict(standby, pending_restart=True)]
@@ -443,14 +445,14 @@ def self_test() -> int:
     # would be the second (the review of PR 274, F1).
     third = {"name": "d-2", "role": "quorum_standby", "state": "streaming"}
     expect("a leader hands over only where every other member runs, not where one of them does",
-           decided([dict(leader, pending_restart=True), standby, dict(third, state="")], "0", old)
+           decided([dict(leader, pending_restart=True), standby, dict(third, state="")], "0", low, held=high)
            == "wait: the leader, to hand over once every other member runs: d-2 ()"
-           and decided([dict(leader, pending_restart=True), standby, dict(third, state="starting")], "2", old)
-           .startswith("wait: the leader, to hand over once every other member runs")
-           and decided([dict(leader), standby, dict(third, state="stopped")], "2", old)
+           and decided([dict(leader, pending_restart=True), standby, dict(third, state="starting")], "2", low,
+                       held=high).startswith("wait: the leader, to hand over once every other member runs")
+           and decided([dict(leader), standby, dict(third, state="stopped")], "2", low, held=high)
            .startswith("wait: the leader, to hand over once every other member runs"))
-    expect("and hands over where they all do", decided([dict(leader, pending_restart=True), standby, third], "0", old)
-           == "switchover")
+    expect("and hands over where they all do",
+           decided([dict(leader, pending_restart=True), standby, third], "0", low, held=high) == "switchover")
     replica = {"name": "d-1", "role": "replica", "state": "streaming", "tags": {"nofailover": True, "nosync": True}}
     expect("a leader beside a read replica alone still restarts in place, the replica running or not",
            [decided([dict(leader, pending_restart=True), dict(replica, state=state)], "0", old)
@@ -472,6 +474,123 @@ def self_test() -> int:
     expect("every call to Patroni's API and to the server is given a time limit: "
            + "; ".join(c for c in calls if not limited(c)), calls and all(limited(c) for c in calls))
 
+    # A lowered setting (consensus 1227v, point 2). A standby cannot run
+    # below its primary, so no handover applies a lowering: the leader
+    # restarts first, in place. What each member runs on, with whether its
+    # server receives from the leader, against the settings Patroni holds;
+    # and of the others, why Patroni says each is pending (GET /cluster
+    # gives the old and the new value of each setting, 4.0.6).
+    def why(**settings) -> dict:
+        return {"pending_restart": True, "pending_restart_reason": {
+            name: {"old_value": str(was), "new_value": str(now)} for name, (was, now) in settings.items()}}
+    down = why(max_connections=(303, 107), max_locks_per_transaction=(512, 256))
+    up = why(max_connections=(107, 303), max_locks_per_transaction=(256, 512))
+    receiving = "receiving=streaming "
+    d0, d1, d2 = leader, dict(third, name="d-1"), third
+    replica = dict(replica)
+
+    def each(members: list, runs: dict, held: str) -> list[str]:
+        return [decided(members, "0", runs[m["name"]], me=m["name"], held=held) for m in members]
+    waits_leader = "wait: a standby running above what the cluster holds, until the leader has restarted: d-0 (running)"
+    after_named = "wait: a standby, after the standbys named before it"
+    for shape, standbys in (("ha", [d1, d2]), ("tolerant with a read replica", [replica])):
+        last = standbys[-1]["name"]
+        # Rule 1, raised only: as before.
+        runs = dict.fromkeys(("d-0", "d-1", "d-2"), low + receiving)
+        said = each([dict(d0, **up)] + [dict(m, **up) for m in standbys], runs, high)
+        expect(f"{shape}, raised: the standbys first, the lowest name first, the leader after them: {said}",
+               said[1] == "restart" and said[0].startswith("wait: the leader, after each standby still pending")
+               and said[2:] == [after_named] * (len(standbys) - 1))
+        said = each([dict(d0, **up)] + standbys, dict(runs, **{m["name"]: old + receiving for m in standbys}), high)
+        expect(f"{shape}, raised: the leader last, by handover, or in place beside a read replica alone: {said}",
+               said == (["switchover"] if shape == "ha" else ["restart"]) + ["none"] * len(standbys))
+        # Rule 2, lowered only: the leader first, in place, its standbys pending or not.
+        runs = dict.fromkeys(("d-0", "d-1", "d-2"), old + receiving)
+        said = each([dict(d0, **down)] + [dict(m, **down) for m in standbys], runs, chart)
+        expect(f"{shape}, lowered: the leader restarts in place first and every standby waits for it: {said}",
+               said == ["restart"] + [waits_leader] * len(standbys))
+        expect(f"{shape}, lowered: where only Postgres says so the leader is still restarted in place, never handed "
+               "over", decided([d0] + [dict(m, **down) for m in standbys], "2", old, held=chart)
+               == "restart-whatever")
+        said = decided([dict(d0, **down)] + [dict(m, **down, state="") if m["name"] == last else dict(m, **down)
+                                             for m in standbys], "0", old, held=chart)
+        expect(f"{shape}, lowered: the leader restarts only while every other member runs: {said}",
+               said == f"wait: the leader, to restart in place for a lowered setting once every other member runs: "
+               f"{last} ()")
+        # Rule 3: then the standbys, by their order, each once its server receives from the leader again.
+        said = each([d0] + [dict(m, **down) for m in standbys], dict(runs, **{"d-0": low}), chart)
+        expect(f"{shape}, lowered: the leader restarted, the standbys restart by their order: {said}",
+               said == ["none", "restart-lowered"] + [after_named] * (len(standbys) - 1))
+        for silent in (old, old + "receiving=startup ", old + "receiving=waiting "):
+            said = decided([d0] + [dict(m, **down) for m in standbys], "0", silent, me="d-1", held=chart)
+            expect(f"{shape}, lowered: a standby whose server does not yet receive from the restarted leader "
+                   f"waits: {said}", said == "wait: a standby running above what the cluster holds, until its "
+                   "server receives from the leader that restarted")
+        said = decided([d0] + [dict(m, **down) for m in standbys], "0", "", me="d-1", held=chart)
+        expect(f"{shape}, lowered: a standby whose server does not answer is known by Patroni's reason and waits: "
+               f"{said}", said.startswith("wait: a standby running above what the cluster holds, until its server"))
+        said = decided([dict(m, **down) for m in standbys], "0", old + receiving, me="d-1", held=chart)
+        expect(f"{shape}, lowered: with no leader listed a standby restarts nothing: {said}",
+               said == "wait: a standby running above what the cluster holds, with no leader listed")
+        # Rule 4, one raised and one lowered: the raise first by rule 1.
+        mixed = json.dumps({"postgresql": {"parameters": {"max_connections": 400, "max_locks_per_transaction": 256}}})
+        both = why(max_connections=(303, 400), max_locks_per_transaction=(512, 256))
+        locks = why(max_locks_per_transaction=(512, 256))
+        raised = "max_connections=400 max_locks_per_transaction=512 " + receiving
+        said = each([dict(d0, **both)] + [dict(m, **both) for m in standbys], runs, mixed)
+        expect(f"{shape}, one raised and one lowered: the standbys first, never the leader: {said}",
+               said[1] == "restart" and said[0].startswith("wait: the leader, after each standby still pending")
+               and said[2:] == [after_named] * (len(standbys) - 1))
+        if shape == "ha":
+            said = each([dict(d0, **both), dict(d1, **locks), dict(d2, **both)], dict(runs, **{"d-1": raised}), mixed)
+            expect("ha, one raised and one lowered: a standby that took the raise and is pending for the lowering "
+                   f"alone holds up neither the next standby nor, later, the leader: {said}",
+                   said == ["wait: the leader, after each standby still pending its own: d-2 (streaming)",
+                            waits_leader, "restart"])
+        said = each([dict(d0, **both)] + [dict(m, **locks) for m in standbys],
+                    dict(runs, **{m["name"]: raised for m in standbys}), mixed)
+        expect(f"{shape}, one raised and one lowered: the leader then hands over for the raise, or restarts in "
+               f"place beside a read replica alone, the standbys waiting for the lowering: {said}",
+               said == (["switchover"] if shape == "ha" else ["restart"]) + [waits_leader] * len(standbys))
+        if shape == "ha":
+            # After the handover d-1 leads: everything raised, every member above on the locks.
+            led = [dict(d0, role="quorum_standby", state="streaming", **locks), dict(d1, role="leader",
+                                                                                     state="running", **locks),
+                   dict(d2, **locks)]
+            said = each(led, dict.fromkeys(("d-0", "d-1", "d-2"), raised), mixed)
+            expect(f"ha, one raised and one lowered: after the handover the lowering goes by rules 2 and 3: {said}",
+                   said == [waits_leader.replace("d-0", "d-1"), "restart", waits_leader.replace("d-0", "d-1")])
+            said = decided([dict(d0, role="quorum_standby", state="streaming", **both), dict(d1, role="leader",
+                           state="running", **locks), dict(d2, **locks)], "0", raised, me="d-1", held=mixed)
+            expect(f"never the leader first while anything is raised: a leader above only, beside a standby still "
+                   f"pending a raise, waits for it: {said}",
+                   said == "wait: the leader, after each standby still pending its own: d-0 (streaming)")
+        # Why a standby is pending not told (a Patroni that gives no reason): as before, the leader waits.
+        said = decided([dict(d0, **down)] + [dict(m, pending_restart=True) for m in standbys], "0", old, held=chart)
+        expect(f"{shape}: a leader waits for a standby whose reason it is not told: {said}",
+               said.startswith("wait: the leader, after each standby still pending its own"))
+    # Rule 3's last part, in the loop: a standby still above after its
+    # restart is not restarted again until it has seen the leader pending anew.
+    led = lambda leader_pending: {  # noqa: E731
+        "members": [dict(d0, **(down if leader_pending else {})), dict(d1, **down), d2], "runs": old + receiving,
+        "held": chart}
+    said = looped(text, "d-1", [led(True), led(False), led(False), led(False), led(True), led(False), led(False)])
+    expect(f"a standby still above after its restart for a lowered setting is restarted again only once it has "
+           f"seen the leader pending anew, and says so once: {said}",
+           [line for line in said if line.startswith("asked")] == ['asked restart {"restart_pending": true}'] * 2
+           and sum("still runs above what the cluster holds after its restart" in line for line in said) == 2
+           and sum(waits_leader in line for line in said) == 2)
+    gone = dict(led(False), members=[dict(d1, **down), d2])
+    said = looped(text, "d-1", [led(False), gone, led(False)])
+    expect(f"a pass with no leader listed is not the leader seen pending: {said}",
+           [line for line in said if line.startswith("asked")] == ['asked restart {"restart_pending": true}'])
+    runs_low = dict(led(False), members=[d0, d1, d2], runs=low + receiving)
+    said = looped(text, "d-1", [led(False), runs_low, led(False)])
+    expect(f"one that came back on what the cluster holds is restarted for the next lowering as for the first: "
+           f"{said}", [line for line in said if line.startswith("asked")]
+           == ['asked restart {"restart_pending": true}'] * 2)
+    expect("the loop asks the server whether it receives from the leader, with what it runs on",
+           "select 'receiving=' || status from pg_stat_wal_receiver" in text)
     # The loop itself, over what it is told at each pass.
     alone = {"members": [leader], "here": "2", "runs": low, "held": chart}
     said = looped(text, "d-0", [alone] * 4)
