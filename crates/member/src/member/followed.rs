@@ -212,17 +212,28 @@ impl Followed {
     /// token it was said to stand under. Its marks say that token no more
     /// once one is of another epoch than the row's, or is not known; nor once
     /// any was applied past a row let go, whose owner wrote none of them.
-    pub(super) fn set(&self, partition: &str, sequence: u64, epochs: &Epochs) {
+    /// Answers whether this struck a token a look may give back: not one that
+    /// stands at a row let go, which its next page has read.
+    pub(super) fn set(&self, partition: &str, sequence: u64, epochs: &Epochs) -> bool {
         let mut at = self.at.lock().expect("followed poisoned");
         let at = at
             .entry(partition.to_string())
             .or_insert_with(|| Head::default().into());
+        let said = at.marked && at.head.is_an_owners();
         at.marked &= match epochs {
             Some(none) if none.is_empty() => sequence == at.head.sequence,
             Some(epochs) => !at.head.let_go && epochs.iter().all(|epoch| *epoch == at.head.epoch),
             None => false,
         };
         at.head.sequence = sequence;
+        said && !at.marked
+    }
+
+    /// Whether the marks of `partition` do not say the token said of it.
+    pub(super) fn unmarked(&self, partition: &str) -> bool {
+        let at = self.at.lock().expect("followed poisoned");
+        at.get(partition)
+            .is_some_and(|at| !at.marked && at.head.epoch != 0)
     }
 
     /// `partition` begun or reset at `head`, its head as the store's row said
@@ -237,7 +248,7 @@ impl Followed {
                 let mut at = self.at_let_go.lock().expect("at let go poisoned");
                 at.insert(partition.to_string(), false);
             }
-            false => self.decided(partition, head.sequence),
+            false => self.decided(partition, Some(head.sequence)),
         }
         self.says_tokens
             .fetch_or(head.epoch != 0, Ordering::Relaxed);
@@ -264,15 +275,16 @@ impl Followed {
         at.values().any(|left| *left)
     }
 
-    /// The owner's row of `partition` was read at `row`, and it stands under
-    /// its token: its marks say it again, but past what the row reached.
-    pub(super) fn decided(&self, partition: &str, row: u64) {
+    /// The owner's row of `partition` was read, and it stands under its
+    /// token: its marks say it again up to `wrote`, none where that token did
+    /// not write what was last applied.
+    pub(super) fn decided(&self, partition: &str, wrote: Option<u64>) {
         let mut at = self.at_let_go.lock().expect("at let go poisoned");
         at.remove(partition);
         let mut at = self.at.lock().expect("followed poisoned");
         (at.entry(partition.to_string())).and_modify(|at| {
             at.head.let_go = false;
-            at.marked |= at.head.sequence <= row;
+            at.marked |= wrote.is_some_and(|row| at.head.sequence <= row);
         });
     }
 

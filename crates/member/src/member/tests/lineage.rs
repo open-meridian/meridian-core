@@ -29,6 +29,8 @@ struct Rows {
     closed: AtomicBool,
     asked: AtomicU64,
     refused: AtomicBool,
+    /// Whether a read of the rows named alone is refused.
+    named_refused: AtomicBool,
     /// Done once, as the rows are read and before the reader has them.
     then: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
@@ -42,7 +44,8 @@ impl Position for Rows {
     /// Those named, each of the database the record places it in alone, as
     /// the book reads them; with none named, every one over its databases.
     fn heads_under_tokens(&self, named: &[String]) -> Result<HashMap<String, Head>, String> {
-        if self.refused.load(Ordering::SeqCst) {
+        let alone = !named.is_empty() && self.named_refused.load(Ordering::SeqCst);
+        if alone || self.refused.load(Ordering::SeqCst) {
             return Err("the database does not answer".into());
         }
         let first = self.token.lock().unwrap().unwrap_or_default();
@@ -129,6 +132,7 @@ impl Reader {
             closed: AtomicBool::new(start.let_go && start.epoch != 0),
             asked: AtomicU64::new(0),
             refused: AtomicBool::new(false),
+            named_refused: AtomicBool::new(false),
             then: Mutex::new(Some(Box::new(move || then(&publishes)))),
         });
         let applied = Arc::new(Applied::default());

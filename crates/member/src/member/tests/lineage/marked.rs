@@ -125,3 +125,115 @@ async fn changes_of_the_rows_own_epoch_keep_its_token_marked() {
     tokio::time::sleep(Duration::from_millis(1_500)).await;
     assert_eq!((reader.mark(), reader.resets()), (at(1, 6, 95), 0));
 }
+
+/// The review of 9ef0b943, finding 1 (a): the row was let go as the new
+/// owner's pages were heard, and is open again under the token it had. No
+/// page rises above what was applied, and no read names the token.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_lost_beside_a_let_go_row_is_back_with_the_next_page() {
+    let (record, reader) = beside_a_let_go_row(true, true).await;
+    let page = |next| {
+        record.head("P0", next);
+        meridian_changes::publish(&reader.bus, "book", next - 1, &[written(&record, next, 7)]);
+    };
+    for next in 86..=91 {
+        page(next);
+        reader.stands_at(at(1, 6, next)).await;
+    }
+    assert_eq!(reader.mark(), 91.into());
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let asked = reader.asked();
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    assert_eq!(reader.asked(), asked, "a row let go is not polled");
+    assert_eq!(reader.mark(), 91.into());
+
+    reader.rows.closed.store(false, Ordering::SeqCst);
+    page(92);
+    until("the owner's token marked", || reader.mark() == at(1, 7, 92)).await;
+}
+
+/// Finding 1 (b): a page missed, the writer read past the page heard to
+/// another owner's change, the one row read for it unanswered. Its page is
+/// then of no higher epoch than what was applied, and `control`'s is as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_lost_as_a_catch_up_runs_ahead_is_back_with_a_look() {
+    let record = Record::of(&[("P0", 90)]);
+    record.lose("P0", 93, 7);
+    record.head("P0", 90);
+    let reader = Reader::of(&record, Some((1, 2)), at(1, 2, 90), |_| {}).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    reader.rows.named_refused.store(true, Ordering::SeqCst);
+    *reader.rows.token.lock().unwrap() = Some((1, 7));
+    record.head("P0", 93);
+    let heard = [written(&record, 92, 2)];
+    meridian_changes::publish(&reader.bus, "book", 91, &heard);
+    until("read to 93", || reader.changes() == [91, 92, 93]).await;
+    reader.rows.named_refused.store(false, Ordering::SeqCst);
+    meridian_changes::publish(&reader.bus, "book", 92, &[written(&record, 93, 7)]);
+    until("the owner's token marked", || reader.mark() == at(1, 7, 93)).await;
+}
+
+/// Finding 4: a row back under the token said, past what the reader holds,
+/// did not write what another epoch's owner did.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_under_the_token_said_gives_none_back_over_a_higher_epochs_changes() {
+    let record = Record::of(&[("P0", 90)]);
+    record.lose("P0", 91, 7);
+    let reader = Reader::of(&record, Some((1, 6)), at(1, 6, 90), |_| {}).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    reader.rows.refused.store(true, Ordering::SeqCst);
+    reader.hears(91, 7).await;
+    reader.hears(92, 7).await;
+    record.refuse("P0", true);
+    record.head("P0", 93);
+    reader.rows.refused.store(false, Ordering::SeqCst);
+    let asked = reader.asked();
+    until("the rows looked at", || reader.asked() > asked).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!((reader.stands(), reader.mark()), (at(1, 6, 92), 92.into()));
+}
+
+/// A partition whose row says no token has none to get back: its pages after
+/// the first bring no look, in a store whose other rows say theirs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_partition_of_no_token_brings_no_look_by_its_pages() {
+    let record = Record::of(&[("P0", 90), ("P1", 90)]);
+    let beside = [("P1", Head::from(90))];
+    let reader = Reader::beside(&record, Some((1, 2)), at(1, 2, 90), &beside, |_| {}).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let hears = async |next| {
+        record.head("P1", next);
+        let page = [record.change("P1", next)];
+        meridian_changes::publish(&reader.bus, "book", next - 1, &page);
+        let at_it = || reader.stands_in("P1").sequence == next;
+        until("its page applied", at_it).await;
+    };
+    hears(91).await;
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let asked = reader.asked();
+    for next in 92..=95 {
+        hears(next).await;
+    }
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert_eq!(reader.asked(), asked);
+}
+
+/// Its rows silent, a partition whose marks lost their token has them asked
+/// by the tick, once a second, never by each of its pages.
+#[tokio::test(flavor = "multi_thread")]
+async fn pages_heard_while_a_look_is_owed_bring_none_of_their_own() {
+    let record = Record::of(&[("P0", 90)]);
+    record.lose("P0", 91, 7);
+    let reader = Reader::of(&record, Some((1, 6)), at(1, 6, 90), |_| {}).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    reader.rows.refused.store(true, Ordering::SeqCst);
+    reader.hears(91, 7).await;
+    let (asked, began) = (reader.asked(), Instant::now());
+    for sequence in 92..=111 {
+        reader.hears(sequence, 7).await;
+    }
+    let ticks = began.elapsed().as_secs() + 1;
+    let asked = reader.asked() - asked;
+    assert!(asked <= ticks, "{asked} looks in {ticks} ticks");
+    assert_eq!(reader.mark(), 111.into());
+}
