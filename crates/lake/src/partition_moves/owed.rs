@@ -329,9 +329,8 @@ impl Mover {
             // Not from a copy that names another group and is owed again from
             // another database: it is not whole here.
             Owed::Switch(source, left) if whole && (own || Arc::ptr_eq(source, here)) => {
-                let without = own.then(|| self.without_latest(partition, row, here, by));
                 let on = Owed::On(Some(left).filter(|_| Arc::ptr_eq(source, here)));
-                without.flatten().unwrap_or(on)
+                self.without_latest(partition, row, here, by).unwrap_or(on)
             }
             Owed::Switch(..) | Owed::From(..) => {
                 let open = match owed {
@@ -683,10 +682,15 @@ impl Mover {
             Some(named) => named_here(named).unwrap_or(Owed::Reopen),
             None => Owed::Reopen,
         };
-        Ok(match owed {
-            Owed::Reopen => self.reopened_whole(partition, row, (here, tip), &rows, by, from),
-            owed => owed,
-        })
+        // Opened from the rows it has here: they are asked for first.
+        let from_here = match &owed {
+            Owed::Reopen => true,
+            Owed::Switch(source, _) => Arc::ptr_eq(source, here),
+            _ => false,
+        };
+        let instead =
+            from_here.then(|| self.not_from_here(partition, row, (here, tip), &rows, by, from));
+        Ok(instead.flatten().unwrap_or(owed))
     }
 
     /// What `partition` is owed where it is let go in `here`, the database
@@ -972,16 +976,8 @@ impl Mover {
         source: &PostgresStore,
         here: &PostgresStore,
     ) -> Result<()> {
-        if !source.let_its_latest_go(partition)? {
+        let Some((left, reach)) = Self::latest_in_neither(partition, source, here)? else {
             return Ok(());
-        }
-        let (reach, _) = source.range_tip_held(partition)?;
-        let (holds, _) = here.range_tip_held(partition)?;
-        let left = match holds {
-            _ if holds == reach && here.latest_whole(partition)? => return Ok(()),
-            _ if holds == reach => "its rows and not the latest version of each".to_string(),
-            0 => "no row of it".to_string(),
-            _ => format!("its rows through sequence {holds}"),
         };
         let why = format!(
             "{} holds {left}, and {}, which holds its rows through {reach}, let their latest \
@@ -994,5 +990,28 @@ impl Mover {
         let words = meridian_changes::not_served(partition, &why);
         here.hold_owed(partition, words.clone(), true);
         Err(StoreError::Unserved(words))
+    }
+
+    /// Where `source` let `partition`'s latest versions go and `here` does
+    /// not hold them whole beside its every row: what `here` holds, in
+    /// words, and the sequence `source`'s rows reach. None where a copy from
+    /// `source` brings them, or `here` needs none.
+    pub(super) fn latest_in_neither(
+        partition: &str,
+        source: &PostgresStore,
+        here: &PostgresStore,
+    ) -> Result<Option<(String, u64)>> {
+        if !source.let_its_latest_go_unbounded(partition)? {
+            return Ok(None);
+        }
+        let (reach, _) = source.range_tip_held(partition)?;
+        let (holds, _) = here.range_tip_held(partition)?;
+        let left = match holds {
+            _ if holds == reach && here.latest_whole(partition)? => return Ok(None),
+            _ if holds == reach => "its rows and not the latest version of each".to_string(),
+            0 => "no row of it".to_string(),
+            _ => format!("its rows through sequence {holds}"),
+        };
+        Ok(Some((left, reach)))
     }
 }

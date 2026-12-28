@@ -30,7 +30,9 @@ impl Mover {
     /// names is the one whose place in the write-ahead stream the range's
     /// writes wait at, and an open under a group nobody writes for would
     /// give the range to the group the count places it in, past them. Its
-    /// open is owed then, and made by the next sweep. Whether it is open.
+    /// open is owed then, and made by the next sweep. Nor where the source
+    /// let its latest versions go, back at an earlier stay's row by a
+    /// failover: the record alone too. Whether it is open.
     pub(super) fn undo_let_go(
         &self,
         partition: &str,
@@ -52,8 +54,25 @@ impl Mover {
         if read.writer_group >= self.groups.count() {
             return Ok(false);
         }
-        self.reopen(partition, &reading.aborted(), &|_, _| Ok(()))
-            .map(|()| true)
+        let here = self.database_named(partition, read.database)?;
+        self.reopen(partition, &reading.aborted(), &|_, by| {
+            Self::latest_kept(partition, here, by)
+        })
+        .map(|()| true)
+    }
+
+    /// Why `partition`'s move is undone and not finished where `source` let
+    /// its latest versions go, back at an earlier stay's row by a failover,
+    /// and `to` does not hold the range whole: a copy from there brings
+    /// none, nor has an open within its database. Asked under no lock,
+    /// however long the look takes.
+    pub(super) fn undone_without_latest(
+        partition: &str,
+        source: &PostgresStore,
+        to: &PostgresStore,
+    ) -> Result<Option<&'static str>> {
+        let left = Self::latest_in_neither(partition, source, to)?;
+        Ok(left.map(|_| "its source let its latest versions go"))
     }
 
     /// `partition`'s row let go in the database its `row` names, opened

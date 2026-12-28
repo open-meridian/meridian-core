@@ -96,10 +96,29 @@ impl Mover {
         })
     }
 
+    /// Refused where `here`, whose move of `partition` is undone, let its
+    /// latest versions go, or may have: it is not opened from its own rows,
+    /// and the next sweep finds what it is owed ([`Self::open_owed`]).
+    pub(in crate::partition_moves) fn latest_kept(
+        partition: &str,
+        here: &Arc<PostgresStore>,
+        by: Deadline,
+    ) -> Result<()> {
+        let why = match Self::latest_gone(partition, here, by) {
+            Ok(false) => return Ok(()),
+            Ok(true) => "it let its latest versions go".to_string(),
+            Err(why) => why,
+        };
+        Err(StoreError::Unavailable(format!(
+            "{partition} is not opened again from its rows in {}: {why}",
+            here.named_here()
+        )))
+    }
+
     /// `partition`, its open owed to a group past the count, held where its
-    /// copy in `here`, whole at the close and naming that group, let its
-    /// latest versions go, or may have: an earlier stay left it, or a move
-    /// undone since, and one moved on from it would bring none of them.
+    /// copy in `here`, whole at the close, let its latest versions go, or may
+    /// have: an earlier stay left it, or a move undone since, and one moved
+    /// on from it would bring none of them.
     pub(super) fn without_latest(
         &self,
         partition: &str,
@@ -117,9 +136,10 @@ impl Mover {
         Some(Owed::Hold(words, stores, Found::Waits))
     }
 
-    /// `partition`, let go in `here` at `tip`, opened again from its own
-    /// rows: only where `here` did not let its latest versions go
-    /// ([`PostgresStore::let_its_latest_go`]). It did where the range moved
+    /// What `partition`, let go in `here` at `tip`, is owed instead of its
+    /// open from its own rows there, for the group its row names or another
+    /// of that database: none where `here` did not let its latest versions
+    /// go ([`PostgresStore::let_its_latest_go`]). It did where the range moved
     /// out, opened elsewhere and moved home with nothing written between,
     /// and a failover then lost what came home: its rows reach the close,
     /// and its latest reads would answer nothing (M2 4.2 step 5). It is owed
@@ -128,7 +148,7 @@ impl Mover {
     /// head: that switch run again, which copies them or, let go there too,
     /// holds the range by name ([`Self::hold_without_latest`]). No such
     /// database: held by name. One whose move was undone kept them all.
-    pub(super) fn reopened_whole(
+    pub(super) fn not_from_here(
         &self,
         partition: &str,
         row: &Assigned,
@@ -136,13 +156,13 @@ impl Mover {
         rows: &[Row],
         by: Deadline,
         from: &From,
-    ) -> Owed<'_> {
+    ) -> Option<Owed<'_>> {
         let held = |why: &str, found| {
             let words = meridian_changes::not_served(partition, why);
-            Owed::Hold(words, self.beside(here, Vec::new()), found)
+            Some(Owed::Hold(words, self.beside(here, Vec::new()), found))
         };
         match Self::latest_gone(partition, here, by) {
-            Ok(false) => return Owed::Reopen,
+            Ok(false) => return None,
             Ok(true) => {}
             Err(why) => return held(&why, Found::Waits),
         }
@@ -157,12 +177,13 @@ impl Mover {
             source.is_some_and(|source| Arc::ptr_eq(store, &self.stores[source]))
         };
         if let Some(words) = self.silent(partition, here, rows, its_source) {
-            return Owed::Hold(words, self.beside(here, Vec::new()), Found::Waits);
+            let stores = self.beside(here, Vec::new());
+            return Some(Owed::Hold(words, stores, Found::Waits));
         }
         let group = row.writer_group;
         let left = match source {
             Some(source) if self.let_go_whole_in(source, group, (here, tip), rows) => {
-                return Owed::Switch(&self.stores[source], group)
+                return Some(Owed::Switch(&self.stores[source], group))
             }
             Some(source) => format!(
                 "{}, which its last move left, does not hold it whole there",

@@ -166,13 +166,11 @@ fn a_range_lost_at_home_and_at_its_source_is_held_and_both_are_named() {
     }
 }
 
-/// A move let go and undone in the record: its source kept its latest
-/// versions, and is opened from its own rows, copied from nowhere.
-#[test]
-fn a_source_whose_move_was_undone_is_opened_from_its_own_rows() {
-    let (a, record, partition) = across_recorded("lake-home-undone");
+/// Database 0's range let go by a move to group 1 that is then undone in the
+/// record: its row there names the target still.
+fn undone_once_let_go(tag: &str) -> (Across, Scratch, String) {
+    let (a, record, partition) = across_recorded(tag);
     no_stream(&a);
-    let whole = latest_rows(&a.urls[0], &partition);
     let (undoing, of) = (record.clone(), partition.clone());
     points::arm(
         "lake.switch.committed",
@@ -192,6 +190,16 @@ fn a_source_whose_move_was_undone_is_opened_from_its_own_rows() {
     assert_eq!((row.writer_group, row.moving_to), (0, None));
     let (named, _, _, state) = range_row(&a.urls[0], &partition);
     assert_eq!((named, state.as_str()), (1, "let-go"));
+    (a, record, partition)
+}
+
+/// A move let go and undone in the record: its source kept its latest
+/// versions, and is opened from its own rows, copied from nowhere.
+#[test]
+fn a_source_whose_move_was_undone_is_opened_from_its_own_rows() {
+    let (a, record, partition) = undone_once_let_go("lake-home-undone");
+    let whole = latest_rows(&a.urls[0], &partition);
+    assert!(!whole.is_empty());
     // A copy into it would be one more thing to go wrong.
     points::arm(
         "lake.copy.read",
@@ -203,4 +211,53 @@ fn a_source_whose_move_was_undone_is_opened_from_its_own_rows() {
     let held = a.zeros[0].item_served(&partition);
     assert_eq!(range_row(&a.urls[0], &partition).3, "open", "{held:?}");
     assert_eq!(latest_rows(&a.urls[0], &partition), whole);
+}
+
+/// `act` with 1,500 latest versions of another range of `dataset`'s beside
+/// its own at `url`, a millisecond or more to look at each row of
+/// `lake_latest`: longer in all than a look under a row's lock is waited for.
+fn beside_a_large_range(url: &str, dataset: &str, act: impl FnOnce()) {
+    let mut client = session(url);
+    client
+        .batch_execute(&format!(
+            "INSERT INTO lake_latest
+             SELECT '{dataset}', 1, 'other-' || n, '{dataset}/8000-ffff', n, 1, n, 40000,
+                    '{dataset}/8000-ffff', n, 1, NULL, n, 'OTHER-USD', 1, '', 0, NULL, NULL
+               FROM generate_series(1, 1500) n;
+             ANALYZE lake_latest;
+             CREATE FUNCTION looked_at(text) RETURNS boolean LANGUAGE plpgsql COST 0.0001 AS
+             $$ BEGIN PERFORM pg_sleep(0.001); RETURN true; END $$;
+             ALTER TABLE lake_latest RENAME TO lake_latest_kept;
+             CREATE VIEW lake_latest AS SELECT * FROM lake_latest_kept WHERE looked_at(partition)"
+        ))
+        .unwrap();
+    act();
+    client
+        .batch_execute(
+            "DROP VIEW lake_latest;
+             ALTER TABLE lake_latest_kept RENAME TO lake_latest;
+             DELETE FROM lake_latest WHERE subject = 'OTHER-USD'",
+        )
+        .unwrap();
+}
+
+/// Its every row removed since, in a dataset whose other ranges are large.
+/// Before, whether it had let its latest versions go was looked for in all
+/// of the dataset's, given up on at every sweep, and the range was held.
+#[test]
+fn an_emptied_range_of_a_large_dataset_is_opened_once_its_move_is_undone() {
+    let (a, record, partition) = undone_once_let_go("lake-home-emptied");
+    no_rows::emptied(&a.urls[0], &partition, true);
+    beside_a_large_range(&a.urls[0], &partition, || sweep(&a, &record));
+    let held = a.zeros[0].item_served(&partition);
+    assert_eq!(range_row(&a.urls[0], &partition).3, "open", "{held:?}");
+}
+
+/// The same look, of a range that did let them go: its copy at its source,
+/// whole, was never reached.
+#[test]
+fn a_range_of_a_large_dataset_lost_as_it_came_home_is_copied_again() {
+    let it = lost_at_home("lake-home-large", false);
+    beside_a_large_range(&it.a.urls[0], &it.partition, || sweep(&it.a, &it.record));
+    it.open_and_whole();
 }

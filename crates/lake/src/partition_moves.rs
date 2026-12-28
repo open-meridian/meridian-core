@@ -710,10 +710,10 @@ impl Mover {
         {
             // Raised only after the intent of the mover that moves it on.
             Some("its source is let go under another token, its group past the count")
+        } else if short.is_some() {
+            Some("its source is short of its last move's close")
         } else {
-            short
-                .as_ref()
-                .map(|_| "its source is short of its last move's close")
+            Self::undone_without_latest(partition, source, to)?
         };
         if let Some(why) = undone {
             if across {
