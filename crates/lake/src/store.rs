@@ -1790,6 +1790,25 @@ pub trait Store: Send + Sync {
         held: meridian_changes::token::Token,
     ) -> Result<meridian_changes::held::Shown>;
 
+    /// The ranges of `dataset` not closed by a split, each with the store
+    /// database holding its head: the open one's, else one a move let go.
+    /// None where it was never written.
+    fn standing_ranges(&self, dataset: &str) -> Result<Vec<(String, usize)>>;
+
+    /// The token its commits in `range` go under in store database
+    /// `database` (M2 2.3: a token per item); absent where it has none.
+    fn range_token(&self, range: &str, database: usize) -> meridian_changes::token::Token;
+
+    /// [`Store::head_shows`], of `range`'s own head in store database
+    /// `database`: never `Held` where a move let it go
+    /// ([`meridian_changes::held::items`]).
+    fn range_shows(
+        &self,
+        range: &str,
+        database: usize,
+        held: meridian_changes::token::Token,
+    ) -> Result<meridian_changes::held::Shown>;
+
     /// Follow the database's timeline (contract v30, stage C; the
     /// resilience spec's section 3): on a new one the epoch raised as a
     /// takeover raises it and adopted, the takeover recorded with that

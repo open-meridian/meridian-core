@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use meridian_bus::read_after::{answering_after, behind};
 
+use super::ranges::Ranges;
 use super::{Came, HotStore};
 use crate::range::{is_of, is_of_any};
 use crate::row::Observation;
@@ -52,6 +53,8 @@ struct Dataset {
     /// A partition with none was never written: 0.
     at: Option<BTreeMap<String, u64>>,
     above: BTreeMap<String, Above>,
+    /// Its ranges as they stood before its first key was loaded.
+    ranges: Ranges,
     /// Which beginning it is: a head read for one dropped since is no other's.
     begun: u64,
 }
@@ -124,23 +127,24 @@ impl Taken {
         held.at.is_none().then_some(held.begun)
     }
 
-    /// `heads` read for `begun`; none where they could not be. False where
-    /// the dataset has no places still.
+    /// `read` for `begun`, its ranges and then its heads; none where they
+    /// could not be. False where the dataset has no places still.
     pub(super) fn begin(
         &mut self,
         dataset: &str,
         begun: u64,
-        heads: Option<BTreeMap<String, u64>>,
+        read: Option<(Ranges, BTreeMap<String, u64>)>,
     ) -> bool {
         let Some(held) = self.datasets.get_mut(dataset) else {
             return false;
         };
         if held.at.is_none() && held.begun == begun {
-            let Some(heads) = heads else {
+            let Some((ranges, heads)) = read else {
                 self.datasets.remove(dataset);
                 return false;
             };
             held.at = Some(heads);
+            held.ranges = ranges;
             // One whose gap is past its bound already is dropped by its next
             // commit.
             held.moved(self.at_once);
@@ -187,6 +191,12 @@ impl Taken {
             held.above.entry(partition.into()).or_default().extend(runs);
         }
         held.moved(self.at_once)
+    }
+
+    /// The ranges of `dataset` its rows are held under, where it is held.
+    pub(super) fn ranges(&self, dataset: &str) -> Option<Ranges> {
+        let held = self.datasets.get(dataset).filter(|held| held.at.is_some());
+        held.map(|held| Ranges::clone(&held.ranges))
     }
 
     pub(super) fn drop_dataset(&mut self, dataset: &str) {
@@ -239,20 +249,22 @@ impl Taken {
 
 /// The partition row `at` of `done` is in: its dataset's full range where
 /// none is said.
-fn partition_of<'a>(dataset: &'a str, done: &'a Recorded, at: usize) -> &'a str {
+pub(super) fn partition_of<'a>(dataset: &'a str, done: &'a Recorded, at: usize) -> &'a str {
     done.partitions.get(at).map_or(dataset, String::as_str)
 }
 
 impl HotStore {
-    /// Whether memory's places of `dataset` are known, its heads read now
+    /// Whether memory's places of `dataset` are known, its ranges and heads read now
     /// where they are not: before a key of it is loaded.
     pub(super) fn begun(&self, dataset: &str) -> bool {
         let Some(begun) = self.layer().taken.begins(dataset) else {
             return true;
         };
-        let (heads, unread) = self.inner.heads_apart(&[dataset.to_string()]);
-        let heads = unread.is_empty().then_some(heads);
-        self.layer().taken.begin(dataset, begun, heads)
+        let read = self.ranges_now(dataset).and_then(|ranges| {
+            let (heads, unread) = self.inner.heads_apart(&[dataset.to_string()]);
+            unread.is_empty().then_some((ranges, heads))
+        });
+        self.layer().taken.begin(dataset, begun, read)
     }
 
     /// One commit's batches of a dataset, in the order they were numbered:
@@ -277,8 +289,9 @@ impl HotStore {
             );
         }
         let kept = layer.taken.took(dataset, parts);
+        let ranges = layer.taken.ranges(dataset);
         drop(layer);
-        if !kept {
+        if !self.confirms(dataset, parts, came, ranges) || !kept {
             self.evict_dataset(dataset);
         }
     }

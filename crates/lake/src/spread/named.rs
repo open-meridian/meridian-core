@@ -452,6 +452,31 @@ impl Spread {
         (heads, unread)
     }
 
+    /// For [`Store::standing_ranges`]: asked of the databases a read of
+    /// `dataset` is routed to and no other, so a silent one holds up only
+    /// what is in it (M2 6.2). A range a move let go here is named here
+    /// only where none of them has it open.
+    pub(super) fn ranges_standing(&self, dataset: &str) -> Result<Vec<(String, usize)>> {
+        let databases = match self.own().record_open().filter(|_| self.stores.len() > 1) {
+            Some(open) => {
+                let datasets = [dataset.to_string()];
+                let routed = self.routed_by_record(&open, &datasets, false)?;
+                routed.followed.into_values().flatten().collect()
+            }
+            None => self.follow_owners(dataset)?,
+        };
+        let (mut open, mut let_go) = (Vec::new(), Vec::new());
+        for database in databases {
+            for (range, is_open) in self.database(database).standing_here(dataset)? {
+                let to = if is_open { &mut open } else { &mut let_go };
+                to.push((range, database as usize));
+            }
+        }
+        let_go.retain(|(range, _)| open.iter().all(|(named, _)| named != range));
+        open.extend(let_go);
+        Ok(open)
+    }
+
     /// Every item the record holds, at its database and its token: by the
     /// map held, followed first where `fresh` or never read. One in a
     /// database this member does not reach, or in none, refuses the sum by

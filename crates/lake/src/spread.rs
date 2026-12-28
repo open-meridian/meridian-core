@@ -2063,6 +2063,27 @@ impl Store for Spread {
         self.own().head_shows(held)
     }
 
+    fn standing_ranges(&self, dataset: &str) -> Result<Vec<(String, usize)>> {
+        self.ranges_standing(dataset)
+    }
+
+    fn range_token(&self, range: &str, database: usize) -> meridian_changes::token::Token {
+        let store = self.stores.get(database);
+        store.map_or_else(Default::default, |store| store.range_token(range, database))
+    }
+
+    fn range_shows(
+        &self,
+        range: &str,
+        database: usize,
+        held: meridian_changes::token::Token,
+    ) -> Result<meridian_changes::held::Shown> {
+        match self.stores.get(database) {
+            Some(store) => store.range_shows(range, database, held),
+            None => Ok(meridian_changes::held::Shown::Other),
+        }
+    }
+
     fn follow_timeline(&self) -> Result<meridian_changes::timeline::Timeline> {
         self.own().follow_timeline()
     }

@@ -42,6 +42,7 @@ mod room;
 pub(crate) use placing::whereabouts_unread;
 pub(crate) use room::Waits;
 mod seed;
+mod shown;
 pub(crate) mod split;
 pub(crate) use heads::at_look;
 pub use moves::{Head, RangeTip, Standing, SwitchTimes, Switched, Switching};
@@ -5817,33 +5818,24 @@ impl Store for PostgresStore {
         &self,
         held: meridian_changes::token::Token,
     ) -> Result<meridian_changes::held::Shown> {
-        use meridian_changes::held::Shown;
-        // A token outside the stored range is never one held.
-        let Ok((generation, epoch)) = held.stored() else {
-            return Ok(Shown::Other);
-        };
-        let mut conn = self.conn()?;
-        // The whole token compared in the statement (review-b2-part1 F8).
-        let row = if self.groups.holds_control() {
-            conn.query_opt(
-                "SELECT (generation, epoch) = ($1::integer, $2::bigint), \
-                        (generation, epoch) > ($1::integer, $2::bigint) \
-                 FROM lake_change_head WHERE partition = 'control'",
-                &[&generation, &epoch],
-            )
-        } else {
-            // A group past the first: its own row's (step 3d).
-            conn.query_opt(
-                "SELECT (generation, epoch) = ($1::integer, $2::bigint), \
-                        (generation, epoch) > ($1::integer, $2::bigint) \
-                 FROM lake_writer_group WHERE writer_group = $3",
-                &[&generation, &epoch, &(self.groups.mine() as i32)],
-            )
-        }
-        .map_err(unavailable)?;
-        Ok(row.map_or(Shown::Other, |row| {
-            Shown::from_compared(row.get(0), row.get(1))
-        }))
+        self.seat_head_shows(held)
+    }
+
+    fn standing_ranges(&self, dataset: &str) -> Result<Vec<(String, usize)>> {
+        self.ranges_standing(dataset)
+    }
+
+    fn range_token(&self, range: &str, _: usize) -> meridian_changes::token::Token {
+        self.fence.token_of(range)
+    }
+
+    fn range_shows(
+        &self,
+        range: &str,
+        _: usize,
+        held: meridian_changes::token::Token,
+    ) -> Result<meridian_changes::held::Shown> {
+        self.range_head_shows(range, held)
     }
 
     fn head_epoch(&self) -> Result<u64> {

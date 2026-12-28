@@ -384,7 +384,7 @@ impl Seat {
     }
 
     /// Whether the bounds [`Seat::answers_for`] asks hold now, no head read.
-    fn within_for(&self, databases: &BTreeSet<usize>) -> bool {
+    pub fn within_for(&self, databases: &BTreeSet<usize>) -> bool {
         let mut asked = databases.iter().chain([&self.own]);
         asked.all(|database| self.bounds.get(*database).is_some_and(Bound::within))
     }

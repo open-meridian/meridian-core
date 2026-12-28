@@ -64,13 +64,16 @@ use crate::store::{
     Stale, Store, WantChange, When,
 };
 
+mod bound;
 mod counts;
 mod follow;
 mod lru;
+mod ranges;
 mod taken;
 
 pub use counts::{COUNTS_BEHIND_AT_MOST, COUNT_PAUSE_FIRST};
 
+pub(crate) use bound::Came;
 #[cfg(test)]
 pub(crate) use counts::{pause_after, NO_THREAD_FOR_A_COUNT};
 use counts::{Count, Turn};
@@ -226,6 +229,22 @@ impl Layer {
         }
     }
 
+    /// What a read of `datasets`, answered from rows of the store databases
+    /// `from`, came of.
+    fn came<'a>(
+        &self,
+        from: BTreeSet<usize>,
+        datasets: impl Iterator<Item = &'a &'a String>,
+    ) -> Came {
+        let its = |of: &&String| Some(((*of).clone(), self.taken.ranges(of)?));
+        Came {
+            from,
+            timelines: self.timelines,
+            ranges: datasets.filter_map(its).collect(),
+            sent: None,
+        }
+    }
+
     /// Drops everything where a store here raised its epoch on a new
     /// database timeline since, whichever call met it (contract v30, stage
     /// C): the record lost what is held here may hold. The raise is counted
@@ -240,24 +259,6 @@ impl Layer {
             self.drop_all();
         }
         moved
-    }
-}
-
-/// What a read or a commit came of: the store databases, and the raises on
-/// a new database timeline counted before it began. One a raise came after
-/// may hold what the record lost.
-#[derive(Default)]
-pub(crate) struct Came {
-    from: BTreeSet<usize>,
-    timelines: u64,
-}
-
-impl Came {
-    /// `done`, and what it came of.
-    fn of<T>(done: impl FnOnce() -> T) -> (T, Self) {
-        let timelines = raised();
-        let (done, from) = meridian_changes::held::noting(done);
-        (done, Self { from, timelines })
     }
 }
 
@@ -427,6 +428,8 @@ pub struct HotStore {
     /// M2 section 5 rule 5's bound on a writer's held copy
     /// ([`HotStore::held_to`]); unset, as a reader's, unbounded.
     bound: std::sync::OnceLock<Arc<meridian_changes::held::Seat>>,
+    /// The same bound of each range's own head beside it ([`ranges`]).
+    ranges: std::sync::OnceLock<meridian_changes::held::items::Items>,
     /// The listing's counts, each read one at a time ([`Count`]), and one
     /// of them at a time ([`Turn`]).
     counts_turn: Arc<Turn>,
@@ -497,6 +500,7 @@ impl HotStore {
             groups: std::sync::RwLock::new(meridian_changes::groups::Groups::one()),
             held_at: Mutex::new(HashMap::new()),
             bound: std::sync::OnceLock::new(),
+            ranges: std::sync::OnceLock::new(),
             counts_turn: Arc::new(Turn::default()),
             unconverted: Arc::new(Count::new("unconverted")),
             closed_day: Arc::new(Count::new("closed-day")),
@@ -508,55 +512,6 @@ impl HotStore {
             .spawn(move || Self::load_forever(held))
             .expect("a thread for the hot layer's loader");
         hot
-    }
-
-    /// Hold this writer's copy to M2 section 5 rule 5's bound, its seat's
-    /// per store database: its latest rows and listings answer from memory
-    /// only while those databases confirmed its token within one lease
-    /// duration ([`meridian_changes::held::Seat`]). Over one database each
-    /// commit through it confirms; over several, the spread confirms the
-    /// database that admitted each (review-b2-part1 F5), given the same
-    /// seat. A reader member's layer is never held to one (rules 6 and 7).
-    /// Set once; a second is ignored.
-    pub fn held_to(&self, seat: Arc<meridian_changes::held::Seat>) {
-        let _ = self.bound.set(seat);
-    }
-
-    /// How many reads of its seat's head the bound made.
-    pub fn head_reads(&self) -> u64 {
-        self.bound.get().map_or(0, |seat| seat.head_reads())
-    }
-
-    /// Taken before a commit is sent: what it confirms if it is admitted,
-    /// where the seat is over one database (over several, the spread's).
-    fn sending(&self) -> Option<meridian_changes::held::Sending> {
-        let seat = self.bound.get().filter(|seat| !seat.several())?;
-        seat.sending(seat.own())
-    }
-
-    /// A commit sent at `sending` was admitted at this writer's database.
-    fn confirmed(&self, sending: Option<meridian_changes::held::Sending>) {
-        if let (Some(seat), Some(sending)) = (self.bound.get(), sending) {
-            seat.confirmed(seat.own(), sending);
-        }
-    }
-
-    // INTERIM(v32): a member cut off from the ownership record goes on answering a moved range from memory; mended before the release: its range's head confirmed within one lease duration
-    /// The last check before an answer from memory of what `came` says it
-    /// came of: within the bound of each of its store databases, if held to
-    /// one. A head showing a higher token drops everything held
-    /// first (review-b2-part1 F3). The bound's own read of the head can
-    /// meet a new database timeline: nothing taken before it is answered.
-    fn answers_from_memory(&self, came: &Came) -> bool {
-        use meridian_changes::held::Answer;
-        match self.bound.get().map(|seat| seat.answers_for(&came.from)) {
-            None | Some(Answer::Memory) => came.timelines == raised(),
-            Some(Answer::Record) => false,
-            Some(Answer::Dropped) => {
-                self.evict_all();
-                false
-            }
-        }
     }
 
     fn layer(&self) -> std::sync::MutexGuard<'_, Layer> {
@@ -895,8 +850,8 @@ impl HotStore {
             return None;
         }
         out.sort_by(|a, b| (a.dataset(), a.meta().sequence).cmp(&(b.dataset(), b.meta().sequence)));
-        let timelines = layer.timelines;
-        Some((out, Came { from, timelines }))
+        let came = layer.came(from, datasets.iter());
+        Some((out, came))
     }
 
     fn listing_from_memory(
@@ -927,15 +882,17 @@ impl HotStore {
             self.wake.notify_one();
             return None;
         }
-        let timelines = layer.timelines;
-        (layer.taken.answers(named)).then_some((out, Came { from, timelines }))
+        let came = layer.came(from, datasets.iter());
+        (layer.taken.answers(named)).then_some((out, came))
     }
 }
 
 impl Store for HotStore {
     fn record(&self, dataset: &str, rows: Vec<Observation>, now_ns: i64) -> Result<Recorded> {
         let sending = self.sending();
-        let (done, came) = Came::of(|| self.inner.record(dataset, rows, now_ns));
+        let (done, came) = Came::of(self, &[dataset], || {
+            self.inner.record(dataset, rows, now_ns)
+        });
         let done = done.inspect_err(|failed| self.unanswered(dataset, failed))?;
         self.confirmed(sending);
         self.committed(dataset, &[&done], &came);
@@ -950,7 +907,9 @@ impl Store for HotStore {
         now_ns: i64,
     ) -> Vec<Result<Recorded>> {
         let sending = self.sending();
-        let (done, came) = Came::of(|| self.inner.record_parts(dataset, parts, shards, now_ns));
+        let (done, came) = Came::of(self, &[dataset], || {
+            self.inner.record_parts(dataset, parts, shards, now_ns)
+        });
         if done.iter().any(std::result::Result::is_ok) {
             self.confirmed(sending);
         }
@@ -1060,8 +1019,9 @@ impl Store for HotStore {
         now_ns: i64,
     ) -> Result<Vec<Result<Recorded>>> {
         let datasets: Vec<String> = batch.parts.iter().map(|(d, _)| d.clone()).collect();
-        let (done, came) = Came::of(|| self.inner.record_write_ahead(batch, now_ns));
         let named: BTreeSet<&String> = datasets.iter().collect();
+        let each: Vec<&str> = named.iter().map(|dataset| dataset.as_str()).collect();
+        let (done, came) = Came::of(self, &each, || self.inner.record_write_ahead(batch, now_ns));
         for dataset in named {
             match &done {
                 Ok(done) => {
@@ -1141,7 +1101,7 @@ impl Store for HotStore {
         shard: Option<&crate::store::ShardStamp>,
         now_ns: i64,
     ) -> Result<Recorded> {
-        let (served, came) = Came::of(|| {
+        let (served, came) = Came::of(self, &[], || {
             self.inner
                 .serve_unkept(dataset, rows, readers, shard, now_ns)
         });
@@ -1485,6 +1445,23 @@ impl Store for HotStore {
         held: meridian_changes::token::Token,
     ) -> Result<meridian_changes::held::Shown> {
         self.inner.head_shows(held)
+    }
+
+    fn standing_ranges(&self, dataset: &str) -> Result<Vec<(String, usize)>> {
+        self.inner.standing_ranges(dataset)
+    }
+
+    fn range_token(&self, range: &str, database: usize) -> meridian_changes::token::Token {
+        self.inner.range_token(range, database)
+    }
+
+    fn range_shows(
+        &self,
+        range: &str,
+        database: usize,
+        held: meridian_changes::token::Token,
+    ) -> Result<meridian_changes::held::Shown> {
+        self.inner.range_shows(range, database, held)
     }
 
     fn read_changes(

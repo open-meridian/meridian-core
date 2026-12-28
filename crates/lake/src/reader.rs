@@ -690,6 +690,23 @@ impl Store for ReaderStore {
         Ok(meridian_changes::held::Shown::Other)
     }
 
+    fn standing_ranges(&self, dataset: &str) -> Result<Vec<(String, usize)>> {
+        self.primary.standing_ranges(dataset)
+    }
+
+    fn range_token(&self, _: &str, _: usize) -> meridian_changes::token::Token {
+        self.token()
+    }
+
+    fn range_shows(
+        &self,
+        _: &str,
+        _: usize,
+        held: meridian_changes::token::Token,
+    ) -> Result<meridian_changes::held::Shown> {
+        self.head_shows(held)
+    }
+
     fn read_changes(
         &self,
         partition: &str,

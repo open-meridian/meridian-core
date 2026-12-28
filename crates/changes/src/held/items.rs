@@ -44,6 +44,13 @@ pub struct Items {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Under(BTreeMap<usize, Token>);
 
+impl Under {
+    /// Whether every store database it came from is one of `databases`.
+    pub fn is_within(&self, databases: &BTreeSet<usize>) -> bool {
+        self.0.keys().all(|database| databases.contains(database))
+    }
+}
+
 /// What a statement was sent under, taken before it was sent, for each item
 /// its answer may turn out to be of: one [`Sending`] a store database, since
 /// which of them answers is the store's to choose.
@@ -170,25 +177,40 @@ impl Items {
         if from.is_empty() {
             return Says::Record;
         }
-        for (&database, &token) in &under.0 {
-            // Its item's token moved on since: another may have written it.
-            if token.epoch_absent() || (self.held)(item, database) != token {
-                return Says::Record;
-            }
+        // Its item's token moved on since: another may have written it.
+        if !self.held_under(item, under) {
+            return Says::Record;
+        }
+        for &database in under.0.keys() {
             match self.bound(item, database).answers() {
                 Answer::Memory => {}
                 Answer::Record => return Says::Record,
                 Answer::Dropped => return Says::DropItem,
             }
         }
-        let mut held = under.0.iter();
-        match self.seat.within_for(&from)
-            && held.all(|(&database, &token)| {
-                self.bound(item, database).confirmed_token() == Some(token)
-            }) {
+        match self.stands(item, under) {
             true => Says::Memory,
             false => Says::Record,
         }
+    }
+
+    /// Whether the tokens held for `item` are still those of `under`.
+    pub fn held_under(&self, item: &str, under: &Under) -> bool {
+        let mut held = under.0.iter();
+        held.all(|(&database, &token)| {
+            !token.epoch_absent() && (self.held)(item, database) == token
+        })
+    }
+
+    /// Whether every window [`Items::answers`] compares for a copy of `item`
+    /// held `under` those tokens holds now, no head read: what an answer
+    /// made of several copies compares again of each, last.
+    pub fn stands(&self, item: &str, under: &Under) -> bool {
+        let mut held = under.0.iter();
+        self.seat.within_for(&under.0.keys().copied().collect())
+            && held.all(|(&database, &token)| {
+                self.bound(item, database).confirmed_token() == Some(token)
+            })
     }
 
     /// How many reads of an item's head were made past its bound.
