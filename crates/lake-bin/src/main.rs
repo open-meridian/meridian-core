@@ -954,6 +954,7 @@ fn run() -> Result<(), String> {
                              changed count of writer groups"
                         );
                     }
+                    // INTERIM(v32): a move cut by its mover's restart is tried again only by this minute's sweep where the first look finds the source's raise a moment late, and until then the item is refused with "ask again", until a move left standing is looked at again sooner, before v32's release
                     tokio::time::sleep(std::time::Duration::from_secs(60)).await;
                 }
             });

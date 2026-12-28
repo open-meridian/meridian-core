@@ -206,6 +206,7 @@ pub struct Held {
 
 impl Held {
     /// Whether `stamp` is refused against it.
+    // INTERIM(v32): after two takes in a row of a shard, a write its earlier holder sent after the first take is still admitted, by the place in the stream the second take found, until v32 item A2 takes the stream and its places away
     fn refuses(&self, stamp: &ShardStamp) -> bool {
         let admitted = stamp.in_stream > 0
             && stamp.stream != 0

@@ -1,5 +1,6 @@
 # Interims (S4), generated from the INTERIM(vNN) markers by `tools/code_structure.py interims --write`. Roadmap version: v31b.
 # version	place	reason
+v32	crates/bor-bin/src/main.rs	a move cut by its mover's restart is tried again only by this minute's sweep where the first look finds the source's raise a moment late, and until then the item is refused with "ask again", until a move left standing is looked at again sooner, before v32's release
 v32	crates/bor/src/children_owed.rs	the listing asks every database, so while one is silent no pass is made, not even over the accounts of the others: no child is made and no booking posted or held by the sweep until it answers, which it then does for all; ended by a listing that says which databases did not answer
 v32	crates/bor/src/decide.rs	this is asked before the command's key is looked up, so one recorded already and sent again while the instrument store is silent is told nothing was recorded, and answered its first reply once the store answers; until the key is looked up first
 v32	crates/bor/src/group_commit.rs	a command carries no deadline, so one waiting behind a slow or hung batch is decided and recorded after its caller has gone (the record-store spec's section 13, row 4), until v32 item 2 bounds the book's lane by it
@@ -45,6 +46,7 @@ v32	crates/changes/src/members.rs	a stop told by member rows, not by the ownersh
 v32	crates/changes/src/owner_map.rs	a row whose writer group is at or past its store's lowered count is answered in the owner map for the group the count places it in, under the greater of the item's epoch and that group's seat's, while the record's row keeps the going group's name; ended by rows part 6, a lowering refused while a going group holds an item
 v32	crates/changes/src/owning.rs	the map position and the shape number are left unsaid (0) in an ownership refusal's facts: a position is good only beside the generation it was read in, which the facts have no field for, and no read of one item answers either, until the contract gives the facts that generation (M5 5.1, 5.3)
 v32	crates/changes/src/serving.rs	this Job write waits unbounded on a strict quorum with both standbys down
+v32	crates/changes/src/shard_fence.rs	after two takes in a row of a shard, a write its earlier holder sent after the first take is still admitted, by the place in the stream the second take found, until v32 item A2 takes the stream and its places away
 v32	crates/conductor-bin/src/main.rs	the owner map's tail (meridian_config::owner_map::spawn_tail) is not started: bundle 32.1 carries its scoped subject, and starting it is the first change after B2 and B3 land; an asker reads the map on a timer
 v32	crates/conductor-bin/src/parity.rs	MissingInstrumentDetectedEvent.publisher_instance_id, security gap to the events' stage of v32.3
 v32	crates/conductor-bin/src/parity.rs	MissingVenueDetectedEvent.publisher_instance_id, security gap to the events' stage of v32.3
@@ -62,6 +64,7 @@ v32	crates/dashboard-admin/src/component_health.rs	both notices go when v32 take
 v32	crates/dashboard-admin/src/tools.rs	row 1's widget catalogue, held until L2's core build serves it
 v32	crates/dashboard-admin/src/tools.rs	row 16's read, held until its build after the lake lane (A4) serves it
 v32	crates/domain/src/declaration.rs	an upload's egress_hosts are not read, so its version
+v32	crates/lake-bin/src/main.rs	a move cut by its mover's restart is tried again only by this minute's sweep where the first look finds the source's raise a moment late, and until then the item is refused with "ask again", until a move left standing is looked at again sooner, before v32's release
 v32	crates/lake-bin/src/main.rs	the lake's hand-on of a write of rows, and the pre-route before it, are set up here, until A2 (v32.2) has each write's asker address its owners.
 v32	crates/lake/src/hot/counts.rs	the read off the asker's path, with [`Count`] and [`Turn`], is deleted by M4 stage 2, whose catalogue keeps the counts bounded by keys and answers them.
 v32	crates/lake/src/memory.rs	a write of rows is marked to be handed on, as the lake's Postgres store marks one, until A2 (v32.2).
