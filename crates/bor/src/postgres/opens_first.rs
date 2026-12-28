@@ -43,6 +43,16 @@ fn again_said(said: &Said) -> Said {
     }
 }
 
+/// What a look at a partition's head came to.
+#[derive(PartialEq)]
+enum Found {
+    /// Read open.
+    Open,
+    /// Read let go, and opened by the look.
+    Opened,
+    NotOpen,
+}
+
 /// One look at a partition's head, and its open: what it came to, shared by
 /// all who wait for it, a failure too.
 #[derive(Default)]
@@ -186,22 +196,25 @@ impl PostgresStore {
             look,
             said: None,
         };
-        looking.said = Some(self.open_now(partition).map(|open| {
-            if open {
-                let at = self.held_at_tokens(partition);
+        // Read before the head: tokens that changed since may be of a move
+        // away and back, the head read open let go again.
+        let before = self.held_at_tokens(partition);
+        looking.said = Some(self.open_now(partition).map(|found| {
+            let at = self.held_at_tokens(partition);
+            if found == Found::Opened || (found == Found::Open && at == before) {
                 let mut slots = locked(&self.found_open.0);
                 slots.entry(partition.to_string()).or_default().found = Some(at);
             }
         }));
     }
 
-    /// Whether `partition`'s head is open here, opened where it was let go.
+    /// How `partition`'s head stands here, opened where it was let go.
     /// Its head is asked within the bound of a read made for another's act
     /// ([`Self::asked_or`]), with the timeline its database is on now. Where
     /// that is not the one this writer's token was made good on (M2 3.3), as
     /// between a take and its raise here, nothing is opened: the act is
     /// refused under the head's lock, and its look raises first.
-    fn open_now(&self, partition: &str) -> std::result::Result<bool, NotOpened> {
+    fn open_now(&self, partition: &str) -> std::result::Result<Found, NotOpened> {
         let good_on = self.fence.presented(partition).1;
         let head = format!(
             "SELECT state = '{LET_GO}', {IDENTITY} FROM book_partition_head WHERE partition = $1"
@@ -213,16 +226,22 @@ impl PostgresStore {
         );
         let row = read.map_err(|failed| self.head_unread(partition, &failed.to_string()))?;
         let Some(row) = row else {
-            return Ok(false);
+            return Ok(Found::NotOpen);
         };
         if !row.get::<_, bool>(0) {
-            return Ok(true);
+            // What a test arms to move the partition once its head is read.
+            meridian_changes::moves::points::reached("book.open.looked", partition)
+                .map_err(|why| self.head_unread(partition, &why))?;
+            return Ok(Found::Open);
         }
         if good_on.as_deref() != Some(row.get::<_, &str>(1)) {
-            return Ok(false);
+            return Ok(Found::NotOpen);
         }
         let opened = self.open_from_record(partition);
-        Ok(opened.map_err(NotOpened::Refused)?.is_some())
+        Ok(match opened.map_err(NotOpened::Refused)? {
+            Some(_) => Found::Opened,
+            None => Found::NotOpen,
+        })
     }
 
     /// Each partition the view gives this writer's group in this database,
