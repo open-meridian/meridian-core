@@ -4,10 +4,12 @@
 //! that asking again does not end, a record that does not decode among them,
 //! has none.
 
-use super::super::silent::Swept;
+use super::super::silent::{record, Swept};
 use super::*;
+use meridian_bor::store::{AttributesRead, Scope};
 use meridian_changes::moves::points;
 use meridian_changes::scratch::silence::Silence;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 /// `read` of `book`, delivered on `any` by a caller that waits a second, and
@@ -172,4 +174,47 @@ async fn a_read_of_every_account_is_told_when_to_ask_again_but_not_past_the_coun
         stands(&said);
     });
     blocking(move || drop(h));
+}
+
+/// A listing's first page at a member that holds no map yet, the record
+/// silent; then answering, and refusing its login the right to be read, told
+/// as an act's read of the owners is (87b8f4c3).
+#[test]
+fn a_listings_first_page_with_the_record_silent_is_told_when_to_ask_again() {
+    let h = databases_placing(2, None, &[]);
+    let (url, silent) = (h.record.to_string(), Arc::new(AtomicBool::new(false)));
+    let told = Arc::clone(&silent);
+    let member = record::asking(&h, move || match told.load(Ordering::SeqCst) {
+        true => Err("no route to host".into()),
+        false => postgres::Client::connect(&url, postgres::NoTls).map_err(|e| e.to_string()),
+    });
+    for d in 0..2 {
+        member
+            .database(d)
+            .look_out_of_reach()
+            .expect("the record answers");
+    }
+    silent.store(true, Ordering::SeqCst);
+    let listed = |book: &Spread| {
+        let read = AttributesRead {
+            scope: Scope::Everything,
+            account_id: String::new(),
+            since: None,
+            limit: 1,
+            cursor: String::new(),
+        };
+        book.attributes(&read).map(drop)
+    };
+    let said = refused(&member, listed);
+    assert!(said.contains("writer groups cannot be read"), "{said}");
+    hold_ended(&said);
+    for d in 0..2 {
+        member.database(d).names_through_record(Arc::new(|| {
+            let words = "permission denied for function ownership_items [sqlstate 42501]";
+            Err(meridian_changes::generation::Unread::NoRight(words.into()))
+        }));
+    }
+    let said = refused(&member, listed);
+    assert!(said.contains("[sqlstate 42501]"), "{said}");
+    hold_ended(&said);
 }

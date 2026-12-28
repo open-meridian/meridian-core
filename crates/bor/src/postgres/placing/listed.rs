@@ -30,7 +30,8 @@ impl PostgresStore {
         if let Some(at) = held() {
             return Ok(at);
         }
-        self.owners_in_record()?;
+        self.owners_in_record()
+            .map_err(StoreError::nothing_recorded)?;
         Ok(held().unwrap_or(0))
     }
 
