@@ -30,7 +30,7 @@ impl Mover {
                 && rows[d].tip().is_some_and(|its| {
                     its.let_go
                         && its.writer_group == Some(group)
-                        && (its.head, its.reach()) == (tip.head, tip.head)
+                        && its.whole_for(tip.head, Some(tip))
                 })
         };
         let held: Vec<usize> = (0..self.stores.len()).filter(|d| holds(*d)).collect();

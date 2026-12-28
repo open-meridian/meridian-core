@@ -818,13 +818,14 @@ impl Mover {
             return hold(words, Found::Waits);
         }
         let mut why = back_open::none_past(closed, &self.as_held(&rows)).err();
+        let copy = rows[self.number_of(here)].tip().cloned();
         for (d, (store, row_there)) in self.stores.iter().zip(rows).enumerate() {
             let held = row_there.token();
             let tip = row_there.tip().cloned().unwrap_or_default();
             read.push((store.named_here(), tip.head));
             // No row, no copy: absent, it reads the same as a close at 0.
             let left = tip.let_go || held.is_some_and(|held| held < row.token);
-            if !Arc::ptr_eq(store, here) && left && (tip.head, tip.reach()) == (closed, closed) {
+            if !Arc::ptr_eq(store, here) && left && tip.whole_for(closed, copy.as_ref()) {
                 if named.is_some_and(|named| named != d) {
                     others += 1;
                     continue;
