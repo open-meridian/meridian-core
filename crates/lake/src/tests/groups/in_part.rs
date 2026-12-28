@@ -115,6 +115,57 @@ async fn a_routed_write_recorded_in_part_keeps_a_fixed_keys_field() {
     assert!(recorded(&g, WEEKLY));
 }
 
+/// `refused`, a handler's answer, as the bus passes it on to its caller.
+async fn passed_on(refused: String) -> String {
+    let clock = Arc::new(ManualClock::at(NOW));
+    let bus = Bus::single("lake-1", Arc::new(MemoryBackend::new()), clock);
+    bus.serve(service::RECORD_PRICES, move |_| Err(refused.clone()));
+    let kind = "meridian.v1.RecordPricesRequest";
+    let answer = bus.call(service::RECORD_PRICES, kind, vec![], None, None);
+    match answer.await {
+        Err(BusError::HandlerFailed { detail, .. }) => detail,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Review landing-6 F1: a dataset left since its database cancelled the
+/// query, or had no room for its locks, is never read by the bus as a whole
+/// write refused for load, which its caller would send again whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_routed_write_recorded_in_part_is_not_passed_on_as_refused_for_load() {
+    let cancelled = || format!("db error: canceling {}", meridian_bus::CANCELLED_QUERY);
+    let full = || format!("db error: out of memory {}", meridian_bus::OUT_OF_LOCKS);
+    let whys: [fn(String) -> StoreError; 2] = [StoreError::Unavailable, |failed| {
+        StoreError::MayBeRecorded {
+            failed,
+            refused: Box::new(StoreError::RecordUnread("its seat".into())),
+        }
+    }];
+    let mut said = Vec::new();
+    for (why, words) in [
+        (whys[0], cancelled()),
+        (whys[0], full()),
+        (whys[1], cancelled()),
+        (whys[1], full()),
+    ] {
+        let g = two_groups();
+        let left = move |dataset: &str| match dataset {
+            HOURLY => Err(why(words.clone())),
+            _ => Ok(()),
+        };
+        let refused = passed_on(refused_of_three(&g, left, None).await).await;
+        assert!(recorded(&g, DAILY) && recorded(&g, WEEKLY));
+        let status = meridian_bus::read_refusal_status(&refused);
+        let (status, fields) = status.map(|(of, fields, _)| (of, fields)).unzip();
+        let again = meridian_bus::refusal_retry_after(&refused);
+        let named = refused.contains("db error: ");
+        said.push((status, fields.unwrap_or_default(), again, named));
+    }
+    let unavailable = Some(meridian_bus::RefusalStatus::Unavailable);
+    let its = vec!["prices[1].meta.source.dataset".to_string()];
+    assert_eq!(said, vec![(unavailable, its, None, true); 4]);
+}
+
 /// F8: a write's answer still reaches its caller: past the caller's
 /// deadline less the bus's `ANSWER_BACK`, a dataset is left untried.
 #[tokio::test(flavor = "multi_thread")]

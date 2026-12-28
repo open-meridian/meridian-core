@@ -7,7 +7,7 @@ use meridian_bus::routing::{self, asked};
 use meridian_changes::owning::facts;
 
 use super::*;
-use crate::store::{Result as StoreResult, ShardStamp, StoreError};
+use crate::store::{unmarked, Result as StoreResult, ShardStamp, StoreError};
 
 /// A write's rows as its request names them, for its refusals.
 pub(super) struct AsSent<'a> {
@@ -52,7 +52,7 @@ fn left_to_ask(left: &[(String, StoreError)], said: &Said, sent: &AsSent) -> Str
             let own = meridian_bus::read_refusal_status(&refused).map(|(_, fields, _)| fields);
             named.extend(own.unwrap_or_default());
         }
-        why.push(format!("dataset {dataset}: {failed}"));
+        why.push(format!("dataset {dataset}: {}", unmarked(failed)));
     }
     let done = said.reply.recorded + said.reply.restated + said.reply.unchanged;
     let words = format!(
