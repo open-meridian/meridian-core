@@ -897,7 +897,8 @@ impl HotStore {
 
 impl Store for HotStore {
     fn record(&self, dataset: &str, rows: Vec<Observation>, now_ns: i64) -> Result<Recorded> {
-        let sending = self.sending();
+        // No rows: nothing of it is compared at the database, or confirmed.
+        let sending = self.sending().filter(|_| !rows.is_empty());
         let (done, came) = Came::of(self, &[dataset], || {
             self.inner.record(dataset, rows, now_ns)
         });
@@ -915,10 +916,12 @@ impl Store for HotStore {
         now_ns: i64,
     ) -> Vec<Result<Recorded>> {
         let sending = self.sending();
+        let empty: Vec<bool> = parts.iter().map(Vec::is_empty).collect();
         let (done, came) = Came::of(self, &[dataset], || {
             self.inner.record_parts(dataset, parts, shards, now_ns)
         });
-        if done.iter().any(std::result::Result::is_ok) {
+        // A part with no rows confirms nothing: nothing of it was compared.
+        if (done.iter().zip(empty)).any(|(done, empty)| done.is_ok() && !empty) {
             self.confirmed(sending);
         }
         // Held in the parts' order, as they were numbered.

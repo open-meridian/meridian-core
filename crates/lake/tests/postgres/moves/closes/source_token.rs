@@ -244,6 +244,36 @@ fn a_source_found_let_go_is_switched_once_its_groups_take_is_raised() {
     assert_eq!(open_in(&a.urls, &range), [0]);
 }
 
+/// A sweep says how many moves it left standing: one whose source is let go,
+/// its group's seat taken in the record and the raise held back. With the
+/// raise released, the next finishes it and leaves none. A mover whose seat
+/// another has taken counts none: they are that one's.
+#[test]
+fn a_sweep_says_how_many_moves_it_left_standing() {
+    let (a, record, range) = of_group_1("lake-left-standing");
+    let by = let_go_then_taken(&a, &record, &range);
+    let mover = |holder: &str| {
+        a.mover()
+            .through_record(opener(&record), taken_by(&record, holder))
+    };
+    let deposed = mover("lake-0-next");
+    let swept = deposed.look();
+    assert!(swept.ended.is_empty(), "{swept:?}");
+    assert_eq!(swept.standing, Some(1));
+    assert_eq!(recorded(&record, &range), (1, Some((0, 0))), "left moving");
+    let next = mover("lake-0-later");
+    assert_eq!(deposed.look().standing, Some(0), "another's to finish");
+    assert_eq!(recorded(&record, &range), (1, Some((0, 0))), "left moving");
+    a.ones[1].take_over(&by).expect("its take raised");
+    let swept = next.look();
+    assert!(
+        matches!(&swept.ended[..], [Ended::Moved(_), ..]),
+        "{swept:?}"
+    );
+    assert_eq!(swept.standing, Some(0), "{swept:?}");
+    assert_eq!(recorded(&record, &range).1, None);
+}
+
 /// Its group's seat taken and raised while the range is copied: the move is
 /// undone in the run it was asked in, and the range written.
 #[test]

@@ -1,6 +1,5 @@
 # Interims (S4), generated from the INTERIM(vNN) markers by `tools/code_structure.py interims --write`. Roadmap version: v31b.
 # version	place	reason
-v32	crates/bor-bin/src/main.rs	a move cut by its mover's restart is tried again only by this minute's sweep where the first look finds the source's raise a moment late, and until then the item is refused with "ask again", until a move left standing is looked at again sooner, before v32's release
 v32	crates/bor/src/children_owed.rs	the listing asks every database, so while one is silent no pass is made, not even over the accounts of the others: no child is made and no booking posted or held by the sweep until it answers, which it then does for all; ended by a listing that says which databases did not answer
 v32	crates/bor/src/decide.rs	this is asked before the command's key is looked up, so one recorded already and sent again while the instrument store is silent is told nothing was recorded, and answered its first reply once the store answers; until the key is looked up first
 v32	crates/bor/src/group_commit.rs	a command carries no deadline, so one waiting behind a slow or hung batch is decided and recorded after its caller has gone (the record-store spec's section 13, row 4), until v32 item 2 bounds the book's lane by it
@@ -65,7 +64,6 @@ v32	crates/dashboard-admin/src/component_health.rs	both notices go when v32 take
 v32	crates/dashboard-admin/src/tools.rs	row 1's widget catalogue, held until L2's core build serves it
 v32	crates/dashboard-admin/src/tools.rs	row 16's read, held until its build after the lake lane (A4) serves it
 v32	crates/domain/src/declaration.rs	an upload's egress_hosts are not read, so its version
-v32	crates/lake-bin/src/main.rs	a move cut by its mover's restart is tried again only by this minute's sweep where the first look finds the source's raise a moment late, and until then the item is refused with "ask again", until a move left standing is looked at again sooner, before v32's release
 v32	crates/lake-bin/src/main.rs	the lake's hand-on of a write of rows, and the pre-route before it, are set up here, until A2 (v32.2) has each write's asker address its owners.
 v32	crates/lake/src/hot/counts.rs	the read off the asker's path, with [`Count`] and [`Turn`], is deleted by M4 stage 2, whose catalogue keeps the counts bounded by keys and answers them.
 v32	crates/lake/src/memory.rs	a write of rows is marked to be handed on, as the lake's Postgres store marks one, until A2 (v32.2).

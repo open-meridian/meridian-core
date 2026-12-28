@@ -46,6 +46,7 @@ use std::time::{Duration, Instant};
 use meridian_changes::as_read::AsRead;
 use meridian_changes::assignment::{self, Assigned, Change, Item, NotSet, Seated};
 use meridian_changes::groups::Groups;
+use meridian_changes::moves::looks::{self, Swept};
 pub use meridian_changes::moves::{Asked, Settings};
 use meridian_changes::seat::Seat;
 use meridian_changes::under_way::{Marked, UnderWay};
@@ -483,11 +484,20 @@ impl Mover {
     }
 
     /// [`Self::finish_or_undo`], and the ranges it left as they are: held,
-    /// or not finished this time; and the databases that did not answer it.
-    fn finished_or_held(&self) -> (Vec<Ended>, BTreeSet<String>, Silent) {
+    /// or not finished this time; the databases that did not answer it; and
+    /// the ranges the record held `moving` that it did not finish, none
+    /// where they were not read.
+    fn finished_or_held(
+        &self,
+    ) -> (
+        Vec<Ended>,
+        BTreeSet<String>,
+        Silent,
+        Option<BTreeSet<String>>,
+    ) {
         let (mut left, mut silent) = (BTreeSet::new(), Silent::default());
         let Some((open, _)) = &self.record else {
-            return (Vec::new(), left, silent);
+            return (Vec::new(), left, silent, Some(BTreeSet::new()));
         };
         let alone = self.one.lock().expect("moves poisoned");
         // Under the lock every move takes: given up on in time.
@@ -498,7 +508,7 @@ impl Mover {
             Ok(listed) => listed,
             Err(failed) => {
                 tracing::warn!(%failed, "the record's moves were not read: none finished or undone");
-                return (Vec::new(), left, silent);
+                return (Vec::new(), left, silent, None);
             }
         };
         // The rows each database holds, read once: a row the record holds
@@ -520,7 +530,7 @@ impl Mover {
             })
             .collect();
         let points = self.points_kept(&silent);
-        let mut finished = Vec::new();
+        let (mut finished, mut unfinished) = (Vec::new(), BTreeSet::new());
         let mut past = 0;
         for held in &listed.items {
             let partition = held.item.clone();
@@ -558,6 +568,9 @@ impl Mover {
                         .map(|ended| ended.filter(|ended| ended.moved_to() != Some(named)))
                 }
             };
+            if held.assigned.moving_to.is_some() && !matches!(done, Ok(Some(_))) {
+                unfinished.insert(partition.clone());
+            }
             match done {
                 // Its finish first: it brings what its source holds.
                 Ok(ended) => {
@@ -593,7 +606,7 @@ impl Mover {
         // Last: a source let go just now keeps its latest versions no longer.
         self.let_go_listed(&listed.items, &mut silent);
         self.say_past(past);
-        (finished, left, silent)
+        (finished, left, silent, Some(unfinished))
     }
 
     /// `partition`, its last move owed nothing more, looked for in the other
@@ -875,19 +888,6 @@ impl Mover {
             if let Some(store) = self.stores.get(database as usize) {
                 store.held_as_found(partition);
             }
-        }
-    }
-
-    /// The control group's sweep, at start and each minute after: each move
-    /// the record holds `moving` finished or undone, and each open it owes
-    /// made, whatever the count of writer groups (M2 4.2, Crashes); with
-    /// several, the moves a changed count calls for after
-    /// ([`Self::rebalance`]). Says what each move ended as.
-    pub fn sweep(&self) -> Vec<Ended> {
-        if self.groups.several() {
-            self.rebalance()
-        } else {
-            self.finish_or_undo()
         }
     }
 

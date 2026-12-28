@@ -10,7 +10,7 @@ use super::*;
 #[derive(Default)]
 pub(super) struct Silent {
     pub(super) databases: BTreeSet<usize>,
-    record: bool,
+    pub(super) record: bool,
 }
 
 impl Silent {
