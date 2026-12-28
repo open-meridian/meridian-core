@@ -149,14 +149,10 @@ fn a_move_by_hand_goes_by_the_group_the_record_names_and_not_an_old_heads() {
     )
     .through_record(Arc::new(|| Err("no route to host".into())), fixed(seat));
     for target in [0, 1] {
-        let refused = ask(&silent, target);
-        assert!(
-            matches!(
-                refused,
-                Err(meridian_bor::store::StoreError::Unavailable(_))
-            ),
-            "{refused:?}"
-        );
+        let refused = meridian_bus::routing::asked::within_any(|| {
+            ask(&silent, target).map_err(|refused| refused.on_the_bus())
+        });
+        crate::routed::hold_ended(&refused.unwrap_err());
     }
 }
 
