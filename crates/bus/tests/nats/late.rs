@@ -90,3 +90,43 @@ async fn a_late_request_that_names_no_deadline_is_served_as_before() {
     let left = sent(&topic, 60 * SECOND, false).await.unwrap();
     assert!(left > Duration::from_secs(8), "{left:?}");
 }
+
+/// A write passed on to its owner, of an asker whose clock is 40 s ahead: the
+/// owner gives it what the passing member left of its 5 s, never the whole of
+/// them again (M3 4.4).
+#[tokio::test]
+async fn a_passed_write_is_given_no_more_than_the_passing_member_left() {
+    let instance = format!("store-{}", mark("left"));
+    let write = topic("command.record");
+    let passed = Arc::new(AtomicUsize::new(0));
+    let mut members = Vec::new();
+    for group in 0..2u32 {
+        let member = bus(&instance).await;
+        member.hand_writes_on(group, {
+            let write = write.clone();
+            move |topic| topic == write
+        });
+        let passed = Arc::clone(&passed);
+        member.route_writes_by(move |_, _| {
+            if group == 0 {
+                passed.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            Some(1)
+        });
+        says_what_is_left(&member, &write);
+        members.push(member);
+    }
+    settle().await;
+    // Until group 0's member took one: either may.
+    for _ in 0..40 {
+        let before = passed.load(Ordering::SeqCst);
+        let left = sent(&write, -40 * SECOND, true).await.unwrap();
+        assert!(left <= Duration::from_secs(5), "{left:?}");
+        if passed.load(Ordering::SeqCst) > before {
+            assert!(left <= Duration::from_secs(4), "{left:?}");
+            return;
+        }
+    }
+    panic!("group 0's member was given none of forty");
+}

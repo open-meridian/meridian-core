@@ -1,10 +1,38 @@
-//! How much longer a request's caller waits, as its receiver counts it once,
-//! at receipt (M3 4.3): from the two times its sender put on it by one clock,
-//! never by comparing the sender's deadline with the receiver's own time.
+//! How much longer a request's caller waits: the pair of times each hop
+//! stamps by its own clock ([`stamp`], M3 4.4), and what its receiver counts
+//! from them once, at receipt ([`at_receipt`], M3 4.3), never by comparing
+//! the sender's deadline with the receiver's own time.
 
 use std::time::Duration;
 
+use meridian_clock::Clock;
+use meridian_domain::v1::Envelope;
 use meridian_pb::v1::MessageMeta;
+use prost::Message as _;
+
+/// The pair of a request sent at `now_ns` by this hop's clock, whose own
+/// deadline leaves it `left`: every send's, a re-send's and a relay's.
+pub(crate) fn stamp(meta: &mut MessageMeta, now_ns: i64, left: Duration) {
+    meta.published_at_ns = now_ns;
+    meta.deadline_ns = crate::router::deadline_after(now_ns, left);
+}
+
+/// What follows an encoded request a member passes on, unread but for its
+/// pair, which is then this hop's ([`stamp`]): a field given twice is read as
+/// its last, so nothing else in it is written again, a field this release
+/// does not know included. Nothing where this member has no clock.
+pub(crate) fn pair(clock: Option<&std::sync::Arc<dyn Clock>>, left: Duration) -> Vec<u8> {
+    let Some(clock) = clock else {
+        return Vec::new();
+    };
+    let mut meta = MessageMeta::default();
+    stamp(&mut meta, clock.now_ns(), left);
+    let pair = Envelope {
+        meta: Some(meta),
+        ..Default::default()
+    };
+    pair.encode_to_vec()
+}
 
 /// What is left of the wait of a request received at `now_ns` on this
 /// member's clock, counted from its receipt:
@@ -46,6 +74,33 @@ pub(crate) fn at_receipt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The envelope is read back whole, its pair alone the passing hop's.
+    #[test]
+    fn a_request_passed_on_keeps_all_but_its_pair() {
+        let mut asked = Envelope {
+            meta: Some(MessageMeta {
+                message_id: "m-1".into(),
+                publisher_instance_id: "sidecar-1".into(),
+                account_scope: vec!["ACC-1".into(), "ACC-2".into()],
+                account_scope_applies: true,
+                published_at_ns: SENT + 40 * SECOND,
+                deadline_ns: SENT + 45 * SECOND,
+                ..Default::default()
+            }),
+            payload_type: "meridian.v1.RecordPricesRequest".into(),
+            payload: vec![1, 2, 3],
+        };
+        let mut request = asked.encode_to_vec();
+        // Field 99 of the envelope, 7: one this release does not know.
+        request.extend([0x98, 0x06, 0x07]);
+        let clock: std::sync::Arc<dyn Clock> =
+            std::sync::Arc::new(meridian_clock::ManualClock::at(SENT));
+        let passed = [request, pair(Some(&clock), Duration::from_secs(3))].concat();
+        let meta = asked.meta.as_mut().unwrap();
+        (meta.published_at_ns, meta.deadline_ns) = (SENT, SENT + 3 * SECOND);
+        assert_eq!(Envelope::decode(passed.as_slice()).unwrap(), asked);
+    }
 
     const SECOND: i64 = 1_000_000_000;
     /// When the request below was sent, by its sender's clock.

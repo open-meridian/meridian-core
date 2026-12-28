@@ -6322,12 +6322,17 @@ impl Lake {
     ) -> Result<meridian_domain::v1::ShardTookOver, String> {
         // Answered inside the sidecar's wait, counted from when it sent the
         // take, the way back allowed for, or not recorded at all (reviews
-        // c5a2 L1, c5a3 L1).
+        // c5a2 L1, c5a3 L1). One its bus sent again says when it was sent
+        // again: it ends with the request's own deadline where that is the
+        // sooner (M3 4.4).
         let sent_at = envelope
             .meta
             .as_ref()
             .map_or(0, |meta| meta.published_at_ns);
-        let until = take_deadline(std::time::Instant::now(), self.clock.now_ns(), sent_at);
+        let mut until = take_deadline(std::time::Instant::now(), self.clock.now_ns(), sent_at);
+        if let Some(ends) = meridian_bus::read_after::deadline() {
+            until = until.min(ends.checked_sub(TAKE_ANSWER_BACK).unwrap_or(ends));
+        }
         self.take_shard_until(request, envelope, until)
     }
 

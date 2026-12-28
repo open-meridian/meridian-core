@@ -112,7 +112,7 @@ pub struct Stamp {
     /// shard generation and routed tokens, the publisher's sequence pair,
     /// and the act and scope statements' bytes. A stamp that sets one sends
     /// it. Of these core stamps only the deadline itself: a request's
-    /// `deadline_ns`, beside its sending, where its stamp gives none
+    /// `deadline_ns`, beside its sending, no later than its stamp gives
     /// (contract 31, row 1; `Bus::asked`).
     pub deadline_ns: i64,
     pub shard_generation: u32,
@@ -431,6 +431,8 @@ struct Routing {
     group: u32,
     backend: Arc<dyn Backend>,
     timeout: Duration,
+    /// This member's clock, which stamps what it hands on.
+    clock: Arc<dyn Clock>,
 }
 
 /// What a write's owning group is, read from its request (step 3d).
@@ -793,6 +795,7 @@ impl Bus {
             group,
             backend: Arc::clone(self.backend_for(internal)),
             timeout: self.default_timeout,
+            clock: Arc::clone(&self.clock),
         });
         let handed_on = handed_on(Arc::clone(&self.handlers), writes);
         self.backend_for(internal).serve_group(
@@ -1198,7 +1201,7 @@ impl Bus {
             .get(&asking::served_here(topic, owner))
             .cloned();
 
-        let timeout = timeout.unwrap_or(self.default_timeout);
+        let timeout = self.wait_of(timeout, stamp);
         let envelope =
             self.request_of(topic, payload_type, payload, correlation_id, timeout, stamp);
 
@@ -2223,7 +2226,7 @@ fn hand_unless_refusing(
 /// or its refusal word for word. An owner that does not answer -- none
 /// serving, mid-failover, or past the caller's deadline -- is refused
 /// UNAVAILABLE, which the caller may ask again.
-fn hand(route: &Routing, group: u32, topic: &str, envelope: Envelope) -> HandlerReply {
+fn hand(route: &Routing, group: u32, topic: &str, mut envelope: Envelope) -> HandlerReply {
     let unavailable = |why: String| {
         crate::refusal_with_status(
             crate::RefusalStatus::Unavailable,
@@ -2243,6 +2246,9 @@ fn hand(route: &Routing, group: u32, topic: &str, envelope: Envelope) -> Handler
         return Err(unavailable(
             "the caller's deadline left no time to hand it on".into(),
         ));
+    }
+    if let Some(meta) = envelope.meta.as_mut() {
+        crate::time_left::stamp(meta, route.clock.now_ns(), timeout);
     }
     let started = std::time::Instant::now();
     let answered = handle.block_on(route.backend.request_to_group(

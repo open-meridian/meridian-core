@@ -15,6 +15,8 @@ use crate::routing::{Token, ANY};
 mod named;
 #[path = "asking_owner_twice_tests.rs"]
 mod owner_twice;
+#[path = "asking_pair_tests.rs"]
+mod pair;
 #[path = "asking_reading_tests.rs"]
 mod reading;
 
@@ -792,7 +794,7 @@ fn a_routed_token_replaces_the_one_its_item_held_and_keeps_the_others() {
         owner: "g1".into(),
         routed: Some(Token::new(2, 7).routed("a")),
     };
-    let sent = stamped(&envelope, &to);
+    let sent = stamped(&envelope, &to, 0, Duration::ZERO);
     let tokens: Vec<(String, u32, u64)> = sent
         .meta
         .unwrap()

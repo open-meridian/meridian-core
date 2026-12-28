@@ -160,6 +160,20 @@ fn looking_up(deadline: &Deadline) -> Deadline {
 }
 
 impl Bus {
+    /// How long this bus waits for a request asked with `timeout`, its
+    /// default where that is none: no later than the deadline its `stamp`
+    /// carries, by this bus's clock.
+    pub(super) fn wait_of(&self, timeout: Option<Duration>, stamp: &super::Stamp) -> Duration {
+        let wait = timeout.unwrap_or(self.default_timeout);
+        match stamp.deadline_ns {
+            0 => wait,
+            ends => {
+                let left = ends.saturating_sub(self.clock.now_ns());
+                wait.min(Duration::from_nanos(u64::try_from(left).unwrap_or(0)))
+            }
+        }
+    }
+
     /// What a server of the broker has refused this bus of `topic` on the
     /// connection it has now ([`crate::backend::Backend::refused`]): its
     /// subscription to it, and its publishes to it.
@@ -348,7 +362,7 @@ impl Bus {
         let Some(row) = routing::row(topic).filter(|_| routing::is_owner(segment)) else {
             return Err(BusError::NotPublishable(format!("{topic} to {segment:?}")));
         };
-        let timeout = timeout.unwrap_or(self.default_timeout);
+        let timeout = self.wait_of(timeout, stamp);
         let deadline = Deadline::after(timeout);
         let envelope = self.request_of(topic, payload_type, payload, None, timeout, stamp);
         let (item, account) = item_of(&row, &routing::items_of(topic, &envelope));
@@ -394,11 +408,9 @@ impl Bus {
         let message_id = uuid::Uuid::new_v4().to_string();
         let mut meta = self.meta(&message_id, topic, correlation_id, None, stamp);
         // Contract 31, row 1: a request core sends carries when its caller
-        // stops waiting, beside its sending, unless its stamp carries one
-        // already. Nothing is refused on it in 31 (P31b-0, item 2).
-        if meta.deadline_ns == 0 {
-            meta.deadline_ns = super::deadline_after(meta.published_at_ns, timeout);
-        }
+        // stops waiting, beside its sending.
+        let sent_at_ns = meta.published_at_ns;
+        crate::time_left::stamp(&mut meta, sent_at_ns, timeout);
         Envelope {
             meta: Some(meta),
             payload_type: payload_type.to_string(),
@@ -523,9 +535,8 @@ impl Bus {
         let mut held = false;
         loop {
             let left = deadline.left();
-            let answered = backend
-                .request_to(topic, &sent.owner, stamped(&envelope, &sent), left)
-                .await;
+            let attempt = stamped(&envelope, &sent, self.clock.now_ns(), left);
+            let answered = backend.request_to(topic, &sent.owner, attempt, left).await;
             let heard = match &answered {
                 Ok(_) => Heard::Final,
                 Err(BusError::NoHandler(_)) => Heard::NoResponders,
@@ -607,10 +618,14 @@ impl Bus {
     }
 }
 
-/// The request as sent to `to`: its routed token stamped (M2 section 5
-/// rule 2), on writes as on reads.
-fn stamped(envelope: &Envelope, to: &Address) -> Envelope {
+/// The request as sent to `to` at `now_ns`: its routed token stamped (M2
+/// section 5 rule 2), on writes as on reads, and this attempt's own pair of
+/// times, which end with what the request's deadline leaves (M3 4.4).
+fn stamped(envelope: &Envelope, to: &Address, now_ns: i64, left: Duration) -> Envelope {
     let mut envelope = envelope.clone();
+    if let Some(meta) = envelope.meta.as_mut() {
+        crate::time_left::stamp(meta, now_ns, left);
+    }
     if let (Some(meta), Some(routed)) = (envelope.meta.as_mut(), to.routed.as_ref()) {
         meta.routed_tokens.retain(|held| held.item != routed.item);
         meta.routed_tokens.push(routed.clone());

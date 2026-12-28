@@ -17,7 +17,8 @@ fn stamp() -> Stamp {
     Stamp {
         acting_for_subject: "https://directory.example.org|8812".into(),
         acting_for_kind: SubjectKind::Person as i32,
-        deadline_ns: 1_900_000_000_000_000_000,
+        // By the clock [`bus`] keeps, inside its default wait.
+        deadline_ns: 2_000_000_000,
         shard_generation: 7,
         routed_tokens: vec![
             RoutedToken {
@@ -132,9 +133,7 @@ async fn a_stamped_command_carries_every_new_field_and_so_does_its_envelope_on_t
 
 /// Contract 31, row 1 (P31b-2): a request core sends carries its deadline
 /// beside its sending -- when its caller stops waiting, by the bus's own
-/// clock -- and a deadline its stamp already carries is kept. An event is
-/// awaited by nobody and carries none. Nothing is refused on it (P31b-0,
-/// item 2).
+/// clock. An event is awaited by nobody and carries none.
 #[tokio::test]
 async fn a_request_carries_its_deadline_beside_its_sending_and_an_event_none() {
     let backend = Arc::new(MemoryBackend::new());
@@ -175,6 +174,33 @@ async fn a_request_carries_its_deadline_beside_its_sending_and_an_event_none() {
         .meta
         .expect("a meta");
     assert_eq!(published.deadline_ns, 0);
+}
+
+/// A stamp's own deadline ends a request no later than this hop's wait does,
+/// and ends its asker's wait with it where it is the sooner (M3 4.4).
+#[tokio::test]
+async fn a_stamps_deadline_is_carried_no_later_than_the_hops_own_wait() {
+    let backend = Arc::new(MemoryBackend::new());
+    let sidecar = bus("sidecar-1", &backend);
+    let topic = "platform.street.query.list-custodial-positions";
+    answer_with_the_meta(&sidecar, topic);
+    let second = std::time::Duration::from_secs(1);
+    for (stamped, carried) in [
+        (0, 1_000_001_000),
+        (500_000_000, 500_000_000),
+        (1_900_000_000_000_000_000, 1_000_001_000),
+    ] {
+        let stamp = Stamp {
+            deadline_ns: stamped,
+            ..Stamp::default()
+        };
+        let (_, asked) = sidecar
+            .call_stamped(topic, "", Vec::new(), None, Some(second), &stamp)
+            .await
+            .expect("answered");
+        let meta = MessageMeta::decode(asked.as_slice()).expect("a meta");
+        assert_eq!(meta.deadline_ns, carried, "of {stamped}");
+    }
 }
 
 /// Contract 31, row 74 (P31b-2): a request core sends for a person names

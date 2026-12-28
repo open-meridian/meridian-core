@@ -3761,7 +3761,11 @@ async fn m11_a_move_between_groups_is_opened_whichever_member_was_asked_and_the_
         meridian_pb::v1::SubjectKind::Person as i32
     );
     assert!(open.deadline_ns > open.published_at_ns, "{open:?}");
-    assert_eq!(open.deadline_ns, zero.deadline_from(open.published_at_ns));
+    // What its own deadline leaves as it is sent, never later (M3 4.4).
+    assert!(
+        open.deadline_ns <= zero.deadline_from(open.published_at_ns),
+        "{open:?}"
+    );
     send(&zero, SET_ACCOUNT_ATTRIBUTE, &set("third"), Some(PERSON))
         .await
         .expect("written once the sweep opened it");

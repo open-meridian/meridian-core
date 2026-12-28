@@ -1286,6 +1286,7 @@ impl NatsBackend {
                 let delivered = delivered.clone();
                 let route = route.clone();
                 let sender = sender.clone();
+                let clock = Arc::clone(&clock);
                 // How long it took is counted from here, its turn included.
                 let asked_at = std::time::Instant::now();
 
@@ -1301,8 +1302,9 @@ impl NatsBackend {
                     let _unanswered = unanswered;
                     // Another writer group's write, as the request says (step
                     // 3d; section 6.7): passed to its owner as it came, its
-                    // caller's reply address kept and what is left of its
-                    // wait, so the owner answers the caller; nothing held or
+                    // caller's reply address kept, and what is left of its
+                    // wait by this member's own clock (M3 4.4), so the owner
+                    // answers the caller; nothing held or
                     // waited on here. Decided off the runtime: the owner's
                     // record may be read.
                     if let Some(route) = route {
@@ -1328,14 +1330,16 @@ impl NatsBackend {
                                 crate::owners::WRITER_GROUP_HEADER,
                                 group.to_string().as_str(),
                             );
+                            // What is left of it, the owner's to keep.
+                            let mut pair = Vec::new();
                             if let Some(deadline) = deadline {
                                 let left = deadline
-                                    .saturating_duration_since(std::time::Instant::now())
-                                    .as_millis()
-                                    .max(1);
-                                // What is left of it, the owner's to keep.
-                                headers.insert(TIMEOUT_HEADER, left.to_string().as_str());
+                                    .saturating_duration_since(std::time::Instant::now());
+                                let ms = left.as_millis().max(1).to_string();
+                                headers.insert(TIMEOUT_HEADER, ms.as_str());
+                                pair = crate::time_left::pair(clock.get(), left);
                             }
+                            let passed = [&passed[..], &pair].concat().into();
                             let named = sender.read().expect("sender poisoned").clone();
                             let internal = crate::routing::request_subject(
                                 &internal,
