@@ -204,7 +204,8 @@ def run(image: str, user, group, env: dict, text: str, path: str | None, files: 
         said = (ran.stdout + ran.stderr).strip()
         return ran.returncode == 0 and ran.stdout.strip().endswith(RAN), said
     finally:
-        subprocess.run(["docker", "rm", "--force", cid], capture_output=True)
+        # With the volume its image declares: an unnamed one is left otherwise.
+        subprocess.run(["docker", "rm", "--force", "--volumes", cid], capture_output=True)
 
 
 def starts(text: str, fullname: str) -> list[tuple]:
