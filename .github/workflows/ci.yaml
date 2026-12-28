@@ -689,13 +689,17 @@ jobs:
             artifacts: images test-images
             images: runtime tests interop
             timeout: 20
-          # The stores' Postgres suites, some to a leg (the Makefile's
-          # STORE_LEG_1 and STORE_LEG_2).
+          # The stores' Postgres suites, a third of each to a leg (the
+          # Makefile's STORE_LEG).
           - stage: stores-1
             artifacts: test-images
             images: tests
             timeout: 30
           - stage: stores-2
+            artifacts: test-images
+            images: tests
+            timeout: 30
+          - stage: stores-3
             artifacts: test-images
             images: tests
             timeout: 30

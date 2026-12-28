@@ -608,7 +608,7 @@ def self_test() -> int:
     # A docs-only pull request: the fast tier alone.
     docs = plan("pull_request", ["INSTALL.md"])
     assert docs["full"] == "false"
-    assert [leg["stage"] for leg in json.loads(docs["stages"])["include"]] == ["tests", "broker dashboards", "stores-1", "stores-2"]
+    assert [leg["stage"] for leg in json.loads(docs["stages"])["include"]] == ["tests", "broker dashboards", "stores-1", "stores-2", "stores-3"]
     assert [cluster_name(r) for r in json.loads(docs["clusters"])["include"]] == ["e2e-cluster-k3d (e2e-cluster)"]
     assert docs["harness_any"] == "false" and docs["clusters_left_any"] == "true"
     assert docs["clusters_first_any"] == "false" and docs["clusters_short"] == docs["clusters"]
@@ -794,16 +794,24 @@ def self_test() -> int:
     planted = makefile.replace("test-sim-ownership SIM_LEG=2", "test-sim-ownership SIM_LEG=1", 1)
     assert planted != makefile and any("SIM_LEG_2 is not run" in m for m in sim_check(planted, searches, stages))
     assert {"sim-1", "sim-2"} <= set(select(["crates/sim/src/ownership/tests.rs"])["stages"])
-    # The stores' suites by leg, by the same check: one in no leg, one in
-    # both, and a leg another leg's stage runs, each refused.
-    suites = store_suites(here)
-    assert len(suites) > 1 and store_check(makefile, suites, stages) == [], store_check(makefile, suites, stages)
-    assert any("the store suite meridian-added is in no leg" in m
-               for m in store_check(makefile, [*suites, "meridian-added"], stages))
-    planted = makefile.replace("STORE_LEG_2 := ", "STORE_LEG_2 := meridian-bor ", 1)
-    assert any("meridian-bor is in STORE_LEG_1 and STORE_LEG_2" in m for m in store_check(planted, suites, stages))
-    planted = makefile.replace("test-store STORE_LEG=2", "test-store STORE_LEG=1", 1)
-    assert planted != makefile and any("STORE_LEG_2 is not run" in m for m in store_check(planted, suites, stages))
+    # The stores' suites by leg, a share of every suite each: a leg ci-local
+    # or CI does not run, one run twice, one passing another's number or
+    # another count, and one that runs named suites alone, each refused.
+    legs = [leg["stage"] for leg in STAGE_LEGS]
+    assert store_check(makefile, stages, legs) == [], store_check(makefile, stages, legs)
+    for last in ("stores-3", "stores-1"):
+        rest = [s for s in stages if s != last]
+        assert store_check(makefile, rest, legs), last
+        assert any("of CI's legs are" in m for m in store_check(makefile, stages, [s for s in legs if s != last])), last
+        assert store_check(makefile, rest, [s for s in legs if s != last]), last
+    assert any("of CI's legs are" in m for m in store_check(makefile, stages, [*legs, "stores-2"]))
+    assert store_check(makefile, [s for s in stages if "stores" not in s], [s for s in legs if "stores" not in s])
+    for call in ("STORE_LEG=1/3", "STORE_LEG=2/4", "STORE_LEG=2", 'STORE_LEG=2/3 STORE_LEG_SUITES="meridian-bor"', ""):
+        planted = makefile.replace("test-store STORE_LEG=2/3", f"test-store {call}".rstrip(), 1)
+        assert planted != makefile and any("stage-stores-2 does not make test-store STORE_LEG=2/3" in m
+                                           for m in store_check(planted, stages, legs)), call
+    twice = "\t@$(MAKE) --no-print-directory test-store STORE_LEG=2/3\n"
+    assert store_check(makefile.replace(twice, twice * 2, 1), stages, legs)
     for job in ("ci-local", "release-candidate"):
         for gate in GATING:
             block = jobs_of(workflow)[job]

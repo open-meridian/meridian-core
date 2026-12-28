@@ -22,6 +22,8 @@ of `make e2e-harness-check`.
   node's container state (restarts, exit code, OOMKilled) and its log's first
   and last 200 lines (e2e/cluster/node-state.sh), as the watchdog's evidence does for
   every node (v31a item 11).
+- tools/store-suites.sh: a CI leg's share of every store suite reaches
+  nextest, and a run of no leg asks for whole suites.
 - the Makefile's e2e-cluster-k3d: a failed run says every node container's
   state and its log's last 200 lines into .e2e-k3d-nodes.log before the
   cluster is removed (PR CI 49179482006: a node's k3s restarted mid-run and
@@ -600,6 +602,62 @@ class TestDatabaseDown(unittest.TestCase):
             between = after[:after.index("$(COMPOSE_TEST) down")]
             self.assertNotRegex(between, r"\bexit\b", f"{target} ends a failed run before its test database is down")
             self.assertNotIn(" -v", after[after.index("$(COMPOSE_TEST) down"):].split("\n")[0])
+
+
+class StoreShares(unittest.TestCase):
+    """tools/store-suites.sh and tools/run-tests.sh with cargo-nextest stood
+    in for: a CI leg asks for its share of every suite, and a run of no leg
+    for whole suites."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="store-shares-")
+        self.suites = subprocess.run(["bash", os.path.join(TOOLS, "store-suites.sh"), "list"], check=True,
+                                     capture_output=True, text=True).stdout.split()
+        with open(os.path.join(self.root, "manifest.tsv"), "w") as f:
+            f.writelines(f"{suite}\ttest\tpostgres\t/w\t/w/target/{suite}\n" for suite in self.suites)
+        os.symlink(os.path.join(TOOLS, "run-tests.sh"), os.path.join(self.root, "run-tests"))
+        # Each run writes its JUnit where nextest keeps it.
+        stub(self.root, "cargo-nextest", f'''
+echo "$@" >>"{self.root}/asked"
+mkdir -p "{self.root}/target/nextest/ci"
+sleep 0.01
+echo "<testsuites/>" >"{self.root}/target/nextest/ci/junit.xml"
+''')
+        os.mkdir(os.path.join(self.root, "junit"))
+
+    def tearDown(self):
+        shutil.rmtree(self.root)
+
+    def asked(self, *args):
+        env = dict(os.environ, PATH=f"{self.root}:{os.environ['PATH']}", MERIDIAN_TESTS_DIR=self.root,
+                   MERIDIAN_JUNIT_DIR=os.path.join(self.root, "junit"), NEXTEST_PROFILE="ci")
+        done = subprocess.run(["bash", os.path.join(TOOLS, "store-suites.sh"), *args], capture_output=True,
+                              text=True, env=env)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        with open(os.path.join(self.root, "asked")) as f:
+            lines = f.read().splitlines()
+        os.remove(os.path.join(self.root, "asked"))
+        return lines
+
+    def test_a_leg_asks_for_its_share_of_every_suite(self):
+        lines = self.asked("--leg", "2/3")
+        self.assertEqual(len(lines), len(self.suites))
+        for suite, line in zip(self.suites, lines):
+            self.assertIn(f"binary_id({suite}::postgres) --partition slice:2/3", line)
+        # The filters stay filters, after nextest's own options.
+        self.assertRegex(lines[self.suites.index("meridian-member")], r"slice:2/3 -- grants:: ")
+
+    def test_a_run_of_no_leg_asks_for_whole_suites(self):
+        self.assertEqual(len(self.asked()), len(self.suites))
+        named = self.asked("meridian-bor", "meridian-lake")
+        self.assertEqual(len(named), 2)
+        self.assertNotIn("--partition", "".join(self.asked() + named))
+
+    def test_the_legs_of_one_checkout_keep_a_junit_each(self):
+        self.asked("--leg", "1/3", "meridian-bor")
+        self.asked("--leg", "2/3", "meridian-bor")
+        self.assertEqual(sorted(os.listdir(os.path.join(self.root, "junit"))),
+                         ["meridian-bor.test.postgres.1.xml", "meridian-bor.test.postgres.2.xml"])
 
 
 class ImageLoad(unittest.TestCase):
