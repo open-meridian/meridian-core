@@ -72,17 +72,24 @@ fn store_reads(accounts: &[&String]) -> Arc<AtomicU64> {
     reads
 }
 
-/// A partition moved to group 0, which released an order in it, with group
+/// A partition moved to group 0, which placed an order in it, with group
 /// 1's member told nothing and the record silent to it. It commits in
 /// another partition, which confirms its seat; one lease duration after it
-/// read the moved partition's book, neither that book nor what a block's
-/// booking reads of its order is the one it holds.
+/// read the moved partition's book, that book is not the one it holds.
 #[test]
 fn a_book_of_a_partition_moved_away_unheard_is_not_answered_past_a_lease_duration() {
-    run(moved_unheard());
+    run(moved_unheard(true));
 }
 
-async fn moved_unheard() -> Result<(), String> {
+/// The same member told nothing of the move, the record answering its other
+/// reads: what a block's booking is given of the moved partition's order is
+/// the order as it was released and placed since, not as the member holds it.
+#[test]
+fn an_act_is_not_given_a_book_of_a_partition_moved_away_unheard() {
+    run(moved_unheard(false));
+}
+
+async fn moved_unheard(silent: bool) -> Result<(), String> {
     let silence = Arc::new(Silence::before(&url()));
     let h = record_through(&silence);
     let _swept = Swept::after(&h);
@@ -96,35 +103,43 @@ async fn moved_unheard() -> Result<(), String> {
         resolving_the_call(bus);
     }
     let (moved, other) = (accounts[0].clone(), accounts[1].clone());
+    write_within(&h.one.0, &moved, "before", SERVED_WITHIN).await?;
     let order = call_proposed(&h.one.0, &moved, SERVED_WITHIN).await?;
     let clock = Arc::new(ManualClock::at(1_757_462_400 * SECOND));
     let writer = blocking(|| writer_over(&h.one.1, &clock));
     let held = blocking(|| Store::book(&writer, &moved)).unwrap();
     let viewed = |writer: &Writer| {
-        member_views(writer, std::slice::from_ref(&order.order_id))
-            .map(|views| views.get(&order.order_id).map(|view| view.state))
+        member_views(writer, std::slice::from_ref(&order.order_id)).map(|views| {
+            views
+                .get(&order.order_id)
+                .map(|view| (view.state, view.idle))
+        })
     };
     let before = blocking(|| viewed(&writer)).unwrap();
     assert!(before.is_some(), "its order is read");
 
     let ended = blocking(|| h.mover.run(&moving, 0, &Asked::default()));
     assert!(matches!(ended, Ok(Ended::Moved(_))), "{ended:?}");
-    call_let_go(&h.zero.0, &order, SERVED_WITHIN).await?;
-    silence.falls();
+    let released = call_let_go(&h.zero.0, &order, SERVED_WITHIN).await?;
+    call_placed(&h.zero.0, &released, SERVED_WITHIN).await?;
+    if silent {
+        silence.falls();
+    }
 
     clock.advance(4 * SECOND);
     blocking(|| seats::act_once(&writer, &other)).unwrap();
     clock.advance(2 * SECOND);
+    if !silent {
+        let after = blocking(|| viewed(&writer)).unwrap();
+        assert_ne!(after, before, "an act was given the order as it was held");
+        assert!(after.is_some(), "its order is read where it is now");
+    }
     let answered = blocking(|| Store::book(&writer, &moved));
     if let Ok(book) = &answered {
         assert!(
             book.entries.len() > held.entries.len(),
             "the book held from before the move was answered"
         );
-    }
-    let viewed = blocking(|| viewed(&writer));
-    if let Ok(after) = &viewed {
-        assert_ne!(*after, before, "an act was given the order as it was held");
     }
     blocking(move || drop(writer));
     Ok(())
