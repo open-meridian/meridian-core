@@ -5,6 +5,7 @@ use meridian_bus::read_after::{Head, Position};
 
 use super::*;
 
+mod deposed;
 mod marked;
 mod prompted;
 

@@ -93,10 +93,13 @@ impl Following {
     /// Whether a page of `partition` whose lowest epoch is `page_epoch` is
     /// read from the writer, never applied from the tail, since the record
     /// may not hold it: a deposed writer's, of an owner before the one whose
-    /// token is said; and, in a store whose heads say tokens, any heard
-    /// before a change was applied since its start, begin or reset. A writer
-    /// frozen through a restore that minted its epoch again publishes a page
-    /// only what was applied before it tells from the record's.
+    /// token is said, or of an epoch below that of the change last applied,
+    /// which is all that tells one in a store whose heads say no token; and,
+    /// in a store whose heads say tokens, any heard before a change was
+    /// applied since its start, begin or reset. A writer frozen through a
+    /// restore that minted its epoch again publishes a page only what was
+    /// applied before it tells from the record's. A partition that goes on
+    /// under a lower epoch costs one read: its change is then the last.
     pub(super) fn reads_from_writer(
         &self,
         partition: &str,
@@ -105,6 +108,7 @@ impl Following {
     ) -> bool {
         let stands = self.followed.stands(partition);
         stands.is_some_and(|at| page_epoch < at.epoch)
+            || applied.is_some_and(|last| page_epoch < last.1)
             || (self.followed.says_tokens() && applied.is_none())
     }
 
