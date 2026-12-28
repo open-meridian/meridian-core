@@ -264,11 +264,20 @@ impl StoreError {
     /// As the bus carries it to the caller of a read of `sources`: one too
     /// wide names the dataset's own place in the request, where the request
     /// named it, and no field where it did not. Every read's request keeps
-    /// its choice in the same field.
+    /// its choice in the same field. One a database, or the ownership record,
+    /// did not answer ([`meridian_changes::serving::is_silence`]) is told as
+    /// an unread record is, with its retry-after: a read is safe to send
+    /// again whole, the switch or the want it left found as it was made.
     pub(crate) fn of_a_read(&self, sources: &meridian_domain::v1::SourceChoice) -> String {
         let words = self.to_string();
-        let StoreError::TooWide { dataset, .. } = self else {
-            return words;
+        let dataset = match self {
+            StoreError::TooWide { dataset, .. } => dataset,
+            StoreError::Unavailable(said) | StoreError::RecordUnread(said)
+                if meridian_changes::serving::is_silence(said) =>
+            {
+                return StoreError::RecordUnread(said.clone()).on_the_bus();
+            }
+            _ => return words,
         };
         let at = sources.named_datasets.iter().position(|of| of == dataset);
         let at = at.map(|n| format!("sources.named_datasets[{n}]"));

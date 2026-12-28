@@ -198,6 +198,72 @@ fn waiting(admin: &mut postgres::Client, reads: i64) {
     }
 }
 
+/// A read the broker delivers of a dataset in the silent database: refused
+/// UNAVAILABLE with a retry-after, for a read is safe to send again whole.
+/// What asking again does not end, a relation the database does not have,
+/// has none. Before, both went out in words alone.
+#[test]
+fn a_read_of_a_silent_database_is_told_when_to_ask_again() {
+    use meridian_domain::v1::{ListPricesReply, ListPricesRequest, SourceChoice, SubjectRef};
+    use meridian_lake::service::LIST_PRICES;
+    use prost::Message;
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _on = runtime.enter();
+    let f = frozen("told");
+    let (dataset, subject) = &f.far;
+    let mut read = kept(&[dataset]);
+    let declared = read.datasets[0].declaration.as_mut().unwrap();
+    declared.data_types = vec!["meridian.v1.Price".into()];
+    let offers = Arc::new(super::super::routed::on_any::Offers::default());
+    let groups = Groups::new(0, 2).unwrap();
+    let member = f.member.clone();
+    let (_bus, served) = ha_lake_on(offers.clone(), member, groups, "coinbase-1", dataset);
+    served.configured(&read);
+    let handler = offers.offered.lock().unwrap()[LIST_PRICES].clone();
+    let ask = || {
+        let request = ListPricesRequest {
+            subjects: vec![SubjectRef {
+                entity_id: subject.clone(),
+                ..Default::default()
+            }],
+            sources: Some(SourceChoice {
+                named_datasets: vec![dataset.clone()],
+                ..Default::default()
+            }),
+            business_date: "2026-10-01".into(),
+            ..Default::default()
+        };
+        let answered = handler(meridian_bus::Envelope {
+            meta: Some(meridian_bus::MessageMeta {
+                topic: LIST_PRICES.into(),
+                publisher_instance_id: "reporting-1".into(),
+                ..Default::default()
+            }),
+            payload_type: "meridian.v1.ListPricesRequest".into(),
+            payload: request.encode_to_vec(),
+        });
+        answered.map(|(_, reply)| ListPricesReply::decode(&reply[..]).unwrap().prices.len())
+    };
+    let status = |said: &str| meridian_bus::read_refusal_status(said).map(|(status, ..)| status);
+    assert_eq!(ask(), Ok(1), "it reads");
+    let run = |sql: &str| {
+        let mut client = postgres::Client::connect(&f._made.0[1].0, postgres::NoTls).unwrap();
+        client.batch_execute(sql).unwrap();
+    };
+    run("ALTER TABLE lake_row RENAME TO lake_row_away");
+    let missing = ask();
+    run("ALTER TABLE lake_row_away RENAME TO lake_row");
+    let missing = missing.unwrap_err();
+    assert!(missing.contains("[sqlstate 42P01]"), "{missing}");
+    assert_eq!(status(&missing), None, "{missing}");
+    f.silence.falls();
+    let silent = ask().unwrap_err();
+    let unavailable = Some(meridian_bus::RefusalStatus::Unavailable);
+    assert_eq!(status(&silent), unavailable, "{silent}");
+    let after = meridian_bus::refusal_retry_after(&silent);
+    assert_eq!(after, Some(1), "{silent}");
+}
+
 /// A database that falls silent under a sweep's list of its rows, the
 /// session given and its statement sent: the list is given up on as long
 /// after as a listing is waited for, naming the database, and the sweep ends
