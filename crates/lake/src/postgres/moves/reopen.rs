@@ -65,6 +65,7 @@ impl PostgresStore {
                 short = Some(words.clone());
                 return Err(StoreError::Unavailable(words));
             }
+            // INTERIM(v32): a price range with no row of its own (a split's child, or one retention emptied) is not opened again after a move of it is undone, and every write to it is refused; mended before the release: a row that says it keeps none says its rows reach its head
             if tip.held != tip.head {
                 return Err(StoreError::Unavailable(format!(
                     "{partition}'s row in lake database {database} is at sequence {} and its rows \

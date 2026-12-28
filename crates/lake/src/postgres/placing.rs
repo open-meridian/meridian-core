@@ -519,6 +519,7 @@ impl PostgresStore {
     /// not [`crate::service::anchors_of_rows`], as it guards the transaction:
     /// a key not held goes by each subject it is sent under, where the
     /// transaction goes by the first, so it asks of more ranges, never fewer.
+    // INTERIM(v32): this look reads every month of its dataset with no room taken in the lock budget until every key's latest version is kept, so a write to a deep history can be refused as out of shared memory; ended by a session with room for it, the first change after B2 and B3 land
     pub(super) fn recorded_by<'a>(
         &self,
         dataset: &str,

@@ -60,6 +60,9 @@
 //! log, a calendar's re-check), and an assessment's look at its row. Any other read of several datasets, a
 //! page's rows and a listing too, is made in runs, each held to the share
 //! by itself (`postgres/reads.rs`).
+//!
+//! KNOWN GAP: the moves of a range between databases read and copy its rows
+//! on sessions of their own (`postgres/moves.rs`), counted by no budget.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
