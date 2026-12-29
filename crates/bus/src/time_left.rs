@@ -3,7 +3,7 @@
 //! from them once, at receipt ([`at_receipt`], M3 4.3), never by comparing
 //! the sender's deadline with the receiver's own time.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use meridian_clock::Clock;
 use meridian_domain::v1::Envelope;
@@ -38,15 +38,72 @@ pub(crate) fn pair(clock: Option<&std::sync::Arc<dyn Clock>>, left: Duration) ->
     pair.encode_to_vec()
 }
 
-/// What is left of the wait of a request received at `now_ns` on this
-/// member's clock, counted from its receipt:
+/// A request's wait as its receiver counted it, once, at its receipt.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Wait {
+    received: Instant,
+    /// What was left of it at the receipt.
+    left: Duration,
+    /// What its caller gave it.
+    pub(crate) budget: Duration,
+    /// How long it had been on its way by this member's clock: past its
+    /// budget where it came later than that; none where its sender names no
+    /// deadline.
+    pub(crate) age: Duration,
+}
+
+/// How a request's wait came to be over by its turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Over {
+    /// By the clocks its caller had stopped waiting when it came.
+    AtReceipt,
+    /// It ended while the request waited for its turn.
+    AwaitingItsTurn,
+    /// It was given no longer than an answer's way back.
+    TooShort,
+}
+
+impl Wait {
+    /// One of `budget` counted from the delivery, `received`.
+    pub(crate) fn from_delivery(received: Instant, budget: Duration) -> Self {
+        Self {
+            received,
+            left: budget,
+            budget,
+            age: Duration::ZERO,
+        }
+    }
+
+    /// When it ends, this process's own moment.
+    pub(crate) fn ends(&self) -> Instant {
+        self.received + self.left
+    }
+
+    /// Which case one that is over is.
+    pub(crate) fn over(&self) -> Over {
+        if !self.left.is_zero() {
+            Over::AwaitingItsTurn
+        } else if self.budget > nanoseconds(crate::constants::ANSWER_BACK) {
+            Over::AtReceipt
+        } else {
+            Over::TooShort
+        }
+    }
+}
+
+/// `ns` as a duration, none where it is below none.
+fn nanoseconds(ns: i64) -> Duration {
+    Duration::from_nanos(ns.try_into().unwrap_or(0))
+}
+
+/// The wait of a request `received` now, at `now_ns` on this member's clock,
+/// counted from its receipt:
 ///
 /// - **its budget** is `deadline_ns` less `published_at_ns`, both the
 ///   sender's: what it gave;
-/// - **its age** is `now_ns` less `published_at_ns`, never below none nor
-///   above the budget: a sender's clock ahead of this one gives no age, so
-///   the wait is never longer than the budget, and one behind only ends it
-///   earlier.
+/// - **its age** is `now_ns` less `published_at_ns`, never below none: a
+///   sender's clock ahead of this one gives no age, so the wait is never
+///   longer than the budget, and one behind only ends it earlier.
 ///
 /// Nothing is left of a budget no longer than [`ANSWER_BACK`]: no answer
 /// would reach its caller in time (M3 4.5, check 1).
@@ -57,22 +114,30 @@ pub(crate) fn pair(clock: Option<&std::sync::Arc<dyn Clock>>, left: Duration) ->
 ///
 /// [`ANSWER_BACK`]: crate::constants::ANSWER_BACK
 pub(crate) fn at_receipt(
+    received: Instant,
     meta: Option<&MessageMeta>,
     said_ms: Option<u64>,
     now_ns: Option<i64>,
-) -> Duration {
+) -> Wait {
     // INTERIM(v33): a sender before contract 31 names no deadline and says its wait in a header beside the request, counted from its delivery, so one of its requests that is late is served after its caller stopped waiting, until v33 drops the header with the last such sender
     let Some(meta) = meta.filter(|meta| meta.deadline_ns > 0 && meta.published_at_ns > 0) else {
-        return said_ms.map_or(DEFAULT_WAIT, Duration::from_millis);
+        let budget = said_ms.map_or(DEFAULT_WAIT, Duration::from_millis);
+        return Wait::from_delivery(received, budget);
     };
-    let budget = meta.deadline_ns.saturating_sub(meta.published_at_ns);
-    if budget <= crate::constants::ANSWER_BACK {
-        return Duration::ZERO;
+    let given = meta.deadline_ns.saturating_sub(meta.published_at_ns);
+    let budget = nanoseconds(given);
+    let age = nanoseconds(now_ns.map_or(0, |now| now.saturating_sub(meta.published_at_ns)));
+    let left = if given <= crate::constants::ANSWER_BACK {
+        Duration::ZERO
+    } else {
+        budget.saturating_sub(age)
+    };
+    Wait {
+        received,
+        left,
+        budget,
+        age,
     }
-    let age = now_ns.map_or(0, |now| {
-        now.saturating_sub(meta.published_at_ns).clamp(0, budget)
-    });
-    Duration::from_nanos((budget - age).unsigned_abs())
 }
 
 #[cfg(test)]
@@ -118,7 +183,7 @@ mod tests {
             deadline_ns: SENT + budget,
             ..Default::default()
         };
-        at_receipt(Some(&meta), Some(60_000), Some(now))
+        at_receipt(Instant::now(), Some(&meta), Some(60_000), Some(now)).left
     }
 
     #[test]
@@ -166,7 +231,7 @@ mod tests {
         };
         let now = Some(SENT + 3_600 * SECOND);
         for meta in [Some(&older), None] {
-            let said = at_receipt(meta, Some(5_000), now);
+            let said = at_receipt(Instant::now(), meta, Some(5_000), now).left;
             assert_eq!(said, Duration::from_secs(5));
         }
     }
@@ -181,7 +246,8 @@ mod tests {
         };
         for meta in [Some(&older), None] {
             for now in [Some(SENT + 3_600 * SECOND), None] {
-                assert_eq!(at_receipt(meta, None, now), Duration::from_secs(5));
+                let left = at_receipt(Instant::now(), meta, None, now).left;
+                assert_eq!(left, Duration::from_secs(5));
             }
         }
     }
@@ -194,7 +260,7 @@ mod tests {
             deadline_ns: SENT + 5 * SECOND,
             ..Default::default()
         };
-        let left = at_receipt(Some(&meta), None, None);
+        let left = at_receipt(Instant::now(), Some(&meta), None, None).left;
         assert_eq!(left, Duration::from_secs(5));
     }
 }

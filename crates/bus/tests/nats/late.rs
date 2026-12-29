@@ -5,6 +5,20 @@ use super::*;
 
 const SECOND: i64 = 1_000_000_000;
 
+/// What is logged while it is held.
+#[derive(Clone, Default)]
+struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(line);
+        Ok(line.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// `bus` serves `topic`, answering how long its caller still waits, in
 /// milliseconds; the count is of the requests it was given.
 fn says_what_is_left(bus: &Bus, topic: &str) -> Arc<AtomicUsize> {
@@ -48,7 +62,16 @@ async fn a_request_whose_caller_stopped_waiting_on_its_way_is_refused_and_never_
     let served = says_what_is_left(&answering, &topic);
     settle().await;
 
-    let refused = sent(&topic, 6 * SECOND, true).await.unwrap_err();
+    let log = Log::default();
+    let refused = {
+        let writer = log.clone();
+        let logging = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _logging = tracing::subscriber::set_default(logging);
+        sent(&topic, 6 * SECOND, true).await.unwrap_err()
+    };
     let reason = meridian_pb::v1::RefusalReason::DeadlinePassed as i32;
     assert_eq!(
         meridian_bus::read_refusal(&refused).map(|(reason, _)| reason),
@@ -57,6 +80,26 @@ async fn a_request_whose_caller_stopped_waiting_on_its_way_is_refused_and_never_
     );
     assert_eq!(meridian_bus::refusal_retry_after(&refused), None);
     assert_eq!(served.load(Ordering::SeqCst), 0, "never served");
+    // The one sign that it is the clocks, where its caller still waits: the
+    // refusal and the log each say what this member counted.
+    for part in [
+        "by this member's clock it was sent 6.0 s ago with a wait of 5.0 s",
+        "the two hosts' clocks differ",
+        "this attempt was not run and recorded nothing",
+    ] {
+        assert!(refused.contains(part), "{part} in {refused}");
+    }
+    let said = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    let line = said.lines().find(|line| line.contains(&topic));
+    let line = line.unwrap_or_else(|| panic!("no line of it in {said}"));
+    for part in [
+        " WARN ",
+        "case=\"past at receipt\"",
+        "age_ms=60",
+        "budget_ms=5000",
+    ] {
+        assert!(line.contains(part), "{part} in {line}");
+    }
 
     // Two seconds on its way are taken off what it was given.
     let left = sent(&topic, 2 * SECOND, true).await.unwrap();
@@ -191,5 +234,10 @@ async fn a_request_that_names_no_wait_is_refused_once_the_bus_default_has_passed
         Some(reason),
         "{refused}"
     );
+    assert!(
+        refused.contains("while it waited for its turn"),
+        "{refused}"
+    );
+    assert!(!refused.contains("clocks differ"), "{refused}");
     assert_eq!(served.load(Ordering::SeqCst), 1, "never served");
 }

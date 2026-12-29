@@ -1276,8 +1276,8 @@ impl NatsBackend {
                     .and_then(|headers| headers.get(TIMEOUT_HEADER))
                     .and_then(|said| said.as_str().parse().ok());
                 let now_ns = clock.get().map(|clock| clock.now_ns());
-                let deadline =
-                    received + crate::time_left::at_receipt(asked.meta.as_ref(), said_ms, now_ns);
+                let wait =
+                    crate::time_left::at_receipt(received, asked.meta.as_ref(), said_ms, now_ns);
 
                 let counted = crate::sender::Counted::of(bound, clock.get());
                 let handler = Arc::clone(&handler);
@@ -1320,7 +1320,7 @@ impl NatsBackend {
                         // -- never passed on to be run late. A fence that
                         // landed meanwhile: refused here, below, by its
                         // handler, never passed on (review-c5n5 F2).
-                        let spent = std::time::Instant::now() >= deadline;
+                        let spent = std::time::Instant::now() >= wait.ends();
                         if let Some((internal, group)) =
                             owner.filter(|_| !spent && !route.refuses())
                         {
@@ -1330,8 +1330,9 @@ impl NatsBackend {
                                 group.to_string().as_str(),
                             );
                             // What is left of it, the owner's to keep.
-                            let left =
-                                deadline.saturating_duration_since(std::time::Instant::now());
+                            let left = wait
+                                .ends()
+                                .saturating_duration_since(std::time::Instant::now());
                             let ms = left.as_millis().max(1).to_string();
                             headers.insert(TIMEOUT_HEADER, ms.as_str());
                             let pair = crate::time_left::pair(clock.get(), left);
@@ -1370,7 +1371,7 @@ impl NatsBackend {
                         }
                     }
                     let (answered, shed) = crate::router::admitted(
-                        &topic, asked, handler, deadline, asked_by, counted,
+                        &topic, asked, handler, wait, asked_by, counted,
                     )
                     .await;
 

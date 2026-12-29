@@ -152,35 +152,9 @@ pub fn caller_of(meta: Option<&MessageMeta>) -> String {
     caller
 }
 
-/// Requests refused because their caller's deadline had passed by their
-/// turn, on their way or waiting for it, since the process started: counted
-/// apart from the refusals for load (the research batch's item 5).
-static EXPIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// [`EXPIRED`]'s count.
-pub fn expired_requests() -> u64 {
-    EXPIRED.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// A request whose caller's time was over by its turn, or left too little
-/// for an answer: counted and said, and refused as final, nothing recorded
-/// (M3 4.5, check 1). No retry-after: its caller has stopped waiting, or a
-/// clock behind this one would be told to ask again without end.
-fn expired(topic: &str, caller: &str) -> String {
-    EXPIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    tracing::info!(
-        topic,
-        caller,
-        "a request refused at admission: its caller's deadline had passed by its turn"
-    );
-    crate::backend::refusal(
-        meridian_pb::v1::RefusalReason::DeadlinePassed as i32,
-        format!(
-            "{topic} was refused at admission: its caller's deadline had passed by its turn, or \
-             left no time for an answer; nothing was recorded"
-        ),
-    )
-}
+mod expired;
+use expired::expired;
+pub use expired::expired_requests;
 
 /// What a lake member answers a write handed to it with ([`Bus::hand_writes_on`]):
 /// its public topic's own handler, never handed on again.
@@ -221,7 +195,7 @@ pub(crate) async fn admitted(
     topic: &str,
     envelope: Envelope,
     handler: Handler,
-    deadline: std::time::Instant,
+    wait: crate::time_left::Wait,
     asker: crate::sender::Verified,
     counted: crate::sender::Counted,
 ) -> (
@@ -239,11 +213,14 @@ pub(crate) async fn admitted(
     // A request whose caller has stopped waiting is dropped, never run
     // (the research batch's item 5, approved 2026-11-10): while it waits
     // for its turn, or as its turn comes.
+    let deadline = wait.ends();
     let Ok(admitted) = tokio::time::timeout_at(deadline.into(), admit).await else {
-        return (Ok(Err(expired(topic, &caller))), false);
+        return (Ok(Err(expired(topic, &caller, &wait))), false);
     };
     match admitted {
-        Ok(_) if std::time::Instant::now() >= deadline => (Ok(Err(expired(topic, &caller))), false),
+        Ok(_) if std::time::Instant::now() >= deadline => {
+            (Ok(Err(expired(topic, &caller, &wait))), false)
+        }
         Err(over) => {
             tracing::info!(
                 topic,
@@ -1351,7 +1328,8 @@ mod expired_tests {
         });
         let before = expired_requests();
         let refused_before = meridian_budget::process().accounting().refused;
-        let gone = std::time::Instant::now() - Duration::from_millis(1);
+        let gone = std::time::Instant::now() - Duration::from_secs(2);
+        let gone = crate::time_left::Wait::from_delivery(gone, Duration::from_secs(1));
         let answered = admitted(
             "platform.lake.command.record-prices",
             Envelope::default(),
