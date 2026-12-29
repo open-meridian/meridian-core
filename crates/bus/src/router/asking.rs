@@ -560,10 +560,14 @@ impl Bus {
             let asked = &Asked { row, ..*asked };
             match next {
                 Next::Return => return answered,
-                Next::Send(to) => sent = to,
-                // Read or not, sent once more. With no more left than an
-                // answer needs to get back, an attempt could only end "not
+                // With no more left than an answer needs to get back, an
+                // attempt could only be refused as too short or end "not
                 // known": the refusal is answered as it was heard.
+                Next::Send(_) if routing::hold_budget(deadline.left()).is_zero() => {
+                    return answered;
+                }
+                Next::Send(to) => sent = to,
+                // Read or not, sent once more, by the same rule.
                 Next::ReadFirst(unread) => {
                     let read = match by {
                         RoutedBy::Reader(reader) => reader.read_first(&looking_up(deadline)).await,

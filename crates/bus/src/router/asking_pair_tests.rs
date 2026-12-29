@@ -94,6 +94,26 @@ async fn a_re_route_carries_a_fresh_pair_that_ends_no_later() {
     );
 }
 
+/// A re-route with no more left than an answer's way back could only be
+/// refused as too short, which is final: it is not sent, and the first
+/// refusal, which an SDK sends again, is answered (M5 5.4).
+#[tokio::test(start_paused = true)]
+async fn a_re_route_with_no_time_for_an_answer_is_not_sent() {
+    let (bus, asked) = clocked();
+    let map = Arc::new(OwnerMap::new());
+    map.seed(&[entry("lake", "control", "g1", 4)], 3);
+    bus.route_by(Arc::clone(&map), items(&[])).unwrap();
+    // g1 answers after 900 ms: 200 ms are left.
+    let wait = Some(Duration::from_millis(1_100));
+    let refused = bus.call(WANTS, "t", Vec::new(), None, wait).await;
+    let asked = asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 1, "g2 is not asked: {asked:?}");
+    let Err(BusError::HandlerFailed { detail, .. }) = refused else {
+        panic!("the first refusal: {refused:?}");
+    };
+    assert!(routing::is_ownership_refusal(&detail), "{detail}");
+}
+
 /// A write a member hands to its owner says when its first sender sent it,
 /// which its owner records of each row, and beside that what the member's own
 /// deadline leaves, less its answer's way back. Until the ruling of

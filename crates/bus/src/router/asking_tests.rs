@@ -604,7 +604,8 @@ impl Backend for Timed {
 /// Review b2-part2a F2 (M5 5.4: the whole rule inside the caller's
 /// deadline, the time left travelling with each attempt): the re-route is
 /// given what is left of the deadline, not the whole of it again, and the
-/// call ends by its deadline.
+/// call ends by its deadline. 400 ms are left here: the 100 ms this test left
+/// at first are too few for an answer, so no re-route is sent then.
 #[tokio::test(start_paused = true)]
 async fn a_reroute_is_given_what_is_left_of_the_deadline() {
     let given = Arc::new(Mutex::new(Vec::new()));
@@ -620,15 +621,24 @@ async fn a_reroute_is_given_what_is_left_of_the_deadline() {
     bus.route_by(Arc::clone(&map), items(&[])).unwrap();
     let started = tokio::time::Instant::now();
     let _ = bus
-        .call(WANTS, "t", Vec::new(), None, Some(Duration::from_secs(1)))
+        .call(
+            WANTS,
+            "t",
+            Vec::new(),
+            None,
+            Some(Duration::from_millis(1_300)),
+        )
         .await;
     let took = started.elapsed();
     let given = given.lock().unwrap().clone();
     assert_eq!(given.len(), 2, "{given:?}");
-    assert_eq!(given[0], ("g1".to_string(), Duration::from_secs(1)));
+    assert_eq!(given[0], ("g1".to_string(), Duration::from_millis(1_300)));
     assert_eq!(given[1].0, "g2");
-    assert!(given[1].1 <= Duration::from_millis(100), "{given:?}");
-    assert!(took <= Duration::from_secs(1), "the call took {took:?}");
+    assert!(given[1].1 <= Duration::from_millis(400), "{given:?}");
+    assert!(
+        took <= Duration::from_millis(1_300),
+        "the call took {took:?}"
+    );
 }
 
 /// An attempt that ended with no answer may be recorded, so none follows it
