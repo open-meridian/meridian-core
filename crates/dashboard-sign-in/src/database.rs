@@ -212,8 +212,7 @@ impl Database {
     }
 
     pub fn conn(&self) -> Result<Connection, String> {
-        self.pool
-            .get()
+        meridian_changes::answering::from_pool(&self.pool)
             .map_err(|failed| format!("no connection to the dashboard's database: {failed}"))
     }
 }

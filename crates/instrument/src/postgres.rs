@@ -201,7 +201,7 @@ impl PostgresStore {
     /// its writer waits for before it adopts, where a record is named. Read
     /// on a connection as the pool gives it: a look that raises nothing.
     pub fn stamped(&self) -> Result<bool> {
-        let mut conn = self.pool.get().map_err(unavailable)?;
+        let mut conn = meridian_changes::answering::from_pool(&self.pool).map_err(unavailable)?;
         CHANGES.stamped(&mut *conn).map_err(unavailable)
     }
 
@@ -219,7 +219,7 @@ impl PostgresStore {
     /// refused in its own transaction.
     pub fn take_over(&self, by: &meridian_changes::TookOver) -> Result<u64> {
         // As the pool gives it: a look first would raise under the token before.
-        let mut conn = self.pool.get().map_err(unavailable)?;
+        let mut conn = meridian_changes::answering::from_pool(&self.pool).map_err(unavailable)?;
         self.writer
             .take_over(&mut conn, by)
             .map_err(StoreError::Unavailable)
@@ -255,7 +255,7 @@ impl PostgresStore {
     /// recorded with that cause. Nothing where this store writes under no
     /// token.
     pub fn follow_timeline(&self) -> Result<meridian_changes::timeline::Timeline> {
-        let mut conn = self.pool.get().map_err(unavailable)?;
+        let mut conn = meridian_changes::answering::from_pool(&self.pool).map_err(unavailable)?;
         self.writer
             .follow(&mut conn)
             .map_err(StoreError::Unavailable)
@@ -575,7 +575,7 @@ impl PostgresStore {
     /// names nothing: a write names its epoch in its own transaction
     /// ([`Self::write_named`]).
     fn conn(&self) -> Result<Connection> {
-        let mut conn = self.pool.get().map_err(unavailable)?;
+        let mut conn = meridian_changes::answering::from_pool(&self.pool).map_err(unavailable)?;
         // The database may have moved since the last look: what this writer
         // holds is made good there before this one commits anything.
         self.writer
@@ -1863,9 +1863,7 @@ impl meridian_changes::ChangeLog for PostgresStore {
         after: u64,
         most_bytes: usize,
     ) -> std::result::Result<meridian_changes::ReadChangesReply, meridian_changes::ReadError> {
-        let mut conn = self
-            .pool
-            .get()
+        let mut conn = meridian_changes::answering::from_pool(&self.pool)
             .map_err(|failed| meridian_changes::ReadError::Unavailable(failed.to_string()))?;
         CHANGES.read(&mut conn, partition, after, most_bytes)
     }

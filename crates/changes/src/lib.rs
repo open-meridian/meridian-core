@@ -130,13 +130,17 @@ pub(crate) fn gives_up(config: &mut postgres::Config) {
 /// is quiet, and the desktop footprint (ruling 1058) counts them; and the
 /// pool, keeping two idle, opened two more at every checkout that left
 /// fewer, whatever it was already opening, so a start or a failover filled
-/// it to its size. A pool opens one as it is wanted, up to its size, and
-/// each it opens reads the database's timeline first
+/// it to its size. A pool begins one for an ask that finds none idle, up to
+/// its size, and one more each time that ask is made again unserved, every
+/// 100 ms ([`answering::Sessions`], [`answering::from_pool`]): one ask of a
+/// database slow to open, or down, may leave several, eight within a second.
+/// Each it opens reads the database's timeline first
 /// ([`timeline::Watching`]); what it opened it keeps until it idles out.
+// INTERIM(v32): deploy/contract/connections.json and deploy/chart/files/database-logins.json, generated from the registry, declare min_idle 2 where this is 0, and nothing reads that figure; until the registry's rows change with its next bundle
 pub const IDLE_CONNECTIONS: u32 = 0;
 
 /// A store's pool of at most `size` connections, opening
-/// [`IDLE_CONNECTIONS`] ahead of an ask: one for each asked for while none
+/// [`IDLE_CONNECTIONS`] ahead of an ask: one for each ask made while none
 /// is idle, up to its size, kept until it has idled out. Before PO 67 a
 /// pool kept its whole size open from its start. Built by [`built`], which
 /// proves a session; a pool that keeps none idle is otherwise built whether
@@ -158,7 +162,10 @@ pub fn built<M: r2d2::ManageConnection>(
     manager: M,
 ) -> Result<r2d2::Pool<M>, r2d2::Error> {
     let pool = pool.build_unchecked(manager);
-    pool.get().map(drop)?;
+    // Its check as it is taken blocks on a runtime (`postgres::Client`): on
+    // a thread of its own, since whoever connects may be driving one.
+    let proved = std::thread::scope(|own| own.spawn(|| pool.get().map(drop)).join());
+    proved.unwrap_or_else(|panicked| std::panic::resume_unwind(panicked))?;
     Ok(pool)
 }
 
