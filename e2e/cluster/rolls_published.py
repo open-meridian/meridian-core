@@ -25,9 +25,12 @@ here):
 - a store's writer, each restart proved from the error it ended on
   (`ended_on`), never an earlier one it recovered from: exit 1 after it said
   it holds the Lease, its binary's own last error the database's connection
-  cut or refused (CUT); or exit 75 after it took its own seat, its member's
-  last error that it was fenced (FENCED); where the watch saw a pod of the
-  database's set replaced in that roll, and no more a store than those;
+  cut or refused (CUT), or, at its take alone, its own refusal that its
+  store's database is not reached, the database not answering (UNREACHED;
+  CI runs 52250208980 and 52539617371); or exit 75 after it took its own
+  seat, its member's last error that it was fenced (FENCED); where the watch
+  saw a pod of the database's set replaced in that roll, and no more a store
+  than those;
 - a store's writer whose Lease lapsed under its seat take (`Published.lapsed`),
   counted with those: exit 1, its binary's own last error the record's
   refusal of its seat for another member's since its read (DEPOSED); after
@@ -60,6 +63,10 @@ import re
 LACKING = "0.1.1048"
 HOLDS = "this member holds the lease"
 CUT = re.compile(r"57P01|57P03|the connect to |error connecting to server")
+# The first fix's lack too, in the words its release has for a database that
+# does not answer (main's crates/member/src/member.rs, `seated_once_reached`).
+UNREACHED = re.compile(r"took nothing: its store's database is not reached, and a seat is taken only while it is: "
+                       r".*does not answer: ask again")
 SEATED = "took the seat through the ownership record"
 # Its seat take refused for another's since its read, as the record words it
 # (crates/config/migrations/0044: "now, not the <holder>@<epoch> this take
@@ -144,6 +151,9 @@ def proof(component, event):
     of, first, cause = {1: (f"meridian_{component}", HOLDS, cause),
                         75: ("meridian_member::member", SEATED, FENCED)}.get(event["exit"], ("", "", None))
     shown = cause and who == of and cause.search(error) and any(first in line for line in before)
+    if not shown and event["exit"] == 1 and who == of and UNREACHED.search(error):
+        held = max((at for at, line in enumerate(before) if HOLDS in line), default=None)
+        shown = held is not None and not any(SEATED in line for line in before[held + 1:])
     return (whose, error) if shown else ("", "")
 
 
