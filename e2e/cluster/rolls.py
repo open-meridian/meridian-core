@@ -76,6 +76,7 @@ import time
 from broker_logins import by_its_own_login
 from ended_ahead import SCHEMA_AHEAD, UNRETRIEVABLE, ended_ahead, judged_in  # noqa: F401 (rollout.py reads SCHEMA_AHEAD here)
 from refusals import AT_THE_LOGIN, NO_CONNECTION, REFUSED_AT_THE_LOGIN, at_its_first_connection, login_refused, placed_in_a_roll
+from rolled_forward import taken_at
 from rolls_published import Published
 
 DELETION_COST = "controller.kubernetes.io/pod-deletion-cost"
@@ -277,9 +278,9 @@ def look(pods, leases, at):
             "named": {lease: spec.get("holderIdentity") or "" for lease, spec in specs.items()},
             "rises": {lease: spec.get("leaseTransitions") for lease, spec in specs.items()},
             "renewed": {lease: spec.get("renewTime") for lease, spec in specs.items()},
+            "acquired": {lease: spec.get("acquireTime") for lease, spec in specs.items()},
             "lasts": {lease: spec.get("leaseDurationSeconds") for lease, spec in specs.items()},
-            "holders": {item["metadata"]["name"]: ((item.get("spec") or {}).get("holderIdentity") or "").split("_", 1)[0]
-                        for item in leases}}
+            "holders": {lease: (spec.get("holderIdentity") or "").split("_", 1)[0] for lease, spec in specs.items()}}
 
 
 def changed(before, now):
@@ -321,7 +322,7 @@ def changed(before, now):
         was, named = before.get("named", before["holders"]).get(lease, ""), now.get("named", now["holders"]).get(lease, "")
         if before["holders"].get(lease, "") != now["holders"].get(lease, "") or was != named:
             events.append({"at": at, "what": "holder", "who": lease, "held": now["holders"].get(lease, ""),
-                           "after": before["at"], "name": named,
+                           "after": before["at"], "name": named, "acquired": now.get("acquired", {}).get(lease),
                            "was": (was, before.get("renewed", {}).get(lease), before.get("lasts", {}).get(lease))})
         rose = [look.get("rises", {}).get(lease) for look in (before, now)]
         if None not in rose and rose[1] > rose[0]:
@@ -912,7 +913,7 @@ def slow_to_be_ready(roll, leased, ours, full, asking=None, nobody=()):
     it lasted (`held_up`). By its last word alone, a standby that stalled
     for 900 s and then said "ready" passed (the review of
     c2c7e322..b925dfdd, 4). The time ends where a member of this release
-    takes the Lease, itself or another: it follows no published writer then.
+    takes the Lease (`taken_at`), itself or another: it follows no published writer then.
 
     One ready or never so by the roll's end with no word at all as a
     standby is a fault, and so is one still there and not ready at the end.
@@ -962,9 +963,9 @@ def slow_to_be_ready(roll, leased, ours, full, asking=None, nobody=()):
             # review of the harness, 2026-12-25, finding 2).
             ends = [(max(ready_at(e), start) if e["what"] == "ready" else e["at"], e["what"]) for e in mine
                     if e["what"] in ("ready", "going", "gone") and (e["at"] > seen_at or not turned)]
-            ends += [(e["at"], "held") for e in roll["events"] if e["what"] == "holder" and e["who"] == lease
+            ends += [(max(taken_at(e), start), "held") for e in roll["events"] if e["what"] == "holder" and e["who"] == lease
                      and e["at"] >= start and e["held"] and ours in roll["pods"].get(e["held"], {}).get("images", [])]
-            # A Lease taken at the look that saw it ready ended the time.
+            # A Lease taken as it was seen ready ended the time.
             end, how = min(ends, key=lambda one: (one[0], one[1] != "held"), default=(last["at"], "end"))
             when = (f"{who} " + (f"turned not ready +{round(start - began)}s" if turned
                                  else f"was not ready from {round(start - began)}s, {stood[1]}," if stood

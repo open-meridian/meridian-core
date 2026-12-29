@@ -10,7 +10,7 @@ import time
 from types import SimpleNamespace
 
 import rolls
-from rolls_self_test import FULL, OURS, THEIRS, pod, word
+from rolls_self_test import FULL, OURS, THEIRS, pod, stamped, word
 
 
 def turned(name, image=OURS, ready=True, since=None, **how):
@@ -28,7 +28,7 @@ def watched(looks, said=None, before=None, lasts=6):
     """The roll a Watch keeps of `looks`, each `(at, pods, {component:
     holder})` at its own time, the holder whole, `(holder, transitions)`
     or `(holder, transitions, renewed)`, its Lease of `lasts` s (none: it
-    gives no duration) last renewed then;
+    gives no duration) last renewed then, or those and when it was taken;
     `said` is each pod's lines, `(at, line)`, read once said, and `before`
     what each pod's container said before it last ended."""
     now = {}
@@ -38,14 +38,14 @@ def watched(looks, said=None, before=None, lasts=6):
         if "pods" in args:
             return SimpleNamespace(returncode=0, stdout=json.dumps({"items": pods}))
         if "leases" in args:
-            held = {c: (*h, None)[:3] if isinstance(h, tuple) else (h, None, None) for c, h in holders.items()}
+            held = {c: (*(h if isinstance(h, tuple) else (h,)), None, None, None)[:4] for c, h in holders.items()}
             return SimpleNamespace(returncode=0, stdout=json.dumps({"items": [
                 {"metadata": {"name": f"{FULL}-{component}"},
                  "spec": {"holderIdentity": who, **({} if rises is None else {"leaseTransitions": rises}),
                           **({} if lasts is None else {"leaseDurationSeconds": lasts}),
-                          **({} if renewed is None else {"renewTime": time.strftime(
-                              "%Y-%m-%dT%H:%M:%S", time.gmtime(100 + renewed)) + f".{int(renewed % 1 * 1e6):06}Z"})}}
-                for component, (who, rises, renewed) in held.items()]}))
+                          **{name: time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(100 + when)) + f".{int(when % 1 * 1e6):06}Z"
+                             for name, when in (("renewTime", renewed), ("acquireTime", taken)) if when is not None}}}
+                for component, (who, rises, renewed, taken) in held.items()]}))
         if "--previous" in args:
             return SimpleNamespace(returncode=0, stdout="\n".join((before or {}).get(args[4], [])))
         lines = [line for when, line in (said or {}).get(args[4], []) if when <= at]
@@ -93,6 +93,37 @@ def a_pod_is_ready_from_its_ready_conditions_time(holds):
     slow, _ = judged([0, 10, 20, 30], False)
     holds(any("still not ready at the roll's end" in line for line in slow), True,
           f"planted: never ready by the roll's end fails ({slow})")
+
+
+def a_take_of_the_lease_is_timed_by_the_leases_own_time(holds):
+    """A standby's time not ready ends where a member of its release takes
+    the Lease, at the Lease's own `acquireTime`, not at the look that saw
+    it. The ha upgrade run of 2026-12-29 at 0c0e0f3f: the launcher's second
+    copy stood by at +31 s and was ready within 10 s, the published writer
+    deleted for it; it took the Lease and was a writer not yet serving, all
+    between the looks of +34 s and +61 s, and the check counted to +61 s."""
+    log = {"launcher-new-1": [(31.5, stamped(31.5, " INFO meridian_member::member: a standby: following the writer until "
+                                                  "its lease lapses component=\"launcher\""))]}
+
+    def judged(taken, looks=(0, 29, 34, 61, 75, 82), seen=61):
+        old, new = "launcher-old-w_1766600000", "launcher-new-1_1766600129"
+        return rolls.slow_to_be_ready(watched([
+            (at, [pod("launcher-old-w", THEIRS)] * (at < seen)
+             + [turned("launcher-new-1", ready=at >= 76, since=76 if at >= 76 else None)] * (at >= 29),
+             {"launcher": (new, 1, at, taken) if at >= seen else (old, 0, at, -500)}) for at in looks], log),
+            ["launcher"], OURS, FULL, asking=())
+    slow, waited = judged(40.25)
+    holds(not slow and any("took the Lease +40s" in line and "\"standing by, which is its being ready\" 8.8s" in line
+                           for line in waited), True,
+          f"stood by +31.5s, the Lease taken +40.25s by its own time, the next look +61s: 8.8 s ({slow or waited})")
+    for taken, what in ((None, "gives no time"), (62, "gives a time after the look that saw it"),
+                        (33, "gives a time before the look that saw another hold it")):
+        slow, _ = judged(taken)
+        holds(any("its log said ready 29.5s before, and its pod was not, past 22s" in line for line in slow), True,
+              f"planted: a Lease that {what} is timed by the look that saw it taken, as before ({slow})")
+    slow, _ = judged(60.5)
+    holds(any("its log said ready 29.0s before, and its pod was not, past 22s" in line for line in slow), True,
+          f"planted: the Lease taken 29 s after it stood by, its pod not ready, fails by the Lease's own time ({slow})")
 
 
 def the_broker_rolled_at_its_servers_latest_ready_transition(holds):
@@ -785,6 +816,7 @@ def an_ended_containers_words_are_its_own_by_the_kubelets_times(holds):
 
 def self_test(holds):
     a_pod_is_ready_from_its_ready_conditions_time(holds)
+    a_take_of_the_lease_is_timed_by_the_leases_own_time(holds)
     the_broker_rolled_at_its_servers_latest_ready_transition(holds)
     a_rise_past_the_roll_in_a_store_not_held_to_nobody_is_printed(holds)
     a_held_stores_takes_are_judged_by_their_records_times(holds)
