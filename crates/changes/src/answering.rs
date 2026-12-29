@@ -109,6 +109,49 @@ pub(crate) fn given_up_at(given_up: Deadline) {
     UNTIL.set(Some(Deadline::after(given_up.left() + LOOKS_EVERY)));
 }
 
+/// How long a pool asked outside [`Sessions`] is waited on before it is
+/// asked again ([`from_pool_within`]). Each ask made while none is idle
+/// begins another open, up to the pool's size.
+pub const ASKED_AGAIN_EVERY: Duration = Duration::from_millis(100);
+
+/// What a pool says of a wait that ended with no attempt's words to give.
+const NO_WORDS: &str = "timed out waiting for connection";
+
+/// A session from `pool`, waited for as long as the pool's own time
+/// ([`from_pool_within`]).
+pub fn from_pool<M: r2d2::ManageConnection>(
+    pool: &r2d2::Pool<M>,
+) -> Result<r2d2::PooledConnection<M>, r2d2::Error> {
+    from_pool_within(pool, pool.connection_timeout())
+}
+
+/// A session from `pool`, waited for `wait` at most and no longer than its
+/// caller's own time ([`until`]), the pool asked again every
+/// [`ASKED_AGAIN_EVERY`] as [`Sessions::get_timeout`] asks its own. A pool
+/// that keeps none idle wakes no waiter when a session is given back broken
+/// and dropped: asked once, a waiter on a pool wholly held slept out its
+/// wait beside a database that answers. None in the time, it is refused in
+/// the pool's words with the last attempt's own, kept here: each ask that
+/// times out takes them from the pool, and the last may find none.
+pub fn from_pool_within<M: r2d2::ManageConnection>(
+    pool: &r2d2::Pool<M>,
+    wait: Duration,
+) -> Result<r2d2::PooledConnection<M>, r2d2::Error> {
+    let caller = UNTIL.get().filter(|end| end.left() < wait);
+    let end = caller.unwrap_or_else(|| Deadline::after(wait));
+    let mut said = None;
+    loop {
+        match pool.get_timeout(end.left().min(ASKED_AGAIN_EVERY)) {
+            Ok(session) => return Ok(session),
+            Err(none) if none.to_string() != NO_WORDS => said = Some(none),
+            Err(none) => said = said.or(Some(none)),
+        }
+        if end.left().is_zero() {
+            return Err(said.expect("asked once at least"));
+        }
+    }
+}
+
 /// What the checks of a database asked and what was heard from it, by every
 /// session a store has on it.
 pub struct Answers {
@@ -225,9 +268,10 @@ pub struct Session {
 }
 
 impl Session {
-    /// Its connection closed as it is given back, and the pool's next opened
-    /// in its place, where `closes` is set by then: a server's session keeps
-    /// what it learnt of each table it read for as long as it lives.
+    /// Its connection closed as it is given back, where `closes` is set by
+    /// then, and none opened in its place until one is next asked for: a
+    /// server's session keeps what it learnt of each table it read for as
+    /// long as it lives.
     pub fn closed_where(&mut self, closes: Arc<AtomicBool>) {
         self.closes = Some(closes);
     }
@@ -294,7 +338,7 @@ impl Sessions {
         answers: Arc<Answers>,
     ) -> Result<Self, r2d2::Error> {
         let opens = Opens::new(config, tls, Some(Arc::clone(&answers)));
-        let pool = pool.test_on_check_out(true).build(opens.clone())?;
+        let pool = crate::built(pool.test_on_check_out(true), opens.clone())?;
         Ok(Self::of(pool, opens, answers))
     }
 

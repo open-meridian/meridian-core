@@ -443,28 +443,67 @@ impl r2d2::ManageConnection for Counted {
     }
 }
 
-/// The pool holds `connections`, within ten seconds.
-fn settles(pool: &r2d2::Pool<Counted>, connections: u32) -> bool {
-    for _ in 0..1_000 {
-        if pool.state().connections == connections {
-            return true;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+/// A database whose sessions take a while to open, counted.
+#[derive(Default)]
+struct Slow(std::sync::atomic::AtomicU32);
+
+impl r2d2::ManageConnection for Slow {
+    type Connection = ();
+    type Error = std::io::Error;
+    fn connect(&self) -> Result<(), std::io::Error> {
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
     }
-    false
+    fn is_valid(&self, _: &mut ()) -> Result<(), std::io::Error> {
+        Ok(())
+    }
+    fn has_broken(&self, _: &mut ()) -> bool {
+        false
+    }
 }
 
-/// PO 67 (2026-11-17): a store's pool of eight keeps two connections open
-/// while idle, not eight; under load it still opens its whole size, every
-/// one held at once; and once they are given back it keeps them until they
-/// have idled out, never more than its size.
+/// A store's pool of eight keeps none open for nothing (2026-12-28; PO 67
+/// of 2026-11-17 kept two): it holds none before one is asked for; three
+/// askers at once, on a database slow to open, open three sessions and no
+/// more (keeping two idle it opened two more at each checkout, whatever it
+/// was already opening, and filled to its size); under load it still opens
+/// its whole size, every one held at once, and no further; and once they
+/// are given back it keeps them until they have idled out.
 #[test]
-fn a_pool_keeps_two_connections_idle_and_still_opens_its_size_under_load() {
-    let eight = pool::<Counted>(8).build(Counted::default()).unwrap();
-    assert!(settles(&eight, IDLE_CONNECTIONS));
-    std::thread::sleep(std::time::Duration::from_millis(200));
-    assert_eq!(eight.state().connections, 2, "two open while idle");
-    assert_eq!(eight.state().idle_connections, 2);
+fn a_pool_opens_one_session_an_asker_and_still_its_size_under_load() {
+    let eight = pool::<Slow>(8).build_unchecked(Slow::default());
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(eight.state().connections, 0, "none before one is asked for");
+
+    let askers = 3;
+    let all_hold = std::sync::Arc::new(std::sync::Barrier::new(askers + 1));
+    let asked: Vec<_> = (0..askers)
+        .map(|_| {
+            let (eight, all_hold) = (eight.clone(), std::sync::Arc::clone(&all_hold));
+            std::thread::spawn(move || {
+                let held = eight
+                    .get_timeout(std::time::Duration::from_secs(10))
+                    .expect("a session");
+                all_hold.wait();
+                // Held while the pool is read, and until it has opened
+                // whatever it was going to.
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                drop(held);
+            })
+        })
+        .collect();
+    all_hold.wait();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(
+        eight.state().connections,
+        askers as u32,
+        "a session for each asker, none beside them"
+    );
+    for asker in asked {
+        asker.join().unwrap();
+    }
+    assert_eq!(eight.state().connections, askers as u32, "and kept");
 
     // Eight wanted at once: eight held at once, none refused.
     let held: Vec<_> = (0..8)
@@ -485,11 +524,99 @@ fn a_pool_keeps_two_connections_idle_and_still_opens_its_size_under_load() {
     assert_eq!(eight.state().connections, 8);
     assert_eq!(eight.state().idle_connections, 8);
 
-    // Smaller pools keep what they are: one of one, and an empty size is one.
-    let one = pool::<Counted>(1).build(Counted::default()).unwrap();
-    assert!(settles(&one, 1));
-    let none = pool::<Counted>(0).build(Counted::default()).unwrap();
+    // An empty size is one.
+    let none = pool::<Counted>(0).build_unchecked(Counted::default());
     assert_eq!(none.max_size(), 1);
+}
+
+/// A database that refuses every session, and says why.
+struct Refuses;
+
+impl r2d2::ManageConnection for Refuses {
+    type Connection = ();
+    type Error = std::io::Error;
+    fn connect(&self) -> Result<(), std::io::Error> {
+        Err(std::io::Error::other("no pg_hba.conf entry for this host"))
+    }
+    fn is_valid(&self, _: &mut ()) -> Result<(), std::io::Error> {
+        Ok(())
+    }
+    fn has_broken(&self, _: &mut ()) -> bool {
+        false
+    }
+}
+
+/// What a pool's sessions were given as they opened, counted.
+#[derive(Debug, Default)]
+struct Customized(std::sync::Arc<std::sync::atomic::AtomicU32>);
+
+impl r2d2::CustomizeConnection<(), std::io::Error> for Customized {
+    fn on_acquire(&self, _: &mut ()) -> Result<(), std::io::Error> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// A pool that keeps none idle is built whether its database answers or
+/// not; [`built`] proves one session, as the build of a pool that kept some
+/// did: its customizer run on it, and given back for the first ask; and
+/// where none is made in the pool's time, refused by the last attempt's own
+/// words, no sooner than that time.
+#[test]
+fn a_pool_built_proves_one_session_or_fails_by_the_databases_words() {
+    let customized = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let answers = built(
+        pool::<Counted>(8)
+            .connection_customizer(Box::new(Customized(std::sync::Arc::clone(&customized)))),
+        Counted::default(),
+    )
+    .unwrap();
+    assert_eq!(answers.state().connections, 1, "the one it proved");
+    assert_eq!(answers.state().idle_connections, 1, "given back");
+    assert_eq!(
+        customized.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "as the pool's customizer made it"
+    );
+
+    let within = std::time::Duration::from_millis(600);
+    let asked = std::time::Instant::now();
+    let refused = built(pool::<Refuses>(8).connection_timeout(within), Refuses)
+        .err()
+        .expect("no session made: no pool");
+    assert!(asked.elapsed() >= within, "waited the pool's own time");
+    assert!(asked.elapsed() < within * 5, "and little longer");
+    assert!(
+        refused.to_string().contains("no pg_hba.conf entry"),
+        "{refused}"
+    );
+}
+
+/// A store's sessions are not made over a database that does not answer:
+/// its pool, keeping none idle, would be built all the same, so one session
+/// is proved as the store connects, in the pool's own time, and its failure
+/// said. Made without waiting, they are made whether it answers or not.
+#[test]
+fn sessions_are_not_made_over_a_database_that_refuses_and_are_without_waiting() {
+    use crate::answering::{Answers, Sessions};
+    // Nothing listens on port 1.
+    let config: postgres::Config = "postgres://nobody@127.0.0.1:1/none?connect_timeout=1"
+        .parse()
+        .unwrap();
+    let tls = || crate::tls::database_tls().unwrap();
+    let within = std::time::Duration::from_millis(600);
+    let quick = || pool(8).connection_timeout(within);
+    let refused = Sessions::new(quick(), config.clone(), tls(), Answers::of("database 7"))
+        .err()
+        .expect("no session made: no store");
+    assert!(
+        refused.to_string().contains("error connecting to server"),
+        "{refused}"
+    );
+    assert!(
+        Sessions::without_waiting(quick(), config, tls(), Answers::of("database 7")).is_ok(),
+        "made whether it answers or not"
+    );
 }
 
 /// Review A1 F4: a COMMIT's error is a refusal only where its SQLSTATE says
@@ -747,4 +874,167 @@ fn a_seat_asked_for_again_presents_nothing_and_keeps_its_pair() {
         fence.presented_seat(),
         (at(50), Some("2/00000001".to_string()))
     );
+}
+
+/// A database whose sessions are numbered as they open; its first is broken
+/// by the time it is given back, as one whose statement failed is.
+#[derive(Default)]
+struct Breaks(std::sync::atomic::AtomicU32);
+
+impl r2d2::ManageConnection for Breaks {
+    type Connection = u32;
+    type Error = std::io::Error;
+    fn connect(&self) -> Result<u32, std::io::Error> {
+        Ok(self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst))
+    }
+    fn is_valid(&self, _: &mut u32) -> Result<(), std::io::Error> {
+        Ok(())
+    }
+    fn has_broken(&self, session: &mut u32) -> bool {
+        *session == 0
+    }
+}
+
+/// A waiter on a pool whose every session is held is served once one is
+/// given back, broken or not. Given back broken it is dropped, and a pool
+/// that keeps none idle opens nothing in its place and wakes nobody (r2d2
+/// 0.8.10 `put_back`): asked once, the waiter slept out its whole wait
+/// beside a database that answers. Asked again in slices
+/// ([`answering::from_pool`]) it holds the next session within a second. A
+/// pool merely full serves its waiter the session that comes back and opens
+/// no other; and one nobody gives back to ends at its own time, or its
+/// caller's where that is shorter, by the words of the pool's own `get`.
+#[test]
+fn a_waiter_on_a_full_pool_is_served_though_its_session_comes_back_broken() {
+    use std::time::{Duration, Instant};
+    let second = Duration::from_secs(1);
+
+    let one = pool::<Breaks>(1).build_unchecked(Breaks::default());
+    let held = answering::from_pool(&one).unwrap();
+    assert_eq!(*held, 0);
+    let waiter = {
+        let one = one.clone();
+        std::thread::spawn(move || {
+            answering::from_pool_within(&one, Duration::from_secs(5)).map(|session| *session)
+        })
+    };
+    std::thread::sleep(Duration::from_millis(250));
+    let given_back = Instant::now();
+    drop(held);
+    let served = waiter.join().unwrap();
+    let after = given_back.elapsed();
+    assert_eq!(served.ok(), Some(1), "the next session, after {after:?}");
+    assert!(after < second, "served within a second: {after:?}");
+
+    let full = pool::<Counted>(1).build_unchecked(Counted::default());
+    let held = answering::from_pool(&full).unwrap();
+    let waiter = {
+        let full = full.clone();
+        std::thread::spawn(move || answering::from_pool(&full).map(drop))
+    };
+    std::thread::sleep(Duration::from_millis(250));
+    let given_back = Instant::now();
+    drop(held);
+    waiter.join().unwrap().expect("the session given back");
+    assert!(given_back.elapsed() < second, "as it comes back");
+    let opened = full.state().connections;
+    assert_eq!(opened, 1, "and no other opened");
+
+    let own = Duration::from_millis(450);
+    let silent = pool::<Counted>(1)
+        .connection_timeout(own)
+        .build_unchecked(Counted::default());
+    let _held = answering::from_pool(&silent).unwrap();
+    let words = silent.get().expect_err("held").to_string();
+    let asked = Instant::now();
+    let refused = answering::from_pool(&silent).expect_err("held");
+    assert!(asked.elapsed() >= own, "waited the pool's own time");
+    assert!(asked.elapsed() < own * 4, "and little longer");
+    assert_eq!(refused.to_string(), words);
+    assert_eq!(words, "timed out waiting for connection");
+
+    let shorter = Duration::from_millis(120);
+    let asked = Instant::now();
+    let end = meridian_clock::Deadline::after(shorter);
+    let refused = answering::until(end, || answering::from_pool(&silent).map(drop));
+    assert!(asked.elapsed() < own, "its caller's shorter time");
+    assert_eq!(refused.expect_err("held").to_string(), words);
+}
+
+/// A database that refuses every session, in its own words.
+struct Down;
+
+impl r2d2::ManageConnection for Down {
+    type Connection = ();
+    type Error = std::io::Error;
+    fn connect(&self) -> Result<(), std::io::Error> {
+        Err(std::io::Error::other("the database system is starting up"))
+    }
+    fn is_valid(&self, _: &mut ()) -> Result<(), std::io::Error> {
+        Ok(())
+    }
+    fn has_broken(&self, _: &mut ()) -> bool {
+        false
+    }
+}
+
+/// While its database stays down, a pool asked in slices refuses at its own
+/// time and no earlier, by the last attempt's own words. Each slice that
+/// times out takes the pool's last error with it, and the pool tries a
+/// database that refuses less and less often, so the last slices have none:
+/// the words are kept by whoever asks.
+#[test]
+fn a_pool_asked_again_refuses_at_its_own_time_by_the_last_attempts_words() {
+    let own = std::time::Duration::from_millis(1500);
+    let down = pool::<Down>(2)
+        .connection_timeout(own)
+        .build_unchecked(Down);
+    let asked = std::time::Instant::now();
+    let refused = answering::from_pool(&down).expect_err("it is down");
+    assert!(asked.elapsed() >= own, "waited the pool's own time");
+    assert!(asked.elapsed() < own * 3, "and little longer");
+    assert_eq!(
+        refused.to_string(),
+        "timed out waiting for connection: the database system is starting up"
+    );
+}
+
+/// A database whose session's check blocks on a runtime of its own, as the
+/// blocking client's does (`postgres::Client`), counted.
+struct Blocks(std::sync::Arc<std::sync::atomic::AtomicU32>);
+
+impl r2d2::ManageConnection for Blocks {
+    type Connection = ();
+    type Error = std::io::Error;
+    fn connect(&self) -> Result<(), std::io::Error> {
+        Ok(())
+    }
+    fn is_valid(&self, _: &mut ()) -> Result<(), std::io::Error> {
+        let own = tokio::runtime::Builder::new_current_thread();
+        { own }.build()?.block_on(async {});
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+    fn has_broken(&self, _: &mut ()) -> bool {
+        false
+    }
+}
+
+/// A store connects wherever it did: on a thread that drives a runtime too.
+/// The build of a pool that kept some idle only waited there while the
+/// pool's own thread opened one. The session [`built`] proves is checked as
+/// it is taken, and that check blocks on a runtime, which no thread already
+/// driving one may: so it is proved on a thread of its own.
+#[test]
+fn a_pool_is_built_on_a_thread_that_drives_a_runtime() {
+    let checks = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let checked = Blocks(std::sync::Arc::clone(&checks));
+    let driving = tokio::runtime::Builder::new_multi_thread();
+    let proved = { driving }
+        .build()
+        .unwrap()
+        .block_on(async { built(pool::<Blocks>(2), checked).map(|pool| pool.state()) });
+    assert_eq!(proved.expect("it answers").connections, 1);
+    let checks = checks.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(checks, 1, "the one session, checked as it was taken");
 }

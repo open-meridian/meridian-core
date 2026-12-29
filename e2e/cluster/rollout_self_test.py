@@ -10,6 +10,7 @@ import re
 import sqlite3
 import sys
 
+import footprint_pods
 from rollout import *  # noqa: F401,F403  (the helpers under test, by the names rollout.py gives them)
 
 
@@ -1281,6 +1282,7 @@ def self_test():
     a_restarted_containers_last_words_are_read_at_the_check(holds)
     the_right_to_the_floor_is_held_with_it(holds)
     each_pod_not_ready_is_named_with_its_last_line(holds)
+    footprint_pods.self_test(holds)
     for line in failed:
         print(f"rollout self-test: {line}", file=sys.stderr)
     if not failed:
