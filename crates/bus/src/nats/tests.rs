@@ -81,7 +81,7 @@ mod bounded_tests {
                     "platform.lake.query.list-quotes",
                     asked,
                     handler,
-                    None,
+                    std::time::Instant::now() + Duration::from_secs(5),
                     crate::sender::Verified::Here,
                     crate::sender::Counted::default(),
                 )

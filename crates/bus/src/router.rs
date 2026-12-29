@@ -221,7 +221,7 @@ pub(crate) async fn admitted(
     topic: &str,
     envelope: Envelope,
     handler: Handler,
-    deadline: Option<std::time::Instant>,
+    deadline: std::time::Instant,
     asker: crate::sender::Verified,
     counted: crate::sender::Counted,
 ) -> (
@@ -239,17 +239,11 @@ pub(crate) async fn admitted(
     // A request whose caller has stopped waiting is dropped, never run
     // (the research batch's item 5, approved 2026-11-10): while it waits
     // for its turn, or as its turn comes.
-    let admitted = match deadline {
-        Some(deadline) => match tokio::time::timeout_at(deadline.into(), admit).await {
-            Ok(admitted) => admitted,
-            Err(_) => return (Ok(Err(expired(topic, &caller))), false),
-        },
-        None => admit.await,
+    let Ok(admitted) = tokio::time::timeout_at(deadline.into(), admit).await else {
+        return (Ok(Err(expired(topic, &caller))), false);
     };
     match admitted {
-        Ok(_) if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) => {
-            (Ok(Err(expired(topic, &caller))), false)
-        }
+        Ok(_) if std::time::Instant::now() >= deadline => (Ok(Err(expired(topic, &caller))), false),
         Err(over) => {
             tracing::info!(
                 topic,
@@ -265,7 +259,7 @@ pub(crate) async fn admitted(
             let answered = tokio::task::spawn_blocking(move || {
                 admitted.within(|| {
                     crate::sender::answered_for(asker, counted, || {
-                        crate::read_after::within_deadline(deadline, || handler(envelope))
+                        crate::read_after::within_deadline(Some(deadline), || handler(envelope))
                     })
                 })
             })
@@ -528,7 +522,7 @@ impl Bus {
             default_backend: "default".to_string(),
             handlers: Arc::default(),
             instance_id: instance_id.into(),
-            default_timeout: Duration::from_secs(5),
+            default_timeout: crate::time_left::DEFAULT_WAIT,
             clock,
             observer: RwLock::new(None),
             reads: Arc::default(),
@@ -1362,7 +1356,7 @@ mod expired_tests {
             "platform.lake.command.record-prices",
             Envelope::default(),
             handler,
-            Some(gone),
+            gone,
             crate::sender::Verified::Here,
             crate::sender::Counted::default(),
         )

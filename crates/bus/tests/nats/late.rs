@@ -130,3 +130,66 @@ async fn a_passed_write_is_given_no_more_than_the_passing_member_left() {
     }
     panic!("group 0's member was given none of forty");
 }
+
+/// A request sent past the backend, naming neither a deadline nor a wait: its
+/// answer's payload type, or its refusal.
+async fn sent_bare(topic: &str, id: &str) -> Result<String, String> {
+    let asker = user_of("MERIDIAN_TEST_BROKER_URL");
+    let client = raw("MERIDIAN_TEST_BROKER_URL").await;
+    let reply = format!("_INBOX.{asker}.{}", mark("bare"));
+    let mut answers = client.subscribe(reply.clone()).await.unwrap();
+    let asked = prost::Message::encode_to_vec(&request_of(topic, id));
+    client
+        .publish_with_reply(request_on(topic, &asker), reply, asked.into())
+        .await
+        .unwrap();
+    client.flush().await.unwrap();
+    let next = futures_util::StreamExt::next(&mut answers);
+    let answer = tokio::time::timeout(Duration::from_secs(20), next)
+        .await
+        .expect("answered")
+        .unwrap();
+    let refused = answer.headers.as_ref();
+    match refused.and_then(|headers| headers.get("Meridian-Refusal")) {
+        Some(refusal) => Err(refusal.to_string()),
+        None => {
+            let answer: Envelope = prost::Message::decode(answer.payload).unwrap();
+            Ok(answer.payload_type)
+        }
+    }
+}
+
+/// A request that names neither is given the bus's 5 s from its delivery (M3
+/// 4.4), never an unbounded wait: one still waiting for its turn past them is
+/// refused, and one whose turn comes inside them is served. What each waits
+/// on is the look at whose write it is, which its handler's turn comes after.
+#[tokio::test]
+async fn a_request_that_names_no_wait_is_refused_once_the_bus_default_has_passed() {
+    let member = bus(&format!("store-{}", mark("bare"))).await;
+    let write = topic("command.record-bare");
+    member.hand_writes_on(0, {
+        let write = write.clone();
+        move |topic| topic == write
+    });
+    member.route_writes_by(|_, asked| {
+        let id = &asked.meta.as_ref().unwrap().message_id;
+        let held = if id == "past" { 5_500 } else { 1_000 };
+        std::thread::sleep(Duration::from_millis(held));
+        None
+    });
+    let served = says_what_is_left(&member, &write);
+    settle().await;
+
+    let left: u64 = sent_bare(&write, "inside").await.unwrap().parse().unwrap();
+    assert!((2_000..=4_000).contains(&left), "{left} ms");
+    assert_eq!(served.load(Ordering::SeqCst), 1);
+
+    let refused = sent_bare(&write, "past").await.unwrap_err();
+    let reason = meridian_pb::v1::RefusalReason::DeadlinePassed as i32;
+    assert_eq!(
+        meridian_bus::read_refusal(&refused).map(|(reason, _)| reason),
+        Some(reason),
+        "{refused}"
+    );
+    assert_eq!(served.load(Ordering::SeqCst), 1, "never served");
+}

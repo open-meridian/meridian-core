@@ -10,6 +10,10 @@ use meridian_domain::v1::Envelope;
 use meridian_pb::v1::MessageMeta;
 use prost::Message as _;
 
+/// The wait of a request whose caller names none: a bus's own as it asks,
+/// and a receiver's of one that says neither (M3 4.2, 4.4). Never unbounded.
+pub(crate) const DEFAULT_WAIT: Duration = Duration::from_secs(5);
+
 /// The pair of a request sent at `now_ns` by this hop's clock, whose own
 /// deadline leaves it `left`: every send's, a re-send's and a relay's.
 pub(crate) fn stamp(meta: &mut MessageMeta, now_ns: i64, left: Duration) {
@@ -49,26 +53,26 @@ pub(crate) fn pair(clock: Option<&std::sync::Arc<dyn Clock>>, left: Duration) ->
 ///
 /// A sender that names no deadline, one before contract 31, says its wait
 /// alone (`said_ms`): the whole of it is left, however long the request was
-/// on its way. None where neither is said.
+/// on its way. [`DEFAULT_WAIT`] where neither is said.
 ///
 /// [`ANSWER_BACK`]: crate::constants::ANSWER_BACK
 pub(crate) fn at_receipt(
     meta: Option<&MessageMeta>,
     said_ms: Option<u64>,
     now_ns: Option<i64>,
-) -> Option<Duration> {
+) -> Duration {
     // INTERIM(v33): a sender before contract 31 names no deadline and says its wait in a header beside the request, counted from its delivery, so one of its requests that is late is served after its caller stopped waiting, until v33 drops the header with the last such sender
     let Some(meta) = meta.filter(|meta| meta.deadline_ns > 0 && meta.published_at_ns > 0) else {
-        return said_ms.map(Duration::from_millis);
+        return said_ms.map_or(DEFAULT_WAIT, Duration::from_millis);
     };
     let budget = meta.deadline_ns.saturating_sub(meta.published_at_ns);
     if budget <= crate::constants::ANSWER_BACK {
-        return Some(Duration::ZERO);
+        return Duration::ZERO;
     }
     let age = now_ns.map_or(0, |now| {
         now.saturating_sub(meta.published_at_ns).clamp(0, budget)
     });
-    Some(Duration::from_nanos((budget - age).unsigned_abs()))
+    Duration::from_nanos((budget - age).unsigned_abs())
 }
 
 #[cfg(test)]
@@ -114,7 +118,7 @@ mod tests {
             deadline_ns: SENT + budget,
             ..Default::default()
         };
-        at_receipt(Some(&meta), Some(60_000), Some(now)).expect("a deadline is named")
+        at_receipt(Some(&meta), Some(60_000), Some(now))
     }
 
     #[test]
@@ -163,8 +167,22 @@ mod tests {
         let now = Some(SENT + 3_600 * SECOND);
         for meta in [Some(&older), None] {
             let said = at_receipt(meta, Some(5_000), now);
-            assert_eq!(said, Some(Duration::from_secs(5)));
-            assert_eq!(at_receipt(meta, None, now), None);
+            assert_eq!(said, Duration::from_secs(5));
+        }
+    }
+
+    /// "An N-1 sender's request with neither gets the 5 s default" (M3 4.4),
+    /// "never unbounded" (4.1), from its delivery, however old its sending.
+    #[test]
+    fn a_request_that_names_no_wait_is_given_the_bus_default_from_its_delivery() {
+        let older = MessageMeta {
+            published_at_ns: SENT,
+            ..Default::default()
+        };
+        for meta in [Some(&older), None] {
+            for now in [Some(SENT + 3_600 * SECOND), None] {
+                assert_eq!(at_receipt(meta, None, now), Duration::from_secs(5));
+            }
         }
     }
 
@@ -177,6 +195,6 @@ mod tests {
             ..Default::default()
         };
         let left = at_receipt(Some(&meta), None, None);
-        assert_eq!(left, Some(Duration::from_secs(5)));
+        assert_eq!(left, Duration::from_secs(5));
     }
 }
