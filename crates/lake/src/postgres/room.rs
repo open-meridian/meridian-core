@@ -259,8 +259,12 @@ impl Waits {
     }
 }
 
-/// How long a look at the server whose wait is spent is given to find a
-/// session ([`PostgresStore::room`]).
+/// How long a look at the server whose wait is spent is given for a session
+/// ([`PostgresStore::room`]): one that is idle, or, the pool keeping none
+/// idle and every other held or closed as it was given back, one opened in
+/// that time (the connect, TLS, the timeline's read and [`Opened`]'s). None
+/// in it, the look fails and what asked is refused to ask again, or
+/// retention's round removes nothing: late, never wrong.
 const A_LOOK: Duration = Duration::from_millis(50);
 
 /// What the other sessions of `client`'s server hold in its lock table.
@@ -355,8 +359,8 @@ impl PostgresStore {
         let held = || {
             let spent = StoreError::Unavailable("its caller waits no longer".into());
             in_its_own_time(sooner(own, gone), spent, || {
-                // The wait spent, a session that is idle: none is given in
-                // no time at all.
+                // The wait spent, a session that is idle or opened within a
+                // look: none is given in no time at all.
                 let by = match until.left().is_zero() {
                     true => Deadline::after(A_LOOK),
                     false => until,

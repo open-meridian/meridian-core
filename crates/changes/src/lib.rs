@@ -35,7 +35,7 @@ use std::sync::{Arc, OnceLock};
 
 use meridian_bus::Bus;
 pub use meridian_domain::v1::{Change, ReadChangesReply, ReadChangesRequest};
-pub use not_connected::{pool, NotConnected};
+pub use not_connected::{built, pool, NotConnected, IDLE_CONNECTIONS};
 use prost::Message;
 
 pub mod account;
@@ -128,13 +128,6 @@ pub(crate) fn gives_up(config: &mut postgres::Config) {
             .keepalives_retries(2);
     }
 }
-
-/// How many connections a store's pool keeps open while it is idle (PO 67,
-/// 2026-11-17). Each one is a database backend held for nothing while the
-/// store is quiet, and the desktop footprint (ruling 1058) counts them. A
-/// pool still opens more, up to its size, as they are wanted, and each it
-/// opens reads the database's timeline first ([`timeline::Watching`]).
-pub const IDLE_CONNECTIONS: u32 = 2;
 
 /// Where a store's members ask a partition's changes after a sequence.
 pub fn read_changes_topic(domain: &str) -> String {
