@@ -1422,7 +1422,9 @@ class OldMembersFollowed(unittest.TestCase):
 
     def test_a_follower_past_its_bound_is_ended_and_its_logs_kept(self):
         following, said = self.followed(lambda: run.follow_store_logs("a raise"), ends="past its bound")
-        self.assertEqual(sorted(following.killed), sorted(Members.MEMBERS))
+        # Each is ended; one may be twice, by its own thread at the bound and
+        # by stop_following at the same moment: the second does nothing.
+        self.assertEqual(set(following.killed), set(Members.MEMBERS))
         self.assertIn(f"(its bound of {run.FOLLOW_SECONDS} s)", said)
         self.assertIn("pod/bor-group-1-0 said its last lines", said)
 
