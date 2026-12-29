@@ -631,6 +631,46 @@ async fn a_reroute_is_given_what_is_left_of_the_deadline() {
     assert!(took <= Duration::from_secs(1), "the call took {took:?}");
 }
 
+/// An attempt that ended with no answer may be recorded, so none follows it
+/// (M5 5.4, "not known"; the CTO's ruling of 2026-12-28): a refusal that says
+/// its attempt recorded nothing is then true of the whole request. With most
+/// of the request's time left, asked of its owner, of the owner a refusal
+/// named, and of any.
+#[tokio::test(start_paused = true)]
+async fn no_attempt_follows_one_that_ended_without_an_answer() {
+    for (placed, asked) in [
+        (Some("g1"), &["g1"][..]),
+        (Some("g0"), &["g0", "g1"][..]),
+        (None, &[ANY][..]),
+    ] {
+        let heard = Heard::default();
+        let bus = bus_over(Owners {
+            heard: Arc::clone(&heard),
+            answer: Box::new(|topic, owner, _| {
+                Some(match owner {
+                    "g0" => not_the_owner("g1", 6),
+                    _ => Err(BusError::Timeout {
+                        topic: topic.to_string(),
+                        timeout_ms: 1,
+                    }),
+                })
+            }),
+        });
+        let map = Arc::new(OwnerMap::new());
+        let placed: Vec<_> = placed
+            .map(|at| entry("lake", "control", at, 4))
+            .into_iter()
+            .collect();
+        map.seed(&placed, 3);
+        bus.route_by(map, items(&[])).unwrap();
+        let ended = bus
+            .call(WANTS, "t", Vec::new(), None, Some(Duration::from_secs(5)))
+            .await;
+        assert_eq!(owners_heard(&heard), asked);
+        assert!(matches!(ended, Err(BusError::Timeout { .. })), "{ended:?}");
+    }
+}
+
 /// Review b2-part2b F2 (M5 5.1, 5.3; M2 4.5): an account moved from P0,
 /// g0's at 12, to P5, g1's at 8. Tokens compare within one partition alone:
 /// g0's refusal names P5, and the request is served by g1 in its one
