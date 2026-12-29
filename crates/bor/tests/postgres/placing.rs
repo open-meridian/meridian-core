@@ -1306,5 +1306,7 @@ mod journal_read;
 mod late_answer;
 #[path = "placing/lost_switch.rs"]
 mod lost_switch;
+#[path = "placing/settled.rs"]
+mod settled;
 #[path = "placing/unopened.rs"]
 mod unopened;
