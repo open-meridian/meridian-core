@@ -1,5 +1,6 @@
-//! Each hop stamps a fresh pair of times, `published_at_ns` and
-//! `deadline_ns`, from its own local deadline, never later (M3 4.4).
+//! Each attempt of an asker carries a fresh pair of times, `published_at_ns`
+//! and `deadline_ns`, from its own local deadline, never later (M3 4.4); a
+//! lake write handed on keeps its first sender's.
 
 use super::*;
 
@@ -11,12 +12,15 @@ const NOW: i64 = 1_900_000_000 * SECOND;
 /// its caller stops waiting.
 type Pair = (i64, i64);
 
+/// Each question's pair, and the wait it was given beside it.
+type Questions = Arc<Mutex<Vec<(Pair, Duration)>>>;
+
 /// A fake broker: g1 answers after 900 ms, by the runtime's time and the
 /// bus's clock alike, naming g2; any other owner answers at once. What it is
-/// asked, and each question's pair.
+/// asked.
 struct Clocked {
     clock: Arc<ManualClock>,
-    asked: Arc<Mutex<Vec<Pair>>>,
+    asked: Questions,
 }
 
 impl Backend for Clocked {
@@ -37,11 +41,11 @@ impl Backend for Clocked {
         _: &'a str,
         owner: &'a str,
         envelope: Envelope,
-        _: Duration,
+        wait: Duration,
     ) -> Answer<'a> {
         let meta = envelope.meta.unwrap_or_default();
         let pair = (meta.published_at_ns, meta.deadline_ns);
-        self.asked.lock().unwrap().push(pair);
+        self.asked.lock().unwrap().push((pair, wait));
         Box::pin(async move {
             if owner == "g1" {
                 tokio::time::sleep(Duration::from_millis(900)).await;
@@ -56,8 +60,8 @@ impl Backend for Clocked {
     }
 }
 
-fn clocked() -> (Bus, Arc<Mutex<Vec<Pair>>>) {
-    let (clock, asked) = (Arc::new(ManualClock::at(NOW)), Arc::default());
+fn clocked() -> (Bus, Questions) {
+    let (clock, asked) = (Arc::new(ManualClock::at(NOW)), Questions::default());
     let backend = Clocked {
         clock: Arc::clone(&clock),
         asked: Arc::clone(&asked),
@@ -78,7 +82,7 @@ async fn a_re_route_carries_a_fresh_pair_that_ends_no_later() {
         .expect("answered by g2");
     let asked = asked.lock().unwrap().clone();
     let ends = NOW + 2 * SECOND;
-    let [first, second] = asked[..] else {
+    let [(first, _), (second, _)] = asked[..] else {
         panic!("asked twice: {asked:?}");
     };
     assert_eq!(first, (NOW, ends));
@@ -90,11 +94,13 @@ async fn a_re_route_carries_a_fresh_pair_that_ends_no_later() {
     );
 }
 
-/// A write a member hands to its owner says when the member sent it, by the
-/// member's own clock, and ends with what the member's own deadline leaves
-/// less its answer's way back: never what its first asker's clock said.
+/// A write a member hands to its owner says when its first sender sent it,
+/// which its owner records of each row, and beside that what the member's own
+/// deadline leaves, less its answer's way back. Until the ruling of
+/// 2026-12-28 it was `a_write_handed_to_its_owner_carries_the_members_own_pair`,
+/// and each row was recorded as sent when it was handed on.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_write_handed_to_its_owner_carries_the_members_own_pair() {
+async fn a_write_handed_to_its_owner_keeps_its_first_senders_pair() {
     let (bus, asked) = clocked();
     const WRITE: &str = "platform.lake.command.record-prices";
     bus.hand_writes_on(1, |topic| topic == WRITE);
@@ -120,10 +126,9 @@ async fn a_write_handed_to_its_owner_carries_the_members_own_pair() {
     .await
     .unwrap();
     let asked = asked.lock().unwrap().clone();
-    let [(sent, ends)] = asked[..] else {
+    let [(pair, wait)] = asked[..] else {
         panic!("handed once: {asked:?}");
     };
-    assert_eq!(sent, NOW);
-    let most = SECOND * 7 / 4;
-    assert!((1..=most).contains(&(ends - sent)), "{asked:?}");
+    assert_eq!(pair, (ahead, ahead + 5 * SECOND));
+    assert!(wait <= Duration::from_millis(1_750), "{asked:?}");
 }

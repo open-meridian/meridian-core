@@ -114,6 +114,14 @@ impl Backend for GroupsBroker {
         group: u32,
     ) -> Answer<'a> {
         self.handed.lock().unwrap().push(group);
+        // As an owner's bus admits it: one whose pair gives no more than an
+        // answer's way back is refused before its handler.
+        let meta = envelope.meta.clone().unwrap_or_default();
+        let given = (meta.deadline_ns - meta.published_at_ns).max(0) as u64;
+        if meridian_bus::routing::hold_budget(Duration::from_nanos(given)).is_zero() {
+            let refused: Handler = Arc::new(|_| Err(past_its_deadline()));
+            return answered(topic, Some(refused), envelope, timeout);
+        }
         let handler = self
             .groups
             .lock()
@@ -122,6 +130,14 @@ impl Backend for GroupsBroker {
             .cloned();
         answered(topic, handler, envelope, timeout)
     }
+}
+
+/// What a member refuses a request with whose caller's time is over.
+fn past_its_deadline() -> String {
+    meridian_bus::refusal(
+        meridian_pb::v1::RefusalReason::DeadlinePassed as i32,
+        "refused at admission; this attempt was not run and recorded nothing",
+    )
 }
 
 /// coinbase-1's daily, hourly and weekly datasets, reporting-1 entitled to
@@ -155,6 +171,8 @@ struct Groups2 {
     views: Vec<Groups>,
     /// Each member's bus, by its group.
     members: Vec<Arc<Bus>>,
+    /// The time by every process's clock.
+    clock: Arc<ManualClock>,
 }
 
 fn two_groups() -> Groups2 {
@@ -218,13 +236,14 @@ fn two_groups_where(pre_check: bool, hot: bool, hands_on: bool) -> Groups2 {
         let lake = service::serve_grouped(bus, serving, clock.clone(), view);
         lake.configured(&two_datasets());
     }
-    let client = Arc::new(Bus::single("coinbase-1", broker.clone(), clock));
+    let client = Arc::new(Bus::single("coinbase-1", broker.clone(), clock.clone()));
     Groups2 {
         broker,
         store,
         client,
         views,
         members,
+        clock,
     }
 }
 
@@ -433,6 +452,9 @@ async fn a_write_handed_to_a_group_behind_the_hot_layer_that_has_not_seen_its_ra
 /// a retry-after once the hold is over (ruled 2026-11-15): the same answer
 /// as every write whose rows are not all accounted for, so its plugin
 /// sends it again. It was UNAVAILABLE, "ask again", with no retry-after.
+/// The caller's own time ends the hold here, so the last hand-on is made with
+/// half a second of it or less: its owner serves that one too, never refusing
+/// it as too short, since it reads the whole wait its first sender gave.
 /// Never a success counting fewer rows than were sent.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_part_handed_on_and_taken_short_is_answered_overloaded_with_a_retry_after() {
@@ -475,6 +497,38 @@ async fn a_part_handed_on_and_taken_short_is_answered_overloaded_with_a_retry_af
         "answered OVERLOADED with a retry-after: {refused}"
     );
     assert!(refused.contains("took 0 of the 1 rows"), "{refused}");
+}
+
+/// Every row is recorded as sent when the plugin's sidecar published it, one
+/// handed to another group's writer after a wait at this member too: never
+/// when the member handed it on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_handed_on_is_recorded_as_sent_when_its_sidecar_sent_it() {
+    let g = two_groups();
+    // Group 0's member reads the write 3 s after it came.
+    let clock = g.clock.clone();
+    for handler in g.broker.offered.lock().unwrap().values_mut().flatten() {
+        let (clock, served) = (clock.clone(), Arc::clone(handler));
+        *handler = Arc::new(move |envelope| {
+            clock.advance(3_000_000_000);
+            served(envelope)
+        });
+    }
+    let datasets = ["coinbase-1:daily", "coinbase-1:hourly"];
+    let mut heard = datasets.map(|dataset| {
+        let recorded = format!("platform.lake.{dataset}.event.prices-recorded");
+        g.members[0].subscribe_every(&recorded)
+    });
+    let rows = datasets.map(|dataset| price(dataset, "sent", "7"));
+    let reply = write(&g, 0, rows.to_vec(), "").await.unwrap();
+    assert_eq!(reply.recorded, 2);
+    assert_eq!(*g.broker.handed.lock().unwrap(), [1]);
+    for (dataset, heard) in datasets.iter().zip(&mut heard) {
+        let event = heard.recv().await.unwrap().envelope;
+        let event = meridian_domain::v1::PricesRecordedEvent::decode(&event.payload[..]).unwrap();
+        let meta = event.price.unwrap().meta.unwrap();
+        assert_eq!(meta.sent_at_ns, NOW, "{dataset}");
+    }
 }
 
 /// A write whose range a move's switch holds longer than its caller waits

@@ -402,8 +402,6 @@ struct Routing {
     group: u32,
     backend: Arc<dyn Backend>,
     timeout: Duration,
-    /// This member's clock, which stamps what it hands on.
-    clock: Arc<dyn Clock>,
 }
 
 /// What a write's owning group is, read from its request (step 3d).
@@ -766,7 +764,6 @@ impl Bus {
             group,
             backend: Arc::clone(self.backend_for(internal)),
             timeout: self.default_timeout,
-            clock: Arc::clone(&self.clock),
         });
         let handed_on = handed_on(Arc::clone(&self.handlers), writes);
         self.backend_for(internal).serve_group(
@@ -2195,10 +2192,11 @@ fn hand_unless_refusing(
 
 /// `envelope`, a write of `topic`, handed to writer group `group` on its
 /// store's internal topic, and answered with the owner's reply: its answer,
-/// or its refusal word for word. An owner that does not answer -- none
-/// serving, mid-failover, or past the caller's deadline -- is refused
-/// UNAVAILABLE, which the caller may ask again.
-fn hand(route: &Routing, group: u32, topic: &str, mut envelope: Envelope) -> HandlerReply {
+/// or its refusal word for word. Its first sender's pair of times is kept,
+/// and what is left of its wait goes beside it. An owner that does not
+/// answer -- none serving, mid-failover, or past the caller's deadline -- is
+/// refused UNAVAILABLE, which the caller may ask again.
+fn hand(route: &Routing, group: u32, topic: &str, envelope: Envelope) -> HandlerReply {
     let unavailable = |why: String| {
         crate::refusal_with_status(
             crate::RefusalStatus::Unavailable,
@@ -2218,9 +2216,6 @@ fn hand(route: &Routing, group: u32, topic: &str, mut envelope: Envelope) -> Han
         return Err(unavailable(
             "the caller's deadline left no time to hand it on".into(),
         ));
-    }
-    if let Some(meta) = envelope.meta.as_mut() {
-        crate::time_left::stamp(meta, route.clock.now_ns(), timeout);
     }
     let started = std::time::Instant::now();
     let answered = handle.block_on(route.backend.request_to_group(

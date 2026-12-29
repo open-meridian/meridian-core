@@ -1,41 +1,23 @@
-//! How much longer a request's caller waits: the pair of times each hop
+//! How much longer a request's caller waits: the pair of times its asker
 //! stamps by its own clock ([`stamp`], M3 4.4), and what its receiver counts
 //! from them once, at receipt ([`at_receipt`], M3 4.3), never by comparing
-//! the sender's deadline with the receiver's own time.
+//! the sender's deadline with the receiver's own time. A lake write passed or
+//! handed on keeps its first sender's pair, which its owner records of each
+//! row, and says what is left of it in the header beside it.
 
 use std::time::{Duration, Instant};
 
-use meridian_clock::Clock;
-use meridian_domain::v1::Envelope;
 use meridian_pb::v1::MessageMeta;
-use prost::Message as _;
 
 /// The wait of a request whose caller names none: a bus's own as it asks,
 /// and a receiver's of one that says neither (M3 4.2, 4.4). Never unbounded.
 pub(crate) const DEFAULT_WAIT: Duration = Duration::from_secs(5);
 
 /// The pair of a request sent at `now_ns` by this hop's clock, whose own
-/// deadline leaves it `left`: every send's, a re-send's and a relay's.
+/// deadline leaves it `left`: every send's and a re-send's.
 pub(crate) fn stamp(meta: &mut MessageMeta, now_ns: i64, left: Duration) {
     meta.published_at_ns = now_ns;
     meta.deadline_ns = crate::router::deadline_after(now_ns, left);
-}
-
-/// What follows an encoded request a member passes on, unread but for its
-/// pair, which is then this hop's ([`stamp`]): a field given twice is read as
-/// its last, so nothing else in it is written again, a field this release
-/// does not know included. Nothing where this member has no clock.
-pub(crate) fn pair(clock: Option<&std::sync::Arc<dyn Clock>>, left: Duration) -> Vec<u8> {
-    let Some(clock) = clock else {
-        return Vec::new();
-    };
-    let mut meta = MessageMeta::default();
-    stamp(&mut meta, clock.now_ns(), left);
-    let pair = Envelope {
-        meta: Some(meta),
-        ..Default::default()
-    };
-    pair.encode_to_vec()
 }
 
 /// A request's wait as its receiver counted it, once, at its receipt.
@@ -108,9 +90,15 @@ fn nanoseconds(ns: i64) -> Duration {
 /// Nothing is left of a budget no longer than [`ANSWER_BACK`]: no answer
 /// would reach its caller in time (M3 4.5, check 1).
 ///
+/// The wait said beside it (`said_ms`) is what the hop before this one had
+/// left, by its own clock: where it is the smaller it is what is left, so a
+/// write handed on is never given more than that, whatever its first sender's
+/// clock. That hop has kept its answer's way back already, so [`ANSWER_BACK`]
+/// is asked of the budget alone.
+///
 /// A sender that names no deadline, one before contract 31, says its wait
-/// alone (`said_ms`): the whole of it is left, however long the request was
-/// on its way. [`DEFAULT_WAIT`] where neither is said.
+/// there alone: the whole of it is left, however long the request was on its
+/// way. [`DEFAULT_WAIT`] where neither is said.
 ///
 /// [`ANSWER_BACK`]: crate::constants::ANSWER_BACK
 pub(crate) fn at_receipt(
@@ -130,7 +118,8 @@ pub(crate) fn at_receipt(
     let left = if given <= crate::constants::ANSWER_BACK {
         Duration::ZERO
     } else {
-        budget.saturating_sub(age)
+        let said = said_ms.map_or(budget, Duration::from_millis);
+        budget.saturating_sub(age).min(said)
     };
     Wait {
         received,
@@ -144,39 +133,12 @@ pub(crate) fn at_receipt(
 mod tests {
     use super::*;
 
-    /// The envelope is read back whole, its pair alone the passing hop's.
-    #[test]
-    fn a_request_passed_on_keeps_all_but_its_pair() {
-        let mut asked = Envelope {
-            meta: Some(MessageMeta {
-                message_id: "m-1".into(),
-                publisher_instance_id: "sidecar-1".into(),
-                account_scope: vec!["ACC-1".into(), "ACC-2".into()],
-                account_scope_applies: true,
-                published_at_ns: SENT + 40 * SECOND,
-                deadline_ns: SENT + 45 * SECOND,
-                ..Default::default()
-            }),
-            payload_type: "meridian.v1.RecordPricesRequest".into(),
-            payload: vec![1, 2, 3],
-        };
-        let mut request = asked.encode_to_vec();
-        // Field 99 of the envelope, 7: one this release does not know.
-        request.extend([0x98, 0x06, 0x07]);
-        let clock: std::sync::Arc<dyn Clock> =
-            std::sync::Arc::new(meridian_clock::ManualClock::at(SENT));
-        let passed = [request, pair(Some(&clock), Duration::from_secs(3))].concat();
-        let meta = asked.meta.as_mut().unwrap();
-        (meta.published_at_ns, meta.deadline_ns) = (SENT, SENT + 3 * SECOND);
-        assert_eq!(Envelope::decode(passed.as_slice()).unwrap(), asked);
-    }
-
     const SECOND: i64 = 1_000_000_000;
     /// When the request below was sent, by its sender's clock.
     const SENT: i64 = 1_900_000_000 * SECOND;
 
     /// What is left of a request given `budget`, as a member whose clock says
-    /// `now` receives it. Its header says a minute: the pair is read first.
+    /// `now` receives it. Its header says a minute, which is more.
     fn left(budget: i64, now: i64) -> Duration {
         let meta = MessageMeta {
             published_at_ns: SENT,
@@ -219,6 +181,48 @@ mod tests {
         assert_eq!(left(back, SENT), Duration::ZERO);
         assert_eq!(left(-SECOND, SENT), Duration::ZERO, "before its sending");
         assert_eq!(left(back + 1, SENT), Duration::from_nanos(back as u64 + 1));
+    }
+
+    /// What is left of a request given 5 s and passed on with 2 s left, its
+    /// first sender's pair kept, as an owner whose clock says `now` has it.
+    fn passed_on(now: i64) -> Duration {
+        let meta = MessageMeta {
+            published_at_ns: SENT,
+            deadline_ns: SENT + 5 * SECOND,
+            ..Default::default()
+        };
+        at_receipt(Instant::now(), Some(&meta), Some(2_000), Some(now)).left
+    }
+
+    /// The owner gives it no more than the passing member had left, whatever
+    /// its first sender's clock: one 10 s ahead, held 3 s on its way.
+    #[test]
+    fn a_request_passed_on_is_given_no_more_than_was_left_of_it() {
+        assert_eq!(passed_on(SENT + 3 * SECOND), Duration::from_secs(2));
+        assert_eq!(passed_on(SENT - 7 * SECOND), Duration::from_secs(2));
+    }
+
+    /// One whose first sender's clock is behind is given less, never more.
+    #[test]
+    fn a_request_passed_on_by_a_sender_behind_is_given_less() {
+        assert_eq!(passed_on(SENT + 4 * SECOND), Duration::from_secs(1));
+        assert_eq!(passed_on(SENT + 13 * SECOND), Duration::ZERO);
+    }
+
+    /// A first hop says the same wait twice, so its pair decides, as it did
+    /// before the header was read beside it.
+    #[test]
+    fn a_first_hop_that_says_its_wait_twice_is_counted_by_its_pair() {
+        let meta = MessageMeta {
+            published_at_ns: SENT,
+            deadline_ns: SENT + 5 * SECOND,
+            ..Default::default()
+        };
+        for (now, left) in [(-SECOND, 5), (0, 5), (2 * SECOND, 3), (5 * SECOND, 0)] {
+            let now = Some(SENT + now);
+            let wait = at_receipt(Instant::now(), Some(&meta), Some(5_000), now);
+            assert_eq!(wait.left, Duration::from_secs(left));
+        }
     }
 
     /// A sender before contract 31 names no deadline: its wait is counted

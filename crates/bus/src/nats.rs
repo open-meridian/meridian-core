@@ -66,7 +66,7 @@ pub fn header_words(words: &str) -> String {
 
 /// How long a request's caller waits for its answer, in milliseconds, carried
 /// beside the request as gRPC's own `grpc-timeout` is. A receiver reads it
-/// where the envelope names no deadline ([`crate::time_left`]). The answering
+/// beside the envelope's deadline ([`crate::time_left`]). The answering
 /// side holds a read to its `read_after` no longer than its caller waits
 /// (contract v30, ruled 2026-11-10).
 pub(crate) const TIMEOUT_HEADER: &str = "Meridian-Timeout-Ms";
@@ -1286,7 +1286,6 @@ impl NatsBackend {
                 let delivered = delivered.clone();
                 let route = route.clone();
                 let sender = sender.clone();
-                let clock = Arc::clone(&clock);
                 // How long it took is counted from here, its turn included.
                 let asked_at = std::time::Instant::now();
 
@@ -1335,8 +1334,6 @@ impl NatsBackend {
                                 .saturating_duration_since(std::time::Instant::now());
                             let ms = left.as_millis().max(1).to_string();
                             headers.insert(TIMEOUT_HEADER, ms.as_str());
-                            let pair = crate::time_left::pair(clock.get(), left);
-                            let passed = [&passed[..], &pair].concat().into();
                             let named = sender.read().expect("sender poisoned").clone();
                             let internal = crate::routing::request_subject(
                                 &internal,

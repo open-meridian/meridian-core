@@ -20,27 +20,31 @@ impl std::io::Write for Log {
 }
 
 /// `bus` serves `topic`, answering how long its caller still waits, in
-/// milliseconds; the count is of the requests it was given.
+/// milliseconds, and when it was sent; the count is of the requests it was
+/// given.
 fn says_what_is_left(bus: &Bus, topic: &str) -> Arc<AtomicUsize> {
     let served = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&served);
-    bus.serve(topic, move |_| {
+    bus.serve(topic, move |asked| {
         counted.fetch_add(1, Ordering::SeqCst);
+        let sent = asked.meta.unwrap().published_at_ns.to_be_bytes().to_vec();
         let deadline = meridian_bus::read_after::deadline().expect("its caller's deadline");
         let left = deadline.saturating_duration_since(std::time::Instant::now());
-        Ok((left.as_millis().to_string(), vec![]))
+        Ok((left.as_millis().to_string(), sent))
     });
     served
 }
 
 /// A request of `topic` given 5 s, sent `ago` nanoseconds ago by its sender's
 /// clock, whose header says its caller waits ten: what is left of it as its
-/// handler reads it, or its refusal.
+/// handler reads it, or its refusal. Its handler reads when it was sent as
+/// its sender said it, passed on or not.
 async fn sent(topic: &str, ago: i64, names_its_deadline: bool) -> Result<Duration, String> {
     let mut asked = request_of(topic, "late");
     let now = meridian_clock::Clock::now_ns(&meridian_clock::SystemClock);
     let meta = asked.meta.as_mut().unwrap();
-    meta.published_at_ns = now - ago;
+    let sent = now - ago;
+    meta.published_at_ns = sent;
     if names_its_deadline {
         meta.deadline_ns = meta.published_at_ns + 5 * SECOND;
     }
@@ -49,7 +53,10 @@ async fn sent(topic: &str, ago: i64, names_its_deadline: bool) -> Result<Duratio
         .request(topic, asked, Duration::from_secs(10))
         .await
     {
-        Ok(answer) => Ok(Duration::from_millis(answer.payload_type.parse().unwrap())),
+        Ok(answer) => {
+            assert_eq!(answer.payload, sent.to_be_bytes(), "its sender's own time");
+            Ok(Duration::from_millis(answer.payload_type.parse().unwrap()))
+        }
         Err(BusError::HandlerFailed { detail, .. }) => Err(detail),
         other => panic!("{topic}: {other:?}"),
     }
