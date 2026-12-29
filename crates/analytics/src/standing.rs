@@ -1235,6 +1235,15 @@ impl Peers for BusPeers {
             ))
             .map_err(|failed| match failed {
                 meridian_bus::BusError::Timeout { .. } if timeout < own => out_of_time(),
+                // Refused as past its deadline: read as silence is.
+                meridian_bus::BusError::HandlerFailed { ref detail, .. }
+                    if timeout < own
+                        && meridian_bus::read_refusal(detail).is_some_and(|(reason, _)| {
+                            reason == meridian_pb::v1::RefusalReason::DeadlinePassed as i32
+                        }) =>
+                {
+                    out_of_time()
+                }
                 failed => failed.to_string(),
             })?;
         if kind == REFUSED_TYPE {

@@ -856,10 +856,20 @@ async fn resilience_profile(
     }
 }
 
+/// A request the bus refused unserved, its caller's deadline passed, as 503.
+fn late_refused(detail: &str) -> Option<Response> {
+    let (reason, words) = meridian_bus::read_refusal(detail)?;
+    (reason == meridian_pb::v1::RefusalReason::DeadlinePassed as i32)
+        .then(|| refused(StatusCode::SERVICE_UNAVAILABLE, words))
+}
+
 /// A refusal framed with a status, as that status, its words and the fields
-/// it named; none where it carries no status.
+/// it named, or [`late_refused`]; none where it carries neither.
 fn status_refused(detail: &str) -> Option<Response> {
     use meridian_bus::RefusalStatus;
+    if let Some(late) = late_refused(detail) {
+        return Some(late);
+    }
     let (status, fields, words) = meridian_bus::read_refusal_status(detail)?;
     let status = match status {
         RefusalStatus::InvalidArgument => StatusCode::UNPROCESSABLE_ENTITY,
@@ -1456,9 +1466,12 @@ async fn stop(
 }
 
 /// A registry act's refusal as the terminal reads it: 403 for permission,
-/// 400 for an argument, each naming its fields; otherwise 409, the check or
-/// the floor that stopped it, nothing moved.
+/// 400 for an argument, each naming its fields; [`late_refused`]; otherwise
+/// 409, the check or the floor that stopped it, nothing moved.
 fn registry_refused(reason: &str) -> Response {
+    if let Some(late) = late_refused(reason) {
+        return late;
+    }
     match meridian_bus::read_refusal_status(reason) {
         Some((status, fields, words)) => json(
             match status {
@@ -1965,3 +1978,7 @@ async fn retire(
         Err(reason) => refused(StatusCode::CONFLICT, reason),
     }
 }
+
+#[cfg(test)]
+#[path = "catalogue_refused_tests.rs"]
+mod refused_tests;

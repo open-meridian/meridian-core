@@ -55,15 +55,11 @@ pub(super) fn moved_at(
 ) -> Result<meridian_domain::v1::AccountMoved, String> {
     let (bus, book) = addressed(h, owner);
     let now = bus.clock().now_ns();
-    // What the request names, as its asker's bus stamps it.
-    let left = meridian_bus::read_after::deadline()
-        .map(|at| at.saturating_duration_since(std::time::Instant::now()));
     let ctx = meridian_bor::decide::Context {
         acting_for: PERSON.into(),
         message_id: unique("move-routed"),
         received_at_ns: now,
         committed_at_ns: now,
-        deadline_ns: left.map_or(0, |left| now + left.as_nanos() as i64),
         ..Default::default()
     };
     let request = meridian_domain::v1::MoveAccountRequest {

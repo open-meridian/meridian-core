@@ -76,7 +76,9 @@ fn left_to_ask(left: &[(String, StoreError)], said: &Said, sent: &AsSent) -> Str
 /// as it is said once some of its rows are recorded, here or by the group
 /// they were handed to: a retry-after with no reason says that nothing was,
 /// so it is left out, and the words say that some are. A reason's own figure
-/// stays: OVERLOADED is sent again whole (ruled 2026-11-15). `unknown`:
+/// stays: OVERLOADED is sent again whole (ruled 2026-11-15). One refused as
+/// past its deadline says that its attempt recorded nothing, true of the rows
+/// it was given and not of the write: in words of the write's own. `unknown`:
 /// whether a transaction of some of them ended with no answer.
 pub(super) fn in_part(refused: String, said: &Said, unknown: bool) -> String {
     let recorded = !said.datasets.is_empty() || said.taken_short;
@@ -85,6 +87,17 @@ pub(super) fn in_part(refused: String, said: &Said, unknown: bool) -> String {
         (false, true) => "may be recorded",
         (false, false) => return refused,
     };
+    let past = meridian_pb::v1::RefusalReason::DeadlinePassed as i32;
+    if meridian_bus::read_refusal(&refused).is_some_and(|(reason, _)| reason == past) {
+        return meridian_bus::refusal_with_status(
+            meridian_bus::RefusalStatus::Unavailable,
+            &meridian_bus::refusal_fields(&refused),
+            format!(
+                "some of this write's rows {some}: the rest were refused as past their \
+                 caller's deadline"
+            ),
+        );
+    }
     match meridian_bus::read_refusal_status(&refused) {
         Some((status, fields, why)) if meridian_bus::refusal_retry_after(&refused).is_some() => {
             let words = format!("some of this write's rows {some}: {why}");
@@ -364,5 +377,12 @@ mod tests {
         let said = in_part(refused(), &nothing, true);
         assert!(said.contains("rows may be recorded"), "{said}");
         assert_eq!(meridian_bus::refusal_retry_after(&said), None, "{said}");
+        // Nor as past its deadline, whose words are of one attempt.
+        let past = meridian_pb::v1::RefusalReason::DeadlinePassed as i32;
+        let past = || meridian_bus::refusal(past, "this attempt recorded nothing");
+        assert_eq!(in_part(past(), &nothing, false), past());
+        let said = in_part(past(), &nothing, true);
+        assert!(said.contains("rows may be recorded"), "{said}");
+        assert!(!said.contains("recorded nothing"), "{said}");
     }
 }

@@ -495,17 +495,15 @@ fn made_under(
     open_of(journal, account, &close)
 }
 
-/// How long a request may still take to be answered, as of now: to its
-/// deadline less `ANSWER_BACK`, the bus's default wait where it names none.
-fn left_to_answer(bus: &meridian_bus::Bus, ctx: &Context) -> std::time::Duration {
-    let now = bus.clock().now_ns();
-    let deadline_ns = match ctx.deadline_ns {
-        0 => bus.deadline_from(now),
-        named => named,
-    }
-    .saturating_sub(meridian_bus::constants::ANSWER_BACK);
-    let left = u64::try_from(deadline_ns.saturating_sub(now)).unwrap_or(0);
-    std::time::Duration::from_nanos(left)
+/// How long the request this thread answers may still take, as of now: to
+/// its own deadline, as it was counted at its receipt, less `ANSWER_BACK`;
+/// the bus's default wait where none is known.
+fn left_to_answer(bus: &meridian_bus::Bus) -> std::time::Duration {
+    let left = match meridian_bus::read_after::deadline() {
+        Some(ends) => ends.saturating_duration_since(meridian_clock::steady_moment()),
+        None => std::time::Duration::from_nanos(bus.deadline_from(0).unsigned_abs()),
+    };
+    meridian_bus::routing::hold_budget(left)
 }
 
 /// The close a request's move goes on from.
@@ -559,8 +557,8 @@ fn ask_for_the_open(
 
 /// The open of an account this request's own act closed, or switched, asked
 /// of the `refused` partition's group for a request delivered to this writer (CTO batch 1226c, Q1):
-/// until the deadline the request names less `ANSWER_BACK`, the bus's
-/// default wait where it names none. `None` where it was not made, said in the
+/// until the request's deadline less `ANSWER_BACK`, the bus's default wait
+/// where none is known. `None` where it was not made, said in the
 /// log: [`owed_after`]'s answer then stands, and the sweep finishes it.
 fn opened_by_its_writer(
     bus: &meridian_bus::Bus,
@@ -569,7 +567,7 @@ fn opened_by_its_writer(
     ctx: &Context,
     request: &meridian_domain::v1::MoveAccountRequest,
 ) -> Option<meridian_domain::v1::AccountMoved> {
-    let left = left_to_answer(bus, ctx);
+    let left = left_to_answer(bus);
     let by = meridian_bus::Stamp {
         acting_for_subject: ctx.acting_for.clone(),
         acting_through_delegation: ctx.acting_through_delegation.clone(),
@@ -619,7 +617,7 @@ pub fn move_account_with(
             request.target_partition.as_str(),
             ctx.message_id.as_str(),
         );
-        owed_after(store, asked, &close, left_to_answer(bus, ctx), failed)
+        owed_after(store, asked, &close, left_to_answer(bus), failed)
     })
 }
 
@@ -1114,6 +1112,23 @@ pub fn finish_opens(
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// v32 item 15 (M3 4.3: "no wall clock is compared after receipt"): what
+    /// is left for an answer is read of this member's own deadline, never of
+    /// a time the asker's clock names.
+    #[test]
+    fn what_is_left_to_answer_is_counted_on_this_members_own_deadline() {
+        let clock = std::sync::Arc::new(meridian_clock::ManualClock::at(1_000));
+        let backend = std::sync::Arc::new(meridian_bus::MemoryBackend::new());
+        let bus = meridian_bus::Bus::single("bor-1", backend, clock);
+        let left = |ends| meridian_bus::read_after::within_deadline(ends, || left_to_answer(&bus));
+        let second = Duration::from_secs(1);
+        let named = left(Some(std::time::Instant::now() + second));
+        assert!(named <= second - Duration::from_millis(250), "{named:?}");
+        assert!(named > Duration::ZERO);
+        // None known: the bus's default wait, less the way back.
+        assert_eq!(left(None), Duration::from_millis(4_750));
+    }
 
     /// The hold it began with is past the drain: its caller would be told
     /// nothing (M5 5.5).
