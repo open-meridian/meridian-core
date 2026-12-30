@@ -173,6 +173,7 @@ sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "
 import broker_logins  # noqa: E402
 import rollout  # noqa: E402
 import rolls  # noqa: E402
+import rolls_going  # noqa: E402
 import upgrade_answers  # noqa: E402
 CLUSTER = os.environ.get("E2E_K3D_CLUSTER", "meridian-e2e")
 ADMIN = "local|alice"
@@ -9962,8 +9963,8 @@ def went_forward(began):
 # The ha upgrade run's three rolls, each watched and held to its rules
 # (rolls.py): the leased stores, of which the launcher's writer is never
 # stepped down by the broker's refusal (crates/member/src/member/refused.rs).
-ROLLS = rolls.Rolls(NAMESPACE, RELEASE, FULL, IMAGE, STORES, [c for c in STORES if c != "launcher"],
-                    published=lambda: next(iter(PUBLISHED[2:]), ""))
+ROLLS = rolls_going.Rolls(NAMESPACE, RELEASE, FULL, IMAGE, STORES, [c for c in STORES if c != "launcher"],
+                          published=lambda: next(iter(PUBLISHED[2:]), ""))
 
 
 def upgraded_from_published(s):

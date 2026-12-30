@@ -14,6 +14,7 @@ from unittest import mock
 import ended_ahead_self_test
 import footprint_pods
 import moved_self_test
+import rolls_going_self_test
 import rolls_lapsed_self_test
 import rolls_login_self_test
 import rolls_self_test
@@ -1475,6 +1476,7 @@ def self_test():
     with mock.patch.object(rolls_self_test.rolls, "by_its_own_login", lambda component: False):
         rolls_self_test.self_test(holds)
         rolls_times_self_test.self_test(holds)
+    rolls_going_self_test.self_test(holds)
     rolls_lapsed_self_test.self_test(holds)
     rolls_login_self_test.self_test(holds)
     ended_ahead_self_test.self_test(holds)
