@@ -107,7 +107,10 @@ def ended_ahead(roll, event, pod, ahead):
     own words); a record with another verdict, or none, is the fault, in its words: a higher count, and the
     same count on another pod, have no record and are shown by their own
     words or not at all (the decisions log, 2026-12-26, 1226c Q4). "kept": where the kubelet answered those with UNRETRIEVABLE and
-    nothing else, of every line the watch read of this pod (its uid) and this
+    nothing else, or no last word was read and the rollback's verdict of that
+    same container is the ruled one (PR CI 52677435146: the record stood
+    only where the watch had read nothing of it within its times, or
+    something else), of every line the watch read of this pod (its uid) and this
     container in the roll, those within the ended container's own times
     (`within`), as the pod's status gave them in the pod list of the look
     that saw the restart (the event's `ran`, kept there with its exit code:
@@ -123,7 +126,8 @@ def ended_ahead(roll, event, pod, ahead):
     key = (pod.get("uid"), event["container"], event.get("count", 0) - 1)
     record = roll.get("judged", {}).get(key)
     same = bool(record) and len(ran) == 2 and (ran, event["exit"]) == (record["ran"], record["exit"])
-    judged = same and not record["verdict"] and SCHEMA_AHEAD not in (kept or [""])[-1]
+    agreed = same and not record["verdict"]
+    judged = agreed and SCHEMA_AHEAD not in (kept or [""])[-1]
     named = f"that container ({', '.join(map(str, key[:2]))}, restart count {key[2]})"
     left = (f"; the rollback left no verdict on {named}" if not record else
             f"; the rollback's verdict on {named} was: {record['verdict']}" if record["verdict"] else
@@ -136,7 +140,7 @@ def ended_ahead(roll, event, pod, ahead):
         (first and first["uid"] == pod.get("uid"), "the pod was not there at the roll's first look"),
         (first and first["runs"].get(event["container"], (0, None))[0] >= 1, "it had not restarted by the roll's first look"),
         (event["by"] == 1 and event["exit"] == 1, "one exit with 1 is wanted"),
-        (last or said and all(UNRETRIEVABLE in w for w in said) or judged and not said,
+        (last or said and all(UNRETRIEVABLE in w for w in said) or agreed and not said,
          f"its last words {'say something else' if said else 'were not read' + left}"),
         (last or judged or SCHEMA_AHEAD in (kept or [""])[-1], "the kubelet no longer had its last words, and " + (
             "the pod's status, at the look that saw the restart, did not give both times of its ended container" if not times else
