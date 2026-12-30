@@ -19,6 +19,7 @@ import rolls_lapsed_self_test
 import rolls_login_self_test
 import rolls_self_test
 import rolls_times_self_test
+import standing_words_self_test
 
 from last_words_self_test import a_restarted_containers_last_words_are_read_at_the_check
 from rollout import *  # noqa: F401,F403  (the helpers under test, by the names rollout.py gives them)
@@ -1480,6 +1481,7 @@ def self_test():
     rolls_lapsed_self_test.self_test(holds)
     rolls_login_self_test.self_test(holds)
     ended_ahead_self_test.self_test(holds)
+    standing_words_self_test.self_test(holds)
     moved_self_test.self_test(holds)
     footprint_pods.self_test(holds)
     for line in failed:

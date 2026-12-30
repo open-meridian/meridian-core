@@ -78,6 +78,7 @@ from ended_ahead import SCHEMA_AHEAD, UNRETRIEVABLE, ended_ahead, judged_in  # n
 from refusals import AT_THE_LOGIN, NO_CONNECTION, REFUSED_AT_THE_LOGIN, at_its_first_connection, login_refused, placed_in_a_roll
 from rolled_forward import taken_at
 from rolls_published import Published
+from standing_words import carried, left_standing, standing_from
 
 DELETION_COST = "controller.kubernetes.io/pod-deletion-cost"
 # Above the implicit 0 of the standby beside it: the standby comes first.
@@ -884,26 +885,6 @@ def held_up(said, start, end, rolled, turned=False, counted=None):
     return faults, ", ".join(f"\"{text}\" {for_:.1f}s" for text, for_ in lasted.items()) or "nothing said"
 
 
-def standing_from(readiness, began):
-    """`(when, which)`: from when a copy there and not ready at a roll's
-    first look (`began`) is timed, by its words of its readiness before it
-    (`of_readiness`); that look where it said none by then. The first word of
-    its last stretch not ready; or its last word, where that is "ready" and its pod is not.
-    What it said before is the roll before's, judged there. Where no "ready" comes before the stretch in the
-    lines read, its oldest word, and said so: the tail may not reach the stretch's start."""
-    before = [said for said in readiness if said[0] <= began]
-    if not before:
-        return began, "the first look, with no word of its readiness by then"
-    if before[-1][1] == READY:
-        return before[-1][0], "its last word \"ready\" and its pod not"
-    stretch = []
-    for said in reversed(before):
-        if said[1] == READY:
-            return stretch[-1][0], "the first word of its last stretch not ready before the first look"
-        stretch.append(said)
-    return stretch[-1][0], "the oldest word its log's tail kept: the stretch may have begun before it"
-
-
 def slow_to_be_ready(roll, leased, ours, full, asking=None, nobody=()):
     """`(faults, waited)`, from a watched upgrade: each time a pod of a
     leased store on this checkout's image (`ours`) was not ready, from when
@@ -1256,7 +1237,7 @@ class Rolls:
         self.leased, self.stepping, self.run, self.say, self.threaded = list(leased), stepping, run, say, threaded
         self.clock, self.wait = clock, wait
         self.published, self.kept_at, self.wrote = published, kept_at, False
-        self.watch, self.kept, self.nobody, self.ahead, self.judged = None, {}, [], [], {}
+        self.watch, self.kept, self.nobody, self.ahead, self.judged, self.stood = None, {}, [], [], {}, {}
 
     def begin(self, s, what, nobody=(), ahead=(), again=None):
         """Before a roll is applied: the watch started, and each leased
@@ -1391,8 +1372,9 @@ class Rolls:
         rules that begin there judged nothing: a fault, but where the run
         does not wait for the broker's servers itself (`broker` false:
         NATS's one-way step)."""
-        roll, watch = self.watch.stop(), self.watch
-        self.judged = judged_in(roll, but, self.ours)
+        # A standby's words the roll before read, where this roll's reads join them (standing_words.py).
+        roll, watch = carried(self.watch.stop(), self.stood), self.watch
+        self.judged, self.stood = judged_in(roll, but, self.ours), left_standing(roll)
         for key, was in sorted(self.judged.items()):
             s.note(f"{what}: kept for the roll after it, the end of {was['who']}/{key[1]} (pod {key[0]}) at restart count "
                    f"{key[2]}: " + (was["verdict"] or f"as ruled, exit 1, saying \"{was['words'][0]}\""))
