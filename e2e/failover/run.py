@@ -10085,7 +10085,7 @@ def upgraded_from_published(s):
     s.check(not stale, f"after: no container runs a published image ({'; '.join(stale[:4]) or 'none'})")
     s.check(chart_restricted.cluster(NAMESPACE, FULL) == 0,
             "after: every pod the API server would refuse at Pod Security's restricted level is one the exceptions list")
-    logins.upgraded()
+    logins.upgraded((roll, next(iter(PUBLISHED[2:]), "")))
     answers_said(s, roll)
     standing_by_this_release(s)
     refused_nothing_on_its_connection(s)

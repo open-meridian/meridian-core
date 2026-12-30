@@ -48,7 +48,19 @@ here):
   while the watch saw a server gone or not ready (rolls.py, `away_when`);
   and never where the broker refused its credential (CREDENTIAL). Where the
   log cut the error before its cause, the allowed line says so;
-- a start-up Job (GRANTED), where the last error it said is a 403.
+- a start-up Job (GRANTED), where the last error it said is a 403;
+- a Lease still naming a pod that is gone, at the check after the upgrade
+  (broker_logins.py, `Logins._seated`; `gone_holder` here): the release's
+  launcher listens for a stop only once it serves, so its standby, told to
+  stop, looks on through its termination grace, takes the Lease its writer
+  let go and is ended holding it, where this checkout's hears the stop and
+  takes nothing (merge queue run 52657159698). A fifth lack. Allowed where
+  the pod is gone, was on the published release's image, and the watch of
+  that roll saw it going when it took the Lease: the check then waits until
+  the Lease has lapsed by its own renewTime and leaseDurationSeconds, and a
+  standby's look after, and judges again, a pod of this checkout's holding
+  it then or a fault. A Lease already past its own renewTime and duration
+  that still names the pod is a fault at once, and so is any other holder.
 
 Nothing of this checkout's image is asked here. rolls.py holds each other
 restart to its rules, and prints each allowed one with its line.
@@ -78,6 +90,8 @@ GAVE_BACK = "its seat take was refused: giving its lease back"
 TIMELINE = "reached the database on a new timeline"
 # A Lease's duration, in seconds, as the chart sets it (deploy/chart/values.yaml).
 LASTS = 6.0
+# A standby's look at a Lease it waits for, one a second (rolls.py, MOVES_WITHIN).
+LOOK = 1.0
 FENCED = re.compile(r"stepping down: .*why=\"(another member .*holds the lease|the store's epoch is \d+, past|"
                     r".*was fenced)")
 # The lake's own words, then what the bus says of a client not made: the
@@ -118,6 +132,27 @@ def lapsed(version):
         return (f"the published release {version} is newer than {LACKING}, the last known to lack the fix "
                 f"(rolls_published.py, LACKING): delete the allowance, or raise it where {version} lacks it too")
     return ""
+
+
+def gone_holder(version, spec, gone, images, theirs, took, now):
+    """A Lease (`spec`) named for a pod that is not this checkout's, at the
+    check after the upgrade: `(why it is a fault at once, when to judge it
+    again)`, the second where the first is empty. `gone` is whether the pod
+    is no longer there, `images` what the roll's watch kept of it, `theirs`
+    the published release's images, `took` the take the watch saw it make
+    while going (rolls_going.py, `taken_going`), `now` the clock's seconds.
+    Every time is the Lease's own."""
+    late = lapsed(version)
+    renewed, lasts = when(f"{spec.get('renewTime') or ''} "), spec.get("leaseDurationSeconds")
+    why = ("its holder is still there" if not gone
+           else "the watch of the roll was not handed over, or did not see it take the Lease while going" if took is None
+           else "its holder was not on the published release's image" if not set(images) & set(theirs)
+           else late if late
+           else "the Lease says no renewTime and duration of its own"
+           if renewed is None or not isinstance(lasts, (int, float)) or lasts <= 0
+           else f"{now - renewed - lasts:.1f}s past its own renewTime and duration, and still naming it"
+           if now > renewed + lasts else "")
+    return why, None if why else renewed + lasts + LOOK
 
 
 def ended_on(lines):
