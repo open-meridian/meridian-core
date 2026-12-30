@@ -432,7 +432,7 @@ fn a_partition_opened_above_a_take_before_its_raise_is_learnt_and_raised_past() 
 fn short_of_its_close_stays_held(component: &'static str, silent: bool) {
     use super::super::seats::{act_once, two_book_databases_as, with_items_in};
     use meridian_bor::store::placement_of;
-    let (urls, spread, _record) = two_book_databases_as(component, 2, Some(1000));
+    let (urls, spread, _record) = two_book_databases_as(component, 2, Some((1, 1000)));
     assert!(Store::adopt(&spread).unwrap() > 0);
     let acted = || loop {
         let account = unique("ACC-short");
@@ -493,7 +493,7 @@ fn a_take_a_database_raised_and_lost_is_not_raised_there_twice() {
     use meridian_bor::store::placement_of;
     use std::sync::atomic::{AtomicUsize, Ordering};
     let component = "bor-seat-test-raised-twice";
-    let (urls, spread, _record) = two_book_databases_as(component, 2, Some(1000));
+    let (urls, spread, _record) = two_book_databases_as(component, 2, Some((1, 1000)));
     assert!(Store::adopt(&spread).unwrap() > 0);
     let mut admin = postgres::Client::connect(&urls[1], postgres::NoTls).unwrap();
     admin

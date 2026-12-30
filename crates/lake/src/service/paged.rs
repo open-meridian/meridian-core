@@ -164,11 +164,13 @@ impl Lake {
         kind: DataType,
         sources: Option<&SourceChoice>,
         of_the_past: bool,
-    ) -> crate::pages::Marks {
+    ) -> Result<crate::pages::Marks, String> {
         let sources = sources.cloned().unwrap_or_default();
         let latest = When::Latest { at_ns: 0 };
-        let of = crate::pages::marked(&self.config(), reader, kind, &sources, &latest);
-        crate::pages::Marks::before(self.store.as_ref(), of, of_the_past)
+        let config = self.config_read()?;
+        let of = crate::pages::marked(&config, reader, kind, &sources, &latest);
+        let store = self.store.as_ref();
+        Ok(crate::pages::Marks::before(store, of, of_the_past))
     }
 
     /// A read as `reader`; `wants` says whether what it finds missing is

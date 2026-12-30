@@ -163,7 +163,11 @@ fn run() -> Result<(), String> {
     // which holds nothing else: no database, no deployment key.
     if command.as_deref() == Some("settings-key") {
         let secret = required("MERIDIAN_SETTINGS_KEY_SECRET")?;
-        let binding = required("MERIDIAN_SETTINGS_KEY_BINDING")?;
+        let grant = meridian_first_run::cluster::Grant {
+            binding: required("MERIDIAN_SETTINGS_KEY_BINDING")?,
+            revision: required("MERIDIAN_SETTINGS_KEY_REVISION")?,
+            former: required("MERIDIAN_SETTINGS_KEY_FORMER_BINDING")?,
+        };
         let cluster = meridian_first_run::cluster::ApiServer::in_cluster(clock())
             .map_err(|failed| failed.0)?;
         let done = tokio::runtime::Builder::new_current_thread()
@@ -171,7 +175,7 @@ fn run() -> Result<(), String> {
             .build()
             .map_err(|failed| failed.to_string())?
             .block_on(meridian_config::sealing::provision(
-                &cluster, &secret, &binding,
+                &cluster, &secret, &grant,
             ))?;
         match done {
             meridian_config::sealing::Provisioned::Made => {
@@ -260,11 +264,6 @@ fn run() -> Result<(), String> {
         meridian_member::member::Member::from_env("conductor", logged.as_ref().map(|_| "config"))?;
 
     let instance_id = var("MERIDIAN_INSTANCE_ID").unwrap_or_else(|| "conductor-1".into());
-    // The book beside it, whose read of the accounts as itself is answered
-    // in full, to place a new account (ListAccounts, step 3d).
-    if let Some(book) = meridian_config::service::book_beside(&instance_id) {
-        meridian_config::service::reads_for_book(&book);
-    }
     let public_key_pem = key.public_key_pem().map_err(|failed| failed.to_string())?;
     let platform = platform_from_env(key)?;
 
@@ -273,6 +272,16 @@ fn run() -> Result<(), String> {
     meridian_member::serve_metrics();
     on_runtime(async {
         let bus = bus_from_env(&instance_id).await?;
+        // Its requests' sender segment is its component's name (M5 4.1), on
+        // a broker URL that names no user too.
+        bus.send_as("conductor")?;
+        // The owner map's read, answered by every member, one that stands by
+        // too: from the record each time, and no Lease is needed to read it
+        // (M5 5.1).
+        meridian_config::owner_map::serve(&bus, Arc::clone(&store));
+        // Its own requests' map, answered in this process; no request is
+        // routed by it yet.
+        let _owners = meridian_member::owner_map::follow("conductor", &bus);
         // Told to stop, heard from here on: while it stands by, while it
         // takes its seat at its start, and while it serves. Before, a
         // signal in either wait killed it where it stood (review-245-r6
@@ -302,11 +311,14 @@ fn run() -> Result<(), String> {
                             format!("the configuration store's database: {failed}")
                         })
                     },
-                    |by| {
-                        postgres.take_over(by).map_err(|failed| {
-                            format!("the configuration store could not take over: {failed}")
-                        })
-                    },
+                    (
+                        |by| {
+                            postgres.take_over(by).map_err(|failed| {
+                                format!("the configuration store could not take over: {failed}")
+                            })
+                        },
+                        || postgres.forget_taken(),
+                    ),
                 )
             })?;
             let Some(epoch) = adopted else {
@@ -329,6 +341,9 @@ fn run() -> Result<(), String> {
             ));
             let watched = Arc::clone(postgres);
             let writing = Arc::clone(postgres);
+            // Before its lease is let go, however it stops (M5 5.5).
+            let stopping = Arc::clone(postgres);
+            holding.stops_by(true, move || stopping.stop_committing());
             holding.keep(
                 move || writing.epoch(),
                 move || watched.head_epoch().map_err(|failed| failed.to_string()),
@@ -424,6 +439,7 @@ fn run() -> Result<(), String> {
         // schemes to it (contract v25, W3.28); read below as before.
         let licence: meridian_conductor::reference::Licence = Arc::default();
 
+        // INTERIM(v32): the owner map's tail (meridian_config::owner_map::spawn_tail) is not started: bundle 32.1 carries its scoped subject, and starting it is the first change after B2 and B3 land; an asker reads the map on a timer
         // The config domain: registered and subscribed before the loop
         // starts, so nothing the dashboard or a sidecar asks is missed.
         meridian_config::serve_with(

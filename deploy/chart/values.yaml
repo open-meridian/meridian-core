@@ -300,7 +300,10 @@ revisionHistoryLimit: 3
 # lease when it lapses and fences the old writer by its partitions' epoch.
 # The lease is a coordination.k8s.io/v1 Lease in this namespace (the
 # members' one right); the epoch, kept by the store that is the record, is
-# the fence. A standby is ready while its lag is under `readyLagMs`.
+# the fence. A standby is ready while it could take the lease: the broker
+# holds its subscription to the writer's change log and took its last ask
+# of the writer on its present connection. Its lag is reported, not
+# judged; `readyLagMs` bounds a reader's.
 #
 # `resilience.profile` turns every count on at once (section 11, question
 # 23): `tolerant`, the default, one member of everything, healed by
@@ -333,7 +336,8 @@ instrument:
     intervalDays: 7
   # A warm standby (step 3b): 0 or 1, by the profile (0 tolerant, 1 ha).
   # standby:
-  # A standby's readiness bound: its lag behind the writer's change log.
+  # A reader's readiness bound: its lag behind the writer's change log. A
+  # standby reports its lag and is not judged by it.
   readyLagMs: 5000
   # Reader members (contract v30, stage B; spec section 5): the same image
   # in a reads-only mode, serving this store's latest and by-ID reads from a
@@ -814,7 +818,10 @@ broker:
   # under the keys below. Empty means this chart brings one, makes the
   # credentials once and keeps them, and generates its permissions from the
   # contract at start -- which is what leaves an install with no Secret for
-  # anybody to write by hand.
+  # anybody to write by hand. The conductor's and the stores' are in two
+  # Secrets of their own, <broker's name>-stores and -stores-passwords, so
+  # that a rollback to a release without them leaves them as they are. An
+  # uninstall keeps them too, as it does the broker's others.
   existingSecret: ""
 
   # The bundled broker's own image, pinned exactly: the release
@@ -839,7 +846,34 @@ broker:
   # Empty where the cluster assigns its own, as OpenShift does;
   # podSecurityContext.fsGroup, when set, wins.
   fsGroup: 10001
+  # The keys in existingSecret's Secret, each holding one component's URL,
+  # nats://<user>:<password>@<host>:4222. With several servers the
+  # credential is written once, before the first:
+  # nats://<user>:<password>@<host>:4222,<host>:4222.
   instrumentKey: instrument
+  # The conductor and each store sign in as themselves: the URL's user is
+  # `conductor`, `street`, `bor` or `lake`. One on another login doesn't
+  # start; a URL with no user isn't checked. With existingSecret set and
+  # preflight.enabled on, an upgrade's preflight reads the four keys and
+  # stops before anything changes; an install has no preflight.
+  #
+  # Coming from a release whose four keys held the one login `runtime`, in
+  # this order:
+  # 1. In your Secret, add the four URLs under new key names. Leave the old
+  #    keys as they are until v33: the running pods read them.
+  # 2. Write your broker's configuration with this release's runtime image:
+  #      meridian-broker-config --instances <your instances> --out <file>
+  #    and load it on your broker. It changes every user, adds `bor`,
+  #    `conductor`, `lake` and `street`, and keeps `runtime`. Each password
+  #    is read from the broker's environment, MERIDIAN_NATS_<USER>.
+  #    From here until step 3 has replaced every pod, requests to and from
+  #    the instrument, dashboard, analytics and plugin pods may go
+  #    unanswered: do step 3 at once.
+  # 3. Upgrade with borKey, conductorKey, lakeKey and streetKey set to the
+  #    new names, and keep them set on every later upgrade.
+  # A rollback restores the old key names. With it, load the file the
+  # earlier release's image writes from the same instances.
+  # At v33, and not before, remove `runtime` and the old keys.
   conductorKey: conductor
   streetKey: street
   borKey: bor

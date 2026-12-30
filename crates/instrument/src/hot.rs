@@ -37,6 +37,7 @@ pub fn bytes_from_mib(said: Option<&str>) -> std::result::Result<usize, String> 
     }
 }
 
+// INTERIM(v32): after a failover of the database that loses its last commits, a held record can be a version the store no longer has, until the instrument is written again or the store restarts; mended before the release: this layer follows the database's timeline as the lake's does
 #[derive(Default)]
 struct Layer {
     records: BTreeMap<String, (Option<Instrument>, usize, u64)>,
@@ -84,6 +85,9 @@ pub struct HotStore {
     inner: Arc<dyn Store>,
     layer: Mutex<Layer>,
     bound: usize,
+    /// M2 section 5 rule 5's bound on a writer's held records
+    /// ([`HotStore::held_to`]); unset, as a reader's, unbounded.
+    held_bound: std::sync::OnceLock<meridian_changes::held::Bound>,
 }
 
 impl HotStore {
@@ -92,11 +96,58 @@ impl HotStore {
             inner,
             layer: Mutex::new(Layer::default()),
             bound,
+            held_bound: std::sync::OnceLock::new(),
         }
     }
 
     fn layer(&self) -> std::sync::MutexGuard<'_, Layer> {
         self.layer.lock().expect("the hot layer is poisoned")
+    }
+
+    /// Hold a writer's records to M2 section 5 rule 5's bound, its seat's
+    /// over the instrument store's database: a record or replacement held
+    /// answers from memory only while that database confirmed its token
+    /// within one lease duration ([`meridian_changes::held::Bound`]); each
+    /// commit through it confirms. A reader member's layer is never held to
+    /// one (rules 6 and 7). Set once; a second is ignored.
+    pub fn held_to(&self, bound: meridian_changes::held::Bound) {
+        let _ = self.held_bound.set(bound);
+    }
+
+    /// Taken before a commit is sent: what it confirms if it is admitted.
+    fn sending(&self) -> Option<meridian_changes::held::Sending> {
+        self.held_bound
+            .get()
+            .map(meridian_changes::held::Bound::sending)
+    }
+
+    /// A commit sent at `sending` was admitted, where `wrote`: only an
+    /// outcome that wrote the seat's captured row compared its token at the
+    /// database (review-b2-part1 F1). A stale or missing write, a key
+    /// already held, a replacement already recorded or a merge that changed
+    /// nothing wrote none, and confirms nothing.
+    fn confirmed(&self, sending: Option<meridian_changes::held::Sending>, wrote: bool) {
+        if let (Some(bound), Some(sending), true) = (self.held_bound.get(), sending, wrote) {
+            bound.confirmed(sending);
+        }
+    }
+
+    /// The last check before an answer from memory. A head showing a
+    /// higher token drops everything held first (review-b2-part1 F3).
+    fn answers_from_memory(&self) -> bool {
+        use meridian_changes::held::Answer;
+        match self
+            .held_bound
+            .get()
+            .map(meridian_changes::held::Bound::answers)
+        {
+            None | Some(Answer::Memory) => true,
+            Some(Answer::Record) => false,
+            Some(Answer::Dropped) => {
+                self.clear();
+                false
+            }
+        }
     }
 
     /// How many records and replacements it holds, and their bytes.
@@ -131,7 +182,7 @@ impl HotStore {
 
 impl Store for HotStore {
     fn by_id(&self, instrument_id: &str) -> Result<Option<Instrument>> {
-        {
+        let held = {
             let mut layer = self.layer();
             if let Some((held, _, used)) = layer.records.get(instrument_id) {
                 let (held, used) = (held.clone(), *used);
@@ -140,6 +191,13 @@ impl Store for HotStore {
                 if let Some(entry) = layer.records.get_mut(instrument_id) {
                     entry.2 = tick;
                 }
+                Some(held)
+            } else {
+                None
+            }
+        };
+        if let Some(held) = held {
+            if self.answers_from_memory() {
                 return Ok(held);
             }
         }
@@ -165,7 +223,7 @@ impl Store for HotStore {
     }
 
     fn replacement_of(&self, instrument_id: &str) -> Result<Option<String>> {
-        {
+        let held = {
             let mut layer = self.layer();
             if let Some((held, used)) = layer.became.get(instrument_id) {
                 let (held, used) = (held.clone(), *used);
@@ -174,6 +232,13 @@ impl Store for HotStore {
                 if let Some(entry) = layer.became.get_mut(instrument_id) {
                     entry.1 = tick;
                 }
+                Some(held)
+            } else {
+                None
+            }
+        };
+        if let Some(held) = held {
+            if self.answers_from_memory() {
                 return Ok(held);
             }
         }
@@ -195,7 +260,9 @@ impl Store for HotStore {
 
     fn write(&self, record: Instrument, expected: i64, entry: Version) -> Result<Written> {
         let id = record.instrument_id.clone();
+        let sending = self.sending();
         let written = self.inner.write(record, expected, entry);
+        self.confirmed(sending, matches!(written, Ok(Written::Stored)));
         self.evict(&id);
         written
     }
@@ -207,7 +274,9 @@ impl Store for HotStore {
         first: Version,
     ) -> Result<(Instrument, Stood)> {
         let id = candidate.instrument_id.clone();
+        let sending = self.sending();
         let minted = self.inner.mint(candidate, set_key, first);
+        self.confirmed(sending, matches!(minted, Ok((_, Stood::Minted))));
         self.evict(&id);
         if let Ok((held, _)) = &minted {
             self.evict(&held.instrument_id);
@@ -261,7 +330,9 @@ impl Store for HotStore {
     }
 
     fn replace(&self, replaced_id: &str, replaced_by: &str, now_ns: i64) -> Result<Replaced> {
+        let sending = self.sending();
         let done = self.inner.replace(replaced_id, replaced_by, now_ns);
+        self.confirmed(sending, matches!(done, Ok(Replaced::Recorded)));
         self.clear();
         done
     }
@@ -273,15 +344,19 @@ impl Store for HotStore {
         cause: i32,
         now_ns: i64,
     ) -> Result<Replaced> {
+        let sending = self.sending();
         let done = self
             .inner
             .replace_because(replaced_id, replaced_by, cause, now_ns);
+        self.confirmed(sending, matches!(done, Ok(Replaced::Recorded)));
         self.clear();
         done
     }
 
     fn write_merge(&self, merge: MergeWrite) -> Result<bool> {
+        let sending = self.sending();
         let written = self.inner.write_merge(merge);
+        self.confirmed(sending, matches!(written, Ok(true)));
         self.clear();
         written
     }
@@ -447,6 +522,275 @@ mod tests {
             merged_instrument_id: String::new(),
             record_time_ns: 100 + version,
         }
+    }
+
+    /// M2 section 5 rule 5's bound (P-7 (b)): the writer's held records
+    /// answer from memory only within one lease duration of its database's
+    /// last confirmation, a commit of its seat counted from the send. A
+    /// raise elsewhere and the new owner's write, then the bound passing:
+    /// the record's version, where the held one answered without limit.
+    #[test]
+    fn a_deposed_writers_held_records_answer_only_within_a_lease_duration_of_its_last_commit() {
+        use meridian_changes::token::Token;
+        use meridian_clock::{Clock, ManualClock};
+        let primary: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let hot = HotStore::new(Arc::clone(&primary), DEFAULT_BYTES);
+        let held = Token {
+            generation: 1,
+            epoch: 5,
+        };
+        let head = Arc::new(std::sync::Mutex::new(held));
+        let clock = Arc::new(ManualClock::at(1_700_000_000_000_000_000));
+        hot.held_to(meridian_changes::held::Bound::new(
+            clock.clone() as Arc<dyn Clock>,
+            std::time::Duration::from_secs(6),
+            move || held,
+            {
+                let head = head.clone();
+                move |held| {
+                    Ok(meridian_changes::held::Shown::of(
+                        *head.lock().unwrap(),
+                        held,
+                    ))
+                }
+            },
+        ));
+        let id = minted(&hot, 1);
+        assert_eq!(hot.by_id(&id).unwrap().unwrap().version, 1);
+        assert_eq!(hot.held().0, 1, "held");
+        // Another takes the seat, raises the head and writes.
+        *head.lock().unwrap() = Token {
+            generation: 1,
+            epoch: 9,
+        };
+        primary
+            .write(record(&id, "S1", 2), 1, entry(&id, 2))
+            .unwrap();
+        clock.advance(6_000_000_000 - 1);
+        assert_eq!(
+            hot.by_id(&id).unwrap().unwrap().version,
+            1,
+            "within one lease duration of its commit's send: held, M2 6.3's limit"
+        );
+        clock.advance(1);
+        assert_eq!(
+            hot.by_id(&id).unwrap().unwrap().version,
+            2,
+            "past it, its head raised: the record's"
+        );
+    }
+
+    /// review-b2-part1 F1: only a commit that wrote the seat's captured row
+    /// -- compared at the database -- confirms. A stale write, or a mint of a
+    /// key already held, compared nothing there: a deposed writer's such
+    /// outcome after the raise renews nothing, and past the bound its held
+    /// record is the record's to answer.
+    #[test]
+    fn an_outcome_that_wrote_nothing_confirms_nothing() {
+        use meridian_changes::token::Token;
+        use meridian_clock::{Clock, ManualClock};
+        let primary: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let hot = HotStore::new(Arc::clone(&primary), DEFAULT_BYTES);
+        let held = Token {
+            generation: 1,
+            epoch: 5,
+        };
+        let head = Arc::new(std::sync::Mutex::new(held));
+        let reads = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let clock = Arc::new(ManualClock::at(1_700_000_000_000_000_000));
+        hot.held_to(meridian_changes::held::Bound::new(
+            clock.clone() as Arc<dyn Clock>,
+            std::time::Duration::from_secs(6),
+            move || held,
+            {
+                let (head, reads) = (head.clone(), reads.clone());
+                move |held| {
+                    reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(meridian_changes::held::Shown::of(
+                        *head.lock().unwrap(),
+                        held,
+                    ))
+                }
+            },
+        ));
+        let x = minted(&hot, 1);
+        let y = minted(&hot, 2);
+        assert_eq!(hot.by_id(&y).unwrap().unwrap().version, 1);
+        assert_eq!(hot.held().0, 1, "held");
+        clock.advance(5_000_000_000);
+        // Another takes the seat, raises the head and writes X.
+        *head.lock().unwrap() = Token {
+            generation: 1,
+            epoch: 9,
+        };
+        primary.write(record(&x, "S1", 2), 1, entry(&x, 2)).unwrap();
+        // The deposed writer's own: stale, and a mint of a key held.
+        assert!(matches!(
+            hot.write(record(&x, "S1", 2), 1, entry(&x, 2)).unwrap(),
+            Written::Stale { .. }
+        ));
+        let key = crate::store::IdentifierSet::new([Asked {
+            scheme: "symbol".into(),
+            value: "S2".into(),
+            source: "snaptrade".into(),
+        }])
+        .key();
+        assert_eq!(
+            hot.mint(record("LCL-0009", "S2", 1), &key, entry("LCL-0009", 1))
+                .unwrap()
+                .1,
+            Stood::AlreadyHeld
+        );
+        assert_eq!(hot.by_id(&y).unwrap().unwrap().version, 1);
+        assert_eq!(hot.held().0, 1, "held again");
+        clock.advance(2_000_000_000);
+        assert_eq!(hot.by_id(&y).unwrap().unwrap().version, 1);
+        assert_eq!(
+            reads.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "seven seconds from the last commit that wrote: past the bound, its head read, then the record"
+        );
+    }
+
+    /// review-b2-part1 F11: a commit confirms. With the store's head
+    /// silent, a held record read within one lease duration of a write's
+    /// send is answered from memory, with no head read.
+    #[test]
+    fn a_commit_confirms_the_held_records_with_the_database_silent() {
+        use meridian_changes::token::Token;
+        use meridian_clock::{Clock, ManualClock};
+        let primary: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let hot = HotStore::new(Arc::clone(&primary), DEFAULT_BYTES);
+        let reads = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let clock = Arc::new(ManualClock::at(1_700_000_000_000_000_000));
+        hot.held_to(meridian_changes::held::Bound::new(
+            clock.clone() as Arc<dyn Clock>,
+            std::time::Duration::from_secs(6),
+            || Token {
+                generation: 1,
+                epoch: 5,
+            },
+            {
+                let reads = reads.clone();
+                move |_| {
+                    reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Err("the database does not answer".to_string())
+                }
+            },
+        ));
+        let id = minted(&hot, 1);
+        // Past the mint's window by the read: only the write confirms.
+        clock.advance(3_000_000_000);
+        assert_eq!(
+            hot.write(record(&id, "S1", 2), 1, entry(&id, 2)).unwrap(),
+            Written::Stored
+        );
+        assert_eq!(hot.by_id(&id).unwrap().unwrap().version, 2);
+        clock.advance(6_000_000_000 - 1);
+        assert_eq!(hot.by_id(&id).unwrap().unwrap().version, 2);
+        assert_eq!(hot.held().0, 1, "held");
+        assert_eq!(
+            reads.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the write confirmed it"
+        );
+    }
+
+    /// review-b2-part1 F11: the window is counted from a write's send,
+    /// taken before it goes. Here the write takes four seconds (the layer
+    /// under this one stamps its own send four seconds on); two seconds
+    /// after it, six from the send, the held record is the record's, after
+    /// a head read.
+    #[test]
+    fn the_window_runs_from_a_writes_send_not_its_commit() {
+        use meridian_changes::held::{Bound, Shown};
+        use meridian_changes::token::Token;
+        use meridian_clock::{Clock, ManualClock};
+        const HELD: Token = Token {
+            generation: 1,
+            epoch: 5,
+        };
+        let clock = Arc::new(ManualClock::at(1_700_000_000_000_000_000));
+        let under = Arc::new(HotStore::new(Arc::new(MemoryStore::new()), DEFAULT_BYTES));
+        let slow = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        under.held_to(Bound::new(
+            clock.clone() as Arc<dyn Clock>,
+            std::time::Duration::from_secs(6),
+            {
+                let (clock, slow) = (clock.clone(), slow.clone());
+                move || {
+                    if slow.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                        clock.advance(4_000_000_000);
+                    }
+                    HELD
+                }
+            },
+            |held| Ok(Shown::of(HELD, held)),
+        ));
+        let hot = HotStore::new(under as Arc<dyn Store>, DEFAULT_BYTES);
+        let reads = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        hot.held_to(Bound::new(
+            clock.clone() as Arc<dyn Clock>,
+            std::time::Duration::from_secs(6),
+            || HELD,
+            {
+                let reads = reads.clone();
+                move |_| {
+                    reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Err("the database does not answer".to_string())
+                }
+            },
+        ));
+        let id = minted(&hot, 1);
+        clock.advance(3_000_000_000);
+        slow.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            hot.write(record(&id, "S1", 2), 1, entry(&id, 2)).unwrap(),
+            Written::Stored
+        );
+        assert!(
+            !slow.load(std::sync::atomic::Ordering::SeqCst),
+            "the write took its time"
+        );
+        assert_eq!(hot.by_id(&id).unwrap().unwrap().version, 2);
+        clock.advance(2_000_000_000);
+        assert_eq!(hot.by_id(&id).unwrap().unwrap().version, 2);
+        assert_eq!(
+            reads.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "six seconds from the send: the head read, then the record"
+        );
+    }
+
+    /// review-b2-part1 F3: a head showing a higher token past the bound
+    /// drops everything the writer holds, not only the record read: another
+    /// holds the seat. The record read is held again from the record.
+    #[test]
+    fn a_head_raised_past_the_bound_drops_every_record_held() {
+        use meridian_changes::held::{Bound, Shown};
+        use meridian_changes::token::Token;
+        use meridian_clock::{Clock, ManualClock};
+        let primary: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let hot = HotStore::new(Arc::clone(&primary), DEFAULT_BYTES);
+        let clock = Arc::new(ManualClock::at(1_700_000_000_000_000_000));
+        hot.held_to(Bound::new(
+            clock.clone() as Arc<dyn Clock>,
+            std::time::Duration::from_secs(6),
+            || Token {
+                generation: 1,
+                epoch: 5,
+            },
+            |_| Ok(Shown::Higher),
+        ));
+        let (x, y) = (minted(&hot, 1), minted(&hot, 2));
+        hot.by_id(&x).unwrap();
+        hot.by_id(&y).unwrap();
+        assert_eq!(hot.held().0, 2, "both held");
+        // Another takes the seat and writes X.
+        primary.write(record(&x, "S1", 2), 1, entry(&x, 2)).unwrap();
+        clock.advance(6_000_000_000);
+        assert_eq!(hot.by_id(&x).unwrap().unwrap().version, 2, "the record's");
+        assert_eq!(hot.held().0, 1, "Y dropped with it; X held again");
     }
 
     fn minted(store: &dyn Store, n: usize) -> String {

@@ -62,10 +62,12 @@ pub(super) fn without_its_control(database: u32, heads: &mut Mark) {
     }
 }
 
-/// Each partition at the later of its two heads ([`Head::later`]).
+/// Each partition at the later of its two heads ([`Head::later`]): one let
+/// go in every database a page came to is marked by the look the page began
+/// with, in the end (`Look::marks`).
 ///
 /// [`Head::later`]: meridian_bus::read_after::Head::later
-pub(super) fn merge_mark(into: &mut Mark, from: Mark) {
+fn merge_mark(into: &mut Mark, from: Mark) {
     for (partition, head) in from {
         let at = into.entry(partition).or_insert(head);
         *at = at.later(head);
@@ -123,6 +125,7 @@ mod tests {
             generation: 1,
             epoch,
             sequence,
+            ..Head::default()
         };
         let merged = |a: Head, b: Head| {
             let one = |head| Mark::from([("P0".to_string(), head)]);
@@ -130,7 +133,15 @@ mod tests {
             merge_mark(&mut into, one(b));
             into["P0"]
         };
-        for (copy, owner) in [(at(5, 100), at(6, 85)), (at(0, 85), at(6, 85))] {
+        let let_go = |head: Head| Head {
+            let_go: true,
+            ..head
+        };
+        for (copy, owner) in [
+            (at(5, 100), at(6, 85)),
+            (at(0, 85), at(6, 85)),
+            (let_go(at(0, 90)), at(7, 85)),
+        ] {
             assert_eq!(merged(copy, owner), owner);
             assert_eq!(merged(owner, copy), owner);
         }

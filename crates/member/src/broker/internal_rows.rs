@@ -77,6 +77,16 @@ fn every_class_the_bundle_gives_internal_rows_is_granted_them() {
         };
         column.iter().chain(row.also_granted).copied().collect()
     };
+    // The sender a component's requests go under (M5 3.2, 4.1): the
+    // credential's user, or for the runtime's shared credential each of its
+    // components' own name.
+    let sender_of = |component: &str| -> String {
+        if class_of[component] == tables::RUNTIME_CREDENTIAL {
+            component.to_string()
+        } else {
+            user_of(component).user.clone()
+        }
+    };
 
     let mut checked = BTreeSet::new();
     for (class, direction) in &given {
@@ -90,13 +100,16 @@ fn every_class_the_bundle_gives_internal_rows_is_granted_them() {
                 .filter(|row| named(row, direction).contains(&component))
             {
                 let user = user_of(component);
-                let held = if direction == "publish" {
-                    &user.publish
+                let (held, granted) = if direction == "publish" {
+                    (
+                        &user.publish,
+                        granted_on(row, direction, &sender_of(component)),
+                    )
                 } else {
-                    &user.subscribe
+                    (&user.subscribe, granted_on(row, direction, ""))
                 };
                 assert!(
-                    held.iter().any(|subject| subject == row.topic),
+                    held.contains(&granted),
                     "{component}, of the class `{class}`, which the bundle gives internal \
                      rows, is not granted {direction} on {}, an internal row naming it, as \
                      the user {}",
@@ -146,16 +159,26 @@ fn every_class_the_bundle_gives_internal_rows_is_granted_them() {
         for (direction, held) in [("publish", &user.publish), ("subscribe", &user.subscribe)] {
             for subject in held.iter().filter(|subject| subject.contains(".internal.")) {
                 assert!(
-                    tables::INTERNAL
+                    tables::INTERNAL.iter().any(|row| named(row, direction)
                         .iter()
-                        .any(|row| row.topic == subject.as_str()
-                            && named(row, direction)
-                                .iter()
-                                .any(|holder| components.contains(holder))),
+                        .any(|holder| components.contains(holder)
+                            && granted_on(row, direction, &sender_of(holder)) == *subject)),
                     "{name} holds {direction} on {subject}, which no internal row names \
                      one of its components ({components:?}) for"
                 );
             }
         }
+    }
+}
+
+/// What a row grants in `direction`: a request row on its six tokens (M5
+/// 4.1, 4.3), its own group token dropped where it had one, published under
+/// `sender` to any owner and heard from any sender to any owner; every other
+/// row as it is.
+fn granted_on(row: &tables::Internal, direction: &str, sender: &str) -> String {
+    match (direction, meridian_bus::routing::request_row(row.topic)) {
+        ("publish", Some(asked)) => format!("{asked}.{sender}.*"),
+        (_, Some(asked)) => format!("{asked}.*.*"),
+        _ => row.topic.to_string(),
     }
 }

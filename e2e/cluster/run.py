@@ -32,6 +32,7 @@ import rollout
 import staying
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools"))
+import broker_logins  # noqa: E402
 import chart_restricted  # noqa: E402
 
 # What home's header shows a deployment admin and nobody else: the gear to
@@ -881,6 +882,43 @@ def none_serving(moved, namespace=None):
     return rollout.none_serving(sorted(moved), json.loads(done.stdout)["items"] if done.returncode == 0 else [])
 
 
+def across_the_grammar(s, what="", namespace=None, release=None):
+    """Whether a rollback from this checkout onto the release as it runs
+    now, the published one, crosses the bus's grammar change (rollout.py,
+    BROKER_REFUSED): read before the upgrade, from what a server of its
+    broker granted at its start. Counts are said, never the configuration;
+    not across where no server was read."""
+    def asked(*args):
+        return subprocess.run(["kubectl", "--namespace", namespace or NAMESPACE, *args], capture_output=True,
+                              text=True, errors="replace")
+    servers = asked("get", "pods", "-l", f"app.kubernetes.io/instance={release or RELEASE},"
+                    "meridian.dev/component=broker", "-o", "name").stdout.split()
+    said = next((done.stdout for done in (asked("exec", server, "-c", "broker", "--", "cat", "/etc/nats/nats.conf")
+                                          for server in servers) if done.returncode == 0), "")
+    across, granted = rollout.rolls_back_across_the_grammar(said)
+    s.note(f"{what}before the upgrade: {granted}: a rollback {'crosses' if across else 'does not cross'} the bus's "
+           f"grammar change")
+    return across
+
+
+def conductor_down(moved, across, namespace=None, release=None):
+    """Whether no copy of the conductor serves the rolled-back release:
+    across a config migration, as ruled (none_serving), or, `across` the
+    bus's grammar change, where no pod of it on the rolled-back release is
+    ready, the upgraded broker having refused it (rolled_back_as_ruled
+    judged why)."""
+    if "conductor" in none_serving(moved, namespace):
+        return True
+    if not across:
+        return False
+    done = subprocess.run(["kubectl", "--namespace", namespace or NAMESPACE, "get", "pods", "-l",
+                           f"app.kubernetes.io/instance={release or RELEASE},meridian.dev/component=conductor",
+                           "-o", "json"], capture_output=True, text=True, errors="replace")
+    return not any(rollout.pod_ready(pod) and not pod["metadata"].get("deletionTimestamp")
+                   and IMAGE not in [c.get("image") for c in pod.get("spec", {}).get("containers", [])]
+                   for pod in (json.loads(done.stdout)["items"] if done.returncode == 0 else []))
+
+
 def waiting_for_the_raise(s, what, release, namespace, seconds=300):
     """After an upgrade that applied config's 0044 with no conductor to
     raise: the street store's, the book's and the lake's upgraded pods each
@@ -929,7 +967,8 @@ def street_taken_over(s, what, release, namespace, ask, wrote, seconds=300):
     return None if left else (now["took"][1], now["last_below"])
 
 
-def rolled_back_as_ruled(s, what, moved, release=None, namespace=None, seconds=600, unraised=()):
+def rolled_back_as_ruled(s, what, moved, release=None, namespace=None, seconds=600, across=False,
+                         unraised=()):
     """After a rollback: every workload of the release rolled out
     (rolled_out), or, where the upgrade moved a ruled store's schema
     (`moved`, moved_by_the_upgrade), the state ruled until v33 item 2:
@@ -939,12 +978,24 @@ def rolled_back_as_ruled(s, what, moved, release=None, namespace=None, seconds=6
     release's and serving, or, for a workload in `unraised`, still waiting
     for the raise (rollout.refused_as_ruled). Waited for within the
     limit `rolled_out` has, no longer; what the refused pod said is printed,
-    so the run's log keeps it."""
+    so the run's log keeps it.
+
+    `across` the bus's grammar change (rollout.py, BROKER_REFUSED): every
+    other workload rolled out too, or each of its pods that is not ready
+    the rolled-back release's and refused by the upgraded broker, by what
+    it said; nothing is restarted."""
     state, left, said = rollout.rollback_settled(
-        namespace or NAMESPACE, release or RELEASE, sorted(moved), IMAGE, seconds, unraised=unraised)
+        namespace or NAMESPACE, release or RELEASE, sorted(moved), IMAGE, seconds, across=across,
+        unraised=unraised)
     for pod, lines in sorted(said.items()):
         print("\n".join(f"    | {pod}: {line[:300]}" for line in lines.splitlines()[-12:]), flush=True)
-    if state == "refused as ruled":
+    if state == "refused as ruled" and across:
+        s.check(True, f"{what}, across the bus's grammar change: every workload of the release rolled out, or each "
+                f"of its pods that is not ready held to its reason by what it said, a schema ahead of it"
+                f"{' (' + ', '.join(rollout.RULED_AHEAD[store] for store in sorted(moved)) + ', as ruled)' if moved else ''}"
+                f" or {rollout.REFUSED_BY_THE_UPGRADED_BROKER}, and any waiting on one of those; nothing restarted "
+                f"({'; '.join(left[:6])}; {'; '.join(rollout.refusal_said(said)[:8])})")
+    elif state == "refused as ruled":
         s.check(True, f"{what}: every workload of the release rolled out but the "
                 f"{', '.join(rollout.RULED_AHEAD[store] for store in sorted(moved))}'s, refused on a schema ahead "
                 f"of it with exit 1 and its upgraded copies, as its strategy keeps them, serving"
@@ -1308,8 +1359,11 @@ spec:
         stored = stored_before(s) if IMAGE else None
         pushed_before(s)
         schemas = schemas_now()
+        across = across_the_grammar(s)
         floor_found(schemas)
+        logins = broker_logins_held(s)
         upgraded(s)
+        logins.upgraded()
         kept_by_the_first_upgrade(s, held)
         owned_after_the_upgrade(s, owned)
         if backed is not None:
@@ -1341,8 +1395,9 @@ spec:
             f"after the upgrade {who} signs in, and is still a deployment admin: {status}",
         )
         rolled_back(s)
+        logins.upgraded_over_itself()
         not_walked_again(s)
-        rolled_back_to_published(s, settled, owned, schemas, session)
+        rolled_back_to_published(s, settled, owned, schemas, session, across, logins)
         return verdict(s)
 
     if WAY_IN["by"] == "password":
@@ -2680,13 +2735,6 @@ def applied(instance):
     return [owner for owner in owners(instance) if owner.startswith("Apply:")]
 
 
-def digests(data):
-    """Each key of a Secret's data with a digest of its value, never the value."""
-    import hashlib
-
-    return {key: hashlib.sha256(str(value).encode()).hexdigest() for key, value in (data or {}).items()}
-
-
 def rendered_for(helm):
     """The launched plugins' Secret as this checkout's chart renders it for
     an upgrade `helm` would make, nothing changed: a server dry run, which
@@ -2717,7 +2765,7 @@ def rendered_for(helm):
                     break
                 key, _, value = line.strip().partition(": ")
                 data[key] = value.strip("'\"")
-        return digests(data), ""
+        return broker_logins.digests(data), ""
     return None, f"its manifest states no Secret {LAUNCHED_SECRET}"
 
 
@@ -2801,7 +2849,7 @@ def co_owned(s):
 
     if HELM_3:
         stated, why = rendered_for(HELM_3)
-        now = digests(json.loads(kubectl("get", "secret", LAUNCHED_SECRET, "-o", "json")).get("data"))
+        now = broker_logins.digests(json.loads(kubectl("get", "secret", LAUNCHED_SECRET, "-o", "json")).get("data"))
         s.check(
             stated is not None and len(now) == 4 and stated == now,
             f"for {run(HELM_3, 'version', '--short')}, whose merge deletes what a manifest stops stating, "
@@ -2842,7 +2890,7 @@ def stated_over(helm, release, namespace, values):
                     break
                 key, _, value = line.strip().partition(": ")
                 data[key] = value.strip("'\"")
-        return digests(data), ""
+        return broker_logins.digests(data), ""
     return None, f"its manifest states no Secret {name}"
 
 
@@ -2905,7 +2953,7 @@ def told_by_helms_own_entry(s):
     def asked(case, expected):
         stated, why = stated_over(HELM, release, namespace, values)
         s.check(
-            stated is not None and stated == digests(expected),
+            stated is not None and stated == broker_logins.digests(expected),
             f"{case}, this chart states {'every key as held' if expected else 'no key'} for a Helm 4: "
             + (f"{sorted(stated)} of {sorted(held)}, the Secret's entries {entries()}"
                if stated is not None else f"not rendered ({why})"),
@@ -3396,7 +3444,22 @@ def not_walked_again(s):
             f"the upgrade, {first and first['seconds']}s, within one readiness period ({second and second['period']}s)")
 
 
-def rolled_back_to_published(s, settled, before, schemas, session):
+def broker_logins_held(s):
+    """The stores' broker logins, held over this run (broker_logins.py)."""
+    def connections():
+        local, forward = forwarded(f"{FULL}-broker-0", 8222)
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{local}{broker_logins.CONNECTIONS}", timeout=10) as said:
+                return [json.loads(said.read())]
+        finally:
+            forward.kill()
+    return broker_logins.Logins(
+        s, kubectl, connections, lambda: json.loads(kubectl(
+            "get", "pods", "-l", f"app.kubernetes.io/instance={RELEASE}", "-o", "json"))["items"], f"{FULL}-broker",
+        run(HELM, "version", "--short"))
+
+
+def rolled_back_to_published(s, settled, before, schemas, session, across=False, logins=None):
     """The way back, and up again. Rolled
     back over this checkout's chart to the published chart's revision, as
     `meridian rollback-deployment` runs it: its pods run as the published
@@ -3409,28 +3472,40 @@ def rolled_back_to_published(s, settled, before, schemas, session):
     before it), the published release's dashboard refuses it and does not
     serve (rolled_back_as_ruled), and upgraded again the schema is as it
     was, its migration applied nothing, and `session`, made before the
-    rollback, is still read."""
+    rollback, is still read.
+
+    `across` the bus's grammar change (Q80; rollout.py, BROKER_REFUSED)
+    each pod not ready is held to its reason by what it said and nothing is
+    restarted (rolled_back_as_ruled); a conductor the upgraded broker
+    refused is read as one that does not serve (conductor_down). Nothing
+    here asks a store to serve while rolled back: the key, the rows, the
+    registry and the backup are read and written in their pods. Upgraded
+    again, everything is asserted whole."""
     print("U: rolled back to the published chart, written to, and upgraded again", flush=True)
     moved = moved_by_the_upgrade(s, schemas)
     if moved is None:
         return
     floor_held(s, "after the upgrade", written=True)
     images_on_every_node(s, "before the rollback")
+    ahead = broker_logins.Ahead(s, kubectl, apply, psql, f"{FULL}-broker", f"{FULL}-bor")
     back = subprocess.run([HELM, "rollback", RELEASE, str(settled), "--namespace", NAMESPACE, "--timeout", "10m"],
                           capture_output=True, text=True, errors="replace")
     s.check(back.returncode == 0, f"rolled back to the published chart's revision {settled}"
             + ("" if back.returncode == 0 else f": {back.stderr.strip()[-300:]}"))
     if back.returncode != 0:
         return
-    rolled_back_as_ruled(s, "rolled back to the published chart", moved)
+    rolled_back_as_ruled(s, "rolled back to the published chart", moved, across=across)
     floor_held(s, "rolled back", rolled_back=True)
+    logins.rolled_back()
     # Across a config migration the published release's conductor refuses it,
     # and with one copy none serves (as ruled): its user, its key and the
-    # enrolment marker are read again after the second upgrade.
-    down = "conductor" in none_serving(moved)
+    # enrolment marker are read again after the second upgrade. The same
+    # where, across the bus's grammar change, the upgraded broker refused it.
+    down = conductor_down(moved, across)
     if down:
-        s.note("rolled back across a config migration: no copy of the conductor serves, as ruled; its user, its "
-               "key and the enrolment marker are read after the second upgrade")
+        s.note("rolled back across a config migration, or the conductor refused by the upgraded broker: no copy of "
+               "the conductor serves, as ruled; its user, its key and the enrolment marker are read after the "
+               "second upgrade")
         owned = volume_owners()
     else:
         owned = wait_for("the conductor as the published chart runs it",
@@ -3464,6 +3539,7 @@ def rolled_back_to_published(s, settled, before, schemas, session):
         s.check(marker.split("\n")[-1:] == [f"{PUBLISHED_USERS['conductor']} 600"],
                 f"rolled back: the enrolment marker written again by {PUBLISHED_USERS['conductor']}, 0600 ({marker})")
 
+    ahead.shown()
     repository, _, tag = IMAGE.rpartition(":")
     images_on_every_node(s, "before the second upgrade")
     again = subprocess.run([HELM, "upgrade", RELEASE, CHART, "--namespace", NAMESPACE, "--reset-then-reuse-values",
@@ -3474,6 +3550,7 @@ def rolled_back_to_published(s, settled, before, schemas, session):
     if again.returncode != 0:
         return
     rolled_out(s, "upgraded again")
+    logins.upgraded_again()
     floor_held(s, "upgraded again, the floor adopted")
     if moved:
         migrated_nothing(s, "upgraded again", moved)
@@ -3751,6 +3828,7 @@ volumeBindingMode: WaitForFirstConsumer
             return there("exec", f"{full}-database-0", "-c", "postgres", "--", "psql", "-U", "postgres", "-d",
                          "meridian", "-Atc", sql).stdout.strip()
         schemas = schemas_now(asked)
+        across = across_the_grammar(s, "host paths: ", namespace, release)
         floor_found(schemas, namespace, full, asked)
         images_on_every_node(s, "host paths: before the upgrade")
         # The values it was installed with, all but kept_as_root: reused, those
@@ -3806,10 +3884,16 @@ volumeBindingMode: WaitForFirstConsumer
         images_on_every_node(s, "host paths: before the rollback")
         back = subprocess.run(["docker", "run", "--rm", "--network", "host", "-v", f"{kubeconfig}:/kube/config:ro",
                                "-e", "KUBECONFIG=/kube/config", CLI_IMAGE, "rollback-deployment",
-                               "--release", release, "-n", namespace, "--timeout", "3m" if moved else "10m", "--yes"],
+                               "--release", release, "-n", namespace, "--timeout", "3m" if moved or across else "10m",
+                               "--yes"],
                               capture_output=True, text=True, errors="replace")
         for line in (back.stdout + back.stderr).splitlines():
             print(f"    | {line[:300]}", flush=True)
+        # Across the bus's grammar change (Q80) it may wait for any Deployment:
+        # a pod of each may be one the upgraded broker refused, and each is
+        # then held to why it is not ready. Nothing is restarted.
+        every = there("get", "deployments", "-l", f"app.kubernetes.io/instance={release}", "-o",
+                      "jsonpath={.items[*].metadata.name}").stdout.split() if across else []
         if moved:
             # The published release refuses the schema the upgrade left (the
             # dashboard's, and the conductor's, with the dashboard waiting on it,
@@ -3817,18 +3901,25 @@ volumeBindingMode: WaitForFirstConsumer
             # and nothing else, and says the rollback is not done: 3m, the rest
             # ready in under one.
             waited = [f"{full}-{workload}" for workload in rollout.held_back(moved)]
-            s.check(back.returncode == 1 and rollout.waited_only_for(back.stdout + back.stderr, waited),
+            s.check(back.returncode == 1 and rollout.waited_only_for(back.stdout + back.stderr, every or waited),
                     f"host paths: meridian rollback-deployment waited its limit for the workload the published "
-                    f"release refuses to start ({', '.join(waited)}) and no other, and did not call the rollback "
-                    f"done: exit {back.returncode}")
+                    f"release refuses to start ({', '.join(waited)}) and no other"
+                    f"{' but a Deployment whose pod the upgraded broker refused' if across else ''}, and did not "
+                    f"call the rollback done: exit {back.returncode}")
             # Those shown to wait for the raise before the rollback: a copy the
             # rollback keeps of one still does, the conductor refused too.
             rolled_back_as_ruled(s, "host paths: rolled back", moved, release, namespace, seconds=0,
-                                 unraised=[workload for workload, why in unraised.items() if not why])
+                                 unraised=[workload for workload, why in unraised.items() if not why], across=across)
+        elif across:
+            s.check(back.returncode == 0 or (back.returncode == 1
+                                             and rollout.waited_only_for(back.stdout + back.stderr, every)),
+                    f"host paths: meridian rollback-deployment returned it, or waited its limit for Deployments "
+                    f"alone and did not call the rollback done: exit {back.returncode}")
+            rolled_back_as_ruled(s, "host paths: rolled back", moved, release, namespace, seconds=0, across=True)
         else:
             s.check(back.returncode == 0,
                     f"host paths: meridian rollback-deployment returned it: exit {back.returncode}")
-        down = "conductor" in none_serving(moved, namespace)
+        down = conductor_down(moved, across, namespace, release)
         settled(conductor=not down)
         floor_held(s, "host paths: rolled back", False, namespace, full, release, asked, rolled_back=True)
         if down:

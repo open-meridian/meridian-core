@@ -5,7 +5,8 @@
 //! each of the deployment's own credentials holds beyond its rows.
 
 /// A row a plugin's roles or a sidecar may be granted: every topic but an
-/// internal one, its instance segment written `*`.
+/// internal one, its instance segment written `*`. `{dataset}` and
+/// `{scope}` are kept: each credential's renderer writes its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Topic {
     pub topic: &'static str,
@@ -159,7 +160,7 @@ pub static TOPICS: [Topic; 305] = [
     Topic {
         topic: "platform.book.command.move-account",
         kind: "command",
-        publisher: &["dashboard"],
+        publisher: &["bor", "dashboard"],
         subscriber: &["bor"],
     },
     Topic {
@@ -835,12 +836,6 @@ pub static TOPICS: [Topic; 305] = [
         subscriber: &["lake", "launcher", "sidecar"],
     },
     Topic {
-        topic: "platform.config.event.owner-map-changed",
-        kind: "event",
-        publisher: &["conductor"],
-        subscriber: &["sidecar"],
-    },
-    Topic {
         topic: "platform.config.event.person-signed-in",
         kind: "event",
         publisher: &["dashboard"],
@@ -963,7 +958,7 @@ pub static TOPICS: [Topic; 305] = [
     Topic {
         topic: "platform.config.query.read-owner-map",
         kind: "query",
-        publisher: &["sidecar"],
+        publisher: &["analytics", "dashboard", "sidecar"],
         subscriber: &["conductor"],
     },
     Topic {
@@ -1031,6 +1026,12 @@ pub static TOPICS: [Topic; 305] = [
         kind: "query",
         publisher: &["dashboard", "ems", "oms"],
         subscriber: &["conductor"],
+    },
+    Topic {
+        topic: "platform.config.{scope}.event.owner-map-changed",
+        kind: "event",
+        publisher: &["conductor"],
+        subscriber: &["analytics", "dashboard", "sidecar"],
     },
     Topic {
         topic: "platform.custody.*.event.external-accounts-reported",
@@ -1884,23 +1885,19 @@ pub const COMPONENTS: [&str; 11] = [
     "street",
 ];
 
-/// The credential the runtime's components share.
+/// The reserved credential: no instance may take its name.
 pub const RUNTIME_CREDENTIAL: &str = "runtime";
 
-/// The components holding the runtime's credential.
-pub const RUNTIME_COMPONENTS: [&str; 4] = [
-    "bor",
-    "conductor",
-    "lake",
-    "street",
-];
-
 /// The components holding a credential of their own.
-pub const OWN_CREDENTIAL: [&str; 4] = [
+pub const OWN_CREDENTIAL: [&str; 8] = [
     "analytics",
+    "bor",
     "broker",
+    "conductor",
     "first-run",
     "instrument",
+    "lake",
+    "street",
 ];
 
 /// A row no plugin holds: a component's own, held by the components named
@@ -1916,7 +1913,7 @@ pub struct Internal {
 }
 
 /// Every internal row some component takes, by topic.
-pub static INTERNAL: [Internal; 19] = [
+pub static INTERNAL: [Internal; 18] = [
     Internal {
         topic: "platform.analytics.internal.compute-unit",
         publisher: &["analytics"],
@@ -1994,12 +1991,6 @@ pub static INTERNAL: [Internal; 19] = [
         publisher: &["bor", "conductor", "lake"],
         subscriber: &["lake"],
         also_granted: &["analytics"],
-    },
-    Internal {
-        topic: "platform.lake.internal.read-from-writer",
-        publisher: &["lake"],
-        subscriber: &["lake"],
-        also_granted: &[],
     },
     Internal {
         topic: "platform.lake.internal.record",

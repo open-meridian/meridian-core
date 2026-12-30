@@ -3047,3 +3047,33 @@ async fn one_client_flooding_jobs_waits_behind_itself_and_another_runs_in_its_tu
         .run_job_for(wide_job(), "quiet".into(), None, false)
         .is_ok());
 }
+
+/// M5 3.4, step 6: a batch is answered by the instance it waits for, and an
+/// answer naming another is refused before the batch is looked for.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_naming_another_pricing_plugin_is_refused() {
+    let stores = stores();
+    let analytics = coordinator(&stores, Config::default(), false);
+    let envelope = meridian_bus::Envelope {
+        meta: Some(MessageMeta {
+            publisher_instance_id: "sample-pricing-1".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let answer = |named: &str| {
+        let request = AnswerPriceBatchRequest {
+            batch_id: "none waits".into(),
+            pricing_instance_id: named.into(),
+            ..Default::default()
+        };
+        meridian_bus::refusal_fields(
+            &analytics
+                .answer_price_batch(request, &envelope)
+                .unwrap_err(),
+        )
+    };
+    assert_eq!(answer("sample-pricing-2"), ["pricing_instance_id"]);
+    assert_eq!(answer(""), ["pricing_instance_id"]);
+    assert_ne!(answer("sample-pricing-1"), ["pricing_instance_id"]);
+}

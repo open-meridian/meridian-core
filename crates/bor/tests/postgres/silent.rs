@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 
 #[path = "silent/answering.rs"]
 mod answering;
+#[path = "silent/control.rs"]
+mod control;
 #[path = "silent/expiry.rs"]
 mod expiry;
 #[path = "silent/handlers.rs"]
@@ -30,7 +32,7 @@ mod places;
 #[path = "silent/reads.rs"]
 mod reads;
 #[path = "silent/record.rs"]
-mod record;
+pub(super) mod record;
 
 /// A database named by a host that is not this one, as CI's is
 /// (`core-postgres:5432`; run 51527790962), is reached through the
@@ -51,10 +53,10 @@ fn a_database_on_another_host_is_reached_through_the_listener_at_its_own_address
 /// never dropped, their sessions never answering, so the last clone of
 /// each database's and the record's `Scratch` never is, and the run left
 /// them behind (PO 65; `check-store-leftovers`).
-struct Swept(Vec<Scratch>);
+pub(super) struct Swept(Vec<Scratch>);
 
 impl Swept {
-    fn after(h: &TwoDatabases) -> Swept {
+    pub(super) fn after(h: &TwoDatabases) -> Swept {
         Swept(h.urls.iter().chain([&h.record]).cloned().collect())
     }
 }
@@ -153,9 +155,9 @@ async fn served_beside_a_silent_database() -> Result<(), String> {
 
 /// A listed call of multiplier 100, as the members' instrument store
 /// answers it; every other record stays an equity.
-const CALL: &str = "INS-SILENT-CALL";
+pub(super) const CALL: &str = "INS-SILENT-CALL";
 
-fn resolving_the_call(bus: &Bus) {
+pub(super) fn resolving_the_call(bus: &Bus) {
     bus.serve(RESOLVE_INSTRUMENT, |envelope| {
         let asked = ResolveInstrumentRequest::decode(&envelope.payload[..]).unwrap();
         let call = asked.instrument_id == CALL;
@@ -164,9 +166,11 @@ fn resolving_the_call(bus: &Bus) {
             ResolveInstrumentReply {
                 found: true,
                 instrument: Some(InstrumentRecord {
-                    instrument_id: asked.instrument_id,
+                    instrument_id: asked.instrument_id.clone(),
                     asset_class: if call {
                         AssetClass::Derivative as i32
+                    } else if asked.instrument_id.starts_with("INS-CASH-") {
+                        AssetClass::Cash as i32
                     } else {
                         AssetClass::Equity as i32
                     },
@@ -190,7 +194,7 @@ fn resolving_the_call(bus: &Bus) {
 }
 
 /// An order-path message through `bus`, its caller waiting `within`.
-async fn order_within<M: Message, R: Message + Default>(
+pub(super) async fn order_within<M: Message, R: Message + Default>(
     bus: &Bus,
     topic: &str,
     message: &M,
@@ -206,11 +210,11 @@ async fn order_within<M: Message, R: Message + Default>(
         connectivity_allowed: true,
         ..Default::default()
     };
-    bus.call_stamped(
+    asker::ask(
+        bus,
         topic,
         &payload_type,
         message.encode_to_vec(),
-        None,
         Some(within),
         &stamp,
     )
@@ -220,7 +224,11 @@ async fn order_within<M: Message, R: Message + Default>(
 }
 
 /// One call proposed and released in `account` through `bus`.
-async fn call_released(bus: &Bus, account: &str, within: Duration) -> Result<Order, String> {
+pub(super) async fn call_released(
+    bus: &Bus,
+    account: &str,
+    within: Duration,
+) -> Result<Order, String> {
     let order = call_proposed(bus, account, within).await?;
     call_let_go(bus, &order, within).await
 }
@@ -266,11 +274,16 @@ async fn call_let_go(bus: &Bus, order: &Order, within: Duration) -> Result<Order
     Ok(released.order.unwrap())
 }
 
-async fn call_placed(bus: &Bus, order: &Order, within: Duration) -> Result<Placement, String> {
+pub(super) async fn call_placed(
+    bus: &Bus,
+    order: &Order,
+    within: Duration,
+) -> Result<Placement, String> {
     let placed: PlacementReply = order_within(
         bus,
         CREATE_PLACEMENT,
         &CreatePlacementRequest {
+            ems_instance_id: bus.instance_id().to_string(),
             order_id: order.order_id.clone(),
             connectivity_instance_id: bus.instance_id().to_string(),
             quantity: d("1"),
@@ -683,7 +696,7 @@ async fn read_beside_a_silent_database() -> Result<(), String> {
 }
 
 /// A venue's fill of one call.
-fn venue_fill() -> ReportExecutionRequest {
+pub(super) fn venue_fill() -> ReportExecutionRequest {
     ReportExecutionRequest {
         venue_execution_id: unique("fill"),
         kind: ExecutionKind::VenueReported as i32,
@@ -696,7 +709,7 @@ fn venue_fill() -> ReportExecutionRequest {
 }
 
 /// One in `account` no order of the book's was sent for.
-fn unmatched_in(account: &str) -> ReportExecutionRequest {
+pub(super) fn unmatched_in(account: &str) -> ReportExecutionRequest {
     ReportExecutionRequest {
         account_id: account.into(),
         instrument_id: CALL.into(),
@@ -708,7 +721,7 @@ fn unmatched_in(account: &str) -> ReportExecutionRequest {
 }
 
 /// `fill` reported through `bus`: its execution's ID.
-async fn call_filled(bus: &Bus, fill: ReportExecutionRequest) -> Result<String, String> {
+pub(super) async fn call_filled(bus: &Bus, fill: ReportExecutionRequest) -> Result<String, String> {
     let reply: FactReply =
         order_within(bus, REPORT_EXECUTION, &fill, None, SERVED_WITHIN * 2).await?;
     Ok(reply.execution.unwrap().execution_id)
@@ -719,8 +732,8 @@ async fn call_filled(bus: &Bus, fill: ReportExecutionRequest) -> Result<String, 
 /// group 0's, at home in database 0, and database 1 -- group 1's home --
 /// silent. A placement, which names an order and no account, and a
 /// proposal, each sent to **group 1's member**, are answered within the
-/// bound: the record names another group's partition, so the act is handed
-/// to its owner and no database asked (M2 4.5, "which wins: the record's
+/// bound: the record names another group's partition, so the member names
+/// its owner, which is asked, and no database is (M2 4.5, "which wins: the record's
 /// row"; 6.2: items in other databases are served). Before, the member
 /// read its own database's row of the account first, the silent one's, and
 /// the act was neither answered nor handed on. Each act is journalled once.
@@ -738,7 +751,7 @@ fn an_act_on_an_account_moved_out_of_the_silent_database_is_handed_to_its_owner(
 }
 
 /// And for an account the record places in the silent database itself, its
-/// group's own: never answered as done, never handed to the other group,
+/// group's own: never answered as done, never said to be the other group's,
 /// and no row of it made in database 0 (M2 6.2: only items the record names
 /// there are affected): refused, naming database 1, within the bound.
 #[test]
@@ -979,7 +992,7 @@ async fn unrecorded_beside_a_gone_database() -> Result<(), String> {
 }
 
 /// A fixture's body run on a runtime of its own, as each test here is.
-fn run(body: impl std::future::Future<Output = Result<(), String>>) {
+pub(super) fn run(body: impl std::future::Future<Output = Result<(), String>>) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(8)
         .enable_all()
@@ -996,13 +1009,13 @@ fn run(body: impl std::future::Future<Output = Result<(), String>>) {
 /// writer groups' items in it, as the chart's defaults place them
 /// (`bor.databases: 1`, `conductor.database` a database of its own). An
 /// account of group 0's, written through **group 1's member**, which found
-/// it before, is handed to its owner and answered within the bound (M2
+/// it before, is asked of its owner and answered within the bound (M2
 /// 6.1: "commits and reads go on under the tokens members hold"; DL
 /// 2026-12-24, CTO batch B, and "PR 257's hand-on after its review":
-/// where the book has one database the hand-on reads the member's own row
-/// first, as it always did, and the record not at all). The row names a
-/// partition written in this database: the view's owner is handed the
-/// act. Before, the record was asked first and its silence refused the
+/// where the book has one database an act's owner is read from the member's
+/// own row first, as it always was, and the record not at all). The row
+/// names a partition written in this database: the view's owner is asked
+/// the act. Before, the record was asked first and its silence refused the
 /// act with that row unread. Each act is journalled once. Two groups
 /// sharing one of several databases: `placing::hand_on`'s
 /// `an_act_for_an_account_of_a_group_sharing_this_members_database_is_handed_on_while_the_record_is_silent`.
@@ -1083,7 +1096,7 @@ async fn handed_on_beside_a_gone_record() -> Result<(), String> {
     }
     if handed_on < done as u64 {
         faults.push(format!(
-            "{done} acts answered, {handed_on} handed to group 0"
+            "{done} acts answered, {handed_on} asked of group 0"
         ));
     }
     if faults.is_empty() {
@@ -1099,7 +1112,7 @@ async fn handed_on_beside_a_gone_record() -> Result<(), String> {
 /// group 0's account in database 0, written through group 1's member,
 /// which found it before. Its own database, database 1, holds no row of
 /// the account: the act is refused `UNAVAILABLE`, to be asked again, naming
-/// the control database, within the bound -- never handed on by the view
+/// the control database, within the bound -- no owner named by the view
 /// alone, never taken for an account placed nowhere. Then database 1 is
 /// gone too, its row unread: refused the same way. Nothing of either act
 /// is journalled.
@@ -1173,8 +1186,8 @@ async fn unsettled_beside_a_gone_record() -> Result<(), String> {
 
 /// The review of PR 257's hand-on, finding 2 (M2 6.2; DL 2026-12-24, "PR
 /// 257's hand-on after its review"): a key that is no account's never
-/// moves, so an act on one that lands on another group's member is handed
-/// to its partition's owner with no database asked. A pause, journalled in
+/// moves, so an act on one that lands on another group's member is asked
+/// of its partition's owner with no database asked. A pause, journalled in
 /// the control partition, group 0's, in database 0, sent to **group 1's
 /// member** while database 1 is silent, is answered within the bound.
 /// Before, the member read its own database's row of `~control` first, the
@@ -1238,7 +1251,7 @@ async fn paused_beside_a_silent_database() -> Result<(), String> {
             Ok(())
         }
         other => Err(format!(
-            "a pause through the silent database's group took {took:?}, handed on {handed} \
+            "a pause through the silent database's group took {took:?}, asked again {handed} \
              times: {other:?}"
         )),
     }

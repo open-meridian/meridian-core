@@ -1938,6 +1938,7 @@ name = "meridian-broker-config-bin"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "meridian-bus",
  "meridian-first-run",
  "meridian-grants",
  "meridian-member",
@@ -1973,6 +1974,7 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 
@@ -2004,6 +2006,7 @@ dependencies = [
 name = "meridian-clock"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "tokio",
 ]
 
@@ -2035,6 +2038,7 @@ version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
  "libc",
+ "meridian-analytics",
  "meridian-analytics-engine",
  "meridian-bor",
  "meridian-bor-migrations",
@@ -2396,7 +2400,9 @@ dependencies = [
  "meridian-config",
  "meridian-domain",
  "meridian-first-run",
+ "meridian-grants",
  "meridian-member",
+ "meridian-pb",
  "prost 0.13.5",
  "serde_json",
  "tokio",
@@ -2440,7 +2446,7 @@ dependencies = [
 [[package]]
 name = "meridian-pb"
 version = "0.1.0"
-source = "git+https://github.com/open-meridian/meridian-schema.git?rev=8f9e98b5187845c8e68a09b1d505b727b6f7a3bf#8f9e98b5187845c8e68a09b1d505b727b6f7a3bf"
+source = "git+https://github.com/open-meridian/meridian-schema.git?rev=4b919bd58be5103f85657734030257aaa628e24b#4b919bd58be5103f85657734030257aaa628e24b"
 dependencies = [
  "prost 0.13.5",
  "tonic",
@@ -2493,6 +2499,7 @@ dependencies = [
  "tokio-rustls",
  "tonic",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

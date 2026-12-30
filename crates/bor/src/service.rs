@@ -46,6 +46,7 @@ use meridian_pb::bounds;
 use prost::Message;
 
 use crate::decide::{self, Context, Made, RecordSays};
+use crate::raw_records::own_raw_record;
 use crate::store::{
     mark_of, page_limit, Acted, AttributesRead, BreaksRead, Decided, FiguresRead, PositionsRead,
     Scope, Store, StoreError,
@@ -177,46 +178,6 @@ pub(crate) fn month_before(month: &str) -> String {
     format!("{year:04}{number:02}")
 }
 
-/// Every `Factor` row the lake holds for a pool or a tranche, each version
-/// as answered; `None` where the lake did not answer. The book reads as the
-/// deployment's own component, every dataset, the default source.
-pub(crate) fn factor_rows(bus: &Bus, instrument: &str) -> Option<Vec<meridian_domain::v1::Factor>> {
-    let handle = tokio::runtime::Handle::try_current().ok()?;
-    let mut rows = Vec::new();
-    let mut cursor = String::new();
-    loop {
-        let asked = handle.block_on(
-            bus.call(
-                LIST_FACTORS,
-                "meridian.v1.ListFactorsRequest",
-                meridian_domain::v1::ListFactorsRequest {
-                    subjects: vec![meridian_domain::v1::SubjectRef {
-                        entity_id: instrument.to_string(),
-                        ..Default::default()
-                    }],
-                    page_size: 500,
-                    cursor: cursor.clone(),
-                    ..Default::default()
-                }
-                .encode_to_vec(),
-                None,
-                Some(VERSION_WAIT),
-            ),
-        );
-        let (payload_type, payload) = asked.ok()?;
-        if payload_type != "meridian.v1.ListFactorsReply" {
-            return None;
-        }
-        let reply = meridian_domain::v1::ListFactorsReply::decode(&payload[..]).ok()?;
-        rows.extend(reply.factors);
-        if reply.next_cursor.is_empty() {
-            break;
-        }
-        cursor = reply.next_cursor;
-    }
-    Some(rows)
-}
-
 /// Of the rows held, the factor for a fill settling in `month` (rulings 991
 /// and 992): the latest version of the month before's row, final; else the
 /// latest row published before it, its awaited month that month before.
@@ -256,16 +217,19 @@ pub(crate) fn factor_for(rows: &[meridian_domain::v1::Factor], month: &str) -> F
 /// The factor for a pool's or a tranche's fill settling in `month`, as the
 /// lake answers it now (W11.11).
 pub(crate) fn latest_factor(bus: &Bus, instrument: &str, month: &str) -> FactorRead {
-    match factor_rows(bus, instrument) {
-        Some(rows) => factor_for(&rows, month),
-        None => FactorRead::Unavailable,
+    match crate::factor_reads::factor_rows(bus, instrument) {
+        Ok(rows) => factor_for(&rows, month),
+        Err(why) => {
+            tracing::warn!(instrument, %why, "the lake did not answer for a pool's factor");
+            FactorRead::Unavailable
+        }
     }
 }
 
 /// How long a command waits for the instrument store's records. Short: a
 /// store that does not answer in it is a command refused to be tried again
 /// (contract v10), never one admitted unchecked.
-const VERSION_WAIT: Duration = Duration::from_secs(2);
+pub(crate) const VERSION_WAIT: Duration = Duration::from_secs(2);
 
 /// How often the instruments held are asked about again: the recovery path
 /// for a merge this process did not hear, so slow and certain, as the street
@@ -274,11 +238,29 @@ pub const SWEEP_EVERY: Duration = Duration::from_secs(15 * 60);
 
 /// Whose read a query is (W4.11).
 pub fn scope_of(envelope: &Envelope) -> Scope {
-    match envelope.meta.as_ref() {
-        Some(meta) if meta.account_scope_applies => {
-            Scope::Within(meta.account_scope.iter().cloned().collect())
+    match meridian_bus::sender::account_scope(envelope.meta.as_ref()) {
+        Some(scope) => Scope::Within(scope.iter().cloned().collect()),
+        None => Scope::Everything,
+    }
+}
+
+/// Whose read of the orders in `named` a query is, and the one plugin whose
+/// facts it is answered with, where it is held to one: a plugin's unscoped
+/// read of the book of no account, by which its sidecar counts those of its
+/// own the book keeps unplaced. Any other is [`scope_of`]'s.
+pub(crate) fn orders_scope_of(envelope: &Envelope, named: &str) -> (Scope, Option<String>) {
+    use meridian_bus::sender::{verified, Class, Verified};
+    let scoped = envelope
+        .meta
+        .as_ref()
+        .is_some_and(|meta| meta.account_scope_applies);
+    match verified() {
+        Verified::Sender(sender)
+            if !scoped && named == crate::store::NO_ACCOUNT && sender.class == Class::Plugin =>
+        {
+            (Scope::Everything, Some(sender.name))
         }
-        _ => Scope::Everything,
+        _ => (scope_of(envelope), None),
     }
 }
 
@@ -311,6 +293,7 @@ pub(crate) fn context_of(envelope: &Envelope, clock: &dyn Clock) -> Context {
         correlation_id: meta.correlation_id,
         event_time_ns: meta.published_at_ns,
         received_at_ns: now,
+        deadline_ns: meta.deadline_ns,
         committed_at_ns: now,
         reference_versions: Default::default(),
         records: Default::default(),
@@ -337,8 +320,12 @@ fn expect(arrived: &str, wanted: &str) -> Result<(), String> {
     Err(format!("expected {wanted}, got {arrived}"))
 }
 
+/// A request's message, `wanted` its type: a plugin's command naming its
+/// record by ID alone only with the write scope it is held to.
 pub(crate) fn decode<M: Message + Default>(envelope: &Envelope, wanted: &str) -> Result<M, String> {
     expect(&envelope.payload_type, wanted)?;
+    // INTERIM(v32): a plugin's command that names its account, a venue's report included, is held to the plugin's write scope by its sidecar alone, so one sent past the sidecar under the plugin's own credential is taken for whatever account it names, and one naming its record by ID alone for whatever scope it says, until v32 item 8's act assertion (`acting_for_assertion`) carries the scope for the book to verify (M5 3.5)
+    meridian_bus::sender::scoped(envelope.meta.as_ref(), wanted)?;
     M::decode(&envelope.payload[..]).map_err(|failed| format!("undecodable {wanted}: {failed}"))
 }
 
@@ -689,11 +676,15 @@ pub(crate) fn command_store(
     ctx.idempotency_key = idempotency_key.to_string();
     // A covered act's entry records the control sequence its gate read
     // (M8 7.2; K9): the last its `~control` book applied, and a missing head
-    // refused it. Every other act records the head in force.
+    // refused it.
     ctx.control_sequence = match &ctx.control {
         crate::kill_gate::ControlRead::Read { sequence, .. } => *sequence,
-        // INTERIM(v32): database 0 silent, an act no pause covers, on an account of another database, is refused unavailable for the control sequence its entry records, until v32's B2 decides it on the sequence held in memory within its bound (M2 section 5 rule 5)
-        _ => store.control_head()?.unwrap_or(0),
+        // An act no instruction governs never waits on the control partition's
+        // database (M2 6.2): where its head is not read, the entry records the
+        // last control sequence this member read, never above the one in
+        // force. No decision read it (decisions/024's note; M8 I7 is of
+        // covered acts). A member that has read none refuses unavailable.
+        _ => store.control_sequence()?,
     };
     // Its plugin shard and epoch, as its sidecar stamped it (step 3d,
     // checkpoint 5, item 32): checked in its batch's transaction.
@@ -749,6 +740,28 @@ pub(crate) fn command_store(
     Ok((reply_type.to_string(), reply))
 }
 
+/// The one account a request's proposals are in (M5 11.3, P-d): the sidecar
+/// asks a call naming several as one request per account, since no one owner
+/// need serve them all.
+fn one_account(events: &[meridian_domain::v1::LifecycleEvent]) -> Result<String, String> {
+    if events.iter().any(|event| event.account_id.is_empty()) {
+        return Err("events[].account_id: each proposal names its account".into());
+    }
+    let account = events.first().map(|event| &event.account_id);
+    if events
+        .iter()
+        .any(|event| Some(&event.account_id) != account)
+    {
+        return Err(StoreError::Malformed {
+            fields: vec!["events[].account_id".into()],
+            words: "events[].account_id: a request names one account, and these name several"
+                .into(),
+        }
+        .on_the_bus());
+    }
+    Ok(account.cloned().unwrap_or_default())
+}
+
 /// W9.16 to W9.19 (contract v28): a lifecycle event reported, proposed,
 /// released and read.
 fn serve_lifecycle(bus: &Arc<Bus>, store: &Arc<dyn Store>, clock: &Arc<dyn Clock>) {
@@ -772,6 +785,8 @@ fn serve_lifecycle(bus: &Arc<Bus>, store: &Arc<dyn Store>, clock: &Arc<dyn Clock
         bus.serve(RECORD_LIFECYCLE_EVENT, move |envelope| {
             let request: RecordLifecycleEventRequest =
                 decode(&envelope, "meridian.v1.RecordLifecycleEventRequest")?;
+            let raw = request.event.as_ref().and_then(|e| e.raw_record.as_ref());
+            own_raw_record(&envelope, "event.raw_record", raw)?;
             let event = request.event.clone().unwrap_or_default();
             crate::cash::ensure_blocking(
                 &bus2,
@@ -822,6 +837,7 @@ fn serve_lifecycle(bus: &Arc<Bus>, store: &Arc<dyn Store>, clock: &Arc<dyn Clock
             if !bounds::PROPOSE_LIFECYCLE_EVENTS_REQUEST_EVENTS_COUNT.admits(request.events.len()) {
                 return Err(format!("events names {}; 1 to 500", request.events.len()));
             }
+            let account = one_account(&request.events)?;
             crate::cash::ensure_blocking(
                 &bus2,
                 &store,
@@ -847,55 +863,26 @@ fn serve_lifecycle(bus: &Arc<Bus>, store: &Arc<dyn Store>, clock: &Arc<dyn Clock
             ctx.reference_versions = found.versions;
             ctx.records = found.records;
             ctx.reference_unavailable = found.unavailable;
-            // Each account's proposals one entry, in the order first named.
-            let mut accounts: Vec<String> = Vec::new();
-            for event in &request.events {
-                if event.account_id.is_empty() {
-                    return Err("events[].account_id: each proposal names its account".into());
-                }
-                if !accounts.contains(&event.account_id) {
-                    accounts.push(event.account_id.clone());
-                }
-            }
-            let mut proposed: Vec<(usize, LifecycleEvent)> = Vec::new();
-            for account in &accounts {
-                let mine: Vec<(usize, LifecycleEvent)> = request
-                    .events
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, event)| &event.account_id == account)
-                    .map(|(i, event)| (i, event.clone()))
-                    .collect();
-                let positions: Vec<usize> = mine.iter().map(|(i, _)| *i).collect();
-                let (_, bytes) = command(
-                    &bus2,
-                    store.as_ref(),
-                    &envelope,
-                    ctx.clone(),
-                    account,
-                    &request.idempotency_key,
-                    "meridian.v1.ProposeLifecycleEventsReply",
-                    &|book, head, ctx| {
-                        let made = crate::lifecycle::propose(book, head, ctx, &mine)?;
-                        let reply = ProposeLifecycleEventsReply {
-                            events: made.changes.lifecycle_events.clone(),
-                        }
-                        .encode_to_vec();
-                        Ok((made, reply))
-                    },
-                )?;
-                let answered = ProposeLifecycleEventsReply::decode(&bytes[..])
-                    .map_err(|failed| failed.to_string())?;
-                proposed.extend(positions.into_iter().zip(answered.events));
-            }
-            proposed.sort_by_key(|(i, _)| *i);
-            Ok((
-                "meridian.v1.ProposeLifecycleEventsReply".to_string(),
-                ProposeLifecycleEventsReply {
-                    events: proposed.into_iter().map(|(_, event)| event).collect(),
-                }
-                .encode_to_vec(),
-            ))
+            // Its proposals one entry.
+            let mine: Vec<(usize, LifecycleEvent)> =
+                request.events.iter().cloned().enumerate().collect();
+            command(
+                &bus2,
+                store.as_ref(),
+                &envelope,
+                ctx,
+                &account,
+                &request.idempotency_key,
+                "meridian.v1.ProposeLifecycleEventsReply",
+                &|book, head, ctx| {
+                    let made = crate::lifecycle::propose(book, head, ctx, &mine)?;
+                    let reply = ProposeLifecycleEventsReply {
+                        events: made.changes.lifecycle_events.clone(),
+                    }
+                    .encode_to_vec();
+                    Ok((made, reply))
+                },
+            )
         });
     }
     {
@@ -906,8 +893,9 @@ fn serve_lifecycle(bus: &Arc<Bus>, store: &Arc<dyn Store>, clock: &Arc<dyn Clock
             let mut ctx = context_of(&envelope, clock.as_ref());
             // The account holding the proposal: among the sender's scope, or
             // every account for a core component.
-            let accounts: Vec<String> = match &ctx.account_scope {
-                Some(scope) => scope.iter().cloned().collect(),
+            let scope = meridian_bus::sender::account_scope(envelope.meta.as_ref());
+            let accounts: Vec<String> = match scope {
+                Some(scope) => scope.to_vec(),
                 None => store.accounts().map_err(|failed| failed.on_the_bus())?,
             };
             let mut holder = None;
@@ -1040,11 +1028,11 @@ fn serve_lifecycle(bus: &Arc<Bus>, store: &Arc<dyn Store>, clock: &Arc<dyn Clock
 
 /// Writer group `group`'s raise of a plugin shard's epoch (step 3d,
 /// checkpoint 5, item 32): asked by the lake's control writer of every
-/// group before it answers a take, on `platform.book.internal.raise-shard.
-/// {group}`; the epoch held after answered.
+/// group before it answers a take, addressed to the group (M5 4.3,
+/// `platform.book.internal.raise-shard.<sender>.g<n>`); its epoch answered.
 pub fn serve_shard_raises(bus: &Bus, store: Arc<dyn Store>, group: u32) {
-    let topic = meridian_changes::shard_fence::raise_topic("book", group);
-    bus.serve(&topic, move |envelope| {
+    use meridian_changes::shard_fence::{raise_owner, raise_topic};
+    bus.serve_for(&raise_topic("book"), &raise_owner(group), move |envelope| {
         let took: meridian_domain::v1::ShardTookOver =
             decode(&envelope, "meridian.v1.ShardTookOver")?;
         let epoch = store
@@ -1052,7 +1040,11 @@ pub fn serve_shard_raises(bus: &Bus, store: Arc<dyn Store>, group: u32) {
             .map_err(|failed| failed.on_the_bus())?;
         Ok((
             "meridian.v1.TakeShardReply".to_string(),
-            meridian_domain::v1::TakeShardReply { epoch }.encode_to_vec(),
+            meridian_domain::v1::TakeShardReply {
+                epoch,
+                generation: 0,
+            }
+            .encode_to_vec(),
         ))
     });
 }
@@ -1119,6 +1111,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
         let (bus2, store, clock) = (bus.clone(), store.clone(), clock.clone());
         bus.serve(RECORD_BREAK, move |envelope| {
             let request: RecordBreakRequest = decode(&envelope, "meridian.v1.RecordBreakRequest")?;
+            meridian_bus::sender::emptied(envelope.meta.as_ref(), &request)?;
             crate::cash::ensure_blocking(
                 &bus2,
                 &store,
@@ -1147,6 +1140,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
         bus.serve(RECORD_ACCOUNT_FIGURES, move |envelope| {
             let request: RecordAccountFiguresRequest =
                 decode(&envelope, "meridian.v1.RecordAccountFiguresRequest")?;
+            meridian_bus::sender::emptied(envelope.meta.as_ref(), &request)?;
             crate::cash::ensure_blocking(
                 &bus2,
                 &store,

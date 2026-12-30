@@ -210,6 +210,12 @@ impl Writer {
         &self.watch
     }
 
+    /// The token this writer commits under, both parts (M2 3.1); absent
+    /// before it adopts one.
+    pub fn token(&self) -> crate::token::Token {
+        self.fence.token()
+    }
+
     /// The epoch this writer commits under; 0 before it adopts one.
     pub fn epoch(&self) -> u64 {
         self.fence.epoch()
@@ -297,6 +303,24 @@ impl Writer {
         .map_err(|failed| described(&failed))?;
         self.fence.adopt_raised(by, token, identity);
         Ok(token.epoch)
+    }
+
+    /// Hold no token and no identity of a take from here
+    /// ([`Fence::forget_taken`]): what this store does where its member's
+    /// attempt at the seat did not come through (the take-over's rule A,
+    /// CTO 2026-12-24). Called in one place, where the attempt is given up
+    /// (`seated_and_raised`, crates/member/src/member/taking.rs): a failed
+    /// [`Self::take_over`] keeps its take, for a raise sent and not
+    /// answered. No look runs beside it, and none in flight re-takes after.
+    pub fn forget_taken(&self) {
+        let _alone = self.watch.alone();
+        self.fence.forget_taken();
+    }
+
+    /// Commit nothing more, for good ([`Fence::stop`]): a writer told to
+    /// stop, drained (M5 5.5).
+    pub fn stop(&self) {
+        self.fence.stop();
     }
 
     /// Follow the database's timeline on `client` (M2 4.6): the pair held
@@ -422,7 +446,8 @@ impl Writer {
     /// named in the transaction, never on the session. Refused where what it
     /// holds was not made good on the database's identity, the next
     /// connection looks; on an older timeline than the one held, `client` is
-    /// dropped, and nothing is brought forward.
+    /// dropped, and nothing is brought forward. Refused too where this writer
+    /// was told to stop ([`Writer::stop`]), before `run` or while it ran.
     pub fn write<T, E: std::fmt::Display>(
         &self,
         client: &mut postgres::Client,
@@ -434,7 +459,12 @@ impl Writer {
             self.spec
                 .prepare(&mut **tx, &named, crate::now_ns())
                 .map_err(&fail)?;
-            run(tx)
+            let ran = run(tx)?;
+            // The trigger knows a newer token alone, and a stop raises none.
+            if self.fence.stopped() {
+                super::refused_as_fenced(tx, crate::STOPPED).map_err(&fail)?;
+            }
+            Ok(ran)
         });
         if let Err(refused) = &written {
             if refused

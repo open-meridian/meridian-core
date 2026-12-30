@@ -5,7 +5,7 @@ crates/analytics/src/queue.rs	1
 crates/analytics/src/service.rs	2
 crates/analytics/src/standing.rs	4
 crates/analytics/src/standing/coordinator.rs	3
-crates/bor-bin/src/main.rs	5
+crates/bor-bin/src/main.rs	4
 crates/bor/src/booking_service.rs	1
 crates/bor/src/cash.rs	1
 crates/bor/src/deadline.rs	1
@@ -62,13 +62,13 @@ crates/lake/src/pages.rs	1
 crates/lake/src/partition_moves.rs	4
 crates/lake/src/postgres.rs	4
 crates/lake/src/postgres/moves.rs	6
-crates/lake/src/service.rs	23
+crates/lake/src/service.rs	22
 crates/lake/src/write_ahead.rs	33
 crates/launcher-bin/src/launcher.rs	3
 crates/launcher-bin/src/launcher/turns.rs	1
 crates/member/src/lease.rs	2
-crates/member/src/lib.rs	15
-crates/member/src/member.rs	48
+crates/member/src/lib.rs	14
+crates/member/src/member.rs	38
 crates/member/src/probe.rs	4
 crates/member/src/reach.rs	4
 crates/member/src/scrub.rs	1

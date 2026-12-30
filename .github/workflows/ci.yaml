@@ -162,7 +162,9 @@ jobs:
       # said, empty, and the jobs read its pin. The CLI is the release
       # tools/ci-cli.txt pins and the platform the commit tools/ci-platform.txt
       # pins, as the SDK is tools/ci-sdk.txt's, so a commit to either's main
-      # never changes what this run passes or fails.
+      # never changes what this run passes or fails. A stage branch may pin
+      # the upgrade runs' chart, and a wrong pin does fail the run
+      # (tools/ci-upgrade-chart.sh).
       - name: The run's outside inputs
         id: inputs
         working-directory: workspace/meridian-core
@@ -171,6 +173,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           OWNER: ${{ github.repository_owner }}
           SDK_REF: ${{ steps.sdk.outputs.ref }}
+          INTO: ${{ github.base_ref || (github.event_name == 'merge_group' && 'main') || github.ref_name }}
         run: |
           read_sha() { timeout 20 gh api "repos/$OWNER/$1/commits/$2" --jq .sha 2>/dev/null || true; }
           pinned() { sed -e 's/#.*//' -e 's/[[:space:]]//g' "tools/$1" | sed '/^$/d' | head -n 1; }
@@ -179,7 +182,7 @@ jobs:
           platform=$(pinned ci-platform.txt)
           sdk=$(read_sha meridian-python "$SDK_REF")
           published=$(sed -n 's/^E2E_PUBLISHED_CHART ?= *//p' Makefile)
-          chart=$(timeout 40 helm show chart "$published" 2>/dev/null | sed -n 's/^version: *//p' || true)
+          chart=$(timeout 45 tools/ci-upgrade-chart.sh "$INTO" "$published")
           python3 tools/ci_tier.py inputs --cli "$cli" --cli-ref "$cli_ref" --platform "$platform" --sdk "$sdk" \
             --sdk-ref "$SDK_REF" --chart "$chart" | tee -a "$GITHUB_OUTPUT"
 
@@ -686,13 +689,17 @@ jobs:
             artifacts: images test-images
             images: runtime tests interop
             timeout: 20
-          # The stores' Postgres suites, some to a leg (the Makefile's
-          # STORE_LEG_1 and STORE_LEG_2).
+          # The stores' Postgres suites, a third of each to a leg (the
+          # Makefile's STORE_LEG).
           - stage: stores-1
             artifacts: test-images
             images: tests
             timeout: 30
           - stage: stores-2
+            artifacts: test-images
+            images: tests
+            timeout: 30
+          - stage: stores-3
             artifacts: test-images
             images: tests
             timeout: 30
@@ -1248,6 +1255,8 @@ jobs:
           # The failure classes a part of the ha failover run injects
           # (tools/ci_tier.py CLUSTERS, "failure"); empty for the profile's all.
           FAILURE: ${{ matrix.failure }}
+          # The part of the reconfigure run (e2e/failover/reconfigure_parts.py).
+          RECONFIGURE_PART: ${{ matrix.target == 'e2e-cluster-reconfigure' && matrix.part || '' }}
         # Teed to a file the steps after it keep, its exit status unchanged.
         run: |
           set -o pipefail
@@ -1255,7 +1264,8 @@ jobs:
           if [ "$AGENTS" != 0 ]; then zones="zone-a zone-b zone-c"; fi
           make e2e-cluster-k3d E2E_CLUSTER_TARGET="$TARGET" IMAGES=pulled ${K3S:+E2E_K3S_IMAGE="rancher/k3s:$K3S"} \
             ${CHART:+E2E_UPGRADE_VERSION="$CHART"} ${ENFORCED:+E2E_CLUSTER_ENFORCED="$ENFORCED"} \
-            ${FAILURE:+FAILURE="$FAILURE"} PROFILE="$PROFILE" E2E_K3D_AGENTS="$AGENTS" E2E_K3D_ZONES="$zones" 2>&1 | tee "$RUNNER_TEMP/make.log"
+            ${FAILURE:+FAILURE="$FAILURE"} \
+            ${RECONFIGURE_PART:+E2E_RECONFIGURE_PART="$RECONFIGURE_PART"} PROFILE="$PROFILE" E2E_K3D_AGENTS="$AGENTS" E2E_K3D_ZONES="$zones" 2>&1 | tee "$RUNNER_TEMP/make.log"
 
       # k3s's, k3d's and the node's images were all loaded above, so making
       # the cluster pulls from no registry: the make says what kube-system
@@ -1426,7 +1436,7 @@ jobs:
         continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.target == 'e2e-cluster-reconfigure' && 'reconfigure-claims' || format('failover-claims-{0}{1}', matrix.profile, matrix.part && format('-{0}', matrix.part) || '') }}
+          name: ${{ matrix.target == 'e2e-cluster-reconfigure' && format('reconfigure-claims-{0}', matrix.part) || format('failover-claims-{0}{1}', matrix.profile, matrix.part && format('-{0}', matrix.part) || '') }}
           path: workspace/meridian-core/.e2e-failover-claims.jsonl
           include-hidden-files: true
           if-no-files-found: warn
@@ -1471,7 +1481,7 @@ jobs:
         continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.target == 'e2e-cluster-reconfigure' && 'reconfigure-history' || format('failover-history-{0}{1}', matrix.profile, matrix.part && format('-{0}', matrix.part) || '') }}
+          name: ${{ matrix.target == 'e2e-cluster-reconfigure' && format('reconfigure-history-{0}', matrix.part) || format('failover-history-{0}{1}', matrix.profile, matrix.part && format('-{0}', matrix.part) || '') }}
           # And what Elle found in it and in its planted copy, whole
           # (tools/elle-check.sh, --output json).
           path: |

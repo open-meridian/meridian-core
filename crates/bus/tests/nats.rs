@@ -45,6 +45,17 @@ fn envelope(deployment: &str) -> Envelope {
     }
 }
 
+/// A request of `topic` sent on [`backend`]'s credential, as its asker's bus
+/// stamps it: naming that credential as its publisher, and its topic, or the
+/// sender check refuses it (M5 3.4, step 2).
+fn request_of(topic: &str, id: &str) -> Envelope {
+    let mut asked = envelope(id);
+    let meta = asked.meta.as_mut().unwrap();
+    meta.publisher_instance_id = user_of("MERIDIAN_TEST_BROKER_URL");
+    meta.topic = topic.to_string();
+    asked
+}
+
 /// Subscriptions at a broker are established asynchronously, so a publish that
 /// races the subscribe is lost rather than delayed: at-most-once is the rule
 /// here too.
@@ -188,9 +199,15 @@ async fn bus(instance: &str) -> Bus {
     )
 }
 
+/// A bus that asks, under the name its credential holds: a request naming
+/// another is refused (M5 3.4, step 2). An answerer's name is its own.
+async fn asker() -> Bus {
+    bus(&user_of("MERIDIAN_TEST_BROKER_URL")).await
+}
+
 #[tokio::test]
 async fn a_call_is_answered_by_a_handler_in_another_process() {
-    let asking = bus("asking").await;
+    let asking = asker().await;
     let answering = bus("answering").await;
     let topic = topic("query.how-many");
 
@@ -216,7 +233,7 @@ async fn nothing_serving_is_distinct_from_nobody_answering() {
     // The caller's whole diagnosis. One is a deployment missing a component,
     // the other is a component that is too slow or gone, and a transport that
     // reported them alike would send somebody to read the wrong logs.
-    let asking = bus("asking-alone").await;
+    let asking = asker().await;
     let unserved = topic("query.nobody-serves-this");
 
     let refused = asking
@@ -260,7 +277,7 @@ async fn a_caller_waits_as_long_as_it_asked_to_and_no_less() {
     // ten seconds in, while the first-run Job carried on and finished. Found
     // on the first fresh cluster, where starting the database the wizard
     // chose takes longer than ten seconds; a warm one had always been quicker.
-    let asking = bus("asking-patiently").await;
+    let asking = asker().await;
     let answering = bus("answering-in-eleven").await;
     let topic = topic("query.slower-than-ten-seconds");
     answering.serve(&topic, |_| {
@@ -284,7 +301,7 @@ async fn a_caller_waits_as_long_as_it_asked_to_and_no_less() {
 
 #[tokio::test]
 async fn a_refusal_crosses_with_its_reason() {
-    let asking = bus("asking-refused").await;
+    let asking = asker().await;
     let answering = bus("answering-refused").await;
     let topic = topic("query.refused");
 
@@ -311,7 +328,7 @@ async fn a_refusal_crosses_with_its_reason() {
 async fn a_refusal_crosses_with_its_facts() {
     use meridian_pb::v1::{refusal_facts::Kind, DelegationRequiredFacts, RefusalFacts};
 
-    let asking = bus("asking-facts").await;
+    let asking = asker().await;
     let answering = bus("answering-facts").await;
     let topic = topic("command.refused-facts");
     let facts = RefusalFacts {
@@ -359,7 +376,7 @@ async fn a_refusal_crosses_with_its_facts() {
 /// writer's refusal its caller waited 19.7 s for).
 #[tokio::test]
 async fn a_refusal_of_several_lines_crosses_on_one() {
-    let asking = bus("asking-lines").await;
+    let asking = asker().await;
     let answering = bus("answering-lines").await;
     let topic = topic("query.refused-lines");
 
@@ -449,6 +466,21 @@ async fn arrived(subscription: &mut Subscription, wanted: &str) -> bool {
 /// A message identity nobody else in this run is using.
 fn mark(tag: &str) -> String {
     format!("{tag}-{}", COUNTER.fetch_add(1, Ordering::SeqCst))
+}
+
+/// A request row's subject as `sender` asks it, unrouted (M5 4.1): the
+/// grants admit a request on its six tokens alone, under its own sender.
+fn request_on(topic: &str, sender: &str) -> String {
+    format!("{topic}.{sender}.any")
+}
+
+/// The user the credential in `variable` connects as.
+fn user_of(variable: &str) -> String {
+    let url = std::env::var(variable)
+        .unwrap_or_else(|_| panic!("{variable} is not set; run `make test-broker`."));
+    let (_, rest) = url.split_once("://").unwrap();
+    let (credential, _) = rest.rsplit_once('@').unwrap();
+    credential.split(':').next().unwrap().to_string()
 }
 
 async fn as_custody() -> NatsBackend {
@@ -548,13 +580,16 @@ async fn a_plugin_holding_no_role_speaks_only_its_sidecars_own_traffic() {
     let its_sidecars = "platform.deployment.event.plugin-reported";
     let a_roles = "platform.street.command.record-holding";
     let mut allowed = listening.subscribe(its_sidecars);
-    let mut refused = listening.subscribe(a_roles);
+    let mut refused = listening.subscribe(&format!("{a_roles}.>"));
     settle().await;
 
     let report = mark("reference-report");
     let holding = mark("reference-holding");
     reference.publish(its_sidecars, envelope(&report)).unwrap();
-    reference.publish(a_roles, envelope(&holding)).unwrap();
+    // As itself, which is all its credential could send it as.
+    reference
+        .publish(&request_on(a_roles, "reference-1"), envelope(&holding))
+        .unwrap();
 
     assert!(
         arrived(&mut allowed, &report).await,
@@ -786,18 +821,18 @@ async fn the_analytics_units_topic_is_the_analytics_credentials_alone() {
     // An internal row of the contract (platform.analytics.internal.compute-unit,
     // publisher and subscriber analytics), granted from the generated broker
     // tables: another component's credential may not publish it -- the
-    // instrument store's, nor the runtime's, which holds most internal rows --
+    // instrument store's, nor the lake's, which serves analytics --
     // nor a plugin's hear it, and the analytics component's may do both.
     let topic = "platform.analytics.internal.compute-unit";
     let analytics = raw("MERIDIAN_TEST_BROKER_URL_ANALYTICS").await;
     let instrument = raw("MERIDIAN_TEST_BROKER_URL_INSTRUMENT").await;
-    let runtime = raw("MERIDIAN_TEST_BROKER_URL_RUNTIME").await;
+    let lake = raw("MERIDIAN_TEST_BROKER_URL_LAKE").await;
     let custody = raw("MERIDIAN_TEST_BROKER_URL_CUSTODY").await;
 
     assert_eq!(
-        carried(&[(&instrument, topic), (&runtime, topic), (&analytics, topic)]).await,
+        carried(&[(&instrument, topic), (&lake, topic), (&analytics, topic)]).await,
         [false, false, true],
-        "the instrument store's or the runtime's credential published the analytics \
+        "the instrument store's or the lake's credential published the analytics \
          units' topic, or the analytics component's was refused it"
     );
     assert!(
@@ -815,11 +850,11 @@ async fn the_lakes_write_ahead_subjects_take_a_data_plugins_own_publish_alone() 
     // The lake's write-ahead row (pass 1's S-2: publisher sidecar, subscriber
     // none), granted to a data plugin's credential on its own instance's
     // subjects alone: not on another's, not to a plugin without the data
-    // role on its own, and not to the runtime's, which reads the stream
+    // role on its own, and not to the lake's, which reads the stream
     // through JetStream's API and holds no subscription on its subjects.
     let data = raw("MERIDIAN_TEST_BROKER_URL_DATA").await;
     let custody = raw("MERIDIAN_TEST_BROKER_URL_CUSTODY").await;
-    let runtime = raw("MERIDIAN_TEST_BROKER_URL_RUNTIME").await;
+    let lake = raw("MERIDIAN_TEST_BROKER_URL_LAKE").await;
     let own = "platform.lake.internal.write-ahead.data-test-1.x";
 
     assert_eq!(
@@ -829,26 +864,23 @@ async fn the_lakes_write_ahead_subjects_take_a_data_plugins_own_publish_alone() 
                 &custody,
                 "platform.lake.internal.write-ahead.custody-test-1.x"
             ),
-            (&runtime, own),
+            (&lake, own),
             (&data, own),
-            (
-                &runtime,
-                "$JS.API.CONSUMER.MSG.NEXT.LAKE_WRITE_AHEAD.reader"
-            ),
+            (&lake, "$JS.API.CONSUMER.MSG.NEXT.LAKE_WRITE_AHEAD.reader"),
         ])
         .await,
         [false, false, false, true, true],
         "refused: a data plugin on another instance's subject, a plugin without \
-         the data role on its own, the runtime on a data plugin's; carried: the \
-         data plugin on its own, and the runtime's pull from the stream"
+         the data role on its own, the lake on a data plugin's; carried: the \
+         data plugin on its own, and the lake's pull from the stream"
     );
     // Heard on the stream's whole subject space, the data plugin publishing
     // on its own subject: the harness's credential, which may hear anything,
     // is the control.
     let every = "platform.lake.internal.write-ahead.>";
     assert!(
-        !hears_from(&runtime, every, &data, own).await,
-        "the runtime's credential heard a data plugin's write-ahead subject"
+        !hears_from(&lake, every, &data, own).await,
+        "the lake's credential heard a data plugin's write-ahead subject"
     );
     let listening = raw("MERIDIAN_TEST_BROKER_URL").await;
     assert!(
@@ -863,6 +895,21 @@ async fn the_lakes_write_ahead_subjects_take_a_data_plugins_own_publish_alone() 
 // role, because the contract writes the instance segment as a wildcard. The
 // launch identity decision — a plugin is told who it is and never says so —
 // means nothing at the broker unless the credential says it too.
+
+/// The variable naming `store`'s own credential at the test broker.
+fn store_url(store: &str) -> String {
+    format!("MERIDIAN_TEST_BROKER_URL_{}", store.to_uppercase())
+}
+
+/// The test broker as one of the four stores, on its own credential.
+async fn as_a_store(store: &str) -> NatsBackend {
+    let variable = store_url(store);
+    let url = std::env::var(&variable)
+        .unwrap_or_else(|_| panic!("{variable} is not set; run `make test-broker`."));
+    NatsBackend::connect(&url)
+        .await
+        .unwrap_or_else(|failed| panic!("could not reach the test broker as {store}: {failed}"))
+}
 
 async fn as_custody_two() -> NatsBackend {
     let url = std::env::var("MERIDIAN_TEST_BROKER_URL_CUSTODY_TWO")
@@ -923,16 +970,12 @@ async fn an_instance_cannot_publish_as_another_instance_of_its_role() {
 }
 
 #[tokio::test]
-async fn the_runtimes_components_may_only_touch_their_own_topics() {
+async fn a_store_may_only_touch_its_own_topics() {
     // Derived from the registry's publisher and subscriber columns, vendored
     // here by meridian-design. A component that may publish anything can
     // publish as a plugin, and the boundary would hold everywhere except at
     // the thing most able to ignore it.
-    let url = std::env::var("MERIDIAN_TEST_BROKER_URL_RUNTIME")
-        .expect("MERIDIAN_TEST_BROKER_URL_RUNTIME is not set; run `make test-broker`.");
-    let runtime = NatsBackend::connect(&url)
-        .await
-        .expect("could not reach the test broker as the runtime");
+    let street = as_a_store("street").await;
     let listening = backend().await;
 
     // The registry says the street publishes this one. (Not one of the
@@ -944,13 +987,16 @@ async fn the_runtimes_components_may_only_touch_their_own_topics() {
     // connector. (Not missing-instrument-detected, which the instrument store now
     // publishes too, for its placeholders: W3.7.)
     let a_plugins = "platform.street.command.record-holding";
-    let mut refused = listening.subscribe(a_plugins);
+    let mut refused = listening.subscribe(&format!("{a_plugins}.>"));
     settle().await;
 
     let mine = mark("component-own");
     let theirs = mark("component-as-plugin");
-    runtime.publish(its_own, envelope(&mine)).unwrap();
-    runtime.publish(a_plugins, envelope(&theirs)).unwrap();
+    street.publish(its_own, envelope(&mine)).unwrap();
+    // As the street, the component that serves it.
+    street
+        .publish(&request_on(a_plugins, "street"), envelope(&theirs))
+        .unwrap();
 
     assert!(
         arrived(&mut allowed, &mine).await,
@@ -962,27 +1008,218 @@ async fn the_runtimes_components_may_only_touch_their_own_topics() {
     );
 }
 
+// ── The request subject's tail (M5 4.1, 4.2) ────────────────────────────────
+//
+// v32 B2: a request goes on `<topic>.<sender>.<owner>`, its sender the
+// credential's user, and an owner value is answered by the members serving it
+// alone; the grants admit a request under its credential's own sender alone.
+
+/// What the raw subscription saw next, as its subject.
+async fn subject_seen(subscription: &mut async_nats::Subscriber) -> Option<String> {
+    use futures_util::StreamExt;
+    tokio::time::timeout(Duration::from_secs(2), subscription.next())
+        .await
+        .ok()
+        .flatten()
+        .map(|message| message.subject.to_string())
+}
+
 #[tokio::test]
-async fn the_lake_asks_the_list_of_replacements_on_the_runtimes_credential() {
-    // Contract 32, row 27: the lake joins list-replacements' publishers, and
-    // the right lands on the runtime's shared credential until the
-    // credential split. A broker running the generated permissions admits it.
-    let runtime = NatsBackend::connect(
-        &std::env::var("MERIDIAN_TEST_BROKER_URL_RUNTIME")
-            .expect("MERIDIAN_TEST_BROKER_URL_RUNTIME is not set; run `make test-broker`."),
-    )
-    .await
-    .expect("could not reach the test broker as the runtime");
-    let listening = backend().await;
-    let asked = "platform.reference.query.list-replacements";
-    let mut heard = listening.subscribe(asked);
+async fn a_request_goes_on_its_tail_and_an_owner_is_answered_by_its_servers_alone() {
+    let topic = topic("query.owned");
+    let watching = raw("MERIDIAN_TEST_BROKER_URL").await;
+    let mut seen = watching.subscribe(format!("{topic}.>")).await.unwrap();
+    let answer =
+        |by: &'static str| move |_| -> meridian_bus::HandlerReply { Ok((by.to_string(), vec![])) };
+    let owner = bus("owner-a").await;
+    owner.serve(&topic, answer("a"));
+    owner.serve_owner("g1", |_| true).unwrap();
+    let other = bus("owner-b").await;
+    other.serve(&topic, answer("b"));
     settle().await;
 
-    let mine = mark("lake-asks-replacements");
-    runtime.publish(asked, envelope(&mine)).unwrap();
+    // Unrouted, to `any`, under the asking credential's own user.
+    let asking = asker().await;
+    asking
+        .call(&topic, "meridian.test.Question", vec![], None, None)
+        .await
+        .expect("a member of the component answers `any`");
+    assert_eq!(
+        subject_seen(&mut seen).await.as_deref(),
+        Some(format!("{topic}.tests.any").as_str())
+    );
+
+    let asker = backend().await;
+    let ask = |to: &'static str| {
+        let (asker, topic) = (&asker, topic.clone());
+        async move {
+            asker
+                .request_to(&topic, to, request_of(&topic, to), Duration::from_secs(2))
+                .await
+        }
+    };
+    for _ in 0..8 {
+        let answered = ask("g1").await.expect("g1 is served");
+        assert_eq!(
+            answered.payload_type, "a",
+            "g1 answered by its holder alone"
+        );
+    }
+    assert_eq!(
+        subject_seen(&mut seen).await.as_deref(),
+        Some(format!("{topic}.tests.g1").as_str())
+    );
+    // The watcher is a subscriber too: while it listens on `<topic>.>` the
+    // broker holds every owner value served, and says "no responders" of none.
+    seen.unsubscribe().await.unwrap();
+    watching.flush().await.unwrap();
+    settle().await;
+    let unserved = ask("g2").await.expect_err("nobody serves g2");
+    assert!(matches!(unserved, BusError::NoHandler(_)), "{unserved:?}");
+
+    owner.leave_owner("g1");
+    settle().await;
+    let left = ask("g1").await.expect_err("g1 was left");
+    assert!(matches!(left, BusError::NoHandler(_)), "{left:?}");
+    ask("any").await.expect("`any` is still served");
+}
+
+/// M5 3.2: a store's credential sends a request under its own name, never
+/// another store's nor the name the four once shared.
+#[tokio::test]
+async fn a_stores_credential_sends_a_request_as_itself_alone() {
+    let row = "platform.reference.query.resolve-instrument";
+    let listening = raw("MERIDIAN_TEST_BROKER_URL").await;
+    let mut heard_as = listening.subscribe(format!("{row}.>")).await.unwrap();
+    listening.flush().await.unwrap();
+    settle().await;
+    let stores = ["bor", "conductor", "lake", "street"];
+    for store in stores {
+        let own = raw(&store_url(store)).await;
+        for sender in stores.into_iter().chain(["runtime", "instrument"]) {
+            let said = format!("{store} as {sender}");
+            own.publish(format!("{row}.{sender}.any"), said.into())
+                .await
+                .unwrap();
+        }
+        own.flush().await.unwrap();
+        assert_eq!(
+            subject_seen(&mut heard_as).await.as_deref(),
+            Some(format!("{row}.{store}.any").as_str()),
+            "{store} sent as another, or not as itself"
+        );
+        assert_eq!(subject_seen(&mut heard_as).await, None, "{store}");
+    }
+}
+
+/// T24 (M5 7.5): a v31 member's request on its bare four-token topic is
+/// refused by the six-token grants and reaches nobody, under a credential
+/// that may send the same row on its six tokens.
+#[tokio::test]
+async fn a_four_token_request_is_delivered_to_nobody() {
+    let row = "platform.config.query.read-plugin-catalogue";
+    let listening = raw("MERIDIAN_TEST_BROKER_URL").await;
+    let mut bare = listening.subscribe(row).await.unwrap();
+    let mut tailed = listening.subscribe(format!("{row}.>")).await.unwrap();
+    listening.flush().await.unwrap();
+    settle().await;
+    for variable in [
+        "MERIDIAN_TEST_BROKER_URL_LAKE",
+        "MERIDIAN_TEST_BROKER_URL_INSTRUMENT",
+    ] {
+        let asking = raw(variable).await;
+        let old = mark("a-four-token-request");
+        asking.publish(row, old.clone().into()).await.unwrap();
+        asking.flush().await.unwrap();
+        assert!(
+            !heard(&mut bare, &old).await,
+            "{variable}'s four-token request was delivered"
+        );
+    }
+    // The same credential's six-token request is: the refusal is the form's.
+    let lake = raw("MERIDIAN_TEST_BROKER_URL_LAKE").await;
+    let new = mark("a-six-token-request");
+    lake.publish(request_on(row, "lake"), new.clone().into())
+        .await
+        .unwrap();
+    lake.flush().await.unwrap();
     assert!(
-        arrived(&mut heard, &mine).await,
-        "the runtime's credential was refused list-replacements"
+        heard(&mut tailed, &new).await,
+        "the six-token request was refused"
+    );
+}
+
+/// M5 4.3: a store's shard raise takes the sender, its writer group
+/// addressed in the owner segment. The lake asks it on its own credential
+/// on six tokens, and its five-token form, the group at the row's own
+/// tail, reaches nobody; a group's member hears its own group's raises.
+#[tokio::test]
+async fn a_shard_raise_is_asked_of_its_group_on_six_tokens_and_never_on_five() {
+    let lake = raw("MERIDIAN_TEST_BROKER_URL_LAKE").await;
+    for (domain, store) in [("lake", "lake"), ("book", "bor")] {
+        let member = raw(&store_url(store)).await;
+        let row = format!("platform.{domain}.internal.raise-shard");
+        let (five, six) = (format!("{row}.1"), format!("{row}.lake.g1"));
+        assert_eq!(
+            carried(&[(&lake, &five), (&lake, &six)]).await,
+            [false, true],
+            "{domain}: the five-token raise carried, or the six-token one refused"
+        );
+        assert!(
+            hears_from(&member, &format!("{row}.*.g1"), &lake, &six).await,
+            "{domain}: group 1's member was refused its own group's raises"
+        );
+    }
+}
+
+/// 4.2, 4.3: a row served to one owner alone is asked of that owner, never
+/// answered by the asker's own handler of another owner, and never served
+/// to `any`.
+#[tokio::test]
+async fn a_group_s_raise_is_answered_by_that_group_alone_never_the_askers_own() {
+    let row = topic("internal.raise-shard");
+    let answer =
+        |by: &'static str| move |_| -> meridian_bus::HandlerReply { Ok((by.to_string(), vec![])) };
+    let one = bus("raising-g1").await;
+    one.serve_for(&row, "g1", answer("g1"));
+    let asking = asker().await;
+    asking.serve_for(&row, "g0", answer("g0"));
+    settle().await;
+
+    let ask =
+        |owner: &'static str| asking.call_owner(&row, owner, "meridian.test.Took", vec![], None);
+    assert_eq!(ask("g1").await.expect("g1 is served").0, "g1");
+    assert_eq!(ask("g0").await.expect("g0 is served here").0, "g0");
+    let unserved = ask("g2").await.expect_err("nobody serves g2");
+    assert!(matches!(unserved, BusError::NoHandler(_)), "{unserved:?}");
+    let any = backend()
+        .await
+        .request_to(&row, "any", request_of(&row, "any"), Duration::from_secs(2))
+        .await
+        .expect_err("a group's raise is served to `any` by nobody");
+    assert!(matches!(any, BusError::NoHandler(_)), "{any:?}");
+}
+
+#[tokio::test]
+async fn the_lake_asks_the_list_of_replacements_on_its_own_credential() {
+    // Contract 32, row 27: the lake joins list-replacements' publishers. A
+    // broker running the generated permissions admits it, on the request's
+    // six tokens under the lake's sender (M5 4.1).
+    let asked = "platform.reference.query.list-replacements";
+    let listening = raw("MERIDIAN_TEST_BROKER_URL").await;
+    let mut heard_as = listening.subscribe(format!("{asked}.>")).await.unwrap();
+    listening.flush().await.unwrap();
+    settle().await;
+
+    let lake = raw("MERIDIAN_TEST_BROKER_URL_LAKE").await;
+    let mine = mark("lake-asks-replacements");
+    lake.publish(request_on(asked, "lake"), mine.clone().into())
+        .await
+        .unwrap();
+    lake.flush().await.unwrap();
+    assert!(
+        heard(&mut heard_as, &mine).await,
+        "the lake's credential was refused list-replacements"
     );
 }
 
@@ -1060,8 +1297,8 @@ async fn a_credential_cannot_publish_into_another_credentials_inbox() {
 
 /// Every credential this file connects as, for the inbox matrices: the
 /// harness's plugins, its component instances, the own-credential
-/// components and the runtime.
-const CREDENTIALS: [(&str, &str); 8] = [
+/// components, the four stores among them.
+const CREDENTIALS: [(&str, &str); 11] = [
     ("custody-test-1", "MERIDIAN_TEST_BROKER_URL_CUSTODY"),
     ("custody-test-2", "MERIDIAN_TEST_BROKER_URL_CUSTODY_TWO"),
     ("reference-1", "MERIDIAN_TEST_BROKER_URL_REFERENCE"),
@@ -1069,7 +1306,10 @@ const CREDENTIALS: [(&str, &str); 8] = [
     ("launcher-1", "MERIDIAN_TEST_BROKER_URL_LAUNCHER"),
     ("instrument", "MERIDIAN_TEST_BROKER_URL_INSTRUMENT"),
     ("analytics", "MERIDIAN_TEST_BROKER_URL_ANALYTICS"),
-    ("runtime", "MERIDIAN_TEST_BROKER_URL_RUNTIME"),
+    ("bor", "MERIDIAN_TEST_BROKER_URL_BOR"),
+    ("conductor", "MERIDIAN_TEST_BROKER_URL_CONDUCTOR"),
+    ("lake", "MERIDIAN_TEST_BROKER_URL_LAKE"),
+    ("street", "MERIDIAN_TEST_BROKER_URL_STREET"),
 ];
 
 /// Into `owner`'s inbox, a message no request carried from each of
@@ -1108,21 +1348,18 @@ async fn carried_into(
 /// v31a, item 2 as restated 2026-11-20 (the proposal on answers refused
 /// across a broker reload, option A, approved by consensus), as the broker
 /// carries it: into a credential's inbox, a message no request carried is
-/// carried from the runtime's, which answers every credential, and from
-/// each core credential serving a request the owner may send, by the
+/// carried from each core credential serving a request the owner may send, by the
 /// contract's request rows -- and refused from every other. So:
 ///
 /// - custody-test-2's: the dashboard's (every sidecar files a ticket), the
-///   instrument store's (custody computes a date) and the analytics
-///   component's (every sidecar renews its jobs);
-/// - the dashboard's: the instrument store's and the analytics component's,
-///   which it asks;
-/// - the instrument store's: the runtime's alone, as it asks only the
-///   runtime's components;
-/// - the runtime's: the instrument store's, the dashboard's and the
-///   launcher's, which its components ask -- and not the analytics
-///   component's, which holds the lake's change log as the lake does and
-///   answers no request of the runtime's.
+///   instrument store's (custody computes a date), the analytics component's
+///   (every sidecar renews its jobs) and each store's;
+/// - the dashboard's: every component's it asks, each store's among them;
+/// - the instrument store's: the conductor's and the lake's alone;
+/// - each store's own: those of the components it asks -- the lake's shard
+///   raise at the book among them, no public row -- and no other store's; and
+///   not the analytics component's, which holds the lake's change log as the
+///   lake does and answers no request of a store's.
 #[tokio::test]
 async fn a_core_credential_publishes_into_another_inbox_only_where_that_one_may_ask_it() {
     let listening = raw("MERIDIAN_TEST_BROKER_URL").await;
@@ -1130,26 +1367,32 @@ async fn a_core_credential_publishes_into_another_inbox_only_where_that_one_may_
     for (name, variable) in CREDENTIALS {
         clients.push((name, raw(variable).await));
     }
-    let answering: [(&str, &[&str]); 4] = [
+    let stores = ["bor", "conductor", "lake", "street"];
+    let answers_both = [&["dashboard-1", "instrument", "analytics"], &stores[..]].concat();
+    let answering = [
         (
             "custody-test-2",
-            &[
-                "custody-test-2",
-                "dashboard-1",
+            [&["custody-test-2"], &answers_both[..]].concat(),
+        ),
+        ("dashboard-1", answers_both),
+        ("instrument", vec!["instrument", "conductor", "lake"]),
+        ("bor", vec!["bor", "conductor", "instrument", "lake"]),
+        (
+            "conductor",
+            vec![
+                "bor",
+                "conductor",
                 "instrument",
-                "analytics",
-                "runtime",
+                "lake",
+                "launcher-1",
+                "street",
             ],
         ),
         (
-            "dashboard-1",
-            &["dashboard-1", "instrument", "analytics", "runtime"],
+            "lake",
+            vec!["bor", "conductor", "dashboard-1", "instrument", "lake"],
         ),
-        ("instrument", &["instrument", "runtime"]),
-        (
-            "runtime",
-            &["dashboard-1", "launcher-1", "instrument", "runtime"],
-        ),
+        ("street", vec!["instrument", "street"]),
     ];
     for (owner, expected) in answering {
         let carried = carried_into(&listening, owner, &clients).await;
@@ -1161,7 +1404,7 @@ async fn a_core_credential_publishes_into_another_inbox_only_where_that_one_may_
 }
 
 /// v31a, item 2: no plugin credential publishes into any other's inboxes,
-/// the runtime's and the components' among them: each is carried into its
+/// the stores' and the other components' among them: each is carried into its
 /// own alone.
 #[tokio::test]
 async fn no_plugin_credential_publishes_into_another_credentials_inbox() {
@@ -1195,12 +1438,20 @@ struct InFlight {
 
 async fn in_flight(
     asking: &async_nats::Client,
-    asker: &str,
+    (asker, sender): (&str, &str),
     answering: async_nats::Client,
     topic: &str,
 ) -> InFlight {
     use futures_util::StreamExt;
-    let mut asked = answering.subscribe(topic.to_string()).await.unwrap();
+    // A request row goes on its six tokens, under the sender its grant
+    // names (M5 4.1); an event on its topic.
+    let request = meridian_bus::routing::takes_tail(topic);
+    let (sent_on, heard_on) = if request {
+        (request_on(topic, sender), format!("{topic}.*.any"))
+    } else {
+        (topic.to_string(), topic.to_string())
+    };
+    let mut asked = answering.subscribe(heard_on).await.unwrap();
     answering.flush().await.unwrap();
     let reply = format!("_INBOX.{asker}.{}", mark("across-a-reload"));
     let answers = asking.subscribe(reply.clone()).await.unwrap();
@@ -1208,7 +1459,7 @@ async fn in_flight(
     settle().await;
     let question = mark("asked-before-the-reload");
     asking
-        .publish_with_reply(topic.to_string(), reply, question.clone().into())
+        .publish_with_reply(sent_on, reply, question.clone().into())
         .await
         .unwrap();
     asking.flush().await.unwrap();
@@ -1255,44 +1506,67 @@ impl InFlight {
 ///   (every sidecar files one), answers it after;
 /// - the launcher, delivered the conductor's create-plugin before the
 ///   reload -- the reload that launch itself makes, which the answer races
-///   -- answers it after, on the runtime's inbox;
+///   -- answers it after, on the conductor's inbox;
+/// - each store delivered another component's request on an internal row
+///   answers it after: the book the lake and analytics, the lake and the
+///   street the conductor;
 /// - and a plugin's answer is still refused, as documented and expected: no
 ///   plugin publishes into another's inboxes, so custody-test-1, delivered
-///   a request of the runtime's on a subject it hears, has no right to
+///   a request of the conductor's on a subject it hears, has no right to
 ///   answer it once the reload has emptied its reply entries. No plugin
 ///   serves a request in the contract today.
 ///
 /// Run by `make test-broker`, alone, with the reload made from outside while
-/// it waits: once the three requests are delivered it says `RELOAD-NOW` and
+/// it waits: once the requests are delivered it says `RELOAD-NOW` and
 /// waits for the broker's `config_load_time` to change, then answers. The
 /// configuration it reloads must change the users (a launch adds one); a
 /// reload of the same file registers nobody again.
 #[tokio::test]
 #[ignore = "run by make test-broker's reload step, which reloads the broker while it waits"]
 async fn answers_in_flight_across_a_configuration_reload() {
-    let runtime = raw("MERIDIAN_TEST_BROKER_URL_RUNTIME").await;
+    let conductor = raw(&store_url("conductor")).await;
     let custody = raw("MERIDIAN_TEST_BROKER_URL_CUSTODY").await;
     let ticket = in_flight(
         &custody,
-        "custody-test-1",
+        ("custody-test-1", "custody-test-1"),
         raw("MERIDIAN_TEST_BROKER_URL_DASHBOARD").await,
         "platform.config.command.file-ticket",
     )
     .await;
     let launch = in_flight(
-        &runtime,
-        "runtime",
+        &conductor,
+        ("conductor", "conductor"),
         raw("MERIDIAN_TEST_BROKER_URL_LAUNCHER").await,
         "platform.deployment.command.create-plugin",
     )
     .await;
     let plugins = in_flight(
-        &runtime,
-        "runtime",
+        &conductor,
+        ("conductor", "conductor"),
         custody.clone(),
         "platform.config.event.plugin-configuration-changed",
     )
     .await;
+    // The four a store is asked on an internal row: the lake's shard raise
+    // and analytics' read at the book, the conductor's reads at the lake and
+    // the street. No public row names any pair of them but analytics and the
+    // book.
+    let mut stores = Vec::new();
+    for (asker, answerer, row) in [
+        ("lake", "bor", "platform.book.internal.raise-shard"),
+        ("analytics", "bor", "platform.book.internal.read-changes"),
+        ("conductor", "lake", "platform.lake.internal.read-changes"),
+        (
+            "conductor",
+            "street",
+            "platform.street.internal.read-changes",
+        ),
+    ] {
+        let asking = raw(&store_url(asker)).await;
+        let answering = raw(&store_url(answerer)).await;
+        let flying = in_flight(&asking, (asker, asker), answering, row).await;
+        stores.push((format!("{answerer} to {asker}"), flying));
+    }
     let loaded = |varz: &str| said_text(varz, "config_load_time");
     let before = loaded(&monitored("/varz").await).expect("config_load_time");
     println!("RELOAD-NOW");
@@ -1317,31 +1591,32 @@ async fn answers_in_flight_across_a_configuration_reload() {
         answered,
         [true, true, false],
         "after a configuration reload: the dashboard's answer to custody-test-1, the \
-         launcher's create-plugin answer to the runtime, a plugin's answer to the runtime"
+         launcher's create-plugin answer to the conductor, a plugin's answer to the conductor"
     );
+    let mut refused = Vec::new();
+    for (pair, flying) in stores {
+        if !flying.answered().await {
+            refused.push(pair);
+        }
+    }
+    assert_eq!(refused, Vec::<String>::new(), "refused after the reload");
 }
 
 #[tokio::test]
 async fn an_answer_reaches_its_caller_on_the_callers_own_inbox() {
     // Asked as custody-test-1 on what every sidecar asks, answered by the
-    // runtime's credential: the caller's client makes its inbox under its
-    // own prefix, `_INBOX.custody-test-1`, and the runtime answers on it by
-    // name, its grant publishing into every credential's inboxes, not
-    // through the broker's allow_responses.
+    // conductor's credential: the caller's client makes its inbox under its
+    // own prefix, `_INBOX.custody-test-1`, and the conductor answers on it by
+    // name, its grant publishing into the inboxes of those who may ask it,
+    // not through the broker's allow_responses.
     let asking = Bus::single(
         "custody-test-1",
         Arc::new(as_custody().await),
         Arc::new(meridian_clock::SystemClock),
     );
-    let runtime = NatsBackend::connect(
-        &std::env::var("MERIDIAN_TEST_BROKER_URL_RUNTIME")
-            .expect("MERIDIAN_TEST_BROKER_URL_RUNTIME is not set; run `make test-broker`."),
-    )
-    .await
-    .expect("could not reach the test broker as the runtime");
     let answering = Bus::single(
         "conductor",
-        Arc::new(runtime),
+        Arc::new(as_a_store("conductor").await),
         Arc::new(meridian_clock::SystemClock),
     );
     let topic = "platform.config.query.read-plugin-configuration";
@@ -1368,25 +1643,25 @@ async fn an_answer_reaches_its_caller_on_the_callers_own_inbox() {
     assert_eq!(payload, format!("{tag}:mine").into_bytes());
 }
 
-/// v31a, item 3 (INTERIM(v32)): a handler knows which credential asked, as
-/// the owner of the inbox its answer goes to -- whatever sender the request
-/// names, which its sidecar sets.
+/// M5 3.4 (steps 1 and 7): a handler knows which credential asked, by the
+/// sender segment of the subject it was delivered on, which the broker
+/// binds -- whatever sender the bus or the request names.
 #[tokio::test]
-async fn a_handler_knows_the_credential_that_asked_by_its_inbox() {
-    let asking = Bus::single(
-        "custody-test-2",
-        Arc::new(as_custody().await),
-        Arc::new(meridian_clock::SystemClock),
+async fn a_handler_knows_the_credential_that_asked_and_hears_no_other_name() {
+    let as_named = |name: &'static str| async move {
+        Bus::single(
+            name,
+            Arc::new(as_custody().await),
+            Arc::new(meridian_clock::SystemClock),
+        )
+    };
+    let (asking, forging) = (
+        as_named("custody-test-1").await,
+        as_named("custody-test-2").await,
     );
-    let runtime = NatsBackend::connect(
-        &std::env::var("MERIDIAN_TEST_BROKER_URL_RUNTIME")
-            .expect("MERIDIAN_TEST_BROKER_URL_RUNTIME is not set; run `make test-broker`."),
-    )
-    .await
-    .expect("could not reach the test broker as the runtime");
     let answering = Bus::single(
         "conductor",
-        Arc::new(runtime),
+        Arc::new(as_a_store("conductor").await),
         Arc::new(meridian_clock::SystemClock),
     );
     // Every sidecar asks it, and the conductor answers it; no other test
@@ -1395,42 +1670,56 @@ async fn a_handler_knows_the_credential_that_asked_by_its_inbox() {
     answering.serve(topic, |_| {
         Ok((
             "meridian.test.Asker".to_string(),
-            meridian_bus::inbox::asked_by()
-                .unwrap_or_else(|| "nobody".into())
-                .into_bytes(),
+            match meridian_bus::sender::verified() {
+                meridian_bus::sender::Verified::Sender(sender) => sender.name,
+                other => format!("{other:?}"),
+            }
+            .into_bytes(),
         ))
     });
     settle().await;
 
-    // The bus names itself custody-test-2; its credential is custody-test-1's.
     let (_, payload) = asking
         .call(topic, "meridian.test.Question", Vec::new(), None, None)
         .await
         .expect("answered");
     assert_eq!(String::from_utf8_lossy(&payload), "custody-test-1");
+
+    // T1 at a real broker: a bus that names itself custody-test-2 on
+    // custody-test-1's credential is refused before the handler, and told
+    // which field.
+    let refused = forging
+        .call(topic, "meridian.test.Question", Vec::new(), None, None)
+        .await;
+    let Err(BusError::HandlerFailed { detail, .. }) = refused else {
+        panic!("another instance's name was answered: {refused:?}");
+    };
+    assert_eq!(
+        meridian_bus::read_refusal(&detail).map(|(reason, _)| reason),
+        Some(meridian_pb::v1::RefusalReason::SenderMismatch as i32)
+    );
+    assert_eq!(
+        meridian_bus::refusal_fields(&detail),
+        ["publisher_instance_id"]
+    );
 }
 
-/// The review of v31a-core-2, F1(c), a known gap (INTERIM(v32)): the broker
-/// checks no publisher's right on a reply subject, so a credential that names
-/// another's inbox as its reply-to is read as that other. custody-test-1
-/// sends a take-shard naming custody-test-2, answered on custody-test-2's
-/// inbox, and is asked as custody-test-2: the lake would number a new epoch
-/// and fence custody-test-2's live holder, as often as it is sent. Ignored
-/// until v32 binds the sender at the broker (S2) and its ownership record
-/// replaces this take (v32.8); it then passes, and the ignore is removed.
+/// The review of v31a-core-2, F1(c); M5 T14 and T17: the broker checks no
+/// publisher's right on a reply subject, so a credential could name
+/// another's inbox as its reply-to. custody-test-1 sends a take-shard naming
+/// custody-test-2, to be answered on custody-test-2's inbox. Its sender is
+/// read from its subject, never its inbox, and a reply subject outside the
+/// sender's own prefix is dropped before any handler runs (M5 3.4, step 3):
+/// it is never asked as custody-test-2, and the lake numbers nothing. The
+/// same take on custody-test-1's own inbox reaches the handler, as
+/// custody-test-1's, so the drop is the check's and not a take never heard.
 #[tokio::test]
-#[ignore = "INTERIM(v32): a known gap, the asker read from the reply inbox; v32.8 turns it green"]
 async fn a_take_shard_sent_on_another_credentials_inbox_is_not_asked_as_it() {
+    use meridian_bus::sender::{self, Dropped, Verified};
     let forging = raw("MERIDIAN_TEST_BROKER_URL_CUSTODY").await;
-    let runtime = NatsBackend::connect(
-        &std::env::var("MERIDIAN_TEST_BROKER_URL_RUNTIME")
-            .expect("MERIDIAN_TEST_BROKER_URL_RUNTIME is not set; run `make test-broker`."),
-    )
-    .await
-    .expect("could not reach the test broker as the runtime");
     let answering = Bus::single(
         "lake",
-        Arc::new(runtime),
+        Arc::new(as_a_store("lake").await),
         Arc::new(meridian_clock::SystemClock),
     );
     // Every sidecar may send it, and the lake answers it; no other test here
@@ -1438,7 +1727,7 @@ async fn a_take_shard_sent_on_another_credentials_inbox_is_not_asked_as_it() {
     let topic = "platform.lake.command.take-shard";
     let (told, mut asked) = tokio::sync::mpsc::unbounded_channel();
     answering.serve(topic, move |_| {
-        let _ = told.send(meridian_bus::inbox::asked_by());
+        let _ = told.send(sender::verified());
         Ok(("meridian.test.Taken".to_string(), Vec::new()))
     });
     settle().await;
@@ -1446,30 +1735,53 @@ async fn a_take_shard_sent_on_another_credentials_inbox_is_not_asked_as_it() {
     let take = Envelope {
         meta: Some(MessageMeta {
             message_id: mark("forged-take"),
-            publisher_instance_id: "custody-test-2".into(),
+            publisher_instance_id: "custody-test-1".into(),
+            topic: topic.into(),
             ..Default::default()
         }),
         payload_type: "meridian.v1.TakeShardRequest".into(),
         payload: b"instance: custody-test-2".to_vec(),
     };
+    let take = prost::Message::encode_to_vec(&take);
+
+    // The control: on its own inbox, custody-test-1's take is heard, and
+    // asked as custody-test-1.
     forging
         .publish_with_reply(
-            topic,
-            "_INBOX.custody-test-2.x",
-            prost::Message::encode_to_vec(&take).into(),
+            request_on(topic, "custody-test-1"),
+            format!("_INBOX.custody-test-1.{}", mark("own")),
+            take.clone().into(),
         )
         .await
         .unwrap();
     forging.flush().await.unwrap();
+    match tokio::time::timeout(Duration::from_secs(10), asked.recv()).await {
+        Ok(Some(Verified::Sender(asker))) => assert_eq!(asker.name, "custody-test-1"),
+        other => panic!("custody-test-1's take on its own inbox was not asked as it: {other:?}"),
+    }
 
-    let asker = tokio::time::timeout(Duration::from_secs(5), asked.recv())
+    let dropped = sender::dropped(Dropped::Reply);
+    let dropped_from = sender::dropped_from("custody-test-1", Dropped::Reply);
+    forging
+        .publish_with_reply(
+            request_on(topic, "custody-test-1"),
+            "_INBOX.custody-test-2.y",
+            take.into(),
+        )
         .await
-        .expect("the take reached the lake")
-        .expect("its handler said who asked");
-    assert_ne!(
-        asker.as_deref(),
-        Some("custody-test-2"),
-        "custody-test-1's take was asked as custody-test-2"
+        .unwrap();
+    forging.flush().await.unwrap();
+    if let Ok(Some(asker)) = tokio::time::timeout(Duration::from_secs(3), asked.recv()).await {
+        panic!("custody-test-1's take on custody-test-2's inbox reached the lake's handler, asked as {asker:?}");
+    }
+    assert_eq!(
+        sender::dropped_from("custody-test-1", Dropped::Reply),
+        dropped_from + 1,
+        "the forged reply subject was not counted as custody-test-1's drop"
+    );
+    assert!(
+        sender::dropped(Dropped::Reply) > dropped,
+        "the forged reply subject was not counted as dropped"
     );
 }
 
@@ -1480,28 +1792,39 @@ async fn a_take_shard_sent_on_another_credentials_inbox_is_not_asked_as_it() {
 async fn only_the_dashboard_may_publish_an_access_change() {
     let listening = raw("MERIDIAN_TEST_BROKER_URL").await;
     let topic = "platform.config.command.define-user-group";
-    let mut heard_on = listening.subscribe(topic).await.unwrap();
+    let mut heard_on = listening.subscribe(format!("{topic}.>")).await.unwrap();
     listening.flush().await.unwrap();
     settle().await;
 
+    let dashboards = user_of("MERIDIAN_TEST_BROKER_URL_DASHBOARD");
     let mut withheld = Vec::new();
     for credential in [
         "MERIDIAN_TEST_BROKER_URL_CUSTODY",
         "MERIDIAN_TEST_BROKER_URL_REFERENCE",
+        "MERIDIAN_TEST_BROKER_URL_BOR",
+        "MERIDIAN_TEST_BROKER_URL_CONDUCTOR",
+        "MERIDIAN_TEST_BROKER_URL_LAKE",
+        "MERIDIAN_TEST_BROKER_URL_STREET",
         "MERIDIAN_TEST_BROKER_URL_RUNTIME",
         "MERIDIAN_TEST_BROKER_URL_INSTRUMENT",
         "MERIDIAN_TEST_BROKER_URL_ANALYTICS",
     ] {
         let client = raw(credential).await;
-        let sent = mark(&format!("access-change-by-{credential}"));
-        client.publish(topic, sent.clone().into()).await.unwrap();
+        // Under its own sender, and under the dashboard's.
+        for sender in [user_of(credential), dashboards.clone()] {
+            let sent = mark(&format!("access-change-by-{credential}-as-{sender}"));
+            client
+                .publish(request_on(topic, &sender), sent.clone().into())
+                .await
+                .unwrap();
+            withheld.push((credential, sent));
+        }
         client.flush().await.unwrap();
-        withheld.push((credential, sent));
     }
     let dashboard = raw("MERIDIAN_TEST_BROKER_URL_DASHBOARD").await;
     let carried = mark("access-change-by-the-dashboard");
     dashboard
-        .publish(topic, carried.clone().into())
+        .publish(request_on(topic, &dashboards), carried.clone().into())
         .await
         .unwrap();
     dashboard.flush().await.unwrap();
@@ -1538,6 +1861,10 @@ async fn only_the_dashboard_may_subscribe_to_the_access_changed_announcement() {
         "MERIDIAN_TEST_BROKER_URL_CUSTODY",
         "MERIDIAN_TEST_BROKER_URL_CUSTODY_TWO",
         "MERIDIAN_TEST_BROKER_URL_REFERENCE",
+        "MERIDIAN_TEST_BROKER_URL_BOR",
+        "MERIDIAN_TEST_BROKER_URL_CONDUCTOR",
+        "MERIDIAN_TEST_BROKER_URL_LAKE",
+        "MERIDIAN_TEST_BROKER_URL_STREET",
         "MERIDIAN_TEST_BROKER_URL_RUNTIME",
         "MERIDIAN_TEST_BROKER_URL_INSTRUMENT",
         "MERIDIAN_TEST_BROKER_URL_ANALYTICS",
@@ -1555,7 +1882,7 @@ async fn only_the_dashboard_may_subscribe_to_the_access_changed_announcement() {
     dashboard.flush().await.unwrap();
     settle().await;
 
-    let conductor = raw("MERIDIAN_TEST_BROKER_URL_RUNTIME").await;
+    let conductor = raw("MERIDIAN_TEST_BROKER_URL_CONDUCTOR").await;
     let sent = mark("access-changed");
     conductor.publish(topic, sent.clone().into()).await.unwrap();
     conductor.flush().await.unwrap();
@@ -1576,22 +1903,17 @@ async fn only_the_dashboard_may_subscribe_to_the_access_changed_announcement() {
 async fn the_instrument_store_asks_for_the_plugin_catalogue_with_its_own_credential() {
     // Contract v20 (the product owner, 2026-10-11): the instrument store reads
     // the launch records by its own column in the contract, with a credential
-    // of its own; the runtime's shared one no longer carries its topics.
+    // of its own; no other store's carries its topics.
     let url = std::env::var("MERIDIAN_TEST_BROKER_URL_INSTRUMENT")
         .expect("MERIDIAN_TEST_BROKER_URL_INSTRUMENT is not set; run `make test-broker`.");
     let instrument = NatsBackend::connect(&url)
         .await
         .expect("could not reach the test broker as the instrument store");
-    let runtime = NatsBackend::connect(
-        &std::env::var("MERIDIAN_TEST_BROKER_URL_RUNTIME")
-            .expect("MERIDIAN_TEST_BROKER_URL_RUNTIME is not set; run `make test-broker`."),
-    )
-    .await
-    .expect("could not reach the test broker as the runtime");
+    let street_store = as_a_store("street").await;
     let listening = backend().await;
 
     let catalogue = "platform.config.query.read-plugin-catalogue";
-    let mut asked = listening.subscribe(catalogue);
+    let mut asked = listening.subscribe(&format!("{catalogue}.>"));
     let applied = "platform.reference.event.instrument-applied";
     let mut heard = listening.subscribe(applied);
     // A street topic, which is not the instrument store's.
@@ -1600,16 +1922,20 @@ async fn the_instrument_store_asks_for_the_plugin_catalogue_with_its_own_credent
     settle().await;
 
     let ask = mark("instrument-asks-the-catalogue");
-    instrument.publish(catalogue, envelope(&ask)).unwrap();
+    instrument
+        .publish(&request_on(catalogue, "instrument"), envelope(&ask))
+        .unwrap();
     assert!(
         arrived(&mut asked, &ask).await,
         "the instrument store was refused the plugin catalogue with its own credential"
     );
-    let not_runtime = mark("runtime-as-instrument");
-    runtime.publish(applied, envelope(&not_runtime)).unwrap();
+    let not_instrument = mark("street-as-instrument");
+    street_store
+        .publish(applied, envelope(&not_instrument))
+        .unwrap();
     assert!(
-        !arrived(&mut heard, &not_runtime).await,
-        "the runtime's shared credential published the instrument store's topic"
+        !arrived(&mut heard, &not_instrument).await,
+        "the street's credential published the instrument store's topic"
     );
     let not_street = mark("instrument-as-street");
     instrument.publish(street, envelope(&not_street)).unwrap();
@@ -1653,7 +1979,11 @@ async fn an_answer_is_announced_only_once_it_has_reached_the_broker() {
     );
 
     let answer = asking
-        .request(&subject, envelope("ask"), Duration::from_secs(5))
+        .request(
+            &subject,
+            request_of(&subject, "ask"),
+            Duration::from_secs(5),
+        )
         .await
         .expect("the handler answered");
     assert_eq!(answer.payload, b"answered");
@@ -1821,7 +2151,7 @@ async fn two_copies_of_a_component_share_its_work_and_others_still_hear_each() {
 async fn a_request_is_answered_once_by_one_copy_of_the_component() {
     // Every copy serving a topic is one group: the request is handled once,
     // not once per copy with the extra answers thrown away.
-    let asking = bus("asking").await;
+    let asking = asker().await;
     let first = bus("conductor").await;
     let second = bus("conductor").await;
     let topic = topic("query.once");
@@ -1892,7 +2222,7 @@ async fn an_answer_past_the_brokers_limit_is_refused_naming_its_topic_and_size()
     // seconds for an answer that was never sent. Now the caller is told at
     // once, and why.
     use prost::Message as _;
-    let asking = bus("asking-for-too-much").await;
+    let asking = asker().await;
     let answering = bus("answering-too-much").await;
     let topic = topic("query.read-plugin-catalogue");
     let catalogue = a_catalogue_past_a_mebibyte().encode_to_vec();
@@ -1956,7 +2286,7 @@ async fn an_answer_past_the_brokers_limit_is_refused_naming_its_topic_and_size()
 
 #[tokio::test]
 async fn a_question_past_the_brokers_limit_is_refused_before_it_is_sent() {
-    let asking = bus("asking-too-much").await;
+    let asking = asker().await;
     let topic = topic("query.too-large-to-ask");
     let refused = asking
         .call(
@@ -2916,12 +3246,11 @@ mod heartbeat {
 async fn a_write_another_group_owns_is_passed_to_it_and_answered_by_it() {
     let instance = format!("store-{}", mark("pass"));
     let write = topic("command.record");
-    let internal = topic("internal.command");
     let ran = std::sync::Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
     let mut members = Vec::new();
     for group in 0..2u32 {
         let member = bus(&instance).await;
-        member.hand_writes_on(&internal, group, {
+        member.hand_writes_on(group, {
             let write = write.clone();
             move |topic| topic == write
         });
@@ -2938,7 +3267,7 @@ async fn a_write_another_group_owns_is_passed_to_it_and_answered_by_it() {
         members.push(member);
     }
     settle().await;
-    let asking = bus("asking").await;
+    let asking = asker().await;
     let (before, _, _) = meridian_bus::owners::handed_on();
     for n in 0..20u32 {
         let (_, payload) = asking
@@ -2972,14 +3301,13 @@ async fn a_write_another_group_owns_is_passed_to_it_and_answered_by_it() {
 async fn a_passed_write_keeps_its_callers_identity_and_wait() {
     let instance = format!("store-{}", mark("keep"));
     let write = topic("command.record");
-    let internal = topic("internal.command");
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let passed = std::sync::Arc::new(AtomicU64::new(0));
     let slow = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut members = Vec::new();
     for group in 0..2u32 {
         let member = bus(&instance).await;
-        member.hand_writes_on(&internal, group, {
+        member.hand_writes_on(group, {
             let write = write.clone();
             move |topic| topic == write
         });
@@ -3007,7 +3335,8 @@ async fn a_passed_write_keeps_its_callers_identity_and_wait() {
         members.push(member);
     }
     settle().await;
-    let asking = bus("asking-plugin-1").await;
+    let caller = user_of("MERIDIAN_TEST_BROKER_URL");
+    let asking = asker().await;
     for n in 0..20u32 {
         asking
             .call_for(
@@ -3027,7 +3356,7 @@ async fn a_passed_write_keeps_its_callers_identity_and_wait() {
     );
     for (group, publisher, person) in seen.lock().unwrap().drain(..) {
         assert_eq!(group, 1);
-        assert_eq!(publisher, "asking-plugin-1", "the caller's own publisher");
+        assert_eq!(publisher, caller, "the caller's own publisher");
         assert_eq!(person, "https://directory.example.org|8812", "and person");
     }
 
@@ -3072,7 +3401,7 @@ async fn a_passed_write_keeps_its_callers_identity_and_wait() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_call_made_once_subscribed_returns_is_never_told_nothing_serves() {
     for round in 0..25 {
-        let asking = bus("asking-at-once").await;
+        let asking = asker().await;
         let answering = bus("answering-at-once").await;
         let topics: Vec<String> = (0..40).map(|_| topic("query.at-once")).collect();
         for topic in &topics {
@@ -3135,6 +3464,15 @@ fn cluster_as(user: &str) -> String {
     let (a, _) = cluster();
     a.replacen("://", &format!("://{user}:{user}-dev-only@"), 1)
 }
+
+#[path = "nats/answered.rs"]
+mod answered;
+#[path = "nats/login_refused.rs"]
+mod login_refused;
+#[path = "nats/named_owner.rs"]
+mod named_owner;
+#[path = "nats/refused_publish.rs"]
+mod refused_publish;
 
 /// The server of the test cluster whose grants are behind the others'.
 const REFUSES: &str = "core-test-nats-a";
@@ -3215,7 +3553,11 @@ async fn a_member_one_server_refused_is_subscribed_once_at_a_server_that_grants(
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    let caller = bus_at("asking-moved", &b).await;
+    // The member's connection names a credential, so it answers a request
+    // only on its asker's own inbox, naming that credential (M5 3.4, steps 2
+    // and 3): its caller asks under one too, the cluster's `anyone`.
+    let anyone = b.replacen("://", "://anyone:anyone-dev-only@", 1);
+    let caller = bus_at("anyone", &anyone).await;
     for topic in &topics {
         let answered = caller
             .call(topic, "meridian.test.Question", vec![], None, None)
@@ -3406,14 +3748,13 @@ async fn a_writer_told_to_stop_hands_every_write_on_and_its_handler_never_runs()
     let instance = format!("store-{}", mark("stop"));
     let write = topic("command.record");
     let read = topic("query.read");
-    let internal = topic("internal.command");
     // The first group's member, the second's old writer, and its replacement.
     let ran = Arc::new([AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)]);
     let read_by = Arc::new([AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)]);
     let mut members = Vec::new();
     for (member, group) in [(0usize, 0u32), (1, 1), (2, 1)] {
         let bus = bus(&instance).await;
-        bus.hand_writes_on(&internal, group, {
+        bus.hand_writes_on(group, {
             let write = write.clone();
             move |topic| topic == write
         });
@@ -3435,7 +3776,7 @@ async fn a_writer_told_to_stop_hands_every_write_on_and_its_handler_never_runs()
         bus.subscribed().await.expect("subscribed");
         members.push(bus);
     }
-    let asking = bus("asking").await;
+    let asking = asker().await;
     let ask = |topic: String, n: u32| {
         let asking = &asking;
         async move {
@@ -3490,7 +3831,7 @@ async fn a_writer_told_to_stop_hands_every_write_on_and_its_handler_never_runs()
     );
     assert!(left - reads_before <= 1, "at most what had already arrived");
     assert!(members[1].writes_nothing_here());
-    // A member with no hand-off configured has nothing to stop.
+    // A member with no hand-off configured hands nothing on.
     assert!(!asking.stop_writing_here(|_| true));
 }
 
@@ -3507,12 +3848,11 @@ async fn a_writer_fenced_while_it_serves_on_refuses_every_request_to_be_asked_ag
     let instance = format!("store-{}", mark("fenced"));
     let write = topic("command.record");
     let read = topic("query.read");
-    let internal = topic("internal.command");
     // The second group's old writer: every write is the first group's, by
     // the owners it last read.
     let ran = Arc::new(AtomicU64::new(0));
     let old = bus(&instance).await;
-    old.hand_writes_on(&internal, 1, {
+    old.hand_writes_on(1, {
         let write = write.clone();
         move |topic| topic == write
     });
@@ -3525,7 +3865,7 @@ async fn a_writer_fenced_while_it_serves_on_refuses_every_request_to_be_asked_ag
         });
     }
     old.subscribed().await.expect("subscribed");
-    let asking = bus("asking").await;
+    let asking = asker().await;
     let ask = |topic: String| {
         let asking = &asking;
         async move {
@@ -3597,11 +3937,10 @@ async fn a_writer_fenced_while_it_serves_on_refuses_every_request_to_be_asked_ag
 async fn a_writer_handing_every_write_on_fenced_while_it_serves_on_refuses_at_once() {
     let instance = format!("store-{}", mark("handing-fenced"));
     let write = topic("command.record");
-    let internal = topic("internal.command");
     // The second group's old writer: the write is the second group's, by
     // the owners it last read (stale once the count is lowered).
     let old = bus(&instance).await;
-    old.hand_writes_on(&internal, 1, {
+    old.hand_writes_on(1, {
         let write = write.clone();
         move |topic| topic == write
     });
@@ -3612,7 +3951,7 @@ async fn a_writer_handing_every_write_on_fenced_while_it_serves_on_refuses_at_on
     // The one group's writer: offers the internal topic to group 0, and does
     // not serve the public topic yet.
     let new = bus(&instance).await;
-    new.hand_writes_on(&internal, 0, {
+    new.hand_writes_on(0, {
         let write = write.clone();
         move |topic| topic == write
     });
@@ -3622,7 +3961,7 @@ async fn a_writer_handing_every_write_on_fenced_while_it_serves_on_refuses_at_on
     assert!(old.stop_writing_here(|_| false));
     old.refuse_from_here();
     settle().await;
-    let asking = bus("asking").await;
+    let asking = asker().await;
     for _ in 0..5 {
         let began = std::time::Instant::now();
         let answered = asking
@@ -3666,14 +4005,13 @@ async fn a_writer_handing_every_write_on_fenced_while_it_serves_on_refuses_at_on
 async fn a_write_whose_owner_was_being_decided_at_the_fence_is_refused_not_passed_on() {
     let instance = format!("store-{}", mark("deciding-fenced"));
     let write = topic("command.record");
-    let internal = topic("internal.command");
     // The second group's old writer, whose owners say the write is the
     // first group's: its decision held until the test lets it go.
     let (entered, mut deciding) = tokio::sync::mpsc::unbounded_channel::<()>();
     let (release, released) = std::sync::mpsc::channel::<()>();
     let released = std::sync::Mutex::new(released);
     let old = bus(&instance).await;
-    old.hand_writes_on(&internal, 1, {
+    old.hand_writes_on(1, {
         let write = write.clone();
         move |topic| topic == write
     });
@@ -3690,14 +4028,14 @@ async fn a_write_whose_owner_was_being_decided_at_the_fence_is_refused_not_passe
     });
     // The first group's writer: offers the internal topic to group 0.
     let new = bus(&instance).await;
-    new.hand_writes_on(&internal, 0, {
+    new.hand_writes_on(0, {
         let write = write.clone();
         move |topic| topic == write
     });
     old.subscribed().await.expect("subscribed");
     new.subscribed().await.expect("subscribed");
     settle().await;
-    let asking = bus("asking").await;
+    let asking = asker().await;
     let asked = {
         let write = write.clone();
         tokio::spawn(async move {

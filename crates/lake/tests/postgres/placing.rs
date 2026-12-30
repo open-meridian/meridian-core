@@ -105,15 +105,17 @@ fn seat_of(writer_group: u32) -> Seat {
     }
 }
 
+/// Sessions on `record`, by its text: a store held past its test never
+/// holds the Scratch.
 fn opener(record: &Scratch) -> Arc<OpenRecord> {
-    let record = record.clone();
+    let record = record.to_string();
     Arc::new(move || {
         postgres::Client::connect(&record, postgres::NoTls).map_err(|failed| failed.to_string())
     })
 }
 
 /// A new dataset whose rendezvous owner over two groups is `group`.
-fn owned_by(group: u32, tag: &str) -> String {
+pub(super) fn owned_by(group: u32, tag: &str) -> String {
     (0..)
         .map(|n| unique(&format!("coinbase-1:{tag}{n}")))
         .find(|dataset| meridian_changes::groups::owner(dataset, 2) == group)
@@ -304,7 +306,7 @@ fn a_first_row_not_known_to_have_landed_is_read_by_the_write_asked_again() {
         });
     let (one, _) = writer_opening(1, &lake.url, &lake.record, open);
     match write(&one, &dataset, "n0") {
-        Err(StoreError::Unavailable(words)) => {
+        Err(StoreError::RecordUnread(words)) => {
             assert!(words.contains("not known whether it landed"), "{words}");
         }
         other => panic!("not asked again: {other:?}"),
@@ -425,7 +427,7 @@ fn a_silent_control_database_refuses_a_new_dataset_naming_it() {
     );
     let dataset = owned_by(1, "silent");
     match write(&silent, &dataset, "s0") {
-        Err(StoreError::Unavailable(words)) => assert!(
+        Err(StoreError::RecordUnread(words)) => assert!(
             words.contains(&format!("dataset {dataset} cannot be begun"))
                 && words.contains(CONTROL_SILENT),
             "{words}"
@@ -452,7 +454,7 @@ fn a_one_group_lake_begins_a_new_dataset_with_no_record_wired_and_none_where_it_
     );
     let new = unique("coinbase-1:two");
     match write(&store, &new, "n0") {
-        Err(StoreError::Unavailable(words)) => assert!(
+        Err(StoreError::RecordUnread(words)) => assert!(
             words.contains(&format!("dataset {new} cannot be begun"))
                 && words.contains(CONTROL_SILENT),
             "{words}"
@@ -531,7 +533,7 @@ fn a_one_group_lake_raises_a_dataset_the_record_holds_no_row_of_once_it_answers(
     );
     let was = head_row(&url, &dataset);
     let refused = |key: &str| match write(&store, &dataset, key) {
-        Err(StoreError::Unavailable(words)) => words,
+        Err(StoreError::Unavailable(words) | StoreError::RecordUnread(words)) => words,
         other => panic!("refused, to be asked again: {other:?}"),
     };
 
@@ -1006,11 +1008,7 @@ fn a_write_whose_second_dataset_is_refused_is_never_answered_by_the_first_ones_g
         let groups = store.groups();
         let (bus, served) = ha_lake_on(broker.clone(), store, groups, "coinbase-1", &first);
         served.configured(&kept(&[&first, &second]));
-        bus.hand_writes_on(
-            service::INTERNAL_RECORD,
-            groups.mine(),
-            service::is_record_write,
-        );
+        bus.hand_writes_on(groups.mine(), service::is_record_write);
         (bus, served)
     });
     // The second's row restates its key at another valid time (rule 5).
@@ -1068,7 +1066,7 @@ fn a_first_row_on_a_frozen_record_is_not_known_in_time() {
     let (store, of) = (Arc::clone(&one), dataset.clone());
     std::thread::spawn(move || say.send(write(&store, &of, "n0")));
     match said.recv_timeout(std::time::Duration::from_secs(8)) {
-        Ok(Err(StoreError::Unavailable(words))) => {
+        Ok(Err(StoreError::RecordUnread(words))) => {
             assert!(words.contains("not known whether it landed"), "{words}");
         }
         other => panic!("held, or not asked again: {other:?}"),

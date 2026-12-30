@@ -63,7 +63,7 @@ impl PostgresStore {
             None => placing.asked(move |client| reach.out(|| Ok(client), databases)),
         }
         .map_err(|failed| {
-            StoreError::Unavailable(format!(
+            StoreError::RecordUnread(format!(
                 "where the book's partitions are could not be read: {}: ask again",
                 named_silent(failed)
             ))
@@ -155,7 +155,7 @@ impl PostgresStore {
         let placed = placing
             .asked(move |mut client| meridian_changes::account::among(&mut client, &asked))
             .map_err(|failed| {
-                StoreError::Unavailable(format!(
+                StoreError::RecordUnread(format!(
                     "where the book's accounts are could not be read: {}: ask again",
                     named_silent(failed)
                 ))

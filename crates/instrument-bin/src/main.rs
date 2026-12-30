@@ -194,20 +194,21 @@ fn run() -> Result<(), String> {
         postgres.clone(),
         bound,
     ));
+    // M2 section 5 rule 5's bound (P-7 (b)): a writer's held records answer
+    // from memory only while its database confirmed its token within one
+    // lease duration; a reader's never are held to it.
+    if !member.is_reader() {
+        let (held, head) = (postgres.clone(), postgres.clone());
+        hot.held_to(meridian_changes::held::Bound::new(
+            clock(),
+            meridian_member::member::seen_every_and_within().1,
+            move || held.token(),
+            move |held| head.head_shows(held).map_err(|failed| failed.to_string()),
+        ));
+    }
     let store: Arc<dyn meridian_instrument::Store> = hot.clone();
 
     let instance_id = var("MERIDIAN_INSTANCE_ID").unwrap_or_else(|| "instrument-1".into());
-    // The analytics component, whose resolves are read-only (contract v28's
-    // fourth amendment, W3.1).
-    if let Some(analytics) = var("MERIDIAN_ANALYTICS_INSTANCE_ID") {
-        meridian_instrument::service::reads_for_analytics(&analytics);
-    }
-    // The dashboard, whose resolve for a person is the instrument picker's
-    // (contract v28's amendment, W3.1; ruling 781).
-    if let Some(dashboard) = var("MERIDIAN_DASHBOARD_INSTANCE_ID") {
-        meridian_instrument::service::picks_for_dashboard(&dashboard);
-    }
-
     // The store is borrowed, never moved in, so it outlives the runtime
     // (meridian_member::on_runtime).
     meridian_member::serve_metrics();
@@ -215,6 +216,11 @@ fn run() -> Result<(), String> {
         // Its working budget (stage M), less the hot layer's bound.
         meridian_member::install_budget("instrument", bound as u64)?;
         let bus = bus_from_env(&instance_id).await?;
+        // What it asks a store for goes to its owner, by the owners read in
+        // the control database by its own login (M5 5.1), a reader member's
+        // too; to `any` where it has no control database.
+        let owners = meridian_member::owner_map::follow_on_the_record("instrument")?;
+        meridian_member::owner_map::route(&bus, owners)?;
         // A reader member (contract v30, stage B): records by ID, what each
         // became and their history, never writing or asking the platform.
         if member.is_reader() {
@@ -287,11 +293,14 @@ fn run() -> Result<(), String> {
                         .map(|_| ())
                         .map_err(|failed| format!("the instrument store's database: {failed}"))
                 },
-                |by| {
-                    postgres.take_over(by).map_err(|failed| {
-                        format!("the instrument store could not take over: {failed}")
-                    })
-                },
+                (
+                    |by| {
+                        postgres.take_over(by).map_err(|failed| {
+                            format!("the instrument store could not take over: {failed}")
+                        })
+                    },
+                    || postgres.forget_taken(),
+                ),
             )
         })?;
         let Some(epoch) = adopted else {
@@ -301,6 +310,9 @@ fn run() -> Result<(), String> {
         tracing::info!(epoch, "the instrument store writes under its epoch");
         let watched = postgres.clone();
         let writing = postgres.clone();
+        // Before its lease is let go, however it stops (M5 5.5).
+        let stopping = postgres.clone();
+        holding.stops_by(true, move || stopping.stop_committing());
         holding.keep(
             move || writing.epoch(),
             move || watched.head_epoch().map_err(|failed| failed.to_string()),

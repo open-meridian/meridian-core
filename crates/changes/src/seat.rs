@@ -24,7 +24,7 @@
 use crate::scratch::read_only;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::generation::{end, said, session, Session};
+use crate::generation::{end, said, session, Session, Unread};
 use crate::token::Token;
 
 /// Every refusal of a take begins with this.
@@ -79,6 +79,11 @@ pub enum Take {
     /// Not made: the login lacks a right the call needs. Nothing written,
     /// and nothing the record said of the seat.
     NoRight(String),
+    /// Not sent: its transaction could not begin. Nothing written, and
+    /// nothing the record said of the seat; a session lost, never a right
+    /// lacked ([`Self::NoRight`]), from which a member tells it by this
+    /// type and not by its words.
+    NotBegun(String),
     /// Not known whether it landed: read back before anything else.
     NotKnown(String),
 }
@@ -107,8 +112,8 @@ impl From<Token> for Taken {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NotTaken {
     /// The record answered, and the seat is not this member's to take
-    /// ([`REFUSED`] before its words): its count is not the record's, or
-    /// the take's answer was lost and the seat read back is unchanged.
+    /// ([`REFUSED`] before its words): its count is not the record's, or a
+    /// re-take finds nobody holding it at an epoch not this member's.
     Refused(String),
     /// The record answered, and the seat is taken by nobody until time
     /// settles what it waits on ([`REFUSED`] before its words, SQLSTATE
@@ -123,6 +128,13 @@ pub enum NotTaken {
     /// with no lease that meets it does not take that seat again in the
     /// same process (M2 I5, as ruled 2026-12-20).
     AnotherTook(String),
+    /// The take was not made: the login lacks a right its call needs
+    /// (SQLSTATE 42501). Nothing the record said of the seat, and nothing
+    /// another try settles: every member of the store has that login. A
+    /// leased member ends for it, keeping its lease; every other failure
+    /// it tries again (M2 4.1.1; DL 2026-12-24, "PR 254, a take-over while
+    /// the database changes its primary").
+    NoRight(String),
     /// The record answered a take again: nobody holds the seat, a raise of
     /// the generation having cleared it, and it was last taken at an epoch
     /// this member did not take it at ([`REFUSED`] before its words).
@@ -131,8 +143,10 @@ pub enum NotTaken {
     /// steps down, and a start takes the seat from no holder (M2 4.6).
     LastTakenSince(String),
     /// Nothing the record said of the seat: the record not reached, a
-    /// session not to be used, a read that failed, a right the login
-    /// lacks, a read-back that failed.
+    /// session not to be used, a read that failed, a transaction not
+    /// begun, a read-back that failed, or a take whose answer was lost
+    /// and which the read-back shows did not land, no other member
+    /// holding the seat.
     Failed(String),
 }
 
@@ -148,6 +162,12 @@ impl NotTaken {
     /// Whether the refusal is one time settles ([`Self::NotYet`]).
     pub fn not_yet(&self) -> bool {
         matches!(self, Self::NotYet(_))
+    }
+
+    /// Whether the take was never made for a right its login lacks
+    /// ([`Self::NoRight`]).
+    pub fn no_right(&self) -> bool {
+        matches!(self, Self::NoRight(_))
     }
 
     /// Whether another member took the seat since this take read it.
@@ -169,39 +189,53 @@ impl std::fmt::Display for NotTaken {
             Self::Refused(words)
             | Self::NotYet(words)
             | Self::AnotherTook(words)
+            | Self::NoRight(words)
             | Self::LastTakenSince(words)
             | Self::Failed(words) => f.write_str(words),
         }
     }
 }
 
+const READ: &str = "the read of the seat (SELECT ownership_seat_now)";
+
 /// The seat now, read through its function: what a taker reads first.
 pub fn now(client: &mut postgres::Client, seat: &Seat) -> Result<Now, String> {
-    const READ: &str = "the read of the seat (SELECT ownership_seat_now)";
+    read_now(client, seat).map_err(|failed| format!("{READ}: {}", said(&failed)))
+}
+
+/// [`now`] as a take first reads it: a login that may not call the read
+/// (SQLSTATE 42501) is told by its type, as one that may not call the take
+/// is ([`Take::NoRight`]) -- no other try settles it, and its member ends
+/// naming the login not made, where a read that failed is tried again.
+fn first_read(client: &mut postgres::Client, seat: &Seat) -> Result<Now, NotTaken> {
+    read_now(client, seat).map_err(|failed| {
+        match Unread::of(&failed, format!("{READ}: {}", said(&failed))) {
+            Unread::NoRight(words) => NotTaken::NoRight(words),
+            Unread::Failed(words) => NotTaken::Failed(words),
+        }
+    })
+}
+
+fn read_now(client: &mut postgres::Client, seat: &Seat) -> Result<Now, postgres::Error> {
     let group = i32::try_from(seat.writer_group).unwrap_or(i32::MAX);
     #[cfg(feature = "scratch")]
     read_only::left_out(client, read_only::LeftOut::SeatNow);
-    let row = client
-        .query_one(
-            "SELECT holder, epoch, generation, writer_groups FROM ownership_seat_now($1, $2)",
-            &[&seat.store, &group],
-        )
-        .map_err(|failed| format!("{READ}: {}", said(&failed)))?;
+    let row = client.query_one(
+        "SELECT holder, epoch, generation, writer_groups FROM ownership_seat_now($1, $2)",
+        &[&seat.store, &group],
+    )?;
     #[cfg(feature = "scratch")]
     read_only::opened(client);
-    let read = || -> Result<Now, postgres::Error> {
-        let epoch: i64 = row.try_get(1)?;
-        let generation: i32 = row.try_get(2)?;
-        let writer_groups: Option<i32> = row.try_get(3)?;
-        Ok(Now {
-            holder: row.try_get(0)?,
-            // The columns' CHECKs hold them at 0 or more.
-            epoch: u64::try_from(epoch).unwrap_or_default(),
-            generation: u32::try_from(generation).unwrap_or_default(),
-            writer_groups: writer_groups.and_then(|count| u32::try_from(count).ok()),
-        })
-    };
-    read().map_err(|failed| format!("{READ}: {}", said(&failed)))
+    let epoch: i64 = row.try_get(1)?;
+    let generation: i32 = row.try_get(2)?;
+    let writer_groups: Option<i32> = row.try_get(3)?;
+    Ok(Now {
+        holder: row.try_get(0)?,
+        // The columns' CHECKs hold them at 0 or more.
+        epoch: u64::try_from(epoch).unwrap_or_default(),
+        generation: u32::try_from(generation).unwrap_or_default(),
+        writer_groups: writer_groups.and_then(|count| u32::try_from(count).ok()),
+    })
 }
 
 /// Call the take for `holder`, from the seat as it was `read`, saying `why`.
@@ -336,7 +370,15 @@ pub fn take_items(
     holder: &str,
     why: &str,
 ) -> Result<Taken, NotTaken> {
-    taking(open, seat, holder, why, None, &mut None)
+    taking(&plainly(open), seat, holder, why, None, &mut None)
+}
+
+/// `open`, an opener that types nothing: every session it does not open
+/// is one not reached ([`Unread::Failed`]).
+fn plainly(
+    open: &dyn Fn() -> Result<postgres::Client, String>,
+) -> impl Fn() -> Result<postgres::Client, Unread> + '_ {
+    move || open().map_err(Unread::Failed)
 }
 
 /// [`take_items`], for a member whose earlier take through `first` was
@@ -345,13 +387,29 @@ pub fn take_items(
 /// taken from nobody another took it to since -- [`NotTaken::AnotherTook`]
 /// instead, final for the member's process (M2 I5 as ruled 2026-12-20).
 /// A take refused or lost whose read after failed sets `first` where it
-/// is not set, and so does one refused for what time settles
-/// ([`NotTaken::NotYet`]): the member asks again then, and what it waited
-/// on settles for a newer start of the seat's writer too, which it must not
-/// depose (review rows PR 1, R5 F6). A take won clears it. The member keeps
-/// it until its next start, or its next grant of the seat's lease.
+/// is not set, and so do a lost take the read-back shows did not land, and
+/// one refused for what time settles ([`NotTaken::NotYet`]): the member asks
+/// again then, and what it waited on settles for a newer start of the seat's
+/// writer too, which it must not depose (review rows PR 1, R5 F6). A take
+/// won clears it. The member keeps it until its next start, or its next
+/// grant of the seat's lease.
 pub fn take_items_since(
     open: &dyn Fn() -> Result<postgres::Client, String>,
+    seat: &Seat,
+    holder: &str,
+    why: &str,
+    first: &mut Option<Now>,
+) -> Result<Taken, NotTaken> {
+    take_items_since_on(&plainly(open), seat, holder, why, first)
+}
+
+/// [`take_items_since`], on sessions whose opener tells a right its login
+/// lacks by type ([`Unread::NoRight`]: not opened, or not passed by its
+/// look, for SQLSTATE 42501): answered [`NotTaken::NoRight`], as a seat's
+/// read or a take refused so is, never read out of the words. What a
+/// member takes its seat through.
+pub fn take_items_since_on(
+    open: &dyn Fn() -> Result<postgres::Client, Unread>,
     seat: &Seat,
     holder: &str,
     why: &str,
@@ -383,11 +441,23 @@ pub fn take_again(
     why: &str,
     held: u64,
 ) -> Result<Taken, NotTaken> {
+    take_again_on(&plainly(open), seat, holder, why, held)
+}
+
+/// [`take_again`], on sessions whose opener tells a right its login lacks
+/// by type ([`take_items_since_on`]).
+pub fn take_again_on(
+    open: &dyn Fn() -> Result<postgres::Client, Unread>,
+    seat: &Seat,
+    holder: &str,
+    why: &str,
+    held: u64,
+) -> Result<Taken, NotTaken> {
     taking(open, seat, holder, why, Some(held), &mut None)
 }
 
 fn taking(
-    open: &dyn Fn() -> Result<postgres::Client, String>,
+    open: &dyn Fn() -> Result<postgres::Client, Unread>,
     seat: &Seat,
     holder: &str,
     why: &str,
@@ -410,15 +480,21 @@ fn taking(
 }
 
 fn taking_on(
-    open: &dyn Fn() -> Result<postgres::Client, String>,
+    open: &dyn Fn() -> Result<postgres::Client, Unread>,
     seat: &Seat,
     holder: &str,
     why: &str,
     again: Option<u64>,
     first: &mut Option<Now>,
 ) -> Result<Taken, NotTaken> {
-    let mut client = open().map_err(NotTaken::Failed)?;
-    let read = now(&mut client, seat).map_err(NotTaken::Failed)?;
+    // A session not opened, or not passed by its look, for a right its
+    // login lacks is told by its type here too, as the read's and the
+    // take's are: no other try settles it.
+    let mut client = open().map_err(|failed| match failed {
+        Unread::NoRight(words) => NotTaken::NoRight(words),
+        Unread::Failed(words) => NotTaken::Failed(words),
+    })?;
+    let read = first_read(&mut client, seat)?;
     if let Some(before) = first.as_ref() {
         if moved_to_another(&read, before, holder) {
             return Err(NotTaken::AnotherTook(format!(
@@ -456,7 +532,7 @@ fn taking_on(
     let words = match crate::transaction::write_ending(
         &mut client,
         // Not begun: nothing sent, and nothing the record said of the seat.
-        |failed| Take::NoRight(said(&failed)),
+        |failed| Take::NotBegun(said(&failed)),
         |tx| match call(&mut **tx, seat, &read, holder, why) {
             Take::Won(token) => {
                 crate::assignment::list(&mut **tx, &seat.store, Some(seat.writer_group))
@@ -497,7 +573,8 @@ fn taking_on(
             first.get_or_insert(read);
             return Err(NotTaken::NotYet(words));
         }
-        Err(Take::NoRight(words)) => return Err(NotTaken::Failed(words)),
+        Err(Take::NoRight(words)) => return Err(NotTaken::NoRight(words)),
+        Err(Take::NotBegun(words)) => return Err(NotTaken::Failed(words)),
         Err(Take::NotKnown(words)) => words,
         Err(Take::Won(token)) => {
             return Err(NotTaken::Failed(format!(
@@ -568,10 +645,17 @@ fn taking_on(
             "{REFUSED} not taken: the take's answer was lost ({words}), and the read-back \
              finds the seat another's since: another took it"
         ))),
-        Ok((None, false)) => Err(NotTaken::Refused(format!(
-            "{REFUSED} not taken: the take's answer was lost ({words}), and the read-back \
-             finds the seat not this member's"
-        ))),
+        // Not landed, and no other member holds the seat: the record
+        // refused nothing, and the attempt got nothing through (M2 4.1.1
+        // (e); the CTO, 2026-12-24). The read is kept, as where the
+        // read-back failed: a take by another before the next try is told.
+        Ok((None, false)) => {
+            first.get_or_insert(read);
+            Err(NotTaken::Failed(format!(
+                "not taken: the take's answer was lost ({words}), and the read-back finds the \
+                 seat not taken, by this member or another"
+            )))
+        }
         Err(failed) => {
             first.get_or_insert(read);
             Err(NotTaken::Failed(format!(
@@ -602,10 +686,18 @@ pub const CONTROL_SILENT: &str = "the control database (the ownership record) do
 
 /// `failed`, a session on the record that could not be opened, or a
 /// statement on one that ran past its timeout, named as the control
-/// database's silence (T12).
+/// database's silence (T12); one refused unasked since its caller's time was
+/// spent ([`CALLERS_TIME_SPENT`]) says that alone, and nothing of the database.
 pub fn silent(failed: &str) -> String {
-    format!("{CONTROL_SILENT}: {failed}")
+    match failed.contains(CALLERS_TIME_SPENT) {
+        true => failed.to_string(),
+        false => format!("{CONTROL_SILENT}: {failed}"),
+    }
 }
+
+/// What an ask of a database is refused with, unasked, where nothing is left
+/// of its caller's time ([`crate::answering::until`]).
+pub const CALLERS_TIME_SPENT: &str = "not asked: its caller's time was spent";
 
 /// `failed`, an act's statement on the record, named as the control
 /// database's silence where it ran past its timeout ([`silent`]), and as

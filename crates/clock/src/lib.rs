@@ -16,10 +16,69 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Mutex;
 
+/// Wait `for_` on the runtime's timer: a pause between asks of the same
+/// request (M5 5.4, "no responders" held), never a reading of the time. Here
+/// so the one clock stays the one place a component waits on time.
+pub async fn wait(for_: std::time::Duration) {
+    tokio::time::sleep(for_).await;
+}
+
+/// Wait `for_` on a thread of the caller's own, one no runtime runs tasks
+/// on: the thread is held for all of it. A task takes [`wait`].
+pub fn wait_on_own_thread(for_: std::time::Duration) {
+    std::thread::sleep(for_);
+}
+
+/// Now on the runtime's timer: a moment to measure what passes from, never
+/// a time of day. A test's paused time moves it.
+pub fn moment() -> tokio::time::Instant {
+    tokio::time::Instant::now()
+}
+
+/// Now on the operating system's steady clock, which a lease's holder is
+/// watched on (the member's `Elector`): what [`moment`] reads, but for a
+/// test's paused time, which does not move it.
+pub fn steady_moment() -> std::time::Instant {
+    std::time::Instant::now()
+}
+
+/// `future`, given up once `for_` has passed since this was called.
+pub fn within<F: std::future::Future>(
+    for_: std::time::Duration,
+    future: F,
+) -> tokio::time::Timeout<F> {
+    tokio::time::timeout(for_, future)
+}
+
+/// `future`, given up at `until`, a [`moment`] its caller shares with it.
+pub fn by<F: std::future::Future>(
+    until: tokio::time::Instant,
+    future: F,
+) -> tokio::time::Timeout<F> {
+    tokio::time::timeout_at(until, future)
+}
+
+/// A turn at once and then one each `period`, for a loop that does
+/// something else between them. A turn missed is taken late, and the next
+/// is a whole `period` after it: never every one missed at once.
+pub fn every(period: std::time::Duration) -> tokio::time::Interval {
+    every_from(moment(), period)
+}
+
+/// [`every`], its first turn at `first`.
+pub fn every_from(
+    first: tokio::time::Instant,
+    period: std::time::Duration,
+) -> tokio::time::Interval {
+    let mut turns = tokio::time::interval_at(first, period);
+    turns.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    turns
+}
+
 /// A request's deadline on the runtime's timer (M5 5.4: the whole rule
 /// inside the caller's deadline, the time left travelling with each
 /// attempt): taken once when the request is first asked, and what is left
-/// of it read as it is spent. Never a time of day; here so
+/// of it read as it is spent. Never a time of day; here beside [`wait`] so
 /// the one clock stays the one place a component reads time.
 #[derive(Debug, Clone, Copy)]
 pub struct Deadline(tokio::time::Instant);
@@ -50,6 +109,16 @@ impl Deadline {
 /// Where the time comes from: nanoseconds since the Unix epoch.
 pub trait Clock: Send + Sync {
     fn now_ns(&self) -> i64;
+
+    /// The running reading, nanoseconds from an origin of the clock's own:
+    /// it never steps, and it goes on counting while the process is stopped
+    /// (SIGSTOP, the cgroup freezer, CPU starvation, a node's suspend). What
+    /// M2 section 5 rule 5's bound is counted on, never a time of day; the
+    /// wall reading steps. None where the clock has none, and a bound
+    /// counted on none is never within.
+    fn running_ns(&self) -> Option<i64> {
+        None
+    }
 }
 
 /// The wall clock.
@@ -66,30 +135,89 @@ impl Clock for SystemClock {
             .map(|since| since.as_nanos() as i64)
             .unwrap_or_default()
     }
+
+    /// CLOCK_BOOTTIME on Linux, which counts a suspend; Rust's `Instant` is
+    /// CLOCK_MONOTONIC there and does not. Darwin's CLOCK_MONOTONIC counts
+    /// sleep. None on any other platform, and on a 32-bit one.
+    fn running_ns(&self) -> Option<i64> {
+        running()
+    }
+}
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    target_pointer_width = "64"
+))]
+fn running() -> Option<i64> {
+    #[cfg(target_os = "linux")]
+    const COUNTS_SUSPEND: libc::clockid_t = libc::CLOCK_BOOTTIME;
+    #[cfg(target_os = "macos")]
+    const COUNTS_SUSPEND: libc::clockid_t = libc::CLOCK_MONOTONIC;
+    let mut read = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `read` is a valid timespec for the call to write, and the
+    // clock is one the platform defines.
+    let failed = unsafe { libc::clock_gettime(COUNTS_SUSPEND, &mut read) } != 0;
+    if failed {
+        return None;
+    }
+    read.tv_sec
+        .checked_mul(1_000_000_000)?
+        .checked_add(read.tv_nsec)
+}
+
+#[cfg(not(all(
+    any(target_os = "linux", target_os = "macos"),
+    target_pointer_width = "64"
+)))]
+fn running() -> Option<i64> {
+    None
 }
 
 /// A clock that moves only when told to, so a test of a bound does not wait
 /// for it.
 #[derive(Debug, Default)]
-pub struct ManualClock(AtomicI64);
+pub struct ManualClock {
+    now: AtomicI64,
+    /// Its running reading, from 0: moved by time passing, never by a step.
+    running: AtomicI64,
+}
 
 impl ManualClock {
     pub fn at(now_ns: i64) -> Self {
-        Self(AtomicI64::new(now_ns))
+        Self {
+            now: AtomicI64::new(now_ns),
+            running: AtomicI64::new(0),
+        }
     }
 
+    /// The wall reading stepped to `now_ns`: no time passed.
     pub fn set(&self, now_ns: i64) {
-        self.0.store(now_ns, Ordering::SeqCst);
+        self.now.store(now_ns, Ordering::SeqCst);
     }
 
+    /// `by_ns` passed: both readings move.
     pub fn advance(&self, by_ns: i64) {
-        self.0.fetch_add(by_ns, Ordering::SeqCst);
+        self.now.fetch_add(by_ns, Ordering::SeqCst);
+        self.running.fetch_add(by_ns, Ordering::SeqCst);
+    }
+
+    /// `by_ns` passed while the wall reading stood still: the process
+    /// stopped, its running reading counting on.
+    pub fn run(&self, by_ns: i64) {
+        self.running.fetch_add(by_ns, Ordering::SeqCst);
     }
 }
 
 impl Clock for ManualClock {
     fn now_ns(&self) -> i64 {
-        self.0.load(Ordering::SeqCst)
+        self.now.load(Ordering::SeqCst)
+    }
+
+    fn running_ns(&self) -> Option<i64> {
+        Some(self.running.load(Ordering::SeqCst))
     }
 }
 
@@ -190,6 +318,77 @@ mod tests {
         // 2020-01-01T00:00:00Z: anything earlier is not a reading of today.
         assert!(read > 1_577_836_800_000_000_000, "{read}");
         assert!(SystemClock.now_ns() >= read);
+    }
+
+    /// M2 section 5 rule 5's bound is counted on a reading that never
+    /// steps and goes on counting while the process is stopped: the system
+    /// clock has one where the platform gives it, and it never goes back.
+    #[test]
+    fn the_system_clock_has_a_running_reading_that_never_goes_back() {
+        let first = SystemClock.running_ns();
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
+            let first = first.expect("a running reading on this platform");
+            let second = SystemClock.running_ns().expect("read again");
+            assert!(second >= first, "{first} then {second}");
+        } else {
+            assert_eq!(first, None, "none where the platform gives none");
+        }
+    }
+
+    /// A manual clock's running reading moves with its time, never with a
+    /// step of the wall reading; a replay's is none, so a bound counted on
+    /// it is never within.
+    #[test]
+    fn a_manual_clocks_running_reading_moves_when_time_passes_not_when_the_wall_steps() {
+        let clock = ManualClock::at(1_000);
+        assert_eq!(clock.running_ns(), Some(0));
+        clock.advance(500);
+        assert_eq!(clock.running_ns(), Some(500));
+        clock.set(7);
+        assert_eq!(
+            clock.running_ns(),
+            Some(500),
+            "a step of the wall is not time passing"
+        );
+        clock.run(250);
+        assert_eq!(
+            (clock.now_ns(), clock.running_ns()),
+            (7, Some(750)),
+            "stopped, still counting"
+        );
+        assert_eq!(ReplayClock::new([1]).running_ns(), None);
+    }
+
+    /// The waits and turns are the runtime's timer's, so a test's paused
+    /// time steers them; the steady moment is the operating system's, and
+    /// is not steered.
+    #[tokio::test(start_paused = true)]
+    async fn paused_time_steers_every_wait_and_turn_but_not_the_steady_moment() {
+        use std::time::Duration;
+        const SECOND: Duration = Duration::from_secs(1);
+        let (began, steady) = (moment(), steady_moment());
+        let mut turns = every(SECOND);
+        turns.tick().await;
+        assert_eq!(began.elapsed(), Duration::ZERO, "the first turn at once");
+        // Three turns missed: one late, the next a whole period after it.
+        wait(3 * SECOND + SECOND / 2).await;
+        turns.tick().await;
+        assert_eq!(began.elapsed(), 3 * SECOND + SECOND / 2);
+        turns.tick().await;
+        assert_eq!(began.elapsed(), 4 * SECOND + SECOND / 2);
+        let mut later = every_from(began + 6 * SECOND, SECOND);
+        later.tick().await;
+        assert_eq!(began.elapsed(), 6 * SECOND, "the first turn where asked");
+        assert!(within(SECOND, std::future::pending::<()>()).await.is_err());
+        assert_eq!(began.elapsed(), 7 * SECOND);
+        let until = began + 9 * SECOND;
+        assert!(by(until, std::future::pending::<()>()).await.is_err());
+        assert_eq!(began.elapsed(), 9 * SECOND);
+        assert_eq!(within(SECOND, async { 7 }).await, Ok(7));
+        assert!(
+            steady.elapsed() < 9 * SECOND,
+            "the steady moment is not steered"
+        );
     }
 
     #[test]

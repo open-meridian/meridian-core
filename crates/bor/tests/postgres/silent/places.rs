@@ -144,18 +144,14 @@ async fn an_act_follows_a_partition_moved_between_its_groups_databases_before_th
 }
 
 /// This member's group's account in a partition of its own in database 1,
-/// its home, database 0, silent, and its view still naming the other
-/// group's partition the account left: its act is decided in database 1,
-/// where the record places the account, and nothing waits on the silent
-/// home. Now the act looks for the account's own row at home before the
-/// record is asked again, and is refused for the outage.
-#[test]
-#[ignore = "a known gap until B2 part 4 ends the hand-on: a view naming another group's partition asks this member's home for its own row"]
-fn an_act_on_an_old_view_is_decided_where_the_record_says_with_its_home_silent() {
+/// its home database 0, and its view still naming the other group's
+/// partition the account left, once `spoiled` has had its home: where its
+/// act is decided.
+fn decided_on_an_old_view(tag: &str, spoiled: impl FnOnce(&Silence, &str, &str, &str)) {
+    let (mine, theirs) = (partition_of(0, 0), partition_of(1, 0));
+    let placed = [(mine.clone(), 1)];
+    let silence = Arc::new(Silence::before(&url()));
     run(async {
-        let (mine, theirs) = (partition_of(0, 0), partition_of(1, 0));
-        let placed = [(mine.clone(), 1)];
-        let silence = Arc::new(Silence::before(&url()));
         // Never dropped: its pools would wait for their silent sessions.
         let h = std::mem::ManuallyDrop::new(blocking({
             let silence = Arc::clone(&silence);
@@ -167,14 +163,14 @@ fn an_act_on_an_old_view_is_decided_where_the_record_says_with_its_home_silent()
             }
         }));
         let _swept = Swept::after(&h);
-        let account = accounts_in("ACC-OLD-VIEW", &mine, 1, &h.zero.0, h.zero.1.as_ref())
+        let account = accounts_in(tag, &mine, 1, &h.zero.0, h.zero.1.as_ref())
             .await
             .remove(0);
         for d in 0..2 {
             h.zero.1.database(d).learn_placement(&account, &theirs);
         }
-        silence.falls();
         let decided = blocking(|| {
+            spoiled(&silence, &h.urls[0], &account, &theirs);
             let mut reached = None;
             let acted = h
                 .zero
@@ -187,7 +183,32 @@ fn an_act_on_an_old_view_is_decided_where_the_record_says_with_its_home_silent()
         });
         match decided {
             Ok(there) if there == mine => Ok(()),
-            other => Err(format!("with its home silent: {other:?}, not in {mine}")),
+            other => Err(format!("{other:?}, not in {mine}")),
         }
+    });
+}
+
+/// With its home silent, an act on an old view is decided in database 1,
+/// where the record places the account, and nothing waits on the silent
+/// home. Before, the act looked for the account's own row at home first,
+/// and was refused for the outage.
+#[test]
+fn an_act_on_an_old_view_is_decided_where_the_record_says_with_its_home_silent() {
+    decided_on_an_old_view("ACC-OLD-VIEW", |silence, _, _, _| silence.falls());
+}
+
+/// Its home answering with a row a let-go left behind, naming the other
+/// group's partition: decided all the same. Before, it was held as between
+/// its close and its switch for as long as that row stayed.
+#[test]
+fn an_act_on_an_old_view_is_decided_where_the_record_says_past_a_stale_row_at_home() {
+    decided_on_an_old_view("ACC-OLD-ROW", |_, home, account, theirs| {
+        postgres::Client::connect(home, postgres::NoTls)
+            .unwrap()
+            .execute(
+                "INSERT INTO book_account (account_id, partition) VALUES ($1, $2)",
+                &[&account, &theirs],
+            )
+            .unwrap();
     });
 }

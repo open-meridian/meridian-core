@@ -138,6 +138,27 @@ fn a_new_timeline_re_takes_the_books_seat_before_the_raise() {
     assert_eq!(store.follow_timeline().unwrap(), Timeline::Moved(50));
     assert_eq!(store.epoch(), 50);
     assert_eq!(store.head_epoch().unwrap(), 50);
+    // What M2 section 5 rule 5's bound reads past the bound: the head
+    // compared in its statement, both parts, with the token the writer
+    // holds; a lower token held sees a higher head, a higher one another.
+    use meridian_changes::held::Shown;
+    let held = Token {
+        generation: 1,
+        epoch: 50,
+    };
+    assert_eq!(store.token(), held);
+    let below = Token {
+        generation: 1,
+        epoch: 49,
+    };
+    let above = Token {
+        generation: 2,
+        epoch: 1,
+    };
+    assert_eq!(
+        [held, below, above].map(|token| store.head_shows(token).unwrap()),
+        [Shown::Held, Shown::Higher, Shown::Other]
+    );
 }
 
 /// M2 4.6 (review-b1-pr2 A-F4, B-1): while one connection's look re-takes
@@ -533,14 +554,15 @@ fn two_book_databases(
     count: u32,
     bound: Option<u32>,
 ) -> (Vec<Scratch>, meridian_bor::spread::Spread, Scratch) {
-    two_book_databases_as("bor", count, bound)
+    two_book_databases_as("bor", count, bound.map(|ms| (1, ms)))
 }
 
-/// [`two_book_databases`], its seat re-taken as `component`.
+/// [`two_book_databases`], its seat re-taken as `component`, the bound on
+/// the sessions of the database `bounded` names.
 pub(super) fn two_book_databases_as(
     component: &'static str,
     count: u32,
-    bound: Option<u32>,
+    bounded: Option<(usize, u32)>,
 ) -> (Vec<Scratch>, meridian_bor::spread::Spread, Scratch) {
     let urls: Vec<Scratch> = (0..2)
         .map(|_| {
@@ -553,8 +575,8 @@ pub(super) fn two_book_databases_as(
         .iter()
         .enumerate()
         .map(|(d, url)| {
-            let url = match (d, bound) {
-                (1, Some(ms)) => {
+            let url = match bounded {
+                Some((silent, ms)) if silent == d => {
                     let joined = if url.contains('?') { '&' } else { '?' };
                     format!("{url}{joined}options=-c%20statement_timeout%3D{ms}")
                 }
@@ -642,6 +664,45 @@ fn each_item_is_raised_in_the_database_the_record_names_and_only_there() {
     );
 }
 
+/// M2 section 5 rule 5, "The grain", and 4.6: the bound's head read of
+/// group 0 is of the control row in every database, one the record does not
+/// place the control partition in too. Each take raises it there with its
+/// items, so another's take shows as a higher head in whichever database it
+/// raised. An item's own head above it, a move's raise, takes no seat.
+#[test]
+fn group_0s_head_read_is_of_the_control_row_in_every_database() {
+    use meridian_changes::held::Shown;
+    let (urls, spread, _record) = two_book_databases(2, None);
+    let shows = |d: u32| {
+        let store = spread.database(d);
+        store.head_shows(Store::token(store.as_ref())).unwrap()
+    };
+    let raise = |d: usize, partition: &str, epoch: i64| {
+        postgres::Client::connect(&urls[d], postgres::NoTls)
+            .unwrap()
+            .execute(
+                "UPDATE book_partition_head SET epoch = $2 WHERE partition = $1",
+                &[&partition, &epoch],
+            )
+            .unwrap();
+    };
+    for (seat, item) in [(45, 45), (47, 50)] {
+        let by = with_items_in(seat, &[("control", 0, seat), ("P1", 1, item)]);
+        assert_eq!(Store::take_over(&spread, &by).unwrap(), seat);
+        let control = [0, 1].map(|d| epoch_in(&urls[d], "control"));
+        assert_eq!(control, [seat as i64; 2], "raised in both");
+        assert_eq!([shows(0), shows(1)], [Shown::Held, Shown::Held]);
+    }
+    // A move's raise of the item there: the seat is held still.
+    raise(1, "P1", 60);
+    assert_eq!([shows(0), shows(1)], [Shown::Held, Shown::Held]);
+    // Another take's raise, in the one database and then in the other.
+    raise(1, "control", 60);
+    assert_eq!([shows(0), shows(1)], [Shown::Held, Shown::Higher]);
+    raise(0, "control", 60);
+    assert_eq!([shows(0), shows(1)], [Shown::Higher, Shown::Higher]);
+}
+
 /// T11 and E3 (M2 4.1 step 2, 6.2; DL 2026-12-19, an act needing an item
 /// its member has not served): one of a group's databases silent at the
 /// raise -- its head table locked past its sessions' bound -- leaves the
@@ -721,7 +782,7 @@ fn a_database_silent_at_the_raise_refuses_its_items_by_name_and_the_rest_are_ser
 fn a_database_silent_at_the_raise_is_served_under_the_seat_taken_again_since() {
     use meridian_bor::store::placement_of;
     let component = "bor-seat-test-silent-again";
-    let (urls, spread, _record) = two_book_databases_as(component, 2, Some(1000));
+    let (urls, spread, _record) = two_book_databases_as(component, 2, Some((1, 1000)));
     assert!(Store::adopt(&spread).unwrap() > 0);
     let acted_in_one = || loop {
         let account = unique("ACC-silent");

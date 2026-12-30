@@ -25,7 +25,8 @@ create:
   a shell history or a backup on its way in.
 - **The database is the wizard's.** A fresh install serves a set-up wizard, and
   what you tell it there is written into the cluster by a Job that gives its
-  rights up afterwards. It tests both database roles before it writes anything
+  rights up afterwards; a later rollback, or an upgrade that fails part-way, can
+  leave them bound until the next upgrade or rollback. It tests both database roles before it writes anything
   and names the statement that fixes what it finds.
 
 The wizard asks about the database once, for the whole deployment, and takes
@@ -368,3 +369,9 @@ an account or a person. The last line of its log is the report as JSON; a
 blocked run's Job is kept until the next upgrade, so why it stopped can be
 read: `kubectl logs job/<release>-meridian-runtime-preflight`. Run the same
 checks by hand from the release's image with `meridian-conductor preflight`.
+
+While rolled back across this release, the configuration store's older copy
+restarts naming the schema, its newer copies stay and are not ready, and nobody
+holds its Lease. The dashboard can't be used, though its pod may show as ready
+for a time. This is expected. Apply this release again; it returns in about a
+minute.

@@ -201,6 +201,29 @@ fn a_written_head_outranks_one_no_one_wrote_in_either_databases_order() {
     }
 }
 
+/// The migrate's seed gives the control partition a row, group 0's in
+/// database 0, on a book no one has written: so a command of `~control` on
+/// `any` names its owner by the record's row, not by the rule alone.
+#[test]
+fn the_seed_gives_the_control_partition_a_row_before_anything_is_written() {
+    let record_url = Scratch::ownership_record(
+        &url(),
+        &unique("bor_seed_control").to_lowercase().replace('-', "_"),
+    );
+    let mut record = record_client(&record_url);
+    for database in [1, 0] {
+        let (_url, store) = isolated();
+        store.make_partitions(4).unwrap();
+        seed_database(&mut record, &store, 2, database, 2);
+    }
+    let control = Item {
+        store: "bor".into(),
+        item: "control".into(),
+    };
+    let row = assignment::now(&mut record, &control).unwrap().unwrap();
+    assert_eq!((row.writer_group, row.database), (0, Some(0)), "{row:?}");
+}
+
 /// M2 2.5, review-b1-rows-1-2 F2: what a database holds for the seed is
 /// read as one snapshot of it. A writer that commits between the reads --
 /// here a head raised past every epoch read before it -- is read wholly or

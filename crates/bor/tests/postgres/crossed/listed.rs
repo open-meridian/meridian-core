@@ -33,7 +33,7 @@ fn listed(h: &TwoDatabases) -> Vec<String> {
 /// A book of two databases, an account in each: the first's, the second's
 /// and the second's partition.
 async fn one_in_each() -> (TwoDatabases, String, String, String) {
-    let h = blocking(two_databases_handing_opens);
+    let h = blocking(two_databases);
     let away = partition_of(1, 3);
     let mut accounts = Vec::new();
     for (partition, (bus, spread)) in [(&partition_of(0, 3), &h.zero), (&away, &h.one)] {
@@ -97,7 +97,7 @@ async fn a_later_page_is_refused_by_name_while_the_record_does_not_answer() {
     renamed("changes_after_away", "ownership_changes_after");
     assert_eq!(given, [first]);
     assert!(
-        matches!(&refused, Err(StoreError::Unavailable(why)) if why.contains("control database")),
+        matches!(&refused, Err(StoreError::RecordUnread(why)) if why.contains("control database")),
         "{refused:?}"
     );
     let (bus, spread) = &h.zero;
@@ -125,6 +125,7 @@ async fn control_is_marked_at_the_first_databases_head_alone() {
         generation: 1,
         epoch,
         sequence,
+        ..Head::default()
     };
     let row = "UPDATE book_partition_head SET generation = 1, epoch = $1, sequence = $2 \
                WHERE partition = 'control'";
@@ -212,5 +213,53 @@ async fn every_page_of_the_instructions_says_controls_head() {
     assert!(pages.len() > 1, "{pages:?}");
     let every = (head.sequence, Some((head.epoch, head.sequence)));
     assert!(pages.iter().all(|page| *page == every), "{head}: {pages:?}");
+    blocking(move || drop(h));
+}
+
+/// The second's partition as the first database holds it: let go, past where
+/// its owner stands since a failover lost its tail. No page that stops
+/// before the owner's database marks it there, nor do the heads merged. With
+/// its owner's row let go too, from a move's close to its open, it is still
+/// named: where the record places it, under the token it was closed under.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_partition_is_marked_at_its_owners_head_though_a_let_go_row_is_past_it() {
+    use meridian_bus::read_after::Head;
+    let (h, _, _, away) = one_in_each().await;
+    let its = blocking(|| h.zero.1.database(1).heads()).unwrap()[&away];
+    assert!(its.epoch > 0 && its.sequence > 0, "{its}");
+    let set = |database: usize, set: &str| {
+        blocking(|| {
+            let mut admin = postgres::Client::connect(&h.urls[database], postgres::NoTls).unwrap();
+            let row = format!("UPDATE book_partition_head SET {set} WHERE partition = $1");
+            assert_eq!(admin.execute(&row, &[&away]).unwrap(), 1);
+        })
+    };
+    let past = its.sequence + 5;
+    set(
+        0,
+        &format!("state = 'let-go', epoch = 0, sequence = {past}"),
+    );
+    let read = AttributesRead {
+        scope: Scope::Everything,
+        account_id: String::new(),
+        since: None,
+        limit: 1,
+        cursor: String::new(),
+    };
+    let marked = || {
+        let page = blocking(|| h.zero.1.attributes(&read)).unwrap();
+        assert!(page.next_cursor.starts_with("1@"), "{}", page.next_cursor);
+        page.as_of[&away]
+    };
+    assert_eq!(marked(), its, "a page of the first database alone");
+    assert_eq!(blocking(|| h.zero.1.heads()).unwrap()[&away], its);
+
+    set(1, "state = 'let-go'");
+    let closed = Head {
+        let_go: true,
+        ..its
+    };
+    assert_eq!(marked(), closed, "a page of the first database alone");
+    assert_eq!(blocking(|| h.zero.1.heads()).unwrap()[&away], closed);
     blocking(move || drop(h));
 }

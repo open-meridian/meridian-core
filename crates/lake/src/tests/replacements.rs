@@ -195,6 +195,9 @@ async fn one_refused_in_mid_page_is_gone_on_from_and_none_is_passed_over() {
     assert_eq!(kept(), (1..=7).map(old).collect::<Vec<_>>());
 }
 
+// In the place of a_replacement_heard_in_silence_is_kept_by_the_sweep_once_the_store_answers:
+// what is heard while the store refuses is kept by the sweep once it answers,
+// read from the instrument store's list now, and logged once.
 #[tokio::test(flavor = "multi_thread")]
 async fn one_heard_and_refused_is_kept_by_the_sweep_once_the_store_answers() {
     let store = Arc::new(MemoryStore::new());

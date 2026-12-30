@@ -218,6 +218,8 @@ spec:
               value: {{ join "," . | quote }}
             {{- end }}
             {{- end }}
+            - name: MERIDIAN_RELEASE
+              value: {{ include "meridian-runtime.fullname" $ | quote }}
             - name: MERIDIAN_INSTANCE_ID
               value: {{ include "meridian-runtime.fullname" . }}-conductor
             {{- include "meridian-runtime.memberEnv" (dict "top" $ "component" "conductor" "values" $.Values.conductor) | nindent 12 }}
@@ -242,8 +244,8 @@ spec:
             - name: MERIDIAN_BROKER_URL
               valueFrom:
                 secretKeyRef:
-                  name: {{ include "meridian-runtime.brokerSecret" $ }}
-                  key: {{ include "meridian-runtime.runtimeBrokerKey" (dict "Values" .Values "key" .Values.broker.conductorKey) }}
+                  name: {{ include "meridian-runtime.brokerStoresSecret" $ }}
+                  key: {{ if .Values.broker.existingSecret }}{{ .Values.broker.conductorKey }}{{ else }}conductor{{ end }}
             {{- with include "meridian-runtime.archiveKind" . }}
             # Where edge plugins' older records are archived (contract v16,
             # pluginArchive): what allowing an instance one needs, and what a

@@ -143,7 +143,7 @@ async fn a_move_whose_read_of_the_partitions_is_unanswered_closes_nothing() {
         let refused = asked(&h, &member, &account, &to, "there");
         assert!(began.elapsed() < std::time::Duration::from_secs(10));
         assert!(
-            matches!(&refused, Err(StoreError::Unavailable(why)) if why.contains("ask again")),
+            matches!(&refused, Err(StoreError::RecordUnread(why)) if why.contains("ask again")),
             "{refused:?}"
         );
         assert_eq!(entries(), before, "nothing closed");

@@ -16,6 +16,7 @@ pub mod floor;
 pub mod launched;
 pub mod lease;
 pub mod member;
+pub mod owner_map;
 pub mod probe;
 pub mod provision;
 pub mod reach;
@@ -24,6 +25,7 @@ pub mod resilience;
 pub mod scrub;
 pub mod shards;
 pub mod starting;
+pub mod waited;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -212,6 +214,11 @@ pub const WAIT_AGAIN_AFTER: Duration = Duration::from_secs(2);
 /// enough that somebody reading the log during an upgrade sees it, rarely
 /// enough that a minute's migration is not a page of the same line.
 pub const WAIT_SAY_EVERY: Duration = Duration::from_secs(20);
+
+/// The pause between two tries of a wait in place ([`waited`]).
+pub(crate) async fn again_after() {
+    tokio::time::sleep(WAIT_AGAIN_AFTER).await;
+}
 
 /// Why something a component needs is not there to be used.
 #[derive(Debug)]
@@ -1229,8 +1236,8 @@ impl Drop for Ready {
 }
 
 /// Say whether this member serves, by its readiness file, from anywhere in
-/// the process: a standby is ready while its lag is under its bound, and a
-/// member stepping down is not (step 3b). Nothing where the variable is
+/// the process: a standby is ready while it could take its Lease, a reader
+/// while its lag is under its bound, and a member stepping down is not. Nothing where the variable is
 /// unset. Beside it, `member.json` says the member's mode, lag and
 /// partitions, which `meridian status` reads in the pod (the probe shape).
 pub fn mark_ready(serving: bool) {
@@ -1321,15 +1328,7 @@ pub fn install_budget(component: &str, held: u64) -> Result<(), String> {
 async fn bus_from_env_budgeted(instance_id: &str, write_ahead: bool) -> Result<Arc<Bus>, String> {
     let backend: Arc<dyn Backend> = match var("MERIDIAN_BROKER_URL") {
         Some(url) => {
-            let mut waiting = Waiting::new("the broker");
-            let broker = loop {
-                match NatsBackend::connect(&url).await {
-                    Ok(broker) => break broker,
-                    Err(failed) => waiting.not_yet(&format!("it could not be reached: {failed}")),
-                }
-                tokio::time::sleep(WAIT_AGAIN_AFTER).await;
-            };
-            waiting.over();
+            let broker = waited::reached("the broker", || NatsBackend::connect(&url)).await;
             tracing::info!("connected to the broker");
             Arc::new(broker)
         }
@@ -1349,15 +1348,10 @@ async fn bus_from_env_budgeted(instance_id: &str, write_ahead: bool) -> Result<A
     let Some(url) = var("MERIDIAN_BROKER_URL").filter(|_| write_ahead) else {
         return Ok(Arc::new(bus));
     };
-    let mut waiting = Waiting::new("the lake's write-ahead stream");
-    let stream = loop {
-        match meridian_bus::write_ahead::WriteAhead::connect(&url, Arc::clone(&backend)).await {
-            Ok(stream) => break stream,
-            Err(failed) => waiting.not_yet(&format!("it could not be reached: {failed}")),
-        }
-        tokio::time::sleep(WAIT_AGAIN_AFTER).await;
-    };
-    waiting.over();
+    let stream = waited::reached("the lake's write-ahead stream", || {
+        meridian_bus::write_ahead::WriteAhead::connect(&url, Arc::clone(&backend))
+    })
+    .await;
     tracing::info!("the plugin's lake writes go by the lake's write-ahead stream");
     Ok(Arc::new(
         bus.with_backend(meridian_bus::write_ahead::BACKEND, Arc::new(stream))
@@ -1587,8 +1581,19 @@ pub fn serve_component_health(
 /// process wires up, so everything in it reads one clock. A component never
 /// constructs one: `make check-one-clock` refuses that outside this crate.
 pub fn clock() -> Arc<dyn Clock> {
+    #[cfg(test)]
+    if let Some(stepped) = STEPPED.with(|stepped| stepped.borrow().clone()) {
+        return stepped;
+    }
     static CLOCK: OnceLock<Arc<dyn Clock>> = OnceLock::new();
     Arc::clone(CLOCK.get_or_init(|| Arc::new(SystemClock)))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own deployment clock for its thread, to step it.
+    pub(crate) static STEPPED: std::cell::RefCell<Option<Arc<dyn Clock>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// The time now, by [`clock`].

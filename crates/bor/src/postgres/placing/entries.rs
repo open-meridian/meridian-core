@@ -19,7 +19,7 @@ impl PostgresStore {
         let listed = placing
             .asked(|mut client| assignment::list(&mut client, "bor", None))
             .map_err(|words| {
-                StoreError::Unavailable(format!(
+                StoreError::RecordUnread(format!(
                     "where the book's partitions are cannot be read: {words}: ask again"
                 ))
             })?;

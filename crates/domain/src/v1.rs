@@ -8982,9 +8982,10 @@ pub struct ReportedLot {
 pub struct RecordHoldingReply {
     #[prost(string, tag = "1")]
     pub holding_id: ::prost::alloc::string::String,
-    /// True when the row carried an instrument and updated a position. False for
-    /// an unresolved row, which updates nothing, because there is no position to
-    /// update until the deployment knows what it holds.
+    /// True when the row carried an instrument, also where the position already
+    /// held what the row says and nothing moved. False for an unresolved row,
+    /// which updates nothing, because there is no position to update until the
+    /// deployment knows what it holds.
     #[prost(bool, tag = "2")]
     pub resolved: bool,
 }
@@ -10079,7 +10080,10 @@ pub struct EntryMeta {
     /// ISO 8601: the business date it stands for.
     #[prost(string, tag = "6")]
     pub effective_date: ::prost::alloc::string::String,
-    /// The control partition's sequence in force (decisions/024's note).
+    /// The control partition's sequence in force: for an act an instruction can
+    /// refuse, the one its gate read; for any other, the latest the member had
+    /// read, lower than the one in force only while the control partition's
+    /// database did not answer.
     #[prost(uint64, tag = "7")]
     pub control_sequence: u64,
     /// Each instrument it names, with the reference record's version in force
@@ -16511,6 +16515,14 @@ pub enum AlertKind {
     BookingHeld = 2,
     /// `compliance`'s own, through RaiseAlert.
     Compliance = 3,
+    /// A later fact or withdrawal the book recorded whole, where what earlier
+    /// acts put on the account's lots could not all be stated again: an
+    /// adjustment no longer on its lot, or on it again, or a withdrawal recorded
+    /// without the acts since applied again. Raised by the book, its reason
+    /// naming what a person has to look at. Acknowledged by `compliance` for a
+    /// person; the book never clears it, so where no compliance plugin runs it
+    /// stays raised. Bundle 32.1.
+    RestatementIncomplete = 4,
 }
 impl AlertKind {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -16523,6 +16535,7 @@ impl AlertKind {
             Self::ErrorAccountBooking => "ALERT_KIND_ERROR_ACCOUNT_BOOKING",
             Self::BookingHeld => "ALERT_KIND_BOOKING_HELD",
             Self::Compliance => "ALERT_KIND_COMPLIANCE",
+            Self::RestatementIncomplete => "ALERT_KIND_RESTATEMENT_INCOMPLETE",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -16532,6 +16545,7 @@ impl AlertKind {
             "ALERT_KIND_ERROR_ACCOUNT_BOOKING" => Some(Self::ErrorAccountBooking),
             "ALERT_KIND_BOOKING_HELD" => Some(Self::BookingHeld),
             "ALERT_KIND_COMPLIANCE" => Some(Self::Compliance),
+            "ALERT_KIND_RESTATEMENT_INCOMPLETE" => Some(Self::RestatementIncomplete),
             _ => None,
         }
     }
@@ -18036,7 +18050,9 @@ pub struct OutcomesRecordedEvent {
 /// side. None set is the default.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SourceChoice {
-    /// The deployment's priority for the data type and kind, with failover.
+    /// The deployment's priority for the data type and kind, with failover. For
+    /// outcomes, an unset choice answers every entitled dataset, never a
+    /// priority with failover.
     #[prost(bool, tag = "1")]
     pub default: bool,
     /// These datasets, in this order: 0 to 16.
@@ -25808,6 +25824,11 @@ pub struct ShardTookOver {
     /// By the lake's clock, at the raise's commit.
     #[prost(int64, tag = "7")]
     pub took_over_at_ns: i64,
+    /// The generation the epoch was raised under: the token is the generation,
+    /// then the epoch, two fields and never packed. 0 where the generation isn't
+    /// said; a reader then keeps to the epoch alone.
+    #[prost(uint32, tag = "8")]
+    pub generation: u32,
 }
 /// A sidecar that took a shard's Lease asks the lake to raise the shard's
 /// epoch before it serves (W8.3; step 3d, checkpoint 5, item 32; the act and
@@ -25849,6 +25870,10 @@ pub struct TakeShardReply {
     /// The shard's new epoch, raised in every writer group. Never zero.
     #[prost(uint64, tag = "1")]
     pub epoch: u64,
+    /// The generation the epoch was raised under. 0 where the generation isn't
+    /// said; a reader then keeps to the epoch alone.
+    #[prost(uint32, tag = "2")]
+    pub generation: u32,
 }
 /// A store's record found changed where it rests (W6.39, plan 5j; the record
 /// approved by 1057): its own record in the store's control partition, a
@@ -26026,7 +26051,8 @@ pub struct OwnerMapEntry {
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ReadOwnerMapRequest {
     /// The map position the asker holds; the reply holds each entry changed
-    /// after it. 0 asks from the first.
+    /// after it. 0 asks from the first. Compared with the record's only under an
+    /// equal generation.
     #[prost(uint64, tag = "1")]
     pub after_map_position: u64,
     /// One item looked up alone: its store and item. Empty reads the entries
@@ -26039,6 +26065,20 @@ pub struct ReadOwnerMapRequest {
     /// the partition that holds it.
     #[prost(string, tag = "4")]
     pub account_id: ::prost::alloc::string::String,
+    /// The generation `after_map_position` was read under: the reply's
+    /// `generation` that gave it. The position is compared only where this
+    /// equals the record's. 0, or one below the record's, is answered whole,
+    /// from the first entry. One above the record's, beside a position, is
+    /// refused: a generation only rises, so the record read is the one behind.
+    #[prost(uint32, tag = "5")]
+    pub after_generation: u32,
+    /// `next_cursor` of the answer before; empty for none. Opaque: names the
+    /// last entry told of the next position told to this asker, never a count.
+    /// Good only with the position and generation of the answer that gave it:
+    /// under a generation below the record's the read is answered whole; with
+    /// another position it is refused.
+    #[prost(string, tag = "6")]
+    pub cursor: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ReadOwnerMapReply {
@@ -26047,9 +26087,24 @@ pub struct ReadOwnerMapReply {
     /// The ownership record's change sequence the reply was read at.
     #[prost(uint64, tag = "2")]
     pub map_position: u64,
-    /// Each store's shape number the reply was read under.
+    /// Each store's shape number the reply was read under. On an answer to an
+    /// asker already at the record's newest position and generation, `shapes` is
+    /// empty and means unchanged: a shape change moves the position. Every other
+    /// answer carries them, one that stops inside a position included.
     #[prost(message, repeated, tag = "3")]
     pub shapes: ::prost::alloc::vec::Vec<StoreShape>,
+    /// The generation `map_position` was read under, set on every answer, one
+    /// with no entry too. An asker holding another replaces its map with the
+    /// answer, never merges the two. 0 where the generation isn't said.
+    #[prost(uint32, tag = "4")]
+    pub generation: u32,
+    /// On an answer that stops inside a position, `map_position` is the newest
+    /// position told whole, and `next_cursor` names the last entry told of the
+    /// next. Where not even the first position fits, `map_position` is the
+    /// request's own `after_map_position`. An empty `next_cursor` means the
+    /// answer stops at the end of a position.
+    #[prost(string, tag = "5")]
+    pub next_cursor: ::prost::alloc::string::String,
 }
 /// A store and the shape number its owner map was read under.
 #[derive(Clone, PartialEq, ::prost::Message)]

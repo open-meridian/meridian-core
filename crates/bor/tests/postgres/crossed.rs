@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::moves::{mover_over, taken_by};
 use super::*;
-use meridian_bor::partition_moves::{opens_handed_on, Asked, Ended};
+use meridian_bor::partition_moves::{Asked, Ended};
 use meridian_changes::moves::points;
 
 #[path = "crossed/accounts.rs"]
@@ -31,7 +31,7 @@ async fn crossed(
     tag: &str,
     read: impl Fn(&meridian_bor::spread::Spread, &str) -> Result<usize, meridian_bor::store::StoreError>,
 ) {
-    let h = Arc::new(blocking(two_databases_handing_opens));
+    let h = Arc::new(blocking(two_databases));
     let partition = partition_of(0, 3);
     let account = accounts_in(tag, &partition, 1, &h.zero.0, h.zero.1.as_ref())
         .await
@@ -49,9 +49,11 @@ async fn crossed(
                 let stores: Vec<_> = (0..2).map(|d| h.zero.1.database(d).clone()).collect();
                 let groups = stores[0].groups();
                 let seat = taken_by(&h.record, "bor-0-next");
-                let moved = mover_over(stores, groups, &h.record, seat)
-                    .handing_opens(opens_handed_on(h.zero.0.clone()))
-                    .run(&partition, 1, &Asked::default());
+                let moved = mover_over(stores, groups, &h.record, seat).run(
+                    &partition,
+                    1,
+                    &Asked::default(),
+                );
                 assert!(matches!(moved, Ok(Ended::Moved(_))), "{moved:?}");
             }
             Ok(())
@@ -106,7 +108,7 @@ async fn every_accounts_attributes_read_while_a_partition_moves_miss_none() {
 /// again, or refused. Before, it was answered from the first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_read_a_partition_left_and_came_back_within_is_made_again() {
-    let h = Arc::new(blocking(two_databases_handing_opens));
+    let h = Arc::new(blocking(two_databases));
     let partition = partition_of(0, 3);
     let account = accounts_in(
         "ACC-CROSSED-BACK",
@@ -303,7 +305,7 @@ fn every_read() -> Vec<EveryRead> {
 /// primary is asked, never answered without the partition's accounts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn every_read_on_a_replica_behind_a_partitions_move_is_refused() {
-    let h = Arc::new(blocking(two_databases_handing_opens));
+    let h = Arc::new(blocking(two_databases));
     let partition = partition_of(0, 3);
     let account = accounts_in(
         "ACC-CROSSED-BEHIND",
@@ -434,7 +436,7 @@ async fn a_replica_ahead_of_the_map_answers_every_account_and_one_behind_it_refu
 /// A book of two databases, and an account written in a partition of
 /// group 0's.
 async fn with_an_account(tag: &str) -> (Arc<TwoDatabases>, String, String) {
-    let h = Arc::new(blocking(two_databases_handing_opens));
+    let h = Arc::new(blocking(two_databases));
     let partition = partition_of(0, 3);
     let account = accounts_in(tag, &partition, 1, &h.zero.0, h.zero.1.as_ref())
         .await

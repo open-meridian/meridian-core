@@ -5,11 +5,14 @@ use meridian_bus::read_after::{Head, Position};
 
 use super::*;
 
+mod prompted;
+
 fn at(generation: u32, epoch: u64, sequence: u64) -> Head {
     Head {
         generation,
         epoch,
         sequence,
+        ..Head::default()
     }
 }
 
@@ -19,9 +22,10 @@ struct Rows {
     record: Arc<Record>,
     token: Mutex<Option<(u32, u64)>>,
     others: HashMap<String, (u32, u64)>,
-    /// Where another database let P0 go: a head there that says no token, 0
-    /// where there is none.
+    /// Where another database let P0 go, under no token; 0 where none did.
     let_go: AtomicU64,
+    /// Whether its owner's is let go too: from its move's close to its open.
+    closed: AtomicBool,
     asked: AtomicU64,
     refused: AtomicBool,
     /// Done once, as the rows are read and before the reader has them.
@@ -34,7 +38,9 @@ impl Position for Rows {
         Ok(heads.into_iter().map(|(p, at)| (p, at.sequence)).collect())
     }
 
-    fn heads_under_tokens(&self, _: &[String]) -> Result<HashMap<String, Head>, String> {
+    /// Those named, each of the database the record places it in alone, as
+    /// the book reads them; with none named, every one over its databases.
+    fn heads_under_tokens(&self, named: &[String]) -> Result<HashMap<String, Head>, String> {
         if self.refused.load(Ordering::SeqCst) {
             return Err("the database does not answer".into());
         }
@@ -45,14 +51,21 @@ impl Position for Rows {
             let row = at(token.0, token.1, heads[&partition]);
             (partition, row)
         };
-        let let_go = at(0, 0, self.let_go.load(Ordering::SeqCst));
-        let owned = others.chain([("P0".to_string(), first)]).map(row);
-        // One head a partition over its databases, as the book reads them.
-        let merged = owned.map(|(p, head)| match p == "P0" {
-            true => (p, head.later(let_go)),
-            false => (p, head),
-        });
-        Ok(merged.collect())
+        let mut owned: HashMap<_, _> = others.chain([("P0".to_string(), first)]).map(row).collect();
+        if let Some(head) = owned.get_mut("P0") {
+            head.let_go = self.closed.load(Ordering::SeqCst);
+        }
+        if !named.is_empty() {
+            owned.retain(|partition, _| named.contains(partition));
+            return Ok(owned);
+        }
+        let copy = Head {
+            let_go: true,
+            ..self.let_go.load(Ordering::SeqCst).into()
+        };
+        let copies = (copy.sequence > 0).then(|| ("P0".to_string(), copy));
+        let copies = copies.into_iter().collect();
+        Ok(Head::over([(0, owned), (1, copies)], |_| Some(0)))
     }
 
     fn all_heads(&self) -> Option<Result<HashMap<String, u64>, String>> {
@@ -88,7 +101,9 @@ impl Reader {
         Self::beside(record, token, start, &[], then).await
     }
 
-    /// The same, standing in `others` too at their rows' own heads.
+    /// The same, standing in `others` too at their rows' own heads. One that
+    /// starts at a let-go row has that row beside it from then on; its
+    /// owner's is let go too where that row says a token, its move's source.
     async fn beside(
         record: &Arc<Record>,
         token: Option<(u32, u64)>,
@@ -109,7 +124,8 @@ impl Reader {
             others: (others.iter())
                 .map(|(p, at)| (p.to_string(), (at.generation, at.epoch)))
                 .collect(),
-            let_go: AtomicU64::new(0),
+            let_go: AtomicU64::new(start.sequence * u64::from(start.let_go)),
+            closed: AtomicBool::new(start.let_go && start.epoch != 0),
             asked: AtomicU64::new(0),
             refused: AtomicBool::new(false),
             then: Mutex::new(Some(Box::new(move || then(&publishes)))),
@@ -140,7 +156,11 @@ impl Reader {
     }
 
     fn stands_in(&self, partition: &str) -> Head {
-        (self.followed.heads_under_tokens(&[partition.into()])).unwrap()[partition]
+        let at = self.followed.heads_under_tokens(&[partition.into()]);
+        Head {
+            let_go: false,
+            ..at.unwrap()[partition]
+        }
     }
 
     fn resets(&self) -> usize {
@@ -333,9 +353,10 @@ async fn a_row_that_cannot_be_read_leaves_the_old_token_until_it_is() {
 }
 
 /// A record whose owner's failover lost 86 to 90 of P0, then took 86 again
-/// under epoch 7, another database's let-go row of it still at 90; and a
-/// reader that stood at (1,6,90), 90 applied where it `applied` any.
-async fn beside_a_let_go_row(applied: bool) -> (Arc<Record>, Reader) {
+/// under epoch 7, another database's let-go row of it still at 90, its
+/// owner's let go too where its move has `closed` it; and a reader that stood
+/// at (1,6,90), 90 applied where it `applied` any.
+async fn beside_a_let_go_row(applied: bool, closed: bool) -> (Arc<Record>, Reader) {
     let record = Record::of(&[("P0", 90)]);
     record.shape(|shape| (shape.lost_from, shape.epoch) = (86, 6));
     let start = at(1, 6, if applied { 89 } else { 90 });
@@ -348,6 +369,7 @@ async fn beside_a_let_go_row(applied: bool) -> (Arc<Record>, Reader) {
     }
     tokio::time::sleep(Duration::from_millis(500)).await;
     reader.rows.let_go.store(90, Ordering::SeqCst);
+    reader.rows.closed.store(closed, Ordering::SeqCst);
     *reader.rows.token.lock().unwrap() = Some((1, 7));
     record.lose("P0", 86, 7);
     record.head("P0", 86);
@@ -359,7 +381,7 @@ async fn beside_a_let_go_row(applied: bool) -> (Arc<Record>, Reader) {
 /// whose heads say none. The rows are not read again for it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_row_that_says_no_token_leaves_a_lost_tail_to_the_read_back() {
-    let (record, reader) = beside_a_let_go_row(true).await;
+    let (record, reader) = beside_a_let_go_row(true, true).await;
     let stale = Change {
         digest: vec![9; 32],
         ..written(&record, 87, 6)
@@ -381,7 +403,7 @@ async fn a_row_that_says_no_token_leaves_a_lost_tail_to_the_read_back() {
     meridian_changes::publish(&reader.bus, "book", 86, &[stale]);
     tokio::time::sleep(Duration::from_millis(1_500)).await;
     assert_eq!(reader.changes(), [90]);
-    // Every page after is followed; past the let-go row, the owner's token is
+    // Every page after is followed; the row open again, the owner's token is
     // said once a read naming it finds the reader behind.
     for next in 87..=91 {
         record.head("P0", next);
@@ -389,6 +411,7 @@ async fn a_row_that_says_no_token_leaves_a_lost_tail_to_the_read_back() {
         reader.stands_at(at(1, 6, next)).await;
     }
     assert_eq!(reader.changes(), [90, 87, 88, 89, 90, 91]);
+    reader.rows.closed.store(false, Ordering::SeqCst);
     // 92's page is lost; and no commit told on this bus reaches it.
     record.head("P0", 92);
     let naming = meridian_pb::v1::Watermark {
@@ -409,10 +432,132 @@ async fn a_row_that_says_no_token_leaves_a_lost_tail_to_the_read_back() {
     reader.stands_at(at(1, 7, 92)).await;
 }
 
+/// The review of 59dcc6e2, finding 1: the owner's row open, it decides,
+/// though the let-go one is past it. Before, the look took the let-go row and
+/// decided nothing, while the row a page's epoch is held to was the owner's:
+/// 87 was refused at every tick, and the reader never came past 86.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_tail_is_held_from_its_owners_row_beside_a_let_go_one_past_it() {
+    let (record, reader) = beside_a_let_go_row(true, false).await;
+    meridian_changes::publish(&reader.bus, "book", 85, &[written(&record, 86, 7)]);
+    reader.stands_at(at(1, 7, 86)).await;
+    for next in 87..=91 {
+        record.head("P0", next);
+        meridian_changes::publish(&reader.bus, "book", next - 1, &[written(&record, next, 7)]);
+        reader.stands_at(at(1, 7, next)).await;
+    }
+    assert_eq!(reader.changes(), [90, 87, 88, 89, 90, 91]);
+    assert_eq!(reader.resets(), 1, "dropped once, 86 loaded as it is read");
+}
+
+/// The same review, finding 2: a reader that stood at the let-go row, past
+/// its owner's, when it started. It drops what it holds and stands at the
+/// owner's, so no read naming the owner's 86 is answered from a book that
+/// lacks it. Before, 86's page was passed over as one it held.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reader_begun_from_a_let_go_row_is_held_from_its_owners() {
+    let record = Record::of(&[("P0", 85), ("P1", 3)]);
+    record.shape(|shape| shape.epoch = 7);
+    let others = [("P1", at(1, 7, 3))];
+    let start = Head {
+        let_go: true,
+        ..at(1, 0, 90)
+    };
+    let reader = Reader::beside(&record, Some((1, 7)), start, &others, |_| {}).await;
+    record.head("P0", 86);
+    meridian_changes::publish(&reader.bus, "book", 85, &[written(&record, 86, 7)]);
+    reader.stands_at(at(1, 7, 86)).await;
+    assert!(reader.resets() > 0, "what it held of P0 is dropped");
+}
+
+/// A reader begun at (1,6,90), from the row of a move's source between its
+/// close and its open, and the target then `opened` it under (1,5): its
+/// group's epoch there, which nothing holds above the source's.
+async fn begun_in_a_moves_window(record: &Arc<Record>) -> Reader {
+    let start = Head {
+        let_go: true,
+        ..at(1, 6, 90)
+    };
+    let reader = Reader::of(record, Some((1, 6)), start, |_| {}).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!((reader.stands(), reader.resets()), (at(1, 6, 90), 0));
+    *reader.rows.token.lock().unwrap() = Some((1, 5));
+    reader.rows.closed.store(false, Ordering::SeqCst);
+    record.head("P0", 91);
+    reader
+}
+
+/// CTO 1227m, the token: a page of the target's epoch, not above the closing
+/// one, has the rows read, and the reader is held from the owner's. Without,
+/// it applied the new owner's changes while it said the source's token. The
+/// rows are asked no more once an owner's decided.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reader_begun_in_a_moves_window_looks_at_its_next_page_whatever_its_epoch() {
+    let record = Record::of(&[("P0", 90)]);
+    record.shape(|shape| shape.epoch = 5);
+    let reader = begun_in_a_moves_window(&record).await;
+    let asked = reader.asked();
+    meridian_changes::publish(&reader.bus, "book", 90, &[written(&record, 91, 5)]);
+    reader.stands_at(at(1, 5, 91)).await;
+    assert_eq!((reader.asked(), reader.resets()), (asked + 1, 1));
+    for next in 92..=94 {
+        record.head("P0", next);
+        meridian_changes::publish(&reader.bus, "book", next - 1, &[written(&record, next, 5)]);
+        reader.stands_at(at(1, 5, next)).await;
+    }
+    assert_eq!((reader.asked(), reader.resets()), (asked + 1, 1));
+}
+
+/// The readers' review, F4: the target's rows do not answer this reader while
+/// its writer publishes. The first page has them asked, which decides
+/// nothing; the pages after it go to the writer and ask nothing, and a tick
+/// decides once they answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_look_that_did_not_decide_a_let_go_row_leaves_it_to_the_tick() {
+    let record = Record::of(&[("P0", 90)]);
+    record.shape(|shape| shape.epoch = 5);
+    let reader = begun_in_a_moves_window(&record).await;
+    reader.rows.refused.store(true, Ordering::SeqCst);
+    let asked = reader.asked();
+    for next in 91..=95 {
+        record.head("P0", next);
+        meridian_changes::publish(&reader.bus, "book", next - 1, &[written(&record, next, 5)]);
+        until("its page applied", || {
+            reader.changes().last() == Some(&next)
+        })
+        .await;
+    }
+    let looks = reader.asked() - asked;
+    assert!(looks <= 2, "one look and a tick's at most, not {looks}");
+    assert_eq!(reader.stands(), at(1, 6, 95), "nothing decided");
+    reader.rows.refused.store(false, Ordering::SeqCst);
+    reader.stands_at(at(1, 5, 95)).await;
+}
+
+/// So does one whose row was read, let go still, for a late page of the
+/// move's source: the open is found with no page more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_let_go_row_left_to_the_tick_is_decided_with_no_page_more() {
+    let record = Record::of(&[("P0", 90)]);
+    record.shape(|shape| shape.epoch = 6);
+    let start = Head {
+        let_go: true,
+        ..at(1, 6, 90)
+    };
+    let reader = Reader::of(&record, Some((1, 6)), start, |_| {}).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let asked = reader.asked();
+    meridian_changes::publish(&reader.bus, "book", 89, &[written(&record, 90, 6)]);
+    until("the late page's look", || reader.asked() > asked).await;
+    *reader.rows.token.lock().unwrap() = Some((1, 5));
+    reader.rows.closed.store(false, Ordering::SeqCst);
+    reader.stands_at(at(1, 5, 90)).await;
+}
+
 /// The same found by the tick, with no page: the writer's epoch rose.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_epoch_risen_reads_back_a_partition_whose_row_says_no_token() {
-    let (record, reader) = beside_a_let_go_row(true).await;
+    let (record, reader) = beside_a_let_go_row(true, true).await;
     record.shape(|shape| shape.control_epoch = 7);
     reader.stands_at(at(1, 6, 86)).await;
     assert_eq!(reader.resets(), 1);
@@ -426,7 +571,7 @@ async fn an_epoch_risen_reads_back_a_partition_whose_row_says_no_token() {
 /// has it read back.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reader_that_applied_nothing_reads_back_as_the_epoch_rises() {
-    let (record, reader) = beside_a_let_go_row(false).await;
+    let (record, reader) = beside_a_let_go_row(false, true).await;
     meridian_changes::publish(&reader.bus, "book", 85, &[written(&record, 86, 7)]);
     tokio::time::sleep(Duration::from_millis(1_500)).await;
     assert_eq!((reader.stands(), reader.resets()), (at(1, 6, 90), 0));

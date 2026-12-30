@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use meridian_changes::generation::Unread;
 use meridian_changes::seat::{NotTaken, Seat};
 use meridian_changes::token::Token;
 
@@ -22,8 +23,58 @@ pub const URL_VAR: &str = "MERIDIAN_CONTROL_DATABASE_URL";
 /// every seat holder with a lease, whose look raises through it (M2 6.4).
 pub const FLOOR_VAR: &str = "MERIDIAN_GENERATION_FLOOR_CONFIG_MAP";
 
+/// [`FLOOR_VAR`]'s value where a deployment keeps no generation floor: one
+/// with no Kubernetes API to keep it in, as a compose file's. Said, never
+/// left out: a setting left out is a mistake, and refused as one. A pod told
+/// it does not start ([`Floor::told`]).
+pub const NO_FLOOR: &str = "none";
+
+/// What a member is told of the generation floor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Floor {
+    /// Nothing: a store that waits for the conductor's raise.
+    NotTold,
+    /// This deployment keeps none ([`NO_FLOOR`]).
+    NotKept,
+    /// Its ConfigMap, by name.
+    Kept(String),
+}
+
+impl Floor {
+    /// `said`, [`FLOOR_VAR`]'s value. [`NO_FLOOR`] is refused `in_a_pod`:
+    /// there the floor can be kept, and a store's database can hold a
+    /// generation the control database lost (M2 10.3).
+    pub fn told(said: Option<String>, in_a_pod: bool) -> Result<Self, String> {
+        match said {
+            None => Ok(Self::NotTold),
+            Some(name) if name != NO_FLOOR => Ok(Self::Kept(name)),
+            Some(_) if in_a_pod => Err(format!(
+                "{FLOOR_VAR} is {NO_FLOOR:?} in a Kubernetes pod: only a deployment outside \
+                 Kubernetes keeps no generation floor; here it is the ConfigMap the chart makes \
+                 (M2 6.4)"
+            )),
+            Some(_) => Ok(Self::NotKept),
+        }
+    }
+}
+
 /// How a member opens a session on the record.
 pub type Open = dyn Fn() -> Result<postgres::Client, String> + Send + Sync;
+
+/// [`Open`], a session refused for a right its login lacks told by its
+/// type: how a [`Seats`] opens its own, and what the lake's pin reads the
+/// record's rows on ([`Seats::session_by_type`]).
+pub type Opening = dyn Fn() -> Result<postgres::Client, Unread> + Send + Sync;
+
+/// How a process opens its sessions on the record at `url`: by a store's own
+/// database configuration, as its component's login.
+pub(crate) fn opening(url: &str) -> Result<Arc<Opening>, String> {
+    let config = meridian_changes::database_config(url)
+        .map_err(|failed| format!("the record's database URL: {failed}"))?;
+    let tls = meridian_changes::tls::database_tls()
+        .map_err(|failed| format!("the record's database TLS: {failed}"))?;
+    Ok(Arc::new(move || crate::floor::opened(&config, tls.clone())))
+}
 
 /// How a member holding no seat, a reader, reads the record at [`URL_VAR`]:
 /// as its component's own login, which may ([`Seats::from_env`]'s). Each
@@ -35,10 +86,10 @@ pub fn reading_from_env() -> Result<Option<Arc<Open>>, String> {
     let Some(url) = crate::var(URL_VAR) else {
         return Ok(None);
     };
-    let (config, tls) = reached(&url)?;
+    let open = opening(&url)?;
     let look = crate::floor::Look::waiting();
     Ok(Some(Arc::new(move || {
-        let mut client = crate::floor::opened(&config, tls.clone())?;
+        let mut client = open()?;
         look.on(&mut client)?;
         Ok(client)
     })))
@@ -52,16 +103,6 @@ pub async fn waited_for(read: impl Fn() -> Result<(), String>) {
     crate::until_it_succeeds("the ownership record's first read", pause, pause, look).await;
 }
 
-/// The record at `url`, as a store's own database is reached: its connect
-/// timeout, its login and its TLS.
-fn reached(url: &str) -> Result<(postgres::Config, meridian_changes::tls::DatabaseTls), String> {
-    let config = meridian_changes::database_config(url)
-        .map_err(|failed| format!("the record's database URL: {failed}"))?;
-    let tls = meridian_changes::tls::database_tls()
-        .map_err(|failed| format!("the record's database TLS: {failed}"))?;
-    Ok((config, tls))
-}
-
 /// A member's seat, and the record it takes it through. Every session its
 /// take path opens is looked at first ([`crate::floor::Look`], M2 6.4):
 /// no `Seats` is made without the look -- [`Self::from_env`] makes the
@@ -69,16 +110,17 @@ fn reached(url: &str) -> Result<(postgres::Config, meridian_changes::tls::Databa
 #[derive(Clone)]
 pub struct Seats {
     seat: Seat,
-    open: Arc<Open>,
+    open: Arc<Opening>,
     look: Arc<crate::floor::Look>,
     /// The token this member last took the seat at, through this `Seats`
     /// or a clone of it: what a re-take answers for (verify-b1-pr2-r3 N1).
     taken: Arc<std::sync::Mutex<Option<Token>>>,
     /// The seat as a take of this process's read it, where that take was
     /// refused or lost and the seat could not be read after, or refused for
-    /// what time settles: until its next start, or its next grant of the
-    /// lease ([`Self::granted`]), no other holder is taken from (review rows
-    /// PR 1 R4 F6 b, R5 F6; [`meridian_changes::seat::take_items_since`]).
+    /// what time settles: until its next Lease grant ([`Self::granted`]), or
+    /// with no lease its next start, no other holder is taken from (review
+    /// rows PR 1 R4 F6 b, R5 F6;
+    /// [`meridian_changes::seat::take_items_since_on`]).
     first: Arc<std::sync::Mutex<Option<meridian_changes::seat::Now>>>,
 }
 
@@ -102,7 +144,9 @@ impl Seats {
     /// new control timeline; told none, it waits for that raise and holds
     /// no API client ([`crate::floor::Look::waiting`]; DL 2026-12-21,
     /// condition 4). The conductor told the record and not the floor does
-    /// not start ([`raises`]).
+    /// not start ([`raises`]). Told that none is kept ([`NO_FLOOR`]), a
+    /// record holding no seat of this store is refused
+    /// ([`Self::seeded_where_no_floor_is_kept`]).
     pub fn from_env(
         component: &str,
         api_within: std::time::Duration,
@@ -113,30 +157,57 @@ impl Seats {
         if !meridian_changes::serving::SEAT_HOLDERS.contains(&component) {
             return Ok(None);
         }
-        let floor = crate::var(FLOOR_VAR);
-        let look = if raises(component, floor.is_some())? {
-            let floors = crate::floor::KubeFloors {
-                api: Arc::new(crate::lease::KubeLeases::in_cluster(api_within)?),
-                name: floor.unwrap_or_default(),
-                deployment: crate::var("MERIDIAN_DEPLOYMENT_ID").unwrap_or_default(),
-            };
-            crate::floor::Look::at(&url, floors, crate::member::member_name())?
-        } else {
-            crate::floor::Look::waiting()
+        let in_a_pod = crate::var("KUBERNETES_SERVICE_HOST").is_some();
+        let floor = Floor::told(crate::var(FLOOR_VAR), in_a_pod)?;
+        let raises = raises(component, &floor)?;
+        let kept = floor != Floor::NotKept;
+        let look = match floor {
+            Floor::Kept(name) => {
+                let floors = crate::floor::KubeFloors {
+                    api: Arc::new(crate::lease::KubeLeases::in_cluster(api_within)?),
+                    name,
+                    deployment: crate::var("MERIDIAN_DEPLOYMENT_ID").unwrap_or_default(),
+                };
+                crate::floor::Look::at(&url, floors, crate::member::member_name())?
+            }
+            Floor::NotKept if raises => crate::floor::Look::keeping_none(&url)?,
+            Floor::NotKept | Floor::NotTold => crate::floor::Look::waiting(),
         };
         let groups = meridian_changes::groups::Groups::from_env()?;
-        let (config, tls) = reached(&url)?;
-        Ok(Some(Self {
+        let open = opening(&url)?;
+        let seats = Self {
             seat: Seat {
                 store: component.to_string(),
                 writer_group: groups.mine(),
                 writer_groups: groups.count(),
             },
-            open: Arc::new(move || crate::floor::opened(&config, tls.clone())),
+            open,
             look: Arc::new(look),
             taken: Arc::default(),
             first: Arc::default(),
-        }))
+        };
+        if !kept {
+            seats.seeded_where_no_floor_is_kept()?;
+        }
+        Ok(Some(seats))
+    }
+
+    /// Refused where the record holds nothing of this seat's store: a local
+    /// database whose stores were made before the record was kept there.
+    /// Nothing seeds it while its stores run, so a take of the seat would
+    /// wait for ever. A record not read is no such database: the take waits
+    /// for it, as any does.
+    pub fn seeded_where_no_floor_is_kept(&self) -> Result<(), String> {
+        match self.newer() {
+            Ok(crate::member::Count::NoneYet) => Err(format!(
+                "the ownership record holds no seat of {0}: this database was made before the \
+                 record was kept here, or its stores were not migrated after the conductor. \
+                 Discard it with `docker compose down -v` and migrate again, the conductor \
+                 first; or, to keep it, migrate each store again in that order",
+                self.seat.store
+            )),
+            Ok(_) | Err(_) => Ok(()),
+        }
     }
 
     /// Whether this seat's look raises for a new control timeline (a member
@@ -155,7 +226,7 @@ impl Seats {
     {
         Self {
             seat,
-            open: Arc::new(open),
+            open: Arc::new(move || open().map_err(Unread::Failed)),
             look: Arc::new(look),
             taken: Arc::default(),
             first: Arc::default(),
@@ -163,12 +234,17 @@ impl Seats {
     }
 
     /// A session on the record, looked at before anything it answers is
-    /// used (M2 6.4): the take's, and the read-back's.
-    fn looked(&self) -> Result<postgres::Client, String> {
+    /// used (M2 6.4): the take's, and the read-back's. One not opened, or
+    /// not passed by its look, for a right its login lacks says so by its
+    /// type ([`Unread::NoRight`]; SQLSTATE 42501, never the words).
+    fn looked(&self) -> Result<postgres::Client, Unread> {
         // A session not opened is the control database not answering: the
         // take is refused naming it (M2 6.1, T12), and the writer keeps
         // what it holds.
-        let mut client = (self.open)().map_err(|failed| meridian_changes::seat::silent(&failed))?;
+        let mut client = (self.open)().map_err(|failed| match failed {
+            Unread::Failed(words) => Unread::Failed(meridian_changes::seat::silent(&words)),
+            no_right => no_right,
+        })?;
         self.look.on(&mut client)?;
         Ok(client)
     }
@@ -182,6 +258,16 @@ impl Seats {
     /// are: what its store's mover makes each compare-and-set of a move on
     /// (4.2).
     pub fn session(&self) -> Result<postgres::Client, String> {
+        self.looked().map_err(String::from)
+    }
+
+    /// [`Self::session`], one not opened or not passed by its look for a
+    /// right its login lacks told by its type ([`Unread::NoRight`]): what
+    /// the lake's pin and the book's owners' read read the record on, so a
+    /// right not granted yet is never worded as the control database's
+    /// silence (the take-over's rule B as re-ruled, condition 2; CTO
+    /// 2026-12-24).
+    pub fn session_by_type(&self) -> Result<postgres::Client, Unread> {
         self.looked()
     }
 
@@ -197,7 +283,7 @@ impl Seats {
     /// INTERIM(v33): a take has no bound of its own, so a writer whose take gets no answer from a control database that still holds the connection waits for as long as it does, and no standby takes over meanwhile (by reading; no test); ended by the proposal for M2 4.1.1(d), since giving up on a write needs its own read-back
     pub fn take(&self, holder: &str, why: &str) -> Result<meridian_changes::seat::Taken, NotTaken> {
         let mut first = self.first.lock().unwrap_or_else(|held| held.into_inner());
-        meridian_changes::seat::take_items_since(
+        meridian_changes::seat::take_items_since_on(
             &|| self.looked(),
             &self.seat,
             holder,
@@ -210,15 +296,35 @@ impl Seats {
         .map_err(|failed| self.named(failed))
     }
 
-    /// This member holds its lease by a new grant: the seat is its to take
-    /// from whoever holds it, another writer that took it since this
-    /// member's last take included. What bars it is the grant it was
-    /// deposed under (M2 I5: "does not take that seat again under the same
-    /// grant"), never a grant after it.
+    /// A new Lease grant forgets the seat as a take under the last one
+    /// read it ([`Self::first`]): the seat is this member's to take from
+    /// whoever holds it, another writer that took it since this member's
+    /// last take included. M2 4.1 step 4 bars a member deposed by another's
+    /// compare-and-set from that seat "under the same Lease grant" only
+    /// (I5). Kept across grants, a member that gave its Lease back
+    /// after a take of unknown outcome -- the database's primary changing
+    /// under it -- was answered "another took it" at its next rightful
+    /// take, perhaps hours later, and ended its process (DL 2026-12-24,
+    /// "PR 254, a take-over while the database changes its primary", R4).
     pub fn granted(&self) {
         *self.first.lock().unwrap_or_else(|held| held.into_inner()) = None;
     }
 
+    /// Whether a take under this grant left the seat as it read it.
+    #[cfg(test)]
+    pub(crate) fn keeps_a_read(&self) -> bool {
+        self.first
+            .lock()
+            .unwrap_or_else(|held| held.into_inner())
+            .is_some()
+    }
+
+    /// `read` kept as a refused or lost take of this process read it:
+    /// what a test plants one with.
+    #[cfg(test)]
+    pub(crate) fn kept_a_read(&self, read: meridian_changes::seat::Now) {
+        *self.first.lock().unwrap_or_else(|held| held.into_inner()) = Some(read);
+    }
     /// `token`, kept as the one this member last took the seat at.
     fn took(&self, token: Token) -> Token {
         *self.taken.lock().unwrap_or_else(|held| held.into_inner()) = Some(token);
@@ -226,37 +332,40 @@ impl Seats {
     }
 
     /// `failed`, named where this member's sessions hold no seat
-    /// ([`named`]), asked on a session of its own -- and only of a failure
-    /// that says its login lacks the right, which is never a refusal of
-    /// the seat and stays [`NotTaken::Failed`]: any other take that fails
-    /// (a refusal, an answer lost across a failover) opens no session more
-    /// than its own, the take's and the read-back's, and is as it was.
+    /// ([`named`]), asked on a session of its own -- and only of a take
+    /// its login lacks the right to make ([`NotTaken::NoRight`], told by
+    /// its type, never its words, wherever the take's session was opened,
+    /// looked at or first read), which is never a refusal of the seat:
+    /// any other take that fails (a refusal, an answer lost across a
+    /// failover) opens no session more than its own, the take's and the
+    /// read-back's, and is as it was.
     fn named(&self, failed: NotTaken) -> NotTaken {
         match failed {
-            NotTaken::Failed(words) if words.contains(meridian_changes::serving::NO_EXECUTE) => {
-                NotTaken::Failed(match (self.open)() {
-                    Ok(mut client) => named(&mut client, &self.seat.store, words),
-                    Err(_) => words,
-                })
-            }
+            NotTaken::NoRight(words) => NotTaken::NoRight(match (self.open)() {
+                Ok(mut client) => named(&mut client, &self.seat.store, words),
+                Err(_) => words,
+            }),
             other => other,
         }
     }
 
-    /// Whether this member's writer-group count is not the record's for its
-    /// store (`ownership_seat_now`; the coordinator's ruling, 2026-12-13): a
-    /// standby whose count is not the record's leaves a free lease to one
+    /// What the record answers of its store's writer-group count, to this
+    /// member's (`ownership_seat_now`; the coordinator's ruling, 2026-12-13):
+    /// a standby whose count is not the record's leaves a free lease to one
     /// at the record's count ([`crate::member::Member::deferring_to_newer`]),
     /// since its own take would be refused ("not the owner") and it would
     /// hold the lease taking nothing. A store the record holds no count for
-    /// yet -- its migrate has not seeded it -- is not this member's count
-    /// either. Blocking: the record is read, and only read: no look, so a
-    /// standby raises nothing before it holds the lease.
-    pub fn newer(&self) -> Result<bool, String> {
-        let mut client = (self.open)()?;
+    /// yet -- its migrate has not seeded it -- answers none, which is not
+    /// another count ([`crate::member::Count`]). Blocking: the record is
+    /// read, and only read: no look, so this read raises nothing.
+    pub fn newer(&self) -> Result<crate::member::Count, String> {
+        let mut client = (self.open)().map_err(String::from)?;
         let now = meridian_changes::seat::now(&mut client, &self.seat)
             .map_err(|failed| named(&mut client, &self.seat.store, failed))?;
-        Ok(now.writer_groups != Some(self.seat.writer_groups))
+        Ok(crate::member::Count::of(
+            now.writer_groups,
+            self.seat.writer_groups,
+        ))
     }
 
     /// Take it again for `holder`, its holder now (4.6). Blocking.
@@ -276,7 +385,7 @@ impl Seats {
     ) -> Result<meridian_changes::seat::Taken, NotTaken> {
         let last = *self.taken.lock().unwrap_or_else(|held| held.into_inner());
         let held = last.map_or(held, |token| token.epoch);
-        meridian_changes::seat::take_again(&|| self.looked(), &self.seat, holder, why, held)
+        meridian_changes::seat::take_again_on(&|| self.looked(), &self.seat, holder, why, held)
             .inspect(|taken| {
                 self.took(taken.token);
             })
@@ -284,6 +393,7 @@ impl Seats {
                 // Deposed, or as good as: this member steps down (M2 4.1
                 // step 4; 4.6).
                 if not.steps_down() {
+                    // INTERIM(v32): the process's fenced flag set here outlives an attempt at the seat that is given up: where a look re-takes the seat inside an attempt, another member is found to have taken it, and the raise then fails, this member stands by with the flag set, so its next rightful grant steps down once at its first renewal: one restart and one more passing of the Lease, nothing written (by reading; no test shows it); ended by the proposal owed for M2 4.1.1(d) (DL 2026-12-25 12:07, C)
                     meridian_changes::seat_taken_seen();
                 }
             })
@@ -304,19 +414,23 @@ fn named(client: &mut postgres::Client, component: &str, failed: String) -> Stri
 }
 
 /// Whether `component`, told the record, raises for a new control timeline:
-/// where it is told the floor (`floor`). A store told none waits for that
-/// raise (DL 2026-12-21, condition 4). The conductor told none does not
-/// start: it is the raiser in every profile (condition 5), and with none
-/// nobody would answer a new control timeline (M2 6.4).
-pub fn raises(component: &str, floor: bool) -> Result<bool, String> {
-    if !floor && component == "conductor" {
-        return Err(format!(
+/// where it is told a floor. A store told none waits for that raise (DL
+/// 2026-12-21, condition 4), and so does one told that none is kept. The
+/// conductor is the raiser in every profile (condition 5): told that none is
+/// kept it raises by the record alone ([`crate::floor::raise_by_the_record`]),
+/// and told nothing it does not start, since nobody would answer a new
+/// control timeline (M2 6.4).
+pub fn raises(component: &str, floor: &Floor) -> Result<bool, String> {
+    match floor {
+        Floor::Kept(_) => Ok(true),
+        Floor::NotKept => Ok(component == "conductor"),
+        Floor::NotTold if component != "conductor" => Ok(false),
+        Floor::NotTold => Err(format!(
             "the conductor takes its seat through the ownership record ({URL_VAR}) and is told \
              no generation floor ({FLOOR_VAR} unset): it raises for every new control timeline, \
              and with no floor nobody would answer one (M2 6.4)"
-        ));
+        )),
     }
-    Ok(floor)
 }
 
 /// Said by a store's `migrate` once, where no record is named to it: its
@@ -721,3 +835,6 @@ pub fn seed_captured(
     )
     .map(|_| ())
 }
+
+#[cfg(test)]
+mod tests;

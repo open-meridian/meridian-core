@@ -28,7 +28,7 @@ Failure classes (`FAILURE=`, comma-separated; all the profile's by default):
 writer's process killed outright, SIGKILL from its node, so its lease lapses
 unreleased); `node-freeze` (the writer's node paused past its
 lease, then resumed: nothing it does after the lease is kept, and it steps
-down); `split-brain` (the writer cut from the broker and the API server but
+down; its requests and its subscription, frozen_holder.py); `split-brain` (the writer cut from the broker and the API server but
 not the database, by packets dropped on its node, established connections
 included: it steps down before its lease ends, the standby takes over, and
 nothing it writes is kept); `node` (the writer's node stopped);
@@ -160,13 +160,21 @@ FIGURES = os.environ.get("E2E_FAILOVER_FIGURES", ".e2e-failover-figures.jsonl")
 # so the run and CI's claims-check judge a line by one rule.
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools"))
 import claims as claims_tool  # noqa: E402
+import broker_restart  # noqa: E402
+import frozen_holder  # noqa: E402
+import one_outcome  # noqa: E402
+import reconfigure_parts  # noqa: E402
 import second_database  # noqa: E402
 import shard_accounts  # noqa: E402
 import chart_restricted  # noqa: E402
 # Whether a release's workloads rolled out, judged as the CLI judges it: the
 # cluster harness's, shared. Appended: e2e/cluster holds a run.py of its own.
 sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "cluster"))
+import broker_logins  # noqa: E402
 import rollout  # noqa: E402
+import rolls  # noqa: E402
+import rolls_going  # noqa: E402
+import upgrade_answers  # noqa: E402
 CLUSTER = os.environ.get("E2E_K3D_CLUSTER", "meridian-e2e")
 ADMIN = "local|alice"
 ZONES = ["zone-a", "zone-b", "zone-c"]
@@ -209,8 +217,15 @@ TLS = PROFILE == "ha"
 # The live install moved between the profiles, in order (e2e-cluster-
 # reconfigure): up to ha, back, and up again, where it is restored to a time
 # from a base backup taken in tolerant before the first move (step 3b part
-# 7: the order the CLI's rehearsal failed in).
-RECONFIGURE = ["ha", "tolerant", "ha"]
+# 7: the order the CLI's rehearsal failed in). Each with its step's name, by
+# which a part of the run takes it (reconfigure_parts.py).
+RECONFIGURE = [("to ha", "ha"), ("to tolerant", "tolerant"), ("back to ha", "ha")]
+RECONFIGURE_PART = os.environ.get("E2E_RECONFIGURE_PART", "")
+
+
+def takes(step):
+    return reconfigure_parts.takes(RECONFIGURE_PART, step)
+
 
 # The store-level write driver (step 3b part 5; driver.py): test-only plugin
 # instances in the chart's sidecars[], set here at install and in no values
@@ -585,9 +600,9 @@ def took_over_record(component, epoch):
 
 def took_over_records(component, above, upto):
     """The store's takeovers recorded above one epoch, up to another:
-    `{epoch: "member|why"}`, only the epochs it recorded one at."""
+    `{epoch: "member|why|at_ns"}`, only the epochs it recorded one at."""
     table = {"bor": "book", "conductor": "config"}.get(component, component)
-    said = psql(f"select coalesce(string_agg(epoch || '=' || member || '|' || why, E'\\n' order by epoch), '') "
+    said = psql(f"select coalesce(string_agg(epoch || '=' || member || '|' || why || '|' || at_ns, E'\\n' order by epoch), '') "
                 f"from {table}_writer_took_over where epoch > {int(above)} and epoch <= {int(upto)}")
     return {int(epoch): record for epoch, _, record in (row.partition("=") for row in filter(None, said.split("\n")))}
 
@@ -2364,15 +2379,20 @@ def kept_book_sql(table, key):
     return " ".join(said.split()).replace("{table}", table).replace("{key}", key)
 
 
+def kept_price_sql(key):
+    """The driver's prices of one database, each named by `key`. A row's
+    range: its `partition`, or its dataset's whole range where it names none
+    (kept before 3d)."""
+    return (f"select r.{key} || '|' || case when exists (select 1 from lake_partition p "
+            "where p.dataset = coalesce(nullif(r.partition, ''), r.dataset) and p.state = 'let-go') "
+            "then 'left' else 'home' end from lake_row r "
+            "where r.dataset in ('drive-data:drive', 'drive-data:unsplit')")
+
+
 KEPT_SQL = {
     "order": ("book", kept_book_sql("book_order", "order_id")),
     "placement": ("book", kept_book_sql("book_placement", "placement_id")),
-    # A row's range: its `partition`, or its dataset's whole range where
-    # it names none (kept before 3d).
-    "price": ("lake", "select r.row_key || '|' || case when exists (select 1 from lake_partition p "
-                      "where p.dataset = coalesce(nullif(r.partition, ''), r.dataset) and p.state = 'let-go') "
-                      "then 'left' else 'home' end from lake_row r "
-                      "where r.dataset in ('drive-data:drive', 'drive-data:unsplit')"),
+    "price": ("lake", kept_price_sql("row_key")),
 }
 KEPT_KINDS = {"book": ("order", "placement"), "lake": ("price",)}
 
@@ -2878,24 +2898,29 @@ def node_freeze(s):
     component = "bor"
     print(f"F: node-freeze: the {component} writer's node paused past its lease, then resumed", flush=True)
     wait_for(f"{component} settled", lambda: members_settled(component), seconds=300)
+    asked = frozen_holder.before(sys.modules[__name__], component)
     writer = writer_pod(component)
     node = node_of(writer)
     before = restarts(writer)
     epoch = epoch_now(component)
     began, began_ns = time.time(), time.time_ns()
+    asked.began_at = began
     run("docker", "pause", node)
+    asked.frozen_at = time.time()
     try:
         back = happens(lambda: answering(component, avoid=(writer,), above_epoch=epoch), HA[component] + 30, every=0.5)
         took = time.time() - began
         # Paused past the lease and the standby's look, then some.
         time.sleep(max(0.0, 14 - (time.time() - began)))
     finally:
+        asked.woken_at = time.time()
         run("docker", "unpause", node)
     if not back:
         s.check(False, "node-freeze: the standby never took over while the writer's node was paused")
         explain(s, "node-freeze", component)
         return
     claim(s, "node-freeze", component, took, HA[component], {"epoch_before": epoch})
+    claimed = took
     # The old writer wakes, finds the lease another's, and steps down.
     stepped = happens(lambda: restarts(writer) > before, 60)
     s.check(stepped, "node-freeze: the frozen writer stepped down on waking (its container restarted)")
@@ -2908,6 +2933,7 @@ def node_freeze(s):
     took, now = sum(n for _, n, _ in takeovers_since("book", began_ns)), epoch_now(component)
     s.check(took == 1 and now > epoch, f"node-freeze: one takeover, no flapping back ({took} recorded since the "
             f"freeze; epoch {epoch} before, {now} now)")
+    frozen_holder.after(s, sys.modules[__name__], asked, writer, took_over_at=began + claimed)
 
 
 def pod_ip(pod_name):
@@ -3253,6 +3279,7 @@ def broker_lost(s):
               for c in ("bor", "lake", "street", "instrument", "conductor", "broker", "dashboard")
               for p in pods(c) if p["metadata"]["name"] != victim]
     others = [ip for ip in others if ip]
+    asked = broker_restart.before(s, sys.modules[__name__])
     began = time.time()
     if len(servers) > 1:
         cut_rules(victim, others, "-I")
@@ -3270,6 +3297,7 @@ def broker_lost(s):
         return
     took_over = epoch_now("bor") != epoch
     claim(s, "broker", "bor", took, bound, {"servers": len(servers), "takeover": took_over})
+    subscribed_at = broker_restart.subscribed_again(s, sys.modules[__name__], asked, began)
     if took_over:
         # A writer whose server was cut off may step down before its client
         # finds another, and its standby, on a live server, take over: the
@@ -3278,6 +3306,7 @@ def broker_lost(s):
     healed = happens(lambda: len(pods("broker")) == len(servers)
                      and all(ready(p) for p in pods("broker")), 180)
     s.check(healed, "broker: the killed server back")
+    broker_restart.writes_ended(s, sys.modules[__name__], asked, max(began + took, subscribed_at))
     if PROFILE == "ha":
         made_again_since(s, began, "broker: a server cut off and killed")
 
@@ -3709,16 +3738,18 @@ def names_of(pods_said):
     return ", ".join(p["metadata"]["name"] for p in pods_said) or "none"
 
 
-def unsettled(broker=True, held=()):
+def unsettled(broker=True, held=(), members=True):
     """Why the deployment is not settled everywhere: the first clause that
     does not hold and what it saw, or "" where every one holds. Without
     `broker`, the broker's servers are left out (the ha arm rolled back
     across NATS's one-way step: rolled_back_and_upgraded_again). The
     workloads `held` are left out too: rolled back across a ruled
-    migration, refused_as_ruled judges them (rolled_back_as_ruled)."""
-    if not all_ready(held):
+    migration, refused_as_ruled judges them (rolled_back_as_ruled).
+    Without `members`, every Deployment is: rolled back across the bus's
+    grammar change, each is judged there too, pod by pod."""
+    if members and not all_ready(held):
         return "not every Deployment of the release is Available"
-    for component in STORES:
+    for component in STORES if members else ():
         if component in held:
             continue
         if not members_settled(component):
@@ -3744,8 +3775,8 @@ def unsettled(broker=True, held=()):
     return ""
 
 
-def settled_everywhere(broker=True, held=()):
-    UNSETTLED["why"], UNSETTLED["at"] = unsettled(broker, held), time.time()
+def settled_everywhere(broker=True, held=(), members=True):
+    UNSETTLED["why"], UNSETTLED["at"] = unsettled(broker, held, members), time.time()
     return not UNSETTLED["why"]
 
 
@@ -4917,15 +4948,19 @@ def floor_stands(s, target, settled=False):
 def reconfigure(s):
     global SHAPE
     failed_before = len(s.failures)
-    tls_turned_on(s)
-    archived_in_tolerant(s)
+    if takes("internal TLS"):
+        tls_turned_on(s)
+    if takes("the archive"):
+        archived_in_tolerant(s)
     if len(s.failures) > failed_before:
         cluster_said("reconfigure's internal TLS and archive")
     print("R: the live install moved between the profiles, under the write driver's load", flush=True)
     identities_before = None
     left_ha_ns = 0
     floor_written(s)
-    for target in RECONFIGURE:
+    for step, target in RECONFIGURE:
+        if not takes(step):
+            continue
         failed_before = len(s.failures)
         # Ended early -- a wait that stopped the move, or a return after a
         # failed check -- unless the move's last line is reached.
@@ -5066,7 +5101,7 @@ def reconfigure(s):
             kept = all(set(before[store].splitlines()) <= set(after[store].splitlines()) for store in before)
             s.check(kept, f"reconfigure: each store's change log as it was before the move, added to and nothing else")
             properties(s, f"reconfigure to {target}")
-            if target == "tolerant" and DRIVEN:
+            if target == "tolerant" and DRIVEN and takes("the group counts"):
                 # Stage T: the writer-group count raised and lowered, here,
                 # where one member of each group serves and never surges.
                 group_counts(s)
@@ -5079,7 +5114,7 @@ def reconfigure(s):
             # gone by then).
             if stopped or len(s.failures) > failed_before:
                 cluster_said(f"reconfigure to {target}")
-    if SHAPE == "ha":
+    if SHAPE == "ha" and takes("the start setting lowered"):
         failed_before = len(s.failures)
         try:
             start_setting_lowered(s)
@@ -5088,7 +5123,7 @@ def reconfigure(s):
         finally:
             if len(s.failures) > failed_before:
                 cluster_said("reconfigure's start-only setting lowered in ha")
-    if DRIVEN and SHAPE == "ha":
+    if DRIVEN and SHAPE == "ha" and takes("two groups, two databases"):
         failed_before = len(s.failures)
         try:
             two_groups_two_databases(s)
@@ -5120,11 +5155,10 @@ SCRUB_DAYS = 8
 def not_answered(began_ms, ended_ms):
     """The driver's writes refused or answered by nothing, whatever the
     cause, from `began_ms` to `ended_ms`: each its time, its kind and its
-    words. A write handed to a writer group whose writer is down is never
-    told "nothing serves": every group's queue is subscribed to the internal
-    topic, so the broker finds a responder, the absent group's member is
-    not there to answer, and the caller is refused at its deadline (stage
-    T's review, finding 7)."""
+    words. A write of a writer group whose writer is down is never told
+    "nothing serves", and is refused at its deadline (stage T's review,
+    finding 7): the book's, its asker holds for the owner (M5 5.4); the
+    lake's is handed on, on a topic every group's queue is subscribed to."""
     found = []
     for p in driver_lines("/tmp/refused"):
         said = refusal(p)
@@ -5173,8 +5207,8 @@ def rollout_served(s, what, began_ms, groups, held):
     timed out, whatever the cause, and how many were refused "nothing
     serves" -- and claimed against the shape's own bound for a member lost
     (1048, 1056; none is new). A writer group whose one member restarts is
-    not written meanwhile, and its writes are handed on and time out, never
-    told "nothing serves": counted here too (stage T's review, finding 7).
+    not written meanwhile, and its writes end at their deadline, never told
+    "nothing serves": counted here too (stage T's review, finding 7).
     With `held`, an upgrade made at two writer groups with one member each:
     none refused "nothing serves" at all, the public topic served by one
     group's writer throughout."""
@@ -6997,8 +7031,8 @@ def properties_broken(after):
 
 FLOOD = "drive-flood"
 FLOOD_DATASET = f"{FLOOD}:drive"
-# Its dataset asked of it, licensed here as served, not kept: what a lake
-# reader hands to its writer (contract v30, stage B; reader_hands_on).
+# Its dataset asked of it, licensed here as served, not kept: a read of it
+# needs the lake's writer (contract v30, stage B; unkept_reads_answered).
 FLOOD_UNKEPT = f"{FLOOD}:unkept"
 FLOOD_SECONDS = 60
 # Every other instance within its band during a flood: the data driver
@@ -7276,7 +7310,6 @@ def reader_held(s):
     s.check(probe_said.get("mode") == "reader", f"reader held: still a reader ({probe_said.get('mode')})")
 
 
-HANDED_ON = "a read handed to the writer: answered by it"
 # Reads of the flood's dataset served, not kept, each answered the price
 # served for it: enough that the broker's queue group gives the lake's
 # reader some (each read goes to one of two members).
@@ -7299,33 +7332,19 @@ def unkept_heard():
     return {k: int(v) for k, v in unkept_said().items() if v.isdigit()}
 
 
-def handed_list_prices(pod_name, since_s):
-    """The lake reader's list-prices reads handed to the writer and
-    answered by it, in the last `since_s` seconds."""
-    logs = kubectl("logs", pod_name, "-c", "lake", f"--since={since_s}s", check=False, quiet=True)
-    if logs.returncode != 0:
-        return 0
-    return sum(1 for line in logs.stdout.decode(errors="replace").splitlines()
-               if HANDED_ON in line and "platform.lake.query.list-prices" in line)
-
-
-def reader_hands_on(s):
+def unkept_reads_answered(s):
     """A read whose answer depends on the lake writer's own acts, taken by
     the lake's reader: the flood instance reads its dataset served, not kept,
     a price at a time, each read raising a want -- the writer's recorded act
-    -- that the instance serves. The reader takes some of them (the queue
-    group), hands each to the writer on
-    platform.lake.internal.read-from-writer and answers its reply, so every
-    read is answered the price served for it, whichever member took it (the
-    spec's section 5, approved 2026-11-10)."""
-    print("R: a lake reader hands its writer a read that depends on it", flush=True)
-    readers = pods("lake-reader")
-    if not readers:
-        s.check(False, "reader hands on: the lake has no reader")
+    -- that the instance serves, so each answered the price served for its
+    want was answered by the writer. A reader hands no read on: it answers
+    "not the owner" naming `g<n>`, and the asker asks there (M5 5.3;
+    crates/lake read_from_writer.rs). No log or count shows that refusal."""
+    print("R: a read that depends on the lake's writer, taken by its reader, is answered", flush=True)
+    if not pods("lake-reader"):
+        s.check(False, "served, not kept: the lake has no reader")
         return
-    reader = readers[0]["metadata"]["name"]
     flood_entitled(s)
-    started = time.time()
     flood_set("unkept")
     try:
         # Until the licence and entitlement the run recorded are in force and
@@ -7336,13 +7355,10 @@ def reader_hands_on(s):
     said = unkept_said()
     heard = unkept_heard()
     wants = driver_file(FLOOD, "/tmp/unkept-wants.log").splitlines()
-    s.note(f"reader hands on: the flood's last read said {said}; it heard {len(wants)} want line(s), "
+    s.note(f"served, not kept: the flood's last read said {said}; it heard {len(wants)} want line(s), "
            f"the last {wants[-3:]}")
-    s.check(enough, f"reader hands on: {UNKEPT_READS} reads of the flood's dataset served, not kept, "
+    s.check(enough, f"served, not kept: {UNKEPT_READS} reads of the flood's dataset served, not kept, "
                     f"each answered the price served for its want ({heard})")
-    handed = handed_list_prices(reader, int(time.time() - started) + 5)
-    s.check(handed > 0, f"reader hands on: the lake's reader handed {handed} of those reads to the writer, "
-                        f"each answered by it")
 
 
 def api_addresses():
@@ -8186,6 +8202,9 @@ class Dashboard:
     # How many times a request whose forward ended is sent again, each on a
     # forward made anew.
     RESENDS = 2
+    # How long a forward is waited for until the dashboard answers over it,
+    # and one request over it.
+    FORWARD_SECONDS, ANSWER_SECONDS = 120, 60
 
     def __init__(self):
         import socket
@@ -8216,7 +8235,7 @@ class Dashboard:
                 return self.sent("GET", "/sign-in")[0] == 200
             except (OSError, http.client.HTTPException):
                 return False
-        if happens(answers, 120, every=1):
+        if happens(answers, self.FORWARD_SECONDS, every=1):
             return True
         self.close()
         return False
@@ -8283,7 +8302,7 @@ class Dashboard:
         elif self.cookies:
             request.add_header("Cookie", "; ".join(f"{k}={v}" for k, v in self.cookies.items()))
         try:
-            response = urllib.request.build_opener(NoRedirect).open(request, timeout=60)
+            response = urllib.request.build_opener(NoRedirect).open(request, timeout=self.ANSWER_SECONDS)
             status, raw, headers = response.status, response.read(), response.headers
         except urllib.error.HTTPError as refused:
             status, raw, headers = refused.code, refused.read(), refused.headers
@@ -8402,6 +8421,94 @@ class Dashboard:
             "name": ADMIN.split("|", 1)[1], "password": ADMIN_PASSWORD})
         if status != 303:
             raise SystemExit(f"she was not signed in: {status}")
+
+
+class DashboardAsked(Dashboard):
+    """The dashboard asked once, waited for a few seconds at most."""
+    RESENDS = 0
+    FORWARD_SECONDS, ANSWER_SECONDS = 5, 10
+
+
+def of_this_release(component):
+    """The component's running pods, those on its own image of this
+    checkout (`upgrade_answers.own_image`) and the others, by name."""
+    ours, theirs = [], []
+    for pod in pods(component):
+        images = {c["image"] for c in pod["spec"]["containers"]}
+        (ours if upgrade_answers.own_image(component, IMAGE, NODE_IMAGES) in images else theirs).append(pod["metadata"]["name"])
+    return ours, theirs
+
+
+def answered_by_this_release(component):
+    """One ask of `answering`, of each pod of this release in turn."""
+    ours, theirs = of_this_release(component)
+    for name in ours:
+        if answering(component, avoid=[*theirs, *(n for n in ours if n != name)]):
+            return True, name, ""
+    return False, "", f"{len(ours)} pods of this release, none answered"
+
+
+def signed_in_at_this_release():
+    """One sign-in at the dashboard, once each of its running pods is of this
+    release: a forward does not say which pod it landed on."""
+    ours, theirs = of_this_release("dashboard")
+    if theirs or not ours:
+        return False, "", f"{len(theirs)} pods of the published release still running, {len(ours)} of this one"
+    asked = DashboardAsked()
+    try:
+        asked.sign_in()
+    except SystemExit as refused:
+        # 503 is the dashboard's answer where the conductor gave it none.
+        return False, "", f"{refused}" + (", for the conductor's sake" if str(refused).endswith(": 503") else "")
+    finally:
+        asked.close()
+    return True, ours[0] if len(ours) == 1 else "", ""
+
+
+def refused_nothing_on_its_connection(s):
+    """No pod of this release logged a refusal by the broker that stands: of its login, or on its connection."""
+    def log(who):
+        done = kubectl("logs", who[0], "-c", who[1], check=False)
+        return done.stdout.decode(errors="replace") if done.returncode == 0 else None
+    said = json.loads(out("get", "pods", "-l", f"app.kubernetes.io/instance={RELEASE}", "-o", "json"))["items"]
+    faults, read = broker_logins.refusal_faults(
+        said, lambda component: upgrade_answers.own_image(component, IMAGE, NODE_IMAGES), log)
+    s.check(not faults, f"after: the broker refuses no pod of this release its login, or anything on its connection, by the logs of "
+            f"{read} containers" + (f" ({len(faults)}: {'; '.join(faults[:10])})" if faults else ""))
+
+
+# How long four components go unanswered in the ha upgrade (upgrade_answers.py).
+ANSWERS = upgrade_answers.Asking({
+    "instrument": lambda: answered_by_this_release("instrument"), "dashboard": signed_in_at_this_release,
+    "launcher": lambda: answered_by_this_release("launcher")})
+
+
+def answers_said(s, roll):
+    """The asking ended, and each component's first answer kept with the run's figures."""
+    kept = ANSWERS.stop()
+    try:
+        ours = {name for component in ("instrument", "dashboard", "launcher", "analytics-coordinator")
+                for name in of_this_release(component)[0]}
+        for line in upgrade_answers.told(kept, roll, rolls.brokers_rolled_at(roll, IMAGE, back=False),
+                                         standing_lines(), standing_holder, ours):
+            figure(f"the upgrade: {line}")
+        s.note("after: how long four components went unanswered is with the run's figures")
+    except (Exception, SystemExit) as error:  # noqa: BLE001  (a time not read never ends the run)
+        s.note(f"after: how long each component went unanswered could not be read: {error!r}")
+
+
+def standing_by_this_release(s):
+    """The standing driver's job, held through the upgrade, is held after it
+    by a coordinator of this release, within a coordinator's own limit."""
+    found = {}
+
+    def held():
+        jobs = standing_held()
+        found.update(job=jobs[-1] if jobs else "", pod=standing_holder(jobs[-1]) if jobs else "")
+        return found["pod"] in of_this_release("analytics-coordinator")[0]
+    ok = happens(held, STANDING_BACK, every=2)
+    s.check(ok, "after: the standing job is held by a coordinator of this release ("
+            f"{found.get('job') or 'no job'} by {found.get('pod') or 'none'})" + ("" if ok else f": {coordinators_said()}"))
 
 
 def database_pod(store, d):
@@ -8672,6 +8779,8 @@ def window_held(s, what, began_ms, ended_ms):
     if p99 is not None:
         claim(s, "rebalance", what, p99 / 1000, HOLD_SECONDS,
               {"move_s": round((ended_ms - began_ms) / 1000, 2), "writes": len(took)})
+    # From a call's time before it: a write then still in flight is the move's.
+    one_outcome.window(s, sys.modules[__name__], what, began_ms - one_outcome.CALL_S * 1000, until_ms)
 
 
 def refused_between(s, what, windows):
@@ -9332,7 +9441,9 @@ def moves(s, dash):
     # An account of group 0's database to group 1's.
     held = [a for a in accounts[1:] if psql(f"select partition from book_account where account_id = '{a}'") in zeros]
     if held and ones:
+        one_outcome.keyed_sent(s, sys.modules[__name__], held[0])
         a_move(s, dash, "book", "account", held[0], ones[0], (0, 1))
+        one_outcome.keyed_again(s, sys.modules[__name__], "rebalance")
     else:
         s.check(False, f"rebalance: an account in group 0's database to move ({held}, {ones})")
     moved_back = lake_in_one and a_move(s, dash, "lake", "range", UNSPLIT, 0, (1, 0))
@@ -9484,6 +9595,15 @@ def release_images():
         for c in pod["spec"].get("initContainers", []) + pod["spec"]["containers"]:
             images[f"{pod['metadata']['name']}/{c['name']}"] = c["image"]
     return images
+
+
+def broker_logins_held(s):
+    """The stores' broker logins, held over this run (broker_logins.py)."""
+    return broker_logins.Logins(
+        s, out, lambda: [broker_restart.frozen.read(sys.modules[__name__], server, broker_logins.CONNECTIONS)
+                         for server in broker_servers()],
+        lambda: json.loads(out("get", "pods", "-l", f"app.kubernetes.io/instance={RELEASE}", "-o", "json"))["items"],
+        f"{FULL}-broker", run("helm", "version", "--short").stdout.decode())
 
 
 def going_pods():
@@ -9779,7 +9899,7 @@ def session_read(s, dash, when):
             f"{when}: the dashboard answers, and the session made before the rollback is still read ({status})")
 
 
-def rolled_back_as_ruled(s, what, moved, seconds=600, excused=()):
+def rolled_back_as_ruled(s, what, moved, seconds=600, excused=(), across=False):
     """After a rollback: every workload of the release rolled out
     (upgrade_rolled_out), or, where the upgrade moved a ruled store's schema
     (`moved`, moved_by_the_upgrade), the state ruled until v33 item 2:
@@ -9789,13 +9909,24 @@ def rolled_back_as_ruled(s, what, moved, seconds=600, excused=()):
     upgraded release's and ready (rollout.refused_as_ruled). The
     StatefulSets named in `excused` are not waited for. Waited for within
     upgrade_rolled_out's limit, no longer; what the refused pod said is
-    printed, so the run's log keeps it."""
+    printed, so the run's log keeps it.
+
+    `across` the bus's grammar change (rollout.py, BROKER_REFUSED): every
+    other workload rolled out too, or each of its pods that is not ready
+    the rolled-back release's and refused by the upgraded broker, by what
+    it said; nothing is restarted."""
     state, left, said = rollout.rollback_settled(NAMESPACE, RELEASE, sorted(moved), IMAGE, seconds,
-                                                 excused=list(excused))
+                                                 excused=list(excused), across=across, leased=ROLLS.stepping * across)
     but = f", but {', '.join(excused)}, not waited for" if excused else ""
     for pod, lines in sorted(said.items()):
         print("\n".join(f"    | {pod}: {line[:300]}" for line in lines.splitlines()[-12:]), flush=True)
-    if state == "refused as ruled":
+    if state == "refused as ruled" and across:
+        s.check(True, f"{what}, across the bus's grammar change: every workload of the release rolled out, or each "
+                f"of its pods that is not ready held to its reason by what it said, a schema ahead of it"
+                f"{' (' + ', '.join(rollout.RULED_AHEAD[store] for store in sorted(moved)) + ', as ruled)' if moved else ''}"
+                f" or {rollout.REFUSED_BY_THE_UPGRADED_BROKER}, and any waiting on one of those; nothing restarted"
+                f"{but} ({'; '.join(left[:6])}; {'; '.join(rollout.refusal_said(said)[:8])})")
+    elif state == "refused as ruled":
         s.check(True, f"{what}: every workload of the release rolled out but the "
                 f"{', '.join(rollout.RULED_AHEAD[store] for store in sorted(moved))}'s, its readers' too, the copy "
                 f"made on the rolled-back release refused on a schema ahead of it with exit 1 and the upgraded "
@@ -9803,8 +9934,37 @@ def rolled_back_as_ruled(s, what, moved, seconds=600, excused=()):
                 f"({'; '.join(left[:2])}; {'; '.join(rollout.refusal_said(said)[:2])})")
     else:
         s.check(state == "rolled out", f"{what}: every workload of the release rolled out after the upgrade{but}"
-                + (f" ({'; '.join(left[:4])})" if left else ""))
+                + (f" ({'; '.join(left)})" if left else ""))
     return state
+
+
+def went_forward(began):
+    """An upgrade as it went forward, printed and kept as a figure on every
+    run, settled or not (rollout.rolled_forward; PR 247): when the broker's
+    last server turned ready, when each member did, and the stop for
+    serving as the driver's writes met it. A read that fails is said,
+    never the run's end."""
+    try:
+        servers = [p for p in pods("broker") if p["metadata"]["labels"].get("meridian.dev/broker-set") == broker_set()]
+        members = [(component, pods(component)) for component in STORES]
+        missed = not_answered(int(began * 1000), int(time.time() * 1000)) if DRIVEN else []
+        lines, measured = rollout.rolled_forward(
+            began, servers, members,
+            [(kind, component, [at for at, said, _ in missed if said == kind]) for kind, component in SERVED_BY]
+            if DRIVEN else [], STRETCH_APART_MS)
+    except (Exception, SystemExit) as failed:
+        print(f"    forward: the upgrade's times were not read: {failed}", flush=True)
+        return
+    for line in lines:
+        print(f"    forward: {line}", flush=True)
+    figure("the ha upgrade, forward: seconds from its start", **measured)
+
+
+# The ha upgrade run's three rolls, each watched and held to its rules
+# (rolls.py): the leased stores, of which the launcher's writer is never
+# stepped down by the broker's refusal (crates/member/src/member/refused.rs).
+ROLLS = rolls_going.Rolls(NAMESPACE, RELEASE, FULL, IMAGE, STORES, [c for c in STORES if c != "launcher"],
+                          published=lambda: next(iter(PUBLISHED[2:]), ""))
 
 
 def upgraded_from_published(s):
@@ -9867,6 +10027,15 @@ def upgraded_from_published(s):
     s.check(len(base_nats) == 1, "before: the published chart's broker servers run one NATS version ("
             + (", ".join(".".join(map(str, v)) for v in sorted(base_nats)) or "none read") + ")")
 
+    # Whether the rollback crosses the bus's grammar change, from what a
+    # server of the published broker granted at its start (rollout.py,
+    # BROKER_REFUSED): counts are said, never the configuration.
+    across, granted = rollout.rolls_back_across_the_grammar(
+        next((said for said in (said_in(server, "broker", "cat", "/etc/nats/nats.conf") for server in broker_servers())
+              if said != "unread"), ""))
+    s.note(f"before: {granted}: the rollback {'crosses' if across else 'does not cross'} the bus's grammar change")
+
+    logins = broker_logins_held(s)
     print("U: upgraded in place to this checkout's chart and images", flush=True)
     schemas = schemas_now()
     if rollout.floor_carried(CHART):
@@ -9875,6 +10044,8 @@ def upgraded_from_published(s):
     began = time.time()
     repository, _, tag = IMAGE.rpartition(":")
     images_on_every_node(s, "before the upgrade")
+    ROLLS.begin(s, "the upgrade")
+    ANSWERS.start()
     with HookLog("preflight") as preflight:
         upgraded = upgrade(f"image.repository={repository}", f"image.tag={tag}",
                            f"database.brought.patroniImage={POSTGRES_IMAGE}")
@@ -9888,10 +10059,14 @@ def upgraded_from_published(s):
     settled = happens(settled_everywhere, 900, every=5)
     s.check(settled, "after: every member ready")
     figure("the ha upgrade: every member ready", took_s=round(time.time() - began))
+    went_forward(began)
     if not settled:
         not_settled(s, "the upgrade")
+        ROLLS.end(s, "the upgrade", upgrade=True)
         raise SystemExit("the deployment did not settle after the upgrade")
     upgrade_rolled_out(s, "the upgrade")
+    roll = ROLLS.watch.roll
+    ROLLS.end(s, "the upgrade", upgrade=True)
     # A rollout is finished by its workloads' counts while a pod it replaced
     # is still going, and the API server judges every pod in the namespace,
     # that one too: the published chart's, from before the upgrade (PR CI
@@ -9910,6 +10085,10 @@ def upgraded_from_published(s):
     s.check(not stale, f"after: no container runs a published image ({'; '.join(stale[:4]) or 'none'})")
     s.check(chart_restricted.cluster(NAMESPACE, FULL) == 0,
             "after: every pod the API server would refuse at Pod Security's restricted level is one the exceptions list")
+    logins.upgraded((roll, next(iter(PUBLISHED[2:]), "")))
+    answers_said(s, roll)
+    standing_by_this_release(s)
+    refused_nothing_on_its_connection(s)
 
     # This checkout's chart runs each as its own user, the kubelet giving
     # the volume the pod's group, and Patroni's start leaving PGDATA at 0700.
@@ -9985,7 +10164,7 @@ def upgraded_from_published(s):
     s.check(not any(gone.values()), "after: every order, placement and price acknowledged before the upgrade "
             "is kept (" + ", ".join(f"{k} {len(acked[k])}, {len(v)} lost" for k, v in sorted(gone.items())) + ")")
 
-    rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, base_nats)
+    rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, base_nats, across, logins)
 
 
 # Each path's mode, user:group, size, time last changed and name, a line each.
@@ -10268,7 +10447,7 @@ def on_the_checkouts_nats(s, when, servers):
             + ", ".join(f"{k}: {image}, says {running}" for k, (image, running) in sorted(said.items())) + ")")
 
 
-def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, base_nats):
+def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, base_nats, across=False, logins=None):
     """The way back. Rolled back to the published chart's revision, whose
     pods run as they ran before the upgrade (`base_users`, by component):
     every member ready and every workload of the release rolled out, the
@@ -10305,7 +10484,19 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, b
     copies is replaced and refused, the other, the upgraded release's,
     serves (rolled_back_as_ruled), and a session made before the rollback is
     read while rolled back and after the second upgrade, whose migration
-    applies nothing."""
+    applies nothing.
+
+    `across` the bus's grammar change (Q80; rollout.py, BROKER_REFUSED) no
+    store serves while rolled back: the rolled-back release's members and
+    the upgraded copies a stalled rollout keeps do not hear each other.
+    Held then: the rollback applies; the database's set and the broker's
+    roll out; every Deployment is rolled out or each of its pods that is
+    not ready is held to its reason by what it said (rolled_back_as_ruled);
+    nothing is restarted; and nothing is lost -- each lease where it was (a
+    moved store's nobody's: moved.lease_free), the floor, the stream holding
+    to the mark what its age limit owes, never made again, a backup taken.
+    Not asked: a write acknowledged, the stream appended to, the session
+    read, the conductor's user. After the second upgrade, all asserted whole."""
     print("U: rolled back to the published chart, written to, and upgraded again", flush=True)
     moved = moved_by_the_upgrade(s, schemas)
     if moved is None:
@@ -10345,39 +10536,69 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, b
     images_on_every_node(s, "before the rollback")
     rolled = time.time()
     shape_marked("published")
+    ROLLS.begin(s, "the rollback")
     back = rollback(installed)
     s.check(back.returncode == 0, f"rolled back to the published chart's revision {installed}"
             + ("" if back.returncode == 0 else f": {back.stderr.decode(errors='replace')[-400:]}"))
     if back.returncode != 0:
         raise SystemExit("the rollback did not apply")
-    settled = happens(lambda: settled_everywhere(broker=not one_way, held=held), 900, every=5)
-    s.check(settled, "rolled back: every member ready, " + (
+    if across:
+        s.note("== the rollback crosses the bus's grammar change: while rolled back no store is asked to serve; "
+               "each pod not ready is held to its reason by what it said, and nothing is restarted but a store's "
+               "writer the rolled-back broker refuses, each step-down judged by itself (M2 4.1.2; rolls.py)")
+    settled = happens(lambda: settled_everywhere(broker=not one_way, held=held, members=not across), 900, every=5)
+    s.check(settled, "rolled back: " + ("every database member ready, " if across else "every member ready, ") + (
         "but the broker's JetStream servers, not waited for across NATS's one-way step" if one_way
-        else "the broker's servers included") + (f", but {', '.join(held)}, held to their refusal" if held else ""))
+        else "the broker's servers included") + (f", but {', '.join(held)}, held to their refusal" if held else "")
+        + ("; the members judged pod by pod" if across else ""))
     if not settled:
         not_settled(s, "the rollback")
+        ROLLS.end(s, "the rollback", across=across, but=held, broker=not one_way)
         raise SystemExit("the deployment did not settle after the rollback")
-    rolled_back_as_ruled(s, "the rollback", moved, excused=[broker_set()] if one_way else ())
+    # Across the grammar change each store's kept writer is refused and steps
+    # down, and a published standby takes its Lease -- nobody a moved store's
+    # (`free`; moved.py): waited for inside the rollout's one bound (rolls.py).
+    waited, free, recorded = time.time(), rollout.ruled_moved.held_to_nobody(leases, ROLLS.stepping, across), {}
+    if across:
+        passed = happens(lambda: not ROLLS.seats(held) and not ROLLS.held(free), 600, every=5)
+        s.check(passed, "rolled back, across the bus's grammar change: within the rollout's bound each leased "
+                "store's kept writer left its seat, a pod of the published release holding its Lease, ready, and "
+                f"nobody a moved store's ({', '.join(free) or 'none moved'})" + ("" if passed else " ("
+                + "; ".join(ROLLS.seats(held) + ROLLS.held(free)) + ")"))
+    rolled_back_as_ruled(s, "the rollback", moved, seconds=max(5, 600 - round(time.time() - waited)),
+                         excused=[broker_set()] if one_way else (), across=across)
     for workload, (was, at) in sorted(leases.items()):
-        # The rollback rolls the database's set too: the holder raises its
-        # epoch on each new timeline, and that is no takeover
-        # (rollout.lease_kept; PR CI 49038371918, 49038635563).
-        now = (holder(workload), epoch_now(workload))
-        raised = took_over_records(workload, at, now[1])
-        lost = rollout.lease_kept((was, at), now, raised)
-        s.check(not lost, f"rolled back: the {workload}'s lease held by the same upgraded copy, its epoch raised "
-                f"only by it on a new database timeline, the copy made on the rolled-back release refused "
-                f"({was or 'no holder'} at {at} before; {now[0] or 'no holder'} at {now[1]} now"
+        # The rollback rolls the database's set too: the holder raises its epoch
+        # on each new timeline, no takeover (rollout.lease_kept; PR CI 49038371918,
+        # 49038635563). Across the grammar change no copy answers a probe's
+        # request: the epoch is the newest the store recorded a takeover at.
+        raised = recorded.setdefault(workload, took_over_records(workload, at, 2 ** 62)) if across else None
+        now = (ROLLS.holder(workload) if workload in free else holder(workload), max([at, *raised]) if across else epoch_now(workload))
+        raised = took_over_records(workload, at, now[1]) if raised is None else raised
+        lost = (rollout.ruled_moved.lease_free(workload, was, now[0], raised, ROLLS.watch.roll, IMAGE, FULL)
+                if workload in free else rollout.lease_kept((was, at), now, raised))
+        s.check(not lost, f"rolled back: the {workload}'s lease " + (
+            "held by nobody, no take seen but a kept copy's before the broker's last server was rolled back, each raise "
+            "such a take's or its first writer's on a new database timeline" if workload in free else "held by the same upgraded copy, its epoch raised "
+            "only by it on a new database timeline, the copy made on the rolled-back release refused")
+                + f" ({was or 'no holder'} at {at} before; {'no answered look' if now[0] is None else now[0] or 'no holder'} at {now[1]} now"
+                f"{', as its store recorded it' if across else ''}"
                 + (f", {len(raised)} raise(s) on a new timeline" if raised and not lost else "")
                 + (f"; {'; '.join(lost[:3])}" if lost else "") + ")")
     floor_held(s, "rolled back", rolled_back=True, due=sorted(leases))
-    if dash:
+    if dash and not across:
         session_read(s, dash, "rolled back")
     happens(lambda: not going_pods(), 300, every=5)
-    users = {component: got for component, got in volume_users().items() if component not in held}
-    if held:
-        s.note(f"rolled back: {', '.join(held)} held to their refusal, their users read after the second upgrade")
-    base_users = {component: got for component, got in base_users.items() if component not in held}
+    ROLLS.end(s, "the rollback", across=across, but=held, broker=not one_way)
+    logins.rolled_back()
+    # Across the grammar change the conductor's rollout may stand stalled, a
+    # copy of each release running: its users are read after the second
+    # upgrade, as a held workload's are.
+    unread = sorted(set(held) | ({"conductor"} if across else set()))
+    users = {component: got for component, got in volume_users().items() if component not in unread}
+    if unread:
+        s.note(f"rolled back: {', '.join(unread)} held to their refusal, their users read after the second upgrade")
+    base_users = {component: got for component, got in base_users.items() if component not in unread}
     if one_way:
         rest = {component: got for component, got in users.items() if component != "broker"}
         before = {component: got for component, got in base_users.items() if component != "broker"}
@@ -10387,7 +10608,7 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, b
                   f"{base_users.get('broker')}")
         rolled_back_broker_said("rolled back, every other set settled")
     else:
-        s.check(users == base_users, f"rolled back: the conductor, broker and database run as the published chart "
+        s.check(users == base_users, f"rolled back: the {', '.join(sorted(base_users))} run as the published chart "
                 f"ran them before the upgrade ({users}; before: {base_users})")
     each = {}
 
@@ -10410,17 +10631,19 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, b
                 readings.append((asked_at, max(holds[1] for holds in kept.values())))
             return len(kept) == servers and holds_to(kept, list(kept), still["owed"], mark)
         return on_every_server
-    card.check(happens(past(mark), 180, every=3),
-               f"rolled back: the stream appended to past {mark}, the last appended before the rollback, by the "
-               f"servers the rollback rolled, on every server "
-               f"({', '.join(f'{k}: {v}' for k, v in sorted(each.items()))})")
+    if not across:
+        card.check(happens(past(mark), 180, every=3),
+                   f"rolled back: the stream appended to past {mark}, the last appended before the rollback, by the "
+                   f"servers the rollback rolled, on every server "
+                   f"({', '.join(f'{k}: {v}' for k, v in sorted(each.items()))})")
     card.check(happens(kept_to(mark, record=not one_way), 180, every=3),
                f"rolled back: the stream holds every message its age limit ({age}) still owes, from "
                f"{still.get('owed')} to {mark}, the last appended before the rollback, on every server, none "
                f"missing (first, last, count: {kept})")
-    acknowledged = acks_again(int(time.time() * 1000), seconds=180)
-    card.check(acknowledged, "rolled back: the write driver acknowledged by the book and the lake")
-    if "bor" in leases:
+    acknowledged = None if across else acks_again(int(time.time() * 1000), seconds=180)
+    if not across:
+        card.check(acknowledged, "rolled back: the write driver acknowledged by the book and the lake")
+    if "bor" in leases and not across:
         s.check(acknowledged, "rolled back across the book's migration: a posting acknowledged by the book's "
                 "upgraded copies, the copy made on the rolled-back release refused")
 
@@ -10437,8 +10660,13 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, b
     made_again_since(card, rolled, "the rollback")
     asked_at = time.time()
     mark2, held_rolled_back = write_ahead_mark()
-    card.check(mark2 > mark, f"rolled back: at least two broker servers say the write-ahead stream has reached "
-               f"{mark2}, past {mark}, the last appended before the rollback (first, last, count: {held_rolled_back})")
+    if across:
+        s.note(f"rolled back: the write-ahead stream's mark read again, {mark2 or 'not read'}; {mark} before the "
+               f"rollback (first, last, count: {held_rolled_back})")
+    else:
+        card.check(mark2 > mark, f"rolled back: at least two broker servers say the write-ahead stream has reached "
+                   f"{mark2}, past {mark}, the last appended before the rollback (first, last, count: "
+                   f"{held_rolled_back})")
     # The second half holds the stream to mark2 where at least two servers
     # said it, and never to less than the mark before the rollback.
     upto = max(mark, mark2)
@@ -10453,6 +10681,7 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, b
     began = time.time()
     repository, _, tag = IMAGE.rpartition(":")
     images_on_every_node(s, "before the second upgrade")
+    ROLLS.begin(s, "the second upgrade", nobody=rollout.ruled_moved.none_raised_since(s, free, leases, recorded, took_over_records), again=lambda: rollout.ruled_moved.none_raised_since(s, free, leases, recorded, took_over_records, "after the second upgrade's first look"), ahead=[rollout.RULED_AHEAD[store] for store in moved])
     with HookLog("preflight") as preflight:
         upgraded = upgrade(f"image.repository={repository}", f"image.tag={tag}",
                            f"database.brought.patroniImage={POSTGRES_IMAGE}")
@@ -10467,8 +10696,11 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, b
     s.check(settled, "upgraded again: every member ready")
     if not settled:
         not_settled(s, "the second upgrade")
+        ROLLS.end(s, "the second upgrade", upgrade=True)
         raise SystemExit("the deployment did not settle after the second upgrade")
     upgrade_rolled_out(s, "the second upgrade")
+    ROLLS.end(s, "the second upgrade", upgrade=True)
+    logins.upgraded_again()
     floor_held(s, "upgraded again, the floor adopted")
     if happens(lambda: not going_pods(), 300, every=5):
         shape_marked("ha")
@@ -10767,14 +10999,19 @@ def write_scale(s):
 # ── Two writer groups (step 3d, stage G) ──────────────────────────────────
 
 # The internal topics a write is handed to its owning group on (the
-# resilience spec's section 6.7).
-WRITES_HANDED_ON = ("platform.lake.internal.record", "platform.book.internal.command")
+# resilience spec's section 6.7): the lake's writes of rows alone.
+WRITES_HANDED_ON = ("platform.lake.internal.record",)
+# The book's, which no member serves: its grant and its row stay in the
+# contract until 32.1.
+BOOK_INTERNAL = "platform.book.internal.command"
 
 
 def handed_on_counts():
     """Each internal hand-off topic's messages, by its subscription's queue
     group, as the broker's own monitoring counts them (`/connz`, on the
-    server's loopback)."""
+    server's loopback). A store serves the topic on its six-token subject,
+    `<topic>.<sender>.<owner>` (every sender, an owner), counted under its
+    topic (PR CI 50433152347: asked for the bare topic, none found)."""
     counts = {}
     for server in broker_servers():
         said = monitored(server, ["/connz?subs=detail&limit=4096"])
@@ -10783,10 +11020,18 @@ def handed_on_counts():
             continue
         for connection in json.loads(text).get("connections", []):
             for sub in connection.get("subscriptions_list_detail", []) or []:
-                if sub.get("subject") in WRITES_HANDED_ON:
-                    key = (sub["subject"], sub.get("qgroup", ""))
+                topic, _, tail = (sub.get("subject") or "").rpartition(".")
+                topic = topic.rpartition(".")[0]
+                if topic in (*WRITES_HANDED_ON, BOOK_INTERNAL) and tail:
+                    key = (topic, sub.get("qgroup", ""))
                     counts[key] = counts.get(key, 0) + int(sub.get("msgs", 0))
     return counts
+
+
+def book_acts_handed_on(counts):
+    """Each queue group of the book that serves its internal topic, with the
+    messages it took: none, since a book act is asked of its owner (M5 5.3)."""
+    return {group: n for (topic, group), n in counts.items() if topic == BOOK_INTERNAL}
 
 
 # The lake's control group's sweep, as lake-bin runs it (main.rs, "At start
@@ -11028,7 +11273,9 @@ def writer_groups(s):
             f"({p0} and {book_control})")
     s.check(acted.isdigit() and int(acted) > 0,
             f"writer groups: the driver's orders committed in P0 by the book's group 1 since ({acted} entries)")
-    # Handed on: each internal topic's messages to its group-1 queue group.
+    # Each internal topic's messages to its group-1 queue group. Only a lake
+    # write of rows is handed on. The book's group 1 was asked its own acts
+    # by their askers: its entries above, and none on the internal topic.
     # In `ha` a data plugin's lake writes reach every group by the lake's
     # write-ahead stream, never by a hand-off (section 6.1): there, group
     # 1's own place in the stream, moved since, says it took them.
@@ -11043,6 +11290,9 @@ def writer_groups(s):
             continue
         to_one = sum(n for (subject, group), n in counts.items() if subject == topic and group.endswith(".group-1"))
         s.check(to_one > 0, f"writer groups: writes handed to group 1 on {topic} ({to_one} as the broker counts)")
+    by_hand = book_acts_handed_on(counts)
+    s.check(not by_hand, f"writer groups: no member of the book serves {BOOK_INTERNAL}, so none took a message on it "
+            f"({by_hand or 'none'}, as the broker counts)")
     s.note(f"writer groups: the hand-offs by topic and queue group: {counts}")
     driver_rpo_held(s, "writer groups")
     print("G: two writer groups held", flush=True)
@@ -11055,6 +11305,8 @@ def main():
     if UPGRADE_FROM and PROFILE != "ha":
         raise SystemExit(f"the upgrade from the published chart runs in the ha profile, not {PROFILE}: "
                          "make e2e-cluster-k3d E2E_CLUSTER_TARGET=e2e-cluster-upgrade PROFILE=ha ...")
+    if said := reconfigure_parts.refused(RECONFIGURE_PART, PROFILE):
+        raise SystemExit(said)
     # The ha upgrade injects no class: what it holds is the upgrade.
     failures = asked or ([] if UPGRADE_FROM else DEFAULT_FAILURES[PROFILE])
     # Rebalance (step 3d) runs after the two writer groups, last: asked for
@@ -11094,6 +11346,8 @@ def main():
             upgraded_from_published(s)
         except SystemExit as stopped:
             s.check(False, f"the upgrade from the published chart: {stopped}")
+        finally:
+            ANSWERS.stop()
         if DRIVEN:
             try:
                 driver_rpo_held(s, "the whole run")
@@ -11137,10 +11391,11 @@ def main():
         except SystemExit as stopped:
             s.check(False, f"reader held: {stopped}")
         try:
-            reader_hands_on(s)
+            unkept_reads_answered(s)
         except SystemExit as stopped:
-            s.check(False, f"reader hands on: {stopped}")
+            s.check(False, f"served, not kept: {stopped}")
     if PROFILE == "reconfigure":
+        print(f"R: {reconfigure_parts.said(RECONFIGURE_PART)}", flush=True)
         try:
             reconfigure(s)
         except SystemExit as stopped:
@@ -11204,13 +11459,14 @@ def main():
             if PROFILE == "ha":
                 try:
                     second_database.lost_each(s, sys.modules[__name__])
+                    one_outcome.keyed_again(s, sys.modules[__name__], "second database")
                 except SystemExit as stopped:
                     s.check(False, f"second database: {stopped}")
         try:
             driver_history(s)
         except SystemExit as stopped:
             s.check(False, f"the write driver's record could not be read: {stopped}")
-    if PROFILE == "reconfigure":
+    if PROFILE == "reconfigure" and takes("the restore"):
         # Last: a restore to a time takes back what the driver wrote after
         # it, which every reading above holds kept.
         try:

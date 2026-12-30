@@ -23,7 +23,7 @@ use meridian_domain::v1::{
     LoginBackendAnswer, OidcProviderAnswer, RuntimeDatabaseAnswer,
 };
 
-use crate::cluster::{Cluster, Workload};
+use crate::cluster::{Cluster, Grant, Workload};
 
 /// How long a database that was at zero replicas gets to accept a connection.
 ///
@@ -60,7 +60,7 @@ pub struct Names {
     /// Where a browser reaches this deployment, which the components read
     /// rather than take from a values file nobody edited.
     pub addresses_secret: String,
-    pub own_binding: String,
+    pub own_grant: Grant,
     /// Restarted after the Secrets are written, in this order.
     pub restart: Vec<String>,
 }
@@ -192,7 +192,7 @@ impl FirstRun {
     /// work already done.
     pub async fn stand_down(&self) -> Result<(), String> {
         self.cluster
-            .drop_own_rights(&self.names.own_binding)
+            .drop_own_rights(&self.names.own_grant)
             .await
             .map_err(|failed| failed.to_string())
     }
@@ -455,7 +455,7 @@ impl FirstRun {
         // Last, and only after every step succeeded: a Job that gave these up
         // early could not finish, and one that never gives them up leaves a
         // right in the deployment that nothing needs (decisions/016).
-        match self.cluster.drop_own_rights(&self.names.own_binding).await {
+        match self.cluster.drop_own_rights(&self.names.own_grant).await {
             Ok(()) => {
                 steps.push("rights released".into());
                 applied.rights_released = true;

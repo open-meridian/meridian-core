@@ -269,6 +269,7 @@ async fn a_query_of_outcomes_is_answered_from_the_datasets_it_names() {
     let query = |sources: SourceChoice| {
         crate::reader::begin();
         let request = meridian_domain::v1::QueryLakeRequest {
+            instance_id: "reporting-1".into(),
             kind: "outcomes".into(),
             subjects: vec![SubjectRef {
                 entity_id: AAPL.into(),

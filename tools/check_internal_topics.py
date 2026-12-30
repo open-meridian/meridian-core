@@ -14,9 +14,11 @@ literals of the form `platform.<domain>.internal.<...>`, `format!` patterns
 included, and fails naming each one that matches no internal row. A literal
 matches a row when it has as many segments and each pair agrees: equal, or
 either a placeholder (`{partition}`) or `*`. Its domain may be a placeholder
-too (`platform.{domain}.internal.raise-shard.{group}`), matching every row it
-could name. A literal ending `.>` matches a row whose leading segments it
-gives.
+too (`platform.{domain}.internal.raise-shard`), matching every row it could
+name. A literal ending `.>` matches a row whose leading segments it gives. A
+row ending `.{group}` is matched without that token too: its request goes on
+the row less it, the writer group addressed in the owner segment
+(`…raise-shard.<sender>.g<n>`, M5 4.3).
 
 Usage:  python3 tools/check_internal_topics.py [--root .] | --self-test
 Exit:   0 every internal literal is a row, 1 one is not, 2 usage
@@ -36,6 +38,9 @@ SOURCES = "crates"
 SEGMENT = r"[A-Za-z0-9_{}*>:?-]+"
 INTERNAL_LITERAL = re.compile(rf"platform\.[a-z0-9{{}}_-]+\.internal(?:\.{SEGMENT})+")
 TEST_DIR_NAMES = {"tests"}
+# What 32.0's shared login held, granted from that list until v33 and used by
+# no code of core's.
+NOT_USED = "crates/member/src/broker/runtime_32_0.rs"
 RS_TEST_FILE = re.compile(r"\A(?:.+_test|test_.+|tests)\.rs\Z")
 # `#[cfg(test)]` and `#[cfg(all(test, ...))]`, never `#[cfg(not(test))]`.
 RUST_CFG_TEST = re.compile(r"#\[\s*cfg\s*\((?P<body>[^\]]*)\)\s*\]")
@@ -143,7 +148,8 @@ def live_code(text: str) -> str:
 
 
 def is_test_file(path: pathlib.Path) -> bool:
-    return any(part in TEST_DIR_NAMES for part in path.parts) or bool(RS_TEST_FILE.match(path.name))
+    return (any(part in TEST_DIR_NAMES for part in path.parts) or bool(RS_TEST_FILE.match(path.name))
+            or path.as_posix().endswith(NOT_USED))
 
 
 def internal_rows(topics: pathlib.Path) -> list[str]:
@@ -155,7 +161,14 @@ def _wild(segment: str) -> bool:
     return segment == "*" or (segment.startswith("{") and segment.endswith("}"))
 
 
+# A row's last token that addressed its writer group, which its six-token
+# request carries in the owner segment instead (M5 4.3).
+GROUP_TOKEN = "{group}"
+
+
 def matches(literal: str, row: str) -> bool:
+    if row.endswith("." + GROUP_TOKEN) and matches(literal, row[:-len(GROUP_TOKEN) - 1]):
+        return True
     said, wanted = literal.split("."), row.split(".")
     if said[-1] == ">":
         said = said[:-1]

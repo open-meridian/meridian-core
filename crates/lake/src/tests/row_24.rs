@@ -1,6 +1,6 @@
 //! Contract 31's row 24 removes `OVERLOADED` for a hand-off taken short (M5
 //! §13 item 13; the scale-out spec's 6.7, "in both profiles"), and F-P7 keeps
-//! it sent until v32 item 3 deletes the hand-off. `tools/interims.tsv` is what
+//! it sent until A2 (v32.2) deletes the hand-off. `tools/interims.tsv` is what
 //! v32's deletion works from, so each site sending it carries its
 //! interim marker for v32 naming row 24 (review-p31b-2 F1): every
 //! `refusal_retrying` of `Overloaded` with `HELD_RETRY_SECONDS` in the lake's
@@ -22,7 +22,7 @@ const NOT_ROW_24: &[(&str, &str, &str)] = &[
     (
         "store.rs",
         "on_the_bus",
-        "a write held by a move's switch past the hold (section 6.8), not a hand-off",
+        "a write held by a move's switch past the hold (section 6.8), and a refusal for load, not a hand-off",
     ),
     (
         "write_ahead.rs",

@@ -3719,7 +3719,7 @@
       "unit": "numbers in the control partition",
       "empty": "0 while nothing has written the control partition",
       "intent": "records the control partition's sequence in force",
-      "meaning": "the control partition's head when the entry was journalled",
+      "meaning": "the control partition's sequence in force: for an act an instruction can refuse, the one its gate read; for any other, the latest the member had read, lower than the one in force only while the control partition's database did not answer",
       "not_meaning": "the entry's own number",
       "filled": "decided",
       "filled_by": "bor",
@@ -19536,11 +19536,16 @@
         {
           "value": "ALERT_KIND_COMPLIANCE",
           "meaning": "compliance's own, through RaiseAlert (step 5's Q11)"
+        },
+        {
+          "value": "ALERT_KIND_RESTATEMENT_INCOMPLETE",
+          "meaning": "a later fact or withdrawal recorded whole, where what earlier acts put on the account's lots could not all be stated again; raised by the book, acknowledged by compliance for a person, never cleared by the book. A reader built before bundle 32.1 reads it as the number 4",
+          "since": "v32"
         }
       ],
       "empty": "never unspecified",
       "intent": "says what raised the alert (W11.34)",
-      "meaning": "an error-account allocation, a held booking, or compliance's own; v26 adds rule results to the same record",
+      "meaning": "an error-account allocation, a held booking, compliance's own, or a restatement left incomplete; v26 adds rule results to the same record",
       "not_meaning": "a severity",
       "filled": "decided",
       "filled_by": "bor",
@@ -20622,11 +20627,16 @@
         {
           "value": "ALERT_KIND_COMPLIANCE",
           "meaning": "compliance's own, through RaiseAlert (step 5's Q11)"
+        },
+        {
+          "value": "ALERT_KIND_RESTATEMENT_INCOMPLETE",
+          "meaning": "a later fact or withdrawal recorded whole, where what earlier acts put on the account's lots could not all be stated again; raised by the book, acknowledged by compliance for a person, never cleared by the book. A reader built before bundle 32.1 reads it as the number 4",
+          "since": "v32"
         }
       ],
       "empty": "compliance's own: a compliance plugin raises ALERT_KIND_COMPLIANCE, the other kinds being the book's",
       "intent": "says what raises the alert (W11.34)",
-      "meaning": "ALERT_KIND_COMPLIANCE from a compliance plugin; the book raises the other two itself",
+      "meaning": "ALERT_KIND_COMPLIANCE from a compliance plugin; the book raises every other kind itself, and refuses one sent here",
       "not_meaning": "a severity",
       "filled": "as-reported",
       "filled_by": "compliance",
@@ -20799,6 +20809,11 @@
         {
           "value": "ALERT_KIND_COMPLIANCE",
           "meaning": "compliance's own, through RaiseAlert (step 5's Q11)"
+        },
+        {
+          "value": "ALERT_KIND_RESTATEMENT_INCOMPLETE",
+          "meaning": "a later fact or withdrawal recorded whole, where what earlier acts put on the account's lots could not all be stated again; raised by the book, acknowledged by compliance for a person, never cleared by the book. A reader built before bundle 32.1 reads it as the number 4",
+          "since": "v32"
         }
       ],
       "empty": "unspecified for every kind",
@@ -26729,6 +26744,20 @@
       "store": "conductor"
     },
     {
+      "name": "meridian.v1.ShardTookOver.generation",
+      "type": "integer",
+      "unit": "generations of the shard's token",
+      "empty": "0 where the generation isn't said; a reader then keeps to the epoch alone",
+      "intent": "states the generation the shard's epoch was raised under (W8.3; bundle 32.1)",
+      "meaning": "as TakeShardReply.generation",
+      "not_meaning": "a count of takeovers",
+      "filled": "decided",
+      "filled_by": "lake",
+      "since": "v32",
+      "stability": "preview",
+      "store": "conductor"
+    },
+    {
       "name": "meridian.v1.TakeShardRequest.instance",
       "type": "text",
       "empty": "never empty",
@@ -26870,6 +26899,20 @@
       "filled": "decided",
       "filled_by": "lake",
       "since": "v30",
+      "stability": "preview",
+      "store": "conductor"
+    },
+    {
+      "name": "meridian.v1.TakeShardReply.generation",
+      "type": "integer",
+      "unit": "generations of the shard's token",
+      "empty": "0 where the generation isn't said; a reader then keeps to the epoch alone",
+      "intent": "gives the generation the shard's new epoch was raised under (W8.3; bundle 32.1)",
+      "meaning": "the first half of the shard's token, which is compared by generation, then epoch; two fields, never packed into one",
+      "not_meaning": "an owner map position, or a store partition's generation",
+      "filled": "decided",
+      "filled_by": "lake",
+      "since": "v32",
       "stability": "preview",
       "store": "conductor"
     },
@@ -39281,7 +39324,7 @@
       "type": "boolean",
       "empty": "false, with nothing else set, is the default too",
       "intent": "asks for the deployment's priority",
-      "meaning": "the datasets the deployment's priority orders for the data type and kind, with failover",
+      "meaning": "the datasets the deployment's priority orders for the data type and kind, with failover; for outcomes, an unset choice answers every entitled dataset, never a priority with failover",
       "not_meaning": "the first dataset the reader is entitled to",
       "filled": "as-reported",
       "filled_by": "reporting",
@@ -54277,7 +54320,7 @@
         },
         {
           "value": "REFUSAL_REASON_WRITER_FENCED",
-          "meaning": "beside UNAVAILABLE, retry_after_seconds 1: a write reached a holder fenced since it took the item, so its token is no longer the owner's; nothing was recorded, the facts say the owner where known as for REFUSAL_REASON_NOT_THE_OWNER, the words begin \"fenced:\", and the asker's bus asks once more",
+          "meaning": "beside UNAVAILABLE, retry_after_seconds 1: a write reached a holder fenced since it took the item, so its token is no longer the owner's; nothing of the refused part was recorded, the facts say the owner where known as for REFUSAL_REASON_NOT_THE_OWNER, the words begin \"fenced:\", and the asker's bus asks once more",
           "since": "v32"
         }
       ],
@@ -54331,13 +54374,20 @@
         }
       },
       "unit": "seconds",
-      "empty": "0 on every refusal but REFUSAL_REASON_OVERLOADED and REFUSAL_REASON_RATE_LIMITED",
-      "intent": "says how long to wait before sending a request refused for load again",
-      "meaning": "the refusing component's or the sidecar's estimate of when it will have room, at least 1 on a refusal for load (W4.4); gRPC's RetryInfo, as the MCP bounds' retry_after_seconds is",
+      "empty": "0 on every refusal that names no wait: one not for load, not of a reason whose entry names retry_after_seconds, and not of the three with no reason that the meaning lists; and on a write recorded in part that no idempotency key of its own finds again, whose words name what is left to send",
+      "intent": "says how long to wait before sending a refused request again",
+      "meaning": "set only where the whole call is safe to make again: nothing of it was recorded, or everything recorded of it is found again by the call's own idempotency key, or as rows unchanged, and never recorded twice; at least 1 on a refusal for load, the refusing component's or the sidecar's estimate of when it will have room (W4.4); as its reason's entry says, on an UNAVAILABLE refusal; and 1 on an UNAVAILABLE refusal with no reason whose request's item is owned elsewhere, whose hold ended before it could be served, or that nobody served before its deadline; gRPC's RetryInfo, as the MCP bounds' retry_after_seconds is",
       "not_meaning": "a promise that the request will then be answered, or a wait the sidecar does for the plugin",
       "filled": "decided",
       "filled_by": "sidecar",
       "since": "v30",
+      "changes": [
+        {
+          "version": "v32",
+          "kind": "clarified",
+          "what": "the UNAVAILABLE refusals that carry it are named: the reasons whose entries say so, and three with no reason (an item owned elsewhere, a hold that ended, nobody served before the deadline); and it is said to be set only where the whole call is safe to make again"
+        }
+      ],
       "stability": "preview",
       "store": "sidecar"
     },
@@ -60803,11 +60853,18 @@
       "name": "meridian.v1.OwnershipFacts.item",
       "type": "text",
       "empty": "never empty",
-      "intent": "names the item the request was routed by",
-      "meaning": "the item, in the owner map's form: P0, control, or a dataset and its slot range (dataset/lo-hi)",
+      "intent": "names the item the answer is about",
+      "meaning": "the item the answer is about, in the owner map's form: P0, control, or a dataset and its slot range (dataset/lo-hi); for a range, the one the request was routed by; for an account, the partition the member found it in: where the account has left the partition the request was routed by, the partition its close entry names, with that partition's owner and token where the member knows them",
       "not_meaning": "an account or an instrument",
       "filled": "decided",
       "since": "v31",
+      "changes": [
+        {
+          "version": "v32",
+          "kind": "clarified",
+          "what": "for an account that has left its partition, the partition its close entry names, not the one the request was routed by"
+        }
+      ],
       "stability": "preview",
       "store": "sidecar"
     },
@@ -62931,8 +62988,8 @@
       "name": "meridian.v1.RecordHoldingReply.resolved",
       "type": "boolean",
       "empty": "false for an unresolved row, which updates no position",
-      "intent": "says whether the row updated a position",
-      "meaning": "true when the row named an instrument; an unresolved row updates nothing until the deployment knows what it holds",
+      "intent": "says whether the row named an instrument",
+      "meaning": "true when the row named an instrument, also where the position already held what the row says and nothing moved; an unresolved row updates nothing until the deployment knows what it holds",
       "not_meaning": "that the row was refused",
       "filled": "decided",
       "filled_by": "street",

@@ -847,7 +847,7 @@ fn a_login_without_execute_on_the_raise_is_refused_naming_the_right() {
         ))
         .unwrap();
     match call(&mut login.client(), CONTROL_TIMELINE, None, 1, 2) {
-        Raise::Refused(words) => assert!(
+        Raise::NoRight(words) => assert!(
             words.contains("EXECUTE"),
             "the right the login lacks: {words}"
         ),

@@ -68,23 +68,26 @@ use std::sync::Mutex;
 /// The refusal's words (approved 2026-11-15).
 pub const WORDS: &str = "fenced: this shard's epoch is no longer the instance's";
 
-/// A store's writer group `group`'s ask to raise a shard's epoch (step 3d,
-/// checkpoint 5, item 32; core-internal): `domain` is `lake` or `book`. The
-/// lake's control writer asks each group's on its own, with the
-/// `ShardTookOver`, and answers a take only once every group has answered.
-pub fn raise_topic(domain: &str, group: u32) -> String {
-    format!("platform.{domain}.internal.raise-shard.{group}")
+/// A store's ask to raise a shard's epoch (step 3d, checkpoint 5, item 32;
+/// core-internal): `domain` is `lake` or `book`. The lake's control writer
+/// asks each writer group's on its own, addressed to [`raise_owner`] (M5
+/// 4.3: `…raise-shard.<sender>.g<n>`), with the `ShardTookOver`, and answers
+/// a take only once every group has answered.
+pub fn raise_topic(domain: &str) -> String {
+    format!("platform.{domain}.internal.raise-shard")
 }
 
-/// Whether `topic` is a writer group's ask to raise a shard's epoch.
+/// The owner a raise is addressed to and served for: writer group `group`
+/// (M5 4.2, `g<n>`), its member alone, never `any`.
+pub fn raise_owner(group: u32) -> String {
+    meridian_bus::routing::writer(group)
+}
+
+/// Whether `topic` is a store's ask to raise a shard's epoch.
 pub fn is_raise_topic(topic: &str) -> bool {
-    topic.rsplit_once('.').is_some_and(|(_, group)| {
-        group.parse::<u32>().is_ok_and(|group| {
-            ["lake", "book"]
-                .iter()
-                .any(|domain| raise_topic(domain, group) == topic)
-        })
-    })
+    ["lake", "book"]
+        .iter()
+        .any(|domain| raise_topic(domain) == topic)
 }
 
 /// How long the lake's control writer gives every writer group to confirm a
@@ -530,25 +533,30 @@ pub fn seat(
     table: &'static str,
     numbered: &BTreeMap<(String, u32), Held>,
 ) -> Result<usize, postgres::Error> {
-    durably(tx)?;
-    let mut made = 0;
-    for ((instance, shard), held) in numbered {
-        let changed = tx.execute(
-            &format!(
-                "INSERT INTO {table} (instance, shard, epoch, admit_through, admit_stream)
-                 VALUES ($1, $2, $3, $4, $5) ON CONFLICT (instance, shard) DO NOTHING"
-            ),
-            &[
-                instance,
-                &i64::from(*shard),
-                &(held.epoch as i64),
-                &(held.admit.through as i64),
-                &held.admit.stream,
-            ],
-        )?;
-        made += changed as usize;
+    if numbered.is_empty() {
+        return Ok(0);
     }
-    Ok(made)
+    durably(tx)?;
+    let (mut instances, mut shards) = (Vec::new(), Vec::new());
+    let (mut epochs, mut throughs, mut streams) = (Vec::new(), Vec::new(), Vec::new());
+    for ((instance, shard), held) in numbered {
+        instances.push(instance.as_str());
+        shards.push(i64::from(*shard));
+        epochs.push(held.epoch as i64);
+        throughs.push(held.admit.through as i64);
+        streams.push(held.admit.stream);
+    }
+    // One statement however many shards: its caller's time for it is one
+    // statement's, and never grows past it with their count.
+    let made = tx.execute(
+        &format!(
+            "INSERT INTO {table} (instance, shard, epoch, admit_through, admit_stream)
+             SELECT * FROM unnest($1::text[], $2::bigint[], $3::bigint[], $4::bigint[], $5::bigint[])
+             ON CONFLICT (instance, shard) DO NOTHING"
+        ),
+        &[&instances, &shards, &epochs, &throughs, &streams],
+    )?;
+    Ok(made as usize)
 }
 
 /// Each shard's highest epoch among takes' records (`ShardTookOver`
@@ -779,12 +787,14 @@ mod tests {
     }
 
     #[test]
-    fn a_raise_topic_is_a_store_s_and_a_group_s() {
-        assert!(is_raise_topic(&raise_topic("lake", 3)));
-        assert!(is_raise_topic(&raise_topic("book", 0)));
-        assert!(!is_raise_topic(&raise_topic("street", 0)));
+    fn a_raise_topic_is_a_store_s_and_its_owner_a_group_s() {
+        assert!(is_raise_topic(&raise_topic("lake")));
+        assert!(is_raise_topic(&raise_topic("book")));
+        assert!(!is_raise_topic(&raise_topic("street")));
         assert!(!is_raise_topic("platform.lake.internal.record"));
-        assert!(!is_raise_topic(&format!("{}x", raise_topic("lake", 1))));
+        assert!(!is_raise_topic("platform.lake.internal.raise-shard.1"));
+        assert!(meridian_bus::routing::takes_tail(&raise_topic("lake")));
+        assert_eq!(raise_owner(3), "g3");
     }
 
     #[test]

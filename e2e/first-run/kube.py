@@ -1,9 +1,13 @@
 """The Kubernetes API, as much of it as first run is allowed to use.
 
-Five calls: read and merge-patch a Secret, patch one NetworkPolicy, patch a
-Deployment and its scale, and delete a RoleBinding. Everything else is 404 and
+Six calls: read and merge-patch a Secret, patch one NetworkPolicy, patch a
+Deployment and its scale, and read and delete a RoleBinding. Everything else is 404 and
 is evidence in itself, because a Job that asked for anything else would be
 asking for something its Role does not name.
+
+A grant is answered as a cluster answers it: 404 for one that is not there,
+409 for a delete whose uid is not its own, and 403 to every call once no
+grant binds the Job.
 
 Over TLS with a certificate the harness generates, because that is how a pod
 reaches its own API server and the code under test verifies it. `GET
@@ -20,6 +24,10 @@ lock = threading.Lock()
 secrets = {}
 policies = {}
 deployments = {}
+# The Job's own grant, as the chart's hook makes it at release revision 1,
+# which the Job is told is its own; and the one by its former name, which
+# binds the same account to the same Role.
+bindings = {"first-run": "uid-of-its-own", "first-run-former": "uid-of-the-former"}
 deleted = []
 refused = []
 scaled = []
@@ -40,6 +48,15 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def forbidden(self):
+        """Whether no grant binds the Job, which is then answered 403."""
+        with lock:
+            if bindings:
+                return False
+            refused.append(f"{self.command} {self.path}")
+        self.reply(403, {"kind": "Status", "reason": "Forbidden", "code": 403})
+        return True
+
     def body(self):
         return json.loads(self.rfile.read(int(self.headers.get("content-length", 0))) or b"{}")
 
@@ -58,14 +75,26 @@ class Handler(BaseHTTPRequestHandler):
                     "deleted": deleted,
                     "refused": refused,
                 })
+        if self.forbidden():
+            return None
         found = SECRET.match(self.path)
         if found:
             with lock:
                 return self.reply(200, {"data": secrets.get(found.group(1), {})})
+        found = BINDING.match(self.path)
+        if found:
+            with lock:
+                uid = bindings.get(found.group(1))
+            if uid is None:
+                return self.reply(404, {"kind": "Status", "reason": "NotFound", "code": 404})
+            return self.reply(200, {"metadata": {
+                "uid": uid, "annotations": {"meridian.dev/release-revision": "1"}}})
         return self.not_here()
 
     def do_PATCH(self):
         body = self.body()
+        if self.forbidden():
+            return None
         # SCALE first, and with both of its groups: it names the kind as well
         # as the resource, and DEPLOYMENT would otherwise match a deployment's
         # scale path and record it as a restart.
@@ -84,11 +113,19 @@ class Handler(BaseHTTPRequestHandler):
         return self.not_here()
 
     def do_DELETE(self):
+        only = (self.body().get("preconditions") or {}).get("uid")
+        if self.forbidden():
+            return None
         found = BINDING.match(self.path)
         if found:
+            name = found.group(1)
             with lock:
-                deleted.append(found.group(1))
-            return self.reply(200, {"ok": True})
+                uid = bindings.get(name)
+                code = 404 if uid is None else 409 if only not in (None, uid) else 200
+                if code == 200:
+                    del bindings[name]
+                    deleted.append(name)
+            return self.reply(code, {"kind": "Status", "code": code})
         return self.not_here()
 
     def secret(self, name, body):
@@ -125,13 +162,14 @@ class Handler(BaseHTTPRequestHandler):
         print(self.command, self.path, flush=True)
 
 
-# The API itself is TLS, as a pod's is. The evidence is plain, on a port of
-# its own, so the runner reads what happened without holding a certificate.
-evidence = ThreadingHTTPServer(("0.0.0.0", 8080), Handler)
-threading.Thread(target=evidence.serve_forever, daemon=True).start()
+if __name__ == "__main__":
+    # The API itself is TLS, as a pod's is. The evidence is plain, on a port of
+    # its own, so the runner reads what happened without holding a certificate.
+    evidence = ThreadingHTTPServer(("0.0.0.0", 8080), Handler)
+    threading.Thread(target=evidence.serve_forever, daemon=True).start()
 
-server = ThreadingHTTPServer(("0.0.0.0", 8443), Handler)
-context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-context.load_cert_chain("/pki/tls.crt", "/pki/tls.key")
-server.socket = context.wrap_socket(server.socket, server_side=True)
-server.serve_forever()
+    server = ThreadingHTTPServer(("0.0.0.0", 8443), Handler)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain("/pki/tls.crt", "/pki/tls.key")
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    server.serve_forever()

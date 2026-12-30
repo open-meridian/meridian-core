@@ -19,7 +19,8 @@ use meridian_domain::v1::{
     RemovePluginRequest,
 };
 use meridian_first_run::cluster::ApiServer;
-use meridian_launcher_bin::launched::{DATASETS_ANNOTATION, INSTANCE_LABEL, LAUNCHED_SELECTOR};
+use meridian_launcher_bin::launched::{INSTANCE_LABEL, LAUNCHED_SELECTOR};
+use meridian_launcher_bin::launcher::entitled::annotated;
 use meridian_launcher_bin::launcher::turns::{create_in_turn, remove_in_turn, Removed};
 use meridian_launcher_bin::launcher::{
     archive_account, checked, identity_of, left_of, make_shards_account, manifest,
@@ -28,7 +29,7 @@ use meridian_launcher_bin::launcher::{
     with_shards, Kind, Objects, Removal, Shapes, StorageShapes, Workloads, CREATE_PLUGIN,
     REMOVE_PLUGIN,
 };
-use meridian_member::{bus_from_env, required, shutdown, var, Ready};
+use meridian_member::{bus_from_env, required, var, Ready};
 use prost::Message;
 
 fn main() {
@@ -320,8 +321,8 @@ impl Launcher {
         Ok(())
     }
 
-    /// Each launched plugin's entitled datasets written on its Deployment,
-    /// where they differ, for the broker's reconcile to grant their subjects
+    /// Each launched plugin's datasets, those it is entitled to and those it
+    /// declares, written on its Deployment where they differ, for the broker's reconcile to grant their subjects
     /// (contract v18, W10.1; approved 2026-10-10). Nothing restarts: the
     /// annotation is the Deployment's, not its pods'.
     async fn entitle(&self, event: &EntitlementsChangedEvent) -> Result<(), String> {
@@ -338,31 +339,24 @@ impl Launcher {
             ) else {
                 continue;
             };
-            let mut entitled: Vec<&str> = event
-                .entitlements
-                .iter()
-                .filter(|e| e.allowed && e.instance_id == instance)
-                .filter(|e| event.datasets.iter().any(|d| d.dataset == e.dataset))
-                .map(|e| e.dataset.as_str())
-                .collect();
-            entitled.sort();
-            entitled.dedup();
-            let wanted = entitled.join(",");
-            let held = metadata["annotations"][DATASETS_ANNOTATION]
-                .as_str()
-                .unwrap_or_default();
-            if held == wanted {
-                continue;
+            for (annotation, wanted) in annotated(event, instance) {
+                let held = metadata["annotations"][annotation]
+                    .as_str()
+                    .unwrap_or_default();
+                if held == wanted {
+                    continue;
+                }
+                self.api
+                    .annotate_deployment(name, annotation, &wanted)
+                    .await
+                    .map_err(|failed| failed.0)?;
+                tracing::info!(
+                    instance,
+                    annotation,
+                    datasets = wanted,
+                    "a plugin's datasets written"
+                );
             }
-            self.api
-                .annotate_deployment(name, DATASETS_ANNOTATION, &wanted)
-                .await
-                .map_err(|failed| failed.0)?;
-            tracing::info!(
-                instance,
-                datasets = wanted,
-                "a plugin's entitled datasets written"
-            );
         }
         Ok(())
     }
@@ -507,10 +501,25 @@ fn run() -> Result<(), String> {
         .build()
         .map_err(|failed| failed.to_string())?
         .block_on(async {
+            // Told to stop, heard from here on, before the bus and the wait:
+            // a standby told to stop holds nothing and stops at once, and a
+            // stop that lands while it takes the lease lets the take finish,
+            // then gives the lease up (ruled 2026-11-15). Unheard, a standby
+            // went on looking through its whole termination grace, took the
+            // lease its writer had let go, and was ended holding it (CI
+            // 52657159698).
+            let mut told = meridian_member::stopping();
             let bus = bus_from_env(&instance_id).await?;
-            let holding = member.wait_to_write(&bus).await?;
+            let Some(holding) = member.wait_to_write_unless(&bus, &mut told).await? else {
+                tracing::info!("stopping");
+                return Ok(());
+            };
             // The launcher keeps no store, so no epoch: its lease alone says
-            // which member launches, and a member that loses it stops.
+            // which member launches, and a member that loses it stops. Told to
+            // stop it is drained, with no fence to stop (M5 5.5): a plugin's
+            // Deployment being made or removed past the drain's bound may
+            // still reach the Kubernetes API after its lease is let go.
+            holding.stops_by(true, || ());
             holding.keep(|| 0, || Ok(0));
             // Not, or no longer, a development deployment: nothing it made live
             // stays (spec/live-plugin-development, ruling 2). The launcher
@@ -518,6 +527,7 @@ fn run() -> Result<(), String> {
             // after `development` is turned off. The catalogue keeps each
             // launch until an administrator stops it, which then succeeds with
             // nothing to remove.
+            // INTERIM(v33): the launcher asks the Kubernetes API for its live plugins once, holding its Lease, and one call not answered ends its process with the Lease left to lapse; main has it; ended by the same wait in place as the lake's steps after its take (reports/2026-12-24-pr254-upgrade-ha-red-4.md, row 3)
             if !launcher.development {
                 let live = launcher
                     .api
@@ -574,8 +584,12 @@ fn run() -> Result<(), String> {
                 }
             });
             tracing::info!(instance_id, "the launcher is serving");
-            ready.serving_on(&bus).await;
-            shutdown().await;
+            // A stop heard since the take -- while the live plugins were
+            // removed, or while the broker does not hold its subscriptions
+            // yet -- is kept, and answered here by letting the lease go.
+            if ready.serving_on_unless(&bus, &mut told).await {
+                drop(told.wait_for(|told| *told).await);
+            }
             tracing::info!("stopping");
             holding.release().await;
             Ok(())

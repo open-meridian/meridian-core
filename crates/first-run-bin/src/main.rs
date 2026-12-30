@@ -11,8 +11,10 @@
 //!   NetworkPolicy, restarts the named Deployments, and then deletes its own
 //!   RoleBinding.
 //!
-//! After that it exits, and nothing in the deployment holds a right to change
-//! the cluster (decisions/016). A deployment already configured starts this,
+//! After that it exits, and its right to change the cluster is gone
+//! (decisions/016), until an upgrade or a rollback binds it again for that
+//! revision's Job (deploy/chart/templates/first-run.yaml says which of them
+//! can leave it bound). A deployment already configured starts this,
 //! finds its work done, gives the rights up and exits, which is what makes a
 //! second install of the same release harmless.
 //!
@@ -26,7 +28,7 @@ use meridian_domain::v1::{
     CheckFirstRunAnswerRequest, DatabaseLogin, FirstRunSealingKey, LdapDirectoryAnswer,
     OidcProviderAnswer,
 };
-use meridian_first_run::cluster::ApiServer;
+use meridian_first_run::cluster::{ApiServer, Grant};
 use meridian_first_run::{
     BroughtServer, DatabaseProbe, DirectoryProbe, FirstRun, Names, ProviderProbe, Provision,
     Provisioner, SealingKey,
@@ -63,7 +65,11 @@ fn run() -> Result<(), String> {
         dashboard_oidc_secret: required("MERIDIAN_FIRST_RUN_OIDC_SECRET")?,
         ldap_bind_secret: required("MERIDIAN_FIRST_RUN_LDAP_SECRET")?,
         addresses_secret: required("MERIDIAN_FIRST_RUN_ADDRESSES_SECRET")?,
-        own_binding: required("MERIDIAN_FIRST_RUN_BINDING")?,
+        own_grant: Grant {
+            binding: required("MERIDIAN_FIRST_RUN_BINDING")?,
+            revision: required("MERIDIAN_FIRST_RUN_REVISION")?,
+            former: required("MERIDIAN_FIRST_RUN_FORMER_BINDING")?,
+        },
         restart: list("MERIDIAN_FIRST_RUN_RESTART"),
     };
 

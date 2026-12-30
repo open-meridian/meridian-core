@@ -192,6 +192,21 @@ impl PostgresStore {
         self.numbered_shards()
     }
 
+    /// Hold no token and no identity of a take from here, in any of
+    /// `stores`, a member's ([`meridian_changes::Fence::forget_taken`]).
+    /// Every store's looks excluded first and all held out until the last
+    /// has forgotten: a look puts the seat it took again into the member's
+    /// other stores ([`Self::follow_on`]) under its own store's exclusion
+    /// alone, so one still in flight as each forgot by itself left its take
+    /// in a store that had forgotten already. No look waits for another
+    /// store's exclusion under its own.
+    pub(crate) fn forget_taken_in(stores: &[&Self]) {
+        let _alone: Vec<_> = stores.iter().map(|store| store.watch.alone()).collect();
+        for store in stores {
+            store.fence.forget_taken();
+        }
+    }
+
     /// Whether a connection taken now is looked at before it is used: where
     /// the watch says its database's timeline moved, or a look is still to
     /// settle. Never under a caller's time (M2 4.6): refused by the
@@ -510,7 +525,8 @@ impl PostgresStore {
             let range: String = head.get(0);
             let held = meridian_changes::captured::stored(head.get(2), head.get(3));
             if held > self.fence.token_of(&range) {
-                self.learn_from_record(&range)?;
+                self.learn_from_record(&range)
+                    .map_err(StoreError::at_a_raise)?;
             }
         }
         Ok(())

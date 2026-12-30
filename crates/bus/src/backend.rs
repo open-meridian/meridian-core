@@ -98,13 +98,19 @@ pub fn refusal_with_facts(
     facts: &meridian_pb::v1::RefusalFacts,
     words: impl std::fmt::Display,
 ) -> String {
+    format!(
+        "{REFUSAL_REASON_PREFIX}{reason} {REFUSAL_FACTS}{}] {words}",
+        facts_hex(facts)
+    )
+}
+
+fn facts_hex(facts: &meridian_pb::v1::RefusalFacts) -> String {
     use prost::Message as _;
-    let hex: String = facts
+    facts
         .encode_to_vec()
         .iter()
         .map(|byte| format!("{byte:02x}"))
-        .collect();
-    format!("{REFUSAL_REASON_PREFIX}{reason} {REFUSAL_FACTS}{hex}] {words}")
+        .collect()
 }
 
 /// `refused` with `fields` named beside what it carries already, its facts
@@ -123,7 +129,9 @@ pub fn refusal_also_naming(refused: &str, fields: &[String]) -> String {
 /// The facts a refusal carries, where it carries any that read.
 pub fn refusal_facts(detail: &str) -> Option<meridian_pb::v1::RefusalFacts> {
     use prost::Message as _;
-    let rest = detail.strip_prefix(REFUSAL_REASON_PREFIX)?;
+    let rest = detail
+        .strip_prefix(REFUSAL_REASON_PREFIX)
+        .or_else(|| detail.strip_prefix(REFUSAL_STATUS_PREFIX))?;
     let (head, _) = rest.split_once("] ")?;
     let hex = head
         .split(' ')
@@ -165,6 +173,23 @@ pub fn refusal_status_retrying(
         "{REFUSAL_STATUS_PREFIX}{} {REFUSAL_RETRY}{}] {words}",
         status.word(),
         retry_after_seconds.max(1)
+    )
+}
+
+/// [`refusal_status_retrying`] carrying `facts` beside its words: a fenced
+/// writer's, until its reason is pinned (M5 5.3, the same facts on
+/// "fenced").
+pub fn refusal_status_with_facts(
+    status: RefusalStatus,
+    retry_after_seconds: u32,
+    facts: &meridian_pb::v1::RefusalFacts,
+    words: impl std::fmt::Display,
+) -> String {
+    format!(
+        "{REFUSAL_STATUS_PREFIX}{} {REFUSAL_RETRY}{} {REFUSAL_FACTS}{}] {words}",
+        status.word(),
+        retry_after_seconds.max(1),
+        facts_hex(facts)
     )
 }
 
@@ -651,7 +676,9 @@ pub fn read_refusal_status(detail: &str) -> Option<(RefusalStatus, Vec<String>, 
                     .filter(|field| !field.is_empty())
                     .map(str::to_string),
             );
-        } else if part.strip_prefix(REFUSAL_RETRY).is_none() {
+        } else if part.strip_prefix(REFUSAL_RETRY).is_none()
+            && part.strip_prefix(REFUSAL_FACTS).is_none()
+        {
             return None;
         }
     }
@@ -947,12 +974,60 @@ pub struct Withdrawn {
 pub type Settled<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), BusError>> + Send + 'a>>;
 
+/// How many delivered requests are not answered ([`Backend::answered`]).
+pub type Unanswered<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = usize> + Send + 'a>>;
+
+/// What a server of the broker has refused a member of one topic, on the
+/// connection the member has now ([`Backend::refused`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Refusals {
+    /// The connection counted on, by the client's count of those it has
+    /// made: a refusal said on another is not in these counts.
+    pub connection: u64,
+    /// The refusals of the member's subscription to the topic.
+    pub subscriptions: u64,
+    /// The refusals of a publish to the topic, one for each time a server
+    /// said it: a request refused again is counted again.
+    pub publishes: u64,
+    /// Whether the member has no connection now: the one counted on was
+    /// lost and the next is not made yet. Nothing is refused on none, and
+    /// nothing is taken either.
+    pub lost: bool,
+    /// Whether a server has refused the member's login since the connection
+    /// counted on was lost, none made since. One server's word at one
+    /// moment, never a verdict: [`Backend::login_refused`] asks each.
+    pub login: bool,
+}
+
+/// What the broker's servers answer a member's login, each asked at once
+/// ([`Backend::login_refused`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginAnswer {
+    /// At least one answered, and every one that answered refused it.
+    Refused,
+    /// One took it, or answered something other than a refusal of it.
+    NotRefused,
+    /// None answered: down, not found or not heard in time. No verdict.
+    NoAnswer,
+}
+
+/// The answer of [`Backend::login_refused`].
+pub type LoginAsked<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = LoginAnswer> + Send + 'a>>;
+
 /// A transport the bus can route onto.
 ///
 /// Deliberately narrow. Everything above this trait -- routing rules,
 /// correlation, request-reply -- is backend-independent, so a second backend
 /// implements transport and inherits the rest.
 pub trait Backend: Send + Sync {
+    /// The bytes one message may be at most: an answer that grows with a
+    /// deployment's data is paged to it. The broker's own default, 1 MiB,
+    /// where the backend knows of no other.
+    fn payload_most(&self) -> usize {
+        1024 * 1024
+    }
+
     /// Deliver to every matching subscriber. Returns the topic sequence.
     ///
     /// Never blocks on a slow subscriber: a full queue drops the message for
@@ -989,6 +1064,59 @@ pub trait Backend: Send + Sync {
         Box::pin(async move { Err(BusError::NoHandler(topic.to_string())) })
     }
 
+    /// Ask whoever serves `topic` for the owner segment `owner` (M5 4.2):
+    /// `g<n>`, `r<n>` or `any`. Defaulted to an unaddressed ask: a backend
+    /// with no wire has one member of everything.
+    fn request_to<'a>(
+        &'a self,
+        topic: &'a str,
+        owner: &'a str,
+        envelope: Envelope,
+        timeout: Duration,
+    ) -> Answer<'a> {
+        let _ = owner;
+        self.request(topic, envelope, timeout)
+    }
+
+    /// Offer `topic` to requests addressed `owner` alone (M5 4.2), one
+    /// member of the queue group `group` and `owner` taking each, until
+    /// [`Backend::leave_owner`]. Defaulted to nothing: an in-process
+    /// backend's router already answers every owner.
+    fn serve_owner(&self, topic: &str, group: &str, owner: &str, handler: Handler) {
+        let _ = (topic, group, owner, handler);
+    }
+
+    /// Stop offering every topic served to `owner`, before what was
+    /// delivered is answered (M5 5.5, the drain).
+    fn leave_owner(&self, owner: &str) {
+        let _ = owner;
+    }
+
+    /// Wait, `at_most`, for every request delivered here so far to be
+    /// answered, its answer handed to the broker: those of the topics told
+    /// to leave ([`Backend::leave_owner`]) up to the broker's hearing of it.
+    /// How many are not answered by then. Defaulted to none: an in-process
+    /// backend delivers nothing from elsewhere.
+    fn answered(&self, at_most: Duration) -> Unanswered<'_> {
+        let _ = at_most;
+        Box::pin(std::future::ready(0))
+    }
+
+    /// Send as `sender` from now on (M5 4.1): the sender segment of every
+    /// request. Defaulted to nothing: a backend with no wire names none.
+    fn send_as(&self, sender: &str) {
+        let _ = sender;
+    }
+
+    /// Keep time by `clock` from now on: the bus's, which it is given when
+    /// the bus is made. A backend that checks the requests it delivers
+    /// logs what it drops by it (M5 3.4). Defaulted to nothing: a backend
+    /// with no wire checks none.
+    fn keep_time_by(&self, clock: Arc<dyn meridian_clock::Clock>) {
+        let _ = clock;
+    }
+
+    // INTERIM(v32): the lake's hand-on of a write of rows asks one writer group by its header, and serves one, until A2 (v32.2) has each write's asker address its owners.
     /// Ask writer group `group` of whoever serves `topic` (step 3d; the
     /// resilience spec's section 6.7): a write handed to its partition's
     /// owner. Defaulted to an unaddressed ask: a backend with one member of
@@ -1067,6 +1195,41 @@ pub trait Backend: Send + Sync {
     fn subscribed_to<'a>(&'a self, topic: &'a str) -> Settled<'a> {
         let _ = topic;
         self.subscribed()
+    }
+
+    /// What a server of the broker has refused this member of `topic` on
+    /// the connection it has now ([`Refusals`]): read from a count the
+    /// backend already keeps, with no round trip. A broker that is down or
+    /// restarting refuses nothing: the count is of the connection, and
+    /// begins again with the next.
+    ///
+    /// Defaulted to nothing refused, on connection 0: a backend with no
+    /// wire has no server to refuse it.
+    fn refused(&self, topic: &str) -> Refusals {
+        let _ = topic;
+        Refusals::default()
+    }
+
+    /// Give up the connection to the broker and make it again: at a
+    /// broker of several servers, maybe at another, which may take what
+    /// this one refuses (M2 4.1.2). Every subscription is sent again on
+    /// the connection made, and what [`Backend::refused`] counts begins
+    /// again with it. Returns once the connection is given up, not once
+    /// the next is made: [`Refusals::connection`] says when it is.
+    ///
+    /// Defaulted to nothing: a backend with no wire has no connection.
+    fn reconnect(&self) -> Settled<'_> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Every server of the broker this member knows asked at once whether it
+    /// takes the member's login, each on a connection of its own dropped as
+    /// it is made: one round, on purpose (M2 4.1.2). The connection the
+    /// member has, or is making again, is not touched.
+    ///
+    /// Defaulted to no verdict: a backend with no wire has no server.
+    fn login_refused(&self) -> LoginAsked<'_> {
+        Box::pin(async { LoginAnswer::NoAnswer })
     }
 
     /// Leave what `what` names, from now on (step 3d, stage T's review,

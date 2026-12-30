@@ -10,10 +10,10 @@
 //! added or removed; `hash mod N` would move nearly all (Kafka's and NATS's
 //! warning). `control` is always group 0's, whatever the count.
 //!
-//! With one group, the default, group 0 owns every partition and nothing is
-//! handed on.
+//! With one group, the default, group 0 owns every partition and no act is
+//! another group's.
 
-use meridian_bus::constants::TOP;
+pub use meridian_bus::routing::range::{dataset_of, parse};
 use sha2::{Digest, Sha256};
 
 /// This member's writer group (`MERIDIAN_WRITER_GROUP`, approved
@@ -192,8 +192,8 @@ impl Groups {
         self.count
     }
 
-    /// Whether the store has more than one group: only then is anything
-    /// handed on.
+    /// Whether the store has more than one group: only then is any act
+    /// another group's.
     pub fn several(&self) -> bool {
         self.count > 1
     }
@@ -225,6 +225,17 @@ impl Groups {
             .by_partition
             .get(partition)?;
         (group < self.count).then_some(group)
+    }
+
+    /// `row` where it names its item's writer: none where the group it names
+    /// is past the count. That item is written by the group the count places
+    /// it in ([`Groups::owner_by`]), and the row's token is not that group's:
+    /// what the owner map says of it (migration 0051).
+    pub fn naming<'a>(
+        &self,
+        row: Option<&'a crate::assignment::Assigned>,
+    ) -> Option<&'a crate::assignment::Assigned> {
+        row.filter(|row| row.writer_group < self.count)
     }
 
     /// `partition` counted as changed though its writer group reads the
@@ -359,6 +370,17 @@ pub fn owner(partition: &str, count: u32) -> u32 {
         .unwrap_or(0)
 }
 
+/// The group of `count` that writes `item` of `store` where the record names
+/// none inside the count: a lake range's by its dataset, whose ranges stay
+/// with one group, any other item's by its own name. What its member writes
+/// by ([`Groups::owner_by`]), for the owner map to name.
+pub fn placed(store: &str, item: &str, count: u32) -> u32 {
+    match store {
+        "lake" => owner(dataset_of(item), count),
+        _ => owner(item, count),
+    }
+}
+
 /// A partition's weight for a group: the first eight bytes of SHA-256 over
 /// `<partition>/<group>`, a constant of the product.
 fn weight(partition: &str, group: u32) -> u64 {
@@ -366,34 +388,6 @@ fn weight(partition: &str, group: u32) -> u64 {
     let mut first = [0u8; 8];
     first.copy_from_slice(&digest[..8]);
     u64::from_be_bytes(first)
-}
-
-/// A partition ID read: its dataset and its range. An ID that does not end
-/// in a range is a dataset's full range.
-pub fn parse(partition: &str) -> (&str, u16, u16) {
-    if let Some((dataset, range)) = partition.rsplit_once('/') {
-        if let Some((lo, hi)) = range.split_once('-') {
-            let hex = |said: &str| {
-                (said.len() == 4
-                    && said
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
-                .then(|| u16::from_str_radix(said, 16).ok())
-                .flatten()
-            };
-            if let (Some(lo), Some(hi)) = (hex(lo), hex(hi)) {
-                if lo <= hi && !dataset.is_empty() {
-                    return (dataset, lo, hi);
-                }
-            }
-        }
-    }
-    (partition, 0, TOP)
-}
-
-/// The dataset a partition is a range of.
-pub fn dataset_of(partition: &str) -> &str {
-    parse(partition).0
 }
 
 #[cfg(test)]
@@ -428,6 +422,26 @@ mod tests {
         // Spread about evenly.
         let ones = two.iter().filter(|g| **g == 1).count();
         assert!((150..250).contains(&ones), "{ones} of 400 at group 1");
+    }
+
+    /// What the owner map names past a lowered count is what a member
+    /// writes by: a range by its dataset, as [`Groups::owner_by`] is asked.
+    #[test]
+    fn an_item_is_placed_as_its_member_places_it() {
+        for n in 0..32 {
+            let dataset = format!("feed-{n}:daily");
+            let range = format!("{dataset}/0000-7fff");
+            for count in 1..=4 {
+                let groups = Groups::new(0, count).unwrap();
+                assert_eq!(
+                    placed("lake", &range, count),
+                    groups.owner_by(&range, dataset_of(&range)),
+                );
+                assert_eq!(placed("lake", &dataset, count), owner(&dataset, count));
+                assert_eq!(placed("bor", &range, count), groups.owner(&range));
+            }
+        }
+        assert_eq!(placed("lake", crate::CONTROL, 4), 0);
     }
 
     #[test]

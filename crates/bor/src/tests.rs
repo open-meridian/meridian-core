@@ -2983,3 +2983,277 @@ async fn no_caller_sends_as_the_books_own_sender() {
     assert!(refused.contains("`book`"), "{refused}");
     assert!(store.journal(ACC).unwrap().is_empty());
 }
+
+/// M2 section 5 rule 5's bound (P-7 (b)): the writer's book held at its
+/// head answers from memory only within one lease duration of its
+/// database's last confirmation, a commit of its seat counted from its send.
+/// A raise elsewhere and the new owner's act, then the bound passing: the
+/// book is the record's, where the held one answered without limit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deposed_writers_held_book_answers_only_within_a_lease_duration_of_its_last_commit() {
+    let clocked = || {
+        Arc::new(Bus::single(
+            "operations-sample-1",
+            Arc::new(MemoryBackend::new()),
+            Arc::new(meridian_clock::ManualClock::at(1_757_462_400_000_000_000)),
+        ))
+    };
+    let store = Arc::new(MemoryStore::new());
+    let bus = clocked();
+    let writer = Arc::new(crate::writer::Writer::new(store.clone(), bus.clone()));
+    let held = meridian_changes::token::Token {
+        generation: 1,
+        epoch: 5,
+    };
+    let head = Arc::new(std::sync::Mutex::new(held));
+    let clock = Arc::new(meridian_clock::ManualClock::at(1_757_462_400_000_000_000));
+    writer.held_to(Arc::new(meridian_changes::held::Seat::one(
+        meridian_changes::held::Bound::new(
+            clock.clone() as Arc<dyn meridian_clock::Clock>,
+            std::time::Duration::from_secs(6),
+            move || held,
+            {
+                let head = head.clone();
+                move |held| {
+                    Ok(meridian_changes::held::Shown::of(
+                        *head.lock().unwrap(),
+                        held,
+                    ))
+                }
+            },
+        ),
+    )));
+    serve(bus.clone(), writer.clone() as Arc<dyn Store>, bus.clock());
+    resolving(&bus);
+    open(&bus).await;
+    let before = Store::book(writer.as_ref(), ACC).unwrap();
+
+    // Another takes the seat, raises the head and acts; this writer heard
+    // of none of it.
+    *head.lock().unwrap() = meridian_changes::token::Token {
+        generation: 1,
+        epoch: 9,
+    };
+    let other = clocked();
+    serve(other.clone(), store.clone(), other.clock());
+    resolving(&other);
+    send(
+        &other,
+        RECORD_BREAK,
+        "meridian.v1.RecordBreakRequest",
+        &aapl_break(),
+        Some(PERSON),
+    )
+    .await
+    .unwrap();
+    clock.advance(6_000_000_000 - 1);
+    assert_eq!(
+        Store::book(writer.as_ref(), ACC).unwrap().entries.len(),
+        before.entries.len(),
+        "within one lease duration of its commit's send: held, M2 6.3's limit"
+    );
+    clock.advance(1);
+    let after = Store::book(writer.as_ref(), ACC).unwrap();
+    assert_eq!(
+        after.breaks.len(),
+        before.breaks.len() + 1,
+        "past it, its head raised: the record's book, with the new owner's act"
+    );
+}
+
+/// review-b2-part1 F2: a book read past the bound makes its head read with
+/// the books' lock released, so another book read meanwhile goes on -- to
+/// the record, as one head read is already under way -- and never waits
+/// behind it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_head_read_past_the_bound_never_holds_another_book_read_back() {
+    let bus = Arc::new(Bus::single(
+        "operations-sample-1",
+        Arc::new(MemoryBackend::new()),
+        Arc::new(meridian_clock::ManualClock::at(1_757_462_400_000_000_000)),
+    ));
+    let store = Arc::new(MemoryStore::new());
+    let writer = Arc::new(crate::writer::Writer::new(store, bus.clone()));
+    let held = meridian_changes::token::Token {
+        generation: 1,
+        epoch: 5,
+    };
+    // The head read past the bound says it is under way, then waits to be
+    // let go.
+    let (under_way, reading) = std::sync::mpsc::channel::<()>();
+    let (let_go, waiting) = std::sync::mpsc::channel::<()>();
+    let waiting = std::sync::Mutex::new(waiting);
+    let clock = Arc::new(meridian_clock::ManualClock::at(1_757_462_400_000_000_000));
+    writer.held_to(Arc::new(meridian_changes::held::Seat::one(
+        meridian_changes::held::Bound::new(
+            clock.clone() as Arc<dyn meridian_clock::Clock>,
+            std::time::Duration::from_secs(6),
+            move || held,
+            move |_| {
+                let _ = under_way.send(());
+                let _ = waiting.lock().unwrap().recv();
+                Ok(meridian_changes::held::Shown::Held)
+            },
+        ),
+    )));
+    serve(bus.clone(), writer.clone() as Arc<dyn Store>, bus.clock());
+    resolving(&bus);
+    open(&bus).await;
+    clock.advance(6_000_000_000);
+    let first = {
+        let writer = writer.clone();
+        std::thread::spawn(move || Store::book(writer.as_ref(), ACC).map(|_| ()))
+    };
+    reading
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the first read's head read is under way");
+    let (answered, answer) = std::sync::mpsc::channel();
+    {
+        let writer = writer.clone();
+        std::thread::spawn(move || {
+            let _ = answered.send(Store::book(writer.as_ref(), ACC).map(|_| ()));
+        });
+    }
+    let second = answer.recv_timeout(std::time::Duration::from_secs(2));
+    let_go.send(()).unwrap();
+    first.join().unwrap().unwrap();
+    assert!(
+        matches!(second, Ok(Ok(()))),
+        "the second read answered from the record while the head read was under way: {second:?}"
+    );
+}
+
+/// A book writer held to a seat over one database on `clock`: the token
+/// held, and every head read counted and silent.
+fn held_silently(
+    writer: &crate::writer::Writer,
+    clock: Arc<meridian_clock::ManualClock>,
+    held: impl Fn() -> meridian_changes::token::Token + Send + Sync + 'static,
+) -> Arc<std::sync::atomic::AtomicU64> {
+    let reads = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    writer.held_to(Arc::new(meridian_changes::held::Seat::one(
+        meridian_changes::held::Bound::new(
+            clock as Arc<dyn meridian_clock::Clock>,
+            std::time::Duration::from_secs(6),
+            held,
+            {
+                let reads = reads.clone();
+                move |_| {
+                    reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Err("the database does not answer".to_string())
+                }
+            },
+        ),
+    )));
+    reads
+}
+
+const HELD_TOKEN: meridian_changes::token::Token = meridian_changes::token::Token {
+    generation: 1,
+    epoch: 5,
+};
+
+/// review-b2-part1 F11: an act committed confirms. With the database's head
+/// silent, the book held after it is answered from memory within one lease
+/// duration of the act's send, with no head read.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_act_committed_confirms_the_held_book_with_the_database_silent() {
+    let bus = Arc::new(Bus::single(
+        "operations-sample-1",
+        Arc::new(MemoryBackend::new()),
+        Arc::new(meridian_clock::ManualClock::at(1_757_462_400_000_000_000)),
+    ));
+    let writer = Arc::new(crate::writer::Writer::new(
+        Arc::new(MemoryStore::new()),
+        bus.clone(),
+    ));
+    let clock = Arc::new(meridian_clock::ManualClock::at(1_757_462_400_000_000_000));
+    let reads = held_silently(&writer, clock.clone(), || HELD_TOKEN);
+    serve(bus.clone(), writer.clone() as Arc<dyn Store>, bus.clock());
+    resolving(&bus);
+    open(&bus).await;
+    assert_eq!(writer.held().0, 1, "held");
+    clock.advance(6_000_000_000 - 1);
+    Store::book(writer.as_ref(), ACC).unwrap();
+    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+/// review-b2-part1 F11: the window is counted from the act's send, taken
+/// before it goes. Here the commit takes four seconds (the store under the
+/// writer stamps its own send four seconds on); two seconds after it, six
+/// from the send, the held book is the record's, after a head read.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_window_runs_from_the_acts_send_not_its_commit() {
+    let bus = Arc::new(Bus::single(
+        "operations-sample-1",
+        Arc::new(MemoryBackend::new()),
+        Arc::new(meridian_clock::ManualClock::at(1_757_462_400_000_000_000)),
+    ));
+    let clock = Arc::new(meridian_clock::ManualClock::at(1_757_462_400_000_000_000));
+    // The store under it: a writer whose own send moves the clock on four
+    // seconds, once -- the commit's time, after the outer send.
+    let under = Arc::new(crate::writer::Writer::new(
+        Arc::new(MemoryStore::new()),
+        bus.clone(),
+    ));
+    let slow = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    held_silently(&under, clock.clone(), {
+        let (clock, slow) = (clock.clone(), slow.clone());
+        move || {
+            if slow.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                clock.advance(4_000_000_000);
+            }
+            HELD_TOKEN
+        }
+    });
+    let writer = Arc::new(crate::writer::Writer::new(under, bus.clone()));
+    let reads = held_silently(&writer, clock.clone(), || HELD_TOKEN);
+    serve(bus.clone(), writer.clone() as Arc<dyn Store>, bus.clock());
+    resolving(&bus);
+    slow.store(true, std::sync::atomic::Ordering::SeqCst);
+    open(&bus).await;
+    assert!(
+        !slow.load(std::sync::atomic::Ordering::SeqCst),
+        "the commit took its time"
+    );
+    clock.advance(2_000_000_000);
+    Store::book(writer.as_ref(), ACC).unwrap();
+    assert_eq!(
+        reads.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "six seconds from the send: the head read, then the record"
+    );
+}
+
+/// review-b2-part1 F3: a head showing a higher token past the bound drops
+/// every book the writer holds, not only the one read: another holds the
+/// seat. The book read is held again from the record.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_head_raised_past_the_bound_drops_every_book_held() {
+    let bus = Arc::new(Bus::single(
+        "operations-sample-1",
+        Arc::new(MemoryBackend::new()),
+        Arc::new(meridian_clock::ManualClock::at(1_757_462_400_000_000_000)),
+    ));
+    let writer = Arc::new(crate::writer::Writer::new(
+        Arc::new(MemoryStore::new()),
+        bus.clone(),
+    ));
+    let clock = Arc::new(meridian_clock::ManualClock::at(1_757_462_400_000_000_000));
+    writer.held_to(Arc::new(meridian_changes::held::Seat::one(
+        meridian_changes::held::Bound::new(
+            clock.clone() as Arc<dyn meridian_clock::Clock>,
+            std::time::Duration::from_secs(6),
+            || HELD_TOKEN,
+            |_| Ok(meridian_changes::held::Shown::Higher),
+        ),
+    )));
+    serve(bus.clone(), writer.clone() as Arc<dyn Store>, bus.clock());
+    resolving(&bus);
+    open(&bus).await;
+    Store::book(writer.as_ref(), "ACC-2").unwrap();
+    assert_eq!(writer.held().0, 2, "both held");
+    clock.advance(6_000_000_000);
+    Store::book(writer.as_ref(), ACC).unwrap();
+    assert_eq!(writer.held().0, 1, "ACC-2 dropped with it; ACC held again");
+}

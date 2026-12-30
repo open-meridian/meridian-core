@@ -49,17 +49,20 @@ mod booked_children;
 pub mod booking;
 pub mod booking_service;
 pub mod cash;
+mod children_owed;
 pub mod conservation;
 pub mod control;
 pub mod dates;
 pub mod deadline;
 pub mod decide;
 pub mod execution_id;
+mod factor_reads;
 pub mod factors;
 pub mod fixed_income_backfill;
 pub mod group_commit;
 pub mod ids;
 pub mod journal;
+mod kept_unplaced;
 pub mod kill_gate;
 pub mod lifecycle;
 pub mod migrations;
@@ -72,6 +75,7 @@ pub mod orders;
 pub mod partition_moves;
 pub mod postgres;
 mod prior_reads;
+mod raw_records;
 pub mod reader;
 pub mod reads;
 pub mod service;
@@ -84,6 +88,8 @@ pub mod writer;
 
 mod memory;
 
+#[cfg(test)]
+mod by_id_alone_tests;
 #[cfg(test)]
 mod lifecycle_tests;
 #[cfg(test)]

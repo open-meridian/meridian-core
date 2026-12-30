@@ -331,6 +331,27 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("../migrations/0048_ownership_last_switch.sql"),
         then: None,
     },
+    Migration {
+        version: 49,
+        name: "ownership_map",
+        sql: include_str!("../migrations/0049_ownership_map.sql"),
+        then: None,
+    },
+    Migration {
+        version: 50,
+        name: "entitlements_by_instance",
+        sql: include_str!("../migrations/0050_entitlements_by_instance.sql"),
+        then: None,
+    },
+    // The owner map past a lowered count of writer groups (CTO batch
+    // 1226d): a row is answered its store's count too, and the seats are
+    // read beside it, so the map names the group that writes the row.
+    Migration {
+        version: 51,
+        name: "ownership_map_placed",
+        sql: include_str!("../migrations/0051_ownership_map_placed.sql"),
+        then: None,
+    },
 ];
 
 /// Migration 35 (decision 47, decisions/031): each user group and account

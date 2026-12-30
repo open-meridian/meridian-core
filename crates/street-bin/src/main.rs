@@ -139,6 +139,9 @@ fn run() -> Result<(), String> {
     meridian_member::serve_metrics();
     on_runtime(async {
         let bus = bus_from_env(&instance_id).await?;
+        // Its requests' sender segment is its component's name (M5 4.1), on
+        // a broker URL that names no user too.
+        bus.send_as("street")?;
         // A standby waits here (step 3b): following the writer's change log,
         // serving nothing, until it takes the lease. With no lease -- the
         // tolerant default, one member -- it writes at once, as it always has.
@@ -171,11 +174,14 @@ fn run() -> Result<(), String> {
                         .map(|_| ())
                         .map_err(|failed| format!("the street store's database: {failed}"))
                 },
-                |by| {
-                    postgres
-                        .take_over(by)
-                        .map_err(|failed| format!("the street store could not take over: {failed}"))
-                },
+                (
+                    |by| {
+                        postgres.take_over(by).map_err(|failed| {
+                            format!("the street store could not take over: {failed}")
+                        })
+                    },
+                    || postgres.forget_taken(),
+                ),
             )
         })?;
         let Some(epoch) = adopted else {
@@ -185,6 +191,9 @@ fn run() -> Result<(), String> {
         tracing::info!(epoch, "the street store writes under its epoch");
         let watched = postgres.clone();
         let writing = postgres.clone();
+        // Before its lease is let go, however it stops (M5 5.5).
+        let stopping = postgres.clone();
+        holding.stops_by(true, move || stopping.stop_committing());
         holding.keep(
             move || writing.epoch(),
             move || watched.head_epoch().map_err(|failed| failed.to_string()),

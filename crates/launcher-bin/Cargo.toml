@@ -30,4 +30,7 @@ tracing.workspace = true
 [dev-dependencies]
 # A plugin's repository, as the configuration store names it (the tests).
 meridian-config = { path = "../config" }
+# The contract and the catalogue the broker's grants are tested by.
+meridian-grants = { path = "../grants" }
+meridian-pb.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

@@ -20,6 +20,7 @@ from .shellouts import check_shellouts
 from .size import check_size
 from .transactions import check_transactions
 from .conformance import check_conformance
+from .hand_on import NAMES, check_hand_on, check_sender_rows
 from .write_paths import check_write_paths
 
 
@@ -552,6 +553,64 @@ def self_test() -> int:
         change({"tests/test_x.py": "class TestFill:\n    def test_kept(self): ...\n"},
                "fix\n\nFailing-First: tests/test_x.py::TestFill::test_kept[case-1]")
         expect("S7: a pytest id with its class and case holds", check_failing_first(root, "trunk", "fix-x") == [])
+
+        # A named file gone from the head: only a test this change made, and
+        # moved since, holds.
+        gone, line = "src/bin_a/broker.rs", "Failing-First: src/bin_a/broker.rs::keeps_the_fill"
+        a_test = "#[tokio::test(flavor = \"multi_thread\")]\nasync fn keeps_the_fill() {}\n"
+
+        def after_moving(to: dict[str, str], line: str = line, first: str = a_test,
+                         path: str = gone) -> tuple[list[str], list[str]]:
+            change({path: first}, f"the test\n\n{line}")
+            subprocess.run(["git", "-C", str(root), "rm", "-q", "--ignore-unmatch", path], check=True)
+            for at, text in to.items():
+                write(at, text)
+            subprocess.run(["git", *env, "-C", str(root), "commit", "-qm", "moved"], check=True)
+            notes: list[str] = []
+            return check_failing_first(root, "trunk", "the-fill", notes), notes
+
+        found, notes = after_moving({"src/one.rs": a_test})
+        expect("S7: a test this change made and moved, defined once, holds and is said",
+               found == [] and notes == [f"S7: `{line}`: {gone} moved to src/one.rs"])
+        found, notes = after_moving({"src/one.rs": "fn other() {}\n"})
+        expect("S7: a gone file whose test no touched file defines fails",
+               any("no file this change touches defines the test keeps_the_fill" in f for f in found) and notes == [])
+        found, _ = after_moving({"src/one.rs": a_test, "src/two.rs": a_test})
+        expect("S7: a gone file whose test two files define fails, naming both",
+               any("is defined 2 times, in src/one.rs, src/two.rs" in f for f in found))
+        for said, text in [
+            ("a comment", f"// {a_test.replace(chr(10), ' ')}\n/* {a_test} */\nfn other() {{}}\n"),
+            ("a string", f'const T: &str = r#"\n{a_test}"#;\n'),
+            ("a helper", "async fn keeps_the_fill() {}\n"),
+            ("a longer name", a_test.replace("keeps_the_fill", "keeps_the_fill_twice")),
+        ]:
+            found, _ = after_moving({"src/one.rs": text})
+            expect(f"S7: a gone file's test named only in {said} fails",
+                   any("defines the test keeps_the_fill" in f for f in found))
+        found, _ = after_moving({"src/one.rs": "// keeps_the_fill\n"})
+        expect("S7: the file that only names a gone file's test is said",
+               any("named, but not as that test, in src/one.rs" in f for f in found))
+        found, _ = after_moving({"src/one.rs": a_test}, first="fn other() {}\n")
+        expect("S7: a line whose commit never had the test fails",
+               any("which carries the line, has no src/bin_a/broker.rs with keeps_the_fill in it" in f for f in found))
+        found, _ = after_moving({"src/one.rs": a_test}, line="Failing-First: src/a_tests.rs::keeps_the_fill",
+                                path=test_file)
+        expect("S7: a gone file older than the change fails",
+               any("src/a_tests.rs is older than this change" in f for f in found))
+        in_module = "mod fills {\n    #[test]\n    fn keeps_the_fill() {}\n}\nmod others {}\n"
+        for held_there, at, text in [(True, "src/one.rs", in_module), (True, "src/fills.rs", a_test),
+                                     (False, "src/one.rs", a_test),
+                                     (False, "src/one.rs", "mod fills {}\n" + a_test)]:
+            found, _ = after_moving({at: text}, line=f"Failing-First: {gone}::fills::keeps_the_fill", first=in_module)
+            expect(f"S7: a moved test named by its module, in {at}, {'holds' if held_there else 'fails'} by it",
+                   (found == []) is held_there)
+        cased = "class TestFill:\n    @pytest.mark.parametrize('n', [1])\n    def test_kept(self, n): ...\n"
+        for held_there, text in [(True, cased), (False, cased.replace("    @pytest.mark.parametrize('n', [1])\n", "")),
+                                 (False, cased.replace("TestFill", "TestOther")),
+                                 (False, f"T = {cased!r}\n")]:
+            found, _ = after_moving({"tests/test_y.py": text}, path="tests/test_x.py", first=cased,
+                                    line="Failing-First: tests/test_x.py::TestFill::test_kept[1]")
+            expect("S7: a moved pytest id resolves by its class and its cases, or fails", (found == []) is held_there)
         expect("S7: a base that is not there fails rather than passing unread",
                any("not a commit here" in f for f in check_failing_first(root, "origin/nowhere", "fix-x")))
 
@@ -984,6 +1043,61 @@ def self_test() -> int:
         expect("S11: an exception removed with no trailer fails",
                any("write_path_exceptions changed with no `Baseline-Change:`" in f
                    for f in check_baselines(root, dict(cfg, **gone), "HEAD~1")))
+
+        # T5: what handed a request on stays out, each name planted in turn.
+        plants = ("self.bus.hand_on(e)", "Bus::hand_on(&bus, e)", "owners::named_by_the_record(g)",
+                  "bor::serve_opens(&bus, d)", "mover.handing_opens(o)", "moves::opens_handed_on(b)",
+                  'let t = "platform.lake.internal.read-from-writer";', "meridian_bus::owners::hand_to(1)",
+                  "hand_to_named(1)", "crate::owners::NOT_THIS_GROUPS", "owners::answered_here()",
+                  "use meridian_bus::owners::{TAKE_SHARD, handed};", "h.get(WRITER_GROUP_HEADER)",
+                  'h.get("Meridian-Writer-Group")', "b.request_to_group(t, e, w, 1)", "b.serve_group(t, q, 1, h)",
+                  "bus.hand_writes_on(1, w)", "bus.route_writes_by(o)", "bus.hand_to_owner(1, t, e)",
+                  "hand_unless_refusing(r, t, e)", "bus.stop_writing_here(l)", "bus.refuse_from_here()",
+                  "bus.refused_once_fenced(t, h)", 'format!("{t} {NO_LONGER_WRITES}")', "serve(INTERNAL_RECORD)",
+                  'serve("platform.lake.internal.record")', "bus.serve(INTERNAL_COMMAND, q, h)",
+                  'bus.request("platform.book.internal.command", e)', 'get("http://a"); bus.hand_on(e);',
+                  """get(r#"a "//" b"#, '"', "//"); bus.hand_on(e); // \"""")
+        gone = tuple(name._replace(held=()) for name in NAMES)
+        for plant in plants:
+            write("crates/h/src/h.rs", f"fn f() {{\n    {plant}\n}}\n")
+            expect(f"T5: `{plant}` in shipped code fails",
+                   [f for f in check_hand_on(root, gone) if "crates/h/src/h.rs:2: " in f] != [])
+        write("crates/bus/src/b.rs", "impl Bus {\n    pub fn hand_on(&self) {}\n}\n")
+        expect("T5: the bus's `hand_on` defined again fails",
+               any("crates/bus/src/b.rs:2: " in f for f in check_hand_on(root, gone)))
+        write("crates/bus/src/b.rs", "")
+        write("crates/h/src/h.rs", "// bus.hand_on(e)\nfn hand_on(q: &Q) {\n    q.0.hand_on();\n    scratch::answered_here(c);\n"
+                                   "    self.handed(e);\n}\n#[cfg(test)]\nmod tests {\n    fn t() { bus.hand_on(e); }\n}\n")
+        write("crates/sim/src/s.rs", "fn refuse_from_here() {}\n")
+        expect("T5: another's function of the name, a comment, a test and the simulation hold",
+               check_hand_on(root, gone) == [])
+        opened = "#[cfg(test)]\nmod tests {\n    fn t() { split('{', \"http://{\", r#\"{\"{\"#); } // {\n}\n"
+        write("crates/h/src/h.rs", opened + "fn f() { bus.hand_on(e); }\n")
+        expect("T5: code after a test module whose literals open braces is read",
+               any("crates/h/src/h.rs:5: " in f for f in check_hand_on(root, gone)))
+        kept = tuple(name._replace(held=("crates/h/src/h.rs",)) for name in NAMES if "header" in name.said)
+        held = "fn f() { b.serve_group(t, q, 1, h); }\n"
+        for says, marker in (("no marker", ""), ("a marker of another end", "// INTERIM(v32): the hand-on, until later\n"),
+                             ("a marker of another thing", "// INTERIM(v32): the stream, until A2\n")):
+            write("crates/h/src/h.rs", marker + held)
+            expect(f"T5: a name in its listed file with {says} fails",
+                   any("with no `INTERIM(vNN)" in f for f in check_hand_on(root, kept)))
+        write("crates/h/src/h.rs", "// INTERIM(v32): the hand-on, until A2\n" + held)
+        expect("T5: a name in its listed file with its marker holds", check_hand_on(root, kept) == [])
+        write("crates/h/src/h.rs", "fn f() {}\n")
+        expect("T5: a listed file that no longer holds the name fails",
+               any("no longer holds" in f for f in check_hand_on(root, kept)))
+
+        # T20: the register, by what it held of the interim identity and holds of the login `runtime`.
+        login = "v33\tcrates/member/src/broker/runtime_32_0.rs\tthe login `runtime` is kept until v33\n"
+        for planted, holds in ((login, True), ("", False),
+                               (login + "v32\tcrates/bus/src/inbox.rs\tthe credential that asked\n", False),
+                               (login + "v32\tcrates/lake/src/tests/shards.rs\tdeleted with the reply-inbox check.\n", False),
+                               (login + "v32\tcrates/bus/src/sender.rs\tthe four ask on `_INBOX.runtime.`\n", False),
+                               (login + "v32\tcrates/bus/src/nats.rs\tthe lake's hand-on, until A2\n", True)):
+            write("tools/interims.tsv", planted)
+            expect(f"T20: a register of {planted.splitlines()[1:] or planted!r} {'holds' if holds else 'fails'}",
+                   (check_sender_rows(root, cfg) == []) == holds)
 
     for name in failed:
         print(f"FAIL  {name}", file=sys.stderr)

@@ -39,7 +39,7 @@ impl HotStore {
                 }
             }
         }
-        self.apply(&mut self.layer(), partition, rows.iter());
+        self.apply(&mut self.layer(), partition, rows.iter(), &BTreeSet::new());
     }
 
     /// Everything held of a dataset dropped: a reader's partition whose

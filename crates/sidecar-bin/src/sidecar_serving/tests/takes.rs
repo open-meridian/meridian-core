@@ -105,13 +105,18 @@ async fn deployment() -> Deployment {
     let broker = Arc::new(Broker::default());
     let bus = bus_as(&broker, "lake");
     // The book's one writer group, raising a shard's epoch when asked.
-    bus.serve(
-        &meridian_changes::shard_fence::raise_topic("book", 0),
+    bus.serve_for(
+        &meridian_changes::shard_fence::raise_topic("book"),
+        &meridian_changes::shard_fence::raise_owner(0),
         |envelope| {
             let took = meridian_domain::v1::ShardTookOver::decode(&envelope.payload[..]).unwrap();
             Ok((
                 "meridian.v1.TakeShardReply".into(),
-                meridian_domain::v1::TakeShardReply { epoch: took.epoch }.encode_to_vec(),
+                meridian_domain::v1::TakeShardReply {
+                    epoch: took.epoch,
+                    generation: 0,
+                }
+                .encode_to_vec(),
             ))
         },
     );
@@ -122,6 +127,7 @@ async fn deployment() -> Deployment {
             meridian_domain::v1::PluginConfiguration::default().encode_to_vec(),
         ))
     });
+    answers_the_map(&bus, || {});
     let lake = {
         let bus = Arc::clone(&bus);
         tokio::spawn(async move {

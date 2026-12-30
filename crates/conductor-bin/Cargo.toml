@@ -46,11 +46,12 @@ tracing.workspace = true
 meridian-member = { path = "../member", features = ["fakes"] }
 # The stores' own names and topics the tests hold these modules to: each
 # store's change log's names (the replicas check), the book's and the lake's
-# routing (parity), and the in-process world and the platform's suites.
+# routing (parity), what every store refuses of a plugin (parity), and the in-process world and the platform's suites.
 meridian-bor = { path = "../bor" }
 meridian-lake = { path = "../lake" }
 meridian-street = { path = "../street" }
 meridian-instrument = { path = "../instrument" }
+meridian-analytics = { path = "../analytics" }
 meridian-sidecar = { path = "../sidecar" }
 # The dashboard's database the preflight's suite opens, and its access the
 # wiring test reads.

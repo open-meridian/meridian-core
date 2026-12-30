@@ -27,11 +27,13 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use meridian_bus::read_after::{
     answered_by_primary, answering_after, answering_from_primary, behind, primary_answered_part,
 };
+use meridian_changes::assignment::Assigned;
+use meridian_changes::not_begun::NotBegun;
 use meridian_changes::{ReadChangesReply, ReadError};
 use meridian_domain::v1::{EntitlementsChangedEvent, SourcePriority};
 
@@ -111,6 +113,7 @@ pub struct ReaderStore {
     primary: Arc<dyn Store>,
     replica: Option<Arc<dyn Store>>,
     applied: Applied,
+    not_begun: OnceLock<Arc<NotBegun>>,
 }
 
 impl ReaderStore {
@@ -128,7 +131,35 @@ impl ReaderStore {
             primary,
             replica,
             applied,
+            not_begun: OnceLock::new(),
         })
+    }
+
+    /// Say what `not_begun` holds is not begun, as it stands at each ask of a
+    /// head: a reader's of several databases, handed once, before its first
+    /// read, as each store it reads is
+    /// ([`crate::PostgresStore::refuse_not_begun`]).
+    pub fn refuse_not_begun(&self, not_begun: &Arc<NotBegun>) {
+        let _ = self.not_begun.set(Arc::clone(not_begun));
+    }
+
+    /// Each of `datasets` this member has not begun, or a range of it, with
+    /// why its head is not known here. Asked before what is applied: an item
+    /// begun between the two has its position by then.
+    fn not_begun(&self, datasets: &[String]) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        let Some(left) = self.not_begun.get() else {
+            return out;
+        };
+        for item in left.names() {
+            let of = |dataset: &&String| crate::range::is_of(&item, dataset);
+            for dataset in datasets.iter().filter(of) {
+                if let Some(why) = left.refuses(&item) {
+                    out.entry(dataset.clone()).or_insert(why);
+                }
+            }
+        }
+        out
     }
 
     /// Where a read of now is answered: the hot layer, or the primary past
@@ -322,6 +353,17 @@ impl Store for ReaderStore {
         Err(written())
     }
 
+    /// A reader writes no range, whatever a write was addressed.
+    fn answers_as_routed(&self, _: &str, _: Option<u32>) -> Result<()> {
+        Err(written())
+    }
+
+    fn row_of_owner(&self, item: &str) -> Result<Option<Assigned>> {
+        self.primary.row_of_owner(item)
+    }
+
+    fn says_owner(&self, _: &[String]) {}
+
     fn record(&self, _: &str, _: Vec<Observation>, _: i64) -> Result<Recorded> {
         Err(written())
     }
@@ -403,7 +445,12 @@ impl Store for ReaderStore {
         self.answered_at(|store| store.heads(), |_| true)
     }
 
+    /// Refused where one is not begun, by name: with no head, it would read
+    /// as one never written (M2 section 5 rule 8).
     fn heads_of(&self, datasets: &[String]) -> Result<BTreeMap<String, u64>> {
+        if let Some((_, why)) = self.not_begun(datasets).pop_first() {
+            return Err(StoreError::Unavailable(why));
+        }
         self.answered_at(
             |store| store.heads_of(datasets),
             |partition| crate::range::is_of_any(partition, datasets),
@@ -413,7 +460,8 @@ impl Store for ReaderStore {
     /// What this member has applied; and for a read of the record's past no
     /// replica will answer, the primary's, so a session's next read is not
     /// answered behind it. Asked before the read's cut-off: what is recorded
-    /// after them is past the mark, and what they count is not cut off.
+    /// after them is past the mark, and what they count is not cut off. One
+    /// not begun, or whose head the primary could not read, is said unread.
     fn heads_apart(
         &self,
         datasets: &[String],
@@ -422,13 +470,20 @@ impl Store for ReaderStore {
         if answering_from_primary() {
             return self.primary.heads_apart(datasets);
         }
+        let not_begun = self.not_begun(datasets).into_iter();
+        let mut unread: BTreeMap<String, String> = not_begun
+            .map(|(dataset, why)| (dataset, StoreError::Unavailable(why).to_string()))
+            .collect();
         let mut heads = (self.applied)();
         heads.retain(|partition, _| crate::range::is_of_any(partition, datasets));
         if of_the_past && self.replica_reached().is_none() {
-            // One it could not read stays at what this member has applied.
-            heads.extend(self.primary.heads_apart(datasets).0);
+            let (said, silent) = self.primary.heads_apart(datasets);
+            heads.extend(said);
+            for (dataset, why) in silent {
+                unread.entry(dataset).or_insert(why);
+            }
         }
-        (heads, BTreeMap::new())
+        (heads, unread)
     }
 
     fn counts(&self) -> Result<BTreeMap<String, (u64, u64)>> {
@@ -615,8 +670,24 @@ impl Store for ReaderStore {
         Err(written())
     }
 
+    /// It takes nothing over, so it holds nothing to forget.
+    fn forget_taken(&self) {}
+
     fn head_epoch(&self) -> Result<u64> {
         self.primary.head_epoch()
+    }
+
+    /// A reader holds no token (rules 6 and 7): absent, and its head
+    /// confirms nothing (review-b2-part1 F10).
+    fn token(&self) -> meridian_changes::token::Token {
+        meridian_changes::token::Token::default()
+    }
+
+    fn head_shows(
+        &self,
+        _held: meridian_changes::token::Token,
+    ) -> Result<meridian_changes::held::Shown> {
+        Ok(meridian_changes::held::Shown::Other)
     }
 
     fn read_changes(

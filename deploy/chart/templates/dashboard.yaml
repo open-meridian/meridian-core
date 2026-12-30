@@ -81,6 +81,8 @@ spec:
               containerPort: 8080
             {{- with (include "meridian-runtime.metricsPort" .) }}{{ . | nindent 12 }}{{- end }}
           env:
+            - name: MERIDIAN_RELEASE
+              value: {{ include "meridian-runtime.fullname" $ | quote }}
             - name: MERIDIAN_INSTANCE_ID
               value: {{ .Values.dashboard.instanceId | quote }}
             - name: MERIDIAN_DASHBOARD_LISTEN

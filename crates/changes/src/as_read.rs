@@ -16,12 +16,23 @@ use meridian_clock::Deadline;
 
 use crate::answering;
 use crate::assignment::{self, Assigned, Item, Mover};
+use crate::generation::Unread;
 use crate::last_switch;
 use crate::seat::{self, silent, silent_where_cancelled, Seat};
 use crate::token::Token;
 
 /// How a session on the record is opened.
 pub type OpenRecord = dyn Fn() -> Result<postgres::Client, String> + Send + Sync;
+
+/// [`OpenRecord`], a session refused for a right its login lacks told by its
+/// type.
+pub type OpenByType = dyn Fn() -> Result<postgres::Client, Unread> + Send + Sync;
+
+/// `open`'s sessions, none of its refusals told as a right lacked.
+pub fn by_type(open: &Arc<OpenRecord>) -> Arc<OpenByType> {
+    let open = Arc::clone(open);
+    Arc::new(move || open().map_err(Unread::Failed))
+}
 
 /// A session `open` makes for an ask given a time, or that the record is
 /// silent.
@@ -47,9 +58,9 @@ pub const ANSWERS_WITHIN: Duration = Duration::from_millis(750);
 /// record with many items is slow, not silent.
 pub const LISTS_WITHIN: Duration = crate::serving::STATEMENT_TIMEOUT;
 
-/// The reads given up on and still waiting on their server, at most: past
-/// it a read is refused unasked, so a record that takes connections and
-/// never answers can't gather threads.
+/// The reads given up on and still waiting on their server, each past its
+/// own bound, at most: past it a read is refused unasked, so a record that
+/// takes connections and never answers can't gather threads.
 const UNANSWERED_AT_MOST: usize = 32;
 
 static ASKING: AtomicUsize = AtomicUsize::new(0);
@@ -91,7 +102,8 @@ impl Asks {
         self.within(ANSWERS_WITHIN, look)
     }
 
-    /// [`Self::in_time`], waited for no longer than `bound`.
+    /// [`Self::in_time`], waited for no longer than `bound`, nor than its
+    /// caller's own time ([`answering::until`]).
     pub fn within<T: Send + 'static>(
         &self,
         bound: Duration,
@@ -112,9 +124,22 @@ impl Asks {
         open: &Arc<OpenRecord>,
         read: impl FnOnce(&mut postgres::Client) -> Result<T, String> + Send + 'static,
     ) -> Result<T, String> {
+        self.list_in_time_by_type(&by_type(open), read)
+            .map_err(|unread| unread.to_string())
+    }
+
+    /// [`Self::list_in_time`], a session refused for a right its login lacks
+    /// told by its type and never as the record's silence.
+    pub fn list_in_time_by_type<T: Send + 'static>(
+        &self,
+        open: &Arc<OpenByType>,
+        read: impl FnOnce(&mut postgres::Client) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, Unread> {
         let (answers_within, answered_by) = answering::within(ANSWERS_WITHIN);
         let (lists_within, listed_by) = answering::within(LISTS_WITHIN);
-        let asked = self.began(answered_by);
+        let lists_until = Deadline::after(LISTS_WITHIN);
+        let asked = in_its_callers_time(answered_by)
+            .and_then(|()| self.began(Deadline::after(ANSWERS_WITHIN)));
         let ask = Ask(self.clone(), asked.map_err(|why| silent(&why))?);
         let (say, said) = mpsc::channel();
         let open = Arc::clone(open);
@@ -122,15 +147,23 @@ impl Asks {
             .name("record-list".into())
             .spawn(move || {
                 answering::given_up_at(answered_by);
-                let read = opened(&*open).and_then(|mut client| {
+                let mut lacks = None;
+                let opening = || {
+                    open().map_err(|failed| {
+                        lacks = failed.no_right().then(|| failed.clone());
+                        failed.to_string()
+                    })
+                };
+                let read = opened(opening).and_then(|mut client| {
                     client
                         .simple_query("SELECT 1")
                         .map_err(|failed| silent(&failed.to_string()))?;
-                    ask.waited_for_until(listed_by);
+                    ask.waited_for_until(lists_until);
                     answering::given_up_at(listed_by);
                     let _ = say.send(None);
                     read(&mut client).map_err(silent_where_cancelled)
                 });
+                let read = read.map_err(|failed| lacks.unwrap_or(Unread::Failed(failed)));
                 let _ = say.send(Some(read));
                 drop(ask);
             })
@@ -141,18 +174,17 @@ impl Asks {
                 Ok(Some(read)) => return read,
                 Ok(None) => (within, until) = (lists_within, listed_by),
                 Err(_) => {
-                    return Err(silent(&format!(
-                        "not answered within {} ms",
-                        within.as_millis()
-                    )))
+                    let failed = format!("not answered within {} ms", within.as_millis());
+                    return Err(Unread::Failed(silent(&failed)));
                 }
             }
         }
     }
 
-    /// One more ask, waited for until `until`, its number: none while
+    /// One more ask, its own bound ending at `until`, its number: none while
     /// [`UNANSWERED_AT_MOST`] are given up on and still waiting. One within
-    /// its time is not counted, so many at once are refused nothing.
+    /// its own bound is not counted, whenever its caller ended it, so many at
+    /// once are refused nothing.
     fn began(&self, until: Deadline) -> Result<u64, String> {
         let mut waiting = self.0.lock().expect("the asks poisoned");
         let given_up = waiting
@@ -168,11 +200,19 @@ impl Asks {
     }
 }
 
+/// Refused where nothing is left until `end`, an ask's caller's.
+fn in_its_callers_time(end: Deadline) -> Result<(), String> {
+    match end.left().is_zero() {
+        true => Err(seat::CALLERS_TIME_SPENT.to_string()),
+        false => Ok(()),
+    }
+}
+
 /// An ask of a database, over when dropped: answered, refused or panicked.
 struct Ask(Asks, u64);
 
 impl Ask {
-    /// Waited for until `until` from here on, where it is not given up on
+    /// Its own bound ends at `until` from here on, where it is not given up on
     /// yet: its database has answered, and is slow, not silent.
     fn waited_for_until(&self, until: Deadline) {
         let mut waiting = self.0 .0.lock().expect("the asks poisoned");
@@ -205,21 +245,24 @@ fn each_within<'a, T: Send + 'static, L: FnOnce() -> T + Send + 'static>(
     looks: impl IntoIterator<Item = (&'a Asks, L)>,
 ) -> impl Iterator<Item = Result<T, String>> {
     let (answer, answers) = mpsc::channel();
-    let until = Deadline::after(bound);
+    let (within, until) = answering::within(bound);
+    let own = Deadline::after(bound);
     let mut asked = 0;
     for (asks, look) in looks {
         asked += 1;
-        let begun = asks.began(until).and_then(|ask| {
-            let (ask, answer) = (Ask(asks.clone(), ask), answer.clone());
-            std::thread::Builder::new()
-                .name("database-read".into())
-                .spawn(move || {
-                    let _ask = ask;
-                    answering::given_up_at(until);
-                    let _ = answer.send(Ok(look()));
-                })
-                .map_err(|failed| failed.to_string())
-        });
+        let begun = in_its_callers_time(until)
+            .and_then(|()| asks.began(own))
+            .and_then(|ask| {
+                let (ask, answer) = (Ask(asks.clone(), ask), answer.clone());
+                std::thread::Builder::new()
+                    .name("database-read".into())
+                    .spawn(move || {
+                        let _ask = ask;
+                        answering::given_up_at(until);
+                        let _ = answer.send(Ok(look()));
+                    })
+                    .map_err(|failed| failed.to_string())
+            });
         if let Err(why) = begun {
             let _ = answer.send(Err(why));
         }
@@ -227,7 +270,7 @@ fn each_within<'a, T: Send + 'static, L: FnOnce() -> T + Send + 'static>(
     (0..asked).map(move |_| {
         answers
             .recv_timeout(until.left())
-            .unwrap_or_else(|_| Err(format!("not answered within {} ms", bound.as_millis())))
+            .unwrap_or_else(|_| Err(format!("not answered within {} ms", within.as_millis())))
     })
 }
 
@@ -477,6 +520,69 @@ mod tests {
         let words = looked.unwrap_err();
         assert!(words.contains("other databases"), "{words}");
         assert!(!words.contains(seat::CONTROL_SILENT), "{words}");
+    }
+
+    /// An ask made in its caller's own time is waited for no longer than what
+    /// is left of it, on whichever thread it is read.
+    #[test]
+    fn an_ask_is_given_up_on_at_its_callers_end() {
+        let (_held, silent) = std::sync::mpsc::channel::<()>();
+        let began = std::time::Instant::now();
+        let asks = Asks::default();
+        let asked = answering::until(Deadline::after(Duration::from_millis(100)), || {
+            asks.in_time(move || silent.recv_timeout(Duration::from_secs(3)))
+        });
+        assert!(asked.is_err());
+        assert!(began.elapsed() < Duration::from_millis(400));
+    }
+
+    /// An ask with nothing left of its caller's time is refused unasked, and
+    /// said so: its database is not called silent for it.
+    #[test]
+    fn an_ask_with_its_callers_time_spent_is_refused_unasked() {
+        let asks = Asks::default();
+        let (looks, asked) = mpsc::channel();
+        let opens = looks.clone();
+        let open: Arc<OpenRecord> = Arc::new(move || {
+            let _ = opens.send("listed");
+            Err("not opened".to_string())
+        });
+        let (looked, listed) = answering::until(Deadline::after(Duration::ZERO), || {
+            let looked = asks.in_time(move || looks.send("looked").is_ok());
+            (looked, asks.list_in_time(&open, |_| Ok(())))
+        });
+        for words in [silent(&looked.unwrap_err()), listed.unwrap_err()] {
+            assert!(words.contains("its caller's time was spent"), "{words}");
+            assert!(!words.contains(seat::CONTROL_SILENT), "{words}");
+        }
+        // Each dropped with nothing said, whichever thread had it.
+        drop(open);
+        assert_eq!(asked.recv(), Err(mpsc::RecvError), "asked");
+    }
+
+    /// Asks ended by their callers refuse no other ask of a database that is
+    /// slow and answers, until each is past its own bound.
+    #[test]
+    fn asks_ended_by_their_callers_are_not_given_up_on() {
+        let asks = Asks::default();
+        let (_held, slow) = mpsc::channel::<()>();
+        let slow = Arc::new(Mutex::new(slow));
+        let began = Instant::now();
+        let look = || {
+            let slow = Arc::clone(&slow);
+            move || drop(slow.lock().map(|slow| slow.recv()))
+        };
+        let many = (0..UNANSWERED_AT_MOST).map(|_| (&asks, look()));
+        let mut ended = answering::until(Deadline::after(Duration::from_millis(100)), || {
+            each_in_time(many)
+        });
+        assert!(ended.all(|answer| answer.is_err()));
+        assert!(began.elapsed() < ANSWERS_WITHIN, "ended by their callers");
+        assert_eq!(asks.in_time(|| true), Ok(true));
+        // One more, waited for to its own bound, which is after each of theirs.
+        assert!(asks.in_time(look()).is_err());
+        let refused = asks.in_time(|| true).unwrap_err();
+        assert!(refused.contains("are not answered"), "{refused}");
     }
 
     /// A database that never answers holds up no other's answer, and asked

@@ -225,9 +225,38 @@ impl PostgresStore {
             .map_err(StoreError::Unavailable)
     }
 
+    /// Hold nothing of a take whose attempt did not come through
+    /// ([`meridian_changes::captured::Writer::forget_taken`]).
+    pub fn forget_taken(&self) {
+        self.writer.forget_taken();
+    }
+
+    /// Commit nothing more ([`meridian_changes::captured::Writer::stop`]).
+    pub fn stop_committing(&self) {
+        self.writer.stop();
+    }
+
     /// The epoch this writer commits under; 0 before it adopts one.
     pub fn epoch(&self) -> u64 {
         self.writer.epoch()
+    }
+
+    /// The token this writer commits under, both parts (M2 3.1); absent
+    /// before it adopts one.
+    pub fn token(&self) -> meridian_changes::token::Token {
+        self.writer.token()
+    }
+
+    /// The store's head row now compared with `held`, the whole token, in
+    /// the statement that reads it: what M2 section 5 rule 5's bound reads
+    /// past the bound to confirm the token held
+    /// ([`meridian_changes::held::Bound`]; review-b2-part1 F8).
+    pub fn head_shows(
+        &self,
+        held: meridian_changes::token::Token,
+    ) -> Result<meridian_changes::held::Shown> {
+        let mut conn = self.conn()?;
+        CHANGES.head_shows(&mut *conn, held).map_err(unavailable)
     }
 
     /// The store's watch on its database's identity: what a test marks

@@ -12,6 +12,12 @@ use meridian_domain::v1::{RecordObservationsReply, RecordPricesRequest};
 const STREAM: &str = "LAKE_WRITE_AHEAD";
 
 fn written(sequence: u64, instance: &str, prices: Vec<Price>) -> Taken {
+    let key = prices
+        .first()
+        .and_then(|price| price.meta.as_ref()?.source.as_ref())
+        .and_then(|source| source.dataset.split_once(':'))
+        .map_or("none", |(_, key)| key);
+    let dataset = format!("{instance}:{key}");
     let mut envelope = envelope(instance, true, "");
     envelope.payload_type = "meridian.v1.RecordPricesRequest".into();
     envelope.payload = RecordPricesRequest {
@@ -26,7 +32,7 @@ fn written(sequence: u64, instance: &str, prices: Vec<Price>) -> Taken {
         reply_to: Some(format!("_INBOX.test.{sequence}")),
         after: None,
         envelope,
-        dataset: String::new(),
+        dataset,
         timeout_ms: None,
     }
 }
@@ -384,7 +390,7 @@ async fn writes_from_the_stream_are_recorded_with_its_position_and_answered_as_t
         .1
         .as_ref()
         .unwrap_err()
-        .contains("not the instance recording it"));
+        .contains("not the instance whose credential sent this request"));
     let third = reply(&answers[2].1);
     assert_eq!((third.recorded, third.restated, third.unchanged), (1, 1, 0));
     assert_eq!(third.watermark.unwrap().partitions[0].sequence, 3);
@@ -406,6 +412,105 @@ async fn writes_from_the_stream_are_recorded_with_its_position_and_answered_as_t
             assert_eq!(amount(&price), amount_said);
         }
     }
+}
+
+/// M5 3.4: a write's subject names the credential that published it, and
+/// one whose envelope names another publisher is refused as an unreadable
+/// one is: nothing of it recorded, its place passed, the write behind it
+/// taken; and counted against the credential that sent it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_whose_envelope_names_another_than_its_subjects_instance_is_refused_and_passed() {
+    use meridian_bus::sender::{dropped_from, Dropped};
+    let h = harness();
+    let mut writer =
+        tokio::task::block_in_place(|| Writer::start(h.lake.clone(), STREAM, 0)).unwrap();
+    let forged = |sequence: u64, sent_by: &str, amount: &str| {
+        let rows = vec![close("coinbase-1", "BTC:07", BTC, "2026-10-07", amount)];
+        let mut write = written(sequence, "coinbase-1", rows);
+        write.dataset = format!("{sent_by}:daily");
+        write
+    };
+    let before = dropped_from("forger-1", Dropped::Publisher);
+    let answers = tokio::task::block_in_place(|| {
+        writer.take(vec![
+            forged(1, "forger-1", "1"),
+            // A subject of no dataset's names no credential.
+            Taken {
+                dataset: String::new(),
+                ..forged(2, "forger-1", "2")
+            },
+            forged(3, "coinbase-1", "62000.5"),
+        ])
+    })
+    .unwrap();
+    for (_, answer) in &answers[..2] {
+        let words = answer.as_ref().unwrap_err();
+        let reason = meridian_bus::read_refusal(words).map(|(reason, _)| reason);
+        assert_eq!(
+            reason,
+            Some(meridian_pb::v1::RefusalReason::SenderMismatch as i32)
+        );
+        assert_eq!(
+            meridian_bus::refusal_fields(words),
+            ["publisher_instance_id"]
+        );
+    }
+    assert_eq!(reply(&answers[2].1).recorded, 1, "the first of its row key");
+    assert_eq!(writer.position().unwrap().sequence, 3);
+    assert_eq!(dropped_from("forger-1", Dropped::Publisher), before + 1);
+}
+
+/// M5 3.4, step 5: a field core alone says is refused of a write of the
+/// stream as of a request, its batch whole: no row beside it is recorded,
+/// its place passed, and it is counted once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_streams_write_setting_a_field_core_alone_says_is_refused_whole() {
+    use meridian_bus::sender::{dropped_from, Dropped};
+    let h = harness();
+    let mut writer =
+        tokio::task::block_in_place(|| Writer::start(h.lake.clone(), STREAM, 0)).unwrap();
+    let own = close("coinbase-1", "BTC:07", BTC, "2026-10-07", "1");
+    let mut set = close("coinbase-1", "BTC:08", BTC, "2026-10-08", "2");
+    set.meta.as_mut().unwrap().sent_at_ns = NOW;
+    let before = dropped_from("coinbase-1", Dropped::CoreOnly);
+    let answers = tokio::task::block_in_place(|| {
+        writer.take(vec![
+            written(1, "coinbase-1", vec![own.clone(), set]),
+            written(2, "coinbase-1", vec![own]),
+        ])
+    })
+    .unwrap();
+    let words = answers[0].1.as_ref().unwrap_err();
+    assert_eq!(
+        meridian_bus::read_refusal(words).map(|(reason, _)| reason),
+        Some(meridian_pb::v1::RefusalReason::CoreOnlyField as i32)
+    );
+    assert_eq!(
+        meridian_bus::refusal_fields(words),
+        ["prices[1].meta.sent_at_ns"]
+    );
+    assert_eq!(reply(&answers[1].1).recorded, 1, "the first of its row key");
+    assert_eq!(dropped_from("coinbase-1", Dropped::CoreOnly), before + 1);
+}
+
+/// M5 3.4, step 6: a write's handler is given its subject's instance as its
+/// verified sender, so a row's `Source.instance_id` is held to it, and the
+/// refusal counted once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_streams_write_is_answered_as_its_subjects_instance() {
+    use meridian_bus::sender::{dropped_from, Dropped};
+    let h = harness();
+    let mut writer =
+        tokio::task::block_in_place(|| Writer::start(h.lake.clone(), STREAM, 0)).unwrap();
+    let before = dropped_from("sourced-1", Dropped::Publisher);
+    let rows = vec![close("coinbase-1", "BTC:07", BTC, "2026-10-07", "1")];
+    let write = written(1, "sourced-1", rows);
+    let answers = tokio::task::block_in_place(|| writer.take(vec![write])).unwrap();
+    assert_eq!(
+        meridian_bus::refusal_fields(answers[0].1.as_ref().unwrap_err()),
+        ["prices[0].meta.source.instance_id"]
+    );
+    assert_eq!(dropped_from("sourced-1", Dropped::Publisher), before + 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

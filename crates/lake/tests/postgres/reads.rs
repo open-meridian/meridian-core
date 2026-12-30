@@ -224,13 +224,13 @@ fn with_the_record_wired_a_read_asks_no_database_the_record_does_not_name() {
     );
 }
 
-/// Group 1's seat taken in the record by `holder` -- a failover -- and the
-/// lake's heads in database 1 raised to its items' tokens by group 1's
-/// store there, as its writer's take does (M2 4.1 steps 1 and 2).
+/// The seat of `store`'s group taken in the record by `holder` -- a failover
+/// -- and the heads in its database raised to its items' tokens by it, as
+/// its writer's take does (M2 4.1 steps 1 and 2).
 pub(super) fn failed_over(record: &Scratch, store: &PostgresStore, holder: &str) {
     let seat = meridian_changes::seat::Seat {
         store: "lake".into(),
-        writer_group: 1,
+        writer_group: store.groups().mine(),
         writer_groups: 2,
     };
     let taken =

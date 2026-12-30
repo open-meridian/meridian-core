@@ -175,9 +175,11 @@ impl Renewal {
 
 /// Whether `topic` is sent through an API server outage, past the Lease's
 /// renew deadline: a lake record write -- the writes a shard's epoch fences
-/// -- its write-ahead stream's subject, or a read, which changes nothing.
+/// -- a range's split, its write-ahead stream's subject, or a read, which
+/// changes nothing.
 pub fn sent_on_unrenewed(topic: &str) -> bool {
     meridian_bus::owners::is_record_write(topic)
+        || topic == meridian_bus::owners::SPLIT_PARTITION
         || meridian_bus::write_ahead::dataset_of_subject(topic).is_some()
         || topic.split('.').nth(2) == Some("query")
 }
@@ -1541,6 +1543,7 @@ pub(crate) mod tests {
         // (review c5a M1): a want's renewal, a ticket, its liveness wait.
         let gate = send_gate(a_renewal.lock().unwrap().clone().expect("a's renewal"));
         assert!(gate("platform.lake.command.record-prices").is_ok());
+        assert!(gate(meridian_bus::owners::SPLIT_PARTITION).is_ok());
         assert!(gate("platform.lake.internal.write-ahead.feed-1.prices").is_ok());
         assert!(gate("platform.lake.query.read-observations").is_ok());
         for held_back in [
@@ -1994,7 +1997,11 @@ pub(crate) mod tests {
             asking.lock().unwrap().push((request, meta.shard_epoch));
             Ok((
                 "meridian.v1.TakeShardReply".into(),
-                meridian_domain::v1::TakeShardReply { epoch: 7 }.encode_to_vec(),
+                meridian_domain::v1::TakeShardReply {
+                    epoch: 7,
+                    generation: 0,
+                }
+                .encode_to_vec(),
             ))
         });
         let seen = Arc::new(Mutex::new(None));
@@ -2099,7 +2106,11 @@ pub(crate) mod tests {
                 .map_err(|refused| format!("fenced: {refused:?}"))?;
             Ok((
                 "meridian.v1.TakeShardReply".into(),
-                meridian_domain::v1::TakeShardReply { epoch }.encode_to_vec(),
+                meridian_domain::v1::TakeShardReply {
+                    epoch,
+                    generation: 0,
+                }
+                .encode_to_vec(),
             ))
         });
         bus

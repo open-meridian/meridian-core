@@ -72,16 +72,34 @@ impl World {
                     if ask.write || !self.named.iter().any(|n| n.0 == item && n.1 == mark.0) {
                         wrong = Some(format!("from memory at {}", mark.0));
                     }
-                    if self.store.heads[&item] > mark.0 {
-                        // M2 6.3's known gap, by route (DL 2026-12-08).
+                    let mut raised = self.raises.get(&item).into_iter().flatten();
+                    if let Some((_, at)) = raised.find(|(t, _)| *t > mark.0) {
+                        // M2 6.3's window, inside the bound, by route.
                         let member = &self.members[name];
-                        self.count(if Member::within(member.cut, now()) {
-                            "held answers after the raise, no rule-5 signal yet: cut off"
+                        let (route, path) = if Member::within(member.cut, now()) {
+                            (
+                                "cut off",
+                                "held answers after the raise, no rule-5 signal yet: cut off",
+                            )
                         } else if member.unread {
-                            "held answers after the raise, no rule-5 signal yet: woken"
+                            (
+                                "woken",
+                                "held answers after the raise, no rule-5 signal yet: woken",
+                            )
                         } else {
-                            "held answers after the raise, no rule-5 signal yet: other"
-                        });
+                            (
+                                "other",
+                                "held answers after the raise, no rule-5 signal yet: other",
+                            )
+                        };
+                        let late = now() - *at;
+                        if late >= BOUND {
+                            self.broken.push(format!(
+                                "held-past-bound: {name}, {route}, answered {}'s read {} of item {item} from its held copy at {}, {late:?} after the raise",
+                                ask.asker, ask.id, mark.0
+                            ));
+                        }
+                        self.count(path);
                     }
                     if let Some((since, signal)) = self.dropped.get(&(name, item)) {
                         self.broken.push(format!(

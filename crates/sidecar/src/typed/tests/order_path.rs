@@ -1007,6 +1007,11 @@ async fn the_unplaced_count_is_read_from_the_book_and_survives_a_restart() {
             next_cursor: "after-UNP-2".into(),
             ..Default::default()
         },
+        // A page of others' facts alone, as the book answers it.
+        meridian_domain::v1::ListOrdersReply {
+            next_cursor: "after-others".into(),
+            ..Default::default()
+        },
         meridian_domain::v1::ListOrdersReply {
             unplaced_facts: vec![
                 fact("UNP-3", "", "fix-1", false),
@@ -1022,10 +1027,10 @@ async fn the_unplaced_count_is_read_from_the_book_and_survives_a_restart() {
             asked.account_id, "~unplaced",
             "the book of no account alone"
         );
-        let page = if asked.cursor.is_empty() {
-            &pages[0]
-        } else {
-            &pages[1]
+        let page = match asked.cursor.as_str() {
+            "" => &pages[0],
+            "after-UNP-2" => &pages[1],
+            _ => &pages[2],
         };
         Ok(("meridian.v1.ListOrdersReply".into(), page.encode_to_vec()))
     });

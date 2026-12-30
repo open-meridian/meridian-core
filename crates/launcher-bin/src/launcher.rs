@@ -1770,6 +1770,7 @@ fn placeholder(text: &str) -> Option<&str> {
 }
 
 pub mod copy;
+pub mod entitled;
 pub mod turns;
 
 #[cfg(test)]

@@ -1052,3 +1052,6 @@ async fn an_expiry_that_fails_for_one_account_goes_on_to_the_others() {
     assert_eq!(pass(), Ok(1));
     assert!(orders.iter().all(|id| expired(id)));
 }
+
+#[path = "factor_reads_tests.rs"]
+mod factor_reads;

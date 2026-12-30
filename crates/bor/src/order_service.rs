@@ -19,6 +19,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use meridian_bus::sender::{stamped, Field};
 use meridian_bus::{Bus, Envelope};
 use meridian_domain::v1::{
     unplaced_fact, AcceptExecutionReply, AcceptExecutionRequest, AcknowledgeOrderConditionRequest,
@@ -41,6 +42,7 @@ use prost::Message;
 use crate::decide::{Context, Made};
 use crate::order_decide as orders;
 use crate::prior_reads::factors_to_accept;
+use crate::raw_records::own_raw_record;
 use crate::service::{command_store, context_of, decode, references, scope_of, Clock, Deciding};
 use crate::store::{
     mark_of, page_limit, watermark_of, Decided, HistoryRead, InstructionsRead, LocatesRead,
@@ -342,6 +344,19 @@ fn act(
         reply_type,
         decide,
     );
+    let first = first.map_err(|refused| match &unplace {
+        Some((unplaced_fact::Fact::Placement(_) | unplaced_fact::Fact::Charge(_), ..)) => {
+            crate::kept_unplaced::judged_here(
+                store,
+                &ctx,
+                account_id,
+                idempotency_key,
+                decide,
+                refused,
+            )
+        }
+        _ => refused,
+    });
     match (first, unplace) {
         (Err(StoreError::Unplace { reason, words }), Some((fact, code, raw))) => {
             tracing::info!(words, "a venue's fact is kept unplaced, naming no account");
@@ -462,6 +477,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
         bus.serve(PROPOSE_ORDER, move |envelope| {
             let request: ProposeOrderRequest =
                 decode(&envelope, "meridian.v1.ProposeOrderRequest")?;
+            meridian_bus::sender::emptied(envelope.meta.as_ref(), &request)?;
             crate::cash::ensure_blocking(
                 &bus2,
                 &store,
@@ -785,6 +801,11 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
         bus.serve(CREATE_PLACEMENT, move |envelope| {
             let request: CreatePlacementRequest =
                 decode(&envelope, "meridian.v1.CreatePlacementRequest")?;
+            stamped(
+                envelope.meta.as_ref(),
+                || "ems_instance_id".to_string(),
+                Field::Instance(&request.ems_instance_id),
+            )?;
             crate::cash::ensure_blocking(
                 &bus2,
                 &store,
@@ -872,6 +893,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
         bus.serve(REPORT_PLACEMENT, move |envelope| {
             let request: ReportPlacementRequest =
                 decode(&envelope, "meridian.v1.ReportPlacementRequest")?;
+            own_raw_record(&envelope, "raw_record", request.raw_record.as_ref())?;
             let ctx = context_of(&envelope, clock.as_ref());
             let fact = unplaced_fact::Fact::Placement(request.clone());
             let account = match store
@@ -914,6 +936,8 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
         bus.serve(REPORT_EXECUTION, move |envelope| {
             let request: ReportExecutionRequest =
                 decode(&envelope, "meridian.v1.ReportExecutionRequest")?;
+            meridian_bus::sender::emptied(envelope.meta.as_ref(), &request)?;
+            own_raw_record(&envelope, "raw_record", request.raw_record.as_ref())?;
             crate::cash::ensure_blocking(
                 &bus2,
                 &store,
@@ -1035,6 +1059,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
         bus.serve(REPORT_CHARGE, move |envelope| {
             let request: ReportChargeRequest =
                 decode(&envelope, "meridian.v1.ReportChargeRequest")?;
+            own_raw_record(&envelope, "raw_record", request.raw_record.as_ref())?;
             crate::cash::ensure_blocking(
                 &bus2,
                 &store,
@@ -1097,6 +1122,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
         bus.serve(REPORT_VALUE_DATE_ROLL, move |envelope| {
             let request: ReportValueDateRollRequest =
                 decode(&envelope, "meridian.v1.ReportValueDateRollRequest")?;
+            own_raw_record(&envelope, "raw_record", request.raw_record.as_ref())?;
             let mut ctx = context_of(&envelope, clock.as_ref());
             // The pair's records, so a pair that is not two cash
             // instruments is refused (approved 2026-10-13).
@@ -1144,6 +1170,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
         bus.serve(REPORT_PLACEMENT_QUOTE, move |envelope| {
             let request: ReportPlacementQuoteRequest =
                 decode(&envelope, "meridian.v1.ReportPlacementQuoteRequest")?;
+            own_raw_record(&envelope, "raw_record", request.raw_record.as_ref())?;
             crate::cash::ensure_blocking(
                 &bus2,
                 &store,
@@ -1269,6 +1296,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
         bus.serve(RECORD_LOCATE, move |envelope| {
             let request: RecordLocateRequest =
                 decode(&envelope, "meridian.v1.RecordLocateRequest")?;
+            own_raw_record(&envelope, "raw_record", request.raw_record.as_ref())?;
             let ctx = context_of(&envelope, clock.as_ref());
             let account = if !request.locate_record_id.is_empty() {
                 store
@@ -1448,39 +1476,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
 
     let reading = store.clone();
     bus.serve(LIST_ORDERS, move |envelope| {
-        let request: ListOrdersRequest = decode(&envelope, "meridian.v1.ListOrdersRequest")?;
-        let page = reading
-            .orders(&OrdersRead {
-                scope: scope_of(&envelope),
-                account_id: request.account_id.clone(),
-                since: mark_of(request.since.as_ref()),
-                limit: page_limit(
-                    request.page_size,
-                    bounds::LIST_ORDERS_REQUEST_PAGE_SIZE_RANGE,
-                ),
-                cursor: request.cursor.clone(),
-                // Contract v23 (W11.17): only the executions in the state
-                // asked for, filtered where the page is made.
-                execution_state: request.execution_state,
-            })
-            .map_err(|failed| failed.on_the_bus())?;
-        let mut reply = ListOrdersReply {
-            orders: page.orders,
-            watermark: Some(crate::store::watermark_for(
-                reading.as_ref(),
-                &request.account_id,
-                &page.as_of,
-            )),
-            next_cursor: page.next_cursor,
-            placements: page.placements,
-            executions: page.executions,
-            unplaced_facts: page.unplaced,
-        };
-        meridian_domain::money::fill_known(&mut reply);
-        Ok((
-            "meridian.v1.ListOrdersReply".to_string(),
-            reply.encode_to_vec(),
-        ))
+        orders_listed(reading.as_ref(), &envelope)
     });
 
     let reading = store.clone();
@@ -1620,12 +1616,15 @@ pub fn expire_due(bus: &Bus, store: &Arc<dyn Store>) -> Result<usize, String> {
             event_time_ns: now,
             received_at_ns: now,
             committed_at_ns: now,
-            // Never recorded as none because its read failed.
-            // INTERIM(v32): the control head is read in database 0 for each order, so while that database is silent no order past its expiry is expired, in a healthy database too, until v32's B2 decides it on the sequence held in memory within its bound (M2 section 5 rule 5)
+            // An act no instruction governs never waits on the control
+            // partition's database (M2 6.2): where its head is not read, the
+            // entry records the last control sequence this member read, never
+            // above the one in force. No decision read it (decisions/024's
+            // note; M8 I7 is of covered acts). A member that has read none
+            // refuses unavailable.
             control_sequence: store
-                .control_head()
-                .map_err(|failed| failed.to_string())?
-                .unwrap_or(0),
+                .control_sequence()
+                .map_err(|failed| failed.to_string())?,
             ..Default::default()
         };
         let outcome = store.act(
@@ -1742,4 +1741,58 @@ pub fn backfill_waits(bus: &Bus, store: &dyn Store) -> Result<usize, String> {
         }
     }
     Ok(recorded)
+}
+
+/// A page of the orders a request reads, and what the book keeps of no
+/// account where it reads those.
+pub(crate) fn orders_listed(
+    reading: &dyn Store,
+    envelope: &meridian_bus::Envelope,
+) -> meridian_bus::HandlerReply {
+    let request: ListOrdersRequest = decode(envelope, "meridian.v1.ListOrdersRequest")?;
+    let (scope, own) = crate::service::orders_scope_of(envelope, &request.account_id);
+    let mut page = reading
+        .orders(&OrdersRead {
+            scope,
+            account_id: request.account_id.clone(),
+            since: mark_of(request.since.as_ref()),
+            limit: page_limit(
+                request.page_size,
+                bounds::LIST_ORDERS_REQUEST_PAGE_SIZE_RANGE,
+            ),
+            cursor: request.cursor.clone(),
+            // Contract v23 (W11.17): only the executions in the state
+            // asked for, filtered where the page is made.
+            execution_state: request.execution_state,
+        })
+        .map_err(|failed| failed.on_the_bus())?;
+    // Held to one plugin's own facts, a page may hold none; its cursor goes
+    // on all the same.
+    if let Some(own) = own {
+        page.orders.clear();
+        page.placements.clear();
+        page.executions.clear();
+        page.unplaced.retain(|fact| {
+            fact.raw_record
+                .as_ref()
+                .is_some_and(|raw| raw.instance_id == own)
+        });
+    }
+    let mut reply = ListOrdersReply {
+        orders: page.orders,
+        watermark: Some(crate::store::watermark_for(
+            reading,
+            &request.account_id,
+            &page.as_of,
+        )),
+        next_cursor: page.next_cursor,
+        placements: page.placements,
+        executions: page.executions,
+        unplaced_facts: page.unplaced,
+    };
+    meridian_domain::money::fill_known(&mut reply);
+    Ok((
+        "meridian.v1.ListOrdersReply".to_string(),
+        reply.encode_to_vec(),
+    ))
 }

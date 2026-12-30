@@ -24,6 +24,7 @@ pub mod plugin_status;
 pub mod plugins;
 pub mod prepared;
 pub mod registry;
+pub mod sender_refused;
 pub mod service_accounts;
 pub mod signing;
 pub mod tickets;

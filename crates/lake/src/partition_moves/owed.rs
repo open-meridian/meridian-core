@@ -955,6 +955,7 @@ impl Mover {
     /// them go once `here` had opened the range, and `here` lost its copy
     /// since (M2 4.2 step 5; DL 2026-12-24 22:37, 2). Opened, its latest
     /// reads would miss those keys and say nothing.
+    // INTERIM(v32): a price range moved to a database that then went back to the middle of the copy, its source having let its latest versions go, is copied again and opened with some latest prices missing or old; and one whose old rows stand there from an earlier stay can be held for good though its source is whole; mended before the release: the source is asked what it still holds
     fn hold_without_latest(
         partition: &str,
         source: &PostgresStore,

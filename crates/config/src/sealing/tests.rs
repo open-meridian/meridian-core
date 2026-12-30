@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use meridian_first_run::cluster::{Cluster, ClusterError, Workload};
+use meridian_first_run::cluster::{Cluster, ClusterError, Grant, Workload};
 
 use super::*;
 
@@ -94,6 +94,14 @@ fn the_key_is_read_once_it_is_mounted_and_kept() {
     );
 }
 
+fn grant(binding: &str) -> Grant {
+    Grant {
+        binding: binding.into(),
+        revision: "3".into(),
+        former: "old".into(),
+    }
+}
+
 /// A cluster that keeps what it is told, in order, and can refuse one call.
 #[derive(Default)]
 struct Kept {
@@ -129,8 +137,11 @@ impl Cluster for Kept {
     async fn restart(&self, _: &str) -> Result<(), ClusterError> {
         unreachable!("the key Job restarts nothing")
     }
-    async fn drop_own_rights(&self, binding: &str) -> Result<(), ClusterError> {
-        self.done.lock().unwrap().push(format!("dropped {binding}"));
+    async fn drop_own_rights(&self, grant: &Grant) -> Result<(), ClusterError> {
+        self.done
+            .lock()
+            .unwrap()
+            .push(format!("dropped {}", grant.binding));
         Ok(())
     }
     async fn secret_has_key(&self, _: &str, key: &str) -> Result<bool, ClusterError> {
@@ -142,7 +153,7 @@ impl Cluster for Kept {
 async fn a_key_is_made_once_and_the_rights_given_up() {
     let cluster = Kept::default();
     assert_eq!(
-        provision(&cluster, "settings-key", "key-job")
+        provision(&cluster, "settings-key", &grant("key-job"))
             .await
             .unwrap(),
         Provisioned::Made
@@ -155,7 +166,7 @@ async fn a_key_is_made_once_and_the_rights_given_up() {
     assert_eq!(made.len(), KEY_LEN);
 
     assert_eq!(
-        provision(&cluster, "settings-key", "key-job")
+        provision(&cluster, "settings-key", &grant("key-job"))
             .await
             .unwrap(),
         Provisioned::Kept
@@ -177,6 +188,6 @@ async fn a_failed_write_still_gives_the_rights_up() {
         refuse_secret: true,
         ..Default::default()
     };
-    assert!(provision(&cluster, "s", "b").await.is_err());
+    assert!(provision(&cluster, "s", &grant("b")).await.is_err());
     assert_eq!(cluster.done.lock().unwrap().last().unwrap(), "dropped b");
 }

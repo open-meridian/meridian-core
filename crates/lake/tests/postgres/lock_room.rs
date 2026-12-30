@@ -294,7 +294,7 @@ fn a_place_is_given_back_after_an_error_a_panic_and_a_caller_that_gave_up() {
     let ended = answering::until(Deadline::after(Duration::from_millis(100)), || {
         store.record(dataset, vec![row], 2)
     });
-    assert!(matches!(ended, Err(StoreError::Held(_))), "{ended:?}");
+    assert!(matches!(ended, Err(StoreError::Overloaded(_))), "{ended:?}");
     assert_eq!(store.locks_in_flight(), (Some(A_READ), A_READ, 0));
     go.send(()).unwrap();
     first.join().unwrap();
@@ -375,7 +375,10 @@ fn a_write_to_a_range_made_since_it_was_counted_is_counted_at_its_lineage() {
 
     let (go, first) = held(&store, other);
     let refused = store.record(split, row("b", 2), 4);
-    assert!(matches!(refused, Err(StoreError::Held(_))), "{refused:?}");
+    assert!(
+        matches!(refused, Err(StoreError::Overloaded(_))),
+        "{refused:?}"
+    );
     assert_eq!(store.locks_in_flight().1, A_READ);
     go.send(()).unwrap();
     first.join().unwrap();

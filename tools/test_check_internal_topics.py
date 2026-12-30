@@ -27,6 +27,9 @@ fn changes(partition: u32) -> String {
 fn raise(domain: &str, group: &str) -> String {
     format!("platform.{domain}.internal.raise-shard.{group}")
 }
+fn raise_topic(domain: &str) -> String {
+    format!("platform.{domain}.internal.raise-shard")
+}
 const STREAM: &str = "platform.lake.internal.write-ahead.>";
 const TAIL: &str = "platform.lake.internal.changes.*";
 #[cfg(test)]
@@ -63,6 +66,8 @@ def self_test() -> int:
         ("a row's subject with a segment more", 'const X: &str = "platform.lake.internal.record.extra";\n'),
         ("a request row's subject written internal", 'const X: &str = "platform.lake.internal.read-dataset";\n'),
         ("a tail no row is under", 'const X: &str = "platform.lake.internal.record.>";\n'),
+        ("a row less a last token that is no group's",
+         'const X: &str = "platform.lake.internal.changes";\n'),
     ]
     for label, planted in cases:
         found = run({LIVE: CLEAN, "crates/b/src/lib.rs": planted})

@@ -40,10 +40,22 @@ pub(super) fn wired(
 pub(super) fn taken_over(
     store: &PostgresStore,
     record: &Scratch,
-    (group, count): (u32, u32),
+    seat: (u32, u32),
     holder: &str,
     held: Option<&Held>,
 ) -> Token {
+    let by = seat_taken(record, seat, holder, held);
+    Store::take_over(store, &by).expect("a take never fails for a split owed");
+    by.token.expect("the seat's")
+}
+
+/// [`taken_over`]'s take, raised nowhere yet.
+pub(super) fn seat_taken(
+    record: &Scratch,
+    (group, count): (u32, u32),
+    holder: &str,
+    held: Option<&Held>,
+) -> meridian_changes::TookOver {
     let seat = Seat {
         store: "lake".into(),
         writer_group: group,
@@ -58,17 +70,12 @@ pub(super) fn taken_over(
             seat: taken.token,
         });
     }
-    Store::take_over(
-        store,
-        &meridian_changes::TookOver {
-            member: format!("lake-{group}"),
-            token: Some(taken.token),
-            items: taken.items,
-            ..meridian_changes::TookOver::unnamed("a test's takeover")
-        },
-    )
-    .expect("a take never fails for a split owed");
-    taken.token
+    meridian_changes::TookOver {
+        member: format!("lake-{group}"),
+        token: Some(taken.token),
+        items: taken.items,
+        ..meridian_changes::TookOver::unnamed("a test's takeover")
+    }
 }
 
 /// A record of the lake at `count` groups, each of `items` in group 0 and

@@ -29,6 +29,9 @@ pub const ROLES_ANNOTATION: &str = "meridian.dev/roles";
 /// The datasets it is entitled to, comma-separated, as the launcher last
 /// heard the data configuration (contract v18, W10.1; approved 2026-10-10).
 pub const DATASETS_ANNOTATION: &str = "meridian.dev/datasets";
+/// The datasets it declares and writes, the same way: scopes of the owner map
+/// it hears change (bundle 32.1), and no right on the datasets' own rows.
+pub const DECLARED_ANNOTATION: &str = "meridian.dev/declared-datasets";
 
 /// A plugin the launcher launched: which instance, holding which roles.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,12 +39,15 @@ pub struct Launched {
     pub instance_id: String,
     pub roles: Vec<String>,
     pub datasets: Vec<String>,
+    pub declared: Vec<String>,
 }
 
 impl Launched {
     pub fn instance(&self) -> Instance {
         let roles: Vec<&str> = self.roles.iter().map(String::as_str).collect();
-        Instance::plugin(&self.instance_id, &roles).with_datasets(self.datasets.clone())
+        Instance::plugin(&self.instance_id, &roles)
+            .with_datasets(self.datasets.clone())
+            .with_declared(self.declared.clone())
     }
 }
 
@@ -70,26 +76,21 @@ pub fn from_deployments(list: &serde_json::Value) -> Vec<Launched> {
             if !is_instance(instance_id) {
                 return None;
             }
-            let roles = metadata["annotations"][ROLES_ANNOTATION]
-                .as_str()
-                .unwrap_or_default()
-                .split(',')
-                .map(str::trim)
-                .filter(|role| !role.is_empty())
-                .map(String::from)
-                .collect();
-            let datasets = metadata["annotations"][DATASETS_ANNOTATION]
-                .as_str()
-                .unwrap_or_default()
-                .split(',')
-                .map(str::trim)
-                .filter(|dataset| !dataset.is_empty())
-                .map(String::from)
-                .collect();
+            let listed = |annotation: &str| {
+                metadata["annotations"][annotation]
+                    .as_str()
+                    .unwrap_or_default()
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|named| !named.is_empty())
+                    .map(String::from)
+                    .collect()
+            };
             Some(Launched {
                 instance_id: instance_id.to_string(),
-                roles,
-                datasets,
+                roles: listed(ROLES_ANNOTATION),
+                datasets: listed(DATASETS_ANNOTATION),
+                declared: listed(DECLARED_ANNOTATION),
             })
         })
         .collect();
@@ -118,10 +119,13 @@ pub struct Reconciled {
 }
 
 /// Credentials for exactly the plugins launched: those held kept, one made
-/// for each that has none, and each for a plugin that has gone taken out.
-/// `broker` is where a sidecar reaches the broker, `host:port`.
+/// for each that has none, and each for a plugin that has gone taken out. One
+/// launched under a `reserved` name is no plugin: nothing is minted for it,
+/// and one held is taken out. `broker` is where a sidecar reaches the broker,
+/// `host:port`.
 pub fn reconcile(
     launched: &[Launched],
+    reserved: &Reserved<'_>,
     held: &BTreeMap<String, String>,
     broker: &str,
     mut mint: impl FnMut() -> String,
@@ -129,6 +133,9 @@ pub fn reconcile(
     let mut reconciled = Reconciled::default();
     for plugin in launched {
         let instance = &plugin.instance_id;
+        if reserved.holds(instance) {
+            continue;
+        }
         let password = match held.get(&password_key(instance)) {
             Some(password) if !password.is_empty() => password.clone(),
             _ => {
@@ -166,6 +173,7 @@ pub fn configuration(
     header: &str,
     contract: &meridian_grants::Contract,
     chart: &[Instance],
+    reserved: &Reserved<'_>,
     launched: &[Launched],
     hashes: &BTreeMap<String, String>,
 ) -> Result<(String, Vec<String>), String> {
@@ -175,6 +183,12 @@ pub fn configuration(
     let mut left_out = Vec::new();
     for plugin in launched {
         let id = &plugin.instance_id;
+        if reserved.holds(id) {
+            left_out.push(format!(
+                "{id} is a name the deployment's own components send under"
+            ));
+            continue;
+        }
         if admitted.iter().any(|user| &user.user == id) {
             left_out.push(format!("{id} is already one of the chart's instances"));
             continue;
@@ -195,6 +209,74 @@ pub fn configuration(
     // runtime, and by each core credential serving a request it may send.
     answer_grants(contract, &instances, &mut admitted);
     Ok((rendered(header, &admitted), left_out))
+}
+
+/// The names the deployment's own components send under, so never a launched
+/// plugin's (M5 3.2, T22: "the broker's configuration process mints nothing
+/// for one", the broker, not the launcher, being the boundary): a component's
+/// name, the runtime's and the book's, `<release>-<component>` and
+/// `<component>-<n>`. The launcher refuses the same names (meridian-config's
+/// `is_reserved`).
+pub struct Reserved<'a> {
+    contract: &'a meridian_grants::Contract,
+    releases: Vec<String>,
+}
+
+impl<'a> Reserved<'a> {
+    /// Under `release`, the deployment's own, where the process is told it
+    /// (`meridian_bus::sender::release`), and any release the chart's
+    /// component instances are named under.
+    pub fn of(
+        contract: &'a meridian_grants::Contract,
+        chart: &[Instance],
+        release: Option<&str>,
+    ) -> Self {
+        Self {
+            contract,
+            releases: releases(chart)
+                .into_iter()
+                .chain(release.map(String::from))
+                .collect(),
+        }
+    }
+
+    fn holds(&self, id: &str) -> bool {
+        use meridian_grants::broker_tables as tables;
+        let component =
+            |name: &str| self.contract.is_component(name) || tables::OWN_CREDENTIAL.contains(&name);
+        if id == tables::RUNTIME_CREDENTIAL || id == "book" || component(id) {
+            return true;
+        }
+        if self.releases.iter().any(|release| {
+            id.strip_prefix(release.as_str())
+                .and_then(|rest| rest.strip_prefix('-'))
+                .is_some_and(component)
+        }) {
+            return true;
+        }
+        id.rsplit_once('-').is_some_and(|(head, tail)| {
+            !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) && component(head)
+        })
+    }
+}
+
+/// The releases the chart's component instances are named under:
+/// `<release>-<component>`.
+fn releases(chart: &[Instance]) -> Vec<String> {
+    chart
+        .iter()
+        .filter_map(|instance| match instance {
+            Instance::Component {
+                instance_id,
+                component,
+            } => instance_id
+                .strip_suffix(component.as_str())
+                .and_then(|release| release.strip_suffix('-'))
+                .filter(|release| !release.is_empty())
+                .map(String::from),
+            Instance::Plugin { .. } => None,
+        })
+        .collect()
 }
 
 /// The bcrypt cost a launched plugin's password is hashed at: bcrypt's

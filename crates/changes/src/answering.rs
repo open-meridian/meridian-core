@@ -88,6 +88,7 @@ pub fn within(bound: Duration) -> (Duration, Deadline) {
 
 /// A check, ended `within` whatever is left of its caller's time: ended
 /// sooner, it would leave a database that answers marked.
+// INTERIM(v33): a session's check runs its whole bound past its caller's end, so where a database falls silent between an account move's two reads, of the head and of the journal, the answer comes about 0.6 s after the deadline (by reading; no test); ended by a move's reads made in one session
 fn check<T>(within: Duration, ask: impl FnOnce() -> T) -> T {
     ended_at(Deadline::after(within), ask)
 }

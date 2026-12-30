@@ -18,6 +18,7 @@ use meridian_analytics_engine::compile;
 use meridian_analytics_engine::definitions;
 use meridian_analytics_engine::graph::{self, Executor};
 use meridian_analytics_engine::pricing;
+use meridian_bus::sender::{stamped, Field};
 use meridian_bus::{refusal_with_status, Bus, RefusalStatus, Stamp};
 use meridian_clock::Clock;
 use meridian_domain::exact::Exact;
@@ -307,10 +308,11 @@ fn decode<M: Message + Default>(envelope: &Envelope, wanted: &str) -> Result<M, 
 }
 
 /// The client: the instance that asked, and the read scope its sidecar
-/// stamped, None for a core component reading as itself.
+/// stamped, None for a core component reading as itself; none of the accounts
+/// for a plugin's that says no scope applies.
 pub(crate) fn client_of(envelope: &Envelope) -> (String, Option<Vec<String>>) {
     let meta = envelope.meta.clone().unwrap_or_default();
-    let scope = meta.account_scope_applies.then_some(meta.account_scope);
+    let scope = meridian_bus::sender::account_scope(Some(&meta)).map(<[String]>::to_vec);
     (meta.publisher_instance_id, scope)
 }
 
@@ -1029,6 +1031,13 @@ impl Coordinator {
         reply: AnswerPriceBatchRequest,
         envelope: &Envelope,
     ) -> Result<AnswerPriceBatchReply, String> {
+        stamped(
+            envelope.meta.as_ref(),
+            || "pricing_instance_id".to_string(),
+            Field::Instance(&reply.pricing_instance_id),
+        )?;
+        // Its sender's, as its own field was held to say; a component's
+        // names whose it answers.
         let (sender, _) = client_of(envelope);
         let answering = if reply.pricing_instance_id.is_empty() {
             sender
@@ -1084,7 +1093,10 @@ pub fn serve(bus: &Arc<Bus>, coordinator: &Arc<Coordinator>) {
         coordinator,
         topics::RUN_JOB,
         ("meridian.v1.RunJobRequest", "meridian.v1.RunJobReply"),
-        |c, request: RunJobRequest, envelope| c.run_job(request, envelope),
+        |c, request: RunJobRequest, envelope| {
+            meridian_bus::sender::emptied(envelope.meta.as_ref(), &request)?;
+            c.run_job(request, envelope)
+        },
     );
     serve_on(
         bus,

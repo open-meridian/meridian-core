@@ -67,7 +67,6 @@ impl Moving {
                 &self.bus,
                 self.spread.as_ref(),
                 &databases,
-                &meridian_changes::moves::Settings::default(),
                 meridian_changes::now_ns() + 1_000_000_000,
             )
         })
@@ -76,6 +75,32 @@ impl Moving {
     fn there(&self) -> Option<String> {
         Some(self.asked.target_partition.clone())
     }
+
+    /// Asked, its mover stopped after the switch, and the open made by the
+    /// member of the group the account goes to, as a pass of the sweep makes
+    /// it: in no caller's time, so what a test arms at a point of the open,
+    /// or of its settle, is ended by no deadline (CI 52197429598: a hook
+    /// that outlasted its request's on a slow runner). How many opens that
+    /// pass made: one, where the open came past what was armed.
+    async fn asked_and_opened_by_its_writer(&self) -> usize {
+        let (point, account) = ("book.account.switched", &self.asked.account_id);
+        let stop = Arc::new(|_: &str| -> Result<(), String> { Err("stopped here".into()) });
+        points::arm(point, account, stop);
+        let stopped = super::super::asker::once(self.ask()).await;
+        points::disarm(point, account);
+        assert!(stopped.is_err(), "{stopped:?}");
+        opened_by(&self.h, 1)
+    }
+}
+
+/// One pass of the sweep by writer group `group`'s member over `h`'s
+/// databases: how many opens it made, each its own act where its group
+/// writes the partition.
+fn opened_by(h: &TwoDatabases, group: u32) -> usize {
+    let (bus, spread) = member_of(h, group);
+    let databases: Vec<_> = (0..2).map(|d| spread.database(d).clone()).collect();
+    let before = meridian_changes::now_ns() + 1_000_000_000;
+    blocking(|| meridian_bor::moves::finish_opens(&bus, spread.as_ref(), &databases, before))
 }
 
 /// Open in database 1, its row in database 0 not let go, and this member's
@@ -152,7 +177,8 @@ async fn a_settle_keeps_the_row_its_partition_brought_back_meanwhile() {
         Ok(())
     };
     points::arm(point, &account, Arc::new(back));
-    m.ask().await.expect("moved there and opened");
+    let opened = m.asked_and_opened_by_its_writer().await;
+    assert_eq!(opened, 1, "moved there and opened");
     points::disarm(point, &account);
     assert_eq!(m.rows()[0], m.there(), "in database 0 with its partition");
     let (bus, _member) = member_of(&m.h, 0);
@@ -193,7 +219,8 @@ async fn a_settle_keeps_the_row_its_account_came_back_to_meanwhile() {
         runtime.block_on(moved)
     };
     points::arm(point, &account, Arc::new(back));
-    m.ask().await.expect("moved there and opened");
+    let opened = m.asked_and_opened_by_its_writer().await;
+    assert_eq!(opened, 1, "moved there and opened");
     points::disarm(point, &account);
     assert_eq!(m.rows(), [Some(home), None], "open in database 0 again");
     let (bus, _member) = member_of(&m.h, 0);
@@ -219,13 +246,14 @@ async fn a_row_closed_with_again_is_kept(tag: &str, back: String) {
             runtime.block_on(moved(1, &back))?;
             let stop = Arc::new(|_: &str| -> Result<(), String> { Err("stopped here".into()) });
             points::arm("book.account.switched", account, stop);
-            let stopped = runtime.block_on(moved(0, &there));
+            let stopped = runtime.block_on(super::super::asker::once(moved(0, &there)));
             points::disarm("book.account.switched", account);
             assert!(stopped.is_err(), "{stopped:?}");
             Ok(())
         };
         points::arm(point, &account, Arc::new(again));
-        m.ask().await.expect("moved there and opened");
+        let opened = m.asked_and_opened_by_its_writer().await;
+        assert_eq!(opened, 1, "{point}: moved there and opened");
         points::disarm(point, &account);
         assert_eq!(m.rows(), [m.there(), None], "{point}: closed, not open yet");
         let opened = || super::super::placing::swept_until_opened(&m.h, &account, &to);
@@ -274,8 +302,10 @@ async fn a_row_opened_since_an_old_one_was_read_is_kept_by_the_open_that_read_it
     assert_eq!(m.rows()[0], Some(named.clone()), "never let go");
     let runtime = tokio::runtime::Handle::current();
     let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (once, again, on) = (
+    let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (once, done, again, on) = (
         ran.clone(),
+        ended.clone(),
         std::sync::Mutex::new(Some(moved(1, home.clone()))),
         std::sync::Mutex::new(Some(moved(0, named.clone()))),
     );
@@ -288,15 +318,31 @@ async fn a_row_opened_since_an_old_one_was_read_is_kept_by_the_open_that_read_it
             let (ended, _) = std::thread::scope(|scope| scope.spawn(moved).join().unwrap());
             assert!(matches!(ended, Ended::Moved(..)), "{ended:?}");
             runtime.block_on(on.expect("asked once"))?;
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
         }
         Ok(())
     });
+    // Closed and switched by group 1's member, which stops there; its open
+    // is group 0's member's own act, a pass of the sweep, in no caller's
+    // time: what is armed at its copy ends before the rows are read, and
+    // the open that read the old row goes on from it.
+    let switched = "book.account.switched";
+    let stop = Arc::new(|_: &str| -> Result<(), String> { Err("stopped here".into()) });
+    points::arm(switched, &account, stop);
+    let first = super::super::asker::once(moved(1, home.clone())).await;
+    points::disarm(switched, &account);
+    assert!(first.is_err(), "{first:?}");
     points::arm(left, &account, meanwhile.clone());
     points::arm("book.account.copying", &account, meanwhile);
-    let first = moved(1, home.clone()).await;
+    let opened = m.swept();
     points::disarm(left, &account);
     points::disarm("book.account.copying", &account);
     assert!(ran.load(std::sync::atomic::Ordering::SeqCst), "{first:?}");
+    assert!(ended.load(std::sync::atomic::Ordering::SeqCst), "{first:?}");
+    assert_eq!(
+        opened, 1,
+        "the open that read the old row went on: {first:?}"
+    );
     assert_eq!(m.rows()[0], Some(named), "open there: {first:?}");
     let (bus, _member) = member_of(&m.h, 0);
     let wrote = write_once(&bus, &account, 1).await;

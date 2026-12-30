@@ -35,6 +35,7 @@ use std::sync::{Arc, OnceLock};
 
 use meridian_bus::Bus;
 pub use meridian_domain::v1::{Change, ReadChangesReply, ReadChangesRequest};
+pub use not_connected::{built, pool, NotConnected, IDLE_CONNECTIONS};
 use prost::Message;
 
 pub mod account;
@@ -55,11 +56,15 @@ pub mod group_commit;
 pub mod groups;
 #[cfg(test)]
 mod heads_written;
+pub mod held;
 pub mod integrity;
 pub mod last_switch;
 pub mod members;
 pub mod moves;
 pub mod not_begun;
+mod not_connected;
+pub mod owner_map;
+pub mod owning;
 pub mod reach;
 pub mod records;
 #[cfg(feature = "scratch")]
@@ -122,51 +127,6 @@ pub(crate) fn gives_up(config: &mut postgres::Config) {
             .keepalives_interval(std::time::Duration::from_secs(2))
             .keepalives_retries(2);
     }
-}
-
-/// How many connections a store's pool opens ahead of an ask and keeps
-/// beside those held: none (2026-12-28; two from PO 67, 2026-11-17, until
-/// then). Each one is a database backend held for nothing while the store
-/// is quiet, and the desktop footprint (ruling 1058) counts them; and the
-/// pool, keeping two idle, opened two more at every checkout that left
-/// fewer, whatever it was already opening, so a start or a failover filled
-/// it to its size. A pool begins one for an ask that finds none idle, up to
-/// its size, and one more each time that ask is made again unserved, every
-/// 100 ms ([`answering::Sessions`], [`answering::from_pool`]): one ask of a
-/// database slow to open, or down, may leave several, eight within a second.
-/// Each it opens reads the database's timeline first
-/// ([`timeline::Watching`]); what it opened it keeps until it idles out.
-// INTERIM(v32): deploy/contract/connections.json and deploy/chart/files/database-logins.json, generated from the registry, declare min_idle 2 where this is 0, and nothing reads that figure; until the registry's rows change with its next bundle
-pub const IDLE_CONNECTIONS: u32 = 0;
-
-/// A store's pool of at most `size` connections, opening
-/// [`IDLE_CONNECTIONS`] ahead of an ask: one for each ask made while none
-/// is idle, up to its size, kept until it has idled out. Before PO 67 a
-/// pool kept its whole size open from its start. Built by [`built`], which
-/// proves a session; a pool that keeps none idle is otherwise built whether
-/// its database answers or not.
-pub fn pool<M: r2d2::ManageConnection>(size: u32) -> r2d2::Builder<M> {
-    let size = size.max(1);
-    r2d2::Pool::builder()
-        .max_size(size)
-        .min_idle(Some(IDLE_CONNECTIONS))
-}
-
-/// `pool` built over `manager`, one session proved: the one a build of a
-/// pool that kept some idle waited for is asked for here, within the pool's
-/// own time for one, its customizer run on it, and given back for the first
-/// ask. None made in that time, no pool: refused as the build refused, by
-/// the last attempt's own words, the pool's error handler told of each.
-pub fn built<M: r2d2::ManageConnection>(
-    pool: r2d2::Builder<M>,
-    manager: M,
-) -> Result<r2d2::Pool<M>, r2d2::Error> {
-    let pool = pool.build_unchecked(manager);
-    // Its check as it is taken blocks on a runtime (`postgres::Client`): on
-    // a thread of its own, since whoever connects may be driving one.
-    let proved = std::thread::scope(|own| own.spawn(|| pool.get().map(drop)).join());
-    proved.unwrap_or_else(|panicked| std::panic::resume_unwind(panicked))?;
-    Ok(pool)
 }
 
 /// Where a store's members ask a partition's changes after a sequence.
@@ -726,6 +686,27 @@ impl Fence {
     /// and no takeover recorded; this process is not told it was deposed.
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
+    }
+
+    /// Hold no token and no identity from here: the seat's token, each
+    /// item's, where the take placed each and what it left unserved, all
+    /// dropped, as before any take. What each store of a member does where
+    /// its attempt at a seat did not come through though this store's raise
+    /// committed (the take-over's rule A, CTO 2026-12-24): until its next
+    /// raise it follows no timeline and re-takes nothing; its heads stay
+    /// where the raise left them, and the next seat's higher epoch raises
+    /// them again. Not [`Fence::stop`]: a fence told to stop stays so, and
+    /// this one commits again once a take is adopted.
+    pub fn forget_taken(&self) {
+        let mut items = self.items();
+        items.clear();
+        self.unserved().clear();
+        self.placed().clear();
+        *self
+            .found_at
+            .lock()
+            .unwrap_or_else(|held| held.into_inner()) = token::Token::default();
+        *self.held() = Held::default();
     }
 
     /// Whether [`Fence::stop`] was called.
@@ -1329,7 +1310,7 @@ pub const STARTED: &str = "the writer started, holding no lease";
 static FENCED_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The ownership record answered that another member took this process's
-/// seat since: seen as a commit refused by its epoch is ([`fenced_seen`]).
+/// seat since ([`owning::still_seated`] too): seen as a commit refused by its epoch is ([`fenced_seen`]).
 /// A writer whose database is on another timeline too commits nothing there
 /// and reads no newer epoch, so nothing else says it is deposed (M2 4.6).
 pub fn seat_taken_seen() {
@@ -1361,8 +1342,7 @@ pub fn passed_by(above: u64) -> String {
     format!("{FENCED}: another writer took it over at epoch {above}")
 }
 
-/// The words a commit is refused with once its writer was told to stop.
-pub const STOPPED: &str = "this writer was told to stop and commits nothing more";
+pub use meridian_bus::routing::STOPPED;
 
 impl Fenced {
     /// `mine` where no epoch refused the commit: its writer was told to
@@ -1407,6 +1387,15 @@ impl Fenced {
     /// (review-c5n5 F1): in plain words the sidecar said it ABORTED, with
     /// no retry-after.
     pub fn on_the_bus(&self) -> String {
+        // The facts "not the owner" carries, the same here (M5 5.3).
+        if let Some(facts) = meridian_bus::routing::asked::noted() {
+            return meridian_bus::refusal_status_with_facts(
+                meridian_bus::RefusalStatus::Unavailable,
+                FENCED_RETRY_SECONDS,
+                &facts,
+                self,
+            );
+        }
         meridian_bus::refusal_status_retrying(
             meridian_bus::RefusalStatus::Unavailable,
             FENCED_RETRY_SECONDS,

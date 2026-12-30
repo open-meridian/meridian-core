@@ -64,6 +64,14 @@ pub struct MemoryStore {
     /// book this key names fails as an unanswering database's would.
     #[cfg(test)]
     unreadable: Mutex<Option<String>>,
+    /// What a test does once an account's book is read, before the reader
+    /// has it: what is journalled between two of one pass's reads.
+    #[cfg(test)]
+    on_read: Mutex<Option<OnRead>>,
+    /// The partitions a test has another writer group write: a request
+    /// addressed to an owner value about one is that group's.
+    #[cfg(test)]
+    others: Mutex<Vec<(String, u32)>>,
 }
 
 /// The control partition's head, as [`MemoryStore::unreadable`] names it.
@@ -73,6 +81,10 @@ pub(crate) const CONTROL_HEAD: &str = "the control partition's head";
 /// Which acts a test's crash fails: by account and idempotency key.
 #[cfg(test)]
 pub(crate) type Crash = Box<dyn Fn(&str, &str) -> bool + Send>;
+
+/// What a test does at each read of a book, by its account.
+#[cfg(test)]
+pub(crate) type OnRead = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
 
 impl State {
     /// Its heads as a mark: this store keeps no owner's token.
@@ -99,6 +111,18 @@ impl MemoryStore {
     /// `key` is in, until it is lifted with `None`.
     pub(crate) fn unreadable(&self, key: Option<&str>) {
         *self.unreadable.lock().expect("unpoisoned") = key.map(str::to_string);
+    }
+
+    /// Do `then` after each read of a book, until it is lifted with `None`.
+    pub(crate) fn on_read(&self, then: Option<OnRead>) {
+        *self.on_read.lock().expect("unpoisoned") = then;
+    }
+
+    /// `partition` writer group `group`'s, to a request addressed to an
+    /// owner value.
+    pub(crate) fn anothers(&self, partition: &str, group: u32) {
+        let mut others = self.others.lock().expect("unpoisoned");
+        others.push((partition.to_string(), group));
     }
 
     /// `partition`'s head gone, as a database missing its row has it.
@@ -172,6 +196,10 @@ impl MemoryStore {
             elsewhere: Mutex::new(None),
             #[cfg(test)]
             unreadable: Mutex::new(None),
+            #[cfg(test)]
+            on_read: Mutex::new(None),
+            #[cfg(test)]
+            others: Mutex::default(),
         }
     }
 
@@ -369,6 +397,21 @@ impl MemoryStore {
 }
 
 impl Store for MemoryStore {
+    /// One store and one group: every partition is its own.
+    fn answers_as_routed(&self, _partition: &str) -> Result<()> {
+        #[cfg(test)]
+        if meridian_bus::routing::asked::now().is_some() {
+            let others = self.others.lock().expect("unpoisoned");
+            if let Some((partition, group)) = others.iter().find(|(held, _)| held == _partition) {
+                return Err(StoreError::NotOwned {
+                    partition: partition.clone(),
+                    group: *group,
+                });
+            }
+        }
+        Ok(())
+    }
+
     fn partition_count(&self) -> u32 {
         self.partitions
     }
@@ -434,7 +477,6 @@ impl Store for MemoryStore {
         if let Some((_, group)) = (self.elsewhere.lock().expect("unpoisoned").as_ref())
             .filter(|(account, _)| account == account_id)
         {
-            meridian_bus::owners::hand_to_named(*group);
             return Err(StoreError::NotOwned {
                 partition: self.partition_of(account_id).unwrap_or_default(),
                 group: *group,
@@ -491,12 +533,15 @@ impl Store for MemoryStore {
             )));
         }
         // Every entry's book is kept, which is a snapshot at every entry.
-        Ok(self
-            .state()
-            .books
-            .get(account_id)
-            .cloned()
-            .unwrap_or_else(|| Book::new(account_id, &self.starts_in(account_id))))
+        let book = self.state().books.get(account_id).cloned();
+        #[cfg(test)]
+        {
+            let then = self.on_read.lock().expect("unpoisoned").clone();
+            if let Some(then) = then {
+                then(account_id);
+            }
+        }
+        Ok(book.unwrap_or_else(|| Book::new(account_id, &self.starts_in(account_id))))
     }
 
     fn journal(&self, account_id: &str) -> Result<Vec<Entry>> {
@@ -525,8 +570,34 @@ impl Store for MemoryStore {
         Ok(state.epoch)
     }
 
+    fn forget_taken(&self) {
+        self.fence.forget_taken();
+    }
+
     fn head_epoch(&self) -> Result<u64> {
         Ok(self.state().epoch)
+    }
+
+    /// No generation and no second member here: its epoch at generation 0,
+    /// written out, never a trait default (review-b2-part1 F10).
+    fn token(&self) -> meridian_changes::token::Token {
+        meridian_changes::token::Token {
+            generation: 0,
+            epoch: self.epoch(),
+        }
+    }
+
+    fn head_shows(
+        &self,
+        held: meridian_changes::token::Token,
+    ) -> Result<meridian_changes::held::Shown> {
+        Ok(meridian_changes::held::Shown::of(
+            meridian_changes::token::Token {
+                generation: 0,
+                epoch: self.head_epoch()?,
+            },
+            held,
+        ))
     }
 
     fn read_changes(

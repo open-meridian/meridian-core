@@ -33,7 +33,14 @@ type Read = Arc<dyn Fn() -> Result<Answered, NoneServes> + Send + Sync>;
 /// store's heads said as it began or was reset there, never one inferred
 /// from a page (`super::lineage`).
 pub struct Followed {
+    /// Each says whether its row was let go, no owner's read since: what a
+    /// read held here goes by, and no watermark says.
     at: Mutex<HashMap<String, Head>>,
+    /// Those that stand at a row let go, no owner's row read since: that
+    /// row's token says nothing of who owns the partition now, and an open
+    /// may be under one no higher. With each, the row's sequence, and whether
+    /// a look its page brought decided nothing, and it is left to the tick's.
+    at_let_go: Mutex<BTreeMap<String, (u64, bool)>>,
     /// Whether its store's heads say tokens: one has.
     says_tokens: AtomicBool,
     /// What it begins as its databases answer; none where it began whole.
@@ -90,7 +97,14 @@ impl Followed {
     }
 
     fn at(start: HashMap<String, Head>, beginning: Option<Beginning>) -> Self {
+        let mut at_let_go = BTreeMap::new();
+        for (item, at) in &start {
+            if at.let_go {
+                at_let_go.insert(item.clone(), (at.sequence, false));
+            }
+        }
         Self {
+            at_let_go: Mutex::new(at_let_go),
             says_tokens: AtomicBool::new(start.values().any(|at| at.epoch != 0)),
             at: Mutex::new(start),
             beginning,
@@ -175,6 +189,7 @@ impl Followed {
 
     /// `partition` applied to `sequence`, under the token it was said to
     /// stand under.
+    // INTERIM(v32): a reader that applies changes of a higher epoch while its partition's rows cannot be read keeps the token its row last said, and its replies' marks say that token over sequences it never wrote; a session that takes such a mark is answered by another reader that stands under the higher token at a lower sequence, without the session's own write; likewise at a let-go row whose sequence the reader reached again after a read-back; until this reader's next look reads the rows; by reading, no test; ended by a mark that says a token only where the change it ends at was written under it
     pub(super) fn set(&self, partition: &str, sequence: u64) {
         let mut at = self.at.lock().expect("followed poisoned");
         at.entry(partition.to_string()).or_default().sequence = sequence;
@@ -183,10 +198,48 @@ impl Followed {
     /// `partition` begun or reset at `head`, its head as the store's row said
     /// it: the one way a token comes to be said.
     pub(super) fn say(&self, partition: &str, head: Head) {
-        self.says_tokens
-            .fetch_or(head.epoch != 0, Ordering::Relaxed);
+        // Before the rest: no read finds a let-go row's token as an owner's.
         let mut at = self.at.lock().expect("followed poisoned");
         at.insert(partition.to_string(), head);
+        drop(at);
+        match head.let_go {
+            true => {
+                let mut at = self.at_let_go.lock().expect("at let go poisoned");
+                at.insert(partition.to_string(), (head.sequence, false));
+            }
+            false => self.decided(partition),
+        }
+        self.says_tokens
+            .fetch_or(head.epoch != 0, Ordering::Relaxed);
+    }
+
+    /// Whether `partition` stands at a row let go, no owner's row read since;
+    /// and if so, whether it is left to the tick's look.
+    pub(super) fn at_let_go(&self, partition: &str) -> Option<bool> {
+        let at = self.at_let_go.lock().expect("at let go poisoned");
+        at.get(partition).map(|(_, left)| *left)
+    }
+
+    /// The look a page of `partition` brought read no owner's row of it:
+    /// where it stands at a row let go, the tick looks from now on.
+    pub(super) fn leave_to_the_tick(&self, partition: &str) {
+        let mut at = self.at_let_go.lock().expect("at let go poisoned");
+        at.entry(partition.to_string())
+            .and_modify(|(_, left)| *left = true);
+    }
+
+    /// Whether any partition is left so.
+    pub(super) fn leaves_any(&self) -> bool {
+        let at = self.at_let_go.lock().expect("at let go poisoned");
+        at.values().any(|(_, left)| *left)
+    }
+
+    /// The owner's row of `partition` was read, and it stands under its token.
+    pub(super) fn decided(&self, partition: &str) {
+        let mut at = self.at_let_go.lock().expect("at let go poisoned");
+        at.remove(partition);
+        let mut at = self.at.lock().expect("followed poisoned");
+        (at.entry(partition.to_string())).and_modify(|at| at.let_go = false);
     }
 
     pub(super) fn says_tokens(&self) -> bool {
@@ -199,8 +252,21 @@ impl Followed {
         at.get(partition).copied()
     }
 
-    /// Each partition's head as applied, under the token said of it: what a
-    /// reply's watermark says.
+    /// What a reply's watermark says: each partition's head as applied, under
+    /// the token said of it; under none past the sequence of a row let go,
+    /// whose token never wrote what follows.
+    pub fn marks(&self) -> HashMap<String, Head> {
+        let rows = self.at_let_go.lock().expect("at let go poisoned");
+        let mut marks = self.standing();
+        for (partition, at) in marks.iter_mut().filter(|(_, at)| at.let_go) {
+            if rows.get(partition).map(|(row, _)| *row) != Some(at.sequence) {
+                *at = at.sequence.into();
+            }
+        }
+        marks
+    }
+
+    /// Each partition's head as applied, under the token said of it.
     pub fn standing(&self) -> HashMap<String, Head> {
         self.at.lock().expect("followed poisoned").clone()
     }
@@ -364,12 +430,18 @@ impl Following {
                     || at.contains_key(partition)
                     || self.followed.holds(partition)
             };
-            if !waiting.contains(partition) && !left.leave(partition, silent, begun) {
-                if whole {
-                    tracing::warn!(domain, partition, database = silent.database, failed = %silent.why, "a database did not answer to reconcile with");
-                }
-                whole = false;
+            if waiting.contains(partition) {
+                continue;
             }
+            if left.leave(partition, silent, begun) {
+                // Read before it was placed, it may be held empty here.
+                self.apply.reset(partition);
+                continue;
+            }
+            if whole {
+                tracing::warn!(domain, partition, database = silent.database, failed = %silent.why, "a database did not answer to reconcile with");
+            }
+            whole = false;
         }
         Some((heads, whole && taken))
     }

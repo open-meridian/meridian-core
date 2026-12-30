@@ -71,6 +71,9 @@ pub mod constants;
 pub mod inbox;
 pub mod owners;
 pub mod read_after;
+pub mod routed;
+pub mod routing;
+pub mod sender;
 pub mod topic;
 pub mod write_ahead;
 
@@ -83,12 +86,15 @@ mod router;
 pub use backend::{
     not_served, overloaded, read_refusal, read_refusal_status, refusal, refusal_also_naming,
     refusal_facts, refusal_fields, refusal_naming, refusal_retry_after, refusal_retrying,
-    refusal_status_retrying, refusal_with_facts, refusal_with_status, Answer, Backend, BusError,
-    Delivery, DropCount, Handler, HandlerReply, RefusalStatus, Settled, Subscription, Withdrawn,
+    refusal_status_retrying, refusal_status_with_facts, refusal_with_facts, refusal_with_status,
+    Answer, Backend, BusError, Delivery, DropCount, Handler, HandlerReply, LoginAnswer, LoginAsked,
+    RefusalStatus, Refusals, Settled, Subscription, Unanswered, Withdrawn,
 };
 pub use memory::MemoryBackend;
-pub use nats::{header_words, servers_asked, NatsBackend, INTERNAL_TLS_CA};
-pub use router::{caller_of, kind_of, CANCELLED_QUERY, OUT_OF_LOCKS};
+pub use nats::{
+    header_words, reads_two_ways, servers_asked, user_in, NatsBackend, INTERNAL_TLS_CA,
+};
+pub use router::{caller_of, kind_of, ItemsOf, CANCELLED_QUERY, OUT_OF_LOCKS};
 pub use router::{
     calls_by_topic, calls_said, expired_requests, timed, Bus, CallObserver, RouteRule, SendGate,
     Stamp, TimedCall,

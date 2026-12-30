@@ -29,6 +29,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_nats::jetstream::{self, consumer, stream};
+use meridian_bus::sender::Streamed;
 use meridian_bus::write_ahead::{
     stream_subjects, AFTER_HEADER, REPLY_HEADER, STREAM, TIMEOUT_HEADER, TOPIC_HEADER,
 };
@@ -357,10 +358,12 @@ pub type Answers = Vec<(Option<String>, HandlerReply)>;
 /// request, and the run the stream dropped that its sidecar's last write of
 /// the dataset was in, where it was in one -- the first write of its
 /// dataset after a gap (W10.14).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Written {
     pub topic: String,
     pub envelope: Envelope,
+    /// The credential that published it, as its subject names it.
+    pub asked: Streamed,
     pub after_gap: Option<Dropped>,
     /// Its sequence in the stream, where its dataset's ranges span writer
     /// groups (step 3d; spec 6.7): what this group's rows of it do is kept
@@ -712,6 +715,11 @@ impl Writer {
             writes.push(Written {
                 topic: write.topic,
                 envelope: write.envelope,
+                asked: Streamed::by(
+                    write.dataset.split_once(':').map_or("", |(of, _)| of),
+                    &self.lake.clock,
+                    answering,
+                ),
                 after_gap,
                 // Every group's part of such a write is kept, the answering
                 // group's too: an answer counts each part as committed,
@@ -1746,7 +1754,11 @@ async fn written_until_gone(
                 // writer goes on from the position the lake holds, as ever.
                 // INTERIM(v32): a write to a range this writer holds and does not serve is refused here each time it is taken, with every row written beside it to its dataset's other ranges, so nothing behind it in the stream is recorded for this writer's group, its other ranges' writes too, until that range is served again; gone when v32 takes the stream off the write path
                 (
-                    Err(failed @ (StoreError::Unavailable(_) | StoreError::Unserved(_))),
+                    Err(
+                        failed @ (StoreError::Unavailable(_)
+                        | StoreError::Unserved(_)
+                        | StoreError::RecordUnread(_)),
+                    ),
                     Some(each),
                 ) => {
                     // Whether it may have committed, its answer lost.

@@ -71,6 +71,8 @@ spec:
             capabilities:
               drop: [ALL]
           env:
+            - name: MERIDIAN_RELEASE
+              value: {{ include "meridian-runtime.fullname" $ | quote }}
             - name: MERIDIAN_INSTANCE_ID
               value: {{ include "meridian-runtime.fullname" . }}-lake
             {{- include "meridian-runtime.memberEnv" (dict "top" $ "component" "lake" "values" $.Values.lake) | nindent 12 }}
@@ -83,10 +85,6 @@ spec:
               value: {{ .Values.lake.hotLayer.latestMiB | quote }}
             - name: MERIDIAN_LAKE_HOT_LISTINGS_MIB
               value: {{ .Values.lake.hotLayer.listingsMiB | quote }}
-            # The analytics component, whose reads for a job are its
-            # client's (contract v26, W12.2).
-            - name: MERIDIAN_ANALYTICS_INSTANCE_ID
-              value: {{ include "meridian-runtime.fullname" . }}-analytics
             - name: RUST_LOG
               value: {{ .Values.logLevel | quote }}
             {{- with (include "meridian-runtime.telemetryEnv" .) }}{{ . | nindent 12 }}{{- end }}
@@ -115,8 +113,8 @@ spec:
             - name: MERIDIAN_BROKER_URL
               valueFrom:
                 secretKeyRef:
-                  name: {{ include "meridian-runtime.brokerSecret" $ }}
-                  key: {{ include "meridian-runtime.runtimeBrokerKey" (dict "Values" .Values "key" .Values.broker.lakeKey) }}
+                  name: {{ include "meridian-runtime.brokerStoresSecret" $ }}
+                  key: {{ if .Values.broker.existingSecret }}{{ .Values.broker.lakeKey }}{{ else }}lake{{ end }}
             {{- include "meridian-runtime.readyEnv" . | nindent 12 }}
             {{- /* In `ha`, the data plugins' writes taken from the write-ahead
                    stream (contract v30, stage E). */}}

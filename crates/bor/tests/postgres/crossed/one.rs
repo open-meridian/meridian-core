@@ -151,7 +151,7 @@ async fn an_account_switched_and_not_opened_yet_is_refused_by_name_then_read_onc
 /// again, and never answered from what the partition left behind.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_read_of_an_account_whose_partition_moves_under_it_is_made_again_where_it_went() {
-    let h = Arc::new(blocking(two_databases_handing_opens));
+    let h = Arc::new(blocking(two_databases));
     let partition = partition_of(0, 3);
     let account = accounts_in("ACC-ONE-MOVED", &partition, 1, &h.zero.0, h.zero.1.as_ref())
         .await
@@ -231,7 +231,7 @@ async fn the_head_a_read_after_waits_on_is_never_a_let_go_copys_past_the_partiti
 /// A partition moved and written on past a member's map, its let-go head
 /// put `further` on: the member answers the head where it went. The two.
 async fn head_past_a_stale_map(tag: &str, further: i64) -> (u64, u64) {
-    let h = Arc::new(blocking(two_databases_handing_opens));
+    let h = Arc::new(blocking(two_databases));
     let partition = partition_of(0, 3);
     let account = accounts_in(tag, &partition, 1, &h.zero.0, h.zero.1.as_ref())
         .await

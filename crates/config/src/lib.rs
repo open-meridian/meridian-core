@@ -31,6 +31,7 @@ pub mod groups;
 pub mod ids;
 pub mod install_jobs;
 pub mod migrations;
+pub mod owner_map;
 pub mod plugins;
 pub mod postgres;
 pub mod registries;

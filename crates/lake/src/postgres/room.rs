@@ -28,6 +28,10 @@ use crate::gate::{
 use crate::leaves::MONTHS_A_TRANSACTION;
 use crate::row::Observation;
 
+/// What a read made in runs leaves of its caller's deadline for its answer's
+/// way back.
+const HANDED_BACK: Duration = Duration::from_millis(250);
+
 /// How old the lake's own count of months may be: it is every range's, which
 /// no one transaction reads.
 const EVERY_MONTH_KEPT_FOR: Duration = Duration::from_secs(60);
@@ -200,10 +204,8 @@ pub(crate) struct Waits {
 impl Waits {
     /// Of the request this thread answers, where it answers one.
     pub(crate) fn of_this_request() -> Self {
-        let gone = meridian_bus::read_after::deadline().map(|deadline| {
-            let back = crate::service::HANDED_BACK;
-            Deadline::at(deadline.checked_sub(back).unwrap_or(deadline))
-        });
+        let gone = meridian_bus::read_after::deadline()
+            .map(|deadline| Deadline::at(deadline.checked_sub(HANDED_BACK).unwrap_or(deadline)));
         let of = meridian_budget::waiting().map(|waiting| waiting.waits);
         Self { gone, of }
     }
@@ -853,7 +855,9 @@ fn months_of(found: &BTreeMap<String, u64>, dataset: &str) -> BTreeMap<String, u
 }
 
 /// Refused for load, before anything is sent or with nothing kept: a read
-/// in the words a full lock table is answered in, a write as one held.
+/// in the words a full lock table is answered in, a write as
+/// [`StoreError::Overloaded`], and one the stream's writer took as
+/// [`StoreError::Held`], the one kind it waits on and tells its callers of.
 /// `alone` where it or what it waited for is past the member's share: what
 /// lets more go beside each other is said too.
 fn no_room(asks: Asks, alone: bool, why: &str) -> StoreError {
@@ -868,7 +872,8 @@ fn no_room(asks: Asks, alone: bool, why: &str) -> StoreError {
         Asks::Read | Asks::Upkeep | Asks::Scrub => {
             StoreError::Unavailable(format!("{said} {}", meridian_bus::OUT_OF_LOCKS))
         }
-        Asks::Write | Asks::Taken => StoreError::Held(said),
+        Asks::Write => StoreError::Overloaded(said),
+        Asks::Taken => StoreError::Held(said),
     }
 }
 

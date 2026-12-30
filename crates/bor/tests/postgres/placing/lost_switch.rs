@@ -86,7 +86,7 @@ impl Lost {
     /// As a request that reads the account now asks for it.
     fn switch(&self) -> Result<(), StoreError> {
         let read = Store::last_change(&self.store, &self.account)?;
-        Store::switch_account(&self.store, &self.account, &self.from, &self.to, read)
+        Store::switch_account(&self.store, &self.account, &self.from, &self.to, read).map(|_| ())
     }
 
     fn held_in(&self) -> String {
@@ -161,7 +161,8 @@ fn an_accounts_switch_on_a_frozen_record_is_not_known_in_time() {
 /// Two requests make one account's move. The first closes it and is held
 /// there; the second finds the close, switches and opens it, and the account
 /// is moved back. The first then goes on to its switch, of a close opened
-/// already: the record's row stays where the account is.
+/// already: the record's row stays where the account is, and the first is
+/// answered as made, by the open of its own close.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_switch_asked_for_after_its_account_moved_on_and_back_never_moves_its_row() {
     use meridian_changes::moves::points;
@@ -199,6 +200,7 @@ async fn a_switch_asked_for_after_its_account_moved_on_and_back_never_moves_its_
         ["first-placement", "AccountMoved", "AccountMoved"],
         "switched there and back, and never again; the late one: {late:?}"
     );
+    assert_eq!(late, Ok(()), "its own close, opened");
     assert_eq!(
         blocking(|| held_in(&h, &account)).as_deref(),
         Some(from.as_str())

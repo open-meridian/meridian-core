@@ -50,7 +50,7 @@
 {{- end }}
 {{- end }}
 {{- if not .Values.broker.existingSecret }}
-{{- $chart = concat $chart (list (printf "%s-broker" $full) (printf "%s-broker-passwords" $full) (printf "%s-broker-launched" $full)) }}
+{{- $chart = concat $chart (list (printf "%s-broker" $full) (printf "%s-broker-passwords" $full) (printf "%s-broker-stores" $full) (printf "%s-broker-stores-passwords" $full) (printf "%s-broker-launched" $full)) }}
 {{- end }}
 {{/* The administrator's own, named in these values: theirs to have made, and
      a restore needs them as much as the chart's -- a pod naming a Secret

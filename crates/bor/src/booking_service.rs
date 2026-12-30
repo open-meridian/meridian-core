@@ -35,11 +35,13 @@ use meridian_pb::bounds;
 use prost::Message;
 
 use crate::book::Book;
-use crate::booked_children::{corrected_moves, left_to_the_sweep};
+use crate::booked_children::{block_members, corrected_moves, left_to_the_sweep};
 use crate::booking::{self, ChildMove, MemberView};
+use crate::children_owed::Owed;
 use crate::decide::{Context, Made};
 use crate::prior_reads::order_records;
 pub use crate::prior_reads::{agent_orders_demo_only, local_record_orders};
+use crate::raw_records::own_raw_record;
 use crate::service::{command_store, context_of, decode, references, scope_of, Clock};
 use crate::store::{
     mark_of, page_limit, Acted, AlertsRead, AttributesRead, BookingsRead, Decided, Record, Scope,
@@ -70,6 +72,19 @@ pub const READ_BOOK_HEALTH: &str = "platform.book.query.read-book-health";
 
 /// How often the child entries every booking owes are looked for.
 pub const SWEEP_EVERY: Duration = Duration::from_secs(15 * 60);
+
+/// [`SWEEP_EVERY`] where `groups`, the book's writer groups, are one: a
+/// booking's children are then made as it is. With several, a child in
+/// another group's account is made by that group's sweep alone, and the
+/// booking posted by its own group's next: each at half the bound past which
+/// a booking still awaiting a child is held, its alert raised (CTO batch
+/// 1226a, point 1).
+pub fn sweep_every(groups: u32) -> Duration {
+    if groups > 1 {
+        return Duration::from_nanos(booking::PENDING_BOUND_NS.unsigned_abs() / 2);
+    }
+    SWEEP_EVERY
+}
 
 /// Each booking and alert an entry changed, whole (W11.30, W11.35).
 pub fn announce(say: &dyn Fn(&str, &str, Vec<u8>), decided: &Decided) {
@@ -296,29 +311,36 @@ pub fn post_key(booking_id: &str, version: u32) -> String {
     }
 }
 
-/// A booking posted in `account`, the book's own act, where its pending
-/// marker's children are each journalled. Says whether it posted now.
-pub fn post_owed(
+/// A booking posted in `account`, the book's own act, where every child its
+/// pending marker awaits is `journalled`, by its account and its allocation.
+/// Asked of the booking as the act finds it: one replaced since it was read
+/// awaits other children. Says whether it posted now.
+pub(crate) fn post_owed(
     bus: &Bus,
     store: &dyn Store,
     account: &str,
     booking_id: &str,
     version: u32,
+    journalled: &dyn Fn(&str, &str) -> bool,
 ) -> usize {
-    let ctx = own_context(bus);
-    let key = post_key(booking_id, version);
-    let acted =
-        store.act(
-            account,
-            "",
-            &key,
-            key.as_bytes(),
-            &mut |book, head| match booking::post_booking(book, head, &ctx, booking_id)? {
+    meridian_bus::routing::asked::within_own(|| {
+        let ctx = own_context(bus);
+        let key = post_key(booking_id, version);
+        let acted = store.act(account, "", &key, key.as_bytes(), &mut |book, head| {
+            let awaits = book.ledger.bookings.get(booking_id).is_some_and(|held| {
+                let mut pending = held.pending.iter();
+                pending.any(|(child, allocation_id, _)| !journalled(child, allocation_id))
+            });
+            if awaits {
+                return Err(StoreError::Invalid(NOTHING_OWED.into()));
+            }
+            match booking::post_booking(book, head, &ctx, booking_id)? {
                 Some(made) => Ok(crate::service::decided(made, Vec::new())),
                 None => Err(StoreError::Invalid(NOTHING_OWED.into())),
-            },
-        );
-    said(bus, acted, None, None)
+            }
+        });
+        said(bus, acted, None, None)
+    })
 }
 
 /// A booking awaiting its children past its bound held in `account`, its
@@ -405,97 +427,102 @@ pub fn make_children_lost(
     correlation: Option<&str>,
     causation: Option<&str>,
 ) -> (usize, BTreeSet<(String, String)>) {
-    let mut landed = BTreeSet::new();
-    let mut made = 0;
-    let now = bus.clock().now_ns();
-    let ctx = Context {
-        instance_id: bus.instance_id().to_string(),
-        event_time_ns: now,
-        received_at_ns: now,
-        committed_at_ns: now,
-        ..Default::default()
-    };
-    for (account, booking_id, allocation_id) in withdrawals {
-        let key = format!("allocation-out:{booking_id}:{allocation_id}");
-        let mut at: crate::conservation::DecidedAt = None;
-        let acted = store.act(account, "", &key, key.as_bytes(), &mut |book, head| {
-            at = Some((book.partition.clone(), head));
-            match booking::withdraw_allocation_because(
-                book,
-                head,
-                &ctx,
-                booking_id,
-                allocation_id,
-                lost.contains(booking_id),
-            )? {
-                Some(made) => Ok(crate::service::decided(made, Vec::new())),
-                None => Err(StoreError::Invalid(NOTHING_OWED.into())),
-            }
-        });
-        let acted = crate::conservation::kept_if_unbalanced(store, &at, &key, acted, now);
-        made += said(bus, acted, correlation, causation);
-    }
-    for moved in moves {
-        let key = format!(
-            "allocation-in:{}:{}",
-            moved.booking_id, moved.allocation.allocation_id
-        );
-        let mut at: crate::conservation::DecidedAt = None;
-        let acted = store.act(
-            &moved.allocation.account_id,
-            "",
-            &key,
-            key.as_bytes(),
-            &mut |book, head| {
+    meridian_bus::routing::asked::within_own(|| {
+        let mut landed = BTreeSet::new();
+        let mut made = 0;
+        let now = bus.clock().now_ns();
+        let ctx = Context {
+            instance_id: bus.instance_id().to_string(),
+            event_time_ns: now,
+            received_at_ns: now,
+            committed_at_ns: now,
+            ..Default::default()
+        };
+        for (account, booking_id, allocation_id) in withdrawals {
+            let key = format!("allocation-out:{booking_id}:{allocation_id}");
+            let mut at: crate::conservation::DecidedAt = None;
+            let acted = store.act(account, "", &key, key.as_bytes(), &mut |book, head| {
                 at = Some((book.partition.clone(), head));
-                match booking::receive_allocation(book, head, &ctx, moved)? {
+                match booking::withdraw_allocation_because(
+                    book,
+                    head,
+                    &ctx,
+                    booking_id,
+                    allocation_id,
+                    lost.contains(booking_id),
+                )? {
                     Some(made) => Ok(crate::service::decided(made, Vec::new())),
                     None => Err(StoreError::Invalid(NOTHING_OWED.into())),
                 }
-            },
-        );
-        let acted = crate::conservation::kept_if_unbalanced(store, &at, &key, acted, now);
-        let journalled = match &acted {
-            Ok(_) => true,
-            Err(StoreError::Invalid(said)) => said == NOTHING_OWED,
-            Err(_) => false,
-        };
-        if journalled {
-            landed.insert((
+            });
+            let acted = crate::conservation::kept_if_unbalanced(store, &at, &key, acted, now);
+            made += said(bus, acted, correlation, causation);
+        }
+        for moved in moves {
+            let key = format!(
+                "allocation-in:{}:{}",
+                moved.booking_id, moved.allocation.allocation_id
+            );
+            let mut at: crate::conservation::DecidedAt = None;
+            let acted = store.act(
+                &moved.allocation.account_id,
+                "",
+                &key,
+                key.as_bytes(),
+                &mut |book, head| {
+                    at = Some((book.partition.clone(), head));
+                    match booking::receive_allocation(book, head, &ctx, moved)? {
+                        Some(made) => Ok(crate::service::decided(made, Vec::new())),
+                        None => Err(StoreError::Invalid(NOTHING_OWED.into())),
+                    }
+                },
+            );
+            let acted = crate::conservation::kept_if_unbalanced(store, &at, &key, acted, now);
+            let journalled = match &acted {
+                Ok(_) => true,
+                Err(StoreError::Invalid(said)) => said == NOTHING_OWED,
+                Err(_) => false,
+            };
+            if journalled {
+                landed.insert((
+                    moved.booking_id.clone(),
+                    moved.allocation.allocation_id.clone(),
+                ));
+            }
+            made += said(bus, acted, correlation, causation);
+        }
+        // Step 3d (section 6.3): each cleared booking whose every child
+        // landed here posts; one whose did not waits for the sweep.
+        let mut bookings: BTreeMap<(String, String), bool> = BTreeMap::new();
+        for moved in moves.iter().filter(|moved| moved.cleared) {
+            let all = bookings
+                .entry((moved.from_account.clone(), moved.booking_id.clone()))
+                .or_insert(true);
+            *all &= landed.contains(&(
                 moved.booking_id.clone(),
                 moved.allocation.allocation_id.clone(),
             ));
         }
-        made += said(bus, acted, correlation, causation);
-    }
-    // Step 3d (section 6.3): each cleared booking whose every child here
-    // landed posts; one whose did not waits for the sweep.
-    let mut bookings: BTreeMap<(String, String), bool> = BTreeMap::new();
-    for moved in moves.iter().filter(|moved| moved.cleared) {
-        let all = bookings
-            .entry((moved.from_account.clone(), moved.booking_id.clone()))
-            .or_insert(true);
-        *all &= landed.contains(&(
-            moved.booking_id.clone(),
-            moved.allocation.allocation_id.clone(),
-        ));
-    }
-    for ((account, booking_id), all) in bookings {
-        if all {
-            let version = store
-                .book(&account)
-                .ok()
-                .and_then(|book| {
-                    book.ledger
-                        .bookings
-                        .get(&booking_id)
-                        .map(|held| held.version)
-                })
-                .unwrap_or(1);
-            made += post_owed(bus, store, &account, &booking_id, version);
+        for ((account, booking_id), all) in bookings {
+            if all {
+                let version = store
+                    .book(&account)
+                    .ok()
+                    .and_then(|book| {
+                        book.ledger
+                            .bookings
+                            .get(&booking_id)
+                            .map(|held| held.version)
+                    })
+                    .unwrap_or(1);
+                let journalled = |_: &str, allocation_id: &str| {
+                    landed.contains(&(booking_id.clone(), allocation_id.to_string()))
+                };
+                made += post_owed(bus, store, &account, &booking_id, version, &journalled);
+            }
         }
-    }
-    (made, landed)
+        (made, landed)
+    })
 }
 
 fn said(
@@ -504,8 +531,6 @@ fn said(
     correlation: Option<&str>,
     causation: Option<&str>,
 ) -> usize {
-    // Said of the child, never of the act it follows, committed here.
-    meridian_bus::owners::answered_here();
     match acted {
         Ok(Acted::Committed(decided)) => {
             crate::service::announce(bus, &decided, correlation, causation);
@@ -531,165 +556,68 @@ pub fn link_net_members(
     net_order_id: &str,
     members: &[String],
 ) -> usize {
-    let now = bus.clock().now_ns();
-    let ctx = Context {
-        instance_id: bus.instance_id().to_string(),
-        event_time_ns: now,
-        received_at_ns: now,
-        committed_at_ns: now,
-        ..Default::default()
-    };
-    let mut made = 0;
-    for member in members {
-        let Ok(Some(account)) = store.owner(Record::Order, member) else {
-            continue;
+    meridian_bus::routing::asked::within_own(|| {
+        let now = bus.clock().now_ns();
+        let ctx = Context {
+            instance_id: bus.instance_id().to_string(),
+            event_time_ns: now,
+            received_at_ns: now,
+            committed_at_ns: now,
+            ..Default::default()
         };
-        let key = format!("net-link:{net_order_id}:{member}");
-        let acted = store.act(&account, "", &key, key.as_bytes(), &mut |book, head| {
-            match crate::order_decide::link_net_member(
-                book,
-                head,
-                &ctx,
-                member,
-                net_order_id,
-                net_account_id,
-            )? {
-                Some(made) => Ok(crate::service::decided(made, Vec::new())),
-                None => Err(StoreError::Invalid(NOTHING_OWED.into())),
-            }
-        });
-        made += said(bus, acted, None, None);
-    }
-    made
+        let mut made = 0;
+        for member in members {
+            let Ok(Some(account)) = store.owner(Record::Order, member) else {
+                continue;
+            };
+            let key = format!("net-link:{net_order_id}:{member}");
+            let acted = store.act(&account, "", &key, key.as_bytes(), &mut |book, head| {
+                match crate::order_decide::link_net_member(
+                    book,
+                    head,
+                    &ctx,
+                    member,
+                    net_order_id,
+                    net_account_id,
+                )? {
+                    Some(made) => Ok(crate::service::decided(made, Vec::new())),
+                    None => Err(StoreError::Invalid(NOTHING_OWED.into())),
+                }
+            });
+            made += said(bus, acted, None, None);
+        }
+        made
+    })
 }
 
 /// Every child entry owed, across the deployment (W11.30): each allocation of
 /// a live booking received by its account, and each received allocation its
-/// booking no longer carries withdrawn. Says how many it made.
+/// booking no longer carries withdrawn. Says how many it made. An account
+/// that can't be read is left for the next pass ([`Owed`]).
 pub fn sweep_children(bus: &Bus, store: &dyn Store) -> Result<usize, String> {
-    // One account replayed at a time, its book dropped before the next
-    // (approved 2026-10-15, after the book's pod was OOMKilled): what the
-    // cross-account checks need is kept as keys alone -- the allocations
-    // each account received, and those each live booking carries.
-    let accounts = store.accounts().map_err(|failed| failed.to_string())?;
-    let mut moves = Vec::new();
-    let mut received_by: BTreeSet<(String, String, String)> = BTreeSet::new();
-    let mut carried_by: BTreeSet<(String, String, String)> = BTreeSet::new();
-    let mut receiving: Vec<(String, String, String, String)> = Vec::new();
-    let mut nets: Vec<(String, String, Vec<String>)> = Vec::new();
-    // Step 3d (section 6.3): each booking awaiting its children in other
-    // partitions -- its account, ID, version, the allocations it awaits and
-    // since when -- resumed from the legs that survive.
-    let mut awaiting: Vec<(String, String, u32, Vec<String>, i64)> = Vec::new();
-    // Every booking each account holds, cancelled or not.
-    let mut booked: BTreeSet<(String, String)> = BTreeSet::new();
-    for account in &accounts {
-        let book = store.book(account).map_err(|failed| failed.to_string())?;
-        for (id, held) in &book.ledger.bookings {
-            booked.insert((account.clone(), id.clone()));
-            if held.state == meridian_domain::v1::BookingState::Cancelled {
-                continue;
-            }
-            if !held.posted && !held.pending.is_empty() {
-                awaiting.push((
-                    account.clone(),
-                    id.clone(),
-                    held.version,
-                    held.pending
-                        .iter()
-                        .map(|(_, allocation_id, _)| allocation_id.clone())
-                        .collect(),
-                    held.pending_since_ns,
-                ));
-            }
-            for allocation in &held.booking.allocations {
-                carried_by.insert((
-                    account.clone(),
-                    id.clone(),
-                    allocation.allocation_id.clone(),
-                ));
-            }
-            let members: Vec<String> = book
-                .ledger
-                .orders
-                .get(&held.booking.order_id)
-                .map(|order| booking::joined_members(&order.order))
-                .unwrap_or_default();
-            let ctx = Context {
-                members: member_views(store, &members).map_err(|failed| failed.to_string())?,
-                ..Default::default()
-            };
-            moves.extend(booking::child_moves(&book, id, &ctx).map_err(|f| f.to_string())?);
-        }
-        // Contract v27 (W11.1): each live net's members linked to it.
-        for (id, held) in &book.ledger.orders {
-            if !held.order.net_member_order_ids.is_empty()
-                && book.ledger.order_live(id).unwrap_or(false)
-            {
-                nets.push((
-                    account.clone(),
-                    id.clone(),
-                    held.order.net_member_order_ids.clone(),
-                ));
-            }
-        }
-        for ((booking_id, allocation_id), received) in &book.ledger.received {
-            received_by.insert((account.clone(), booking_id.clone(), allocation_id.clone()));
-            if !received.withdrawn {
-                receiving.push((
-                    account.clone(),
-                    booking_id.clone(),
-                    allocation_id.clone(),
-                    received.from_account.clone(),
-                ));
-            }
-        }
-    }
-    moves.retain(|moved| {
-        !received_by.contains(&(
-            moved.allocation.account_id.clone(),
-            moved.booking_id.clone(),
-            moved.allocation.allocation_id.clone(),
-        ))
-    });
-    // A booking not in its account at all, though an allocation of it was
-    // received: lost by a restore across databases, each taken to its time
-    // (step 3d; section 6.4). Its child reversed, saying so.
-    let lost: BTreeSet<String> = receiving
-        .iter()
-        .filter(|(_, booking_id, _, from)| !booked.contains(&(from.clone(), booking_id.clone())))
-        .map(|(_, booking_id, _, _)| booking_id.clone())
-        .collect();
-    let withdrawals: Vec<(String, String, String)> = receiving
-        .into_iter()
-        .filter(|(_, booking_id, allocation_id, from)| {
-            !carried_by.contains(&(from.clone(), booking_id.clone(), allocation_id.clone()))
-        })
-        .map(|(account, booking_id, allocation_id, _)| (account, booking_id, allocation_id))
-        .collect();
+    let mut owed = Owed::across(store)?;
+    let moves = owed.moves();
+    let (lost, withdrawals) = owed.withdrawals(store);
     let (mut made, landed) =
         make_children_lost(bus, store, &moves, &withdrawals, &lost, None, None);
-    for (account, net, members) in &nets {
+    for (account, net, members) in &owed.nets {
         made += link_net_members(bus, store, account, net, members);
     }
     // Each booking awaiting its children: posted where every one is
     // journalled, a crash between its last child and its post put right;
     // held, its alert raised, where one is not past the bound. Nothing is
     // voided.
-    let received: BTreeSet<(String, String)> = received_by
-        .iter()
-        .map(|(_, booking_id, allocation_id)| (booking_id.clone(), allocation_id.clone()))
-        .chain(landed)
-        .collect();
     let now = bus.clock().now_ns();
-    for (account, booking_id, version, allocations, since) in awaiting {
-        let complete = allocations
-            .iter()
-            .all(|allocation_id| received.contains(&(booking_id.clone(), allocation_id.clone())));
-        let posted = complete && post_owed(bus, store, &account, &booking_id, version) > 0;
+    for held in &owed.awaiting {
+        let (account, booking_id) = (&held.account, &held.booking_id);
+        let journalled = |child: &str, allocation_id: &str| {
+            owed.journalled(booking_id, child, allocation_id, &landed)
+        };
+        let posted = owed.complete(held, &landed)
+            && post_owed(bus, store, account, booking_id, held.version, &journalled) > 0;
         made += usize::from(posted);
-        if !posted && now - since >= booking::PENDING_BOUND_NS {
-            made += hold_owed(bus, store, &account, &booking_id, version);
+        if !posted && owed.known(held) && now - held.since_ns >= booking::PENDING_BOUND_NS {
+            made += hold_owed(bus, store, account, booking_id, held.version);
         }
     }
     Ok(made)
@@ -1102,6 +1030,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
         bus.serve(REPORT_GIVE_UP, move |envelope| {
             let request: ReportGiveUpRequest =
                 decode(&envelope, "meridian.v1.ReportGiveUpRequest")?;
+            own_raw_record(&envelope, "raw_record", request.raw_record.as_ref())?;
             let ctx = context_of(&envelope, clock.as_ref());
             // A give-up naming no execution the book holds is kept as an
             // unplaced fact, the report whole in its own arm, naming no
@@ -1468,21 +1397,5 @@ fn booking_order(
             let booking = &held.booking;
             (booking.order_id.clone(), booking.execution_ids.clone())
         })
-        .unwrap_or_default())
-}
-
-/// A block's members, where the order is one (W11.1). Refused where the
-/// book is not read, never taken for "no members" (M2 section 5 rule 8).
-pub(crate) fn block_members(
-    store: &dyn Store,
-    account: &str,
-    order_id: &str,
-) -> Result<Vec<String>, String> {
-    let book = store.book(account).map_err(|failed| failed.on_the_bus())?;
-    Ok(book
-        .ledger
-        .orders
-        .get(order_id)
-        .map(|held| booking::joined_members(&held.order))
         .unwrap_or_default())
 }

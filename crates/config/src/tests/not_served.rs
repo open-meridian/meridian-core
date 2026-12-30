@@ -31,11 +31,6 @@ async fn not_served(operation: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn read_owner_map_is_not_served_yet() {
-    not_served("ReadOwnerMap").await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn list_restores_is_not_served_yet() {
     not_served("ListRestores").await;
 }

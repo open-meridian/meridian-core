@@ -279,6 +279,7 @@ pub fn serve(
         }
         let request = ResolveCompanyRequest::decode(&envelope.payload[..])
             .map_err(|failed| format!("undecodable meridian.v1.ResolveCompanyRequest: {failed}"))?;
+        meridian_bus::sender::emptied(envelope.meta.as_ref(), &request)?;
         let resolved = resolve(store.as_ref(), ask.as_ref(), &request, clock.now_ns())
             .map_err(|failed| failed.to_string())?
             .map_err(|refusal| {

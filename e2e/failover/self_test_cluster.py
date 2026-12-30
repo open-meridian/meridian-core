@@ -852,6 +852,35 @@ class RolledBackAcrossNatsStep(unittest.TestCase):
         self.assertIn("evidence, not asserted: NOT held: rolled back: the stream appended to past 256", kept)
         self.assertIn("evidence, not asserted: held: rolled back: the write driver acknowledged", kept)
 
+    def test_across_the_grammar_change_the_arm_asks_no_store_to_serve_and_restarts_nothing(self):
+        """Q80 (decisions log 2026-12-18): rolled back across the bus's
+        grammar change, the settle wait leaves every Deployment to the
+        judgment of its pods, each check of a store serving is asked only
+        where the rollback does not cross it, nothing is restarted, and
+        everything after the second upgrade is asked whatever was crossed."""
+        import inspect
+        up = {"metadata": {"name": "database-0", "labels": {}},
+              "status": {"conditions": [{"type": "Ready", "status": "True"}]}}
+        with mock.patch.object(run, "all_ready", lambda held=(): False), \
+                mock.patch.object(run, "database_members", lambda: 1), \
+                mock.patch.object(run, "pods", lambda component: [up] if component == "database" else []):
+            self.assertEqual(run.unsettled(broker=False, members=False), "")
+            self.assertIn("not every Deployment", run.unsettled(broker=False))
+        back = inspect.getsource(run.rolled_back_and_upgraded_again)
+        rolled, again = back.split('print("U: upgraded again', 1)
+        lines = rolled.splitlines()
+        for served in ('session_read(s, dash, "rolled back")', "happens(past(mark)", "acks_again(",
+                       "a posting acknowledged by the book's", "epoch_now(workload)", "card.check(mark2 > mark"):
+            at = [n for n, line in enumerate(lines) if served in line]
+            self.assertEqual(len(at), 1, served)
+            self.assertTrue(any("across" in line for line in lines[at[0] - 4:at[0] + 1]),
+                            f"{served} is asked across the grammar change too")
+        self.assertIn("members=not across", rolled)
+        self.assertIn("across=across", rolled)
+        for restarts in ('"restart"', '"delete"', "rollout restart"):
+            self.assertNotIn(restarts, rolled)
+        self.assertNotIn("across", again, "the second upgrade is asserted whole")
+
     def test_the_interim_marker_sits_beside_the_switch(self):
         with open(run.__file__, encoding="utf-8") as source:
             lines = source.read().splitlines()
@@ -889,6 +918,45 @@ class ADatabaseIsAddedToABookOfSeveralPartitions(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2, buffer=True)
+
+
+class HandedOnCounts(unittest.TestCase):
+    """What PR CI 50433152347 (failover, tolerant and ha part 2) met: from
+    the request tail on, a store serves a hand-on topic on its six-token
+    subject (`<topic>.*.any`), and the count, which asked the broker for
+    the bare topic, found no subscription at all ("0 as the broker
+    counts", `{}`), while group 1 committed what was handed to it."""
+
+    def counted(self, subs):
+        said = {"/connz?subs=detail&limit=4096": (200, json.dumps({"connections": [
+            {"subscriptions_list_detail": [{"subject": s, "qgroup": q, "msgs": n} for s, q, n in subs]}]}))}
+        with mock.patch.object(run, "broker_servers", lambda: ["a"]), \
+                mock.patch.object(run, "monitored", lambda server, paths: said):
+            return run.handed_on_counts()
+
+    def test_a_hand_on_served_on_its_six_token_subject_is_counted_under_its_topic(self):
+        counts = self.counted([("platform.book.internal.command.*.any", "bor.group-1", 7),
+                               ("platform.book.internal.command.*.any", "bor.group-0", 2),
+                               ("platform.lake.internal.record.*.any", "lake.group-1", 5)])
+        self.assertEqual(counts, {("platform.book.internal.command", "bor.group-1"): 7,
+                                  ("platform.book.internal.command", "bor.group-0"): 2,
+                                  ("platform.lake.internal.record", "lake.group-1"): 5})
+
+    def test_another_row_that_begins_as_a_hand_on_topic_is_not_counted(self):
+        counts = self.counted([("platform.book.internal.command-log.*.any", "bor.group-1", 3),
+                               ("platform.book.internal.command.*.any.more", "bor.group-1", 3),
+                               ("platform.book.internal.read-changes.*.any", "bor.group-1", 3)])
+        self.assertEqual(counts, {})
+
+    def test_the_lakes_writes_of_rows_alone_are_asked_to_be_handed_on(self):
+        self.assertEqual(run.WRITES_HANDED_ON, ("platform.lake.internal.record",))
+
+    def test_a_member_of_the_book_that_serves_its_internal_topic_is_told_by_its_group(self):
+        lake = ("platform.lake.internal.record.*.any", "lake.group-1", 5)
+        self.assertEqual(run.book_acts_handed_on(self.counted([lake])), {})
+        self.assertEqual(run.book_acts_handed_on(self.counted(
+            [lake, ("platform.book.internal.command.*.any", "bor.group-1", 7),
+             ("platform.book.internal.command.*.any", "bor.group-0", 0)])), {"bor.group-1": 7, "bor.group-0": 0})
 
 
 class Heads:
@@ -946,6 +1014,30 @@ class MovedHomeReadsLetGo(unittest.TestCase):
         self.assertEqual(self.read(Heads(), lambda: run.let_go_at("bor", 0)), {"P1": 760})
         self.assertEqual(self.read(Heads(), lambda: run.let_go_at("lake", 0)), {"drive": 40})
         self.assertEqual(self.read(Heads(), lambda: run.let_go_at("bor", 1)), {})
+
+
+class TheReadersCheckHoldsEveryReadAnsweredNotSomeHandedOn(unittest.TestCase):
+    """M5 5.3 (the decisions log, 2026-12-26, 1226c Q3): a read that needs
+    the writer's own acts is answered "not the owner" by a reader and asked
+    of the writer; none is handed on."""
+
+    def heard(self, served):
+        s, files = Checks(), {"/tmp/unkept.log": f"UNKEPT answered={served} served={served} other=0",
+                              "/tmp/unkept-wants.log": "WANT 1"}
+        with mock.patch.multiple(run, pods=lambda component: [{"metadata": {"name": "lake-reader-0"}}],
+                                 flood_entitled=lambda s: None, flood_set=lambda mode: None,
+                                 happens=lambda ready, seconds, every=2.0: ready(),
+                                 driver_file=lambda instance, path: files[path]):
+            run.unkept_reads_answered(s)
+        return [what for ok, what in s.said if not ok], s.notes
+
+    def test_every_read_answered_and_none_handed_on_is_green_and_said(self):
+        failed, notes = self.heard(26)
+        self.assertEqual(failed, [])
+        self.assertTrue(any("'served': '26'" in note for note in notes), notes)
+
+    def test_too_few_reads_answered_the_price_served_is_a_fault(self):
+        self.assertEqual(len(self.heard(run.UNKEPT_READS - 1)[0]), 1)
 
 class AMembersStartIsKeptWithoutItsCredentials(unittest.TestCase):
     """PR CI 52164723681 (reconfigure, ha -> tolerant): member 0 ran on ha's

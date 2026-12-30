@@ -109,7 +109,7 @@ fn wired_with(store: MemoryStore) -> Wired {
                 }),
                 ..record(AssetClass::Debt, "CHF")
             }),
-            POOL => Some(InstrumentRecord {
+            pool if pool.starts_with(POOL) => Some(InstrumentRecord {
                 instrument_type: InstrumentType::MbsPool as i32,
                 mbs_pool: Some(MbsPool::default()),
                 ..record(AssetClass::Debt, "CHF")
@@ -359,6 +359,7 @@ async fn place(
         CREATE_PLACEMENT,
         "meridian.v1.CreatePlacementRequest",
         &CreatePlacementRequest {
+            ems_instance_id: ME.into(),
             order_id: order_id.into(),
             connectivity_instance_id: ME.into(),
             venue_account_code: "SNAP-ACCT-9F2".into(),
@@ -720,6 +721,7 @@ async fn a_placement_carries_its_own_change_requests_to_its_connectivity_plugin(
         CREATE_PLACEMENT,
         "meridian.v1.CreatePlacementRequest",
         &CreatePlacementRequest {
+            ems_instance_id: ME.into(),
             order_id: order.order_id.clone(),
             connectivity_instance_id: "fix-1".into(),
             venue_account_code: "SNAP-ACCT-9F2".into(),
@@ -3751,6 +3753,7 @@ async fn a_stale_reference_holds_the_order_typed_or_rides_its_placement() {
         CREATE_PLACEMENT,
         "meridian.v1.CreatePlacementRequest",
         &CreatePlacementRequest {
+            ems_instance_id: ME.into(),
             order_id: order.order_id.clone(),
             connectivity_instance_id: ME.into(),
             venue_account_code: "SNAP-ACCT-9F2".into(),
@@ -4462,3 +4465,199 @@ mod fill_key_tests;
 
 #[path = "second_pair_tests.rs"]
 mod second_pair_tests;
+
+/// T3 (M5 3.5): a plugin's read that says no scope applies reads no
+/// account; a component's reads every one.
+#[test]
+fn a_plugins_read_with_no_scope_stamped_reads_no_account() {
+    use crate::store::Scope;
+    use meridian_bus::sender::{class_of, within, Sender, Verified};
+    let of = |name: &str| {
+        let class = class_of(name);
+        Verified::Sender(Sender {
+            name: name.into(),
+            class,
+        })
+    };
+    let asked = meridian_bus::Envelope {
+        meta: Some(meridian_bus::MessageMeta::default()),
+        ..Default::default()
+    };
+    let read = |name: &str| within(of(name), || crate::service::scope_of(&asked));
+    let nothing = Scope::Within(Default::default());
+    assert_eq!(read("kraken-1"), nothing);
+    assert_eq!(read("dashboard-1"), Scope::Everything);
+
+    // The sidecar's own count of its unplaced facts is still answered, held
+    // to its plugin's, and nothing else read with it.
+    let orders = |name: &str, named: &str| {
+        within(of(name), || crate::service::orders_scope_of(&asked, named))
+    };
+    let unplaced = crate::store::NO_ACCOUNT;
+    let own = Some("kraken-1".to_string());
+    assert_eq!(orders("kraken-1", unplaced), (Scope::Everything, own));
+    assert_eq!(orders("kraken-1", ""), (nothing, None));
+    assert_eq!(orders("dashboard-1", unplaced), (Scope::Everything, None));
+}
+
+/// A fill on a venue account code nobody mapped, its raw record `named`'s;
+/// None: its instance left unsaid.
+fn unmapped(venue_id: &str, named: Option<&str>) -> ReportExecutionRequest {
+    let mut fill = fill("PLC-01JAF0R5N8M0000000000ZZZZ", "1", venue_id);
+    fill.account_id = String::new();
+    fill.raw_record.as_mut().unwrap().instance_id = named.unwrap_or_default().into();
+    fill
+}
+
+/// `request` as the plugin `name` sends it, to the same book.
+async fn report_as(
+    w: &Wired,
+    name: &str,
+    request: &ReportExecutionRequest,
+) -> Result<FactReply, String> {
+    let clock = Arc::new(meridian_clock::ManualClock::at(NOW));
+    let bus = Arc::new(Bus::single(name, Arc::new(MemoryBackend::new()), clock));
+    serve(bus.clone(), w.store.clone(), bus.clock());
+    let kind = "meridian.v1.ReportExecutionRequest";
+    send_from(&bus, REPORT_EXECUTION, kind, request, &venue())
+        .await
+        .map(|reply| FactReply::decode(&reply[..]).unwrap())
+}
+
+/// M5 3.4 step 6: a report's raw record is its sender's own. One naming
+/// another's is refused before anything is looked up or kept, so the book of
+/// no account never answers it as the other's; one left unsaid is kept as it
+/// was sent, and is nobody's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_naming_anothers_raw_record_is_refused_and_not_kept() {
+    let w = wired();
+    let unplaced = || {
+        let book = w.store.book(crate::store::NO_ACCOUNT).unwrap();
+        let mut named: Vec<String> = book
+            .ledger
+            .unplaced
+            .values()
+            .map(|fact| fact.raw_record.as_ref().unwrap().instance_id.clone())
+            .collect();
+        named.sort();
+        named
+    };
+    let words = report_as(&w, "fix-1", &unmapped("U:1", Some("fix-2")))
+        .await
+        .expect_err("another's");
+    assert_eq!(
+        meridian_bus::read_refusal(&words).map(|(reason, _)| reason),
+        Some(meridian_pb::v1::RefusalReason::SenderMismatch as i32),
+        "{words}"
+    );
+    assert_eq!(
+        meridian_bus::refusal_fields(&words),
+        ["raw_record.instance_id"]
+    );
+    assert_eq!(unplaced(), Vec::<String>::new());
+    for named in [Some("fix-1"), None] {
+        let sent = unmapped(&format!("U:2:{named:?}"), named);
+        let kept = report_as(&w, "fix-1", &sent).await.unwrap();
+        assert!(kept.unplaced.is_some(), "{named:?}");
+    }
+    assert_eq!(unplaced(), ["", "fix-1"]);
+}
+
+/// M5 3.5: a plugin's unscoped read of the book of no account is answered
+/// with the facts it sent itself and no other plugin's, on every page, the
+/// cursor going on past those with none; and what its sidecar counts there
+/// is what it counted in the whole book.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plugins_unscoped_read_of_no_account_holds_its_own_facts_alone() {
+    use meridian_bus::sender::{class_of, within, Sender, Verified};
+    let w = wired();
+    let mut own = Vec::new();
+    for (n, sent_by) in ["fix-2", "fix-1", "fix-2", "fix-1"].iter().enumerate() {
+        let sent = unmapped(&format!("U:{n}"), Some(sent_by));
+        let kept = report_as(&w, sent_by, &sent).await.unwrap();
+        if *sent_by == "fix-1" {
+            own.push(kept.unplaced.unwrap().unplaced_id);
+        }
+    }
+    own.sort();
+    let read = |name: &str| {
+        let asker = Verified::Sender(Sender {
+            name: name.into(),
+            class: class_of(name),
+        });
+        let mut pages: Vec<Vec<meridian_domain::v1::UnplacedFact>> = Vec::new();
+        let mut cursor = String::new();
+        loop {
+            let asked = meridian_bus::Envelope {
+                meta: Some(Default::default()),
+                payload_type: "meridian.v1.ListOrdersRequest".into(),
+                payload: ListOrdersRequest {
+                    account_id: crate::store::NO_ACCOUNT.into(),
+                    page_size: 1,
+                    cursor,
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            };
+            let (_, page) = within(asker.clone(), || {
+                crate::order_service::orders_listed(w.store.as_ref(), &asked)
+            })
+            .unwrap();
+            let page = ListOrdersReply::decode(&page[..]).unwrap();
+            pages.push(page.unplaced_facts);
+            cursor = page.next_cursor;
+            if cursor.is_empty() {
+                return pages;
+            }
+        }
+    };
+    let ids = |pages: Vec<Vec<meridian_domain::v1::UnplacedFact>>, of: &str| {
+        let mut ids: Vec<String> = pages
+            .into_iter()
+            .flatten()
+            .filter(|fact| of.is_empty() || fact.raw_record.as_ref().unwrap().instance_id == of)
+            .map(|fact| fact.unplaced_id)
+            .collect();
+        ids.sort();
+        ids
+    };
+    let pages = read("fix-1");
+    assert!(pages.len() >= 4, "every page, those with none too");
+    assert_eq!(ids(pages, ""), own, "its own and no other's");
+    assert_eq!(ids(read("dashboard"), "fix-1"), own, "the figure it was");
+    assert_eq!(ids(read("dashboard"), "").len(), 4, "a component's: whole");
+    assert!(ids(read("fix-3"), "").is_empty());
+}
+
+/// M5 3.4, step 6: a placement's `ems` is the instance that sends it, said
+/// by its sidecar; refused before anything is recorded.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_placement_naming_another_ems_is_refused() {
+    let w = wired();
+    let kept = format!("{:?}", w.store.heads().unwrap());
+    for named in ["oems-2", ""] {
+        let refused = send_from(
+            &w.bus,
+            CREATE_PLACEMENT,
+            "meridian.v1.CreatePlacementRequest",
+            &CreatePlacementRequest {
+                ems_instance_id: named.into(),
+                ..Default::default()
+            },
+            &person(TRADER),
+        )
+        .await
+        .unwrap_err();
+        let at = refused.find("[refusal-reason").expect("a reason");
+        assert_eq!(
+            meridian_bus::read_refusal(&refused[at..]).map(|(reason, _)| reason),
+            Some(meridian_pb::v1::RefusalReason::SenderMismatch as i32),
+            "{refused}"
+        );
+        assert_eq!(
+            meridian_bus::refusal_fields(&refused[at..]),
+            ["ems_instance_id"]
+        );
+    }
+    assert_eq!(format!("{:?}", w.store.heads().unwrap()), kept);
+}

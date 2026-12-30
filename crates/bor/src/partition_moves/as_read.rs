@@ -83,6 +83,35 @@ impl Mover {
         true
     }
 
+    /// A move of `partition` let go and not switched, its row changed since
+    /// by a take of its source's group: undone from the record, as the sweep
+    /// undoes one. Left to the next sweep where that is refused.
+    pub(super) fn undo_let_go(&self, partition: &str, intended: &Intended) {
+        let Some(target) = intended.moving.moving_to else {
+            return;
+        };
+        let ended = self.assigned_now(partition).and_then(|row| match row {
+            Some(row) if intended.moving.only_taken_since(&row) => {
+                self.finish_or_undo_one(partition, &row, target, true)
+            }
+            _ => Ok(None),
+        });
+        if let Err(failed) = ended {
+            tracing::warn!(partition, %failed, "a move let go and not switched is left to the next sweep");
+        }
+    }
+
+    /// The database `partition` is written in now: the one its row in the
+    /// record names, its owner's home where none is named.
+    pub(super) fn written_in(&self, partition: &str) -> Result<&PostgresStore> {
+        let (owner, database) = self.placed_now(partition)?;
+        let written = match database {
+            Some(here) => self.named(partition, here as usize)?,
+            None => self.database_of(owner),
+        };
+        Ok(written)
+    }
+
     /// `partition`'s accounts let go in `source`, which it moved out of,
     /// where `to` has it open at least as far (4.2 step 5), and does not
     /// hold it unserved ([`Self::unreconciled`]).

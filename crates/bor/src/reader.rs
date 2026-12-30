@@ -111,8 +111,11 @@ impl ReaderStore {
     }
 
     /// Every book dropped: a partition whose changes it did not follow.
+    /// Counted under the lock, as [`Self::follow`] counts: a load begun
+    /// before finds the count moved, and holds nothing.
     pub fn forget_all(&self) {
-        *self.books() = Books::default();
+        let mut books = self.books();
+        *books = Books::default();
         self.forgotten.fetch_add(1, Ordering::SeqCst);
     }
 
@@ -237,6 +240,11 @@ impl Store for ReaderStore {
         Err(acted())
     }
 
+    /// A reader acts for nobody, whatever a request was addressed.
+    fn answers_as_routed(&self, _: &str) -> Result<()> {
+        Err(acted())
+    }
+
     fn journal(&self, account_id: &str) -> Result<Vec<Entry>> {
         self.past(None, |store| store.journal(account_id))
     }
@@ -253,8 +261,24 @@ impl Store for ReaderStore {
         Err(acted())
     }
 
+    /// It takes nothing over, so it holds nothing to forget.
+    fn forget_taken(&self) {}
+
     fn head_epoch(&self) -> Result<u64> {
         self.primary.head_epoch()
+    }
+
+    /// A reader holds no token (rules 6 and 7): absent, and its head
+    /// confirms nothing (review-b2-part1 F10).
+    fn token(&self) -> meridian_changes::token::Token {
+        meridian_changes::token::Token::default()
+    }
+
+    fn head_shows(
+        &self,
+        _held: meridian_changes::token::Token,
+    ) -> Result<meridian_changes::held::Shown> {
+        Ok(meridian_changes::held::Shown::Other)
     }
 
     fn read_changes(

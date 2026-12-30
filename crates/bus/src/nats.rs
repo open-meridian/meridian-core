@@ -35,14 +35,18 @@ use tokio::sync::mpsc;
 use tokio::sync::Notify;
 
 use crate::backend::{Answer, Backend, BusError, Delivery, DropCount, Handler, Subscription};
+use crate::sender::Admitted;
 use crate::topic;
 
 mod address;
+mod login;
+mod owned;
 mod refused;
 mod subscribing;
+mod unanswered;
 pub use address::INTERNAL_TLS_CA;
 use address::{credential_in, redacted};
-use refused::refused_a_subscription;
+pub use owned::{reads_two_ways, user_in};
 
 /// Same bound as the in-memory backend, and for the same reason: a subscriber
 /// that has stopped consuming is noticed rather than hidden behind a backlog.
@@ -140,6 +144,17 @@ pub struct NatsBackend {
     /// The URL it connected by, for a connection of its own to each other
     /// server of the broker's cluster ([`Backend::subscribed`]).
     url: String,
+
+    /// Its sender segment, and the owner values it serves (M5 4.1, 4.2).
+    owned: owned::Owned,
+
+    /// The requests delivered here and not answered yet (M5 5.5).
+    unanswered: Arc<unanswered::Unanswered>,
+
+    /// The bus's clock, once the bus is made with it
+    /// ([`Backend::keep_time_by`]): what the sender check's drops are
+    /// logged by (M5 3.4).
+    clock: Arc<std::sync::OnceLock<Arc<dyn meridian_clock::Clock>>>,
 }
 
 /// Every live subscription's drop count, so a connection lost counts a loss
@@ -213,7 +228,7 @@ impl NatsBackend {
         let (options, address) = credential_in(url);
         let listening = Arc::new(Listening::default());
         let dropped = Arc::new(AtomicU64::new(0));
-        let refused = Arc::new(refused::Refused::default());
+        let refused = Arc::new(refused::Refused::signing_in_as(&login::user_in(url)));
         let options = options.event_callback({
             let (listening, dropped) = (Arc::clone(&listening), Arc::clone(&dropped));
             let refused = Arc::clone(&refused);
@@ -221,21 +236,13 @@ impl NatsBackend {
                 let (listening, dropped) = (Arc::clone(&listening), Arc::clone(&dropped));
                 let refused = Arc::clone(&refused);
                 async move {
-                    // A subscription the server refused -- this member's
-                    // login may not subscribe there -- is said so here, and
-                    // nowhere else: counted on this connection, so the
-                    // member never says it serves a topic the broker does
-                    // not hold for it.
-                    match &event {
-                        async_nats::Event::ServerError(error) if refused_a_subscription(error) => {
-                            refused.said(refused::subject_refused(&error.to_string()));
-                            tracing::error!(%error, "the broker refused a subscription");
-                        }
-                        async_nats::Event::Connected | async_nats::Event::Disconnected => {
-                            refused.renewed();
-                        }
-                        _ => {}
-                    }
+                    // A subscription or a publish the server refused --
+                    // this member's login may not subscribe or ask there --
+                    // is said so here, and nowhere else: counted on this
+                    // connection (`nats/refused.rs`), so the member never
+                    // says it serves a topic the broker does not hold for
+                    // it.
+                    refused.heard(&event);
                     if matches!(event, async_nats::Event::Disconnected) {
                         let lost = listening.lost();
                         dropped.fetch_add(lost, Ordering::Relaxed);
@@ -248,13 +255,7 @@ impl NatsBackend {
                 }
             }
         });
-        let client = options
-            .connect(&address)
-            .await
-            .map_err(|failed| BusError::HandlerFailed {
-                topic: redacted(url),
-                detail: failed.to_string(),
-            })?;
+        let client = login::first(url, options.connect(&address).await)?;
         refused.of(client.statistics());
         let heartbeat = tokio::spawn(heartbeat(client.clone())).abort_handle();
 
@@ -279,6 +280,9 @@ impl NatsBackend {
             refused,
             withdrawn: Arc::new(tokio::sync::watch::channel(None).0),
             url: url.to_string(),
+            owned: owned::Owned::new(url),
+            unanswered: Arc::default(),
+            clock: Arc::default(),
         })
     }
 
@@ -548,6 +552,14 @@ async fn answered(
 }
 
 impl Backend for NatsBackend {
+    /// As the broker says it; its default where it states none.
+    fn payload_most(&self) -> usize {
+        match self.client.server_info().max_payload {
+            0 => 1024 * 1024,
+            most => most,
+        }
+    }
+
     /// Publish, without waiting for the broker.
     ///
     /// The sequence returned is this publisher's own count for the topic, not
@@ -587,9 +599,21 @@ impl Backend for NatsBackend {
     /// different problems to whoever is holding a pager: one is a deployment
     /// missing a component, the other is a component that is too slow or gone.
     fn request<'a>(&'a self, topic: &'a str, envelope: Envelope, timeout: Duration) -> Answer<'a> {
-        self.ask(topic, envelope, timeout, None)
+        self.ask(topic, envelope, timeout, None, crate::routing::ANY)
     }
 
+    /// The same, addressed to the owner segment `owner` (M5 4.2).
+    fn request_to<'a>(
+        &'a self,
+        topic: &'a str,
+        owner: &'a str,
+        envelope: Envelope,
+        timeout: Duration,
+    ) -> Answer<'a> {
+        self.ask(topic, envelope, timeout, None, owner)
+    }
+
+    // INTERIM(v32): the lake's hand-on of a write of rows says its writer group in a header, until A2 (v32.2) has each write's asker address its owners.
     /// The same, addressed to writer group `group` (step 3d, approved
     /// 2026-11-12): [`crate::owners::WRITER_GROUP_HEADER`] beside the
     /// timeout, so every other group's member leaves it unanswered.
@@ -600,12 +624,36 @@ impl Backend for NatsBackend {
         timeout: Duration,
         group: u32,
     ) -> Answer<'a> {
-        self.ask(topic, envelope, timeout, Some(group))
+        self.ask(topic, envelope, timeout, Some(group), crate::routing::ANY)
     }
 
     /// Offer a local handler's answer to writer group `group` alone.
     fn serve_group(&self, topic: &str, queue: &str, group: u32, handler: Handler) {
         self.offer(topic, queue, handler, None, Some(group), None);
+    }
+
+    /// Offer `topic` to requests addressed `owner`, in a queue group of
+    /// that owner's own, until [`Backend::leave_owner`].
+    fn serve_owner(&self, topic: &str, group: &str, owner: &str, handler: Handler) {
+        let left = self.owned.serving(owner);
+        let queue = format!("{group}.{owner}");
+        self.offer_to(topic, &queue, handler, None, None, None, (owner, left));
+    }
+
+    fn leave_owner(&self, owner: &str) {
+        self.owned.leave(owner);
+    }
+
+    fn answered(&self, at_most: Duration) -> crate::backend::Unanswered<'_> {
+        Box::pin(self.answers_given(at_most))
+    }
+
+    fn send_as(&self, sender: &str) {
+        self.owned.send_as(sender);
+    }
+
+    fn keep_time_by(&self, clock: Arc<dyn meridian_clock::Clock>) {
+        let _ = self.clock.set(clock);
     }
     /// Offer a local handler's answer to callers in other processes.
     fn serve(&self, topic: &str, group: &str, handler: Handler) {
@@ -683,6 +731,22 @@ impl Backend for NatsBackend {
     fn subscribed_to<'a>(&'a self, topic: &'a str) -> crate::backend::Settled<'a> {
         Box::pin(async move { self.settled(Some(&Self::subject(topic))).await })
     }
+
+    fn refused(&self, topic: &str) -> crate::backend::Refusals {
+        crate::backend::Refusals {
+            lost: self.client.connection_state() != async_nats::connection::State::Connected,
+            ..self.refusals_of(topic)
+        }
+    }
+
+    fn reconnect(&self) -> crate::backend::Settled<'_> {
+        Box::pin(NatsBackend::reconnect(self))
+    }
+
+    fn login_refused(&self) -> crate::backend::LoginAsked<'_> {
+        let more = login::advertised(&self.url, &self.client.server_info());
+        Box::pin(login::round(&self.url, more))
+    }
 }
 
 impl NatsBackend {
@@ -702,30 +766,17 @@ impl NatsBackend {
             .subscribe(inbox.clone())
             .await
             .map_err(|failed| unsettled(failed.to_string()))?;
-        self.client
-            .publish(inbox.clone(), Vec::new().into())
-            .await
-            .map_err(|failed| unsettled(failed.to_string()))?;
-        self.client
-            .flush()
-            .await
-            .map_err(|failed| unsettled(failed.to_string()))?;
-        match tokio::time::timeout(SUBSCRIBED_WITHIN, futures_util::StreamExt::next(&mut back))
-            .await
-        {
-            Ok(Some(_)) => {}
-            Ok(None) => return Err(unsettled("the connection is gone".into())),
-            Err(_) => {
-                return Err(unsettled(
-                    "the broker did not answer once the subscriptions were sent".into(),
-                ))
+        self.said_past(&inbox, &mut back).await?;
+        // One dropped by the client library's full queue is no verdict: the
+        // broker is asked of that subject alone, the queue read by now.
+        if let Some(subject) = subject.filter(|subject| self.refused.may_have_dropped(subject)) {
+            let refused = Arc::clone(&self.refused);
+            Self::ask_alone(self.client.clone(), refused, subject.to_string()).await;
+            self.said_past(&inbox, &mut back).await?;
+            if self.refused.unsure(subject) {
+                return Err(unsettled("the broker's refusals were not all read".into()));
             }
         }
-        // A subscription the server refused is said after the fact, on
-        // the client's events, which a task of its own reads: given a
-        // moment to be counted. The server said it before it sent the
-        // message heard above.
-        tokio::time::sleep(refused::REFUSALS_COUNTED_WITHIN).await;
         let unmade = self.subscriptions.never_made(subject);
         if unmade > 0 {
             return Err(BusError::HandlerFailed {
@@ -753,6 +804,40 @@ impl NatsBackend {
 }
 
 impl NatsBackend {
+    /// Until the broker has answered past every subscription sent to it,
+    /// by a message to `inbox` heard on `back`, and what it refused before
+    /// that is counted.
+    async fn said_past(
+        &self,
+        inbox: &str,
+        back: &mut async_nats::Subscriber,
+    ) -> Result<(), BusError> {
+        let unsettled = |detail: String| BusError::Unsettled { detail };
+        self.client
+            .publish(inbox.to_string(), Vec::new().into())
+            .await
+            .map_err(|failed| unsettled(failed.to_string()))?;
+        self.client
+            .flush()
+            .await
+            .map_err(|failed| unsettled(failed.to_string()))?;
+        match tokio::time::timeout(SUBSCRIBED_WITHIN, futures_util::StreamExt::next(back)).await {
+            Ok(Some(_)) => {}
+            Ok(None) => return Err(unsettled("the connection is gone".into())),
+            Err(_) => {
+                return Err(unsettled(
+                    "the broker did not answer once the subscriptions were sent".into(),
+                ))
+            }
+        }
+        // A subscription the server refused is said after the fact, on
+        // the client's events, which a task of its own reads: given a
+        // moment to be counted. The server said it before it sent the
+        // message heard above.
+        tokio::time::sleep(refused::REFUSALS_COUNTED_WITHIN).await;
+        Ok(())
+    }
+
     /// `probe`, which this client is subscribed to as `back`, asked through
     /// every server the broker advertises, each on a connection of its own,
     /// and answered here ([`Backend::subscribed`]).
@@ -762,17 +847,7 @@ impl NatsBackend {
         back: &mut async_nats::Subscriber,
     ) -> Result<(), BusError> {
         let info = self.client.server_info();
-        let (_, first) = credential_in(&self.url);
-        let scheme = first
-            .first()
-            .and_then(|address| address.split_once("://"))
-            .map_or("nats", |(scheme, _)| scheme)
-            .to_string();
-        for advertised in &info.connect_urls {
-            let address = match advertised.split_once("://") {
-                Some(_) => advertised.clone(),
-                None => format!("{scheme}://{advertised}"),
-            };
+        for address in login::advertised(&self.url, &info) {
             let (options, _) = credential_in(&self.url);
             let other = match options
                 .ignore_discovered_servers()
@@ -834,15 +909,16 @@ pub fn servers_asked() -> u64 {
 /// answer, before it is passed over as one that routes nobody's call.
 const OTHER_SERVER_WITHIN: Duration = Duration::from_secs(2);
 
-/// End a subscription at the broker, and have the broker know it before
-/// anything more is done: what it had already sent is still read.
-async fn leave(client: &async_nats::Client, subscription: &mut async_nats::Subscriber, what: &str) {
-    if let Err(failed) = subscription.unsubscribe().await {
+/// End a subscription at the broker, what it had already sent still read:
+/// a drain (M5 5.5). An `unsubscribe` drops the subscription here at once, and
+/// what the broker sends before it hears so is lost, its asker unanswered. The
+/// client keeps a drained one until its next turn, so nothing here asks a
+/// turn of it: no flush.
+// INTERIM(v33): the client ends a drained subscription at its next turn and not when the broker has answered, so what the broker sends between the two is lost, at an owner value or at any alike, its asker told nothing until its deadline and answered when it asks again, and a connection made again in that turn leaves a subscription nobody reads until the process ends; until the client keeps it to the broker's answer (nats.rs issues 1675 and 1710, open; async-nats 0.53.0 has both), which owners.rs's ignored no_write_sent_through_a_stop_is_refused_and_none_sent_before_it_is_unanswered shows
+async fn leave(subscription: &mut async_nats::Subscriber, what: &str) {
+    if let Err(failed) = subscription.drain().await {
         tracing::warn!(topic = what, %failed, "could not leave a subscription at the broker");
         return;
-    }
-    if let Err(failed) = client.flush().await {
-        tracing::warn!(topic = what, %failed, "the broker was not told a subscription was left");
     }
     tracing::info!(
         topic = what,
@@ -904,7 +980,7 @@ impl NatsBackend {
                             watching = false;
                         } else if leaves {
                             watching = false;
-                            leave(&client, &mut messages, &owned).await;
+                            leave(&mut messages, &owned).await;
                         }
                         continue;
                     }
@@ -965,14 +1041,19 @@ impl NatsBackend {
         envelope: Envelope,
         timeout: Duration,
         group: Option<u32>,
+        owner: &'a str,
     ) -> Answer<'a> {
         let client = self.client.clone();
         let subject = topic.to_string();
+        let sender = self.owned.sender();
 
         Box::pin(async move {
             if !topic::is_publishable(&subject) {
                 return Err(BusError::NotPublishable(subject));
             }
+            // Its topic, its sender and its owner, six tokens (M5 4.1).
+            let sent_on = crate::routing::request_subject(&subject, &sender, owner)
+                .map_err(|_| BusError::NotPublishable(subject.clone()))?;
 
             // A question past what the broker carries is refused here,
             // naming its size, rather than by the client's own words.
@@ -994,7 +1075,7 @@ impl NatsBackend {
             let asked = tokio::time::timeout(
                 timeout,
                 client.send_request(
-                    subject.clone(),
+                    sent_on,
                     async_nats::Request::new()
                         .payload(question.into())
                         .headers({
@@ -1065,17 +1146,41 @@ impl NatsBackend {
         writer_group: Option<u32>,
         route: Option<crate::backend::PreRoute>,
     ) {
+        let any = (crate::routing::ANY, self.owned.serving(crate::routing::ANY));
+        self.offer_to(topic, group, handler, delivered, writer_group, route, any);
+    }
+
+    /// [`NatsBackend::offer`], to requests addressed `owner`, left when
+    /// `left` says so.
+    #[allow(clippy::too_many_arguments)]
+    fn offer_to(
+        &self,
+        topic: &str,
+        group: &str,
+        handler: Handler,
+        delivered: Option<Arc<Notify>>,
+        writer_group: Option<u32>,
+        route: Option<crate::backend::PreRoute>,
+        (owner, mut left): (&str, tokio::sync::watch::Receiver<bool>),
+    ) {
         let client = self.client.clone();
         let subject = topic.to_string();
+        let served_on = crate::routing::served_subject(topic, owner);
+        let owner = owner.to_string();
+        let sender = self.owned.sender_now();
+        let bound = self.owned.bound();
+        let clock = Arc::clone(&self.clock);
         let group = group.to_string();
         let subscribing = self.subscriptions.begun(&subject);
-        self.refused.subscribed_again(&subject);
+        self.refused.subscribed_again(&served_on);
+        self.refused.serves(&subject);
         let mut withdrawing = self.withdrawn.subscribe();
+        let unanswered = Arc::clone(&self.unanswered);
 
         self.handle.spawn(async move {
             // One of the component's queue group (contract v25): each request
             // reaches one copy of the component, which answers it.
-            let subscribed = client.queue_subscribe(subject.clone(), group).await;
+            let subscribed = client.queue_subscribe(served_on, group).await;
             let mut requests = match subscribed {
                 Ok(requests) => {
                     subscribing.made();
@@ -1091,9 +1196,18 @@ impl NatsBackend {
             // group's others ([`Backend::withdraw`]): what had already
             // arrived is still answered.
             let mut watching = true;
+            let mut owning = true;
             loop {
                 let message = tokio::select! {
                     biased;
+                    // Left first, before what was delivered is answered (5.5).
+                    told = left.changed(), if owning => {
+                        owning = false;
+                        if told.is_ok() && *left.borrow() {
+                            leave(&mut requests, &subject).await;
+                        }
+                        continue;
+                    }
                     told = withdrawing.changed(), if watching => {
                         let leaves = withdrawing
                             .borrow_and_update()
@@ -1103,7 +1217,7 @@ impl NatsBackend {
                             watching = false;
                         } else if leaves {
                             watching = false;
-                            leave(&client, &mut requests, &subject).await;
+                            leave(&mut requests, &subject).await;
                         }
                         continue;
                     }
@@ -1117,18 +1231,38 @@ impl NatsBackend {
                 let Some(reply_to) = message.reply.clone() else {
                     continue;
                 };
+                let unanswered = unanswered.delivered();
 
                 // A hand-off addressed to another writer group (step 3d):
-                // its own member answers it, so this one leaves it be.
-                if let Some(mine) = writer_group {
-                    let addressed = message
-                        .headers
-                        .as_ref()
-                        .and_then(|headers| headers.get(crate::owners::WRITER_GROUP_HEADER))
-                        .and_then(|said| said.to_string().parse::<u32>().ok());
-                    if addressed != Some(mine) {
+                // its own member answers it, so this one leaves it be, unread.
+                let addressed = writer_group.map(|mine| (mine, crate::owners::addressed(&message)));
+                if addressed.is_some_and(|(mine, said)| said.is_some_and(|said| said != mine)) {
+                    continue;
+                }
+
+                // The sender check (M5 3.4, steps 1 to 4), before anything
+                // else is done with the request: one that fails it is counted
+                // there, and its handler never run. Its envelope is read
+                // there, once.
+                let passed = message.payload.clone();
+                let (asked_by, asked) = match crate::sender::admit(
+                    message.subject.as_str(),
+                    &subject,
+                    &owner,
+                    reply_to.as_str(),
+                    message.payload.clone(),
+                    bound,
+                    clock.get(),
+                ) {
+                    Admitted::Asked(asked_by, asked) => (asked_by, asked),
+                    Admitted::Refused(detail) => {
+                        tokio::spawn(owned::refuse(client.clone(), reply_to, detail, unanswered));
                         continue;
                     }
+                    Admitted::Left => continue,
+                };
+                if addressed.is_some_and(|(_, said)| said.is_none()) {
+                    continue;
                 }
 
                 // When its caller stops waiting, from what it said as it
@@ -1140,20 +1274,13 @@ impl NatsBackend {
                     .and_then(|said| said.to_string().parse::<u64>().ok())
                     .map(|ms| std::time::Instant::now() + Duration::from_millis(ms));
 
-                let passed = message.payload.clone();
-                let asked = match Envelope::decode(message.payload) {
-                    Ok(envelope) => envelope,
-                    Err(failed) => {
-                        tracing::warn!(topic = subject, %failed, "undecodable request");
-                        continue;
-                    }
-                };
-
+                let counted = crate::sender::Counted::of(bound, clock.get());
                 let handler = Arc::clone(&handler);
                 let client = client.clone();
                 let topic = subject.clone();
                 let delivered = delivered.clone();
                 let route = route.clone();
+                let sender = sender.clone();
                 // How long it took is counted from here, its turn included.
                 let asked_at = std::time::Instant::now();
 
@@ -1165,6 +1292,8 @@ impl NatsBackend {
                 // HANDLERS_AT_ONCE answering at once -- and its working memory
                 // reserved; or refused for load with a retry-after.
                 tokio::spawn(async move {
+                    // Unanswered until this task ends, its answer flushed.
+                    let _unanswered = unanswered;
                     // Another writer group's write, as the request says (step
                     // 3d; section 6.7): passed to its owner as it came, its
                     // caller's reply address kept and what is left of its
@@ -1202,6 +1331,13 @@ impl NatsBackend {
                                 // What is left of it, the owner's to keep.
                                 headers.insert(TIMEOUT_HEADER, left.to_string().as_str());
                             }
+                            let named = sender.read().expect("sender poisoned").clone();
+                            let internal = crate::routing::request_subject(
+                                &internal,
+                                &named,
+                                crate::routing::ANY,
+                            )
+                            .unwrap_or(internal);
                             match client
                                 .publish_with_reply_and_headers(
                                     internal,
@@ -1213,6 +1349,11 @@ impl NatsBackend {
                             {
                                 Ok(()) => {
                                     crate::owners::note_passed(started.elapsed());
+                                    // Queued is not sent, as of an answer
+                                    // below.
+                                    if let Err(failed) = client.flush().await {
+                                        tracing::warn!(topic, %failed, "a write passed on was not flushed to the broker");
+                                    }
                                     return;
                                 }
                                 Err(failed) => {
@@ -1223,16 +1364,8 @@ impl NatsBackend {
                             }
                         }
                     }
-                    // INTERIM(v32): who asked, by the inbox its answer goes
-                    // to, which only its credential hears; empty where that
-                    // inbox is no user's (v31a, item 3).
-                    let asker = Some(
-                        crate::inbox::owner(&reply_to)
-                            .unwrap_or_default()
-                            .to_string(),
-                    );
                     let (answered, shed) = crate::router::admitted(
-                        &topic, asked, handler, deadline, asker,
+                        &topic, asked, handler, deadline, asked_by, counted,
                     )
                     .await;
 
@@ -1352,112 +1485,5 @@ pub(crate) fn past_the_broker(topic: &str, size: usize, most: usize) -> Option<S
 }
 
 #[cfg(test)]
-mod size_tests {
-    use super::*;
-
-    #[test]
-    fn an_answer_past_the_limit_is_named_by_topic_and_size() {
-        let most = 1_048_576;
-        assert_eq!(past_the_broker("platform.x.query.y", most, most), None);
-        let said = past_the_broker(
-            "platform.config.query.read-plugin-catalogue",
-            1_050_251,
-            most,
-        )
-        .expect("past the limit");
-        assert!(
-            said.contains("`platform.config.query.read-plugin-catalogue`"),
-            "{said}"
-        );
-        assert!(said.contains("1050251 bytes"), "{said}");
-        assert!(said.contains("limit of 1048576 bytes"), "{said}");
-        // A broker that states no limit is not second-guessed.
-        assert_eq!(past_the_broker("platform.x.query.y", 5, 0), None);
-    }
-}
-
-#[cfg(test)]
-mod listening_tests {
-    use super::*;
-
-    #[test]
-    fn subscriptions_made_and_dropped_are_not_held_for_ever() {
-        let listening = Listening::default();
-        let kept = DropCount::default();
-        listening.hold(&kept);
-        for _ in 0..10_000 {
-            listening.hold(&DropCount::default());
-        }
-        let held = listening.0.lock().unwrap().len();
-        assert!(
-            held <= 8,
-            "{held} held of 10,000 made and dropped and 1 live"
-        );
-        // And the one live still counts a connection lost.
-        assert_eq!(listening.lost(), 1);
-        assert_eq!(kept.get(), 1);
-    }
-}
-
-#[cfg(test)]
-mod bounded_tests {
-    use super::*;
-    use std::sync::atomic::AtomicUsize;
-
-    /// A burst of requests: never more than the permits answering at once,
-    /// and every one answered, admitted at the gate as the broker's are
-    /// (the resilience spec's section 10a): one caller's burst within its
-    /// share waits its turn.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_burst_is_answered_at_most_handlers_at_once_at_a_time() {
-        let now = Arc::new(AtomicUsize::new(0));
-        let most = Arc::new(AtomicUsize::new(0));
-        let mut tasks = Vec::new();
-        for n in 0..(meridian_budget::HANDLERS_AT_ONCE * 5) {
-            let (now, most) = (now.clone(), most.clone());
-            let handler: Handler = Arc::new(move |_| {
-                let at = now.fetch_add(1, Ordering::SeqCst) + 1;
-                most.fetch_max(at, Ordering::SeqCst);
-                std::thread::sleep(Duration::from_millis(20));
-                now.fetch_sub(1, Ordering::SeqCst);
-                Ok((n.to_string(), Vec::new()))
-            });
-            let asked = Envelope {
-                meta: None,
-                payload_type: String::new(),
-                payload: Vec::new(),
-            };
-            tasks.push(tokio::spawn(async move {
-                crate::router::admitted(
-                    "platform.lake.query.list-quotes",
-                    asked,
-                    handler,
-                    None,
-                    None,
-                )
-                .await
-                .0
-                .unwrap()
-                .unwrap()
-                .0
-                .parse::<usize>()
-                .unwrap()
-            }));
-        }
-        let mut answered = Vec::new();
-        for task in tasks {
-            answered.push(task.await.unwrap());
-        }
-        answered.sort_unstable();
-        assert_eq!(
-            answered,
-            (0..meridian_budget::HANDLERS_AT_ONCE * 5).collect::<Vec<_>>()
-        );
-        let most = most.load(Ordering::SeqCst);
-        assert!(
-            most <= meridian_budget::HANDLERS_AT_ONCE,
-            "{most} answered at once"
-        );
-        assert!(most > 1, "answered concurrently all the same: {most}");
-    }
-}
+#[path = "nats/tests.rs"]
+mod tests;

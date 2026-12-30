@@ -56,6 +56,24 @@ struct Look {
     heads: Vec<Mark>,
 }
 
+impl Look {
+    /// `mark` of a page with each partition at its head in the database that
+    /// writes it, as read before the page, where the databases the page came
+    /// to hold only rows of it let go: one may stand past its owner's, which
+    /// a read naming it then waits for in vain. Let go there too, from its
+    /// move's close to its open, it is marked under the token it was closed
+    /// under.
+    fn marks(&self, mark: &mut Mark) {
+        for (partition, at) in mark.iter_mut().filter(|(_, at)| at.let_go) {
+            let its = self.heads.iter().find_map(|heads| heads.get(partition));
+            // None there, as in a database that never began it: the copy's.
+            if let Some(its) = its.filter(|its| **its != Head::default()) {
+                *at = *its;
+            }
+        }
+    }
+}
+
 impl Spread {
     /// Each database's partitions, those it writes: each partition at the
     /// database `found` says it was just found in, else the one
@@ -104,7 +122,7 @@ impl Spread {
                 .iter()
                 .map(|named| (named.clone(), Head::default()))
                 .collect();
-            super::merge_mark(&mut begun, store.heads_of(partitions)?);
+            begun.extend(store.heads_of(partitions)?);
             heads.push(begun);
         }
         for share in &mut shares {
@@ -252,9 +270,9 @@ impl Spread {
         &self,
         mut read: impl FnMut(&PostgresStore) -> Result<T>,
     ) -> Result<Vec<T>> {
-        self.whole(|shares| {
-            let mut parts = Vec::with_capacity(shares.len());
-            for (d, share) in shares.iter().enumerate() {
+        self.whole(|look| {
+            let mut parts = Vec::with_capacity(look.shares.len());
+            for (d, share) in look.shares.iter().enumerate() {
                 match self.share_read(d, share, &mut read)? {
                     Answered::Whole(part) => parts.push(part),
                     Answered::Crossed(crossed) => return Ok(Answered::Crossed(crossed)),
@@ -327,9 +345,9 @@ impl Spread {
     /// refused to be asked again, naming the partition. So where an account
     /// moved between two databases under it ([`Self::moved_since`]), naming
     /// the account. A database that does not answer refuses it too (rule 8).
-    fn whole<T>(&self, mut read: impl FnMut(&[Share]) -> Result<Answered<T>>) -> Result<T> {
+    fn whole<T>(&self, mut read: impl FnMut(&Look) -> Result<Answered<T>>) -> Result<T> {
         let mut look = self.shares(&Found::new())?;
-        let found = match read(&look.shares)? {
+        let found = match read(&look)? {
             Answered::Whole(answer) => {
                 let moved = self.moved_since(&look)?;
                 if moved.is_empty() {
@@ -346,7 +364,7 @@ impl Spread {
             }
         };
         look = self.shares(&found)?;
-        let answer = match read(&look.shares)? {
+        let answer = match read(&look)? {
             Answered::Whole(answer) => answer,
             Answered::Crossed(crossed) => {
                 return Err(StoreError::Unavailable(format!(
@@ -549,12 +567,17 @@ impl Spread {
         // Each database answering its share of the accounts (the review's
         // C5; m9): never one read twice, nor one between its close and its
         // open missed.
-        let page = self.whole(|shares| {
+        let page = self.whole(|look| {
             let (mut d, mut inner) = (reached.database, reached.within.clone());
             let mut page = P::default();
+            let marked = |mut page: P| {
+                look.marks(page.as_of());
+                Ok(Answered::Whole(page))
+            };
             while d < self.stores.len() {
                 let room = limit.saturating_sub(page.len()).max(1);
-                let answered = self.share_read(d, &shares[d], |store| read(store, &inner, room))?;
+                let answered =
+                    self.share_read(d, &look.shares[d], |store| read(store, &inner, room))?;
                 let part = match answered {
                     Answered::Whole(part) => part,
                     Answered::Crossed(crossed) => return Ok(Answered::Crossed(crossed)),
@@ -563,17 +586,17 @@ impl Spread {
                 page.take(part);
                 if !next.is_empty() {
                     page.set_cursor(Reached::cursor(d, at, &next));
-                    return Ok(Answered::Whole(page));
+                    return marked(page);
                 }
                 d += 1;
                 inner = String::new();
                 if page.len() >= limit && d < self.stores.len() {
                     page.set_cursor(Reached::cursor(d, at, ""));
-                    return Ok(Answered::Whole(page));
+                    return marked(page);
                 }
             }
             page.set_cursor(String::new());
-            Ok(Answered::Whole(page))
+            marked(page)
         })?;
         if later.is_some() && self.count() > 1 && recorded.changed_since(at)? {
             // The next first page is read by the map as it is now; where it

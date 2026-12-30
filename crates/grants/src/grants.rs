@@ -527,4 +527,26 @@ platform.config.command.file-ticket\tcommand\tcustody,operations\tdashboard
         assert!(!g.may_subscribe("platform.streetish.*"));
         assert!(!g.may_subscribe("platform.reference.**"));
     }
+
+    /// The bus reads a sender's class from its own list of the components
+    /// (M5 3.4, step 4), since this crate depends on it: the list is the
+    /// contract's components, no more and no fewer, and the credential four
+    /// of them shared is a component's beside it, each of the four now
+    /// holding its own.
+    #[test]
+    fn the_buses_components_are_the_contracts() {
+        use crate::broker_tables as tables;
+        let mut contract: Vec<&str> = tables::COMPONENTS.to_vec();
+        contract.sort_unstable();
+        let mut bus = meridian_bus::sender::COMPONENTS.to_vec();
+        bus.sort_unstable();
+        assert_eq!(bus, contract);
+        assert_eq!(
+            meridian_bus::sender::class_of(tables::RUNTIME_CREDENTIAL),
+            meridian_bus::sender::Class::Component
+        );
+        for shared in meridian_bus::sender::RUNTIME_COMPONENTS {
+            assert!(tables::OWN_CREDENTIAL.contains(&shared), "{shared}");
+        }
+    }
 }

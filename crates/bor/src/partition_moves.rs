@@ -62,16 +62,11 @@ mod opens;
 mod owed;
 mod serving;
 mod strays;
-pub use opens::{opens_handed_on, serve_opens};
+pub use opens::{follow_owners, refuse_moves};
 pub use serving::{journal, rebalance, serve, sweep_one_group};
 
 /// How the mover opens a session on the ownership record.
 pub type OpenRecord = dyn Fn() -> std::result::Result<postgres::Client, String> + Send + Sync;
-
-/// How the mover hands a partition's open to the writer group the record
-/// names for it after a move's switch: asked of that group's member, which
-/// opens it from the record ([`serve_opens`]).
-pub type HandOpen = dyn Fn(&str, u32) -> std::result::Result<(), String> + Send + Sync;
 
 /// How a move ended.
 #[derive(Debug, Clone, PartialEq)]
@@ -113,10 +108,6 @@ pub struct Mover {
     asks: meridian_changes::as_read::Asks,
     /// Its writer has no record named to it: no move is run.
     refuses: bool,
-    /// How a partition switched in the record to another writer group is
-    /// handed to that group's member to open (M2 4.2 step 5; DL
-    /// 2026-12-20, ruling A), where set.
-    handing: Option<Arc<HandOpen>>,
 }
 
 /// A move intended in the record (M2 4.2 step 1): its item, and its row as
@@ -154,47 +145,6 @@ impl Mover {
             record: None,
             asks: Default::default(),
             refuses: false,
-            handing: None,
-        }
-    }
-
-    /// Each partition a move through the record switched to another
-    /// writer group handed to that group's member by `hand`, which opens
-    /// it from the record (M2 4.2 step 5; DL 2026-12-20, ruling A: the
-    /// handed-on open): once the move ends, and again by each sweep that
-    /// finds its head still let go where the record names it. Before it
-    /// opens, a read of it finds a let-go head; its writer's first write
-    /// opens it too, handed or not.
-    pub fn handing_opens(mut self, hand: Arc<HandOpen>) -> Self {
-        self.handing = Some(hand);
-        self
-    }
-
-    /// `partition`, which the record names `group` for, handed to that
-    /// group's member to open, where it is another group's and a hand-on
-    /// is set. One that is not answered is logged and handed again by the
-    /// sweep: the move is made either way.
-    fn hand_open(&self, partition: &str, group: u32) {
-        let Some(hand) = self
-            .handing
-            .as_ref()
-            .filter(|_| group != self.groups.mine())
-        else {
-            return;
-        };
-        match hand(partition, group) {
-            Ok(()) => tracing::info!(
-                partition,
-                group,
-                "a partition moved to another writer group is opened by its writer, handed on"
-            ),
-            Err(failed) => tracing::warn!(
-                partition,
-                group,
-                %failed,
-                "a partition moved to another writer group was not opened when handed on: its \
-                 writer opens it on its next write, or handed again by the sweep"
-            ),
         }
     }
 
@@ -456,9 +406,6 @@ impl Mover {
             };
             match self.finish_or_undo_one(&partition, &held.assigned, to, false) {
                 Ok(Some(ended)) => {
-                    if let Ended::Moved(moved) = &ended {
-                        self.hand_open(&partition, moved.to_group);
-                    }
                     if let Some((bus, store)) = &self.journalling {
                         journal(bus, store.as_ref(), &ended);
                     }
@@ -609,6 +556,7 @@ impl Mover {
             // Its head let go at the close as the copy's last commit left
             // it, or its accounts are not known to be there (4.2 step 3):
             // an earlier copy's, let go since, keeps its close.
+            // INTERIM(v33): the finish of a stopped move chains the target from 0 while neither side is served; ended when the chain is taken on from what the target already held and verified, as the switch does
             to.heads_held()?
                 .get(partition)
                 .filter(|held| held.let_go && held.whole && held.sequence == closing)
@@ -753,11 +701,11 @@ impl Mover {
     /// ([`Switched::LetGo`]) -- opened from the record (M2 4.2, Crashes,
     /// after step 4: the target finishes step 5) where the row names the
     /// mover's own group ([`PostgresStore::open_moved_in`]). Another
-    /// group's is its writer's to open, on its next act (DL 2026-12-20,
-    /// ruling A): the mover never opens at another group's partition.
+    /// group's is its writer's to open, by its follower or on its next act
+    /// (DL 2026-12-20, ruling A): the mover never opens at another group's
+    /// partition.
     fn open_switched(&self, partition: &str, row: &Assigned, here: usize) -> Result<()> {
         if row.writer_group != self.groups.mine() {
-            self.hand_open(partition, row.writer_group);
             return Ok(());
         }
         let epoch = self.stores[here].open_moved_in(
@@ -1184,6 +1132,7 @@ impl Mover {
         let switch = intended
             .as_ref()
             .map(|intended| move |closing: u64| switch(intended, closing));
+        let opens_in = |partition: &str| self.written_in(partition);
         let switching = switch
             .as_ref()
             .zip(reading.as_ref())
@@ -1191,6 +1140,7 @@ impl Mover {
                 switch,
                 read,
                 owed: None,
+                opens_in: &opens_in,
             });
         let ended = self.warm_and_switch(
             partition,
@@ -1223,24 +1173,6 @@ impl Mover {
             }
         }
         ended
-    }
-
-    /// A move of `partition` let go and not switched, its row changed since
-    /// by a take of its source's group: undone from the record, as the sweep
-    /// undoes one. Left to the next sweep where that is refused.
-    fn undo_let_go(&self, partition: &str, intended: &Intended) {
-        let Some(target) = intended.moving.moving_to else {
-            return;
-        };
-        let ended = self.assigned_now(partition).and_then(|row| match row {
-            Some(row) if intended.moving.only_taken_since(&row) => {
-                self.finish_or_undo_one(partition, &row, target, true)
-            }
-            _ => Ok(None),
-        });
-        if let Err(failed) = ended {
-            tracing::warn!(partition, %failed, "a move let go and not switched is left to the next sweep");
-        }
     }
 
     /// [`Self::run_alone`]'s warm, gate, hold and switch, `switching` the
@@ -1396,13 +1328,6 @@ impl Mover {
                             "a partition moved out of a database: its projections are let go on the sweep"
                         ),
                     }
-                }
-                // Switched in the record to another group: handed to its
-                // member to open (M2 4.2 step 5; DL 2026-12-20, ruling A).
-                // One stopped before its open (`LetGo`) is handed on by
-                // the sweep.
-                if switching.is_some() && matches!(switched, Switched::Moved { .. }) {
-                    self.hand_open(partition, target);
                 }
                 tracing::info!(
                     partition,

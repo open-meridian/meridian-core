@@ -48,6 +48,11 @@ impl meridian_member::member::Apply for BookFollows {
         self.0.follow(changes);
     }
 
+    /// Every book, whichever partition is reset: a new account's says the
+    /// first partition until the account is placed, so no partition's reset
+    /// can tell which books are its own. A reset that dropped one partition's
+    /// alone kept such a book, empty, and answered from it; the test of that,
+    /// `a_partition_reset_forgets_its_own_books_and_no_others`, went with it.
     fn reset(&self, _: &str) {
         self.0.forget_all();
     }
@@ -280,7 +285,7 @@ fn run() -> Result<(), String> {
     // Its own database's store, and the book over every database.
     let postgres: Arc<PostgresStore> = Arc::clone(&stores[own]);
     let every_database: Vec<Arc<PostgresStore>> = stores.clone();
-    let record: Arc<dyn meridian_bor::Store> = if databases.several() {
+    let spread: Option<Arc<meridian_bor::spread::Spread>> = if databases.several() {
         tracing::info!(
             databases = databases.count(),
             own,
@@ -288,15 +293,19 @@ fn run() -> Result<(), String> {
         );
         // An account moved by hand to another database waits for the
         // rollout, as the sweep's moves home do.
-        Arc::new(
+        Some(Arc::new(
             meridian_bor::spread::Spread::new(stores, groups).waiting_for_rollout(
                 revision.clone(),
                 meridian_member::member::seen_every_and_within().1,
                 clock(),
             ),
-        )
+        ))
     } else {
-        postgres.clone()
+        None
+    };
+    let record: Arc<dyn meridian_bor::Store> = match &spread {
+        Some(spread) => spread.clone(),
+        None => postgres.clone(),
     };
     // The deployment every change is made in, its time, and the writer's
     // epoch, adopted before the first command (step 3a; ruling 1060). Its time
@@ -330,6 +339,14 @@ fn run() -> Result<(), String> {
         // Its working budget (stage M), less the hot layer's bound.
         meridian_member::install_budget("bor", books_bound as u64)?;
         let bus = bus_from_env(&instance_id).await?;
+        // Its requests' sender segment is its component's name (M5 4.1), on
+        // a broker URL that names no user too.
+        bus.send_as("bor")?;
+        // What it asks a store for goes to its owner, by the owners read in
+        // the control database by its own login (M5 5.1), a reader member's
+        // too; to `any` where it has no control database.
+        let owners = meridian_member::owner_map::follow_on_the_record("bor")?;
+        meridian_member::owner_map::route(&bus, owners)?;
         // The revision this member runs, said in the book's database 0 for
         // as long as it runs, whatever its mode (step 3d; `book_member`,
         // ruled 2026-11-15): what the control group's sweep waits on before
@@ -382,8 +399,9 @@ fn run() -> Result<(), String> {
         // the coordinator's ruling of 2026-12-13): a member at the record's
         // count takes it, never one whose take at another count is refused
         // and who would hold the lease taking nothing. It never falls
-        // through to a take while the record answers another count; only a
-        // look that fails falls through, after one lease duration.
+        // through to a take while the record answers another count, nor
+        // after it has until it answers this member's own; else a look
+        // that fails falls through, after one lease duration.
         let member = match member.seats().cloned() {
             Some(seats) => member.deferring_to_newer(move || seats.newer()),
             None => member,
@@ -450,14 +468,27 @@ fn run() -> Result<(), String> {
                     .await;
                 }
             });
+            // Told to stop, heard from its first heads' wait on: before it,
+            // nothing of this arm listens, and a signal ends the process.
+            let mut heard = None;
             let followed = match &not_begun {
                 None => {
                     meridian_member::look_every_few_seconds(look);
-                    let start =
-                        tokio::task::block_in_place(|| meridian_bor::Store::heads(record.as_ref()))
-                            .map_err(|failed| {
-                                format!("the book's heads could not be read: {failed}")
-                            })?;
+                    let told = heard.insert(meridian_member::stopping());
+                    let start = tokio::task::block_in_place(|| {
+                        meridian_member::starting::first_heads("the book's heads", told, || {
+                            meridian_bor::Store::heads(record.as_ref()).map_err(|failed| {
+                                match failed {
+                                    StoreError::Unavailable(_) => Wait::NotYet(failed.to_string()),
+                                    failed => Wait::Refused(failed.to_string()),
+                                }
+                            })
+                        })
+                    })?;
+                    let Some(start) = start else {
+                        tracing::info!("stopping");
+                        return Ok(());
+                    };
                     meridian_member::member::Followed::from_heads(start)
                 }
                 // Of the databases that answer; the rest is begun by the
@@ -476,7 +507,7 @@ fn run() -> Result<(), String> {
                 record.clone(),
                 replica,
                 books_bound,
-                Arc::new(move || applied.standing().into_iter().collect()),
+                Arc::new(move || applied.marks().into_iter().collect()),
             ));
             meridian_bor::service::serve(bus.clone(), reading.clone(), clock());
             member.read(
@@ -491,7 +522,10 @@ fn run() -> Result<(), String> {
                 report_inward_forever(reporting, "bor", schema).await
             });
             tracing::info!(instance_id, "the book is serving reads, as a reader");
-            shutdown().await;
+            match heard {
+                Some(mut told) => drop(told.wait_for(|told| *told).await),
+                None => shutdown().await,
+            }
             tracing::info!("stopping");
             return Ok(());
         }
@@ -521,16 +555,23 @@ fn run() -> Result<(), String> {
                 store.places_through_record(Arc::clone(open), Arc::clone(seated));
             }
         }
+        // The owners' read of the record, a right not granted yet told by
+        // its type and never worded as the record's silence.
+        if let Some(open) = holding.sessions_by_type() {
+            for store in &every_database {
+                store.names_through_record(Arc::clone(&open));
+            }
+        }
         // Each partition's writer group as its head names it (step 3d;
         // ruled 2026-11-14): the control partition's group names every
         // one not named yet, by the count now, so a later change of the
         // count moves nothing until a move moves it; every member reads
         // them at start and every few seconds, and again on each write
         // handed back to it.
-        // Read before the epoch is adopted, which goes by them. A record
-        // that does not answer yet is waited for by the take, not here:
-        // read once the seat is taken.
-        let known = tokio::task::block_in_place(|| -> Result<bool, String> {
+        // Read before the epoch is adopted, which goes by them. Neither
+        // sends the ownership record a take: with a record named the read
+        // goes by its rows, on a session of its own.
+        let pin = || -> Result<(), String> {
             for store in &every_database {
                 if groups.holds_control() {
                     let pinned = store.pin_owners().map_err(|failed| failed.to_string())?;
@@ -539,16 +580,32 @@ fn run() -> Result<(), String> {
                     }
                 }
             }
-            // By the furthest head over every database (CI 43626539705).
-            match PostgresStore::read_owners_from(&every_database) {
-                Ok(_) => Ok(true),
-                Err(failed) if through.is_some() => {
-                    tracing::info!(%failed, "the writer groups are read once the seat is taken");
-                    Ok(false)
+            Ok(())
+        };
+        // By the record's rows where one is named, else by the furthest head
+        // over every database (CI 43626539705).
+        let read_owners = || {
+            PostgresStore::read_owners_from(&every_database).map_err(|failed| failed.to_string())
+        };
+        // A writer that took a lease names them in every attempt at its
+        // seat, its Lease renewed and read first (`epoch_naming`): here,
+        // between its Lease and its seat, a database that did not answer
+        // ended the process holding the Lease (the take-over review's
+        // finding 1). One with no lease names them here, once, as it always
+        // has; a record that does not answer yet is waited for by its take,
+        // not here: read once the seat is taken.
+        let known = holding.took_over()
+            || tokio::task::block_in_place(|| {
+                pin()?;
+                match read_owners() {
+                    Ok(_) => Ok(true),
+                    Err(failed) if through.is_some() => {
+                        tracing::info!(%failed, "the writer groups are read once the seat is taken");
+                        Ok(false)
+                    }
+                    Err(failed) => Err(failed),
                 }
-                Err(failed) => Err(failed.to_string()),
-            }
-        })?;
+            })?;
         if through.is_some() {
             // And what it holds in a database this member does not run, its
             // count lowered or its release rolled back: refused by name, so
@@ -566,7 +623,7 @@ fn run() -> Result<(), String> {
         // generation (DL 2026-12-21). Told to stop meanwhile, it takes and
         // adopts nothing and stops (review-245-r6 F1).
         let adopted = tokio::task::block_in_place(|| {
-            holding.epoch(
+            holding.epoch_naming(
                 &told,
                 // Whether any database it adopts in -- its own, and each
                 // its partitions' heads are ahead in (step 3d) -- carries a
@@ -591,10 +648,18 @@ fn run() -> Result<(), String> {
                         .map(|_| ())
                         .map_err(|failed| format!("the book's database: {failed}"))
                 },
-                |by| {
-                    meridian_bor::Store::take_over(record.as_ref(), by)
-                        .map_err(|failed| format!("the book could not take over: {failed}"))
+                || {
+                    pin()
+                        .and_then(|()| read_owners().map(|_| ()))
+                        .map_err(|failed| format!("the book's writer groups: {failed}"))
                 },
+                (
+                    |by| {
+                        meridian_bor::Store::take_over(record.as_ref(), by)
+                            .map_err(|failed| format!("the book could not take over: {failed}"))
+                    },
+                    || meridian_bor::Store::forget_taken(record.as_ref()),
+                ),
             )
         })?;
         let Some(epoch) = adopted else {
@@ -605,9 +670,7 @@ fn run() -> Result<(), String> {
         // Read again under the tokens the take answered. Never served with
         // none read: its partitions' databases would not be known.
         if through.is_some() {
-            let again =
-                tokio::task::block_in_place(|| PostgresStore::read_owners_from(&every_database));
-            match again {
+            match tokio::task::block_in_place(read_owners) {
                 Err(failed) if !known => {
                     return Err(format!("the writer groups could not be read: {failed}"))
                 }
@@ -617,6 +680,13 @@ fn run() -> Result<(), String> {
         }
         let watched = record.clone();
         let writing = record.clone();
+        // Before its lease is let go, however it stops (M5 5.5).
+        let stopping = every_database.clone();
+        holding.stops_by(true, move || {
+            for store in &stopping {
+                store.stop_committing();
+            }
+        });
         holding.keep(
             move || meridian_bor::Store::epoch(writing.as_ref()),
             move || {
@@ -638,47 +708,19 @@ fn run() -> Result<(), String> {
                 })
                 .map_err(|failed| failed.to_string())
         });
-        // Several writer groups (step 3d; section 6.7): each command whose
-        // account another group writes handed to it, unchanged, and the
-        // commands handed to this group answered here. Before the book's
-        // handlers and its shared work, which are this group's own.
+        // Several writer groups (step 3d; section 6.7): a command whose
+        // account another group writes is answered "not the owner", with
+        // the facts its asker follows (M5 5.3). The partitions' owners are
+        // read again now and on, and each partition the record gives this
+        // group is opened by this writer, asked for or not (M2 4.2 step 5).
         if groups.several() {
-            bus.hand_writes_on(
-                meridian_bor::writer::INTERNAL_COMMAND,
-                groups.mine(),
-                meridian_bor::writer::is_command,
-            );
-            // Its owner decided from the request first (the ownership
-            // pre-check decided 2026-11-13): a command naming its account
-            // handed to that account's group before any of its handler's
-            // work, by the placement this member last found it in.
-            let placing = record.clone();
-            bus.route_writes_by(move |topic, envelope| {
-                // A partition's move is the control partition's group's
-                // to run (step 3d; section 6.8).
-                if topic == meridian_bor::partition_moves::MOVE_PARTITION {
-                    return Some(0);
-                }
-                let account = meridian_bor::service::account_of_write(topic, &envelope.payload)?;
-                meridian_bor::Store::writer_group_of(placing.as_ref(), &account)
-            });
-            let reading = every_database.clone();
-            meridian_member::background(async move {
-                loop {
-                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                    let stores = reading.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        if let Err(failed) = PostgresStore::read_owners_from(&stores) {
-                            tracing::debug!(%failed, "the writer groups were not read again");
-                        }
-                    })
-                    .await;
-                }
-            });
+            meridian_member::background(meridian_bor::partition_moves::follow_owners(
+                every_database.clone(),
+            ));
             tracing::info!(
                 group = groups.mine(),
                 groups = groups.count(),
-                "the book writes its writer group's partitions, and hands every other's commands to their owners"
+                "the book writes its writer group's partitions alone"
             );
         }
         // The scrub, under the lease (step 3b, integrity at rest): the
@@ -734,6 +776,37 @@ fn run() -> Result<(), String> {
         // bor.hotLayer.booksMiB (the hot layer).
         let writer =
             meridian_bor::writer::Writer::bounded(record.clone(), bus.clone(), books_bound);
+        // M2 section 5 rule 5's bound (P-7 (b)): a book held at its head
+        // answers from memory only while its group's databases confirmed
+        // the writer's token within one lease duration, one bound per store
+        // database, each confirmed by the acts that database admitted
+        // (review-b2-part1 F5).
+        let seat = Arc::new(meridian_changes::held::Seat::new(
+            if spread.is_some() { own } else { 0 },
+            if spread.is_some() {
+                every_database.clone()
+            } else {
+                vec![postgres.clone()]
+            }
+            .into_iter()
+            .map(|store| {
+                let head = Arc::clone(&store);
+                meridian_changes::held::Bound::new(
+                    clock(),
+                    meridian_member::member::seen_every_and_within().1,
+                    move || meridian_bor::Store::token(&*store),
+                    move |token| {
+                        meridian_bor::Store::head_shows(&*head, token)
+                            .map_err(|failed| failed.to_string())
+                    },
+                )
+            })
+            .collect(),
+        ));
+        if let Some(spread) = &spread {
+            spread.held_to(Arc::clone(&seat));
+        }
+        writer.held_to(seat);
         let stamped = writer.stamped_held();
         let store: Arc<dyn meridian_bor::Store> = Arc::new(writer);
         // A new database timeline raises the epoch (contract v30, stage C):
@@ -778,13 +851,11 @@ fn run() -> Result<(), String> {
         // checkpoint 5, item 32), which the lake's control writer asks of
         // every group before it answers a take.
         meridian_bor::service::serve_shard_raises(&bus, Arc::clone(&store), groups.mine());
-        // A partition moved into this writer group through the ownership
-        // record is opened by this group's writer from the record, handed
-        // on by the mover (M2 4.2 step 5; DL 2026-12-20, ruling A): served
-        // by each group that does not run the moves, where this writer
-        // took its seat in the record.
+        // A partition's move asked of a group that does not run the moves
+        // is answered "not the owner" (M5 5.3), where this writer took its
+        // seat in the record.
         if !groups.holds_control() && holding.mover().is_some() {
-            meridian_bor::partition_moves::serve_opens(&bus, every_database.clone());
+            meridian_bor::partition_moves::refuse_moves(&bus, Arc::clone(&every_database[0]));
         }
         // A partition's move (step 3d; section 6.8): the control partition's
         // group runs each, one at a time, over every database.
@@ -804,13 +875,8 @@ fn run() -> Result<(), String> {
             // there (M2 4.2): each move intended, switched or aborted by
             // the holder of the book's group-0 seat, at its token as held
             // at each ask.
-            // Each partition a move switched to another group handed to
-            // that group's member, which opens it from the record (4.2
-            // step 5).
             let mover = Arc::new(match holding.mover() {
-                Some((open, seated)) => mover
-                    .through_record(open, seated)
-                    .handing_opens(meridian_bor::partition_moves::opens_handed_on(bus.clone())),
+                Some((open, seated)) => mover.through_record(open, seated),
                 None => mover.with_no_record(),
             });
             meridian_bor::partition_moves::serve(&bus, &store, &mover);
@@ -863,6 +929,11 @@ fn run() -> Result<(), String> {
                 });
             }
         }
+        // Its raises done and its handlers in place, a move's among them, it
+        // answers what is addressed to its writer group (M5 4.2). A reader
+        // of the book answers `any` alone: no row of the book's is its
+        // readers'.
+        bus.serve_as_writer_of(groups.mine())?;
         // The start's snapshots (v26; W9.10): every account whose journal
         // since its latest snapshot of this format reaches the interval --
         // a quiet one, or one upgraded from an older format -- kept now, off
@@ -1025,7 +1096,7 @@ fn run() -> Result<(), String> {
         meridian_member::background(meridian_bor::booking_service::sweep_forever(
             bus.clone(),
             Arc::clone(&store),
-            meridian_bor::booking_service::SWEEP_EVERY,
+            meridian_bor::booking_service::sweep_every(groups.count()),
         ));
 
         // Contract v26 (W11.34): the affirmation deadline and the
@@ -1051,23 +1122,18 @@ fn run() -> Result<(), String> {
         // No lease fences this writer's group (the tolerant default), and
         // its replacement starts beside it while it serves on: it commits
         // nothing more, from now (stage T's review, finding 3; ruled
-        // 2026-11-15). Every write it receives is handed on -- its own
-        // group's to its group, where its replacement answers once it
-        // serves -- its reads and its shared work are left to the members
-        // that serve them, and every commit of its own is refused. It only
+        // 2026-11-15). What is addressed to its group is left to its
+        // replacement first (M5 5.5). A write it receives on `any` is
+        // refused with its owner named, its reads and its shared work are
+        // left to the members that serve them, and every commit of its own
+        // is refused. It only
         // keeps the store's public write topics served meanwhile. With a
         // lease nothing changes: no standby writes until it is given up.
-        if !holding.took_over()
-            && groups.mine() != 0
-            && groups.several()
-            && bus.stop_writing_here(meridian_bus::read_after::is_read)
-        {
-            for store in &every_database {
-                store.stop_committing();
-            }
+        if !holding.took_over() && groups.mine() != 0 && groups.several() {
+            holding.stop_writing(&bus).await;
             tracing::info!(
                 writer_group = groups.mine(),
-                "told to stop with no lease: committing nothing more, every write handed on"
+                "told to stop with no lease: committing nothing more"
             );
         }
         // A rollout keeps the store's public topics served (stage T).
@@ -1075,10 +1141,7 @@ fn run() -> Result<(), String> {
         // taking its partitions over before it serves -- it commits nothing
         // more through any database, at the fence, and answers each request
         // "ask again" until its serve-on ends (ruled 2026-11-18, item 110;
-        // review-c5n2 M2), one that already hands every write on, with no
-        // lease, too (item 120): nothing more handed on by the owners it
-        // last read.
-        let stopping = every_database.clone();
+        // review-c5n2 M2), one with no lease too (item 120).
         holding
             .serve_on_until_another_group_serves(
                 groups.mine(),
@@ -1086,11 +1149,6 @@ fn run() -> Result<(), String> {
                 meridian_member::now_ns(),
                 another_serves,
                 &bus,
-                move || {
-                    for store in &stopping {
-                        store.stop_committing();
-                    }
-                },
             )
             .await;
         holding.release().await;

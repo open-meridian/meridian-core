@@ -77,6 +77,7 @@ async fn two_halves_rows_of_one_sequence_are_assessed_apart_in_one_request() {
         version: 1,
         state: state as i32,
         reasons: vec![QualityReason::PriceOutlier as i32],
+        assessed_by_instance_id: bounded::READER.into(),
         ..Default::default()
     };
     let reply: RecordQualityAssessmentsReply = bounded::ask(

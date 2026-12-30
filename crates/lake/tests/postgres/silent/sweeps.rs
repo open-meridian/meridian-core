@@ -81,7 +81,14 @@ fn beside(lake: &Lake, tag: &str) -> (Mover, Arc<PostgresStore>, String) {
         .unwrap();
     let tag = format!("lake_silent_{tag}");
     let record = super::super::split::seeded(&tag, 3, &[&dataset]);
-    let open = super::super::moves::opener(&record);
+    let open: Arc<meridian_lake::partition_moves::OpenRecord> = Arc::new({
+        // Kept by what opens it: the mover outlives this fixture.
+        let (record, open) = (record.clone(), super::super::moves::opener(&record));
+        move || {
+            let _kept = &record;
+            open()
+        }
+    });
     let stores = stores_of(0);
     let zero = stores[0].clone();
     let held = super::super::split::Held::default();

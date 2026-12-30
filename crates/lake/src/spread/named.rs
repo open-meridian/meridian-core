@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use meridian_bus::read_after::Head;
 use meridian_changes::assignment::Assigned;
 
 use super::{owners, Answered, Routed, Spread};
@@ -286,16 +287,32 @@ impl Spread {
         }
     }
 
+    /// Each partition's head over every database: its owner's, never that of
+    /// a row a move let go past it, by the rule a reader's start and the
+    /// book go by ([`Head::over`]).
+    pub(super) fn heads_over(&self) -> Result<BTreeMap<String, u64>> {
+        let mut held = Vec::new();
+        for (d, store) in (0..).zip(&self.stores) {
+            held.push((d, store.heads_to_merge()?));
+        }
+        let named = self.own().named_in_record().unwrap_or_default();
+        let heads = Head::over(held, |item| named.get(item).copied().flatten());
+        Ok(heads
+            .into_iter()
+            .map(|(of, at)| (of, at.sequence))
+            .collect())
+    }
+
     /// The heads of `datasets`' partitions, asked of the databases the
     /// ownership record names for their items and of no other: an item's
     /// from the one it names, and a partition's the record names nowhere,
-    /// one split, the furthest among them. So one silent holds only what is
-    /// asked of the datasets it keeps (M2 6.2). A range not open there as
-    /// it was routed has moved, or was taken over: the map is followed once
-    /// and the heads asked again. One not open after that stands as it was
-    /// read, a sequence its database did commit; one whose row its database
-    /// lost is refused ([`Answered::none_lost`]). The control partition's,
-    /// where it is kept.
+    /// one split, its owner's among them ([`Head::over`]). So one silent
+    /// holds only what is asked of the datasets it keeps (M2 6.2). A range
+    /// not open there as it was routed has moved, or was taken over: the map
+    /// is followed once and the heads asked again. One not open after that
+    /// stands as it was read, a sequence its database did commit; one whose
+    /// row its database lost is refused ([`Answered::none_lost`]). The
+    /// control partition's, where it is kept.
     ///
     /// With no record wired, every database's: nothing names one.
     pub(super) fn heads_where_named(&self, datasets: &[String]) -> Result<BTreeMap<String, u64>> {
@@ -331,7 +348,7 @@ impl Spread {
         for fresh in [false, true] {
             // The second pass's alone: what a stale map's database said is
             // not where the item is (DL 2026-12-25 03:56, 3).
-            let mut read: BTreeMap<String, u64> = BTreeMap::new();
+            let mut read = Vec::new();
             let routed = match held.filter(|_| !fresh) {
                 Some(held) => self.routed_in(held, &named)?,
                 None => self.routed_by_record(&open, &named, fresh)?,
@@ -345,21 +362,21 @@ impl Spread {
             let answered = Answered::default();
             for (d, of) in databases {
                 let rows = self.asked(d, &answered, |store| store.standing_among(&of, false))?;
-                for row in &rows {
+                let elsewhere = |row: &&Standing| {
                     let item = routed.items.get(&row.partition);
-                    if item.is_some_and(|(named, _)| *named != d) {
-                        continue;
-                    }
-                    let at = read.entry(row.partition.clone()).or_insert(row.head);
-                    *at = (*at).max(row.head);
-                }
+                    item.is_some_and(|(named, _)| *named != d)
+                };
+                let here = rows.iter().filter(|row| !elsewhere(row));
+                let here = here.map(|row| (row.partition.clone(), row.head_to_merge()));
+                read.push((d, here.collect::<Vec<_>>()));
                 answered.0.borrow_mut().extend(rows);
             }
             if fresh {
                 answered.none_lost(&routed)?;
             }
             if fresh || answered.stands(&routed).is_ok() {
-                heads.extend(read);
+                let read = Head::over(read, |_| None).into_iter();
+                heads.extend(read.map(|(of, at)| (of, at.sequence)));
                 break;
             }
         }

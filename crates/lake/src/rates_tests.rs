@@ -819,6 +819,7 @@ async fn query_lake_answers_rates_within_its_bounds() {
     let reply = tokio::task::block_in_place(|| {
         h.lake.query_lake(
             QueryLakeRequest {
+                instance_id: "signal-1".into(),
                 kind: "rates".into(),
                 subjects: subjects(&[SOFR]),
                 fields: vec!["meridian.v1.Rate.value".into()],

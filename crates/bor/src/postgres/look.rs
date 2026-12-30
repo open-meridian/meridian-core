@@ -104,6 +104,21 @@ impl PostgresStore {
         ))
     }
 
+    /// Hold no token and no identity of a take from here, in any of
+    /// `stores`, a member's ([`meridian_changes::Fence::forget_taken`]).
+    /// Every store's looks excluded first and all held out until the last
+    /// has forgotten: a look puts the seat it took again into the member's
+    /// other stores ([`Self::follow_on`]) under its own store's exclusion
+    /// alone, so one still in flight as each forgot by itself left its take
+    /// in a store that had forgotten already. No look waits for another
+    /// store's exclusion under its own.
+    pub(crate) fn forget_taken_in(stores: &[&Self]) {
+        let _alone: Vec<_> = stores.iter().map(|store| store.watch.alone()).collect();
+        for store in stores {
+            store.fence.forget_taken();
+        }
+    }
+
     /// Whether a connection taken now is looked at before it is used: where
     /// the watch says its database's timeline moved, or a look is still to
     /// settle. Never under a caller's time (M2 4.6): refused by the
@@ -417,8 +432,10 @@ impl PostgresStore {
             if held <= self.fence.token_of(&partition) {
                 continue;
             }
-            if let Some(row) = self.row_in_record(&partition)? {
-                if self.mine_to_learn(&partition, &row)? {
+            let row = self.row_in_record(&partition);
+            if let Some(row) = row.map_err(StoreError::at_a_raise)? {
+                let mine = self.mine_to_learn(&partition, &row);
+                if mine.map_err(StoreError::at_a_raise)? {
                     self.fence.learn(&partition, row.token, row.database);
                 }
             }

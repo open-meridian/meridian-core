@@ -11,8 +11,9 @@ use postgres::{GenericClient, Row, Transaction};
 use super::{unavailable, PostgresStore};
 use crate::store::{Mark, Result, StoreError};
 
-/// Every partition's head here, as a mark names it: a let-go row's too.
-// INTERIM(v33): a head does not say that its row is let go, so one a move left at (0,0,90) stands before its owner's (1,7,85) once a failover there lost the tail: a follower keeps 86 to 90 and says it is ready until it hears a page of the owner's epoch of what it applied, or the writer's epoch risen, and reads back what it holds, then under the old token until a look past 90, its reads naming the owner's answered from the primary; and a caller's mark is past what its page was read at, its next read refused until the owner passes 90 (the caller's by reading, no test); the row cannot be left out alone, since from a move's close to its open every database's row of the partition is let go, and a partition not named is behind every mark, read from 0 by a listing's look for moves, and passed over by a reconcile that then calls itself whole; ended by a head that says it is let go, an owner's taken before it
+/// Every partition's head here, as a mark names it: a let-go row's too, said
+/// to be one ([`Head::let_go`]), since one not named is behind every mark.
+// INTERIM(v33): from a move's close to its open every row of a partition is let go and decides nothing: a reader that heard neither the raise nor a page of an owner whose failover lost a tail just before the close keeps what was lost until its first look after the open, and answers from it a read naming no mark; and over several databases with no record to name the source's row, a mark made meanwhile is compared by its sequence alone (by reading, no test); ended by a ruling on whether the let-go row the record names holds a reader that stands under a lower token
 pub(super) fn heads_of(client: &mut impl GenericClient) -> Result<Mark> {
     Ok(client
         .query(&format!("SELECT {HEAD} FROM book_partition_head"), &[])
@@ -24,7 +25,8 @@ pub(super) fn heads_of(client: &mut impl GenericClient) -> Result<Mark> {
 
 /// A partition's head as a mark names it: its sequence and the token it is
 /// under, of one row, so never one owner's sequence beside another's token.
-const HEAD: &str = "partition, sequence, generation, epoch";
+/// And whether it is let go.
+const HEAD: &str = "partition, sequence, generation, epoch, state";
 
 /// A row of [`HEAD`]. One that names no epoch, as a head pointed to another
 /// database can, says no token.
@@ -33,6 +35,7 @@ fn head_of(row: &Row) -> (String, Head) {
         sequence: row.get::<_, i64>(1).max(0) as u64,
         generation: row.get::<_, i32>(2).max(0) as u32,
         epoch: row.get::<_, i64>(3).max(0) as u64,
+        let_go: row.get::<_, &str>(4) == meridian_changes::moves::LET_GO,
     };
     (row.get(0), head)
 }
@@ -74,15 +77,27 @@ impl Noted {
     /// database, the partition changed owner between the two and one mark
     /// names neither: (5, 100) then (6, 85) is at no head of its history
     /// that both were read at. A copy in another database is no change of
-    /// owner: the lower sequence there, with no token.
+    /// owner: the lower sequence there, with no token. One let go there
+    /// neither lowers the owner's nor takes its token from it. One let go
+    /// here since the snapshot before is the row that was open, and is noted
+    /// as any is: what was read of it while open stays its owner's.
     fn note(&mut self, partition: String, database: u32, head: Head) {
         let Some((of, at)) = self.heads.get_mut(&partition) else {
             self.heads.insert(partition, (database, head));
             return;
         };
+        match (at.let_go, head.let_go) {
+            (false, true) if *of != database => return,
+            (true, false) if *of != database => {
+                (*of, *at) = (database, head);
+                return;
+            }
+            _ => {}
+        }
         let lower = at.sequence.min(head.sequence);
+        let let_go = at.let_go && head.let_go;
         if (at.generation, at.epoch) == (head.generation, head.epoch) {
-            at.sequence = lower;
+            (at.sequence, at.let_go) = (lower, let_go);
             return;
         }
         // Each past the other but by its sequence: both say a token.
@@ -90,7 +105,18 @@ impl Noted {
         if *of == database && said(at) && said(&head) {
             self.raised.get_or_insert(partition);
         }
-        *at = lower.into();
+        *at = match (at.let_go, head.let_go) {
+            // Opened here since: the owner's token, no further on than the
+            // snapshot before had it.
+            (true, false) => Head {
+                sequence: lower,
+                ..head
+            },
+            _ => Head {
+                let_go,
+                ..lower.into()
+            },
+        };
     }
 }
 
@@ -159,6 +185,7 @@ mod tests {
             generation,
             epoch,
             sequence,
+            ..Head::default()
         }
     }
 
@@ -184,5 +211,73 @@ mod tests {
         assert_eq!(unsaid, (Some(at(0, 0, 100)), false));
         let copied = noted(&[(0, at(1, 5, 100)), (1, at(1, 6, 105))]);
         assert_eq!(copied, (Some(at(0, 0, 100)), false));
+    }
+
+    /// A row let go neither lowers its owner's mark nor takes its token from
+    /// it, whichever is read first; two let go are marked as any two copies.
+    #[test]
+    fn a_let_go_row_never_lowers_or_strips_an_owners_mark() {
+        let let_go = |head: Head| Head {
+            let_go: true,
+            ..head
+        };
+        let owner = at(1, 7, 85);
+        for copy in [at(0, 0, 90), at(1, 0, 60), at(1, 6, 90)].map(let_go) {
+            for snapshots in [[(0, owner), (1, copy)], [(1, copy), (0, owner)]] {
+                assert_eq!(noted(&snapshots), (Some(owner), false), "{copy:?}");
+            }
+        }
+        // The one row, let go since the snapshot before and opened again.
+        let closed = let_go(at(1, 5, 100));
+        let reopened = noted(&[(0, closed), (0, at(1, 5, 101))]);
+        assert_eq!(reopened, (Some(at(1, 5, 100)), false));
+        assert!(noted(&[(0, closed), (0, at(1, 6, 101))]).1);
+        let opened = noted(&[(0, let_go(at(0, 1, 100))), (0, at(1, 6, 101))]);
+        assert_eq!(opened, (Some(at(1, 6, 100)), false));
+        let both = noted(&[(0, closed), (1, let_go(at(1, 0, 90)))]);
+        assert_eq!(both, (Some(let_go(at(0, 0, 90))), false));
+    }
+
+    /// A row let go since the snapshot before, in its own database, is that
+    /// one row still: the lower sequence, and no answer under two tokens.
+    /// Before, the higher was kept, and a raise between the two went unsaid.
+    #[test]
+    fn a_row_let_go_since_the_snapshot_before_is_marked_as_any_other() {
+        let let_go = |head: Head| Head {
+            let_go: true,
+            ..head
+        };
+        let open = at(1, 5, 100);
+        assert!(noted(&[(0, open), (0, let_go(at(1, 6, 85)))]).1);
+        let lower = noted(&[(0, open), (0, let_go(at(1, 5, 85)))]);
+        assert_eq!(lower, (Some(at(1, 5, 85)), false));
+        let unsaid = noted(&[(0, open), (0, let_go(at(0, 0, 90)))]);
+        assert_eq!(unsaid, (Some(at(0, 0, 90)), false));
+        // Read while it was its owner's, so never above that: the target's,
+        // opened further on, is another database's copy to it.
+        let closed = let_go(at(1, 5, 101));
+        let moved = noted(&[(0, open), (0, closed), (1, at(1, 7, 110))]);
+        assert_eq!(moved, (Some(at(0, 0, 100)), false));
+    }
+
+    /// Every row let go, from a move's close to its open: the source's, read
+    /// alone, is marked under the token it was closed under. Beside another
+    /// database's copy of it, whichever is read first, the lower sequence
+    /// under none: which of the two is the source's is not known here.
+    #[test]
+    fn a_closed_partitions_row_read_alone_is_marked_under_its_token() {
+        let let_go = |head: Head| Head {
+            let_go: true,
+            ..head
+        };
+        let source = let_go(at(1, 6, 90));
+        let alone = noted(&[(0, source), (0, let_go(at(1, 6, 90)))]);
+        assert_eq!(alone, (Some(source), false));
+        for copy in [at(0, 0, 90), at(1, 0, 90), at(1, 5, 95)].map(let_go) {
+            for snapshots in [[(0, source), (1, copy)], [(1, copy), (0, source)]] {
+                let marked = (Some(let_go(90.into())), false);
+                assert_eq!(noted(&snapshots), marked, "{copy:?}");
+            }
+        }
     }
 }

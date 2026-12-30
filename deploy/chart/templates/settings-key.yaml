@@ -22,7 +22,10 @@
 */}}
 {{- $full := include "meridian-runtime.fullname" . }}
 {{- $name := printf "%s-settings-key" $full }}
-{{- $binding := printf "%s-grant" $name }}
+{{- $binding := printf "%s-rights" $name }}
+{{- /* INTERIM(v33): the grant's former name, cleared by its Job, until no release that made it can be upgraded from directly
+       (first-run.yaml's hook says why it was renamed). */}}
+{{- $former := printf "%s-grant" $name }}
 {{- $existing := lookup "v1" "Secret" .Release.Namespace $name }}
 apiVersion: v1
 kind: Secret
@@ -61,10 +64,14 @@ rules:
   - apiGroups: ["rbac.authorization.k8s.io"]
     resources: ["rolebindings"]
     resourceNames: [{{ $binding | quote }}]
+    verbs: ["get", "delete"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["rolebindings"]
+    resourceNames: [{{ $former | quote }}]
     verbs: ["delete"]
 ---
-# The rights, bound for each install and upgrade and given up by the Job: a
-# hook, for the reason first-run.yaml gives.
+# The rights, bound for each install, upgrade and rollback and given up by the
+# Job: a hook, for the reasons first-run.yaml gives.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
@@ -72,8 +79,10 @@ metadata:
   labels:
     {{- include "meridian-runtime.labels" . | nindent 4 }}
   annotations:
-    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook": pre-install,pre-upgrade,pre-rollback
+    "helm.sh/hook-weight": "20"
     "helm.sh/hook-delete-policy": before-hook-creation
+    meridian.dev/release-revision: {{ .Release.Revision | quote }}
 subjects:
   - kind: ServiceAccount
     name: {{ $name }}
@@ -121,6 +130,10 @@ spec:
               value: {{ $name | quote }}
             - name: MERIDIAN_SETTINGS_KEY_BINDING
               value: {{ $binding | quote }}
+            - name: MERIDIAN_SETTINGS_KEY_REVISION
+              value: {{ .Release.Revision | quote }}
+            - name: MERIDIAN_SETTINGS_KEY_FORMER_BINDING
+              value: {{ $former | quote }}
             - name: RUST_LOG
               value: {{ .Values.logLevel | quote }}
             {{- with (include "meridian-runtime.otlpEnv" .) }}{{ . | nindent 12 }}{{- end }}

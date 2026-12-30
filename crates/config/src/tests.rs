@@ -1093,12 +1093,17 @@ async fn a_sidecar_is_told_its_own_plugins_configuration_and_no_other() {
 
 /// v31a, item 3 (the access audit's mismatch 1): a sidecar's configuration,
 /// secret settings opened, is answered for the instance whose credential
-/// asked -- the owner of the request's reply inbox -- and a request naming
-/// another instance as its sender is refused, nothing told.
-/// INTERIM(v32): deleted with the reply-inbox check.
+/// asked -- the sender segment of the request's subject (M5 3.4) -- and a
+/// request naming another instance as its sender is refused, nothing told.
 #[test]
 fn a_configuration_asked_as_another_instance_is_refused() {
-    use meridian_bus::inbox::within_asker;
+    use meridian_bus::sender::{within, Class, Sender, Verified};
+    let by = |name: &str| {
+        Verified::Sender(Sender {
+            name: name.into(),
+            class: Class::Plugin,
+        })
+    };
     let asked = |claimed: &str| meridian_bus::Envelope {
         meta: Some(meridian_bus::MessageMeta {
             publisher_instance_id: claimed.into(),
@@ -1106,9 +1111,10 @@ fn a_configuration_asked_as_another_instance_is_refused() {
         }),
         ..Default::default()
     };
-    let forged = within_asker(Some("custody-test-1".into()), || {
-        crate::service::asking_plugin(&asked("oms-1"))
-    });
+    let ask = |verified: Verified, claimed: &str| {
+        within(verified, || crate::service::asking_plugin(&asked(claimed)))
+    };
+    let forged = ask(by("custody-test-1"), "oms-1");
     let refused = forged.expect_err("a forged sender is refused");
     assert!(
         refused.contains("publisher_instance_id"),
@@ -1124,21 +1130,11 @@ fn a_configuration_asked_as_another_instance_is_refused() {
         meridian_bus::refusal_fields(&refused),
         vec!["publisher_instance_id".to_string()]
     );
-    assert_eq!(
-        within_asker(Some("oms-1".into()), || crate::service::asking_plugin(
-            &asked("oms-1")
-        )),
-        Ok("oms-1".to_string())
-    );
-    assert!(within_asker(Some(String::new()), || {
-        crate::service::asking_plugin(&asked("oms-1"))
-    })
-    .is_err());
+    assert_eq!(ask(by("oms-1"), "oms-1"), Ok("oms-1".to_string()));
+    // On a subject that names no sender: nobody's.
+    assert!(ask(Verified::Unnamed, "oms-1").is_err());
     // In this process, not by the broker: as before.
-    assert_eq!(
-        within_asker(None, || crate::service::asking_plugin(&asked("oms-1"))),
-        Ok("oms-1".to_string())
-    );
+    assert_eq!(ask(Verified::Here, "oms-1"), Ok("oms-1".to_string()));
 }
 
 #[tokio::test]
@@ -1574,7 +1570,7 @@ async fn a_link_is_a_deployment_admins_act_on_the_plugins_own_accounts() {
     let other = link_for(&h, link_request("snaptrade-1", &growth.account_id, ""), ADA).await;
     assert!(other
         .unwrap_err()
-        .contains("only its own external accounts"));
+        .contains("plugin_instance_id: not the instance"));
     assert!(records(&h).await.links.is_empty());
 }
 
@@ -1662,21 +1658,13 @@ async fn the_deployments_accounts_are_read_for_a_deployment_admin_with_what_desc
 
 /// The book reads every account's record as itself, to place a new one by
 /// its owner label (step 3d; ListAccounts, ruled 2026-11-13):
-/// told by the bus identity it arrived on. The same unscoped read from any
+/// told by its verified sender. The same unscoped read from any
 /// other instance is refused PERMISSION_DENIED.
 #[tokio::test]
 async fn the_book_reads_every_account_as_itself_and_no_one_else_reads_them_for_nobody() {
-    assert_eq!(
-        crate::service::book_beside("meridian-runtime-conductor").as_deref(),
-        Some("meridian-runtime-bor")
-    );
-    assert_eq!(
-        crate::service::book_beside("conductor-1").as_deref(),
-        Some("bor-1")
-    );
-    assert_eq!(crate::service::book_beside("dashboard-1"), None);
     for (instance, answered) in [
         (crate::service::BOOK, true),
+        ("bor-2", true),
         ("oms-1", false),
         ("snaptrade-1", false),
     ] {

@@ -47,7 +47,7 @@ pub(super) fn written_by(writer: &PostgresStore, group: u32, tag: &str) -> Strin
 /// over under the take's answer and placing through the record under it,
 /// as a writer starting with several groups does: the seat as the record
 /// answers it at each ask.
-fn seated(
+pub(super) fn seated(
     store: &PostgresStore,
     record: &Scratch,
     group: u32,
@@ -63,6 +63,19 @@ fn seated_through(
     group: u32,
     holder: &str,
     open: Arc<meridian_lake::partition_moves::OpenRecord>,
+) -> Arc<assignment::Seated> {
+    let seated = taken_over(store, record, group, holder);
+    store.places_through_record(open, Arc::clone(&seated));
+    seated
+}
+
+/// Group `group`'s seat taken in the record by `holder`, and `store` taken
+/// over under the take's answer: the seat as held from then.
+pub(super) fn taken_over(
+    store: &dyn Store,
+    record: &Scratch,
+    group: u32,
+    holder: &str,
 ) -> Arc<assignment::Seated> {
     let seat = Seat {
         store: "lake".into(),
@@ -85,14 +98,12 @@ fn seated_through(
     )
     .unwrap();
     let (holder, seat) = (holder.to_string(), taken.token);
-    let seated: Arc<assignment::Seated> = Arc::new(move || {
+    Arc::new(move || {
         Some(assignment::Mover {
             holder: holder.clone(),
             seat,
         })
-    });
-    store.places_through_record(open, Arc::clone(&seated));
-    seated
+    })
 }
 
 /// Group 0's mover over `zero`'s database, through `record` under `seat`.
@@ -190,7 +201,7 @@ fn a_range_moved_into_a_group_written_while_the_record_does_not_answer_is_refuse
     silent.store(true, std::sync::atomic::Ordering::SeqCst);
     let refused = one.record(&dataset, vec![trade(&dataset, "w1", "BTC-USD", 20)], 2_000);
     match &refused {
-        Err(meridian_lake::store::StoreError::Unavailable(words)) => assert!(
+        Err(meridian_lake::store::StoreError::RecordUnread(words)) => assert!(
             words.contains("control database") && words.contains(dataset.as_str()),
             "refused naming the control database and the range: {words}"
         ),
@@ -795,6 +806,42 @@ fn a_silent_record_pins_nothing_and_the_refusal_names_its_silence() {
             "{words}"
         ),
         other => panic!("refused naming the record's silence: {other:?}"),
+    }
+    assert_eq!(named_rows(&url, &dataset), (1, vec![]), "nothing named");
+}
+
+/// The take-over's rule B as re-ruled, condition 2 (CTO 2026-12-24): a
+/// session on the record refused for a right its login lacks (SQLSTATE
+/// 42501, told by its type) pins nothing, as a silent record does, and is
+/// never worded as the control database's silence: the words keep the
+/// server's code and name the right, so `waiting` tells an operator a
+/// grant has not landed, not to look at a database that answers. Before,
+/// every session not opened was worded as that silence.
+#[test]
+fn a_right_not_granted_at_the_pins_read_pins_nothing_and_is_never_called_silence() {
+    let (url, zero, one) = two_groups("lake-pin-no-right");
+    let dataset = written_by(&one, 1, "pinnoright");
+    zero.places_through_record(
+        Arc::new(|| -> Result<postgres::Client, String> { Err("not used".to_string()) }),
+        Arc::new(|| None),
+    );
+    zero.names_through_record(Arc::new(|| {
+        Err(meridian_changes::generation::Unread::NoRight(
+            "the read of the record's generation: db error: ERROR: permission denied for \
+             function ownership_generation_now [sqlstate 42501]"
+                .to_string(),
+        ))
+    }));
+    match zero.pin_owners() {
+        Err(StoreError::Unavailable(words)) => assert!(
+            words.contains("[sqlstate 42501]")
+                && words.contains("permission denied for function ownership_generation_now")
+                && words.contains("nothing is pinned")
+                && !words.contains(meridian_changes::seat::CONTROL_SILENT)
+                && !words.contains("silen"),
+            "{words}"
+        ),
+        other => panic!("refused naming the right: {other:?}"),
     }
     assert_eq!(named_rows(&url, &dataset), (1, vec![]), "nothing named");
 }

@@ -1447,7 +1447,7 @@ class OldMembersFollowed(unittest.TestCase):
 from self_test_cluster import (  # noqa: E402,F401
     AMembersStartIsKeptWithoutItsCredentials,
     ADatabaseIsAddedToABookOfSeveralPartitions,
-    BrokerRolledLate,
+    BrokerRolledLate, TheReadersCheckHoldsEveryReadAnsweredNotSomeHandedOn,
     MovedHomeReadsLetGo,
     NoLossAllowed,
     BrokerCrashLoop,
@@ -1461,6 +1461,7 @@ from self_test_cluster import (  # noqa: E402,F401
     RolledBackBrokerLooks,
     RolledBackBrokerSecondRound,
     RolledBackAcrossNatsStep,
+    HandedOnCounts,
 )
 
 # Takeovers in order and what a move leaves in the stores, run from here as before.
@@ -1483,6 +1484,14 @@ from self_test_second_database import (  # noqa: E402,F401
     TheClassAsksForItsArrangement,
     TheSecondDatabaseIsHeldToEachOfTheTen,
 )
+from self_test_broker_logins import TheStoresBrokerLogins  # noqa: E402,F401
+from self_test_gone_holder import ThePublishedReleasesGoneHolder  # noqa: E402,F401
+# e2e-cluster-reconfigure in two parts, every step in one of them.
+from self_test_reconfigure_parts import TheTwoPartsHoldTheWholeRun  # noqa: E402,F401
+from self_test_upgrade_answers import HowLongAComponentWentUnanswered, TheAskingThread, WhatIsAsked  # noqa: E402,F401
+# A move's writes and its key sent again, one planted fault for each assertion.
+from self_test_one_outcome import (  # noqa: E402,F401
+    ABrokersServerLost, AFrozenHoldersShareEnds, AKeyIsFoundWhereItsAccountMoved, EveryWriteOfAMoveEndsInOneOutcome, TheDriverSaysHowEachWriteEnded)
 
 
 if __name__ == "__main__":

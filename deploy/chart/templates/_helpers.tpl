@@ -97,6 +97,56 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end -}}
 
 {{/*
+  The deployment's components, as the contract names them
+  (`meridian_bus::bus_tables::COMPONENTS`, held equal to it by a test in
+  crates/bus/src/sender.rs), and whether `.name` is one of the names reserved
+  to `.component`: `<component>`, `<component>-<n>`, or
+  `<release>-<component>` with this release's own name, exactly (M5 3.4,
+  step 2). A store reads who asked it from the broker credential's name, so a
+  component under any other name would be answered as a plugin, and a plugin
+  under one of these as a component.
+  Takes (dict "top" . "component" "dashboard" "name" v).
+*/}}
+{{- define "meridian-runtime.components" -}}
+analytics bor broker conductor dashboard first-run instrument lake launcher sidecar street
+{{- end -}}
+
+{{- define "meridian-runtime.namesComponent" -}}
+{{- $full := include "meridian-runtime.fullname" .top -}}
+{{- if or (eq .name .component) (eq .name (printf "%s-%s" $full .component)) (regexMatch (printf "^%s-[0-9]+$" .component) .name) -}}true{{- end -}}
+{{- end -}}
+
+{{- define "meridian-runtime.requireNames" -}}
+{{- $top := . -}}
+{{- $named := list -}}
+{{- if .Values.dashboard.enabled -}}
+{{- $named = append $named (list "dashboard.instanceId" "dashboard" .Values.dashboard.instanceId) -}}
+{{- $named = append $named (list "dashboard.brokerKey" "dashboard" (.Values.dashboard.brokerKey | default .Values.dashboard.instanceId)) -}}
+{{- $named = append $named (list "firstRun.brokerKey" "first-run" .Values.firstRun.brokerKey) -}}
+{{- end -}}
+{{- if and .Values.launcher.enabled .Values.registry.enabled -}}
+{{- $named = append $named (list "launcher.instanceId" "launcher" .Values.launcher.instanceId) -}}
+{{- end -}}
+{{- range $named -}}
+{{- $component := index . 1 -}}
+{{- if not (include "meridian-runtime.namesComponent" (dict "top" $top "component" $component "name" (toString (index . 2)))) -}}
+{{- fail (printf "%s is %q, which is not a name reserved to the %s: use %q, %q with a number, or %q. The stores read who asks them from this name." (index . 0) (toString (index . 2)) $component $component (printf "%s-1" $component) (printf "%s-%s" (include "meridian-runtime.fullname" $top) $component)) -}}
+{{- end -}}
+{{- end -}}
+{{- range .Values.sidecars -}}
+{{- $name := toString .instanceId -}}
+{{- if has $name (list "runtime" "book") -}}
+{{- fail (printf "a sidecar's instanceId is %q, a name the deployment's own components send under: name the plugin's instance something else." $name) -}}
+{{- end -}}
+{{- range $component := splitList " " (include "meridian-runtime.components" $top) -}}
+{{- if include "meridian-runtime.namesComponent" (dict "top" $top "component" $component "name" $name) -}}
+{{- fail (printf "a sidecar's instanceId is %q, a name reserved to the %s: name the plugin's instance something else." $name $component) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 Refuse rather than render something that starts and cannot work.
 
 Each of these has no default worth guessing. A replica with no deployment
@@ -155,6 +205,7 @@ the operator the same thing far less clearly.
 {{- fail "database.runAsUser is empty and the WAL archive is kept on backup.path: there the database's container names its own user and is held to runAsNonRoot, and its image's user is root, so it would not start. Set database.runAsUser (70, the image's postgres user), or keep the archive on backup.existingClaim." -}}
 {{- end -}}
 
+{{- include "meridian-runtime.requireNames" . -}}
 {{- end -}}
 
 {{/*
@@ -855,8 +906,9 @@ refused, naming both.
 {{/*
 What a member is told of itself (step 3b): its pod's name, its zone where
 the cluster labels it, and with a standby its lease, the lease's timing
-(leases.renewSeconds, leases.durationSeconds) and the lag a standby is ready
-under (`<component>.readyLagMs`). Takes a dict: top, component, values.
+(leases.renewSeconds, leases.durationSeconds) and the lag under which a
+reader is ready (`<component>.readyLagMs`); a standby reports its lag and is
+not judged by it. Takes a dict: top, component, values.
 */}}
 {{- define "meridian-runtime.memberEnv" -}}
 {{- include "meridian-runtime.leaseTiming" .top -}}
@@ -1199,19 +1251,10 @@ migrate-url
 {{- .Values.broker.existingSecret | default (printf "%s-broker" (include "meridian-runtime.fullname" .)) -}}
 {{- end -}}
 
-{{- define "meridian-runtime.runtimeBrokerKey" -}}
-{{- /*
-  Which key in the broker Secret the stores and the conductor read.
-
-  They share one credential, because the registry gives them one set of
-  topics: the generator writes it as `runtime`. An administrator naming their
-  own Secret keeps naming their own keys.
-*/ -}}
-{{- if .Values.broker.existingSecret -}}
-{{- .key -}}
-{{- else -}}
-runtime
-{{- end -}}
+{{- define "meridian-runtime.brokerStoresSecret" -}}
+{{- /* Where a store or the conductor reads its own: the chart's are in a
+       Secret of their own, which a rollback leaves whole (broker.yaml). */ -}}
+{{- .Values.broker.existingSecret | default (printf "%s-broker-stores" (include "meridian-runtime.fullname" .)) -}}
 {{- end -}}
 
 {{- define "meridian-runtime.databaseSecret" -}}

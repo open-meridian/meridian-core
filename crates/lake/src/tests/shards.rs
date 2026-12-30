@@ -6,7 +6,7 @@
 use std::time::Duration;
 
 use meridian_changes::groups::Groups;
-use meridian_changes::shard_fence::{raise_topic, ShardStamp, WORDS};
+use meridian_changes::shard_fence::{raise_owner, raise_topic, ShardStamp, WORDS};
 use meridian_domain::v1::{ShardTookOver, TakeShardReply, TakeShardRequest, TakeoverReason};
 
 use super::*;
@@ -41,12 +41,16 @@ async fn take(bus: &Bus, shard: u32, transitions: u64) -> Result<u64, String> {
 fn book_group(bus: &Bus, group: u32) -> Arc<meridian_changes::shard_fence::Memory> {
     let fence = Arc::new(meridian_changes::shard_fence::Memory::default());
     let raising = Arc::clone(&fence);
-    bus.serve(&raise_topic("book", group), move |envelope| {
+    bus.serve_for(&raise_topic("book"), &raise_owner(group), move |envelope| {
         let took = ShardTookOver::decode(&envelope.payload[..]).unwrap();
         let epoch = raising.raise_to(&took.instance, took.shard, took.epoch);
         Ok((
             "meridian.v1.TakeShardReply".into(),
-            TakeShardReply { epoch }.encode_to_vec(),
+            TakeShardReply {
+                epoch,
+                generation: 0,
+            }
+            .encode_to_vec(),
         ))
     });
     fence
@@ -138,7 +142,8 @@ async fn a_take_a_writer_group_does_not_confirm_is_refused_and_another_s_shard_i
     let started = std::time::Instant::now();
     let refused = take(&bus, 0, 0).await.unwrap_err();
     assert!(
-        refused.contains("was not confirmed") && refused.contains("raise-shard.1"),
+        refused.contains("was not confirmed")
+            && refused.contains("platform.book.internal.raise-shard.*.g1"),
         "{refused}"
     );
     assert!(
@@ -156,25 +161,21 @@ async fn a_take_a_writer_group_does_not_confirm_is_refused_and_another_s_shard_i
         .filter(|change| change.kind == crate::store::CONTROL_SHARD_TOOK_OVER)
         .count();
     assert_eq!(recorded, 0, "a take not confirmed was recorded as taken");
-    // Another instance's shard: refused, nothing raised.
-    let other = bus
-        .call(
-            service::TAKE_SHARD,
-            "meridian.v1.TakeShardRequest",
-            TakeShardRequest {
-                instance: "feed-2".into(),
-                shard: 0,
-                holder: "x".into(),
-                ..Default::default()
-            }
-            .encode_to_vec(),
-            None,
-            Some(Duration::from_secs(5)),
-        )
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(other.contains("its own instance's shards"), "{other}");
+    // Another instance's shard, asked by a sidecar: refused, nothing raised.
+    let request = TakeShardRequest {
+        instance: "feed-2".into(),
+        shard: 0,
+        holder: "x".into(),
+        ..Default::default()
+    };
+    let other = tokio::task::block_in_place(|| {
+        lake.take_shard(request, &super::envelope("feed-1", false, ""))
+    })
+    .unwrap_err();
+    assert!(
+        other.contains("not the instance whose credential"),
+        "{other}"
+    );
     assert_eq!(
         sender_mismatch(&other),
         vec!["instance".to_string()],
@@ -183,12 +184,11 @@ async fn a_take_a_writer_group_does_not_confirm_is_refused_and_another_s_shard_i
 }
 
 /// v31a, item 3 (the access audit's mismatch 1): a take names its own
-/// instance, and its sender is the credential the request's reply inbox is
-/// under; a take sent by another instance's credential, naming this one, is
+/// instance, and its sender is the credential its subject's sender segment
+/// names (M5 3.4); a take sent by another instance's credential, naming this one, is
 /// refused before anything is numbered or raised. It is the envelope's
 /// check (M5 3.4 step 2), so it names `publisher_instance_id`, as config's
 /// does (review-p31b-2 F4).
-/// INTERIM(v32): deleted with the reply-inbox check.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_take_asked_as_another_instance_is_refused_naming_the_envelopes_sender() {
     let (_bus, _zero, _one, lake) = two_groups();
@@ -207,9 +207,11 @@ async fn a_take_asked_as_another_instance_is_refused_naming_the_envelopes_sender
         ..Default::default()
     };
     let forged = tokio::task::spawn_blocking(move || {
-        meridian_bus::inbox::within_asker(Some("feed-2".into()), || {
-            lake.take_shard(request, &envelope)
-        })
+        let feed_2 = meridian_bus::sender::Verified::Sender(meridian_bus::sender::Sender {
+            name: "feed-2".into(),
+            class: meridian_bus::sender::Class::Plugin,
+        });
+        meridian_bus::sender::within(feed_2, || lake.take_shard(request, &envelope))
     })
     .await
     .unwrap();
@@ -304,11 +306,15 @@ async fn a_take_is_answered_inside_the_sidecar_s_wait_however_slow_a_group_is() 
     let (bus, _zero, _one, lake) = two_groups();
     lake.with_book_groups(1);
     // A book group that answers each ask just inside it, never raised.
-    bus.serve(&raise_topic("book", 0), move |_| {
+    bus.serve_for(&raise_topic("book"), &raise_owner(0), move |_| {
         std::thread::sleep(meridian_changes::shard_fence::ASK_EACH - Duration::from_millis(10));
         Ok((
             "meridian.v1.TakeShardReply".into(),
-            TakeShardReply { epoch: 0 }.encode_to_vec(),
+            TakeShardReply {
+                epoch: 0,
+                generation: 0,
+            }
+            .encode_to_vec(),
         ))
     });
     let answered = bus

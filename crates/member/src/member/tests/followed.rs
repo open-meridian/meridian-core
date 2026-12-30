@@ -108,6 +108,7 @@ impl Databases {
                     generation,
                     epoch,
                     sequence,
+                    ..Head::default()
                 };
                 (item, head)
             });
@@ -454,9 +455,10 @@ async fn a_partition_placed_in_a_silent_database_since_is_left_to_begin_too() {
             _ => Err("no route to it".into()),
         })
     };
+    let applied = Arc::new(Applied::default());
     let following = Following {
         followed: Followed::from_answering(read.clone(), read, Arc::clone(&left)).unwrap(),
-        apply: Arc::new(Applied::default()),
+        apply: applied.clone(),
         primary: record.primary(),
     };
     assert!(left.is_empty());
@@ -468,6 +470,14 @@ async fn a_partition_placed_in_a_silent_database_since_is_left_to_begin_too() {
         .unwrap();
     assert!(whole && heads == [("P0".to_string(), 2.into())].into());
     assert!(left.refuses("P1").is_some());
+    // Read before it was placed, it was held empty: dropped as it is left,
+    // once, or it would answer for the rows there.
+    assert_eq!(*applied.resets.lock().unwrap(), ["P1"]);
+    let (mut at, mut gaps) = (following.followed.heads(), HashMap::new());
+    let mut unchecked = BTreeSet::new();
+    let again = following.heads("book", &mut at, &mut gaps, &mut unchecked);
+    assert!(again.await.is_some());
+    assert_eq!(*applied.resets.lock().unwrap(), ["P1"]);
 }
 
 /// An upgrade migrates the databases under a running reader, database 0
@@ -804,6 +814,7 @@ async fn a_row_a_pages_look_did_not_read_is_asked_for_again() {
             generation: 1,
             epoch: 6,
             sequence,
+            ..Head::default()
         };
         Some(head.to_string())
     };

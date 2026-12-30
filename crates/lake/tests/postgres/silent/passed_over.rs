@@ -314,11 +314,7 @@ impl Crossed {
                     &self.dataset,
                 );
                 served.configured(licence);
-                bus.hand_writes_on(
-                    meridian_lake::service::INTERNAL_RECORD,
-                    groups.mine(),
-                    meridian_lake::service::is_record_write,
-                );
+                bus.hand_writes_on(groups.mine(), meridian_lake::service::is_record_write);
                 (bus, served)
             })
             .collect()

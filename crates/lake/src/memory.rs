@@ -6,12 +6,17 @@ use std::sync::Mutex;
 
 use meridian_domain::v1::{EntitlementsChangedEvent, SourcePriority};
 
+use meridian_changes::assignment::Assigned;
+
 use crate::row::{DataType, Observation};
 use crate::store::{
     as_assessed, as_flagged, closed_reason, counted, force_order, matches, Assessment,
     ClosedDayAmendment, Query, Recorded, Removal, Result, Served, Stale, Store, StoreError,
     WantChange, WriteAheadBatch, WriteAheadPosition,
 };
+
+mod rule_five;
+pub(crate) use rule_five::rule_five;
 
 #[derive(Default)]
 struct Held {
@@ -69,6 +74,11 @@ pub struct MemoryStore {
     /// refuses a range a move is switching.
     #[cfg(test)]
     held_until: Mutex<Option<(String, std::time::Instant)>>,
+    /// What each write does first, told its dataset, which fails where it
+    /// does.
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    written: Mutex<Option<std::sync::Arc<dyn Fn(&str) -> Result<()> + Send + Sync>>>,
     /// The dataset whose next write commits and loses its answer, and how
     /// long its writes are held from then.
     #[cfg(test)]
@@ -78,6 +88,15 @@ pub struct MemoryStore {
     #[cfg(test)]
     #[allow(clippy::type_complexity)]
     owners_read: Mutex<Option<Box<dyn Fn() + Send>>>,
+    /// What a write addressed to an owner value is answered of a range, told
+    /// what a try of it met.
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    as_routed: Mutex<Option<std::sync::Arc<dyn Fn(&str, Option<u32>) -> Result<()> + Send + Sync>>>,
+    /// What the ownership record answers of an item's row.
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    in_record: Mutex<Option<Box<dyn Fn(&str) -> Result<Option<Assigned>> + Send>>>,
     /// Whether every write-ahead batch is refused, as a store that cannot
     /// be reached refuses it.
     #[cfg(test)]
@@ -137,6 +156,13 @@ impl MemoryStore {
             Some((dataset.to_string(), std::time::Instant::now() + long));
     }
 
+    /// `write` run first by each write, told its dataset, which fails where
+    /// it does: a store that refuses a write, or is slow to.
+    #[cfg(test)]
+    pub(crate) fn on_write(&self, write: impl Fn(&str) -> Result<()> + Send + Sync + 'static) {
+        *self.written.lock().unwrap() = Some(std::sync::Arc::new(write));
+    }
+
     /// `dataset`'s next write commits, its answer lost, and its try again is
     /// the first refused as held for `long`: a commit of unknown outcome as a
     /// move begins its switch.
@@ -150,6 +176,25 @@ impl MemoryStore {
     #[cfg(test)]
     pub(crate) fn on_owners_read(&self, read: impl Fn() + Send + 'static) {
         *self.owners_read.lock().unwrap() = Some(Box::new(read));
+    }
+
+    /// `answer` what each write addressed to an owner value is answered of
+    /// a range: a store holding tokens, stood in.
+    #[cfg(test)]
+    pub(crate) fn answer_as_routed(
+        &self,
+        answer: impl Fn(&str, Option<u32>) -> Result<()> + Send + Sync + 'static,
+    ) {
+        *self.as_routed.lock().unwrap() = Some(std::sync::Arc::new(answer));
+    }
+
+    /// `read` what the ownership record answers of an item's row.
+    #[cfg(test)]
+    pub(crate) fn answer_in_record(
+        &self,
+        read: impl Fn(&str) -> Result<Option<Assigned>> + Send + 'static,
+    ) {
+        *self.in_record.lock().unwrap() = Some(Box::new(read));
     }
 
     /// Refuse every write-ahead batch from now (`refused`), or take them
@@ -266,74 +311,6 @@ pub(crate) fn number(
         .unwrap_or_default()
 }
 
-/// The-lake rule 5 (step 3d; ruled 2026-11-12): a row key fixes its valid
-/// time and its first subject. A part restating a key held -- or one an
-/// earlier part of the batch keeps -- under another valid time, or another
-/// first subject that is another record's, not one replaced by or merged
-/// into the same (`same_record`, which follows the alias), is refused
-/// whole, naming the field. A key's every new version keeps it, a confirmation's too (a fact
-/// a later filing repeats or restates carries its own published time in
-/// its source times, under the key's first valid time). `None` for a part
-/// that keeps the rule; a refused part's keys are not held for the parts
-/// after it.
-pub(crate) fn rule_five(
-    parts: &[Vec<Observation>],
-    mut latest: impl FnMut(&Observation) -> Option<Observation>,
-    mut same_record: impl FnMut(&str, &str) -> bool,
-) -> Vec<Option<StoreError>> {
-    // Each key's last row in the parts before, and in this part so far: by
-    // reference, one look a row (step 3d).
-    let mut kept: std::collections::HashMap<(i16, &str), &Observation> =
-        std::collections::HashMap::new();
-    parts
-        .iter()
-        .map(|rows| {
-            let mut mine: std::collections::HashMap<(i16, &str), &Observation> =
-                std::collections::HashMap::new();
-            for row in rows {
-                let key = (row.data_type().code(), row.meta().row_key.as_str());
-                let fetched;
-                let held = match mine.get(&key).or_else(|| kept.get(&key)) {
-                    Some(held) => Some(*held),
-                    None => {
-                        fetched = latest(row);
-                        fetched.as_ref()
-                    }
-                };
-                if let Some(held) = held {
-                    let (was, is) = (held.meta().valid_from_ns, row.meta().valid_from_ns);
-                    if was != is {
-                        return Some(StoreError::KeyFixed {
-                            data_type: row.data_type(),
-                            row_key: key.1.to_string(),
-                            field: crate::store::VALID_TIME_FIELD,
-                            words: format!(
-                                "row key {:?} was recorded valid from {was} and is restated valid from {is}: a row key fixes its valid time; cancel the old key and record a new one",
-                                row.meta().row_key
-                            ),
-                        });
-                    }
-                    let (was, is) = (held.subject(), row.subject());
-                    if was != is && !same_record(was, is) {
-                        return Some(StoreError::KeyFixed {
-                            data_type: row.data_type(),
-                            row_key: key.1.to_string(),
-                            field: crate::store::FIRST_SUBJECT_FIELD,
-                            words: format!(
-                                "row key {:?} was recorded about {was} and is restated about {is}: a row key fixes its first subject; cancel the old key and record a new one",
-                                row.meta().row_key
-                            ),
-                        });
-                    }
-                }
-                mine.insert(key, row);
-            }
-            kept.extend(mine);
-            None
-        })
-        .collect()
-}
-
 /// [`number`], for several batches of one dataset numbered in turn as one
 /// (the write-ahead stream's, the resilience spec's section 4): each part is
 /// decided against what is held and what every part before it numbered, and
@@ -444,13 +421,36 @@ impl Store for MemoryStore {
         Ok(())
     }
 
+    /// One store and one group: every range is its own.
+    fn answers_as_routed(&self, _range: &str, _tried: Option<u32>) -> Result<()> {
+        #[cfg(test)]
+        if let Some(answer) = self.as_routed.lock().unwrap().clone() {
+            return answer(_range, _tried);
+        }
+        Ok(())
+    }
+
+    /// No record: its rows are a test's stand-in.
+    fn row_of_owner(&self, _item: &str) -> Result<Option<Assigned>> {
+        #[cfg(test)]
+        if let Some(read) = self.in_record.lock().unwrap().as_ref() {
+            return read(_item);
+        }
+        Ok(None)
+    }
+
+    fn says_owner(&self, _: &[String]) {}
+
     fn record(&self, dataset: &str, rows: Vec<Observation>, now_ns: i64) -> Result<Recorded> {
         #[cfg(test)]
         {
+            let written = self.written.lock().unwrap().clone();
+            written.map_or(Ok(()), |write| write(dataset))?;
             let mut said = self.said_moved.lock().unwrap();
             if said.as_ref().is_some_and(|(moved, ..)| moved == dataset) {
                 let (partition, group, marked) = said.take().unwrap();
                 if marked {
+                    // INTERIM(v32): a write of rows is marked to be handed on, as the lake's Postgres store marks one, until A2 (v32.2).
                     meridian_bus::owners::hand_to(group);
                 }
                 return Err(StoreError::NotOwned { partition, group });
@@ -1337,8 +1337,34 @@ impl Store for MemoryStore {
         Ok(held.epoch)
     }
 
+    fn forget_taken(&self) {
+        self.fence.forget_taken();
+    }
+
     fn head_epoch(&self) -> Result<u64> {
         Ok(self.lock().epoch.max(1))
+    }
+
+    /// No generation and no second member here: its epoch at generation 0,
+    /// written out, never a trait default (review-b2-part1 F10).
+    fn token(&self) -> meridian_changes::token::Token {
+        meridian_changes::token::Token {
+            generation: 0,
+            epoch: self.epoch(),
+        }
+    }
+
+    fn head_shows(
+        &self,
+        held: meridian_changes::token::Token,
+    ) -> Result<meridian_changes::held::Shown> {
+        Ok(meridian_changes::held::Shown::of(
+            meridian_changes::token::Token {
+                generation: 0,
+                epoch: self.head_epoch()?,
+            },
+            held,
+        ))
     }
 
     fn read_changes(

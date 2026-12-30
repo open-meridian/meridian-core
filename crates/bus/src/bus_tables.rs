@@ -856,7 +856,7 @@ pub static REQUESTS: [Request; 245] = [
         queue_group: Some("bor"),
         routing_key: "one-item:account_id",
         owner_form: "g<n>",
-        sender: &["dashboard"],
+        sender: &["bor", "dashboard"],
     },
     Request {
         name: "MoveBookPartition",
@@ -1088,7 +1088,7 @@ pub static REQUESTS: [Request; 245] = [
         queue_group: Some("conductor"),
         routing_key: "none",
         owner_form: "any",
-        sender: &["sidecar"],
+        sender: &["analytics", "dashboard", "sidecar"],
     },
     Request {
         name: "ReadPack",

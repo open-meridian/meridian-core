@@ -8,6 +8,9 @@ use meridian_domain::v1::QualityState;
 use super::*;
 use crate::hot::{noted, Bounds, HotStore};
 
+mod counts;
+mod unanswered;
+
 const SUBJECTS: [&str; 3] = [BTC, USDC, AAPL];
 
 fn quote_of(subject: &str, row_key: &str, at: i64, bid: &str) -> Observation {
@@ -669,59 +672,6 @@ fn a_count_whose_read_failed_is_read_again_only_after_a_pause() {
     );
 }
 
-/// The pause after a count's failed reads in a row: the scrub's back-off's
-/// shape, at a count's scale -- ten seconds, doubled each time, at most
-/// [`crate::hot::COUNTS_BEHIND_AT_MOST`].
-#[test]
-fn a_counts_pause_after_failed_reads_doubles_to_its_bound() {
-    use crate::hot::{pause_after, COUNT_PAUSE_FIRST};
-    let seconds = |failed| pause_after(COUNT_PAUSE_FIRST, failed).as_secs();
-    assert_eq!([1, 2, 3, 4, 5, 40].map(seconds), [10, 20, 40, 60, 60, 60]);
-}
-
-/// Review finding F6 (batch n): where no thread can be made for a count's
-/// read, its asker is refused at once, saying so, with a retry-after. It
-/// took its turn's mark after the failed beginning had already ended it, so
-/// it waited for another read that never came: to its request's end, then
-/// refused for having waited, or with no end to its wait, for ever.
-#[test]
-fn a_count_with_no_thread_to_read_it_on_is_refused_at_once_saying_so() {
-    let record = Arc::new(MemoryStore::new());
-    let hot = HotStore::new(record.clone() as Arc<dyn Store>, Bounds::DEFAULT);
-    let asked = |until: Option<std::time::Duration>| {
-        let hot = hot.clone();
-        let (answered, answer) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            crate::hot::NO_THREAD_FOR_A_COUNT.set(true);
-            let began = std::time::Instant::now();
-            let asked = hot.quality_counts_within(
-                until.map(|until| began + until),
-                crate::hot::COUNTS_BEHIND_AT_MOST,
-            );
-            answered.send((asked.map(|_| ()), began.elapsed())).unwrap();
-        });
-        answer.recv_timeout(std::time::Duration::from_secs(5))
-    };
-    for until in [Some(std::time::Duration::from_secs(2)), None] {
-        let Ok((asked, waited)) = asked(until) else {
-            panic!("{until:?}: the asker waits for ever on a read never begun");
-        };
-        let refused = asked.expect_err("nothing to answer").on_the_bus();
-        assert!(
-            refused.contains("no thread to read it on"),
-            "{until:?}: {refused}"
-        );
-        assert!(
-            meridian_bus::refusal_retry_after(&refused).is_some_and(|seconds| seconds >= 1),
-            "{refused}"
-        );
-        assert!(
-            waited < std::time::Duration::from_millis(500),
-            "{until:?}: it waited {waited:?}"
-        );
-    }
-}
-
 /// The record's reads of the listing's counts, each waiting once begun to
 /// be let go on: how many began, each one's beginning, and the letting go.
 fn gated_reads(
@@ -1286,6 +1236,216 @@ fn a_layer_restarted_after_restatements_applied_in_place_answers_the_same() {
     after.load_wanted();
     assert_eq!(versions(&after, &query), (vec![3], (true, "latest")));
     assert_eq!(answer(&*after, &query), answer(&*record, &query));
+}
+
+/// The bound of a writer's held copy: one lease duration (6 s) on a manual
+/// clock, the member holding [`HELD`] and its database's head read from
+/// `head`.
+fn held_to_a_bound(
+    hot: &HotStore,
+    head: Arc<std::sync::Mutex<meridian_changes::token::Token>>,
+) -> Arc<ManualClock> {
+    let clock = Arc::new(ManualClock::at(NOW));
+    hot.held_to(Arc::new(meridian_changes::held::Seat::one(
+        meridian_changes::held::Bound::new(
+            clock.clone() as Arc<dyn Clock>,
+            std::time::Duration::from_secs(6),
+            || HELD,
+            move |held| {
+                Ok(meridian_changes::held::Shown::of(
+                    *head.lock().unwrap(),
+                    held,
+                ))
+            },
+        ),
+    )));
+    clock
+}
+
+const HELD: meridian_changes::token::Token = meridian_changes::token::Token {
+    generation: 1,
+    epoch: 5,
+};
+
+/// M2 section 5 rule 5's bound (P-7 (b)): a writer's held latest rows answer
+/// from memory only within one lease duration of its database's last
+/// confirmation, a commit of its seat, counted from when it was sent. A raise
+/// elsewhere, then the bound passing: the read goes to the record, which
+/// answers the new owner's row, where the held copy answered the deposed
+/// writer's without limit.
+#[test]
+fn a_deposed_writers_held_rows_answer_from_memory_only_within_a_lease_duration_of_its_last_commit()
+{
+    let record = Arc::new(MemoryStore::new());
+    let hot = HotStore::new(record.clone() as Arc<dyn Store>, Bounds::DEFAULT);
+    let head = Arc::new(std::sync::Mutex::new(HELD));
+    let clock = held_to_a_bound(&hot, head.clone());
+    let query = latest_quote(BTC);
+    hot.record(LIVE, vec![quote_of(BTC, "a", NOW, "100")], NOW)
+        .unwrap();
+    assert_eq!(versions(&hot, &query), (vec![1], (false, "record")));
+    hot.load_wanted();
+    assert_eq!(versions(&hot, &query), (vec![1], (true, "latest")), "held");
+
+    // Another takes the seat and raises the head; the deposed writer, cut
+    // off, has heard of none of it. The new owner writes.
+    *head.lock().unwrap() = meridian_changes::token::Token {
+        generation: 1,
+        epoch: 9,
+    };
+    record
+        .record(LIVE, vec![quote_of(BTC, "b", NOW + 1, "101")], NOW + 1)
+        .unwrap();
+    clock.advance(6_000_000_000 - 1);
+    assert_eq!(
+        versions(&hot, &query),
+        (vec![1], (true, "latest")),
+        "within one lease duration of its commit's send: the old token's answer, M2 6.3's limit"
+    );
+    clock.advance(1);
+    assert_eq!(
+        versions(&hot, &query).1,
+        (false, "record"),
+        "past it, its head raised: the record's answer"
+    );
+    assert_eq!(
+        answer(&*hot, &query),
+        answer(&*record, &query),
+        "the new owner's row in it"
+    );
+}
+
+/// An idle owner that nobody deposed: past the bound, one read of its head
+/// showing the token it holds confirms it, and memory answers again, with
+/// at most one head read per lease duration.
+#[test]
+fn an_idle_writer_past_the_bound_reads_its_head_once_and_answers_from_memory_again() {
+    let record = Arc::new(MemoryStore::new());
+    let hot = HotStore::new(record.clone() as Arc<dyn Store>, Bounds::DEFAULT);
+    let head = Arc::new(std::sync::Mutex::new(HELD));
+    let clock = held_to_a_bound(&hot, head);
+    let query = latest_quote(BTC);
+    hot.record(LIVE, vec![quote_of(BTC, "a", NOW, "100")], NOW)
+        .unwrap();
+    assert_eq!(versions(&hot, &query), (vec![1], (false, "record")));
+    hot.load_wanted();
+    clock.advance(60_000_000_000);
+    for _ in 0..3 {
+        assert_eq!(versions(&hot, &query), (vec![1], (true, "latest")));
+    }
+    assert_eq!(hot.head_reads(), 1, "one head read confirmed it");
+}
+
+/// review-b2-part1 F3 (the CTO's condition 4): past the bound, a head
+/// showing a higher token drops every latest row and listing the seat held
+/// there, and the seat reads its head no more under the token it holds.
+#[test]
+fn a_head_raised_past_the_bound_drops_what_the_seat_held() {
+    let record = Arc::new(MemoryStore::new());
+    let hot = HotStore::new(record.clone() as Arc<dyn Store>, Bounds::DEFAULT);
+    let head = Arc::new(std::sync::Mutex::new(HELD));
+    let clock = held_to_a_bound(&hot, head.clone());
+    let query = latest_quote(BTC);
+    hot.record(LIVE, vec![quote_of(BTC, "a", NOW, "100")], NOW)
+        .unwrap();
+    assert_eq!(versions(&hot, &query), (vec![1], (false, "record")));
+    hot.load_wanted();
+    assert_ne!(hot.held().0 .0, 0, "held");
+    *head.lock().unwrap() = meridian_changes::token::Token {
+        generation: 1,
+        epoch: 9,
+    };
+    clock.advance(6_000_000_000);
+    assert_eq!(versions(&hot, &query).1, (false, "record"));
+    assert_eq!(hot.held(), ((0, 0), (0, 0)), "dropped");
+    for _ in 0..3 {
+        assert_eq!(versions(&hot, &query).1, (false, "record"));
+    }
+    assert_eq!(hot.head_reads(), 1, "no head read past the drop");
+}
+
+/// review-b2-part1 F11: a commit confirms. With its database's head silent,
+/// a held row read within one lease duration of the commit's send is
+/// answered from memory, and no head is read.
+#[test]
+fn a_commit_confirms_the_held_copy_with_its_database_silent() {
+    let record = Arc::new(MemoryStore::new());
+    let hot = HotStore::new(record.clone() as Arc<dyn Store>, Bounds::DEFAULT);
+    let clock = Arc::new(ManualClock::at(NOW));
+    hot.held_to(Arc::new(meridian_changes::held::Seat::one(
+        meridian_changes::held::Bound::new(
+            clock.clone() as Arc<dyn Clock>,
+            std::time::Duration::from_secs(6),
+            || HELD,
+            |_| Err("the database does not answer".to_string()),
+        ),
+    )));
+    let query = latest_quote(BTC);
+    hot.record(LIVE, vec![quote_of(BTC, "a", NOW, "100")], NOW)
+        .unwrap();
+    assert_eq!(versions(&hot, &query).1, (false, "record"), "not held yet");
+    hot.load_wanted();
+    hot.record(LIVE, vec![quote_of(BTC, "b", NOW + 1, "101")], NOW + 1)
+        .unwrap();
+    clock.advance(6_000_000_000 - 1);
+    assert_eq!(versions(&hot, &query).1, (true, "latest"));
+    assert_eq!(hot.head_reads(), 0, "the commit confirmed it");
+}
+
+/// review-b2-part1 F11: the window is counted from the batch's send, taken
+/// before it goes. Here the commit takes four seconds (the layer under this
+/// one stamps its own send four seconds on); two seconds after it, six from
+/// the send, the held copy is the record's, after a head read.
+#[test]
+fn the_window_runs_from_the_batchs_send_not_its_commit() {
+    let clock = Arc::new(ManualClock::at(NOW));
+    let under = HotStore::new(Arc::new(MemoryStore::new()), Bounds::DEFAULT);
+    let slow = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    under.held_to(Arc::new(meridian_changes::held::Seat::one(
+        meridian_changes::held::Bound::new(
+            clock.clone() as Arc<dyn Clock>,
+            std::time::Duration::from_secs(6),
+            {
+                let (clock, slow) = (clock.clone(), slow.clone());
+                move || {
+                    if slow.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                        clock.advance(4_000_000_000);
+                    }
+                    HELD
+                }
+            },
+            |held| Ok(meridian_changes::held::Shown::of(HELD, held)),
+        ),
+    )));
+    let hot = HotStore::new(under as Arc<dyn Store>, Bounds::DEFAULT);
+    hot.held_to(Arc::new(meridian_changes::held::Seat::one(
+        meridian_changes::held::Bound::new(
+            clock.clone() as Arc<dyn Clock>,
+            std::time::Duration::from_secs(6),
+            || HELD,
+            |_| Err("the database does not answer".to_string()),
+        ),
+    )));
+    let query = latest_quote(BTC);
+    hot.record(LIVE, vec![quote_of(BTC, "a", NOW, "100")], NOW)
+        .unwrap();
+    assert_eq!(versions(&hot, &query).1, (false, "record"), "not held yet");
+    hot.load_wanted();
+    clock.advance(3_000_000_000);
+    slow.store(true, std::sync::atomic::Ordering::SeqCst);
+    hot.record(LIVE, vec![quote_of(BTC, "b", NOW + 1, "101")], NOW + 1)
+        .unwrap();
+    assert!(
+        !slow.load(std::sync::atomic::Ordering::SeqCst),
+        "the commit took its time"
+    );
+    clock.advance(2_000_000_000);
+    assert_eq!(versions(&hot, &query).1, (false, "record"));
+    assert_eq!(
+        hot.head_reads(),
+        1,
+        "six seconds from the send: the head read, then the record"
+    );
 }
 
 /// A read cut off before a row was assessed invalid, asked of a key loaded

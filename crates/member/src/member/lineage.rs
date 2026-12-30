@@ -5,10 +5,12 @@
 //! A reader of a store whose heads say a token, as the book's do, asks the
 //! head rows. Where a partition's whole token is another than the one said of
 //! it, what is held of it is dropped, and it stands at the row as read
-//! ([`Following::look`]): no page or read-back moves a token, since an epoch
-//! may be minted again after a restore. Any other follower reads back the
-//! change it last applied ([`Lineage::read_back`]), as one does whose rows
-//! could not be read or say no token, under its old token.
+//! ([`Following::look`]): no page, read-back or read held here moves a token,
+//! since an epoch may be minted again after a restore; a read held for a token
+//! alone only has the rows looked at ([`Following::look_as_asked`]). Any
+//! other follower reads back the change it last applied
+//! ([`Lineage::read_back`]), as one does whose rows could not be read or say
+//! no token, under its old token.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -52,17 +54,22 @@ pub(super) struct Looked {
 
 impl Looked {
     /// Whether the row of `partition` said its owner's token, and so decided
-    /// what is held of it. One that says none, as a row another database let
-    /// go, decides nothing: what was applied is read back.
+    /// what is held of it. One that says none, or that is let go, as every
+    /// row of it is from a move's close to its open, decides nothing: what
+    /// was applied is read back.
     pub(super) fn decided(&self, partition: &str) -> bool {
-        self.heads.get(partition).is_some_and(|row| row.epoch != 0)
+        self.heads.get(partition).is_some_and(Head::is_an_owners)
     }
 }
 
 impl Following {
     /// Whether its partitions' rows are asked before `page_epoch`'s page of
     /// `partition` is handled: in a store whose heads say tokens, of one
-    /// first heard, and of one at an epoch above that said or last applied.
+    /// first heard, of one at an epoch above that said or last applied, and,
+    /// whatever its epoch, of one that stands at a row let go: a move's open
+    /// takes its group's epoch in the target, which where the move goes by no
+    /// record is held above nothing of the source's. Not where such a look
+    /// decided nothing: that one is the tick's to look for, until a look does.
     pub(super) fn asks_rows(
         &self,
         partition: &str,
@@ -70,8 +77,12 @@ impl Following {
         applied: Option<&Applied>,
     ) -> bool {
         let stands = self.followed.stands(partition);
+        let rises = |at: Head| page_epoch > at.epoch.max(applied.map_or(0, |last| last.1));
         self.followed.says_tokens()
-            && stands.is_none_or(|at| page_epoch > at.epoch.max(applied.map_or(0, |last| last.1)))
+            && match self.followed.at_let_go(partition) {
+                Some(left) => !left,
+                None => stands.is_none_or(rises),
+            }
     }
 
     /// Whether a page of `partition` whose lowest epoch is `page_epoch` is
@@ -92,12 +103,43 @@ impl Following {
             || (self.followed.says_tokens() && applied.is_none())
     }
 
+    /// The rows looked at now, for the reads held for a token above the one
+    /// their partition stands under, where a look since they asked has not
+    /// answered them. The token held is the row's as ever, never the one a
+    /// read named.
+    pub(super) async fn look_as_asked(
+        &self,
+        bus: &Bus,
+        domain: &'static str,
+        behind: &mut Behind<'_>,
+    ) {
+        let prompts = bus.reads_after().prompts();
+        if !super::held_on_purpose() && prompts.awaited(domain, &self.followed.standing()) {
+            self.look(bus, domain, behind).await;
+        }
+    }
+
+    /// The rows looked at ([`Self::look_at_rows`]), and what the reads held
+    /// for a token asked before it began answered with it.
+    pub(super) async fn look(
+        &self,
+        bus: &Bus,
+        domain: &'static str,
+        behind: &mut Behind<'_>,
+    ) -> Option<Looked> {
+        let prompts = bus.reads_after().prompts();
+        prompts.looks(domain);
+        let looked = self.look_at_rows(bus, domain, behind).await;
+        prompts.looked(domain, looked.as_ref().map(|looked| &looked.heads));
+        looked
+    }
+
     /// The primary's heads, as [`Self::heads`] reads them, each partition
-    /// whose row says another token than the one said of it held from that
+    /// whose owner's row says another token than the one said of it held from that
     /// row: what is held of it dropped. Where they are of another generation,
     /// the tail is subscribed to again first and the rows read after, so no
     /// page heard before is applied, and none after the rows is missed.
-    pub(super) async fn look(
+    async fn look_at_rows(
         &self,
         bus: &Bus,
         domain: &'static str,
@@ -124,7 +166,12 @@ impl Following {
         let mut moved = false;
         for (partition, row) in &rows {
             let said = self.followed.stands(partition).unwrap_or_default();
-            if row.epoch != 0 && (row.generation, row.epoch) != (said.generation, said.epoch) {
+            if !row.is_an_owners() {
+                continue;
+            }
+            if (row.generation, row.epoch) == (said.generation, said.epoch) {
+                self.followed.decided(partition);
+            } else {
                 self.hold_from(domain, partition, *row, behind);
                 moved = true;
             }
@@ -168,7 +215,7 @@ impl Following {
         };
         let said = self.followed.stands(partition).unwrap_or_default();
         rows.get(partition).is_none_or(|row| {
-            row.epoch == 0 || (row.generation, row.epoch) == (said.generation, said.epoch)
+            !row.is_an_owners() || (row.generation, row.epoch) == (said.generation, said.epoch)
         })
     }
 }
@@ -228,6 +275,7 @@ pub(super) struct Lineage<'a> {
 }
 
 impl Lineage<'_> {
+    // INTERIM(v33): a reader whose read-back of a partition failed once can read ready without that partition's last changes: it stays unchecked, a page on the tail can empty the unchecked set between two asks, a kept change opens no gap, and no reconcile is owed at the next ask; older than PR 254, by reading, and ended by the partition's next page or a read left behind (the review of c2c7e322..b925dfdd, finding 1; DL 2026-12-23, "PR 254, a standby's verdict on a task of its own", 6)
     pub(super) async fn read_back(
         &self,
         unchecked: &mut std::collections::BTreeSet<String>,

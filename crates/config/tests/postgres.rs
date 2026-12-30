@@ -4120,6 +4120,10 @@ mod closed_sequence;
 mod item_tokens;
 #[path = "postgres/last_switch.rs"]
 mod last_switch;
+#[path = "postgres/owner_map.rs"]
+mod owner_map;
+#[path = "postgres/owner_map_scope.rs"]
+mod owner_map_scope;
 #[path = "postgres/ownership.rs"]
 mod ownership;
 #[path = "postgres/raise.rs"]

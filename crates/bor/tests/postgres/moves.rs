@@ -1479,6 +1479,8 @@ fn a_copy_left_in_the_other_database_after_an_undo_is_neither_served_nor_written
 
 #[path = "moves/by_hand.rs"]
 mod by_hand;
+#[path = "moves/closed_in.rs"]
+mod closed_in;
 #[path = "moves/closes.rs"]
 mod closes;
 #[path = "moves/movers.rs"]

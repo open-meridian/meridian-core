@@ -30,8 +30,10 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 pub use meridian_bus::owners::{
-    is_record_write, RECORD_LIVENESS, RECORD_QUALITY_ASSESSMENTS, SPLIT_PARTITION, TAKE_SHARD,
+    is_record_write, INTERNAL_RECORD, RECORD_LIVENESS, RECORD_QUALITY_ASSESSMENTS, SPLIT_PARTITION,
+    TAKE_SHARD,
 };
+use meridian_bus::sender::{emptied, stamped, Field};
 use meridian_bus::{refusal_with_status, Bus, Envelope, RefusalStatus, ASK_AGAIN_NS};
 pub use meridian_bus::{REDELIVER_STANDING_NS, SWEEP_EVERY};
 use meridian_domain::date::Date;
@@ -77,6 +79,8 @@ use prost::Message;
 
 pub use meridian_clock::Clock;
 
+mod as_routed;
+mod configuration;
 mod filings;
 mod paged;
 mod replacements;
@@ -85,7 +89,7 @@ use paged::Cursor;
 use crate::aliases::Asked;
 use crate::config::{DataConfig, Reader};
 use crate::read::{self, Against, Read};
-use crate::row::{DataType, Observation};
+use crate::row::{DataType, Observation, Rows};
 use crate::store::{rank, Assessment, Query, Store, WantChange, WantChangeKind, When};
 
 pub const RECORD_PRICES: &str = "platform.lake.command.record-prices";
@@ -172,39 +176,18 @@ pub const LIST_DATASET_GAPS: &str = "platform.lake.query.list-dataset-gaps";
 /// reads the switches of the default reads' sources.
 pub const LIST_SOURCE_SWITCHES: &str = "platform.lake.query.list-source-switches";
 pub const OBSERVATIONS_WANTED: &str = "platform.lake.event.observations-wanted";
-/// A lake read handed on, unchanged, by a reader member to the writer, which
-/// alone serves it, and the writer's reply (contract v30, stage B; topics.md,
-/// "Component topics"; approved 2026-11-10): a read whose answer depends on
-/// the writer's own acts or memory -- one that raises a want, which is the
-/// writer's recorded act, or whose answer says what a source declined or a
-/// dataset's liveness, which only the writer's commands set. The answer
-/// never depends on which member takes the read.
-/// INTERIM(v32): removed by contract 31's row 24 (F-P7); v32 item 3 deletes the hand-on.
-pub const READ_FROM_WRITER: &str = "platform.lake.internal.read-from-writer";
-/// A write handed to the writer group owning its datasets (step 3d; the
-/// resilience spec's section 6.7): the public write, unchanged.
-/// INTERIM(v32): removed by contract 31's row 24 (F-P7); v32 item 3 deletes the hand-on.
-pub const INTERNAL_RECORD: &str = "platform.lake.internal.record";
 
 /// The writer group a lake write is its owner's by, read from its request
 /// before its handler checks any row (step 3d; the ownership pre-check
 /// decided 2026-11-13): a write answering a want is group 0's, which holds
 /// the wants; one whose rows are every one of one other group's datasets is
-/// that group's; a split is its range's dataset's group's. None where the
-/// write spans groups or is this group's own, which its handler takes.
+/// that group's. None where the write spans groups, or names no rows, which
+/// its handler takes.
 pub fn owner_of_write(
     groups: meridian_changes::groups::Groups,
     topic: &str,
     envelope: &Envelope,
 ) -> Option<u32> {
-    if topic == SPLIT_PARTITION {
-        let request =
-            meridian_domain::v1::SplitPartitionRequest::decode(envelope.payload.as_slice()).ok()?;
-        return Some(groups.owner_by(
-            &request.partition,
-            crate::range::dataset_of(&request.partition),
-        ));
-    }
     let (_, rows, want_id) = rows_of(topic, envelope).ok()?;
     if !want_id.is_empty() {
         return Some(0);
@@ -525,7 +508,7 @@ pub struct Lake {
     reads_only: bool,
     store: Arc<dyn Store>,
     pub(crate) clock: Arc<dyn Clock>,
-    config: RwLock<DataConfig>,
+    config: RwLock<configuration::Held>,
     /// Whether a data configuration was heard since this lake started:
     /// until then `config` is the one its store kept from before.
     heard: tokio::sync::watch::Sender<bool>,
@@ -573,9 +556,6 @@ pub struct Lake {
     /// 3b): what an assessment, an amendment, a priority or an alias
     /// committed after it is published from.
     control_published: Mutex<u64>,
-    /// Each public read's handler by its topic: what a read handed on by a
-    /// reader member ([`READ_FROM_WRITER`]) is answered by on the writer.
-    read_handlers: RwLock<BTreeMap<&'static str, meridian_bus::Handler>>,
     /// Each gap asked again of its data plugin (W10.14), by its ID: the gap
     /// as recorded, the wants still open for it, and when it was asked.
     refetching: Mutex<BTreeMap<String, Refetching>>,
@@ -628,6 +608,9 @@ struct Said {
     /// ([`crate::store::Recorded::left_at`]).
     datasets: BTreeMap<String, Option<u64>>,
     subjects: Vec<String>,
+    /// Whether a group took some rows of a part handed to it and not all:
+    /// recorded, and counted nowhere above, since the part is routed again.
+    taken_short: bool,
 }
 
 impl Said {
@@ -638,6 +621,25 @@ impl Said {
             .entry(dataset)
             .and_modify(|held| *held = held.zip(at).map(|(held, at)| held.max(at)))
             .or_insert(at);
+    }
+}
+
+/// A move's hold of one request (section 6.8): from its beginning,
+/// [`meridian_changes::moves::hold_now`].
+struct Hold(std::time::Instant);
+
+impl Hold {
+    fn begun() -> Self {
+        Self(std::time::Instant::now() + meridian_changes::moves::hold_now())
+    }
+
+    fn lasts(&self) -> bool {
+        std::time::Instant::now() < meridian_changes::moves::held_until(self.0)
+    }
+
+    /// The wait before what is held is tried again.
+    fn wait(&self) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
     }
 }
 
@@ -655,7 +657,7 @@ impl meridian_changes::ChangeLog for LakeLog {
     }
 }
 
-/// The analytics component's instance where nothing names another (W12.2).
+/// The analytics component, as the contract names it (W12.2).
 pub const ANALYTICS: &str = "analytics";
 
 /// Ruling 957 (b): glibc's free memory handed back to the system, as every
@@ -664,40 +666,29 @@ fn release_to_system() {
     meridian_budget::sweep::release_to_system();
 }
 
-static ANALYTICS_INSTANCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-
-/// Name the analytics component's instance, every copy of it: the one
-/// publisher whose `on_behalf_of_instance_id` the lake reads. Set once, by
-/// the lake's process at start, from what the chart says; [`ANALYTICS`]
-/// otherwise.
-pub fn reads_for_analytics(instance: &str) {
-    let _ = ANALYTICS_INSTANCE.set(instance.to_string());
-}
-
-fn analytics_instance() -> &'static str {
-    ANALYTICS_INSTANCE
-        .get()
-        .map(String::as_str)
-        .unwrap_or(ANALYTICS)
+/// Whether the analytics component itself asked: the one whose
+/// `on_behalf_of_instance_id` the lake reads, and whose execution costs it
+/// records.
+fn analytics_asked(envelope: &Envelope) -> bool {
+    meridian_bus::sender::asked_by(ANALYTICS, envelope.meta.as_ref())
 }
 
 pub(crate) fn reader_of(envelope: &Envelope) -> Reader {
-    match envelope.meta.as_ref() {
+    let meta = envelope.meta.as_ref();
+    // A component's own, reading as itself: a plugin's read is a plugin's
+    // whether or not it says a scope applies (M5 3.5).
+    if meridian_bus::sender::account_scope(meta).is_none() {
+        return Reader::Core;
+    }
+    match meta {
         // A job's read (contract v26, W12.2): within the client's
         // entitlements and its role's kinds, never the component's own.
-        Some(meta)
-            if meta.account_scope_applies
-                && meta.publisher_instance_id == analytics_instance()
-                && !meta.on_behalf_of_instance_id.is_empty() =>
-        {
+        Some(meta) if !meta.on_behalf_of_instance_id.is_empty() && analytics_asked(envelope) => {
             Reader::Plugin(meta.on_behalf_of_instance_id.clone())
         }
         // A sidecar never sets the field, and from anyone else it is
         // ignored: the reader is the publisher.
-        Some(meta) if meta.account_scope_applies => {
-            Reader::Plugin(meta.publisher_instance_id.clone())
-        }
-        _ => Reader::Core,
+        _ => Reader::Plugin(publisher(envelope)),
     }
 }
 
@@ -818,7 +809,7 @@ fn refusal_of(failed: crate::store::StoreError, field: &str, keys: &[(i16, Strin
 /// that read failed (the hot layer's `Count`), counted as a refusal for
 /// load; as the store said it otherwise.
 fn count_refused(failed: crate::store::StoreError) -> String {
-    if matches!(failed, crate::store::StoreError::Held(_)) {
+    if matches!(failed, crate::store::StoreError::Overloaded(_)) {
         meridian_budget::count_refusal();
     }
     failed.on_the_bus()
@@ -1112,13 +1103,8 @@ fn subject_ref(subject: &str) -> Option<SubjectRef> {
 
 impl Lake {
     pub fn new(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) -> Arc<Lake> {
-        let config = store
-            .configuration()
-            .ok()
-            .flatten()
-            .map(|event| DataConfig::from_event(&event))
-            .unwrap_or_default();
         let reads_only = bus.reads_only();
+        let config = configuration::at_start(store.as_ref(), reads_only);
         // The switches recorded so far (W10.6): what a writer taking over
         // holds as passed over, so it records none of them again.
         let mut switches = crate::switches::Switches::default();
@@ -1156,7 +1142,6 @@ impl Lake {
                     .read_changes(meridian_changes::CONTROL, i64::MAX as u64, 1)
                     .map_or(0, |at| at.head),
             ),
-            read_handlers: RwLock::new(BTreeMap::new()),
             refetching: Mutex::new(BTreeMap::new()),
             switches: Mutex::new(switches),
             lanes: Default::default(),
@@ -1342,7 +1327,7 @@ impl Lake {
         if reader == Reader::Core {
             return Ok(ListSourcePrioritiesReply { priorities });
         }
-        let config = self.config();
+        let config = self.config_read()?;
         Ok(ListSourcePrioritiesReply {
             priorities: priorities
                 .into_iter()
@@ -1398,6 +1383,7 @@ impl Lake {
         })
     }
 
+    // INTERIM(v32): after a failover of the database that loses its last commits, an assessment, a flag or a calendar's amendment recorded since is not published to the readers until as many more control changes are made as were lost; mended before the release: what was published is set back to the head
     /// Publish what the `control` partition committed since it was last
     /// published, after commit (step 3b; ruling 1062's carried item): read
     /// back from the log, so a follower's quality states, flags, priorities
@@ -1473,10 +1459,6 @@ impl Lake {
     /// [`SWEEP_EVERY`]; true where it ran.
     pub fn return_freed(&self) -> bool {
         self.building.when_idle(release_to_system).is_some()
-    }
-
-    pub fn config(&self) -> DataConfig {
-        self.config.read().expect("config poisoned").clone()
     }
 
     fn ask<Q: Message, R: Message + Default>(
@@ -1953,7 +1935,7 @@ impl Lake {
             return Err("version: with one row key".into());
         }
         let reader = reader_of(envelope);
-        let config = self.config();
+        let config = self.config_read()?;
         let mut scenarios = Vec::new();
         for dataset in config.readable(&reader, DataType::Scenario) {
             // Each row as it is read, kept only where the read asks for it
@@ -2001,6 +1983,8 @@ impl Lake {
         rows: Vec<Observation>,
         envelope: &Envelope,
     ) -> Result<BTreeMap<String, Vec<Observation>>, String> {
+        // The whole batch, before any row of it is read.
+        emptied(envelope.meta.as_ref(), &Rows { field, rows: &rows })?;
         let instance = publisher(envelope);
         let config = self.config();
         let sent_at = envelope.meta.as_ref().map_or(0, |m| m.published_at_ns);
@@ -2011,13 +1995,11 @@ impl Lake {
             let data_type = row.data_type();
             let meta = row.meta().clone();
             let source = meta.source.clone().unwrap_or_default();
-            if source.instance_id != instance {
-                return Err(meridian_bus::refusal_naming(
-                    meridian_pb::v1::RefusalReason::SenderMismatch as i32,
-                    &[format!("{at}.meta.source.instance_id")],
-                    format!("{at}.meta.source.instance_id is not the instance recording it"),
-                ));
-            }
+            stamped(
+                envelope.meta.as_ref(),
+                || format!("{at}.meta.source.instance_id"),
+                Field::Instance(&source.instance_id),
+            )?;
             if !(1..=128).contains(&meta.row_key.chars().count()) {
                 return Err(format!("{at}.meta.row_key is 1 to 128 characters"));
             }
@@ -2347,25 +2329,47 @@ impl Lake {
         envelope: &Envelope,
     ) -> Result<RecordObservationsReply, String> {
         let keys = row_keys(&rows);
+        // Addressed to this member's owner value (M5 5.3): written here
+        // whole, never split between the groups nor handed on.
+        let addressed = meridian_bus::routing::asked::now().is_some();
+        if !addressed && meridian_bus::routing::asked::delivered() {
+            return as_routed::unrouted(|| self.record(field, rows, want_id, envelope));
+        }
+        let first = addressed.then(|| as_routed::first_rows(&rows));
         let mut pending = self.prepared(field, rows, envelope)?;
         let now = self.clock.now_ns();
         let shard = shard_of(envelope);
         let mut said = Said::default();
+        if let Some(first) = first {
+            let (whole, keys) = (std::mem::take(&mut pending), &keys[..]);
+            let sent = as_routed::AsSent {
+                field,
+                keys,
+                first,
+                envelope,
+            };
+            self.record_as_routed(whole, want_id, shard.as_ref(), now, &mut said, &sent)?;
+        }
         // A range a move is switching holds its rows -- its siblings'
         // commit -- until the switch ends, at most `moves.holdSeconds`;
         // they are then routed again, to the group it moved to (step 3d;
         // section 6.8, the hold) -- and never past the caller's deadline:
         // answered OVERLOADED with a retry-after while the caller still
         // waits, as the book's held write is.
-        let until = std::time::Instant::now() + meridian_changes::moves::hold_now();
+        let hold = Hold::begun();
         let mut again = false;
         // The datasets a transaction of whose rows ended with no answer, and
         // how: refused later in this loop, they are still not known to be
         // recorded nowhere.
         let mut unknown: BTreeMap<String, String> = BTreeMap::new();
         loop {
-            let mine = if self.groups.several() {
-                match self.routed(pending, want_id, envelope, &mut said, again)? {
+            let mine = if addressed {
+                BTreeMap::new()
+            } else if self.groups.several() {
+                let routed = self.routed(pending, want_id, envelope, &mut said, again);
+                match routed
+                    .map_err(|refused| as_routed::in_part(refused, &said, !unknown.is_empty()))?
+                {
                     Some(mine) => mine,
                     None => return Err("handed to the lake's writer group 0".into()),
                 }
@@ -2382,7 +2386,7 @@ impl Lake {
                 } else if let Some(failed) = unknown.get(&dataset) {
                     wrote = wrote.map_err(|refused| refused.after_unknown(failed));
                 }
-                let held_on = std::time::Instant::now() < until;
+                let held_on = hold.lasts();
                 // "Another group's" as the store says it is of a part, and
                 // marks the request to be handed on whole (section 6.7). A
                 // part routed again below spends the mark, and so does any
@@ -2410,7 +2414,7 @@ impl Lake {
                     // Past the hold, and handed to nobody: OVERLOADED with a
                     // retry-after, as every write whose rows are not all
                     // accounted for (ruled 2026-11-15), so it is sent again.
-                    // INTERIM(v32): removed by contract 31's row 24; v32 item 3 deletes the hand-off.
+                    // INTERIM(v32): removed by contract 31's row 24; v32's A2 deletes the hand-off.
                     Err(failed @ crate::store::StoreError::NotOwned { .. }) => {
                         return Err(meridian_bus::refusal_retrying(
                             meridian_pb::v1::RefusalReason::Overloaded as i32,
@@ -2418,13 +2422,16 @@ impl Lake {
                             failed,
                         ));
                     }
-                    Err(failed) => return Err(refusal_of(failed, field, &keys)),
+                    Err(failed) => {
+                        let refused = refusal_of(failed, field, &keys);
+                        return Err(as_routed::in_part(refused, &said, !unknown.is_empty()));
+                    }
                 }
             }
             if held.is_empty() {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            hold.wait();
             pending = held;
             again = true;
         }
@@ -2452,7 +2459,7 @@ impl Lake {
                 datasets = ?said.datasets,
                 "a write is refused: its answer does not account for every row it sent"
             );
-            // INTERIM(v32): removed by contract 31's row 24 where a part handed to another group came back short; v32 item 3 deletes the hand-off.
+            // INTERIM(v32): removed by contract 31's row 24 where a part handed to another group came back short; v32's A2 deletes the hand-off.
             // With no hand-off (one group, or nothing handed) the short count
             // is the scale-out spec's 6.7, "an answer accounts for every row",
             // not row 24's.
@@ -2593,9 +2600,12 @@ impl Lake {
             // Every row handed was taken: a group whose view of the ranges
             // differs from this member's may have left some (step 3d).
             let handed_rows: usize = parts.iter().map(|(_, rows)| rows.len()).sum();
-            // INTERIM(v32): the answer of a group handed rows is a count of its own rows of the whole write, by its own view of the ranges, compared with the count handed and never row by row, so where its view differs from this member's the two can match and the write is answered a success with a row recorded nowhere: two ranges moved in opposite directions, or one moved, the group handed it naming another whose own rows of the write are counted instead; ended by v32 item 3, which deletes the hand-off
+            // INTERIM(v32): the answer of a group handed rows is a count of its own rows of the whole write, by its own view of the ranges, compared with the count handed and never row by row, so where its view differs from this member's the two can match and the write is answered a success with a row recorded nowhere: two ranges moved in opposite directions, or one moved, the group handed it naming another whose own rows of the write are counted instead; ended by A2 (v32.2), which deletes the hand-off
             let taken = (reply.recorded + reply.restated + reply.unchanged) as usize;
-            if taken < handed_rows && std::time::Instant::now() < until {
+            if taken < handed_rows
+                && std::time::Instant::now() < meridian_changes::moves::held_until(until)
+            {
+                said.taken_short |= taken > 0;
                 if let Err(failed) = self.read_owners_again() {
                     tracing::debug!(%failed, "the ranges' owners were not read again");
                 }
@@ -2625,7 +2635,7 @@ impl Lake {
             // Past the hold: OVERLOADED with a retry-after, as every
             // write whose rows are not all accounted for (ruled
             // 2026-11-15), so its plugin sends it again.
-            // INTERIM(v32): removed by contract 31's row 24; v32 item 3 deletes the hand-off.
+            // INTERIM(v32): removed by contract 31's row 24; v32's A2 deletes the hand-off.
             if taken < handed_rows {
                 return Err(meridian_bus::refusal_retrying(
                     meridian_pb::v1::RefusalReason::Overloaded as i32,
@@ -2886,6 +2896,7 @@ impl Lake {
             mut reply,
             datasets,
             subjects,
+            ..
         } = said;
         reply.watermark = Some(self.places(&datasets)?);
         // What the `lake_record_to_delivery_ms` band reads: from the batch
@@ -3074,6 +3085,7 @@ impl Lake {
             want_id: String,
             shard: Option<crate::store::ShardStamp>,
             envelope: Envelope,
+            asked: meridian_bus::sender::Streamed,
             /// Each dataset the lake keeps, its part of the batch and how
             /// many rows are in it.
             kept: Vec<(String, usize, usize)>,
@@ -3107,13 +3119,11 @@ impl Lake {
                 shard_of(&write.envelope).map(|stamp| self.in_stream(stamp, write.sequence));
             let prepared =
                 rows_of(&write.topic, &write.envelope).and_then(|(field, rows, want)| {
+                    // Its publisher first: every check after goes by it.
+                    write.asked.agrees(write.envelope.meta.as_ref())?;
                     let keys = row_keys(&rows);
-                    Ok((
-                        self.prepared(field, rows, &write.envelope)?,
-                        want,
-                        field,
-                        keys,
-                    ))
+                    let prepared = || self.prepared(field, rows, &write.envelope);
+                    Ok((write.asked.within(prepared)?, want, field, keys))
                 });
             let (by_dataset, want_id, field, keys) = match prepared {
                 Ok(prepared) => prepared,
@@ -3133,6 +3143,7 @@ impl Lake {
                 want_id,
                 shard: shard.clone(),
                 envelope: write.envelope,
+                asked: write.asked,
                 kept: Vec::new(),
                 unkept: Vec::new(),
                 field,
@@ -3289,7 +3300,8 @@ impl Lake {
                 if let Some(refused) = refused {
                     return Err(refused);
                 }
-                let reply = self.answered(said, &write.want_id, &write.envelope, now)?;
+                let answer = || self.answered(said, &write.want_id, &write.envelope, now);
+                let reply = write.asked.within(answer)?;
                 Ok((
                     "meridian.v1.RecordObservationsReply".to_string(),
                     reply.encode_to_vec(),
@@ -3720,7 +3732,7 @@ impl Lake {
                 words,
             )
         };
-        if publisher(envelope) != analytics_instance() {
+        if !analytics_asked(envelope) {
             return Err(meridian_bus::refusal_with_status(
                 meridian_bus::RefusalStatus::PermissionDenied,
                 &[],
@@ -3783,10 +3795,11 @@ impl Lake {
             meta.closed_day = None;
             rows.push(Observation::ExecutionCost(Box::new(cost)));
         }
-        let done = self
-            .store
-            .record(lake::EXECUTION_COST_DATASET, rows, self.clock.now_ns())
-            .map_err(crate::store::StoreError::on_the_bus)?;
+        let done = as_routed::unrouted(|| {
+            self.store
+                .record(lake::EXECUTION_COST_DATASET, rows, self.clock.now_ns())
+                .map_err(crate::store::StoreError::on_the_bus)
+        })?;
         let dataset = lake::EXECUTION_COST_DATASET;
         let written = [(dataset.to_string(), done.left_at(dataset))].into();
         Ok(RecordObservationsReply {
@@ -3819,8 +3832,8 @@ impl Lake {
         if request.account_id.is_empty() {
             return Err(invalid("account_id", "a read names one account"));
         }
-        if let Some(meta) = envelope.meta.as_ref() {
-            if meta.account_scope_applies && !meta.account_scope.contains(&request.account_id) {
+        if let Some(scope) = meridian_bus::sender::account_scope(envelope.meta.as_ref()) {
+            if !scope.contains(&request.account_id) {
                 return Err(meridian_bus::refusal_with_status(
                     meridian_bus::RefusalStatus::PermissionDenied,
                     &["account_id".to_string()],
@@ -4271,7 +4284,7 @@ impl Lake {
         now: i64,
     ) {
         let mut wants = self.wants.lock().expect("wants poisoned");
-        // INTERIM(v32): a want is open in the memory of writer group 0's member alone, so where the write answering it is handed whole to another group, as its range moved while it was held, that group settles nothing and the want stays open with its rows recorded: one asked once is asked again by the next read a minute on, a read waiting on it is not told, and a gap's want is withdrawn and its gap marked unrecovered after ten minutes; ended by v32 item 3, which deletes the hand-off
+        // INTERIM(v32): a want is open in the memory of writer group 0's member alone, so where the write answering it is handed whole to another group, as its range moved while it was held, that group settles nothing and the want stays open with its rows recorded: one asked once is asked again by the next read a minute on, a read waiting on it is not told, and a gap's want is withdrawn and its gap marked unrecovered after ten minutes; ended by A2 (v32.2), which deletes the hand-off
         let Some(open) = wants.open.get_mut(want_id) else {
             return;
         };
@@ -4829,7 +4842,7 @@ impl Lake {
         };
         let sources = request.sources.clone().unwrap_or_default();
         paged::one_choice(&sources)?;
-        let config = self.config();
+        let config = self.config_read()?;
         // The heads first, then the cut-off and the rows (M2 section 5 rule
         // 3): a catch-up from the mark is given what is written meanwhile.
         // A later page is marked where its first was, as its cursor says.
@@ -5559,7 +5572,7 @@ impl Lake {
         }
         let window = read::Window { from, to };
         let underlying = request.underlying_id;
-        let config = self.config();
+        let config = self.config_read()?;
         let readable = config.readable(&reader_of(envelope), DataType::Series);
         let marks = crate::pages::Marks::before(self.store.as_ref(), readable.clone(), false);
         let heads = marks.of(&readable)?;
@@ -6078,7 +6091,7 @@ impl Lake {
                 request.subjects.len()
             ));
         }
-        let config = self.config();
+        let config = self.config_read()?;
         let own: Vec<String> = config
             .datasets
             .iter()
@@ -6233,7 +6246,7 @@ impl Lake {
         if request.as_of_ns < 0 {
             return Err("as_of_ns is never negative".into());
         }
-        let config = self.config();
+        let config = self.config_read()?;
         // The heads first, as [`Lake::read`] reads them.
         let named = &sources.named_datasets;
         let mut readable = config.readable(&reader, DataType::Outcome);
@@ -6353,11 +6366,10 @@ impl Lake {
         until: std::time::Instant,
     ) -> Result<meridian_domain::v1::ShardTookOver, String> {
         let meta = envelope.meta.clone().unwrap_or_default();
-        // INTERIM(v32): sent by the instance's own credential -- the owner
-        // of the inbox the take is answered on -- or refused before anything
-        // is numbered (v31a, item 3; the access audit's mismatch 1). Deleted
-        // when v32 binds the sender at the broker by the request's subject.
-        if !meridian_bus::inbox::asked_as(&meta.publisher_instance_id) {
+        // Sent by the instance's own credential -- its subject's sender
+        // segment, the broker's to bind (M5 3.4) -- or refused before
+        // anything is numbered (v31a, item 3; the access audit's mismatch 1).
+        if !meridian_bus::sender::sent_by(&meta.publisher_instance_id) {
             // The envelope's sender (M5 3.4 step 2), named as config's
             // same check names it; the request's `instance` is the next.
             return Err(meridian_bus::refusal_naming(
@@ -6367,13 +6379,11 @@ impl Lake {
                  a sidecar takes its own instance's shards alone",
             ));
         }
-        if request.instance.is_empty() || request.instance != meta.publisher_instance_id {
-            return Err(meridian_bus::refusal_naming(
-                meridian_pb::v1::RefusalReason::SenderMismatch as i32,
-                &["instance".to_string()],
-                "instance: a sidecar takes its own instance's shards alone",
-            ));
-        }
+        stamped(
+            Some(&meta),
+            || "instance".to_string(),
+            Field::Instance(&request.instance),
+        )?;
         if request.holder.is_empty() {
             return Err(refusal_with_status(
                 RefusalStatus::InvalidArgument,
@@ -6410,13 +6420,15 @@ impl Lake {
             admit: self.stream_place()?,
         };
         let took = meridian_domain::v1::ShardTookOver {
-            instance: request.instance,
+            // The sender's, whoever it is: a component takes no other's.
+            instance: meta.publisher_instance_id,
             shard: request.shard,
             epoch: 0,
             holder: request.holder,
             previous_holder: request.previous_holder,
             reason: request.reason,
             took_over_at_ns: self.clock.now_ns(),
+            generation: 0,
         };
         // Numbered first, raised in every group, and only then recorded and
         // answered (review c5a M4): a take not confirmed writes no record;
@@ -6503,11 +6515,18 @@ impl Lake {
     }
 
     /// Every lake and book writer group asked to raise `took`'s shard to its
-    /// epoch, each on its own topic, those not yet confirmed asked again,
-    /// within [`meridian_changes::shard_fence::CONFIRM_WITHIN`].
+    /// epoch, each addressed to its own group (M5 4.3), those not yet
+    /// confirmed asked again, within
+    /// [`meridian_changes::shard_fence::CONFIRM_WITHIN`].
     fn confirm_shard(&self, took: &meridian_domain::v1::ShardTookOver) -> Result<(), String> {
-        use meridian_changes::shard_fence::{raise_topic, ASK_EACH, CONFIRM_WITHIN};
-        let unconfirmed = |groups: &[String], why: &str| {
+        use meridian_bus::routing::served_subject;
+        use meridian_changes::shard_fence::{raise_owner, raise_topic, ASK_EACH, CONFIRM_WITHIN};
+        // Each group named as the subject it serves: every sender, its owner.
+        let unconfirmed = |groups: &[(String, String)], why: &str| {
+            let groups: Vec<String> = groups
+                .iter()
+                .map(|(topic, owner)| served_subject(topic, owner))
+                .collect();
             refusal_with_status(
                 RefusalStatus::Unavailable,
                 &[],
@@ -6520,12 +6539,10 @@ impl Lake {
                 ),
             )
         };
-        let mut asking: Vec<String> = (0..self.groups.count())
-            .map(|group| raise_topic("lake", group))
-            .chain(
-                (0..self.book_groups.load(std::sync::atomic::Ordering::SeqCst))
-                    .map(|group| raise_topic("book", group)),
-            )
+        let book_groups = self.book_groups.load(std::sync::atomic::Ordering::SeqCst);
+        let mut asking: Vec<(String, String)> = (0..self.groups.count())
+            .map(|group| (raise_topic("lake"), raise_owner(group)))
+            .chain((0..book_groups).map(|group| (raise_topic("book"), raise_owner(group))))
             .collect();
         let handle = tokio::runtime::Handle::try_current()
             .map_err(|_| unconfirmed(&asking, "this member has no runtime to ask with"))?;
@@ -6535,15 +6552,16 @@ impl Lake {
         loop {
             let asked = handle.block_on(async {
                 let mut asks = tokio::task::JoinSet::new();
-                for (at, topic) in asking.iter().enumerate() {
-                    let (bus, topic, body) = (Arc::clone(&self.bus), topic.clone(), body.clone());
+                for (at, (topic, owner)) in asking.iter().enumerate() {
+                    let (bus, body) = (Arc::clone(&self.bus), body.clone());
+                    let (topic, owner) = (topic.clone(), owner.clone());
                     asks.spawn(async move {
                         let answer = bus
-                            .call(
+                            .call_owner(
                                 &topic,
+                                &owner,
                                 "meridian.v1.ShardTookOver",
                                 body,
-                                None,
                                 Some(ASK_EACH),
                             )
                             .await
@@ -6577,7 +6595,7 @@ impl Lake {
                 .into_iter()
                 .enumerate()
                 .filter(|(at, _)| !confirmed.contains(at))
-                .map(|(_, topic)| topic)
+                .map(|(_, asked)| asked)
                 .collect();
             if asking.is_empty() {
                 return Ok(());
@@ -6636,7 +6654,10 @@ impl Lake {
             .store
             .raise_shard(&took.instance, took.shard, took.epoch, admit)
             .map_err(crate::store::StoreError::on_the_bus)?;
-        Ok(meridian_domain::v1::TakeShardReply { epoch })
+        Ok(meridian_domain::v1::TakeShardReply {
+            epoch,
+            generation: 0,
+        })
     }
 
     pub(crate) fn split_partition(
@@ -6666,13 +6687,14 @@ impl Lake {
             ));
         }
         let split = self
-            .store
-            .split_partition(
-                &request.partition,
-                &meta.acting_for_subject,
-                &request.reason,
-                self.clock.now_ns(),
-            )
+            .of_range_as_routed(&request.partition, || {
+                self.store.split_partition(
+                    &request.partition,
+                    &meta.acting_for_subject,
+                    &request.reason,
+                    self.clock.now_ns(),
+                )
+            })
             .map_err(|failed| match failed {
                 crate::store::StoreError::Invalid { field, words } => {
                     refusal_with_status(RefusalStatus::InvalidArgument, &[field.to_string()], words)
@@ -6853,8 +6875,9 @@ impl Lake {
     /// escalate: one lower than the row's effective state -- the highest of
     /// its own and every assessment of it, those earlier in the batch
     /// included -- is refused naming its `state`; one naming a row or
-    /// version the lake does not hold, or one the plugin may not read, its
-    /// `row_key`. Recorded whole or refused naming the item and field.
+    /// version the lake does not hold, or one the plugin may not read and
+    /// whose dataset it does not declare, its `row_key`. Recorded whole or
+    /// refused naming the item and field.
     pub(crate) fn record_quality_assessments(
         &self,
         request: RecordQualityAssessmentsRequest,
@@ -6874,6 +6897,13 @@ impl Lake {
                     bound.most
                 ),
             ));
+        }
+        for (i, assessment) in request.assessments.iter().enumerate() {
+            stamped(
+                envelope.meta.as_ref(),
+                || format!("assessments[{i}].assessed_by_instance_id"),
+                Field::Instance(&assessment.assessed_by_instance_id),
+            )?;
         }
         let reader = reader_of(envelope);
         let config = self.config();
@@ -6946,6 +6976,9 @@ impl Lake {
                     })?,
                 )
             };
+            // A dataset the plugin declares itself needs no entitlement.
+            let own = matches!(&reader, Reader::Plugin(name)
+                if config.declared_by(&assessment.dataset, name));
             let rows: Vec<Observation> = self
                 .store
                 .row_version(&assessment.dataset, &assessment.row_key, assessment.version)
@@ -6953,7 +6986,7 @@ impl Lake {
                 .into_iter()
                 .filter(|row| kind.is_none_or(|kind| row.data_type() == kind))
                 .filter(|row| {
-                    config
+                    own || config
                         .readable(&reader, row.data_type())
                         .contains(&assessment.dataset)
                 })
@@ -6990,12 +7023,8 @@ impl Lake {
                     version: assessment.version,
                     state: assessment.state,
                     reasons: assessment.reasons.clone(),
-                    // Stamped by the sidecar; the publisher where it is not.
-                    by_instance: if assessment.assessed_by_instance_id.is_empty() {
-                        instance.clone()
-                    } else {
-                        assessment.assessed_by_instance_id.clone()
-                    },
+                    // Its sender's, as its own field was held to say.
+                    by_instance: instance.clone(),
                     at_ns: now,
                 });
             }
@@ -7314,21 +7343,6 @@ impl Lake {
         );
         self.hand_to_waiting(&request.want_id, Heard::Declined(subjects));
         Ok(DeclineWantReply {})
-    }
-
-    /// The data configuration heard, applied and kept.
-    pub fn configured(&self, event: &EntitlementsChangedEvent) {
-        *self.config.write().expect("config poisoned") = DataConfig::from_event(event);
-        self.generation
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.heard.send_replace(true);
-        // A reader holds it; the writer keeps it, group 0's (step 3d).
-        if !self.keeps() {
-            return;
-        }
-        if let Err(failed) = self.store.keep_configuration(event) {
-            tracing::warn!(%failed, "the data configuration was not kept");
-        }
     }
 }
 
@@ -8102,7 +8116,6 @@ fn serve_on<Req, Rep, F>(
     F: Fn(&Lake, Req, &Envelope) -> Result<Rep, String> + Send + Sync + 'static,
 {
     let (request_type, reply_type) = types;
-    let registry = Arc::clone(lake);
     let lake = Arc::clone(lake);
     // A read's line (ruling 798): its topic and kind, the rows its whole
     // answer held and the rows its page carried, the bytes answered and its
@@ -8114,16 +8127,17 @@ fn serve_on<Req, Rep, F>(
             READ_NOTED.with(|noted| noted.set(None));
             crate::hot::noted::begin();
             crate::reader::begin();
-            HANDED_ON.with(|handed| handed.set(false));
+            THE_WRITERS.with(|its| its.set(false));
         }
         let request: Req = decode(&envelope, request_type)?;
+        lake.control_as_routed(topic)?;
         let answered = handle(&lake, request, &envelope);
         // A reader's read whose answer depends on the writer's own acts or
-        // memory (contract v30, stage B): handed on, unchanged, and answered
-        // with the writer's reply.
-        if read && HANDED_ON.with(|handed| handed.replace(false)) {
+        // memory (contract v30, stage B): "not the owner", naming the
+        // writer, which its asker asks next (M5 5.3, 5.4).
+        if read && THE_WRITERS.with(|its| its.replace(false)) {
             let _ = crate::hot::noted::take();
-            return lake.hand_to_writer(topic, envelope, started);
+            return Err(lake.writers_to_answer(topic));
         }
         if read {
             let noted = READ_NOTED.with(std::cell::Cell::take);
@@ -8152,113 +8166,24 @@ fn serve_on<Req, Rep, F>(
         let reply = answered?;
         Ok((reply_type.to_string(), reply.encode_to_vec()))
     });
-    if read {
-        registry
-            .read_handlers
-            .write()
-            .expect("read handlers poisoned")
-            .insert(topic, Arc::clone(&handler));
-    }
     bus.serve(topic, move |envelope| handler(envelope));
 }
 
 thread_local! {
     /// Set by a reader member's read whose answer depends on the writer's
-    /// own acts or memory: the read is handed on to the writer.
-    static HANDED_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// own acts or memory: the read is the writer's to answer.
+    static THE_WRITERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// What a reader member's read answers where the writer must answer it
-/// ([`READ_FROM_WRITER`]): the read is marked to be handed on, and these
-/// words are never the caller's.
+/// What a reader member's read answers where the writer must answer it: the
+/// read is marked as the writer's, and these words are never the caller's.
+///
+/// Every such read is the control partition's writer's, whatever datasets it
+/// names: a want is recorded there, and what is served for one, a source's
+/// decline and a dataset's liveness are in that writer's memory alone.
 fn to_the_writer() -> String {
-    HANDED_ON.with(|handed| handed.set(true));
-    "handed on to the lake's writer".to_string()
-}
-
-/// What a read handed to the writer leaves of its caller's deadline for its
-/// answer's way back from the writer through this member; and what a read
-/// made in runs leaves of it (`postgres/room.rs`).
-pub(crate) const HANDED_BACK: Duration = Duration::from_millis(250);
-
-impl Lake {
-    /// A reader member's read of `topic` handed on, unchanged, to the writer
-    /// on [`READ_FROM_WRITER`], and the writer's reply answered with: its
-    /// rows, or its refusal word for word. A writer that does not answer --
-    /// none serving, mid-failover, or past the caller's deadline -- is
-    /// refused UNAVAILABLE, which the caller may ask again.
-    fn hand_to_writer(
-        &self,
-        topic: &'static str,
-        envelope: Envelope,
-        started: std::time::Instant,
-    ) -> meridian_bus::HandlerReply {
-        let unavailable = |why: String| {
-            refusal_with_status(
-                RefusalStatus::Unavailable,
-                &[],
-                format!("{topic} is the lake writer's to answer, and {why}; ask again"),
-            )
-        };
-        let handle = tokio::runtime::Handle::try_current()
-            .map_err(|_| unavailable("this member has no runtime to hand it on".into()))?;
-        // What the caller's deadline leaves, less the answer's way back.
-        let timeout = meridian_bus::read_after::deadline().map(|deadline| {
-            deadline
-                .saturating_duration_since(std::time::Instant::now())
-                .saturating_sub(HANDED_BACK)
-        });
-        if timeout.is_some_and(|left| left.is_zero()) {
-            return Err(unavailable(
-                "the caller's deadline left no time to ask it".into(),
-            ));
-        }
-        let answered = handle.block_on(self.bus.hand_on(READ_FROM_WRITER, envelope, timeout));
-        let ms = format!("{:.1}", started.elapsed().as_secs_f64() * 1e3);
-        match answered {
-            Ok(reply) => {
-                tracing::info!(topic, ms, "a read handed to the writer: answered by it");
-                Ok(reply)
-            }
-            Err(meridian_bus::BusError::HandlerFailed { detail, .. }) => {
-                tracing::info!(topic, ms, "a read handed to the writer: refused by it");
-                Err(detail)
-            }
-            Err(failed) => {
-                tracing::warn!(topic, ms, %failed, "a read handed to the writer: not answered");
-                Err(unavailable(format!("it did not answer ({failed})")))
-            }
-        }
-    }
-
-    /// A read a reader member handed on ([`READ_FROM_WRITER`]): answered by
-    /// the public read's own handler, its topic the one it was asked on,
-    /// held to its `read_after` as every read is. Served by the writer alone.
-    fn answer_handed_on(&self, envelope: Envelope) -> meridian_bus::HandlerReply {
-        let topic = envelope
-            .meta
-            .as_ref()
-            .map(|meta| meta.topic.clone())
-            .unwrap_or_default();
-        let handler = self
-            .read_handlers
-            .read()
-            .expect("read handlers poisoned")
-            .get(topic.as_str())
-            .cloned()
-            .ok_or_else(|| format!("{topic:?} is no lake read: only a lake read is handed on"))?;
-        match envelope
-            .meta
-            .as_ref()
-            .and_then(|meta| meta.read_after.clone())
-        {
-            Some(asked) => self
-                .bus
-                .reads_after()
-                .answer(&topic, &asked, || handler(envelope)),
-            None => handler(envelope),
-        }
-    }
+    THE_WRITERS.with(|its| its.set(true));
+    "the lake writer's to answer".to_string()
 }
 
 /// Register every handler, and subscribe to every event the lake hears,
@@ -8466,7 +8391,10 @@ pub fn serve_grouped(
             "meridian.v1.ListSeriesRequest",
             "meridian.v1.ListSeriesReply",
         ),
-        |lake, request: ListSeriesRequest, envelope| lake.list_series(request, envelope),
+        |lake, request: ListSeriesRequest, envelope| {
+            emptied(envelope.meta.as_ref(), &request)?;
+            lake.list_series(request, envelope)
+        },
     );
     serve_on(
         &bus,
@@ -8507,7 +8435,10 @@ pub fn serve_grouped(
             "meridian.v1.ListStatisticsRequest",
             "meridian.v1.ListStatisticsReply",
         ),
-        |lake, request: ListStatisticsRequest, envelope| lake.list_statistics(request, envelope),
+        |lake, request: ListStatisticsRequest, envelope| {
+            emptied(envelope.meta.as_ref(), &request)?;
+            lake.list_statistics(request, envelope)
+        },
     );
     // Contract v28, the filings slice (W10.4 to W10.6): declared corporate
     // actions, published unconflated and read by subject, kind and date.
@@ -8725,6 +8656,7 @@ pub fn serve_grouped(
             "meridian.v1.ListTradesReply",
         ),
         |lake, request: ListTradesRequest, envelope| {
+            emptied(envelope.meta.as_ref(), &request)?;
             // Contract v20 (W10.6): a data plugin's own last trades, for the
             // restart's backfill.
             if request.latest_recorded {
@@ -8792,6 +8724,7 @@ pub fn serve_grouped(
             "meridian.v1.ListQuotesReply",
         ),
         |lake, request: ListQuotesRequest, envelope| {
+            emptied(envelope.meta.as_ref(), &request)?;
             // Contract v28, amended 2026-10-28 (ruling 821): its window and
             // fields.
             let (window, fields) = targeted(
@@ -8998,16 +8931,20 @@ pub fn serve_grouped(
                         "a take's standing wants were not delivered again: the sweep's redelivery serves"
                     );
                 }
-                Ok(meridian_domain::v1::TakeShardReply { epoch: took.epoch })
+                Ok(meridian_domain::v1::TakeShardReply {
+                    epoch: took.epoch,
+                    generation: 0,
+                })
             },
         );
     }
     // This writer group's raise of a shard's epoch, which the control
     // writer asks of every group before it answers a take.
     {
+        use meridian_changes::shard_fence::{raise_owner, raise_topic};
         let raising = Arc::clone(&lake);
-        let topic = meridian_changes::shard_fence::raise_topic("lake", lake.groups.mine());
-        bus.serve(&topic, move |envelope| {
+        let owner = raise_owner(lake.groups.mine());
+        bus.serve_for(&raise_topic("lake"), &owner, move |envelope| {
             let took: meridian_domain::v1::ShardTookOver =
                 decode(&envelope, "meridian.v1.ShardTookOver")?;
             let raised = raising.raise_shard(took)?;
@@ -9083,20 +9020,13 @@ pub fn serve_grouped(
             "meridian.v1.RenewWantsRequest",
             "meridian.v1.RenewWantsReply",
         ),
-        |lake, request: RenewWantsRequest, envelope| lake.renew_wants(request, envelope),
+        |lake, request: RenewWantsRequest, envelope| {
+            emptied(envelope.meta.as_ref(), &request)?;
+            lake.renew_wants(request, envelope)
+        },
     );
     for operation in NOT_SERVED {
         bus.serve_not_yet(operation);
-    }
-
-    // A reader member's reads that depend on this writer's acts or memory,
-    // handed on (contract v30, stage B). A reader serves reads alone, so it
-    // never serves this.
-    {
-        let lake = Arc::clone(&lake);
-        bus.serve(READ_FROM_WRITER, move |envelope| {
-            lake.answer_handed_on(envelope)
-        });
     }
 
     // Heard, subscribed before this returns.

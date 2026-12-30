@@ -4,7 +4,7 @@
 # every test. One definition for both places that run them (v31b item 7,
 # stage 5b; decisions log 2026-12-08, "one definition"):
 #
-#   - `make test-store` (CI's stores stage): every suite, from the tests
+#   - `make test-store` (CI's stores stages): every suite, from the tests
 #     image (docker-compose.yaml's `tests`), on compose's test database;
 #   - the fast gate's `store` stage (make pre-push): the suites of the crates
 #     a change reaches (tools/pre_push.py --suites), from the rust stage's own
@@ -15,12 +15,18 @@
 # input: run-tests' directory (MERIDIAN_TESTS_DIR), the tests image's /tests,
 # or one the store stage lists the build's binaries in, where they are.
 #
-#   store-suites.sh [<package>...]
+#   store-suites.sh [--leg <m>/<n>] [<package>...]
 #       Run the named packages' suites (every suite when none is named), in
 #       this file's order, each by run-tests. The first that fails stops the
 #       run with its status, as test-store's run-tests always did. Each says
 #       how long it took, and the throughput floors' figures are printed,
 #       passing or not.
+#
+#       With --leg, share m of n of each suite (CI's legs, side by side).
+#       nextest deals a suite's tests out in turn once its filters have
+#       chosen them, so shares 1 to n hold every test once, and no two differ
+#       by more than one test a suite. A suite of fewer than n tests leaves a
+#       share empty, which passes. A leg's JUnit files carry its number.
 #
 #   store-suites.sh list
 #       Every suite's package, one a line: the crates with a `postgres` test
@@ -43,7 +49,7 @@ suite() {
     meridian-config) run-tests -p meridian-config --test postgres ;;
     meridian-dashboard-bin) run-tests -p meridian-dashboard-bin --test postgres ;;
     meridian-member) run-tests -p meridian-member --test postgres \
-      -- grants:: waiting:: probe:: serving:: scratch:: database_rights:: floor:: control_timeline:: ;;
+      -- grants:: waiting:: probe:: serving:: scratch:: database_rights:: floor:: no_floor:: control_timeline:: ;;
     meridian-conductor-bin) run-tests -p meridian-conductor-bin --test postgres -- preflight:: ;;
   esac
 }
@@ -53,6 +59,14 @@ SUITES=(meridian-instrument meridian-street meridian-bor meridian-lake meridian-
 if [ "${1:-}" = list ]; then
   printf '%s\n' "${SUITES[@]}"
   exit 0
+fi
+
+leg=
+if [ "${1:-}" = --leg ]; then
+  leg=${2:?store-suites: --leg takes <m>/<n>}
+  shift 2
+  export MERIDIAN_JUNIT_RUN=${leg%%/*}
+  run-tests() { command run-tests --partition "slice:$leg" "$@"; }
 fi
 
 chosen=("$@")
@@ -88,4 +102,4 @@ for package in "${chosen[@]}"; do
 done
 floors "$out"
 rm -f "$out"
-echo "store-suites: ${#chosen[@]} suite(s) one after another in $(( $(date +%s) - began ))s: ${chosen[*]}"
+echo "store-suites: ${leg:+leg $leg of }${#chosen[@]} suite(s) one after another in $(( $(date +%s) - began ))s: ${chosen[*]}"

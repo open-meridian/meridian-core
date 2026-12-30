@@ -406,7 +406,7 @@ fn a_write_asks_the_record_before_it_raises_a_range_its_take_left() {
 /// over every database ends -- `silent` first, where its database did not
 /// answer that take, and does at the next write.
 fn short_of_its_close_stays_held(component: &'static str, silent: bool) {
-    let (urls, stores, spread) = seats::two_lake_databases_as(component, Some(1000));
+    let (urls, stores, spread) = seats::two_lake_databases_as(component, Some((1, 1000)));
     let there = unique("coinbase-2:daily");
     assert!(meridian_lake::Store::adopt(&spread).unwrap() > 0);
     assert!(stores[1].adopt().unwrap() > 0);

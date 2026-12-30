@@ -1,7 +1,7 @@
 //! An answer from memory is marked where memory stands (the change-record
 //! spec's section 5, rule 5): no mark is past a row its answer lacks.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -83,7 +83,7 @@ fn a_read_between_a_commit_and_its_being_taken_is_marked_below_its_row() {
     let (record, hot) = holding(1);
     let second = committed(&record, 2);
     assert_eq!(marked(&hot), (1, 1, true), "short of the row it lacks");
-    hot.committed(LIVE, &[&second]);
+    hot.committed(LIVE, &[&second], &BTreeSet::new());
     assert_eq!(marked(&hot), (2, 2, true));
 }
 
@@ -91,12 +91,12 @@ fn a_read_between_a_commit_and_its_being_taken_is_marked_below_its_row() {
 fn two_commits_taken_in_the_other_order_move_the_mark_over_no_gap() {
     let (record, hot) = holding(1);
     let (second, third) = (committed(&record, 2), committed(&record, 3));
-    hot.committed(LIVE, &[&third]);
+    hot.committed(LIVE, &[&third], &BTreeSet::new());
     assert_eq!(marked(&hot).0, 1, "the second is not taken yet");
-    hot.committed(LIVE, &[&second]);
+    hot.committed(LIVE, &[&second], &BTreeSet::new());
     assert_eq!(marked(&hot), (3, 3, true));
     // Sent again, a write answers rows already recorded.
-    hot.committed(LIVE, &[&second]);
+    hot.committed(LIVE, &[&second], &BTreeSet::new());
     assert_eq!(marked(&hot), (3, 3, true));
 }
 
@@ -171,7 +171,7 @@ fn a_read_after_a_row_not_taken_yet_is_the_records() {
             .unwrap()
     };
     assert_eq!(read(), (2, 2, false), "never from the copy behind it");
-    hot.committed(LIVE, &[&second]);
+    hot.committed(LIVE, &[&second], &BTreeSet::new());
     assert_eq!(read(), (2, 2, true));
 }
 
@@ -206,7 +206,9 @@ fn a_commit_while_the_head_is_read_is_taken() {
     record.on_heads_read(move || {
         early.call_once(|| {
             let done = committed(&inner.upgrade().unwrap(), 2);
-            weak.upgrade().unwrap().committed(LIVE, &[&done]);
+            weak.upgrade()
+                .unwrap()
+                .committed(LIVE, &[&done], &BTreeSet::new());
         });
     });
     hot.read(&of_btc()).unwrap();

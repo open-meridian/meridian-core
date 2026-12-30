@@ -144,11 +144,9 @@ pub fn cause_of(envelope: &Envelope, committed_at_ns: i64) -> Cause {
 /// Whose read a query is: a plugin's, which its sidecar marked as scoped, or
 /// a core component's (W4.11).
 pub fn scope_of(envelope: &Envelope) -> Scope {
-    match envelope.meta.as_ref() {
-        Some(meta) if meta.account_scope_applies => {
-            Scope::Within(meta.account_scope.iter().cloned().collect())
-        }
-        _ => Scope::Everything,
+    match meridian_bus::sender::account_scope(envelope.meta.as_ref()) {
+        Some(scope) => Scope::Within(scope.iter().cloned().collect()),
+        None => Scope::Everything,
     }
 }
 
@@ -164,8 +162,10 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
             "meridian.v1.RecordHoldingsStatementRequest",
         )?;
 
+        // INTERIM(v32): a plugin's write that names its account (a holdings statement, a holding, an activity, an activity's re-resolution) is held to the plugin's write scope by its sidecar alone, so one sent past the sidecar under the plugin's own credential is taken for whatever account it names, until v32 item 8's act assertion (`acting_for_assertion`) carries the scope for the street store to verify (M5 3.5)
         let request = RecordHoldingsStatementRequest::decode(&envelope.payload[..])
             .map_err(|failed| format!("undecodable statement: {failed}"))?;
+        meridian_bus::sender::emptied(envelope.meta.as_ref(), &request)?;
         // Each code it names resolved to its cash instrument (contract v18).
         crate::cash::ensure_blocking(
             &opening_bus,
@@ -209,6 +209,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
 
         let request = RecordHoldingRequest::decode(&envelope.payload[..])
             .map_err(|failed| format!("undecodable holding: {failed}"))?;
+        meridian_bus::sender::emptied(envelope.meta.as_ref(), &request)?;
         crate::cash::ensure_blocking(
             &announcing,
             &holdings,
@@ -1576,5 +1577,28 @@ mod tests {
             (value.currency_code.as_str(), value.instrument_id.as_str()),
             ("", "LCL-USDC")
         );
+    }
+
+    /// T3 (M5 3.5): a plugin's read that says no scope applies reads no
+    /// account; a component's reads every one.
+    #[test]
+    fn a_plugins_read_with_no_scope_stamped_reads_no_account() {
+        use crate::store::Scope;
+        use meridian_bus::sender::{class_of, within, Sender, Verified};
+        let of = |name: &str| {
+            let class = class_of(name);
+            Verified::Sender(Sender {
+                name: name.into(),
+                class,
+            })
+        };
+        let asked = meridian_bus::Envelope {
+            meta: Some(meridian_bus::MessageMeta::default()),
+            ..Default::default()
+        };
+        let read = |name: &str| within(of(name), || crate::service::scope_of(&asked));
+        let nothing = Scope::Within(Default::default());
+        assert_eq!(read("kraken-1"), nothing);
+        assert_eq!(read("dashboard-1"), Scope::Everything);
     }
 }

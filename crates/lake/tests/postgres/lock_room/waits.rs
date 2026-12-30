@@ -300,5 +300,5 @@ fn a_write_past_the_share_is_recorded_after_its_requests_slow_work() {
     };
     assert_eq!(asked("m1", 20 * WAIT).unwrap().recorded, 1);
     let refused = asked("m2", WAIT).unwrap_err();
-    assert!(matches!(refused, StoreError::Held(_)), "{refused:?}");
+    assert!(matches!(refused, StoreError::Overloaded(_)), "{refused:?}");
 }

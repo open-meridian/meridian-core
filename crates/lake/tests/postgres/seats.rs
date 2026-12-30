@@ -182,6 +182,27 @@ fn a_new_timeline_re_takes_the_lakes_seat_before_the_raise() {
     );
     assert_eq!(writer.follow_timeline().unwrap(), Timeline::Moved(50));
     assert_eq!(writer.epoch(), 50);
+    // What M2 section 5 rule 5's bound reads past the bound: the head
+    // compared in its statement, both parts, with the token the writer
+    // holds; a lower token held sees a higher head, a higher one another.
+    use meridian_changes::held::Shown;
+    let held = meridian_changes::token::Token {
+        generation: 1,
+        epoch: 50,
+    };
+    assert_eq!(writer.token(), held);
+    let below = meridian_changes::token::Token {
+        generation: 1,
+        epoch: 49,
+    };
+    let above = meridian_changes::token::Token {
+        generation: 2,
+        epoch: 1,
+    };
+    assert_eq!(
+        [held, below, above].map(|token| writer.head_shows(token).unwrap()),
+        [Shown::Held, Shown::Higher, Shown::Other]
+    );
 }
 
 /// M2 4.6 (review-b1-pr2 A-F4, B-1): while one connection's look re-takes
@@ -719,28 +740,27 @@ fn two_lake_databases(
     Vec<Arc<PostgresStore>>,
     meridian_lake::spread::Spread,
 ) {
-    two_lake_databases_as("lake", bound)
+    two_lake_databases_as("lake", bound.map(|ms| (1, ms)))
 }
 
-/// [`two_lake_databases`], its seat re-taken as `component`.
+/// [`two_lake_databases`], its seat re-taken as `component`, the bound on
+/// the sessions of the database `bounded` names.
 pub(super) fn two_lake_databases_as(
     component: &'static str,
-    bound: Option<u32>,
+    bounded: Option<(usize, u32)>,
 ) -> (
     Vec<Scratch>,
     Vec<Arc<PostgresStore>>,
     meridian_lake::spread::Spread,
 ) {
-    lake_databases_as(component, 2, 1, bound)
+    lake_databases_as(component, 2, bounded)
 }
 
-/// `count` lake databases as [`two_lake_databases_as`] has two, the
-/// sessions of the one numbered `silent` bounded.
+/// `count` lake databases as [`two_lake_databases_as`] has two.
 fn lake_databases_as(
     component: &'static str,
     count: usize,
-    silent: usize,
-    bound: Option<u32>,
+    bounded: Option<(usize, u32)>,
 ) -> (
     Vec<Scratch>,
     Vec<Arc<PostgresStore>>,
@@ -752,8 +772,8 @@ fn lake_databases_as(
         .iter()
         .enumerate()
         .map(|(d, url)| {
-            let url = match (d == silent, bound) {
-                (true, Some(ms)) => {
+            let url = match bounded {
+                Some((silent, ms)) if silent == d => {
                     let joined = if url.contains('?') { '&' } else { '?' };
                     format!("{url}{joined}options=-c%20statement_timeout%3D{ms}")
                 }
@@ -947,7 +967,7 @@ fn a_lake_database_silent_at_the_raise_refuses_its_datasets_by_name_and_serves_t
 fn a_lake_database_silent_at_the_raise_is_served_under_the_seat_taken_again_since() {
     use meridian_changes::timeline::Timeline;
     let component = "lake-seat-test-silent-again";
-    let (urls, stores, spread) = two_lake_databases_as(component, Some(1000));
+    let (urls, stores, spread) = two_lake_databases_as(component, Some((1, 1000)));
     let there = unique("coinbase-2:daily");
     let subject = unique("LCL-BTC");
     let written = |at: i64| {
@@ -993,7 +1013,7 @@ fn a_lake_database_silent_at_the_raise_is_served_under_the_seat_taken_again_sinc
 fn a_take_a_lake_database_raised_and_lost_is_not_raised_there_twice() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let component = "lake-seat-test-raised-twice";
-    let (urls, stores, spread) = two_lake_databases_as(component, Some(1000));
+    let (urls, stores, spread) = two_lake_databases_as(component, Some((1, 1000)));
     let there = unique("coinbase-2:daily");
     let subject = unique("LCL-BTC");
     let written = |at: i64| {
@@ -1052,7 +1072,7 @@ fn a_take_a_lake_database_raised_and_lost_is_not_raised_there_twice() {
 fn a_healthy_lake_database_raises_a_re_take_with_database_0_silent() {
     use meridian_changes::timeline::Timeline;
     let component = "lake-seat-test-healthy";
-    let (urls, stores, spread) = lake_databases_as(component, 3, 0, Some(1000));
+    let (urls, stores, spread) = lake_databases_as(component, 3, Some((0, 1000)));
     let there = unique("coinbase-2:daily");
     let subject = unique("LCL-BTC");
     let written = |at: i64| {
@@ -1104,7 +1124,7 @@ fn a_healthy_lake_database_raises_a_re_take_with_database_0_silent() {
 #[test]
 fn a_lapsed_leases_take_on_a_new_timeline_makes_the_shard_rows_it_lost() {
     use meridian_lake::store::{ShardStamp, StoreError};
-    let (urls, stores, spread) = lake_databases_as("lake-seat-test-shards", 3, 0, None);
+    let (urls, stores, spread) = lake_databases_as("lake-seat-test-shards", 3, None);
     let there = unique("coinbase-2:daily");
     let (subject, instance) = (unique("LCL-BTC"), unique("feed"));
     assert!(meridian_lake::Store::adopt(&spread).unwrap() > 0);

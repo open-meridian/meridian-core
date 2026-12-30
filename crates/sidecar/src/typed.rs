@@ -78,6 +78,7 @@
 //! in the trailing metadata [`REFUSAL_METADATA`]. A plugin acts on the code;
 //! the words are for a person reading a log, and may change.
 
+use meridian_bus::sender::BY_ID_ALONE;
 use meridian_bus::{BusError, Stamp};
 use meridian_domain::exact::Exact;
 use meridian_domain::v1 as domain;
@@ -120,51 +121,6 @@ pub(crate) const AS_ITSELF: [&str; 2] = [
 ];
 /// An `ems`'s venue account mapping (MapVenueAccount, W11.22, contract v22).
 const MAP_VENUE_ACCOUNT: &str = "platform.config.command.map-venue-account";
-/// The commands that name a record by its ID alone -- an order, a placement,
-/// a change request or a locate -- and no account (contract v22; W4.9, W11;
-/// the order-path plan's protos, point 8, ruled 2026-10-12): admitted on the
-/// role's grant and stamped with the sending instance's write scope, narrowed
-/// to the person's write access where it acts for one, which the book checks
-/// the record's account against. The generated operations hand these no
-/// account; a test holds this list to them.
-pub(crate) const BY_ID_ALONE: [&str; 25] = [
-    "meridian.v1.RequestOrderChangeRequest",
-    "meridian.v1.RecordCheckRequest",
-    "meridian.v1.DecideApprovalRequest",
-    "meridian.v1.ReleaseOrderRequest",
-    "meridian.v1.SetWorkingConditionRequest",
-    "meridian.v1.CreatePlacementRequest",
-    "meridian.v1.RequestPlacementChangeRequest",
-    "meridian.v1.ReportPlacementRequest",
-    "meridian.v1.ReportChargeRequest",
-    "meridian.v1.AcknowledgeOrderConditionRequest",
-    "meridian.v1.RecordLocateUseRequest",
-    // Contract v23 (W11.23, W11.24): executions named by their IDs alone.
-    "meridian.v1.AcceptExecutionRequest",
-    "meridian.v1.DontKnowExecutionRequest",
-    // Contract v24 (W11.26 to W11.34): an order's instruction and its
-    // booking named by the order, a booking by its ID, a give-up's answer by
-    // its execution, a sleeve cross by the account its record names, and an
-    // alert by its ID.
-    "meridian.v1.SetAllocationInstructionRequest",
-    "meridian.v1.BookOrderRequest",
-    "meridian.v1.HandOffBookingRequest",
-    "meridian.v1.CorrectBookingRequest",
-    "meridian.v1.ReportGiveUpRequest",
-    "meridian.v1.RecordSleeveCrossRequest",
-    "meridian.v1.AcknowledgeAlertRequest",
-    // Contract v27 (W11.40, W11.41): an RFQ placement's quote and its pick,
-    // named by the placement.
-    "meridian.v1.ReportPlacementQuoteRequest",
-    "meridian.v1.PickPlacementQuoteRequest",
-    // Contract v28 (W9.16 to W9.18): a lifecycle event names its account
-    // inside the event, each event's held to the scope; a release names
-    // the proposed event by its ID.
-    "meridian.v1.RecordLifecycleEventRequest",
-    "meridian.v1.ProposeLifecycleEventsRequest",
-    "meridian.v1.ReleaseLifecycleEventRequest",
-];
-
 /// The venue facts stamped from the venue account map (matrix/stamped.tsv's
 /// `venue-account-map`, contract v22), each with the topic it is sent on.
 const VENUE_FACTS: [(&str, &str); 3] = [
@@ -952,16 +908,16 @@ impl Sidecar {
         stamp.account_scope = scope;
         stamp.connectivity_allowed = routed.unwrap_or(false);
         stamp.connectivity_demo = demo;
+        let message = message.encode_to_vec();
+        // One book act per account: asked of each (M5 11.3, P-d).
+        if payload_type == each_account::REQUEST {
+            if let Some(ended) = self.asked_of_each(topic, &message, &stamp).await {
+                return mirrored(ended?);
+            }
+        }
         let (_, payload) = self
             .bus
-            .call_stamped(
-                topic,
-                payload_type,
-                message.encode_to_vec(),
-                None,
-                None,
-                &stamp,
-            )
+            .call_stamped(topic, payload_type, message, None, None, &stamp)
             .await
             .map_err(refused)?;
         mirrored(payload)
@@ -1602,30 +1558,44 @@ fn refused_with(
     Status::with_metadata(code, words, metadata)
 }
 
-/// The words a commit refused by a fenced writer begins with, as
-/// meridian-changes' `Fenced::on_the_bus` writes them: its `FENCED`, and its
-/// `STOPPED` for a writer told to stop. sidecar-bin's tests hold them to
-/// those.
-pub const FENCED_COMMIT: [&str; 2] = [
-    "fenced: this writer's epoch is no longer the partition's",
-    "this writer was told to stop and commits nothing more",
-];
-
-/// Whether a component's refusal with a status carries its retry-after to
-/// the plugin: only one whose row gives it one (review G3, ruled 2026-12-12)
-/// -- a commit refused by a fenced writer (refusals.tsv's UNSPECIFIED note)
-/// and the agent token's catalogue unread (the agent-token spec's 1.4, the
-/// one refusal on that topic with a retry-after). bor's placement not yet
-/// made and a member that no longer writes keep theirs on the bus, for the
-/// components that read it, and carry 0 to the plugin, as sidecar.proto
-/// says of a refusal with no reason.
-fn carries_its_retry_after(topic: &str, words: &str) -> bool {
-    topic == crate::agent_token::ISSUE_AGENT_TOKEN
-        || FENCED_COMMIT.iter().any(|fenced| words.starts_with(fenced))
+/// `refused` as a call with no idempotency key ends once another part of it
+/// was recorded: with its status, words and fields, and nothing an SDK sends a
+/// call again by, since the part recorded would be recorded twice. That is its
+/// retry-after and its reason: refused for load, an SDK goes by the reason.
+pub(crate) fn recorded_in_part(refused: Status) -> Status {
+    let said = refused
+        .metadata()
+        .get_bin(REFUSAL_METADATA)
+        .and_then(|carried| carried.to_bytes().ok())
+        .and_then(|bytes| Refusal::decode(bytes).ok())
+        .unwrap_or_default();
+    refused_with(
+        refused.code(),
+        format!(
+            "{}; another part of this call was recorded: sent again with no idempotency key, \
+             it would be recorded twice",
+            refused.message()
+        ),
+        RefusalReason::Unspecified,
+        said.fields,
+        0,
+        said.facts,
+    )
 }
 
 pub(crate) fn refused(failed: BusError) -> Status {
     match failed {
+        // Nothing was delivered, so nothing was recorded, whichever component
+        // the topic is. Its writer may be changing over: one let go leaves
+        // `any` before its replacement serves (M5 5.5).
+        BusError::NoHandler(topic) if meridian_bus::routing::row(&topic).is_some() => refused_with(
+            Code::Unavailable,
+            format!("nothing serves {topic}"),
+            RefusalReason::Unspecified,
+            Vec::new(),
+            1,
+            None,
+        ),
         BusError::NoHandler(topic) => Status::unavailable(format!("nothing serves {topic}")),
         timeout @ BusError::Timeout { .. } => Status::deadline_exceeded(timeout.to_string()),
         // Held back by the sidecar's own gate (review c5a M1): its shard's
@@ -1636,10 +1606,12 @@ pub(crate) fn refused(failed: BusError) -> Status {
         // The fields it names as left out, where it names any, ride with it.
         // A component's refusal with a status and no code (contract v22): a
         // command it reads as malformed, naming each field, or a record whose
-        // account is outside the write scope stamped on it (W4.9). One whose
-        // row gives it a retry-after carries it to the plugin beside its
-        // status ([`carries_its_retry_after`]); every other carries 0.
-        BusError::HandlerFailed { topic, detail }
+        // account is outside the write scope stamped on it (W4.9). One marked
+        // with a retry-after between components
+        // ([`meridian_bus::refusal_status_retrying`]: nothing was recorded,
+        // ask again) carries it to the plugin, whatever its words (M5 5.3);
+        // every other carries 0.
+        BusError::HandlerFailed { detail, .. }
             if meridian_bus::read_refusal_status(&detail).is_some() =>
         {
             let (status, fields, words) =
@@ -1657,17 +1629,13 @@ pub(crate) fn refused(failed: BusError) -> Status {
                 // Refusal until v32.
                 meridian_bus::RefusalStatus::Unimplemented => return Status::unimplemented(words),
             };
-            let retry_after = match carries_its_retry_after(&topic, words) {
-                true => meridian_bus::refusal_retry_after(&detail).unwrap_or(0),
-                false => 0,
-            };
             refused_with(
                 code,
                 words.to_string(),
                 RefusalReason::Unspecified,
                 fields,
-                retry_after,
-                None,
+                meridian_bus::refusal_retry_after(&detail).unwrap_or(0),
+                meridian_bus::refusal_facts(&detail),
             )
         }
         BusError::HandlerFailed { detail, .. } => match meridian_bus::read_refusal(&detail)
@@ -1701,8 +1669,8 @@ pub(crate) fn refused(failed: BusError) -> Status {
             // A reason whose every refusal carries the retry-after the
             // contract's refusals table fixes for it
             // ([`crate::refusals::retry_after_seconds`]): that figure, with
-            // the status the table gives the reason. Never a figure the
-            // component's refusal carried.
+            // the status the table gives the reason, and the facts it
+            // carried. Never a figure the component's refusal carried.
             Some((reason, words)) if crate::refusals::retry_after_seconds(reason).is_some() => {
                 refused_with(
                     crate::refusals::status_of(reason).unwrap_or(Code::Aborted),
@@ -1710,7 +1678,7 @@ pub(crate) fn refused(failed: BusError) -> Status {
                     reason,
                     meridian_bus::refusal_fields(&detail),
                     crate::refusals::retry_after_seconds(reason).expect("matched above"),
-                    None,
+                    meridian_bus::refusal_facts(&detail),
                 )
             }
             // Every other refusal of a component's: the status the
@@ -1738,6 +1706,7 @@ pub(crate) fn refused(failed: BusError) -> Status {
     }
 }
 
+mod each_account;
 #[cfg(test)]
 mod tests;
 

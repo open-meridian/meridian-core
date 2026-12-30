@@ -344,7 +344,15 @@ addresses and the administrators. It names what it finds. Fix what it names, tes
 press **Apply**.
 
 Applying writes it all at once and restarts what changed. It takes a couple of
-minutes. The Job that writes gives its rights up when it finishes.
+minutes. The Job that writes gives its rights up when it finishes; a later
+rollback, or an upgrade that fails part-way, can leave them bound until the
+next upgrade or rollback.
+
+While rolled back across this release, the configuration store's older copy
+restarts naming the schema, its newer copies stay and are not ready, and nobody
+holds its Lease. The dashboard can't be used, though its pod may show as ready
+for a time. This is expected. Apply this release again; it returns in about a
+minute.
 
 ## 8. Sign in
 
@@ -375,6 +383,7 @@ password; the `meridian` CLI's README goes on from there.
 | The only administrator of an account-holding deployment lost their password | Nobody else can sign in to reset it | On the platform, an owner or admin of the project uses **Issue password-reset code**. At the deployment's sign-in page, **Lost your password?** takes the code, the login and a new password |
 | The wizard's database test names a missing grant | Your roles need it | Run the statement it names, then test again |
 | "the directory did not say when this person authenticated" | Your provider returned no `auth_time` | See the table in step 7. On Entra, add it as an optional claim on the app registration; nothing in the deployment needs changing |
+| An upgrade stops at its preflight, naming `broker_logins` | In your own broker's Secret (`broker.existingSecret`), a key that `broker.borKey`, `broker.conductorKey`, `broker.lakeKey` or `broker.streetKey` names is missing, or holds another login. A URL with no user isn't checked | Nothing was changed. Follow the comment above `broker.conductorKey` in the chart's values.yaml, then upgrade again |
 | `street`, `instrument` or `migrate` still in error **after** applying | They may not have retried yet | Give them two minutes. If they persist, read the message: a key named there that is still missing means the apply did not write the database Secret |
 
 ## Starting over

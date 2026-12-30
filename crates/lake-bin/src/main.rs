@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 use meridian_lake::store::StoreError;
 use meridian_lake::{LockTables, PostgresStore};
+use meridian_member::waited::Settled;
 use meridian_member::{
     bus_from_env, clock, now_ns, on_runtime, report_inward_forever, required, shutdown, var,
     wait_for_store, Ready, Wait,
@@ -305,6 +306,35 @@ fn run() -> Result<(), String> {
     meridian_changes::set_origin(&var("MERIDIAN_DEPLOYMENT_ID").unwrap_or_default());
     meridian_changes::set_clock(clock());
     let member = meridian_member::member::Member::from_env("lake", Some("lake"))?;
+    // M2 section 5 rule 5's bound (P-7 (b)): a writer's latest rows and
+    // listings answer from memory only while its databases confirmed its
+    // token within one lease duration, one bound per store database, each
+    // confirmed by the commits that database admitted (review-b2-part1
+    // F5); a reader's never are held to it.
+    if !member.is_reader() {
+        let seat = Arc::new(meridian_changes::held::Seat::new(
+            own as usize,
+            every_database
+                .iter()
+                .map(|store| {
+                    let (held, head) = (Arc::clone(store), Arc::clone(store));
+                    meridian_changes::held::Bound::new(
+                        clock(),
+                        meridian_member::member::seen_every_and_within().1,
+                        move || meridian_lake::Store::token(&*held),
+                        move |token| {
+                            meridian_lake::Store::head_shows(&*head, token)
+                                .map_err(|failed| failed.to_string())
+                        },
+                    )
+                })
+                .collect(),
+        ));
+        if let Some(spread) = &spread {
+            spread.held_to(Arc::clone(&seat));
+        }
+        hot.held_to(seat);
+    }
     // A reader's record-read replica, made before the runtime and held here,
     // as the primary is, so its blocking client closes its connections after
     // the runtime has stopped, never on its worker (contract v30, stage D;
@@ -323,11 +353,6 @@ fn run() -> Result<(), String> {
     let answers_at_once = meridian_lake::pages::answers_at_once(
         var("MERIDIAN_LAKE_MAX_CONCURRENT_ANSWERS").as_deref(),
     )?;
-    // The analytics component, whose reads for a job are its client's (W12.2).
-    if let Some(analytics) = var("MERIDIAN_ANALYTICS_INSTANCE_ID") {
-        meridian_lake::service::reads_for_analytics(&analytics);
-    }
-
     meridian_member::serve_metrics();
     on_runtime(async {
         // Its working budget (stage M): the limit's share, less the hot
@@ -337,6 +362,9 @@ fn run() -> Result<(), String> {
             (bounds.latest_bytes + bounds.listings_bytes + meridian_lake::pages::MOST_BYTES) as u64,
         )?;
         let bus = bus_from_env(&instance_id).await?;
+        // Its requests' sender segment is its component's name (M5 4.1), on
+        // a broker URL that names no user too.
+        bus.send_as("lake")?;
         // The revision this member runs, said in the lake's database 0 for
         // as long as it runs, whatever its mode (step 3d; `lake_member`,
         // ruled 2026-11-15): what the control group's sweep waits on before
@@ -395,8 +423,9 @@ fn run() -> Result<(), String> {
         // the coordinator's ruling of 2026-12-13): a member at the record's
         // count takes it, never one whose take at another count is refused
         // and who would hold the lease taking nothing. It never falls
-        // through to a take while the record answers another count; only a
-        // look that fails falls through, after one lease duration.
+        // through to a take while the record answers another count, nor
+        // after it has until it answers this member's own; else a look
+        // that fails falls through, after one lease duration.
         let member = match member.seats().cloned() {
             Some(seats) => member.deferring_to_newer(move || seats.newer()),
             None => member,
@@ -460,17 +489,42 @@ fn run() -> Result<(), String> {
                 });
             }
             // What is in a database it does not run is refused by name, as a
-            // writer's is.
-            let look = move || reads.iter().try_for_each(|store| store.look_out_of_reach());
+            // writer's is. The look reads the data configuration too, where the
+            // lake below could not as it was made. That failing is not the
+            // look failing: the next would wait longer.
+            let serving: Arc<std::sync::OnceLock<Arc<meridian_lake::service::Lake>>> =
+                Arc::default();
+            let configured = Arc::clone(&serving);
+            let look = move || {
+                let looked = reads.iter().try_for_each(|store| store.look_out_of_reach());
+                if let Some(Err(failed)) =
+                    configured.get().map(|lake| lake.read_configuration_again())
+                {
+                    tracing::debug!(%failed, "the data configuration was not read yet: tried again");
+                }
+                looked
+            };
             // Where it starts following from: the primary's heads before its
             // hot layer holds anything.
+            // Told to stop, heard from its first heads' wait on: before it,
+            // nothing of this arm listens, and a signal ends the process.
+            let mut heard = None;
             let followed = match &not_begun {
                 None => {
                     meridian_member::look_every_few_seconds(look);
-                    let start =
-                        tokio::task::block_in_place(|| record.heads()).map_err(|failed| {
-                            format!("the lake's heads could not be read: {failed}")
-                        })?;
+                    let told = heard.insert(meridian_member::stopping());
+                    let start = tokio::task::block_in_place(|| {
+                        meridian_member::starting::first_heads("the lake's heads", told, || {
+                            record.heads().map_err(|failed| match failed {
+                                StoreError::Unavailable(_) => Wait::NotYet(failed.to_string()),
+                                failed => Wait::Refused(failed.to_string()),
+                            })
+                        })
+                    })?;
+                    let Some(start) = start else {
+                        tracing::info!("stopping");
+                        return Ok(());
+                    };
                     meridian_member::member::Followed::from_heads(start)
                 }
                 // Of the databases that answer; the rest is begun by the
@@ -491,8 +545,17 @@ fn run() -> Result<(), String> {
                 replica,
                 Arc::new(move || applied.heads().into_iter().collect()),
             );
+            if let Some(left) = &not_begun {
+                reading.refuse_not_begun(left);
+            }
             let lake = meridian_lake::service::serve(bus.clone(), reading, clock());
+            let _ = serving.set(Arc::clone(&lake));
             lake.build_at_most(answers_at_once);
+            // It reads every writer group's database, so it answers what is
+            // addressed to the readers of each (M5 4.2).
+            for group in 0..groups.count() {
+                bus.serve_as_reader_of(group)?;
+            }
             let (primary, whole) = (Arc::clone(&record), Arc::clone(&record));
             member.read(
                 &bus,
@@ -518,7 +581,10 @@ fn run() -> Result<(), String> {
                 answers_at_once,
                 "the lake is serving reads, as a reader"
             );
-            shutdown().await;
+            match heard {
+                Some(mut told) => drop(told.wait_for(|told| *told).await),
+                None => shutdown().await,
+            }
             tracing::info!("stopping");
             return Ok(());
         }
@@ -533,7 +599,31 @@ fn run() -> Result<(), String> {
         // A standby told to stop holds nothing and stops at once; a stop
         // that lands while it takes the lease lets the take finish, then
         // gives the lease up (ruled 2026-11-15).
-        let Some(holding) = member.wait_to_write_unless(&bus, &mut told).await? else {
+        // The write-ahead stream's own connection, where the chart says the
+        // lake writes ahead: made before the Lease is asked for, and waited
+        // for as the bus's first is, so a broker server away for its roll
+        // costs a standby a wait and never a writer its process (run
+        // 51675426015: made once after the take, one server's name gone,
+        // and the lake ended holding its Lease). Made once, the client
+        // library makes it again by itself. A wait at start only: a
+        // connection lost later is no gate on the Lease (M2 4.1.2's
+        // registered limit stands). Not ready meanwhile, and said so.
+        let stream_url = match write_ahead_on() {
+            true => Some(required("MERIDIAN_BROKER_URL")?),
+            false => None,
+        };
+        let mut stopping = told.clone();
+        let stream = stream_url.as_deref().map(|url| {
+            meridian_member::waited::reached_before_lease(
+                "the write-ahead stream's broker",
+                &mut stopping,
+                move || meridian_bus::NatsBackend::client(url),
+            )
+        });
+        let lease = member.wait_to_write_unless(&bus, &mut told);
+        let Some((stream, holding)) =
+            meridian_member::waited::first_then_lease(stream, lease).await?
+        else {
             tracing::info!("stopping");
             return Ok(());
         };
@@ -546,6 +636,13 @@ fn run() -> Result<(), String> {
         // (M2 10.7; DL 2026-12-20, L9). Wired before the ranges are named:
         // an unnamed one is named by the record's row.
         PostgresStore::all_through_record(&every_database, holding.mover());
+        // The pin's read of the record, a right not granted yet told by its
+        // type and never worded as the record's silence.
+        if let Some(open) = holding.sessions_by_type() {
+            for store in &every_database {
+                store.names_through_record(Arc::clone(&open));
+            }
+        }
         // Each range's writer group (step 3d; `writer_group` ruled
         // 2026-11-14): the control partition's group names every one not
         // named yet, by the ownership record's row for it where one is
@@ -555,33 +652,37 @@ fn run() -> Result<(), String> {
         // start and every few seconds, and again wherever a write found
         // them changed. Read before the epoch is adopted, which goes by
         // them, and before this writer's seat is taken: the pin reads the
-        // record's rows, which no seat take changes. The record silent,
-        // nothing is pinned and the start waits as for its seat: in place
-        // where it holds no lease, heard if told to stop; ended, keeping
-        // its lease, where it holds one. Neither look asks for anything the
-        // record could give to another: each fails only by a database that
-        // did not answer or a read this login may not make, the same for
-        // the standby, so a lease given back would move the wait and end
-        // nothing (M2 4.1.1(a); `given_back_where_refused`).
-        if groups.several() {
+        // record's rows, which no seat take changes, and takes nothing
+        // there. The record silent, nothing is pinned and the start waits
+        // as for its seat. Where it holds no lease: here, once, in place,
+        // heard if told to stop. Where it holds one: in every attempt at
+        // its seat (`epoch_naming`), its Lease renewed and read first, an
+        // attempt that named or read nothing tried again in place and its
+        // Lease given back after one lease duration; never the end of its
+        // process (the take-over review's finding 1).
+        let pin = || -> Result<u64, String> {
+            let mut pinned = 0;
+            for store in &every_database {
+                pinned += store.pin_owners().map_err(|failed| failed.to_string())?;
+            }
+            Ok(pinned)
+        };
+        // By the record's rows where one is wired, so by every group and not
+        // control's alone; else by the furthest row over every database, a
+        // written row before a move's pointer (the review's C4).
+        let read_owners = || {
+            record
+                .read_owners_again()
+                .map_err(|failed| failed.to_string())
+        };
+        if groups.several() && !holding.took_over() {
             let named = tokio::task::block_in_place(|| -> Result<Option<()>, String> {
                 if groups.holds_control() {
-                    let pin = || -> Result<u64, String> {
-                        let mut pinned = 0;
-                        for store in &every_database {
-                            pinned += store.pin_owners().map_err(|failed| failed.to_string())?;
-                        }
-                        Ok(pinned)
-                    };
-                    let pinned = if member.leased() {
-                        Some(pin()?)
-                    } else {
-                        meridian_member::wait_until_unless(
-                            "the lake's ranges to be named their writer groups",
-                            &told,
-                            || pin().map_err(Wait::NotYet),
-                        )?
-                    };
+                    let pinned = meridian_member::wait_until_unless(
+                        "the lake's ranges to be named their writer groups",
+                        &told,
+                        || pin().map_err(Wait::NotYet),
+                    )?;
                     match pinned {
                         None => return Ok(None),
                         Some(0) => {}
@@ -590,22 +691,10 @@ fn run() -> Result<(), String> {
                         }
                     }
                 }
-                // By the record's rows where one is wired, so by every
-                // group and not control's alone; else by the furthest row
-                // over every database, a written row before a move's
-                // pointer (the review's C4).
-                let read = || {
-                    record
-                        .read_owners_again()
-                        .map_err(|failed| failed.to_string())
-                };
-                if member.leased() {
-                    return read().map(Some);
-                }
                 meridian_member::wait_until_unless(
                     "where the lake's ranges are to be read",
                     &told,
-                    || read().map_err(Wait::NotYet),
+                    || read_owners().map_err(Wait::NotYet),
                 )
             })?;
             if named.is_none() {
@@ -630,7 +719,7 @@ fn run() -> Result<(), String> {
         // generation (DL 2026-12-21). Told to stop meanwhile, it takes and
         // adopts nothing and stops (review-245-r6 F1).
         let adopted = tokio::task::block_in_place(|| {
-            holding.epoch(
+            holding.epoch_naming(
                 &told,
                 // Whether any database it adopts in -- its own, and each
                 // its ranges' heads are ahead in (step 3d) -- carries a
@@ -657,11 +746,27 @@ fn run() -> Result<(), String> {
                         .map(|_| ())
                         .map_err(|failed| format!("the lake's database: {failed}"))
                 },
-                |by| {
-                    store
-                        .take_over(by)
-                        .map_err(|failed| format!("the lake could not take over: {failed}"))
+                || {
+                    if !groups.several() {
+                        return Ok(());
+                    }
+                    if groups.holds_control() {
+                        let pinned = pin()
+                            .map_err(|failed| format!("the lake's writer groups: {failed}"))?;
+                        if pinned > 0 {
+                            tracing::info!(pinned, "each range named its writer group");
+                        }
+                    }
+                    read_owners().map_err(|failed| format!("the lake's writer groups: {failed}"))
                 },
+                (
+                    |by| {
+                        store
+                            .take_over(by)
+                            .map_err(|failed| format!("the lake could not take over: {failed}"))
+                    },
+                    || store.forget_taken(),
+                ),
             )
         })?;
         let Some(epoch) = adopted else {
@@ -671,6 +776,13 @@ fn run() -> Result<(), String> {
         tracing::info!(epoch, "the lake writes under its epoch");
         let watched = Arc::clone(&store);
         let writing = Arc::clone(&store);
+        // Before its lease is let go, however it stops (M5 5.5).
+        let stopping = every_database.clone();
+        holding.stops_by(true, move || {
+            for store in &stopping {
+                store.stop_committing();
+            }
+        });
         holding.keep(
             move || writing.epoch(),
             move || watched.head_epoch().map_err(|failed| failed.to_string()),
@@ -701,15 +813,12 @@ fn run() -> Result<(), String> {
         // Several writer groups (step 3d; section 6.7): each write's
         // datasets of another group handed to it, and the writes handed to
         // this group answered here; a group past the first serves its
-        // writes and the change log alone, and does none of the lake's own
-        // work. Before the lake's handlers.
+        // writes, its ranges' splits and the change log alone, and does
+        // none of the lake's own work. Before the lake's handlers.
         if groups.several() {
             hot.for_group(groups);
-            bus.hand_writes_on(
-                meridian_lake::service::INTERNAL_RECORD,
-                groups.mine(),
-                meridian_lake::service::is_record_write,
-            );
+            // INTERIM(v32): the lake's hand-on of a write of rows, and the pre-route before it, are set up here, until A2 (v32.2) has each write's asker address its owners.
+            bus.hand_writes_on(groups.mine(), meridian_lake::service::is_record_write);
             // Its owner decided from the request first (the ownership
             // pre-check decided 2026-11-13): a write wholly another group's
             // handed to it before any of its rows is checked.
@@ -733,6 +842,7 @@ fn run() -> Result<(), String> {
                 let changes = meridian_changes::read_changes_topic("lake");
                 bus.serve_only(move |topic| {
                     meridian_lake::service::is_record_write(topic)
+                        || topic == meridian_lake::service::SPLIT_PARTITION
                         || topic == changes
                         // Its raise of a shard's epoch (step 3d, item 32).
                         || meridian_changes::shard_fence::is_raise_topic(topic)
@@ -852,19 +962,56 @@ fn run() -> Result<(), String> {
         // raised to the highest its takes' records name before it serves: a
         // database that lost a raise, or joined later, holds it (review c5a
         // H1, L1).
-        let reseating = Arc::clone(&store);
-        match tokio::task::spawn_blocking(move || reseating.reseat_shards()).await {
-            Ok(Ok(0)) => {}
-            Ok(Ok(raised)) => tracing::warn!(
+        // Tried again in place while it fails as the store's `Unavailable`,
+        // by its type, which every database error is: one that lasts, a
+        // right its login lacks (SQLSTATE 42501) among them, is waited out
+        // as one that passes is, the database's own words and SQLSTATE in
+        // its log, its `waiting` and its step-down (the CTO, 2026-12-24,
+        // batch h point 1). Its Lease is renewed meanwhile. A stop is
+        // heard between tries, so within one try's own bound: 15 s, a
+        // figure (`meridian_lake::postgres::RESEAT_TRY_AT_MOST`, and what
+        // is not in it). With a Lease, one lease duration from its first
+        // failed try with no try through and it steps down, its Lease
+        // given back: 39 s at most by that figure. With none, it waits as
+        // any start does.
+        let within = holding
+            .took_over()
+            .then(|| meridian_member::member::seen_every_and_within().1);
+        let reseated = tokio::task::block_in_place(|| {
+            meridian_member::waited::settled_unless(
+                "the plugin shards' epochs to be raised to their records'",
+                &told,
+                within,
+                || {
+                    store.reseat_shards().map_err(|failed| match failed {
+                        StoreError::Unavailable(_) => Wait::NotYet(failed.to_string()),
+                        other => Wait::Refused(format!(
+                            "the plugin shards' epochs were not raised to their records': {other}"
+                        )),
+                    })
+                },
+            )
+        })?;
+        match reseated {
+            None => {
+                tracing::info!("stopping");
+                holding.release().await;
+                return Ok(());
+            }
+            Some(Settled::Done(0)) => {}
+            Some(Settled::Done(raised)) => tracing::warn!(
                 raised,
                 "plugin shards' epochs raised to their records' as the lake starts"
             ),
-            Ok(Err(failed)) => {
-                return Err(format!(
-                    "the plugin shards' epochs were not raised to their records': {failed}"
-                ))
+            Some(Settled::OutPast(failed)) => {
+                holding
+                    .stepping_down()
+                    .now(&format!(
+                        "the plugin shards' epochs were not raised to their records' within one \
+                         lease duration: {failed}"
+                    ))
+                    .await
             }
-            Err(failed) => return Err(format!("the plugin shards' raise did not run: {failed}")),
         }
         // Every handler and subscription in place before this returns.
         let lake =
@@ -873,17 +1020,17 @@ fn run() -> Result<(), String> {
         // The book's writer groups (`bor.writerGroups`; step 3d, checkpoint
         // 5, item 32): each raises a shard's epoch before a take is answered.
         lake.with_book_groups(book_writer_groups()?);
+        // Its raises done and its handlers in place, it answers what is
+        // addressed to its writer group, and what that group's readers
+        // answer (M5 4.2).
+        bus.serve_as_writer_of(groups.mine())?;
 
         // The write-ahead stream in `ha` (the resilience spec's section 4;
         // the rulings of 2026-11-08): the data plugins' writes taken from
         // it, each batch recorded with the stream's position, by this
         // member alone while it writes. The chart says so where the broker
         // keeps JetStream; `tolerant` has none.
-        if write_ahead_on() {
-            let url = required("MERIDIAN_BROKER_URL")?;
-            let client = meridian_bus::NatsBackend::client(&url)
-                .await
-                .map_err(|failed| format!("the write-ahead stream's broker: {failed}"))?;
+        if let Some(client) = stream {
             // The broker's largest message, as it says it: the stream
             // holds at least 16 of them.
             let max_payload = u64::try_from(client.server_info().max_payload).unwrap_or(u64::MAX);
@@ -930,20 +1077,15 @@ fn run() -> Result<(), String> {
         // No lease fences this writer's group (the tolerant default), and
         // its replacement starts beside it while it serves on: it commits
         // nothing more, from now (stage T's review, finding 3; ruled
-        // 2026-11-15). Every write it receives is handed on -- its own
+        // 2026-11-15). What is addressed to its group is left to its
+        // replacement first (M5 5.5). Every write it receives is handed on -- its own
         // group's to its group, where its replacement answers once it
         // serves -- its reads and its shared work are left to the members
         // that serve them, and every commit of its own is refused. It only
         // keeps the store's public write topics served meanwhile. With a
         // lease nothing changes: no standby writes until it is given up.
-        if !holding.took_over()
-            && groups.mine() != 0
-            && groups.several()
-            && bus.stop_writing_here(meridian_bus::read_after::is_read)
-        {
-            for store in &every_database {
-                store.stop_committing();
-            }
+        if !holding.took_over() && groups.mine() != 0 && groups.several() {
+            holding.stop_writing(&bus).await;
             tracing::info!(
                 writer_group = groups.mine(),
                 "told to stop with no lease: committing nothing more, every write handed on"
@@ -957,7 +1099,6 @@ fn run() -> Result<(), String> {
         // review-c5n2 M2), one that already hands every write on, with no
         // lease, too (item 120): nothing more handed on by the owners it
         // last read.
-        let stopping = every_database.clone();
         holding
             .serve_on_until_another_group_serves(
                 groups.mine(),
@@ -965,11 +1106,6 @@ fn run() -> Result<(), String> {
                 meridian_member::now_ns(),
                 another_serves,
                 &bus,
-                move || {
-                    for store in &stopping {
-                        store.stop_committing();
-                    }
-                },
             )
             .await;
         holding.release().await;

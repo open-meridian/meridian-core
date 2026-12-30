@@ -128,7 +128,10 @@ message EntryMeta {
   int64 received_at_ns = 5;
   // ISO 8601: the business date it stands for.
   string effective_date = 6;
-  // The control partition's sequence in force (decisions/024's note).
+  // The control partition's sequence in force: for an act an instruction can
+  // refuse, the one its gate read; for any other, the latest the member had
+  // read, lower than the one in force only while the control partition's
+  // database did not answer.
   uint64 control_sequence = 7;
   // Each instrument it names, with the reference record's version in force
   // when it was recorded; none where the store has no version (Q31).
@@ -3272,6 +3275,14 @@ enum AlertKind {
   ALERT_KIND_BOOKING_HELD = 2;
   // `compliance`'s own, through RaiseAlert.
   ALERT_KIND_COMPLIANCE = 3;
+  // A later fact or withdrawal the book recorded whole, where what earlier
+  // acts put on the account's lots could not all be stated again: an
+  // adjustment no longer on its lot, or on it again, or a withdrawal recorded
+  // without the acts since applied again. Raised by the book, its reason
+  // naming what a person has to look at. Acknowledged by `compliance` for a
+  // person; the book never clears it, so where no compliance plugin runs it
+  // stays raised. Bundle 32.1.
+  ALERT_KIND_RESTATEMENT_INCOMPLETE = 4;
 }
 
 // A booking of an order's executions to their accounts (W11.27 to W11.30).

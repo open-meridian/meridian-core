@@ -43,7 +43,8 @@ const HEADER: &str = "\
 max_payload: 1MB
 
 # A client that stops answering -- a frozen machine, a paused process -- is
-# dropped within about 6 s: pinged every 2 s, and let go after two pings
+# dropped 6 to 8 s after its last word: looked at every 2 s, pinged once it
+# has said nothing for 2 s, and let go at the look that finds two pings
 # unanswered (step 3b). Until then the broker still hands it its share of a
 # queue group's requests, which a frozen writer never answers, while the
 # standby that took its lease serves the rest. The broker's own default
@@ -222,6 +223,12 @@ mod serve {
     /// Hashes made once per password: bcrypt is slow on purpose.
     type Hashes = BTreeMap<(String, String), String>;
 
+    /// The names never a launched plugin's, under the release the chart tells
+    /// this process; under none where it is told none, as under Compose.
+    fn reserved(chart: &[Instance]) -> launched::Reserved<'static> {
+        launched::Reserved::of(Contract::embedded(), chart, meridian_bus::sender::release())
+    }
+
     /// The launched plugins' credentials put right, and the configuration
     /// admitting them.
     async fn reconciled(
@@ -239,7 +246,9 @@ mod serve {
             .secret_text(&args.secret)
             .await
             .map_err(|failed| failed.0)?;
-        let reconciled = launched::reconcile(&launched, &held, &args.broker, launched::mint);
+        let reserved = reserved(chart);
+        let reconciled =
+            launched::reconcile(&launched, &reserved, &held, &args.broker, launched::mint);
         if !reconciled.changes.is_empty() {
             api.patch_secret_text(&args.secret, &reconciled.changes)
                 .await
@@ -271,6 +280,7 @@ mod serve {
             &header(args),
             Contract::embedded(),
             chart,
+            &reserved,
             &launched,
             &by_instance,
         )?;
@@ -339,6 +349,7 @@ mod serve {
                     &header(&args),
                     Contract::embedded(),
                     &cluster.chart,
+                    &reserved(&cluster.chart),
                     &[],
                     &BTreeMap::new(),
                 )?
@@ -692,16 +703,18 @@ fn instance(item: &serde_json::Value) -> Result<Instance, String> {
         .unwrap_or_default();
     // The datasets it is entitled to (contract v18), where the list names
     // them: compose and the harness write them at start and on `entitle`.
-    let datasets: Vec<String> = item["datasets"]
-        .as_array()
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|dataset| dataset.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
-    Ok(Instance::plugin(instance_id, &roles).with_datasets(datasets))
+    // And under `declared`, those it declares (bundle 32.1).
+    let listed = |key: &str| -> Vec<String> {
+        item[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|dataset| dataset.as_str().map(String::from))
+            .collect()
+    };
+    Ok(Instance::plugin(instance_id, &roles)
+        .with_datasets(listed("datasets"))
+        .with_declared(listed("declared")))
 }
 
 /// Each plugin instance's datasets as `path` names them, written into the
@@ -722,6 +735,51 @@ fn entitled(instances: &mut serde_json::Value, path: &str) -> Result<(), String>
         item["datasets"] = serde_json::json!(named.get(&id).cloned().unwrap_or_default());
     }
     Ok(())
+}
+
+/// The development identities a file names, as the broker's users; `from` is
+/// the file, for their notes.
+fn development_users(
+    extra: &serde_json::Value,
+    from: &str,
+) -> Result<Vec<meridian_member::broker::User>, String> {
+    let mut admitted = Vec::new();
+    for user in extra["users"].as_array().into_iter().flatten() {
+        let listed = |key: &str| {
+            user[key]
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.as_str())
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let name = user["user"].as_str().unwrap_or_default().to_string();
+        let password = match user["launched_password"].as_str() {
+            // Admitted as a launched plugin's password is, by its hash:
+            // what proves the broker takes one at that cost.
+            Some(password) => meridian_member::broker::Password::Bcrypt(
+                meridian_member::launched::hash(password)?,
+            ),
+            None => meridian_member::broker::Password::Env(
+                user["password_env"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+            ),
+        };
+        admitted.push(meridian_member::broker::User {
+            note: format!("{name}: a development identity, from {from}"),
+            password,
+            user: name,
+            publish: listed("publish"),
+            subscribe: listed("subscribe"),
+        });
+    }
+    Ok(admitted)
 }
 
 fn run() -> Result<(), String> {
@@ -775,41 +833,7 @@ fn run() -> Result<(), String> {
     if !dev_users.is_empty() {
         let extra: serde_json::Value = serde_json::from_str(&read(&dev_users)?)
             .map_err(|failed| format!("the development identities are not JSON: {failed}"))?;
-        for user in extra["users"].as_array().into_iter().flatten() {
-            let listed = |key: &str| {
-                user[key]
-                    .as_array()
-                    .map(|items| {
-                        items
-                            .iter()
-                            .filter_map(|item| item.as_str())
-                            .map(String::from)
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            };
-            let name = user["user"].as_str().unwrap_or_default().to_string();
-            let password = match user["launched_password"].as_str() {
-                // Admitted as a launched plugin's password is, by its hash:
-                // what proves the broker takes one at that cost.
-                Some(password) => meridian_member::broker::Password::Bcrypt(
-                    meridian_member::launched::hash(password)?,
-                ),
-                None => meridian_member::broker::Password::Env(
-                    user["password_env"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_string(),
-                ),
-            };
-            admitted.push(meridian_member::broker::User {
-                note: format!("{name}: a development identity, from {dev_users}"),
-                password,
-                user: name,
-                publish: listed("publish"),
-                subscribe: listed("subscribe"),
-            });
-        }
+        admitted.extend(development_users(&extra, &dev_users)?);
     }
 
     let configuration = rendered(HEADER, &admitted);
@@ -881,6 +905,25 @@ mod tests {
         }
         let memory = super::clustered("", &[], "256MB", "/data/jetstream", "48MB", "");
         assert!(memory.contains("max_memory_store: 48MB\n"), "{memory}");
+    }
+
+    #[test]
+    fn a_development_identity_granted_nothing_on_a_side_is_denied_everything_there() {
+        // One side left out, one empty: the server reads an empty allow list
+        // as no limit, so each is written as everything denied.
+        let extra = serde_json::json!({"users": [
+            {"user": "hears", "password_env": "X", "subscribe": ["a.b"]},
+            {"user": "says", "password_env": "X", "publish": ["a.b"], "subscribe": []},
+        ]});
+        let users = super::development_users(&extra, "dev.json").expect("reads");
+        let written = super::rendered("", &users);
+        assert!(!written.contains("allow: []"), "{written}");
+        for said in [
+            "user: hears, password: $X, permissions: { publish: { deny: [\">\"] }, subscribe: { allow: [\"a.b\"] }",
+            "user: says, password: $X, permissions: { publish: { allow: [\"a.b\"] }, subscribe: { deny: [\">\"] }",
+        ] {
+            assert!(written.contains(said), "{written}");
+        }
     }
 
     #[test]

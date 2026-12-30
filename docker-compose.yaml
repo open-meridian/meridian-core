@@ -15,6 +15,19 @@
 # so compose builds nothing of its own; `docker compose up --build` still
 # builds them from here.
 
+# The ownership record (the conductor's database) and the generation floor,
+# told to the conductor and every store: each takes its seat through the
+# record. Compose has no Kubernetes API to keep a floor in, and says so: one
+# Postgres holds the record and every store, so neither is lost without the
+# other. The conductor alone raises for a new database; a store waits for it.
+#
+# `migrate` seeds each member's seat, the conductor's first (`make migrate`).
+# A database made before this holds none, and each member says so and stops:
+# `docker compose down -v` once, and migrate again.
+x-ownership-record: &ownership-record
+  MERIDIAN_CONTROL_DATABASE_URL: ${MERIDIAN_CONFIG_DATABASE_URL:-postgres://meridian:meridian@core-postgres:5432/meridian}
+  MERIDIAN_GENERATION_FLOOR_CONFIG_MAP: none
+
 services:
   postgres:
     image: postgres:16-alpine
@@ -60,6 +73,12 @@ services:
     environment: &broker-dev-passwords
       # Development passwords, and obviously so. A deployment's come from a
       # secret, one per identity, mounted into that container alone.
+      # Each store's own (bundle 32.1), and the login the four shared, which
+      # the broker keeps for v32's roll.
+      MERIDIAN_NATS_BOR: bor-dev-only
+      MERIDIAN_NATS_CONDUCTOR: conductor-dev-only
+      MERIDIAN_NATS_LAKE: lake-dev-only
+      MERIDIAN_NATS_STREET: street-dev-only
       MERIDIAN_NATS_RUNTIME: runtime-dev-only
       MERIDIAN_NATS_INSTRUMENT: instrument-dev-only
       MERIDIAN_NATS_ANALYTICS: analytics-dev-only
@@ -178,8 +197,9 @@ services:
       nats:
         condition: service_started
     environment:
+      <<: *ownership-record
       MERIDIAN_STREET_DATABASE_URL: ${MERIDIAN_STREET_DATABASE_URL:-postgres://meridian:meridian@core-postgres:5432/meridian}
-      MERIDIAN_BROKER_URL: nats://runtime:runtime-dev-only@nats:4222
+      MERIDIAN_BROKER_URL: nats://street:street-dev-only@nats:4222
       MERIDIAN_INSTANCE_ID: street-1
       RUST_LOG: ${RUST_LOG:-info}
     networks: [meridian]
@@ -199,8 +219,12 @@ services:
       nats:
         condition: service_started
     environment:
+      <<: *ownership-record
+      # Read by its migrate alone: the store's one database is its last, so its
+      # seed is checked there and has passed (the chart's migrate Job).
+      MERIDIAN_SEED_CHECK: "true"
       MERIDIAN_BOR_DATABASE_URL: ${MERIDIAN_BOR_DATABASE_URL:-postgres://meridian:meridian@core-postgres:5432/meridian}
-      MERIDIAN_BROKER_URL: nats://runtime:runtime-dev-only@nats:4222
+      MERIDIAN_BROKER_URL: nats://bor:bor-dev-only@nats:4222
       MERIDIAN_INSTANCE_ID: bor-1
       RUST_LOG: ${RUST_LOG:-info}
     networks: [meridian]
@@ -221,8 +245,10 @@ services:
       nats:
         condition: service_started
     environment:
+      <<: *ownership-record
+      MERIDIAN_SEED_CHECK: "true"
       MERIDIAN_LAKE_DATABASE_URL: ${MERIDIAN_LAKE_DATABASE_URL:-postgres://meridian:meridian@core-postgres:5432/meridian}
-      MERIDIAN_BROKER_URL: nats://runtime:runtime-dev-only@nats:4222
+      MERIDIAN_BROKER_URL: nats://lake:lake-dev-only@nats:4222
       MERIDIAN_INSTANCE_ID: lake-1
       RUST_LOG: ${RUST_LOG:-info}
     networks: [meridian]
@@ -260,6 +286,7 @@ services:
       nats:
         condition: service_started
     environment:
+      <<: *ownership-record
       MERIDIAN_DATABASE_URL: postgres://meridian:meridian@core-postgres:5432/meridian
       # Its own credential (contract v20): the plugin catalogue is read by
       # the instrument store's own column, not the runtime's.
@@ -282,15 +309,11 @@ services:
       postgres:
         condition: service_healthy
     environment:
+      <<: *ownership-record
       # The configuration store: what a deployment admin authors. Its tables
       # are prefixed config_, so it can share a schema with the other stores.
       MERIDIAN_CONFIG_DATABASE_URL: ${MERIDIAN_CONFIG_DATABASE_URL:-postgres://meridian:meridian@core-postgres:5432/meridian}
-      # No ownership record is named here, to the conductor or any store: a
-      # member told one takes its seat through it, and the conductor, the
-      # raiser, would need a generation floor, which compose has no API
-      # server for (DL 2026-12-21). Every member adopts its epoch. A compose
-      # database made before this needs `docker compose down -v` once.
-      MERIDIAN_BROKER_URL: nats://runtime:runtime-dev-only@nats:4222
+      MERIDIAN_BROKER_URL: nats://conductor:conductor-dev-only@nats:4222
       MERIDIAN_KEY_PATH: /var/lib/meridian/key.pem
       MERIDIAN_PLATFORM_ADDRESS: ${MERIDIAN_PLATFORM_ADDRESS:-http://site:8000}
       MERIDIAN_DEPLOYMENT_ID: ${MERIDIAN_DEPLOYMENT_ID:-}
@@ -624,8 +647,13 @@ services:
       # than having an identity server broker for it (decisions/018).
       MERIDIAN_TEST_LDAP_URL: ldap://ldap:1389
       MERIDIAN_TEST_LDAPS_URL: ldaps://ldap-tls:1636
-      # The runtime's own identity, narrowed to what the registry says its
-      # components publish and subscribe to.
+      # Each store's own identity, narrowed to what the registry says it
+      # publishes and subscribes to (bundle 32.1).
+      MERIDIAN_TEST_BROKER_URL_BOR: nats://bor:bor-dev-only@nats:4222
+      MERIDIAN_TEST_BROKER_URL_CONDUCTOR: nats://conductor:conductor-dev-only@nats:4222
+      MERIDIAN_TEST_BROKER_URL_LAKE: nats://lake:lake-dev-only@nats:4222
+      MERIDIAN_TEST_BROKER_URL_STREET: nats://street:street-dev-only@nats:4222
+      # The login the four shared before v32, kept for the roll alone.
       MERIDIAN_TEST_BROKER_URL_RUNTIME: nats://runtime:runtime-dev-only@nats:4222
       # The instrument store's own (contract v20).
       MERIDIAN_TEST_BROKER_URL_INSTRUMENT: nats://instrument:instrument-dev-only@nats:4222
@@ -641,6 +669,8 @@ services:
       # The reference plugin's, holding no role: its sidecar's own traffic
       # and nothing else.
       MERIDIAN_TEST_BROKER_URL_REFERENCE: nats://reference-1:reference-1-dev-only@nats:4222
+      # An operations plugin's, which may write an account.
+      MERIDIAN_TEST_BROKER_URL_OPERATIONS: nats://operations-test-1:operations-test-1-dev-only@nats:4222
       # A data plugin's, which publishes on the lake's write-ahead subjects of
       # its own instance alone.
       MERIDIAN_TEST_BROKER_URL_DATA: nats://data-test-1:data-test-1-dev-only@nats:4222
@@ -861,8 +891,8 @@ services:
       MERIDIAN_PLATFORM_ADDRESS: http://fr-platform:8000
       MERIDIAN_ENROLMENT_CODE: ENR-E2E-FIRST-RUN
       MERIDIAN_KEY_PATH: /var/lib/meridian/key.pem
-      MERIDIAN_BROKER_URL: nats://runtime:runtime-dev-only@nats:4222
-      MERIDIAN_INSTANCE_ID: conductor-first-run
+      MERIDIAN_BROKER_URL: nats://conductor:conductor-dev-only@nats:4222
+      MERIDIAN_INSTANCE_ID: conductor-1
       RUST_LOG: ${RUST_LOG:-info}
     depends_on:
       nats:
@@ -908,6 +938,8 @@ services:
       MERIDIAN_FIRST_RUN_LDAP_SECRET: first-run-ldap-bind
       MERIDIAN_FIRST_RUN_ADDRESSES_SECRET: first-run-addresses
       MERIDIAN_FIRST_RUN_BINDING: first-run
+      MERIDIAN_FIRST_RUN_REVISION: "1"
+      MERIDIAN_FIRST_RUN_FORMER_BINDING: first-run-former
       MERIDIAN_FIRST_RUN_RESTART: first-run-conductor,first-run-dashboard
       # Whether there is one to set up. The names above are given whether or
       # not it was rendered, so they say nothing about it.

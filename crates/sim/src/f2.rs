@@ -1,8 +1,13 @@
 //! Scenario 2: the F2 window (review-c5n5 F2; the architecture review's Q8).
 //!
-//! Today (core main 8599e1fd): a member that receives a write of another
-//! writer group's decides the owner off the runtime, checks its `refusing`
-//! flag, and publishes the write to the owner's internal topic with the
+//! What it models is the lake's write of rows alone, the one hand-on left:
+//! the book, a range's split and every read are answered "not the owner"
+//! (M5 5.3), and nothing of theirs is published after a check.
+//! INTERIM(v32): this model goes with the lake's hand-on of a write of rows, when A2 (v32.2) has each write's asker address its owners, and its rows in tools/quarantine.tsv and tools/clock-baseline.tsv with it.
+//!
+//! Today (read at core main 8599e1fd; the lake's path is as it was): a lake
+//! member that receives a write of another writer group's decides the owner
+//! off the runtime, checks its `refusing` flag, and publishes the write to the owner's internal topic with the
 //! caller's reply address (`crates/bus/src/nats.rs:1067-1110`). A write that
 //! spans groups is handed on part by part from its handler, each part after
 //! the same check (`hand_unless_refusing`, `crates/bus/src/router.rs:1999`).
@@ -32,7 +37,7 @@ use crate::world::{self, now, Draw, Outcome, Tally};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Design {
-    /// Core main: the check, then the publish.
+    /// The lake's: the check, then the publish.
     Today,
     /// Q8 (a): the fence is a marker in the member's one outbound queue.
     OrderedQueue,
@@ -71,7 +76,7 @@ enum Reply {
 
 #[derive(Clone, Debug)]
 enum Msg {
-    /// A write on the store's public topic: one or two groups' parts.
+    /// A write of rows on the lake's public topic: one or two groups' parts.
     Write {
         id: u64,
         attempt: u32,

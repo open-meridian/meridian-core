@@ -1,8 +1,10 @@
 //! How a reader of a store in several databases starts beside one that does
 //! not answer (M2 6.2): its stores made without waiting for it, what the
 //! ownership record names there refused by name, and begun as it answers. A
-//! writer and a store of one database start from every database, as they
-//! always have; a reader of several with no record wired does not start.
+//! writer and a store of one database start from every database, each
+//! waited for: a reader of one waits for its first heads too
+//! ([`first_heads`]), where it read them once and ended if its database was
+//! silent then. A reader of several with no record wired does not start.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -13,6 +15,7 @@ use meridian_changes::as_read::LISTS_WITHIN;
 use meridian_changes::databases::Databases;
 use meridian_changes::not_begun::{Answered, NoneServes, NotBegun};
 use meridian_clock::Deadline;
+use tokio::sync::watch::Receiver;
 
 use crate::member::{starts_as_reader, Followed};
 use crate::{background, until_it_succeeds, var, wait_until, Wait};
@@ -108,9 +111,11 @@ impl<F> Heads for F where
 /// those of its databases that answer, waited for until one does, the rest's
 /// items in `left`; `to_reconcile` is what it reads as it runs
 /// ([`Followed::from_answering`]). `named` is the record's word on each item,
-/// which its stores have followed; `what` names the heads.
+/// as `follow` last followed it: again before each attempt, since nothing
+/// else does until the reader has started. `what` names the heads.
 pub async fn followed(
     what: &str,
+    follow: impl Fn() -> Result<(), String>,
     named: impl Fn() -> Option<BTreeMap<String, Option<u32>>> + Clone + Send + Sync + 'static,
     to_begin: impl Heads + Clone,
     to_reconcile: impl Heads + Clone,
@@ -124,12 +129,46 @@ pub async fn followed(
     let pause = Duration::from_secs(1);
     until_it_succeeds(what, pause, pause, || {
         let asked = tokio::task::block_in_place(|| {
+            follow()?;
             Followed::from_answering(to_begin.clone(), to_reconcile.clone(), Arc::clone(left))
         });
         std::future::ready(asked.map(|followed| made = Some(followed)))
     })
     .await;
     made.expect("asked until it was made")
+}
+
+/// Where a reader of a store in one database starts following from: the
+/// heads `read` reads of it, `what` naming them, waited for as its writer
+/// waits for the same database ([`crate::wait_until_unless`]). Read once,
+/// a database silent for as long as a change of its leader takes ended the
+/// reader as it started, and Kubernetes started it again (PR 275's `ha`
+/// upgrade run, 2026-12-28).
+///
+/// [`Wait::NotYet`] is asked again, the pod not ready and saying so;
+/// [`Wait::Refused`] ends the start, in the words it always ended with.
+/// None where `told` -- to stop ([`crate::stopping`]) -- says so first:
+/// the reader listens for its signals from this wait on, so a stop is
+/// heard here or nowhere until Kubernetes kills the pod. Blocking: on this
+/// thread, off the runtime's.
+pub fn first_heads<H>(
+    what: &str,
+    told: &Receiver<bool>,
+    read: impl FnMut() -> Result<H, Wait>,
+) -> Result<Option<H>, String> {
+    first_heads_every(what, crate::WAIT_AGAIN_AFTER, told, read)
+}
+
+/// [`first_heads`], asked again after `every`: a parameter so its tests
+/// need not wait as long.
+fn first_heads_every<H>(
+    what: &str,
+    every: Duration,
+    told: &Receiver<bool>,
+    read: impl FnMut() -> Result<H, Wait>,
+) -> Result<Option<H>, String> {
+    crate::wait_within_unless(what, None, every, Some(told), read)
+        .map_err(|failed| format!("{what} could not be read: {failed}"))
 }
 
 #[cfg(test)]

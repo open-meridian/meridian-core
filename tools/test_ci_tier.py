@@ -599,16 +599,17 @@ def self_test() -> int:
     queue = plan("merge_group", None)
     assert queue["full"] == "true" and len(json.loads(queue["clusters"])["include"]) == len(CLUSTERS)
     assert queue["clusters_left_any"] == "false" and queue["harness_left_any"] == "false"
-    # CI-1: the plan's runs in two, the five longest made first, every other
-    # after; a pull request without one of the five makes no first job.
-    assert len(FIRST) == 5 and queue["clusters_first_any"] == queue["clusters_short_any"] == "true"
+    # CI-1: the plan's runs in two, the longest made first (five, one of them
+    # in two parts), every other after; a pull request without one of them
+    # makes no first job.
+    assert len(FIRST) == 6 and queue["clusters_first_any"] == queue["clusters_short_any"] == "true"
     first, short = (json.loads(queue[f"clusters_{part}"])["include"] for part in ("first", "short"))
     assert [cluster_name(r) for r in first] == [name for name in ALL_CLUSTERS if name in FIRST], first
     assert sorted(map(json.dumps, first + short)) == sorted(map(json.dumps, bare(CLUSTERS)))
     # A docs-only pull request: the fast tier alone.
     docs = plan("pull_request", ["INSTALL.md"])
     assert docs["full"] == "false"
-    assert [leg["stage"] for leg in json.loads(docs["stages"])["include"]] == ["tests", "broker dashboards", "stores-1", "stores-2"]
+    assert [leg["stage"] for leg in json.loads(docs["stages"])["include"]] == ["tests", "broker dashboards", "stores-1", "stores-2", "stores-3"]
     assert [cluster_name(r) for r in json.loads(docs["clusters"])["include"]] == ["e2e-cluster-k3d (e2e-cluster)"]
     assert docs["harness_any"] == "false" and docs["clusters_left_any"] == "true"
     assert docs["clusters_first_any"] == "false" and docs["clusters_short"] == docs["clusters"]
@@ -730,6 +731,10 @@ def self_test() -> int:
     workflow = (here / ".github/workflows/ci.yaml").read_text(encoding="utf-8")
     stages = makefile_stages(here / "Makefile")
     assert check_text(workflow, stages) == [], check_text(workflow, stages)
+    # Each part of the reconfigure run keeps its claims and its history under
+    # its own name: one name's second upload is refused, and said by no job.
+    for kept in ("claims", "history"):
+        assert f"format('reconfigure-{kept}-{{0}}', matrix.part)" in workflow, kept
     # CI-1: the short cluster runs made only once e2e-cluster-order has
     # ended, on the first job's steps, under its name; run where that job
     # failed; and waited on by the judges. Each planted otherwise, refused.
@@ -794,16 +799,24 @@ def self_test() -> int:
     planted = makefile.replace("test-sim-ownership SIM_LEG=2", "test-sim-ownership SIM_LEG=1", 1)
     assert planted != makefile and any("SIM_LEG_2 is not run" in m for m in sim_check(planted, searches, stages))
     assert {"sim-1", "sim-2"} <= set(select(["crates/sim/src/ownership/tests.rs"])["stages"])
-    # The stores' suites by leg, by the same check: one in no leg, one in
-    # both, and a leg another leg's stage runs, each refused.
-    suites = store_suites(here)
-    assert len(suites) > 1 and store_check(makefile, suites, stages) == [], store_check(makefile, suites, stages)
-    assert any("the store suite meridian-added is in no leg" in m
-               for m in store_check(makefile, [*suites, "meridian-added"], stages))
-    planted = makefile.replace("STORE_LEG_2 := ", "STORE_LEG_2 := meridian-bor ", 1)
-    assert any("meridian-bor is in STORE_LEG_1 and STORE_LEG_2" in m for m in store_check(planted, suites, stages))
-    planted = makefile.replace("test-store STORE_LEG=2", "test-store STORE_LEG=1", 1)
-    assert planted != makefile and any("STORE_LEG_2 is not run" in m for m in store_check(planted, suites, stages))
+    # The stores' suites by leg, a share of every suite each: a leg ci-local
+    # or CI does not run, one run twice, one passing another's number or
+    # another count, and one that runs named suites alone, each refused.
+    legs = [leg["stage"] for leg in STAGE_LEGS]
+    assert store_check(makefile, stages, legs) == [], store_check(makefile, stages, legs)
+    for last in ("stores-3", "stores-1"):
+        rest = [s for s in stages if s != last]
+        assert store_check(makefile, rest, legs), last
+        assert any("of CI's legs are" in m for m in store_check(makefile, stages, [s for s in legs if s != last])), last
+        assert store_check(makefile, rest, [s for s in legs if s != last]), last
+    assert any("of CI's legs are" in m for m in store_check(makefile, stages, [*legs, "stores-2"]))
+    assert store_check(makefile, [s for s in stages if "stores" not in s], [s for s in legs if "stores" not in s])
+    for call in ("STORE_LEG=1/3", "STORE_LEG=2/4", "STORE_LEG=2", 'STORE_LEG=2/3 STORE_LEG_SUITES="meridian-bor"', ""):
+        planted = makefile.replace("test-store STORE_LEG=2/3", f"test-store {call}".rstrip(), 1)
+        assert planted != makefile and any("stage-stores-2 does not make test-store STORE_LEG=2/3" in m
+                                           for m in store_check(planted, stages, legs)), call
+    twice = "\t@$(MAKE) --no-print-directory test-store STORE_LEG=2/3\n"
+    assert store_check(makefile.replace(twice, twice * 2, 1), stages, legs)
     for job in ("ci-local", "release-candidate"):
         for gate in GATING:
             block = jobs_of(workflow)[job]
@@ -853,7 +866,7 @@ def self_test() -> int:
         planted = workflow.replace(proof, proof.replace(needle, put, 1))
         assert planted != workflow and check_text(planted, stages), needle
     read = step_of(tier, "inputs")
-    planted = workflow.replace(read, read.replace("timeout 40 helm", "timeout 100 helm", 1))
+    planted = workflow.replace(read, read.replace("timeout 45 tools/", "timeout 100 tools/", 1))
     assert planted != workflow and any("do not fit inside their steps' limits" in m
                                        for m in check_text(planted, stages))
     # ci-local's reading again: without the files' check, or with one that

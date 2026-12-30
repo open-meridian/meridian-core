@@ -43,6 +43,7 @@ fn record_lost_move_one_db_shared() {
 /// nothing to compare there (open line 10.14, "a database added and never
 /// written"). With the row (decisions log 2026-12-19, "CONSENSUS: M2 batch
 /// 1219b", item 2), green.
+/// This and the next were one test, `record_restore_shared`, split by item.
 #[test]
 #[ignore = "a search too big for the lib tier at its PR budget, each run alone: make test-sim-ownership"]
 fn record_restore_shared_item_0() {

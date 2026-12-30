@@ -9,46 +9,198 @@ import os
 import re
 import sqlite3
 import sys
+from unittest import mock
 
+import ended_ahead_self_test
 import footprint_pods
+import moved_self_test
+import rolls_going_self_test
+import rolls_lapsed_self_test
+import rolls_login_self_test
+import rolls_proof_self_test
+import rolls_self_test
+import rolls_times_self_test
+import standing_words_self_test
+
+from last_words_self_test import a_restarted_containers_last_words_are_read_at_the_check
 from rollout import *  # noqa: F401,F403  (the helpers under test, by the names rollout.py gives them)
 
 
-def a_restarted_containers_last_words_are_read_at_the_check(holds):
-    """An in-place upgrade's "no container restarted" (PR CI 51298530781:
-    the instrument and street stores' upgraded pods restarted once, and the
-    rollback after replaced both before any log was kept): each restarted
-    container is named, and what it said before it restarted is read then,
-    by `kubectl logs --previous`."""
-    def pod(name, restarts, init=0):
-        return {"metadata": {"name": name},
-                "status": {"initContainerStatuses": [{"name": "wait", "restartCount": init}],
-                           "containerStatuses": [{"name": "store", "restartCount": restarts}]}}
-    found = restarted([pod("street-new", 1), pod("lake-new", 0), pod("instrument-new", 2, init=1), {
-        "metadata": {"name": "pending"}, "status": {}}])
-    holds(found == [("instrument-new", "store", 2), ("instrument-new", "wait", 1), ("street-new", "store", 1)], True,
-          f"each restarted container, an init container too, and no other ({found})")
+with open(os.path.join(CHECKOUT, "deploy", "contract", "topics.json"), encoding="utf-8") as _contract:
+    TOPICS = json.load(_contract)
+
+
+def across_the_grammar_each_unready_pod_is_held_to_a_named_reason(holds):
+    """A rollback across the bus's grammar change (Q80; decisions log
+    2026-12-18): each pod not ready is held to a schema ahead of it or to
+    the upgraded broker's refusal, by what it said, planted both ways."""
+    ours, theirs = "meridian-runtime:local", "ghcr.io/open-meridian/meridian-runtime:6bd95d0"
+    refusal = ('ERROR meridian_bus::nats: the broker refused a subscription error=Permissions Violation for '
+               'Subscription to "platform.reference.query.read-instrument"')
+
+    def workload(component, *args, **kwargs):
+        item = deployment(component, *args, **kwargs)
+        item["metadata"]["labels"] = {"meridian.dev/component": component}
+        return item
+
+    def copy(name, component, image, ready, restarts=0, phase="Running"):
+        return {"metadata": {"name": name, "labels": {"meridian.dev/component": component}},
+                "spec": {"containers": [{"name": component, "image": image}]},
+                "status": {"phase": phase, "containerStatuses": [{"name": component, "restartCount": restarts,
+                                                                  "state": {"running": {}}}],
+                           "conditions": [{"type": "Ready", "status": "True" if ready else "False"}]}}
+
+    def kept(component):
+        return [copy(f"{component}-new-a", component, ours, True), copy(f"{component}-new-b", component, ours, True)]
+
+    def back(component, ready=False, **state):
+        return copy(f"{component}-old-x", component, theirs, ready, **state)
+    # ha, nothing moved: the instrument store's rollout stalled at its first
+    # rolled-back pod, which the upgraded broker refused; the launcher's won
+    # the race and rolled out; the conductor's too, so the dashboard did.
+    stalled = workload("instrument", 2, 1, 2, total=3, strategy=SURGE)
+    rest = [workload("launcher", 2, 2, 2, strategy=SURGE), workload("conductor", 2, 2, 2, strategy=SURGE),
+            workload("dashboard", 2, 2, 2, strategy=NO_SURGE)]
+    served = [back("conductor", True), back("launcher", True), back("dashboard", True)]
+    state = {"deployments": rest + [stalled], "statefulsets": [], "ours": ours,
+             "pods": served + kept("instrument") + [back("instrument")], "said": {"instrument-old-x": refusal}}
+
+    def judged(want, what, moved=(), across=True, **planted):
+        why = refused_as_ruled(list(moved), **{**state, **planted}, across=across)
+        holds(not why, want, f"across the grammar change, {what} ({why or 'held to its reasons'})")
+    judged(True, "a rolled-back pod the upgraded broker refused, by its log, its rollout stalled")
+    judged(True, "every pod ready and every workload rolled out",
+           deployments=rest + [workload("instrument", 2, 2, 2, strategy=SURGE)],
+           pods=served + [back("instrument", True)], said={})
+    judged(False, "a pod not ready for a third reason", said={"instrument-old-x": "the key could not be read"})
+    judged(False, "a pod not ready whose log was not read", said={})
+    # The review of PR 254's merge, F4: the published release is subscribed
+    # again on its next connection (nats/refused.rs), so a refusal is a
+    # reason only where the pod has lost no connection since it was said.
+    again, lost = "INFO async_nats: event: connected", "INFO async_nats: event: disconnected"
+    judged(False, "a pod refused once, disconnected, connected again, then not ready for another cause",
+           said={"instrument-old-x": f"{refusal}\n{lost}\n{again}\nERROR the key could not be read"})
+    judged(True, "a pod refused again on the connection it has now",
+           said={"instrument-old-x": f"{refusal}\n{lost}\n{again}\n{refusal}"})
+    # The review of 2026-12-23, F7: the lake's writer in ha opens a second
+    # client once it has subscribed, which says "connected" too.
+    judged(True, "a pod refused, a second client of its connected after, none lost",
+           said={"instrument-old-x": f"{again}\n{refusal}\n{again}\nINFO the write-ahead stream"})
+    # The third round of 2026-12-23: the kept writer, stepped down, is an
+    # upgraded pod not ready, restarted exactly once, until it is removed.
+    cause = 'ERROR stepping down: this member no longer writes why="the broker refuses this writer\'s subscriptions"'
+
+    def stepped(restarts=1, exit_code=75):
+        pod = copy("instrument-new-a", "instrument", ours, False, restarts=restarts)
+        pod["status"]["containerStatuses"][0]["lastState"] = {"terminated": {"exitCode": exit_code}}
+        return pod
+    both = {"instrument-old-x": refusal, "instrument-new-a": cause}
+    judged(True, "the kept writer of the upgraded release, stepped down once and not ready",
+           pods=served + [stepped(), back("instrument")], said=both)
+    judged(False, "an upgraded pod restarted twice", pods=served + [stepped(restarts=2), back("instrument")], said=both)
+    judged(False, "an upgraded pod ended with 1", pods=served + [stepped(exit_code=1), back("instrument")], said=both)
+    judged(False, "an upgraded pod that ended with 75 not saying why",
+           pods=served + [stepped(), back("instrument")], said={"instrument-old-x": refusal})
+    # A store that signs in as itself is refused at its login, and says that cause.
+    seats = [workload("launcher", 2, 2, 2, strategy=SURGE), workload("instrument", 2, 2, 2, strategy=SURGE),
+             workload("dashboard", 2, 2, 2, strategy=NO_SURGE), workload("conductor", 2, 1, 1, total=3, strategy=SURGE)]
+    pod = stepped()
+    pod["metadata"] = {"name": "conductor-new-a", "labels": {"meridian.dev/component": "conductor"}}
+    for want, said_so in ((True, cause.replace("subscriptions", "login")), (False, cause)):
+        judged(want, f"the conductor's kept writer stepped down, saying {said_so}", deployments=seats,
+               pods=[back("launcher", True), back("instrument", True), back("dashboard", True), pod, back("conductor")],
+               said={"conductor-old-x": refusal, "conductor-new-a": said_so})
+    judged(False, "the instrument store's kept writer saying a refused login's cause",
+           pods=served + [stepped(), back("instrument")], said={**both, "instrument-new-a": cause.replace("subscriptions", "login")})
+    judged(False, "a pod of the upgraded release not ready",
+           pods=served + [copy("instrument-new-a", "instrument", ours, False), back("instrument")])
+    judged(False, "a refused pod that is not Running", pods=served + kept("instrument")
+           + [back("instrument", phase="Pending")])
+    judged(False, "a rollout still going, no pod of it not ready", pods=served + kept("instrument"))
+    judged(False, "a StatefulSet's update unfinished",
+           statefulsets=[{"metadata": {"name": "database", "generation": 3},
+                          "spec": {"replicas": 3, "updateStrategy": {"type": "RollingUpdate"}},
+                          "status": {"observedGeneration": 3, "replicas": 3, "updatedReplicas": 3,
+                                     "readyReplicas": 3, "currentRevision": "a", "updateRevision": "b"}}])
+    judged(False, "the same refused pod where the rollback crosses no grammar change", across=False)
+    # No rolled-back copy of the conductor ready: the dashboard's copy made
+    # on the rolled-back release waits on it, up and never restarted.
+    waits = {**state, "deployments": [workload("conductor", 2, 1, 2, total=3, strategy=SURGE),
+                                      workload("dashboard", 2, 1, 1, strategy=NO_SURGE)],
+             "pods": kept("conductor") + [back("conductor"), copy("dashboard-new-a", "dashboard", ours, True),
+                                          back("dashboard")],
+             "said": {"conductor-old-x": refusal}}
+    judged(True, "the dashboard waiting on a conductor the broker refused", **waits)
+    judged(False, "the waiting dashboard restarted", **{**waits, "pods": waits["pods"][:-1]
+                                                        + [back("dashboard", restarts=2)]})
+    judged(False, "the conductor not ready for a third reason, the dashboard waiting on it", **{**waits, "said": {}})
+    judged(False, "the dashboard not ready beside a rolled-back conductor that is",
+           **{**waits, "deployments": [workload("conductor", 2, 2, 2, strategy=SURGE), waits["deployments"][1]],
+              "pods": [back("conductor", True)] + waits["pods"][3:], "said": {}})
+    # What crosses it: the published broker grants a request topic whole.
+    topics = request_topics({"rows": [{"topic": "platform.reference.query.read-instrument", "subject_form": "request"},
+                                      {"topic": "platform.lake.event.row-written", "subject_form": "event"}]})
+    four = 'allow: ["platform.reference.query.read-instrument"]'
+    six = 'allow: ["platform.reference.query.read-instrument.*.*"]'
+    holds(topics == ["platform.reference.query.read-instrument"], True, f"the request topics are read ({topics})")
+    holds(crosses_the_grammar(four, six, topics), True, "four tokens published, six here: the grammar change")
+    holds(crosses_the_grammar(six, six, topics), False, "six tokens on both: no grammar change")
+    holds(crosses_the_grammar("", six, topics), False, "the published broker's permissions not read: not judged across")
+    crossed, read = rolls_back_across_the_grammar(f'subscribe: {{ allow: ["{request_topics(TOPICS)[0]}"] }}')
+    holds(crossed, True, f"a broker granting one of this checkout's request topics whole is across it ({read})")
+    with open(os.path.join(CHECKOUT, "deploy", "nats", "permissions.conf"), encoding="utf-8") as generated:
+        crossed, read = rolls_back_across_the_grammar(generated.read())
+    holds(crossed, False, f"this checkout's own broker is not ({read})")
+    # The plain arm and host paths pass it on, restart nothing while rolled
+    # back, and assert the second upgrade whatever was crossed.
+    with open(os.path.join(CHECKOUT, "e2e", "cluster", "run.py"), encoding="utf-8") as source:
+        harness = source.read()
+    arm = harness.split("def rolled_back_to_published(", 1)[1].split("\ndef ", 1)[0]
+    back, again = arm.split('"upgraded again over', 1)
+    holds('moved, across=across)' in back and "conductor_down(moved, across)" in back, True,
+          "the plain arm judges the rollback across the grammar change, and reads a refused conductor as down")
+    holds(any(said in back for said in ('"restart"', '"delete"')), False, "the plain arm restarts nothing")
+    holds("across" in again, False, "the plain arm's second upgrade is asserted whole")
+    hosts = harness.split('print("H2: rolled back by', 1)[1].split('print("H3:', 1)[0]
+    holds(hosts.count("across=across)") == 1 and "across=True)" in hosts
+          and "conductor_down(moved, across, namespace, release)" in hosts
+          and not any(said in hosts for said in ('"restart"', '"delete"')), True,
+          "host paths judges it the same, and restarts nothing")
+    # The wait ends on it with nothing moved, and its read takes the log of
+    # a pod not ready, the lines that name its reason kept.
+    half = ["instrument: 1 of 2 on the new template"]
     asked = []
 
-    class Answered:
-        def __init__(self, stdout, stderr=""):
-            self.stdout, self.stderr, self.returncode = stdout, stderr, 0 if stdout else 1
+    def read(*args, **more):
+        asked.append(more)
+        return half, [], {"instrument-old-x": refusal}
+    ended, left, told = rollback_settled("ns", "fo", [], ours, 0, read=read, across=True)
+    holds((ended, left, asked) == ("refused as ruled", half, [{"across": True}]), True,
+          f"the wait ends held to its reasons, nothing moved ({ended!r}, {left}, {asked})")
+    holds(refusal_said({"instrument-old-x": f"{refusal}\n{refusal} again"}) == [f"instrument-old-x: {refusal}"], True,
+          "and a refused pod's first line saying so is kept to be said")
+    login = "ERROR meridian_bus::nats::login: the broker refused this member's login user=\"conductor\""
+    holds(refusal_said({"conductor-new-a": f"INFO up\n{login}\n{login} again"}) == [f"conductor-new-a: {login}"], True,
+          "and so is one whose login was refused")
 
-    def logs(args, **_):
-        asked.append(args)
-        if "instrument-new" in args:
-            return Answered("", "Error from server (BadRequest): previous terminated container not found")
-        return Answered("\n".join(f"line {n}" for n in range(3))
-                        + "\n\x1b[31mERROR\x1b[0m stepping down: this member no longer writes\n")
-    said = last_words("ns", found[1:], run=logs)
-    holds(asked == [["kubectl", "--namespace", "ns", "logs", name, "-c", container, "--previous", "--timestamps",
-                     "--tail=40"] for name, container in (("instrument-new", "wait"), ("street-new", "store"))], True,
-          f"the container before this one is asked, of each restarted container alone ({asked})")
-    holds(said[-1] == "street-new/store: ERROR stepping down: this member no longer writes" and len(said) == 5, True,
-          f"its last lines kept under its name, the colours gone ({said})")
-    holds(said[0].startswith("instrument-new/wait: nothing read: ") and "not found" in said[0], True,
-          f"one whose words are gone is said so ({said[0]})")
-    holds(last_words("ns", [], run=logs) == [] and len(asked) == 2, True, "nothing restarted: nothing asked")
+    class Answered:
+        def __init__(self, stdout):
+            self.returncode, self.stdout, self.stderr = 0, stdout, ""
+    logged = []
+
+    def cluster(args, **_):
+        if args[3] == "get":
+            return Answered(json.dumps({"items": {"deployments": state["deployments"], "statefulsets": [],
+                                                  "pods": state["pods"]}[args[4]]}))
+        logged.append(args[4])
+        return Answered("\n".join([refusal] + [f"line {n}" for n in range(60)]))
+    whole, why, told = rollback_read("ns", "fo", [], ours, run=cluster, across=True)
+    holds(bool(whole) and not why and logged == ["instrument-old-x"]
+          and told["instrument-old-x"].splitlines()[0] == refusal and len(told["instrument-old-x"].splitlines()) == 41,
+          True, f"the read takes the log of the one pod not ready, its reason's line kept ({logged}; {why})")
+    logged.clear()
+    holds(bool(rollback_read("ns", "fo", [], ours, run=cluster)[1]) and not logged, True,
+          "and across no grammar change reads no such log and holds the release to rolling out")
 
 
 def the_right_to_the_floor_is_held_with_it(holds):
@@ -833,16 +985,29 @@ def self_test():
            **{**still, "pods": [published(), waiting_pod]})
     street(False, "surging, the pod on the rolled-back release not refused for its schema",
            **{**still, "said": {"street-new-kt5xf": said_so, "street-old-fb79t": "panicked"}})
+    # The same where the rollback also crosses the bus's grammar change: a
+    # moved store's kept copy is held as above, never by what the broker says.
+    # The conductor's rolled-back pod is ready here, so nothing waits on it.
+    conducts = copy("conductor-old-x", theirs, True, waiting=False, component="conductor")
+    still["pods"] = still["pods"] + [conducts]
+    street(True, "surging, its upgraded pod still waiting for the raise, across the grammar change", across=True, **still)
+    street(False, "surging, its upgraded pod not shown to wait before, across the grammar change", across=True,
+           **{**still, "unraised": []})
+    street(False, "surging, the kept pod not saying what it waits for, across the grammar change", across=True,
+           **{**still, "said": {"street-old-fb79t": f"{ahead}\n{BROKER_REFUSED}", "street-new-kt5xf": BROKER_REFUSED}})
 
     def kept_waiting(args, **_):
         kind = args[4] if args[3] == "get" else None
         listed = {"deployments": [labelled(deployment("street", 1, 1, 0, strategy=surge), "street")], "statefulsets": [],
-                  "pods": [refused_pod, waiting_pod]}
+                  "pods": [refused_pod, waiting_pod, conducts]}
         return Answered(json.dumps({"items": listed[kind]}) if kind else
                         f"started\n{said_so}\nanother line" if args[4] == "street-new-kt5xf" else ahead)
     _, why, told = rollback_read("ns", "trial", ["street"], ours, unraised=["street"], run=kept_waiting)
     holds(not why and told.get("street-new-kt5xf") == said_so, True,
           f"the rollback's read takes the kept pod's words with the refused one's ({sorted(told)}; {why})")
+    _, why, told = rollback_read("ns", "trial", ["street"], ours, unraised=["street"], run=kept_waiting, across=True)
+    holds(not why and told.get("street-new-kt5xf") == said_so, True,
+          f"and across the grammar change the same ({sorted(told)}; {why})")
     passed = []
     rollback_settled("ns", "trial", ["street"], ours, 0, read=lambda *args: passed.append(args[5]) or ([], [], {}),
                      unraised=["street"])
@@ -1279,9 +1444,47 @@ def self_test():
     rollback_settled("ns", "trial", [], ours, 0, read=lambda *args: asked.append(args[4]) or ([], [], {}),
                      excused=excused)
     holds(asked == [excused], True, "the wait passes the excused sets to each read")
+    # An upgrade as it went forward (PR 247): the broker's last server, each
+    # member, and the stop for serving, from the upgrade's start.
+    def pod_at(name, at):
+        conditions = [] if at is None else [{"type": "Ready", "status": "True", "lastTransitionTime": at}]
+        return {"metadata": {"name": name}, "status": {"conditions": conditions}}
+    start = 1766027400  # 2025-12-18T03:10:00Z
+    lines, measured = rolled_forward(
+        start, [pod_at("broker-0", "2025-12-18T03:12:33Z"), pod_at("broker-1", "2025-12-18T03:12:29Z")],
+        [("street", [pod_at("street-a", "2025-12-18T03:12:40Z"), pod_at("street-b", None)]),
+         ("launcher", [pod_at("launcher-a", "2025-12-18T03:00:00Z")])],
+        [("order", "bor", [(start + 100) * 1000, (start + 103) * 1000, (start + 160) * 1000, (start + 30) * 1000]),
+         ("price", "lake", [])])
+    holds(lines == [
+        "the broker: its last server ready +153s after the upgrade began (broker-0 ready +153s, broker-1 ready +149s)",
+        "street: street-a ready +160s, street-b not ready",
+        "launcher: launcher-a ready since before the upgrade began",
+        "the stop for serving, order (bor): writes not answered from +100s to +103s, 3.0s, the longest of 3 "
+        "run(s) and 4 write(s) not answered",
+        "the stop for serving, price (lake): every write was answered"], True,
+        f"an upgrade's forward times, each from its start: {lines}")
+    holds(measured == {"broker_last_server_ready_s": 153, "street_first_ready_s": 160, "bor_stop_s": 3.0,
+                       "lake_stop_s": 0}, True, f"and the same as a figure: {measured}")
+    holds(rolled_forward(start, [pod_at("broker-0", None)], [], [])[0]
+          == ["the broker: not every server is ready (broker-0 not ready)"], True,
+          "a broker server not ready is said, and no time given for the last")
+    across_the_grammar_each_unready_pod_is_held_to_a_named_reason(holds)
     a_restarted_containers_last_words_are_read_at_the_check(holds)
     the_right_to_the_floor_is_held_with_it(holds)
     each_pod_not_ready_is_named_with_its_last_line(holds)
+    # The stores of these cases are refused what they ask on a connection, as
+    # the instrument store is; rolls_login_self_test.py has the refused login.
+    with mock.patch.object(rolls_self_test.rolls, "by_its_own_login", lambda component: False):
+        rolls_self_test.self_test(holds)
+        rolls_times_self_test.self_test(holds)
+    rolls_going_self_test.self_test(holds)
+    rolls_lapsed_self_test.self_test(holds)
+    rolls_login_self_test.self_test(holds)
+    ended_ahead_self_test.self_test(holds)
+    standing_words_self_test.self_test(holds)
+    rolls_proof_self_test.self_test(holds)
+    moved_self_test.self_test(holds)
     footprint_pods.self_test(holds)
     for line in failed:
         print(f"rollout self-test: {line}", file=sys.stderr)

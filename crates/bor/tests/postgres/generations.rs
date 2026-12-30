@@ -179,6 +179,98 @@ async fn a_head_never_written_at_a_later_generation_is_not_brought_down() {
     blocking(move || drop((zero, one, zero_store, one_store, mover, migrated)));
 }
 
+/// A book whose heads stand at generation 0, never stamped, at an epoch far
+/// past the seat's, under a record at generation 1. The take raises every
+/// head to its token, a generation being compared before an epoch, its acts
+/// answer, and the writer from before the record is fenced. A head back at 0
+/// since is raised by its next act. The whole database back there, its
+/// group's own row with it, refuses this writer, which steps down, and the
+/// next take raises it again: nothing is refused for good.
+#[test]
+fn heads_at_generation_0_are_raised_by_a_take_at_generation_1_and_acts_answer() {
+    let (url, migrated) = isolated();
+    migrated.make_partitions(8).unwrap();
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    for table in ["book_partition_head", "book_writer_group"] {
+        admin
+            .batch_execute(&format!("UPDATE {table} SET epoch = 40"))
+            .unwrap();
+    }
+    let member = || {
+        let store = PostgresStore::connect(&url, 2)
+            .unwrap()
+            .with_groups(meridian_changes::groups::Groups::new(0, 1).unwrap())
+            .with_partitions(8);
+        store.pin_owners().unwrap();
+        store
+    };
+    let mut tokens = || -> Vec<(i32, i64)> {
+        let sql = "SELECT DISTINCT generation, epoch FROM book_partition_head ORDER BY 1, 2";
+        let rows = admin.query(sql, &[]).unwrap();
+        rows.iter().map(|row| (row.get(0), row.get(1))).collect()
+    };
+    // An act in each partition, and what each refused.
+    let act = |store: &PostgresStore| -> Vec<String> {
+        let partitions = (0..8).map(meridian_bor::store::partition_named);
+        partitions
+            .filter_map(|partition| {
+                let account = super::moves::placed_in(store, &partition, 8);
+                let refused = super::seats::act_once(store, &account).err()?;
+                Some(format!("{partition}: {refused}"))
+            })
+            .collect()
+    };
+    let old = member();
+    old.adopt().unwrap();
+    assert_eq!(act(&old), [""; 0], "before the record");
+    assert!(tokens().iter().all(|(generation, _)| *generation == 0));
+
+    let record = super::placing::record_of("generation-0", 1);
+    let open = super::placing::opener(&record);
+    let seat = meridian_changes::seat::Seat {
+        store: "bor".into(),
+        writer_group: 0,
+        writer_groups: 1,
+    };
+    let taken = |holder: &str| {
+        let taken = meridian_changes::seat::take_items(&*open, &seat, holder, "a test").unwrap();
+        let store = member();
+        store.places_through_record(
+            super::placing::opener(&record),
+            super::placing::held_now(&record, 0, 1),
+        );
+        let raised = store.take_over(&meridian_changes::TookOver {
+            member: holder.into(),
+            token: Some(taken.token),
+            items: taken.items,
+            ..meridian_changes::TookOver::unnamed("a test")
+        });
+        raised.expect("the heads raised to the take's token");
+        (store, taken.token)
+    };
+    let (store, token) = taken("bor-0");
+    let stored = |token: Token| vec![(token.generation as i32, token.epoch as i64)];
+    assert_eq!((token.generation, tokens()), (1, stored(token)), "raised");
+    assert_eq!(act(&store), [""; 0]);
+    let refused = act(&old);
+    assert!(refused.len() == 8 && refused.iter().all(|why| why.contains("fenced")));
+
+    let back = |which: &str| {
+        let sql = "UPDATE book_partition_head SET generation = 0, epoch = 40";
+        let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+        client.batch_execute(&format!("{sql} {which}")).unwrap();
+    };
+    back("WHERE partition <> 'control'");
+    assert_eq!(act(&store), [""; 0], "raised by the act");
+    assert_eq!(tokens(), stored(token));
+    back("");
+    let refused = act(&store);
+    assert!(refused.len() == 8 && refused.iter().all(|why| why.contains("fenced")));
+    let (store, token) = taken("bor-1");
+    assert_eq!(tokens(), stored(token));
+    assert_eq!(act(&store), [""; 0]);
+}
+
 /// `P0`'s head put at `head`, by hand: a raise that lost a tail, or a record
 /// restored, as its database then has it.
 fn put_head(admin: &mut postgres::Client, (generation, epoch, sequence): (i32, i64, i64)) {
@@ -195,6 +287,7 @@ fn at(generation: u32, epoch: u64, sequence: u64) -> meridian_bus::read_after::H
         generation,
         epoch,
         sequence,
+        ..Default::default()
     }
 }
 

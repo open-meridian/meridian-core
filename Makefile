@@ -15,8 +15,8 @@ COMPOSE := docker compose
 COMPOSE_TEST := $(COMPOSE) -f docker-compose.yaml -f e2e/postgres-for-tests.yaml
 DOCKER := DOCKER_BUILDKIT=1 docker
 
-.PHONY: check-structure check-structure-selftest check-layers report-build check-interims check-pins check-licences check-size check-failing-first check-quarantine check-blocking check-transactions check-conformance check-write-paths check-baselines bench-book ci-tier-check migrate test-broker test-jetstream test-reference-fuzz serve-home-page test-by-hand nats-permissions check-nats-permissions help ci-local ci-local-deep pre-push pre-push-run fast-rust install-hooks ci-mirror-check licence-check-test gate-start check-leftovers check-leftovers-end \
-        gate-mark-broker gate-mark-tests gate-mark-stores-1 gate-mark-stores-2 ci-stage images runtime-images test-images ci-images runtime-image analytics-image harness-image interop-image version-check-image tests-image settings-binary-image backup-cli-image stage-checks stage-images stage-compile stage-stores-1 stage-stores-2 stage-broker stage-tests stage-settings-page stage-sdk stage-dashboards stage-harness stage-first-run stage-image stage-lint \
+.PHONY: check-structure check-structure-selftest check-layers report-build check-interims check-pins check-licences check-size check-failing-first check-quarantine check-blocking check-transactions check-conformance check-write-paths check-hand-on check-baselines bench-book ci-tier-check migrate test-broker test-jetstream test-reference-fuzz serve-home-page test-by-hand nats-permissions check-nats-permissions help ci-local ci-local-deep pre-push pre-push-run fast-rust install-hooks ci-mirror-check licence-check-test gate-start check-leftovers check-leftovers-end \
+        gate-mark-broker gate-mark-tests gate-mark-stores-1 gate-mark-stores-2 gate-mark-stores-3 ci-stage images runtime-images test-images ci-images runtime-image analytics-image harness-image interop-image version-check-image tests-image settings-binary-image backup-cli-image stage-checks stage-images stage-compile stage-stores-1 stage-stores-2 stage-stores-3 stage-broker stage-tests stage-settings-page stage-sdk stage-dashboards stage-harness stage-first-run stage-image stage-lint \
         e2e-first-run-brought e2e-first-run-oidc e2e-cluster e2e-cluster-external e2e-cluster-backup e2e-cluster-reconfigure \
         test-directory e2e-dashboard-oidc e2e-dashboard-ldap e2e-dashboard-accounts e2e-plugin-page e2e-settings-page harness-check e2e-tickets e2e-activity e2e-access-per-role e2e-archive e2e-plugin-area e2e-prepared e2e-service-account e2e-lake e2e-recorded e2e-orders e2e-one-id e2e-harness \
         build test test-store test-database store-suites check-store-leftovers check-image-version chart-check check-crate-boundaries check-one-clock check-test-targets check-local-storage \
@@ -120,8 +120,8 @@ help:
 GATE := $(PY) tools/gate.py
 #                    stage=GB: the most each stage may hold above where the gate started
 #                    (after the compile: above where the compile left the disk)
-GATE_BUDGETS_LOCAL ?= checks=4 images=9  compile=9  stores-1=13 stores-2=13 sim-1=4 sim-2=4 broker=13 tests=13 settings-page=7  sdk=7  dashboards=7  harness=7  first-run=7  image=7  lint=7
-GATE_BUDGETS_CI    ?= checks=7 images=12 compile=12.5 stores-1=15 stores-2=15 sim-1=7 sim-2=7 broker=15 tests=15 settings-page=15 sdk=13 dashboards=13 harness=13 first-run=13 image=14 lint=13
+GATE_BUDGETS_LOCAL ?= checks=4 images=9  compile=9  stores-1=13 stores-2=13 stores-3=13 sim-1=4 sim-2=4 broker=13 tests=13 settings-page=7  sdk=7  dashboards=7  harness=7  first-run=7  image=7  lint=7
+GATE_BUDGETS_CI    ?= checks=7 images=12 compile=12.5 stores-1=15 stores-2=15 stores-3=15 sim-1=7 sim-2=7 broker=15 tests=15 settings-page=15 sdk=13 dashboards=13 harness=13 first-run=13 image=14 lint=13
 # CI's compile budget is 12.5 (the product owner, 2026-11-10): contract 30
 # adds about 0.1 GB to a compile measured at 12.1 on ubuntu-24.04, past the
 # 12.0 it had.
@@ -152,7 +152,7 @@ endif
 # are pushed, each pulling what it runs (.github/workflows/ci.yaml); the
 # harness stage's suites are the e2e-harness jobs. ci-mirror-check holds
 # that to this list: every stage in exactly one CI job.
-ci-local: gate-start stage-checks stage-images stage-compile stage-stores-1 stage-stores-2 stage-sim-1 stage-sim-2 stage-broker stage-tests stage-settings-page stage-sdk stage-dashboards stage-harness stage-first-run stage-image stage-lint
+ci-local: gate-start stage-checks stage-images stage-compile stage-stores-1 stage-stores-2 stage-stores-3 stage-sim-1 stage-sim-2 stage-broker stage-tests stage-settings-page stage-sdk stage-dashboards stage-harness stage-first-run stage-image stage-lint
 	@$(GATE) finish
 	@echo
 	@echo "ci-local: GREEN"
@@ -166,7 +166,7 @@ ci-stage: gate-start $(addprefix stage-,$(STAGE))
 # and build none again, a submake included (IMAGES, above). Only within
 # ci-local: a stage run alone, or by CI, says where its images come from.
 ifneq ($(filter ci-local ci-local-deep,$(MAKECMDGOALS)),)
-stage-stores-1 stage-stores-2 stage-sim-1 stage-sim-2 stage-broker stage-tests stage-settings-page stage-sdk stage-dashboards stage-harness stage-first-run stage-image stage-lint: export IMAGES = built
+stage-stores-1 stage-stores-2 stage-stores-3 stage-sim-1 stage-sim-2 stage-broker stage-tests stage-settings-page stage-sdk stage-dashboards stage-harness stage-first-run stage-image stage-lint: export IMAGES = built
 endif
 
 stage-checks:     gate-begin-checks check-leftovers contract-diff check-structure ci-mirror-check ci-tier-check licence-check-test check-crate-boundaries check-one-clock check-test-targets session-script check-local-storage check-contract check-breaking advisories chart-check claims-check e2e-harness-check
@@ -193,17 +193,21 @@ stage-sim-2:      gate-begin-sim-2
 	@$(GATE) end sim-2
 # The stores' Postgres suites (test-store), beside the tests stage and before
 # it, so the test binaries' image they run is still there: the tests stage
-# drops that image as it ends. Two stages, STORE_LEG_1's and STORE_LEG_2's, as
-# the searches above. The budget of each is the tests stage's, which held
-# test-store before: the most a stage may hold does not grow.
+# drops that image as it ends. Three stages, each a third of every suite,
+# which CI runs side by side. The budget of each is the tests stage's: the
+# most a stage may hold does not grow.
 stage-stores-1:   gate-begin-stores-1 gate-mark-stores-1
-	@$(MAKE) --no-print-directory test-store STORE_LEG=1
+	@$(MAKE) --no-print-directory test-store STORE_LEG=1/3
 	@$(GATE) release stores-1
 	@$(GATE) end stores-1
 stage-stores-2:   gate-begin-stores-2 gate-mark-stores-2
-	@$(MAKE) --no-print-directory test-store STORE_LEG=2
+	@$(MAKE) --no-print-directory test-store STORE_LEG=2/3
 	@$(GATE) release stores-2
 	@$(GATE) end stores-2
+stage-stores-3:   gate-begin-stores-3 gate-mark-stores-3
+	@$(MAKE) --no-print-directory test-store STORE_LEG=3/3
+	@$(GATE) release stores-3
+	@$(GATE) end stores-3
 # The broker's suite, a stage of its own so CI runs it beside the tests stage
 # and not after it (tools/ci_tier.py STAGE_LEGS), and before it here, for the
 # tests image, as the stores' are. Its budget is the tests stage's too.
@@ -319,6 +323,7 @@ PRE_PUSH_MAP := \
 	deploy/chart/*=chart \
 	tools/check_kubernetes_rights.py=chart \
 	tools/chart_no_surge.py=chart \
+	tools/chart_job_grants.py=chart \
 	Dockerfile=image \
 	tools/notices/*=image \
 	tools/notices-check.sh=image \
@@ -460,7 +465,7 @@ gate-mark-broker:
 	@$(GATE) mark broker postgres nats
 gate-mark-tests:
 	@$(GATE) mark tests postgres jetstream-a jetstream-b jetstream-c ldap ldap-tls
-gate-mark-stores-1 gate-mark-stores-2: gate-mark-%:
+gate-mark-stores-1 gate-mark-stores-2 gate-mark-stores-3: gate-mark-%:
 	@$(GATE) mark $* postgres
 gate-mark-store:
 	@$(GATE) mark store postgres
@@ -525,6 +530,8 @@ licence-check-test:
 #   S11 check-write-paths: a try_send, try_reserve, try_acquire(_owned) or
 #       try_lock in a write_paths module says where its loss is counted and
 #       who re-sends it, and what nothing re-sends is a listed exception;
+#   check-hand-on: what passed a request on to its owner stays out of shipped
+#       code (M5 section 9, T5), but where the lake's write of rows uses it;
 #   and check-baselines: a baseline or allowlist changed only with a
 #       `Baseline-Change:` trailer, a ratchet only lowered, and an INTERIM
 #       marker moved to a later version only with a trailer naming it.
@@ -532,7 +539,7 @@ licence-check-test:
 # CONTRACT_DIFF_BASE; a push compares with PRE_PUSH_BASE.
 # Core's checks are in tools/structure/, one module per rule; a check the
 # SDK's or the CLI's tools/code_structure.py also holds is kept the same by hand.
-check-structure: check-structure-selftest check-layers check-interims check-pins check-licences check-size check-failing-first check-quarantine check-blocking check-transactions check-conformance check-write-paths check-baselines
+check-structure: check-structure-selftest check-layers check-interims check-pins check-licences check-size check-failing-first check-quarantine check-blocking check-transactions check-conformance check-write-paths check-hand-on check-baselines
 
 check-structure-selftest:
 	@$(PY) tools/code_structure.py --self-test
@@ -568,6 +575,9 @@ check-conformance:
 
 check-write-paths:
 	@$(PY) tools/code_structure.py write-paths
+
+check-hand-on:
+	@$(PY) tools/code_structure.py hand-on
 
 check-baselines:
 	@$(PY) tools/code_structure.py baselines --base "$(or $(CONTRACT_DIFF_BASE),$(PRE_PUSH_BASE))"
@@ -892,23 +902,18 @@ sim-tests-image:
 # another, on the one test database, under the default test groups, every
 # test; here every suite, from the tests image.
 #
-# `make test-store` runs every suite; STORE_LEG=1 or STORE_LEG=2, that leg's
-# alone, which CI runs side by side. Each suite is in exactly one leg
-# (ci-tier-check fails on one in neither or in both). One after another they
-# took up to 23.7 minutes of the CI job's 30 (run 51584223733), and more than
-# 30 once a hundred tests each had joined the book's and the lake's (run
-# 51691676917). A suite added joins the shorter leg.
-STORE_LEG_1 := meridian-instrument meridian-street meridian-bor meridian-config meridian-dashboard-bin meridian-member meridian-conductor-bin
-STORE_LEG_2 := meridian-lake
+# `make test-store` runs every suite whole; STORE_LEG=<m>/<n>, share m of n of
+# each, which CI's n legs run side by side: one suite can take longer than a
+# leg may. ci-tier-check holds the legs to being every share of one n, so a
+# test or a suite added is always in one. STORE_LEG_SUITES="<package>..." runs
+# those suites alone.
 STORE_LEG ?=
-STORE_LEG_SUITES = $(STORE_LEG_$(STORE_LEG))
-STORE_LOG = .test-store$(STORE_LEG:%=-%).log
+STORE_LEG_SUITES =
+STORE_LOG = .test-store$(if $(STORE_LEG),-$(subst /,-of-,$(STORE_LEG))).log
 test-store: network tests-image test-database
-	@[ -z "$(STORE_LEG)" ] || [ $(words $(STORE_LEG_SUITES)) -gt 0 ] \
-		|| { echo "test-store FAILED: STORE_LEG=$(STORE_LEG) is no leg; they are 1 and 2, and none runs every suite" >&2; exit 1; }
 	@mkdir -p .junit
 	@status=0; \
-	$(COMPOSE_TEST) run --rm -T tests store-suites $(STORE_LEG_SUITES) >$(STORE_LOG) 2>&1 || status=$$?; \
+	$(COMPOSE_TEST) run --rm -T tests store-suites $(STORE_LEG:%=--leg %) $(STORE_LEG_SUITES) >$(STORE_LOG) 2>&1 || status=$$?; \
 	grep -h '^store-suites: ' $(STORE_LOG) || true; \
 	if [ $$status != 0 ]; then \
 		echo "test-store FAILED. The last 40 lines, and the whole of it in $(STORE_LOG):" >&2; \
@@ -918,7 +923,7 @@ test-store: network tests-image test-database
 	$(COMPOSE_TEST) down >/dev/null 2>&1 \
 		|| { echo "test-store FAILED: its test database could not be taken down after the run" >&2; status=1; }; \
 	exit $$status
-	@[ -z "$(STORE_LEG)" ] || echo "test-store OK, leg $(STORE_LEG): $(STORE_LEG_SUITES) pass against Postgres, and the tests left no schema or database behind"
+	@[ -z "$(STORE_LEG)" ] || echo "test-store OK, leg $(STORE_LEG): that share of $(or $(STORE_LEG_SUITES),every suite) passes against Postgres, and the tests left no schema or database behind"
 	@[ -n "$(STORE_LEG)" ] || echo "test-store OK: the five stores and the dashboard's tables pass against Postgres, the migration grants the serving role what it made, a component started before its database or its migration waits for it, the upgrade preflight reads every store as ready and a newer one as blocked, a failed test's schemas and databases are dropped as it unwinds, and the tests left no schema or database behind"
 
 # A fresh test database, and what it held before the run in
@@ -983,7 +988,7 @@ bench: network
 		run-tests -p meridian-lake --test postgres -p meridian-config --test postgres -p meridian-bor --test postgres \
 		-- --ignored --exact --nocapture capacity_lake_as_a_dataset_grows capacity_lake_steady_hours \
 		capacity_chain_page_reads capacity_relaunch_read_mix capacity_store_at_two_thousand_versions \
-		capacity_book_proposals_at_wealth_scale capacity_book_hand_off capacity_book_partitions >.bench.log 2>&1 \
+		capacity_book_proposals_at_wealth_scale capacity_book_partitions >.bench.log 2>&1 \
 		|| { echo "bench FAILED. The last 40 lines, and the whole of it in .bench.log:" >&2; tail -40 .bench.log >&2; exit 1; }
 	@$(COMPOSE) run --rm -T tests run-tests -p meridian-config --lib \
 		-- --ignored --exact --nocapture plugins::catalogue::tests::capacity_catalogue_at_two_thousand_versions \
@@ -1818,6 +1823,8 @@ e2e-harness-check:
 	@said="$$($(PY) e2e/failover/self_test.py 2>&1)" \
 		|| { echo "$$said" >&2; echo "e2e-harness-check FAILED" >&2; exit 1; }
 	@echo "failover harness: self-test OK"
+	@$(PY) e2e/first-run/self_test.py || { echo "e2e-harness-check FAILED" >&2; exit 1; }
+	@echo "first run's stand-in for Kubernetes: self-test OK"
 	@said="$$($(PY) tools/test_ci_scripts.py 2>&1)" \
 		|| { echo "$$said" >&2; echo "e2e-harness-check FAILED: the cluster jobs' scripts" >&2; exit 1; }
 	@echo "cluster jobs' scripts (tools/test_ci_scripts.py): self-test OK"
@@ -1870,10 +1877,14 @@ e2e-cluster-scaled:
 # by upgrades in tolerant and a base backup taken there; after ha, back and
 # ha again, the database restored to a time in ha, under Patroni with TLS
 # on, replaying ha's raise of its settings past the base backup's (step 3b
-# parts 6 and 7). Three agents in zones, as the HA runs:
+# parts 6 and 7). Three agents in zones, as the HA runs. CI runs it in two,
+# E2E_RECONFIGURE_PART=1 and 2, each on an install of its own, every step in
+# one of them but the setup both need (e2e/failover/reconfigure_parts.py);
+# without a part, the whole run on one install:
 #
 #   make e2e-cluster-k3d E2E_CLUSTER_TARGET=e2e-cluster-reconfigure \
 #     E2E_K3D_AGENTS=3 E2E_K3D_ZONES="zone-a zone-b zone-c"
+E2E_RECONFIGURE_PART ?=
 e2e-cluster-reconfigure:
 	@$(MAKE) --no-print-directory e2e-cluster-failover PROFILE=reconfigure FAILURE=
 
@@ -1896,7 +1907,7 @@ e2e-cluster-failover: $(if $(E2E_FAILOVER_RUNTIME),,runtime-image analytics-imag
 	@rm -f .e2e-failover-claims.jsonl .e2e-failover-figures.jsonl .e2e-failover-history.edn .e2e-failover-book.log .e2e-elle-*.log .e2e-said-*.log .e2e-shards-*.log
 	@E2E_NAMESPACE=$(E2E_FAILOVER_NAMESPACE) E2E_INTEROP_IMAGE=$(E2E_DRIVER_IMAGE) E2E_IMAGE=$(or $(E2E_FAILOVER_RUNTIME),$(RUNTIME_IMAGE)) \
 	 E2E_POSTGRES_IMAGE=$(E2E_POSTGRES_IMAGE) PROFILE=$(PROFILE) FAILURE=$(FAILURE) E2E_K3D_CLUSTER=$(E2E_K3D_CLUSTER) E2E_K3D_SUBNET=$(E2E_K3D_SUBNET) \
-	 E2E_K3D_LOG_LINES=$(E2E_K3D_LOG_LINES) \
+	 E2E_K3D_LOG_LINES=$(E2E_K3D_LOG_LINES) E2E_RECONFIGURE_PART=$(E2E_RECONFIGURE_PART) \
 	 E2E_SHARED_PATH=$(if $(E2E_K3D_SHARED),$(E2E_K3D_SHARED_PATH)) E2E_BROKER_DISK=$(E2E_K3D_BROKER_DISK) \
 	 E2E_UPGRADE_FROM=$(E2E_UPGRADE_FROM) E2E_UPGRADE_VERSION=$(E2E_UPGRADE_VERSION) \
 	 E2E_NODE_IMAGES="$(or $(E2E_FAILOVER_RUNTIME),$(RUNTIME_IMAGE)) $(if $(E2E_FAILOVER_RUNTIME),,$(ANALYTICS_IMAGE))" \
@@ -2152,6 +2163,71 @@ test-broker: network runtime-image tests-image
 		>.test-broker.log 2>&1 \
 		|| { echo "test-broker FAILED. The last 40 lines, and the whole of it in .test-broker.log:" >&2; \
 		     tail -40 .test-broker.log >&2; exit 1; }
+	@# The book's and the conductor's reads of other stores' change logs
+	@# under the generated grants (review b2-part2a F1; contract 32 row 32), and
+	@# where the book's process, the instrument store's and analytics' send
+	@# what they ask of the lake (M5 5.1).
+	@$(COMPOSE_TEST) run --rm -T tests \
+		run-tests -p meridian-member --test postgres -- broker_reads:: \
+		>.test-broker-reads.log 2>&1 \
+		|| { echo "test-broker FAILED: the change-log reads or the asks of the lake. The last 40 lines, and the whole of it in .test-broker-reads.log:" >&2; \
+		     tail -40 .test-broker-reads.log >&2; exit 1; }
+	@for ran in the_book_and_the_conductor_read_other_stores_change_logs_as_themselves \
+			the_factors_are_asked_at_r0_of_a_lake_reader_and_of_the_writer_with_none \
+			a_series_listing_is_asked_at_r0_of_a_lake_reader_and_of_the_writer_with_none \
+			the_factors_are_asked_at_r0_once_the_conductor_has_answered_and_of_any_until_then; do \
+		grep -q "$$ran" .test-broker-reads.log \
+			|| { echo "test-broker FAILED: $$ran did not run (.test-broker-reads.log)" >&2; exit 1; }; \
+	done
+	@# What the book's process answers at its owner value, and where the
+	@# dashboard and a plugin's sidecar send what they ask of a store (M5
+	@# 5.1), in the one binary that links all three.
+	@$(COMPOSE_TEST) run --rm -T tests \
+		run-tests -p meridian-conductor-bin --test it -- broker:: \
+		>.test-broker-owners.log 2>&1 \
+		|| { echo "test-broker FAILED: the store processes' owner values. The last 40 lines, and the whole of it in .test-broker-owners.log:" >&2; \
+		     tail -40 .test-broker-owners.log >&2; exit 1; }
+	@for ran in the_books_writer_answers_at_its_groups_owner_value_every_row_it_serves \
+			an_accounts_change_is_asked_of_its_owner_and_a_listing_at_r0_and_each_of_any_until_the_conductor_answers \
+			a_plugins_account_write_is_asked_of_its_owner_and_its_lake_read_at_r0_and_each_of_any_until_the_conductor_answers \
+			a_write_routed_by_the_map_from_before_a_lowering_is_answered_by_the_group_left; do \
+		grep -q "$$ran" .test-broker-owners.log \
+			|| { echo "test-broker FAILED: $$ran did not run (.test-broker-owners.log)" >&2; exit 1; }; \
+	done
+	@# The seat's one property on the three-server cluster (DL 2026-12-23,
+	@# the roll across the grammar, third round): a writer one server
+	@# refuses and the next holds keeps its Lease, one every server refuses
+	@# gives it up once, standbys a server refuses take nothing, a
+	@# connection made again is counted afresh, and a standby whose tail one
+	@# server refuses takes the Lease only where it is held. Each makes
+	@# members until the client library has picked the server it needs, so
+	@# they take a minute or two; what each saw is printed (--nocapture).
+	@# The last two go through a relay from the one-server broker: a
+	@# standby with no connection takes no free Lease until it is back and
+	@# heard; and members moved to the cluster, which does not know their
+	@# login, take nothing there, the writer giving its Lease up.
+	@$(COMPOSE_TEST) run --rm -T -e MERIDIAN_JUNIT_RUN=broker-seat tests \
+		run-tests -p meridian-member --lib -- --ignored --exact --nocapture \
+		member::tests::at_a_broker::a_writer_refused_at_one_server_and_held_at_the_next_keeps_its_lease \
+		member::tests::at_a_broker::a_writer_every_server_refuses_gives_its_lease_up_once \
+		member::tests::at_a_broker::standbys_one_server_refuses_take_no_free_lease_and_no_ask_of_theirs_reads_as_taken \
+		member::tests::at_a_broker::a_connection_made_again_has_its_number_within_the_wait_and_a_refusal_is_counted_on_it \
+		member::tests::at_a_broker::a_standby_whose_tail_one_server_refuses_takes_the_lease_only_where_its_tail_is_held \
+		member::tests::at_a_broker::a_standby_that_loses_its_connection_takes_no_free_lease_until_it_is_back_and_asked \
+		member::tests::at_a_broker::refused_at_the_login::a_writer_whose_login_the_broker_refuses_gives_its_lease_up_and_no_standby_takes_it \
+		>.test-broker-seat.log 2>&1 \
+		|| { echo "test-broker FAILED: the seat at a real broker. The last 60 lines, and the whole of it in .test-broker-seat.log:" >&2; \
+		     tail -60 .test-broker-seat.log >&2; exit 1; }
+	@for ran in a_writer_refused_at_one_server_and_held_at_the_next_keeps_its_lease \
+			a_writer_every_server_refuses_gives_its_lease_up_once \
+			standbys_one_server_refuses_take_no_free_lease_and_no_ask_of_theirs_reads_as_taken \
+			a_connection_made_again_has_its_number_within_the_wait_and_a_refusal_is_counted_on_it \
+			a_standby_whose_tail_one_server_refuses_takes_the_lease_only_where_its_tail_is_held \
+			a_standby_that_loses_its_connection_takes_no_free_lease_until_it_is_back_and_asked \
+			a_writer_whose_login_the_broker_refuses_gives_its_lease_up_and_no_standby_takes_it; do \
+		grep -q "$$ran" .test-broker-seat.log \
+			|| { echo "test-broker FAILED: $$ran did not run (.test-broker-seat.log)" >&2; exit 1; }; \
+	done
 	@# Answers in flight across a configuration reload (v31a, item 2): the
 	@# test, alone, puts its requests in flight and says RELOAD-NOW; the
 	@# broker is then given the configuration a launch would give it -- one
@@ -2539,11 +2615,10 @@ e2e-dashboard-accounts: network runtime-image
 # development broker traces every payload (-DV), the configuration reply that
 # carries a secret to its sidecar included, which a deployment's does not.
 #
-# The plugin and its sidecar start before the conductor: its sidecar cannot
-# yet read the declaration its version was uploaded with, refuses the
-# registration saying to register again, and the stand-in does, admitted once
-# the conductor serves; the conductor starts only once that refusal is in the
-# stand-in's log. Started together, which came first was the machine's.
+# The plugin and its sidecar start before the conductor: the sidecar holds no
+# owner map yet, so it binds nothing and says what it waits for, and the
+# stand-in asks on. The conductor starts only once that is in the sidecar's
+# log; the sidecar then reads the map, and the stand-in registers.
 E2E_SETTING_SECRET := sk-test-not-a-real-key-e2e-5c1d
 E2E_PLUGIN_PAGE := MERIDIAN_PLUGIN_FRONT_DOOR='http://sidecar-{instance}:9292' \
 	MERIDIAN_FRONT_DOOR_ADDRESS=0.0.0.0:9292 \
@@ -2563,18 +2638,26 @@ e2e-plugin-page: network runtime-image interop-image
 	$(E2E_PLUGIN_PAGE) run --rm -T settings-key >>.e2e-plugin-page.log 2>&1; \
 	$(E2E_PLUGIN_PAGE) run --rm -T conductor meridian-conductor migrate >>.e2e-plugin-page.log 2>&1; \
 	$(E2E_PLUGIN_PAGE) run --rm -T street meridian-street migrate >>.e2e-plugin-page.log 2>&1; \
+	$(E2E_PLUGIN_PAGE) run --rm -T bor meridian-bor migrate >>.e2e-plugin-page.log 2>&1; \
+	$(E2E_PLUGIN_PAGE) run --rm -T lake meridian-lake migrate >>.e2e-plugin-page.log 2>&1; \
 	$(E2E_PLUGIN_PAGE) run --rm -T dashboard meridian-dashboard migrate >>.e2e-plugin-page.log 2>&1; \
 	printf '%s\n' "INSERT INTO dashboard_local_account (name, display_name, password_hash, created_at_ns) VALUES ('bea', 'Bea Stone', :'hash', 0);" \
 		| $(E2E_PLUGIN_PAGE) exec -T postgres psql -v ON_ERROR_STOP=1 -v 'hash=$(E2E_ACCOUNT_HASH)' -U meridian -d meridian >>.e2e-plugin-page.log 2>&1; \
 	$(E2E_PLUGIN_PAGE) up -d street dashboard sidecar plugin-page >>.e2e-plugin-page.log 2>&1; \
-	tries=0; until $(E2E_PLUGIN_PAGE) logs plugin-page 2>&1 | grep -q "register again"; do \
+	tries=0; until $(E2E_PLUGIN_PAGE) logs sidecar 2>&1 | grep -q "waiting for the owner map"; do \
 		tries=$$((tries + 1)); \
 		if [ $$tries -ge 60 ]; then $(E2E_PLUGIN_PAGE) logs sidecar plugin-page >>.e2e-plugin-page.log 2>&1; \
-			echo "e2e-plugin-page FAILED: with no conductor serving, the stand-in was not told to register again in 60s; see .e2e-plugin-page.log" >&2; \
+			echo "e2e-plugin-page FAILED: with no conductor serving, the sidecar did not say in 60s that it waits for the owner map; see .e2e-plugin-page.log" >&2; \
 			$(E2E_PLUGIN_PAGE) down -v --remove-orphans >/dev/null 2>&1; exit 1; fi; \
 		sleep 1; done; \
 	$(E2E_PLUGIN_PAGE) up -d conductor >>.e2e-plugin-page.log 2>&1; \
-	status=0; $(E2E_PLUGIN_PAGE) run --rm -T plugin-page-runner || status=$$?; \
+	status=0; tries=0; until $(E2E_PLUGIN_PAGE) logs plugin-page 2>&1 | grep -q "registered, serving a page"; do \
+		tries=$$((tries + 1)); \
+		if [ $$tries -ge 60 ]; then status=1; \
+			echo "e2e-plugin-page FAILED: with the conductor started, the plugin was not registered in 60s" >&2; break; fi; \
+		sleep 1; done; \
+	if [ $$status -eq 0 ]; then \
+		$(E2E_PLUGIN_PAGE) run --rm -T plugin-page-runner || status=$$?; fi; \
 	if [ $$status -eq 0 ]; then \
 		$(E2E_PLUGIN_PAGE) run --rm -T plugin-page-runner kept-before || status=$$?; fi; \
 	if [ $$status -eq 0 ]; then \
@@ -2691,9 +2774,9 @@ e2e-settings-page: runtime-image settings-binary-image
 # street` is the expected file exactly, nothing for the account left
 # unlinked; the dashboard counts that one not linked; a second plugin is
 # opened at write only once the admin is granted it; and `store book` prints
-# the book empty but for the upgrade's records, each once on its control
-# partition: v24's escape hatch, v26's agents' guard and v29's fixed-income
-# backfill begun and done (decisions/031).
+# the book empty but for the upgrade's records and its writer's take of its
+# seat, each once on its control partition: v24's escape hatch, v26's agents'
+# guard and v29's fixed-income backfill begun and done (decisions/031).
 HARNESS_IMAGE := meridian-harness:local
 HARNESS_FILES := README.md activity.sql book.sql compose.yaml harness.py lake.sql moves.sql platform.py street.sql tickets.sql
 HARNESS_SECRET := sk-test-harness-not-a-real-key
@@ -2810,7 +2893,10 @@ harness-check: runtime-image harness-image interop-image
 	done_='^entry|~control|fixed-income-backfill-done|[0-9]\{4\}-[0-9]\{2\}-[0-9]\{2\}|instance bor-1$$'; \
 	[ "$$(grep -c "$$begun" .harness/book || true)" = 1 ] && [ "$$(grep -c "$$done_" .harness/book || true)" = 1 ] \
 		|| fail "the book does not hold contract v29's fixed-income backfill begun and done exactly once each, on its control partition, written by bor (W11.11, W11.27, decisions/031): $$(head -4 .harness/book)"; \
-	grep -v -e "$$backfill" -e "$$guard" -e "$$begun" -e "$$done_" .harness/book >.harness/book-written || true; \
+	took='^entry|~control|meridian.v1.WriterTookOver|[0-9]\{4\}-[0-9]\{2\}-[0-9]\{2\}|instance bor-1$$'; \
+	[ "$$(grep -c "$$took" .harness/book || true)" = 1 ] \
+		|| fail "the book does not hold its writer's one take of its seat exactly once, on its control partition: $$(head -5 .harness/book)"; \
+	grep -v -e "$$backfill" -e "$$guard" -e "$$begun" -e "$$done_" -e "$$took" .harness/book >.harness/book-written || true; \
 	[ ! -s .harness/book-written ] || fail "the book holds something nobody wrote: $$(head -3 .harness/book-written)"; \
 	$(HARNESS_STORE) ledger >/dev/null 2>&1 && fail "store printed a store it does not have"; \
 	$(HARNESS) exec -T -u 65532 custody python -c 'import os, pathlib; pathlib.Path(os.environ["MERIDIAN_STORAGE_DIR"], "kept").write_text("a raw record")' \
@@ -3138,6 +3224,22 @@ chart-check:
 			case "$$first" in [A-Za-z]) ;; *) echo "chart-check FAILED: a broker password starts with '$$first', which the broker reads as the start of a number" >&2; exit 1;; esac; \
 		done || exit 1; \
 	done
+	@# A component's broker credential is under a name reserved to it, and a
+	@# sidecar's under none of them (M5 3.4, step 2): the stores read who asked
+	@# from that name. Each refused by its value's name, and the reserved forms
+	@# and a plugin named *-<component> rendered.
+	@names="--set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check"; \
+	for bad in dashboard.instanceId=desk dashboard.brokerKey=web-1 dashboard.instanceId=other-dashboard \
+		firstRun.brokerKey=wizard launcher.instanceId=starter 'sidecars[0].instanceId=lake-2' \
+		'sidecars[0].instanceId=runtime' 'sidecars[0].instanceId=check-meridian-runtime-bor'; do \
+		$(HELM_TEMPLATE) check deploy/chart $$names --set "$$bad" 2>&1 >/dev/null | grep -qE "a name (reserved to|the deployment's own)|not a name reserved to" \
+			|| { echo "chart-check FAILED: the chart rendered $$bad, a name the stores would read as another class of sender" >&2; exit 1; }; \
+	done; \
+	for good in dashboard.instanceId=dashboard dashboard.instanceId=check-meridian-runtime-dashboard launcher.instanceId=launcher-2 \
+		'sidecars[0].instanceId=sample-analytics'; do \
+		$(HELM_TEMPLATE) check deploy/chart $$names --set "$$good" >/dev/null 2>&1 \
+			|| { echo "chart-check FAILED: the chart refused $$good, a name it may mint" >&2; exit 1; }; \
+	done
 	@# One host port in the whole chart, the registry's node proxy, and on
 	@# 127.0.0.1 alone: on a node's other interfaces anybody who can reach the
 	@# node could pull a firm's plugins, and anything else holding a host port
@@ -3184,8 +3286,7 @@ chart-check:
 	@# Contract v26 (W12): the analytics component, its coordinator and its
 	@# workers each a Deployment on its own image, the runtime's commit and
 	@# repository named meridian-analytics; its own credential on the broker
-	@# this chart brings; and the lake told its instance, whose reads for a
-	@# job are its client's.
+	@# this chart brings.
 	@rendered="$$($(HELM_TEMPLATE) check deploy/chart --set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check \
 		--set image.repository=example/meridian-runtime --set image.tag=t1 2>/dev/null)"; \
 	for part in coordinator worker; do \
@@ -3195,9 +3296,7 @@ chart-check:
 	[ "$$(echo "$$rendered" | grep -c 'image: "example/meridian-analytics:t1"')" = 2 ] \
 		|| { echo "chart-check FAILED: the analytics Deployments do not run the analytics image of the runtime's commit" >&2; exit 1; }; \
 	echo "$$rendered" | grep -q '^  analytics: ' \
-		|| { echo "chart-check FAILED: the bundled broker makes no credential for the analytics component" >&2; exit 1; }; \
-	echo "$$rendered" | grep -A1 'name: MERIDIAN_ANALYTICS_INSTANCE_ID' | grep -q 'value: check-meridian-runtime-analytics$$' \
-		|| { echo "chart-check FAILED: the lake is not told the analytics component's instance" >&2; exit 1; }
+		|| { echo "chart-check FAILED: the bundled broker makes no credential for the analytics component" >&2; exit 1; }
 	@# decisions/028. A configured plugin holding an edge role gets a claim of
 	@# its own, kept when the plugin is removed, mounted in its plugin's
 	@# container alone and named in MERIDIAN_STORAGE_DIR; one holding none gets
@@ -3745,7 +3844,7 @@ chart-check:
 	[ -n "$$role" ] || { echo "chart-check FAILED: found no Role for the dashboard's key Job, so the checks below would prove nothing" >&2; exit 1; }; \
 	echo "$$role" | grep -q '"create"' \
 		&& { echo "chart-check FAILED: the dashboard's key Job may create a resource; RBAC cannot narrow create to a name" >&2; exit 1; }; \
-	[ "$$(echo "$$role" | grep -c 'resourceNames:')" = 3 ] \
+	[ "$$(echo "$$role" | grep -c 'resourceNames:')" = 4 ] \
 		|| { echo "chart-check FAILED: a rule of the dashboard's key Job names no resource" >&2; exit 1; }; \
 	[ "$$(echo "$$rendered" | grep -c 'secretName: check-meridian-runtime-dashboard-signing')" = 1 ] \
 		|| { echo "chart-check FAILED: the dashboard's private key is mounted somewhere besides the dashboard" >&2; exit 1; }; \
@@ -3840,9 +3939,10 @@ chart-check:
 	@# A binding a Job deletes when it gives its rights up (decisions/016) is a
 	@# hook, never a resource of the release: `helm upgrade --wait` waits for
 	@# every resource the release names to exist, and failed on one of these
-	@# being gone (task kernel/upgrading-a-deployment-in-place, fault 2).
+	@# being gone (task kernel/upgrading-a-deployment-in-place, fault 2). The
+	@# former name (-grant) is rendered nowhere: tools/chart_job_grants.py.
 	@rendered="$$($(HELM_TEMPLATE) check deploy/chart --set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check 2>/dev/null)"; \
-	given_up="$$(echo "$$rendered" | grep -A1 'resources: \["rolebindings"\]' | grep resourceNames | tr -d '[]",' | sed 's/.*resourceNames://')"; \
+	given_up="$$(echo "$$rendered" | grep -A1 'resources: \["rolebindings"\]' | grep resourceNames | tr -d '[]",' | sed 's/.*resourceNames://' | grep -v -- '-grant$$')"; \
 	[ "$$(echo $$given_up | wc -w | tr -d ' ')" -ge 3 ] \
 		|| { echo "chart-check FAILED: found fewer bindings given up than the three Jobs that give theirs up, so the check below would prove little" >&2; exit 1; }; \
 	for binding in $$given_up; do \
@@ -4116,6 +4216,23 @@ chart-check:
 		echo "$$plain" | sed "$$plant" | $(PY) tools/check_kubernetes_rights.py default 2>/dev/null \
 			&& { echo "chart-check FAILED: T-K passed the defaults' render with a verb planted ($$plant), so it proves nothing" >&2; exit 1; }; \
 	done; true
+	@# A start-up Job's rights are there whenever its Job is
+	@# (tools/chart_job_grants.py): made at an install, an upgrade and a
+	@# rollback, after the preflight, carrying the release's revision, under a
+	@# name chart 0.1.988's Jobs do not delete (CI run 51541545223). At the
+	@# defaults and in the ha profile; red with the rollback's hook taken out of
+	@# the defaults' render.
+	@$(PY) tools/chart_job_grants.py --self-test >/dev/null || { $(PY) tools/chart_job_grants.py --self-test; exit 1; }
+	@base="--set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check"; \
+	render() { made="$$($(HELM_TEMPLATE) check deploy/chart "$$@" 2>&1)" \
+		|| { echo "chart-check FAILED: the grants check's render ($$*) did not render: $$made" >&2; return 1; }; \
+		printf '%s\n---\n# chart-check: a render ends\n' "$$made"; }; \
+	plain="$$(render $$base)" || exit 1; \
+	ha="$$(render $$base --set resilience.profile=ha --set key.existingSecret=k --set key.generate=false)" || exit 1; \
+	printf '%s\n%s\n' "$$plain" "$$ha" | $(PY) tools/chart_job_grants.py \
+		|| { echo "chart-check FAILED: a start-up Job can run without its rights" >&2; exit 1; }; \
+	echo "$$plain" | sed 's/,pre-rollback$$//' | $(PY) tools/chart_job_grants.py 2>/dev/null \
+		&& { echo "chart-check FAILED: the grants check passed the defaults' render with no rollback hook, so it proves nothing" >&2; exit 1; }; true
 	@# The generation floor (the restore orchestrator 5.2; M2 6.4): the chart
 	@# makes the ConfigMap, kept, and renders no `data`, so an upgrade's
 	@# merge -- or Argo CD's -- leaves a floor already written as it stands
@@ -4228,6 +4345,10 @@ chart-check:
 	@# A store's counts lowered (decided 2026-12-23): refused in ha, and with
 	@# several databases in every profile (tools/chart_counts.py).
 	@$(PY) tools/chart_counts.py .chart-scratch $(HELM_TEMPLATE)
+	@# Each store and the conductor reads its own broker login, no pod reads
+	@# the shared one, and the chart sets a password for every user the
+	@# broker's configuration names (tools/chart_broker_logins.py).
+	@$(PY) tools/chart_broker_logins.py $(HELM_TEMPLATE)
 	@# Step 3d, stage B (section 6.3; MERIDIAN_BOR_PARTITIONS ruled
 	@# 2026-11-13): bor.partitions, 1 by default, told to every bor member
 	@# and the migrate Job, which makes the partitions' head rows; 0 and 65
@@ -5064,17 +5185,19 @@ install-hooks:
 
 # Migration before start, because a starting runtime verifies the street store's
 # schema and refuses to serve against one it does not recognise. One command
-# per release rather than every process racing to apply the same change.
+# per release rather than every process racing to apply the same change. The
+# conductor's first: it makes the ownership record, in which each store's
+# then seeds that store's seat.
 migrate: network
 	@DOCKER_BUILDKIT=1 $(DOCKER) build -q -t $(RUNTIME_IMAGE) . >/dev/null
 	@$(BROKER_CONFIG) --instances /w/deploy/nats/dev-instances.json \
 		--dev-users /w/deploy/nats/dev-users.json --out /w/deploy/nats/dev.conf
 	@$(COMPOSE) up -d postgres >/dev/null
+	@$(COMPOSE) run --rm --build -T conductor meridian-conductor migrate
 	@$(COMPOSE) run --rm --build -T instrument meridian-instrument migrate
 	@$(COMPOSE) run --rm --build -T street meridian-street migrate
 	@$(COMPOSE) run --rm --build -T bor meridian-bor migrate
 	@$(COMPOSE) run --rm --build -T lake meridian-lake migrate
-	@$(COMPOSE) run --rm --build -T conductor meridian-conductor migrate
 
 up: migrate
 	@$(COMPOSE) up --build
@@ -5130,11 +5253,16 @@ interop: network interop-image runtime-image
 	@# another version, whose heads its conductor would refuse to adopt.
 	@$(COMPOSE_TEST) --profile interop down --remove-orphans >/dev/null 2>&1 || true
 	@$(COMPOSE_TEST) up -d postgres >/dev/null 2>&1
-	@$(COMPOSE_TEST) run --rm -T instrument meridian-instrument migrate
 	@# Every service runs the one runtime image, built (or, in CI, pulled) for
 	@# this checkout before anything here starts: never an earlier run's.
-	@{ $(COMPOSE_TEST) run --rm -T street meridian-street migrate \
-	   && $(COMPOSE_TEST) run --rm -T conductor meridian-conductor migrate; } >/dev/null 2>&1 \
+	@# The conductor's schema first: it makes the ownership record, in which each
+	@# store's migrate seeds that store's seat. The book and the lake serve
+	@# nothing here; a sidecar waits for an owner map that names both.
+	@{ $(COMPOSE_TEST) run --rm -T conductor meridian-conductor migrate \
+	   && $(COMPOSE_TEST) run --rm -T instrument meridian-instrument migrate \
+	   && $(COMPOSE_TEST) run --rm -T street meridian-street migrate \
+	   && $(COMPOSE_TEST) run --rm -T bor meridian-bor migrate \
+	   && $(COMPOSE_TEST) run --rm -T lake meridian-lake migrate; } >/dev/null 2>&1 \
 		|| { echo "interop FAILED: the schema could not be applied" >&2; exit 1; }
 	@$(COMPOSE_TEST) exec -T postgres psql -U meridian -d meridian -v ON_ERROR_STOP=1 -q \
 		<e2e/interop/a-linked-account.sql >/dev/null \
@@ -5158,6 +5286,13 @@ interop: network interop-image runtime-image
 		&& MERIDIAN_DEPLOYMENT_ID=DEP-interop $(COMPOSE_TEST) --profile interop logs conductor 2>/dev/null | grep -q "the conductor is connected" \
 		&& exit 0; sleep 1; done; \
 		echo "interop FAILED: the master's stand-in or the conductor did not come up" >&2; exit 1
+	@# A sidecar binds nothing until it holds the owner map, which the conductor
+	@# answers it once it has heard the sidecar's report, sent every 30 s: at
+	@# most the minute the SDK waits for its sidecar.
+	@for i in $$(seq 1 60); do \
+		[ "$$(MERIDIAN_DEPLOYMENT_ID=DEP-interop $(COMPOSE_TEST) --profile interop logs --no-color sidecar sidecar-operations sidecar-operations-unscoped 2>/dev/null | grep -c "the sidecar is serving")" -ge 3 ] \
+		&& exit 0; sleep 1; done; \
+		echo "interop FAILED: the three sidecars did not all serve within 60 s" >&2; exit 1
 	@# --no-deps: everything the suite reaches is up already, and the three
 	@# sidecars share the custody one's network namespace. A run that started
 	@# its dependencies could recreate that sidecar -- Compose 2.37.1 to 2.38.x
@@ -5253,10 +5388,11 @@ e2e-book: network interop-image runtime-image
 		|| { echo "no SDK at $(SDK); set SDK=<path to meridian-python>" >&2; exit 1; }
 	@$(COMPOSE_TEST) --profile book down -v --remove-orphans >/dev/null 2>&1 || true
 	@$(COMPOSE_TEST) up -d postgres >/dev/null 2>&1
-	@{ $(COMPOSE_TEST) run --rm -T instrument meridian-instrument migrate \
+	@{ $(COMPOSE_TEST) run --rm -T conductor meridian-conductor migrate \
+	   && $(COMPOSE_TEST) run --rm -T instrument meridian-instrument migrate \
 	   && $(COMPOSE_TEST) run --rm -T street meridian-street migrate \
 	   && $(COMPOSE_TEST) run --rm -T bor meridian-bor migrate \
-	   && $(COMPOSE_TEST) run --rm -T conductor meridian-conductor migrate; } >.e2e-book.log 2>&1 \
+	   && $(COMPOSE_TEST) run --rm -T lake meridian-lake migrate; } >.e2e-book.log 2>&1 \
 		|| { echo "e2e-book FAILED: the schema could not be applied; see .e2e-book.log" >&2; exit 1; }
 	@$(COMPOSE_TEST) exec -T postgres psql -U meridian -d meridian -v ON_ERROR_STOP=1 -q \
 		<e2e/book/accounts.sql >/dev/null \
@@ -5283,6 +5419,13 @@ e2e-book: network interop-image runtime-image
 		sleep 1; \
 	done; \
 	[ -n "$$ready" ] || { echo "e2e-book FAILED: the book, the street store and the instrument store did not all serve within 60 s; see .e2e-book.log" >&2; exit 1; }
+	@# Then each sidecar, which binds nothing until it holds the owner map: at
+	@# most the minute the SDK waits for its sidecar.
+	@ready=; for i in $$(seq 1 60); do \
+		[ "$$($(COMPOSE_TEST) --profile book logs --no-color sidecar-book sidecar-book-operations sidecar-book-reporting sidecar-book-unscoped 2>/dev/null | grep -c "the sidecar is serving")" -ge 4 ] && { ready=1; break; }; \
+		sleep 1; \
+	done; \
+	[ -n "$$ready" ] || { echo "e2e-book FAILED: the four sidecars did not all serve within 60 s; see .e2e-book.log" >&2; exit 1; }
 	@# --no-deps, as interop: everything the suite reaches is up already, and a
 	@# run that converged its dependencies could recreate sidecar-book under
 	@# Compose 2.38.x and leave the suite in a namespace nothing answers in.

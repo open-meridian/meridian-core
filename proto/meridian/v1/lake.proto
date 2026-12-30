@@ -974,7 +974,9 @@ message OutcomesRecordedEvent {
 // the deployment's default, named datasets, or every entitled dataset side by
 // side. None set is the default.
 message SourceChoice {
-  // The deployment's priority for the data type and kind, with failover.
+  // The deployment's priority for the data type and kind, with failover. For
+  // outcomes, an unset choice answers every entitled dataset, never a
+  // priority with failover.
   bool default = 1;
 
   // These datasets, in this order: 0 to 16.

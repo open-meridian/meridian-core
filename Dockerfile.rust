@@ -66,11 +66,16 @@ COPY tools/with-sccache.sh /usr/local/bin/with-sccache
 # Smaller build caches on the VM's one disk, which the gates and the dev
 # deployment share: no incremental state, which a fresh build never reuses
 # across stages, and line tables alone for debug builds and tests, so a
-# stack trace stays readable at about half the artifacts' size.
+# stack trace stays readable at about half the artifacts' size. And the linker
+# compresses them in every binary it writes, where they were half of each and
+# each is on the disk twice (the target cache and the tests image): std reads
+# them so, and a stack trace names the same files and lines. By target, for
+# the two the gate builds on; the release build (Dockerfile) sets no flags.
 ENV CARGO_INCREMENTAL=0 \
     CARGO_PROFILE_DEV_DEBUG=line-tables-only \
     CARGO_PROFILE_TEST_DEBUG=line-tables-only \
-    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=lld"
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=lld -C link-arg=-Wl,--compress-debug-sections=zlib" \
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-Wl,--compress-debug-sections=zlib"
 WORKDIR /w
 # Every cargo run against the shared target cache, wrapped: each source's time
 # set from what the cache last saw of its content, so another checkout's build
