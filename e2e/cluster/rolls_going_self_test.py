@@ -23,19 +23,21 @@ NEW, LATER = f"{FULL}-launcher-57b685bb4f-kfxlr", f"{FULL}-launcher-57b685bb4f-p
 RULE = "no pod of this checkout's release took a Lease once the watch saw it going"
 
 
-def rolled_back(image=OURS, one_look=False, taker=STANDBY):
+def rolled_back(image=OURS, one_look=False, taker=STANDBY, kept=True, gone=False):
     """The launcher's rollback as the watch saw it, a look each: its
     standby going, then (`one_look`: at that same look) holding the Lease
     its writer let go, then gone, and a published pod holding. `image` is
-    the standby's; `taker` who took the Lease the writer let go."""
+    the standby's; `taker` who took the Lease the writer let go; `kept`
+    false and it gave the Lease up by the look after its take, a published
+    pod holding; `gone` and it was gone by that look, the Lease naming it."""
     def old(name, going=False):
         return pod(name, image if name == STANDBY else OURS, going=going, component="launcher")
     new = [pod(NEW, THEIRS, component="launcher"), pod(LATER, THEIRS, component="launcher")]
     looks = [([old(WRITER), old(STANDBY)], WRITER),
              ([old(WRITER), old(STANDBY, going=True), *new], taker if one_look else WRITER),
              ([old(WRITER, going=True), old(STANDBY, going=True), *new], taker),
-             ([old(STANDBY, going=True), *new], taker),
-             (new, taker),
+             (new if gone else [old(STANDBY, going=True), *new], taker if kept else NEW),
+             (new, taker if kept else NEW),
              (new, NEW)]
     with mock.patch.object(rolls, "Rolls", rolls_going.Rolls):
         return driven([(pods, {"launcher": holder}) for pods, holder in looks], leased=("launcher",), stepping=())[0]
@@ -49,8 +51,21 @@ def a_pod_of_this_release_that_takes_a_lease_while_going_is_a_fault(holds):
     """The planted fault, through `Rolls` as the run drives it."""
     said = judged(rolled_back())
     holds(len(said) == 1 and not said[0][0]
-          and f"{STANDBY} took the launcher's Lease between +1s and +2s, seen going +1s" in said[0][1], True,
+          and f"{STANDBY} took the launcher's Lease between +1s and +2s, seen going +1s, and gone +4s, the Lease still naming it" in said[0][1],
+          True,
           f"the rollback of 162943495527: grl94, seen going, then holding the launcher's Lease, is a fault ({said})")
+
+
+def a_take_in_flight_when_the_stop_lands_is_given_up_and_no_fault(holds):
+    """Ruled 2026-11-15: the take finishes and the Lease is given up."""
+    s = rolled_back(kept=False)
+    told = [note for note in s.noted if STANDBY in note and "gave it up by the next look" in note
+            and note.endswith("; not judged")]
+    holds(judged(s) == [(True, f"the roll: {RULE}")] and len(told) == 1, True,
+          f"seen going, then holding at one look alone: a take in flight, printed, not judged ({judged(s)} {s.noted})")
+    said = judged(rolled_back(gone=True))
+    holds(len(said) == 1 and not said[0][0] and "gone +3s, the Lease still naming it" in said[0][1], True,
+          f"gone at the look after its take, the Lease still naming it, is a fault ({said})")
 
 
 def only_what_the_watch_shows_is_judged(holds):
@@ -71,7 +86,7 @@ def a_pod_made_again_under_its_name_is_a_new_pod(holds):
     first = {"at": 100.0, "pods": {"lake-0": {"going": True}}}
     events = [{"at": 101.0, "what": "made", "who": "lake-0", "images": [OURS], "after": 100.0},
               {"at": 103.0, "what": "holder", "who": f"{FULL}-lake", "held": "lake-0", "after": 102.0}]
-    roll = {"first": first, "events": events, "pods": {"lake-0": {"images": [OURS]}}}
+    roll = {"first": first, "events": events, "pods": {"lake-0": {"images": [OURS]}}, "last": {"at": 104.0}}
     holds(rolls_going.taken_while_going(roll, ["lake"], OURS, FULL) == ([], []), True,
           "a pod made again since it was seen going is not that pod")
     roll["events"] = events[1:]
@@ -91,6 +106,7 @@ def the_ha_upgrade_run_holds_every_roll_to_it(holds):
 
 def self_test(holds):
     a_pod_of_this_release_that_takes_a_lease_while_going_is_a_fault(holds)
+    a_take_in_flight_when_the_stop_lands_is_given_up_and_no_fault(holds)
     only_what_the_watch_shows_is_judged(holds)
     a_pod_made_again_under_its_name_is_a_new_pod(holds)
     the_ha_upgrade_run_holds_every_roll_to_it(holds)
