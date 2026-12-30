@@ -17,6 +17,7 @@ import moved_self_test
 import rolls_going_self_test
 import rolls_lapsed_self_test
 import rolls_login_self_test
+import rolls_proof_self_test
 import rolls_self_test
 import rolls_times_self_test
 import standing_words_self_test
@@ -1482,6 +1483,7 @@ def self_test():
     rolls_login_self_test.self_test(holds)
     ended_ahead_self_test.self_test(holds)
     standing_words_self_test.self_test(holds)
+    rolls_proof_self_test.self_test(holds)
     moved_self_test.self_test(holds)
     footprint_pods.self_test(holds)
     for line in failed:

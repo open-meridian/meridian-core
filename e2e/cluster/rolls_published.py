@@ -184,11 +184,31 @@ def ended_on(lines):
     return [], "", ""
 
 
+def earlier(said, whole):
+    """Of an ended container's log, the lines before the last `said` the
+    watch keeps of it (rolls.BEFORE) that a proof looks for: its word that
+    it holds the Lease, and that it took its seat, in the order said. A
+    writer says each once, at its take, and may write on for longer than the
+    kept lines reach (the ha upgrade run of 2026-12-30 on this checkout at
+    6aa7246f: the published lake, fenced 5 minutes 52 s after its take, its
+    400 kept lines beginning 3 minutes 53 s before, was refused, and the
+    conductor fenced the same way with 218 lines was allowed). `whole`
+    reads the log again with no cut, as much as the kubelet has of it, a
+    file it rotates at its size: asked once, at the restart, and only where
+    the kept lines may not be all of it. A read that does not end with the
+    kept lines is of another container, or none, and gives nothing."""
+    lines = whole()
+    cut = len(lines) - len(said)
+    return [line for line in lines[:cut] if HOLDS in line or SEATED in line] if cut > 0 and lines[cut:] == said else []
+
+
 def proof(component, event):
     """`(whose, the error)`: the error that shows why a published writer
     ended, and the set whose pod's replacement it came of. No error where
-    none shows it."""
+    none shows it. Its word that it holds the Lease, and of its seat, are
+    looked for in its whole log (`earlier`); the error in its last lines."""
     before, who, error = ended_on(event["said"])
+    before = [*event.get("earlier", ()), *before]
     whose, cause = ("broker", STREAM) if STREAM.search(error) else ("database", CUT)
     of, first, cause = {1: (f"meridian_{component}", HOLDS, cause),
                         75: ("meridian_member::member", SEATED, FENCED)}.get(event["exit"], ("", "", None))

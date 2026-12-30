@@ -77,7 +77,7 @@ from broker_logins import by_its_own_login
 from ended_ahead import SCHEMA_AHEAD, UNRETRIEVABLE, ended_ahead, judged_in  # noqa: F401 (rollout.py reads SCHEMA_AHEAD here)
 from refusals import AT_THE_LOGIN, NO_CONNECTION, REFUSED_AT_THE_LOGIN, at_its_first_connection, login_refused, placed_in_a_roll
 from rolled_forward import taken_at
-from rolls_published import Published
+from rolls_published import Published, earlier
 from standing_words import carried, left_standing, standing_from
 
 DELETION_COST = "controller.kubernetes.io/pod-deletion-cost"
@@ -1172,6 +1172,8 @@ class Watch:
         for event in changed(roll["last"] or now, now):
             if event["what"] == "restarted":
                 event["said"] = self.lines(event["who"], "-c", event["container"], "--previous", f"--tail={BEFORE}")
+                if len(event["said"]) >= BEFORE:  # cut, it may be: a writer's proof is said at its take (rolls_published.py)
+                    event["earlier"] = earlier(event["said"], lambda: self.lines(event["who"], "-c", event["container"], "--previous"))
                 if now["pods"][event["who"]]["job"]:
                     self.job_said(event["who"], event["said"])
             elif event["what"] in ("ready", "not ready") and not event["going"]:
