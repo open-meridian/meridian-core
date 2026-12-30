@@ -182,6 +182,7 @@ class Logins:
         those a fault at once. `watched` is the roll's watch and the
         published chart's version."""
         import rolls_going  # here: rolls.py reads this module as it is read
+        now = self.clock()  # before the Leases are read: a Lease is never judged past as of a later time
         (roll, version), leases, pods, waits = watched, self._leases(), self.pods(), []
         there = {p["metadata"]["name"] for p in pods}
         for lease in leases:
@@ -191,10 +192,10 @@ class Logins:
             holder = (spec.get("holderIdentity") or "").split("_", 1)[0]
             last = [e for e in roll["events"] if e["what"] == "holder" and e["who"] == name][-1:]
             took = next(((e, seen) for e, seen in rolls_going.taken_going(roll, {name})
-                         if last and e is last[0] and e["held"] == holder), None)
+                         if last and e is last[0] and e["held"] == holder and rolls_going.going_before(e, seen)), None)
             why, until = rolls_published.gone_holder(
-                version, spec, bool(holder) and holder not in there, roll["pods"].get(holder, {}).get("images", []),
-                self.theirs, took, self.clock())
+                version, name, spec, bool(holder) and holder not in there, roll["pods"].get(holder, {}).get("images", []),
+                self.theirs, took, now)
             if why:
                 return []
             began = roll["first"]["at"]
@@ -204,7 +205,7 @@ class Logins:
         if waits:
             waited = max(0.0, max(until for until, _ in waits) - self.clock())
             self.wait(waited)
-            return [f"{line}, and a look: waited {waited:.1f}s and judged again" for _, line in waits]
+            return [f"{line}, and two looks: waited {waited:.1f}s and judged again" for _, line in waits]
         return []
 
     def _seated(self, when, watched=None):

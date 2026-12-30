@@ -56,11 +56,13 @@ here):
   let go and is ended holding it, where this checkout's hears the stop and
   takes nothing (merge queue run 52657159698). A fifth lack. Allowed where
   the pod is gone, was on the published release's image, and the watch of
-  that roll saw it going when it took the Lease: the check then waits until
-  the Lease has lapsed by its own renewTime and leaseDurationSeconds, and a
-  standby's look after, and judges again, a pod of this checkout's holding
-  it then or a fault. A Lease already past its own renewTime and duration
-  that still names the pod is a fault at once, and so is any other holder.
+  that roll saw it going at a look before the one that saw it hold the
+  launcher's Lease, no other component's: the check then waits until the
+  Lease's own renewTime and leaseDurationSeconds and two looks have passed
+  -- a standby counts the lapse from when it saw the last renewal, a look
+  late at most, and finds it at a look (lease.rs) -- and judges once, a pod
+  of this checkout's holding it then or a fault. Past that moment and still
+  naming the pod, it is a fault at once, and so is any other holder.
 
 Nothing of this checkout's image is asked here. rolls.py holds each other
 restart to its rules, and prints each allowed one with its line.
@@ -90,8 +92,11 @@ GAVE_BACK = "its seat take was refused: giving its lease back"
 TIMELINE = "reached the database on a new timeline"
 # A Lease's duration, in seconds, as the chart sets it (deploy/chart/values.yaml).
 LASTS = 6.0
-# A standby's look at a Lease it waits for, one a second (rolls.py, MOVES_WITHIN).
-LOOK = 1.0
+# A standby's look at a Lease it waits for: twice a renewal (crates/member/src/lease.rs,
+# `look_every`), the chart's leases.renewSeconds being 2 (deploy/chart/values.yaml).
+LOOK = 2 / 2
+# The one component whose gone holder is waited out (`gone_holder`).
+LAUNCHER = "-launcher"
 FENCED = re.compile(r"stepping down: .*why=\"(another member .*holds the lease|the store's epoch is \d+, past|"
                     r".*was fenced)")
 # The lake's own words, then what the bus says of a client not made: the
@@ -134,25 +139,27 @@ def lapsed(version):
     return ""
 
 
-def gone_holder(version, spec, gone, images, theirs, took, now):
-    """A Lease (`spec`) named for a pod that is not this checkout's, at the
+def gone_holder(version, lease, spec, gone, images, theirs, took, now):
+    """A Lease (`lease`, `spec`) named for a pod that is not this checkout's, at the
     check after the upgrade: `(why it is a fault at once, when to judge it
     again)`, the second where the first is empty. `gone` is whether the pod
     is no longer there, `images` what the roll's watch kept of it, `theirs`
     the published release's images, `took` the take the watch saw it make
-    while going (rolls_going.py, `taken_going`), `now` the clock's seconds.
-    Every time is the Lease's own."""
+    after a look saw it going (rolls_going.py, `going_before`), `now` the
+    clock's seconds, read before the Lease was. Every time is the Lease's
+    own, and the look the product's."""
     late = lapsed(version)
     renewed, lasts = when(f"{spec.get('renewTime') or ''} "), spec.get("leaseDurationSeconds")
-    why = ("its holder is still there" if not gone
-           else "the watch of the roll was not handed over, or did not see it take the Lease while going" if took is None
+    why = ("no Lease of the launcher's" if not lease.endswith(LAUNCHER)
+           else "its holder is still there" if not gone
+           else "the watch of the roll was not handed over, or saw it going at no look before its take" if took is None
            else "its holder was not on the published release's image" if not set(images) & set(theirs)
            else late if late
            else "the Lease says no renewTime and duration of its own"
            if renewed is None or not isinstance(lasts, (int, float)) or lasts <= 0
-           else f"{now - renewed - lasts:.1f}s past its own renewTime and duration, and still naming it"
-           if now > renewed + lasts else "")
-    return why, None if why else renewed + lasts + LOOK
+           else f"{now - renewed - lasts:.1f}s past its own renewTime and duration, more than two looks, and still naming it"
+           if now > renewed + lasts + 2 * LOOK else "")
+    return why, None if why else renewed + lasts + 2 * LOOK
 
 
 def ended_on(lines):
