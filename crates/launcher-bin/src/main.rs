@@ -29,7 +29,7 @@ use meridian_launcher_bin::launcher::{
     with_shards, Kind, Objects, Removal, Shapes, StorageShapes, Workloads, CREATE_PLUGIN,
     REMOVE_PLUGIN,
 };
-use meridian_member::{bus_from_env, required, shutdown, var, Ready};
+use meridian_member::{bus_from_env, required, var, Ready};
 use prost::Message;
 
 fn main() {
@@ -501,8 +501,19 @@ fn run() -> Result<(), String> {
         .build()
         .map_err(|failed| failed.to_string())?
         .block_on(async {
+            // Told to stop, heard from here on, before the bus and the wait:
+            // a standby told to stop holds nothing and stops at once, and a
+            // stop that lands while it takes the lease lets the take finish,
+            // then gives the lease up (ruled 2026-11-15). Unheard, a standby
+            // went on looking through its whole termination grace, took the
+            // lease its writer had let go, and was ended holding it (CI
+            // 52657159698).
+            let mut told = meridian_member::stopping();
             let bus = bus_from_env(&instance_id).await?;
-            let holding = member.wait_to_write(&bus).await?;
+            let Some(holding) = member.wait_to_write_unless(&bus, &mut told).await? else {
+                tracing::info!("stopping");
+                return Ok(());
+            };
             // The launcher keeps no store, so no epoch: its lease alone says
             // which member launches, and a member that loses it stops. Told to
             // stop it is drained, with no fence to stop (M5 5.5): a plugin's
@@ -573,8 +584,12 @@ fn run() -> Result<(), String> {
                 }
             });
             tracing::info!(instance_id, "the launcher is serving");
-            ready.serving_on(&bus).await;
-            shutdown().await;
+            // A stop heard since the take -- while the live plugins were
+            // removed, or while the broker does not hold its subscriptions
+            // yet -- is kept, and answered here by letting the lease go.
+            if ready.serving_on_unless(&bus, &mut told).await {
+                drop(told.wait_for(|told| *told).await);
+            }
             tracing::info!("stopping");
             holding.release().await;
             Ok(())

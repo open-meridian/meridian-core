@@ -4,5 +4,7 @@
 
 pub mod launcher;
 pub mod not_served;
+#[cfg(test)]
+mod told_to_stop;
 
 pub use meridian_member::*;
