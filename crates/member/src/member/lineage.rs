@@ -17,7 +17,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use meridian_bus::read_after::Head;
-use meridian_bus::{Bus, Subscription};
+use meridian_bus::{Bus, BusError, Subscription};
+use meridian_pb::v1::RefusalReason;
 use prost::Message as _;
 
 use super::followed::Epochs;
@@ -348,7 +349,10 @@ impl Lineage<'_> {
                 // record's: held from the record's head, as one lost is
                 // (CI 42965355676: the conductor's standby, asking for ever,
                 // stayed unready).
-                Err(failed) if failed.contains("handler for") => {
+                //
+                // One that said "not now" said nothing of the lineage: asked
+                // again, as a read unanswered is (CTO 1228f, F5).
+                Err(failed) if !failed.not_now && failed.words.contains("handler for") => {
                     match holds(self.bus, domain, &partition, i64::MAX as u64, None).await {
                         Ok((_, head)) => {
                             tracing::warn!(domain, partition, %failed, "what this member applied could not be read back from the record: held from its head");
@@ -415,6 +419,38 @@ pub(super) fn hand_to_read_back(
     *unchecked_since = Some(unchecked_since.map_or(since, |was| was.min(since)));
 }
 
+/// Why the record was not read.
+pub(super) struct NotRead {
+    pub(super) words: String,
+    /// Whether the writer refused for now: with a retry-after, or as past
+    /// its caller's deadline or for load.
+    not_now: bool,
+}
+
+impl std::fmt::Display for NotRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.words)
+    }
+}
+
+impl From<BusError> for NotRead {
+    fn from(failed: BusError) -> Self {
+        let passing = [RefusalReason::DeadlinePassed, RefusalReason::Overloaded];
+        let not_now = match &failed {
+            BusError::HandlerFailed { detail, .. } => {
+                meridian_bus::refusal_retry_after(detail).is_some()
+                    || meridian_bus::read_refusal(detail)
+                        .is_some_and(|(said, _)| passing.iter().any(|one| *one as i32 == said))
+            }
+            _ => false,
+        };
+        Self {
+            words: failed.to_string(),
+            not_now,
+        }
+    }
+}
+
 /// Whether the record still holds what a follower stands at in a partition,
 /// and its head: the change it last applied read back from the writer, the
 /// same sequence, epoch and body, and the record's head not below where it
@@ -426,7 +462,7 @@ pub(super) async fn holds(
     partition: &str,
     at: u64,
     applied: Option<&Applied>,
-) -> Result<(bool, u64), String> {
+) -> Result<(bool, u64), NotRead> {
     let ask = |after: u64| meridian_changes::ReadChangesRequest {
         partition: partition.to_string(),
         after_sequence: after,
@@ -441,15 +477,16 @@ pub(super) async fn holds(
                 None,
                 Some(Duration::from_secs(5)),
             )
-            .await
-            .map_err(|failed| failed.to_string())?;
-        meridian_changes::ReadChangesReply::decode(body.as_slice())
-            .map_err(|failed| failed.to_string())
+            .await?;
+        meridian_changes::ReadChangesReply::decode(body.as_slice()).map_err(|failed| NotRead {
+            words: failed.to_string(),
+            not_now: false,
+        })
     };
     let after = applied.map_or(at, |(sequence, _, _)| sequence.saturating_sub(1));
     let reply = match call(ask(after)).await {
         Ok(reply) => reply,
-        Err(failed) if meridian_changes::is_behind(&failed) => {
+        Err(failed) if meridian_changes::is_behind(&failed.words) => {
             let head = call(ask(i64::MAX as u64)).await?.head;
             return Ok((false, head));
         }

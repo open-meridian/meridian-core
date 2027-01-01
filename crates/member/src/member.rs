@@ -2921,10 +2921,10 @@ async fn read_again(
                 behind.gaps,
                 domain,
                 partition,
-                &failed,
+                &failed.words,
                 "a partition first heard whose page was refused could not be held from the record's head",
             );
-            return (!timed_out(&failed), false);
+            return (!timed_out(&failed.words), false);
         }
     };
     let struck = following.is_some_and(|following| {
@@ -3358,7 +3358,9 @@ async fn read_to_head(
                     }
                 }
                 let last = reached.last.as_ref().or(applied);
-                let (kept, head) = holds(bus, domain, partition, after, last).await?;
+                let (kept, head) = holds(bus, domain, partition, after, last)
+                    .await
+                    .map_err(|failed| failed.words)?;
                 if !kept {
                     return Err(format!(
                         "{LINEAGE}: {after} at epoch {through}, the record's head {head} at epoch {rising}"

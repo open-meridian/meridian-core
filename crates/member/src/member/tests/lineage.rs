@@ -7,6 +7,7 @@ use super::*;
 
 mod deposed;
 mod marked;
+mod not_now;
 mod prompted;
 
 fn at(generation: u32, epoch: u64, sequence: u64) -> Head {
