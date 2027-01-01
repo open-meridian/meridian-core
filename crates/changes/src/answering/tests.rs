@@ -179,3 +179,153 @@ fn require_goes_over_tls_where_it_is_offered() {
 fn require_is_refused_where_it_is_not() {
     assert_eq!(began("require", false), None);
 }
+
+/// How long after its caller's own end an ask may still be out: the host.
+const LATE: Duration = Duration::from_millis(250);
+
+/// A server of as many sessions as are asked for, in the clear, that answers
+/// each query until it falls silent; then it keeps its end and says nothing.
+struct Stops {
+    port: u16,
+    silent: Arc<AtomicBool>,
+    /// How many connections it was asked for.
+    asked: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Stops {
+    /// Each answer `after` its query.
+    fn answering(after: Duration) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stops = Self {
+            port: listener.local_addr().unwrap().port(),
+            silent: Arc::default(),
+            asked: Arc::default(),
+        };
+        let (silent, asked) = (Arc::clone(&stops.silent), Arc::clone(&stops.asked));
+        thread::spawn(move || {
+            for client in listener.incoming() {
+                asked.fetch_add(1, Ordering::SeqCst);
+                let (mut client, silent) = (client.unwrap(), Arc::clone(&silent));
+                thread::spawn(move || {
+                    let mut answer: &[u8] = b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I";
+                    while client.read(&mut [0; 512]).is_ok_and(|read| read > 0) {
+                        thread::sleep(after);
+                        if silent.load(Ordering::SeqCst) {
+                            continue;
+                        }
+                        if client.write_all(answer).is_err() {
+                            return;
+                        }
+                        answer = b"I\0\0\0\x04Z\0\0\0\x05I";
+                    }
+                });
+            }
+        });
+        stops
+    }
+
+    fn falls_silent(&self) {
+        self.silent.store(true, Ordering::SeqCst);
+    }
+
+    /// `size` sessions at most on it, one opened and answered.
+    fn pool(&self, size: u32) -> (Sessions, Session) {
+        let port = self.port;
+        let url = format!("host=localhost hostaddr=127.0.0.1 port={port} user=u sslmode=disable");
+        let pool = r2d2::Pool::builder().max_size(size).min_idle(Some(0));
+        let answers = Answers::of("database 7");
+        let pool = Sessions::new(pool, url.parse().unwrap(), made().1, answers).unwrap();
+        let session = pool.get().unwrap();
+        (pool, session)
+    }
+}
+
+/// An ask of `pool` by a caller with `left`, refused no later than it ends.
+fn refused_in_time(pool: &Sessions, left: Duration) {
+    let began = std::time::Instant::now();
+    let asked = until(Deadline::after(left), || pool.get().map(drop));
+    let took = began.elapsed();
+    assert!(asked.is_err(), "given a session");
+    assert!(took < left + LATE, "out {took:?} of {left:?}");
+}
+
+const SHORT: Duration = Duration::from_millis(500);
+
+/// Every session held as the server stops, and nobody asks for longer than
+/// 500 ms: each is refused at its own end, and the looks they start mark the
+/// database, within the bound it is quiet for and a look's.
+#[test]
+fn a_stopped_server_is_marked_by_short_callers_with_every_session_held() {
+    let server = Stops::answering(Duration::ZERO);
+    let (pool, session) = server.pool(1);
+    let _held = std::mem::ManuallyDrop::new(session);
+    server.falls_silent();
+    let began = std::time::Instant::now();
+    while pool.answers().refusal().is_none() {
+        refused_in_time(&pool, SHORT);
+        let out = began.elapsed();
+        assert!(out < ANSWERS_WITHIN * 2 + SHORT + LATE, "unmarked: {out:?}");
+    }
+}
+
+/// The look goes on past the caller that started it, under no end of its:
+/// it marks the database though nobody asks again.
+#[test]
+fn a_look_goes_on_past_the_caller_that_started_it() {
+    let server = Stops::answering(Duration::ZERO);
+    let (pool, session) = server.pool(1);
+    let _held = std::mem::ManuallyDrop::new(session);
+    server.falls_silent();
+    thread::sleep(ANSWERS_WITHIN);
+    refused_in_time(&pool, SHORT / 5);
+    assert_eq!(pool.answers().refusal(), None);
+    thread::sleep(ANSWERS_WITHIN);
+    assert!(pool.answers().refusal().is_some());
+}
+
+/// Many that wait at once start one look.
+#[test]
+fn many_waiters_start_one_look() {
+    let server = Stops::answering(Duration::ZERO);
+    let (pool, session) = server.pool(1);
+    let _held = std::mem::ManuallyDrop::new(session);
+    server.falls_silent();
+    thread::sleep(ANSWERS_WITHIN);
+    let before = server.asked.load(Ordering::SeqCst);
+    thread::scope(|threads| {
+        for _ in 0..8 {
+            threads.spawn(|| refused_in_time(&pool, SHORT));
+        }
+    });
+    assert_eq!(server.asked.load(Ordering::SeqCst) - before, 1);
+}
+
+/// A look whose thread does not start is none: it marks nothing, and the
+/// next ask may look.
+#[test]
+fn a_look_that_does_not_start_marks_nothing() {
+    let server = Stops::answering(Duration::ZERO);
+    let (pool, session) = server.pool(1);
+    let _held = std::mem::ManuallyDrop::new(session);
+    server.falls_silent();
+    let before = server.asked.load(Ordering::SeqCst);
+    let more_than_there_is = thread::Builder::new().stack_size(1 << 62);
+    pool.opens.look_on(more_than_there_is, None);
+    thread::sleep(ANSWERS_WITHIN + LATE);
+    assert_eq!(server.asked.load(Ordering::SeqCst), before);
+    assert_eq!(pool.answers().refusal(), None);
+    assert!(!pool.answers().said().looking);
+}
+
+/// Held by statements past the bound, a database that answers each look is
+/// never marked by callers that leave before it does.
+#[test]
+fn a_database_that_answers_is_not_marked_by_callers_gone_before_its_look() {
+    let server = Stops::answering(SHORT / 5);
+    let (pool, _held) = server.pool(1);
+    let began = std::time::Instant::now();
+    while began.elapsed() < ANSWERS_WITHIN * 3 {
+        refused_in_time(&pool, SHORT / 10);
+        assert_eq!(pool.answers().refusal(), None);
+    }
+}

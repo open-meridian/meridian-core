@@ -5,8 +5,9 @@
 //! for [`ANSWERS_WITHIN`] and nothing has been heard from it since: worked
 //! out at each ask, never a flag a loop clears. A check is an ask no lock or
 //! statement delays: the empty query a session is given at checkout, a
-//! connection being opened, or one look by a waiter that finds no free
-//! session and has heard nothing for the bound ([`Sessions::get`]). A
+//! connection being opened, or one look, started by a waiter that finds no
+//! free session and has heard nothing for the bound ([`Sessions::get`]) and
+//! made on a thread of its own, under no caller's time. A
 //! statement marks nothing. Heard is the server's: its bytes, its reset or
 //! its close, not a wait this member or its kernel ends. While it is not
 //! answering, asks are refused at once by its name, one at a time let
@@ -28,7 +29,7 @@ use std::future::Future;
 use std::io;
 use std::pin::{pin, Pin};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, Thread};
 use std::time::Duration;
@@ -165,7 +166,7 @@ struct Said {
     unanswered: Option<Deadline>,
     /// The end of the bound since it was last heard from.
     quiet: Deadline,
-    /// Whether one ask looks.
+    /// Whether a look is under way.
     looking: bool,
 }
 
@@ -231,10 +232,18 @@ impl Answers {
     }
 }
 
-/// The one ask that looks; the next may once it is dropped.
-struct Looking<'a>(&'a Answers);
+/// The one look under way; the next may be once it is dropped.
+struct Looking(Arc<Answers>);
 
-impl Drop for Looking<'_> {
+impl Looking {
+    /// None where another is under way.
+    fn begun(answers: &Arc<Answers>) -> Option<Self> {
+        let before = std::mem::replace(&mut answers.said().looking, true);
+        (!before).then(|| Self(Arc::clone(answers)))
+    }
+}
+
+impl Drop for Looking {
     fn drop(&mut self) {
         self.0.said().looking = false;
     }
@@ -425,14 +434,11 @@ impl Sessions {
         Err(NoSession::Busy(busy))
     }
 
-    /// One look at the database outside the pool, by one ask at a time:
-    /// refused by its name where it is not answering after it, or while
-    /// another looks.
+    /// One look at the database outside the pool, waited for by the ask that
+    /// starts it: refused by its name where it is not answering after that,
+    /// or while another's look is under way.
     fn look(&self) -> Result<(), NoSession> {
-        if !std::mem::replace(&mut self.answers.said().looking, true) {
-            let _looking = Looking(&self.answers);
-            self.opens.look();
-        }
+        self.opens.look_on(thread::Builder::new(), UNTIL.get());
         match self.answers.refusal() {
             Some(why) => Err(NoSession::NotAnswering(why)),
             None => Ok(()),
@@ -482,6 +488,32 @@ impl Opens {
     pub fn open(&self) -> Result<postgres::Client, postgres::Error> {
         let end = Deadline::after(DATABASE_GIVE_UP);
         until(end, || self.connects(&self.config, self.watched.clone()))
+    }
+
+    /// [`Self::look`] on a thread of its own, where none is under way: it
+    /// ends by itself, whoever started it, and is waited for here until
+    /// `callers`, its caller's own end, at most. One whose thread does not
+    /// start is no look, and marks nothing.
+    fn look_on(&self, thread: thread::Builder, callers: Option<Deadline>) {
+        let answers = self.watched.answers.as_ref();
+        let Some(looking) = answers.and_then(Looking::begun) else {
+            return;
+        };
+        let (ends, ended) = mpsc::channel::<()>();
+        let opens = self.clone();
+        let started = thread.name("database-look".into()).spawn(move || {
+            opens.look();
+            drop(looking);
+            drop(ends);
+        });
+        if let Err(failed) = started {
+            tracing::warn!(%failed, "a look at a database was not started");
+        }
+        // Nothing is sent: the look's end closes the channel.
+        match callers {
+            Some(end) => drop(ended.recv_timeout(end.left())),
+            None => drop(ended.recv()),
+        }
     }
 
     /// A connection closed at the server's first byte, whatever it says, or
