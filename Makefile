@@ -522,7 +522,8 @@ licence-check-test:
 #       crossing the limit, is split; a file size_interim holds stays at its
 #       lines;
 #   S7  check-failing-first: every `Failing-First: <file>::<test name>`
-#       line names a test in a file the change touches, and a `fix-` branch
+#       line names a test defined in the code of a file the change touches,
+#       or one the change moved or reversed since, and a `fix-` branch
 #       carries one (a merge queue's run is given its pull request's branch:
 #       FAILING_FIRST_BRANCH, from CI);
 #   S7  check-quarantine: every test held out of the runs (an #[ignore], a
