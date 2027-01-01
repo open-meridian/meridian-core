@@ -16,25 +16,31 @@ impl Mover {
     /// count calls for after ([`Self::rebalance`]). Says what each move
     /// ended as, and how many it left standing.
     pub fn look(&self) -> Swept<Ended> {
-        if self.groups.several() {
-            return self.rebalanced();
-        }
-        let (ended, _, silent, unfinished) = self.finished_or_held();
-        let standing = self.left_standing(unfinished, &silent);
-        Swept { ended, standing }
+        in_one_sweep(|| {
+            if self.groups.several() {
+                return self.rebalanced();
+            }
+            let (ended, _, silent, unfinished) = self.finished_or_held();
+            let standing = self.left_standing(unfinished, &silent);
+            Swept { ended, standing }
+        })
     }
 
     /// How many of `left`, the ranges a sweep did not finish the moves of,
     /// it leaves standing ([`looks::left_standing`]): asked under the lock
-    /// every move takes, so none of this mover's own is under way. All of
-    /// them where the record did not answer the sweep: it is asked no more.
+    /// every move takes, so none of this mover's own is under way. Where the
+    /// record did not answer the sweep it is asked no more: all of them
+    /// stand, and with none seen left, how many do is not known.
     fn left_standing(&self, left: Option<BTreeSet<String>>, silent: &Silent) -> Option<usize> {
         let left = left?;
-        let Some((open, seated)) = self.record.as_ref().filter(|_| !left.is_empty()) else {
+        let Some((open, seated)) = self.record.as_ref() else {
             return Some(0);
         };
         if silent.record {
-            return Some(left.len());
+            return (!left.is_empty()).then_some(left.len());
+        }
+        if left.is_empty() {
+            return Some(0);
         }
         let _alone = self.one.lock().expect("moves poisoned");
         let item = |item| Item {
@@ -50,10 +56,31 @@ impl Mover {
         Some(looks::left_standing(open, seat, seated(), left))
     }
 
+    /// What [`looks::sweep_forever`] is given to be woken by this mover.
+    pub fn wake(&self) -> looks::Wake {
+        self.wake.clone()
+    }
+
+    /// The sweep woken after a move by hand of `partition` that ended in an
+    /// error, or whose abort the record does not hold yet.
+    pub(super) fn wake_after(&self, partition: &str, ran: &Result<Ended>) {
+        let stands = match ran {
+            Ok(Ended::Moved(_)) => false,
+            Ok(Ended::Aborted(..)) => {
+                let left = Some([partition.to_string()].into());
+                self.left_standing(left, &Silent::default()) != Some(0)
+            }
+            Err(_) => true,
+        };
+        if stands {
+            self.wake.wake();
+        }
+    }
+
     /// [`Self::look`]'s with several writer groups, what each move ended as
     /// alone.
     pub fn rebalance(&self) -> Vec<Ended> {
-        self.rebalanced().ended
+        in_one_sweep(|| self.rebalanced()).ended
     }
 
     /// The moves a changed count of writer groups calls for (section 6.8,

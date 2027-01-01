@@ -7,8 +7,9 @@
 //! each other where no database sees it. Every read of it here ends in
 //! [`ANSWERS_WITHIN`], whatever its server does.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -16,7 +17,7 @@ use meridian_clock::Deadline;
 
 use crate::answering::{self, Waited};
 use crate::assignment::{self, Assigned, Item, Mover};
-use crate::generation::Unread;
+use crate::generation::{said, Unread};
 use crate::last_switch;
 use crate::seat::{self, silent, silent_where_cancelled, Seat};
 use crate::token::Token;
@@ -89,10 +90,102 @@ fn whole_bound() -> Waited {
 /// Why an ask `waited` for so long is refused: where its request's end cut
 /// it short, by that, and its database is not called silent for it.
 fn not_answered(waited: Waited) -> String {
-    let words = format!("not answered within {} ms", waited.within.as_millis());
+    let words = format!("{GIVEN_UP} {} ms", waited.within.as_millis());
     match waited.by_request {
         true => format!("{}: {words}", seat::CALLERS_TIME_ENDED),
         false => words,
+    }
+}
+
+/// What an ask given up on unanswered says.
+const GIVEN_UP: &str = "not answered within";
+
+/// What an ask says that Postgres refused for a row another transaction
+/// holds locked ([`in_one_sweep`]): an answer, and not the record's silence.
+pub const ROW_LOCKED: &str =
+    "a row it reads of the ownership record is locked by another transaction";
+
+/// How long before its ask is given up on a wait for a locked row ends, for
+/// Postgres's refusal to come back in.
+const REFUSAL_COMES_BACK: Duration = Duration::from_millis(250);
+
+thread_local! {
+    /// Whether the sweep this thread asks for has found a row locked; none
+    /// where it asks for no sweep ([`in_one_sweep`]).
+    static FOUND_LOCKED: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+/// `sweep`, each read it makes of an item or a seat of the record refused by
+/// Postgres itself where another transaction holds the row it reads, before
+/// the ask is given up on: a locked row is so told from a silent record. One
+/// sweep waits for locked rows once in all: after the first found, its reads
+/// wait for none. Its changes of the record, and what is asked outside a
+/// sweep, wait as they did.
+pub fn in_one_sweep<T>(sweep: impl FnOnce() -> T) -> T {
+    asking_for(Some(Arc::default()), sweep)
+}
+
+/// `ask` made on this thread for the sweep that has `found`, if any.
+fn asking_for<T>(found: Option<Arc<AtomicBool>>, ask: impl FnOnce() -> T) -> T {
+    struct Before(Option<Arc<AtomicBool>>);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            FOUND_LOCKED.replace(self.0.take());
+        }
+    }
+    let _before = Before(FOUND_LOCKED.replace(found));
+    ask()
+}
+
+/// `ask`, for another thread to make for the sweep this one asks for.
+fn for_the_sweep<T>(ask: impl FnOnce() -> T) -> impl FnOnce() -> T {
+    let found = FOUND_LOCKED.with_borrow(Clone::clone);
+    move || asking_for(found, ask)
+}
+
+/// The one row `function` of the record answers, given `of`, which reads
+/// rows under a lock on each. In a sweep, its wait for one is bounded in the
+/// same statement, so it costs no round trip, and ends with it.
+pub(crate) fn read_locking(
+    client: &mut postgres::Client,
+    function: &str,
+    of: [&(dyn postgres::types::ToSql + Sync); 2],
+) -> Result<postgres::Row, postgres::Error> {
+    let [store, item] = of;
+    let Some(found) = FOUND_LOCKED.with_borrow(Clone::clone) else {
+        let read = format!("SELECT * FROM {function}($1, $2)");
+        return client.query_one(&read, &[store, item]);
+    };
+    let waits = match found.load(Ordering::SeqCst) {
+        true => Duration::ZERO,
+        false => answering::left()
+            .unwrap_or(ANSWERS_WITHIN)
+            .saturating_sub(REFUSAL_COMES_BACK),
+    };
+    // The function reads the bound's row, so it is called after it is set.
+    let read = format!(
+        "SELECT answer.* FROM (SELECT set_config('lock_timeout', $3, true) AS set) AS bounded
+          CROSS JOIN LATERAL
+                {function}(CASE WHEN bounded.set IS NOT NULL THEN $1::text END, $2) AS answer"
+    );
+    // At least 1 ms: 0 would be no bound.
+    let waits = waits.as_millis().max(1).to_string();
+    let answer = client.query_one(&read, &[store, item, &waits]);
+    if answer.as_ref().is_err_and(row_locked) {
+        found.store(true, Ordering::SeqCst);
+    }
+    answer
+}
+
+fn row_locked(failed: &postgres::Error) -> bool {
+    failed.code() == Some(&postgres::error::SqlState::LOCK_NOT_AVAILABLE)
+}
+
+/// The words of `failed`, a [`read_locking`]'s.
+pub(crate) fn said_locking(failed: &postgres::Error) -> String {
+    match row_locked(failed) {
+        true => format!("{ROW_LOCKED}: {}", said(failed)),
+        false => said(failed),
     }
 }
 
@@ -194,7 +287,7 @@ impl Asks {
                 Ok(Some(read)) => return read,
                 Ok(None) => (within, until) = (lists_within, listed_by),
                 Err(_) => {
-                    let failed = format!("not answered within {} ms", within.as_millis());
+                    let failed = format!("{GIVEN_UP} {} ms", within.as_millis());
                     return Err(Unread::Failed(silent(&failed)));
                 }
             }
@@ -278,6 +371,7 @@ fn each_within<'a, T: Send + 'static, L: FnOnce() -> T + Send + 'static>(
     let mut asked = 0;
     for (asks, look) in looks {
         asked += 1;
+        let look = for_the_sweep(look);
         let begun = in_its_callers_time(until)
             .and_then(|()| asks.began(own))
             .and_then(|ask| {
@@ -322,6 +416,7 @@ fn answered<T: Send + 'static>(
         return Err(silent(&format!("{before} reads are not answered")));
     }
     let (answer, answered) = mpsc::channel();
+    let ask = for_the_sweep(ask);
     std::thread::Builder::new()
         .name("record-read".into())
         .spawn(move || {
@@ -441,11 +536,11 @@ impl AsRead {
 
     /// As [`Self::still`], for a move under way that asks between its parts,
     /// so as to end where its row or its seat changed and not at its let-go:
-    /// a record that does not answer, or that its request left no time to
-    /// ask, ends nothing, the let-go asks again.
+    /// a record that does not answer, or whose row is locked, or that its
+    /// request left no time to ask, ends nothing, the let-go asks again.
     pub fn not_changed(&self) -> Result<(), String> {
         self.still().or_else(|why| match why {
-            why if why.contains(seat::CONTROL_SILENT) => Ok(()),
+            why if why.contains(seat::CONTROL_SILENT) || why.contains(ROW_LOCKED) => Ok(()),
             why if why.contains(seat::CALLERS_TIME_SPENT) => Ok(()),
             why if why.contains(seat::CALLERS_TIME_ENDED) => Ok(()),
             why => Err(why),
@@ -476,9 +571,13 @@ impl AsRead {
             };
             let kept = ask.session.lock().ok().and_then(|mut kept| kept.take());
             if let Some(mut client) = kept.map(Kept::taken) {
-                if let Ok(answer) = read(&mut client) {
-                    keeps(client);
-                    return Ok(answer);
+                match read(&mut client) {
+                    // Refused for a locked row, it answers too.
+                    Err(why) if !why.contains(ROW_LOCKED) => {}
+                    answer => {
+                        keeps(client);
+                        return answer;
+                    }
                 }
             }
             let mut client = opened(&*ask.open)?;

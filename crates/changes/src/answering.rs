@@ -214,6 +214,13 @@ pub(crate) fn given_up_at(given_up: Deadline) {
     UNTIL.set(Some(Deadline::after(given_up.left() + LOOKS_EVERY)));
 }
 
+/// What is left until whoever waits for this thread's ask gives up on it
+/// ([`given_up_at`]); none where its asks are given no end.
+pub(crate) fn left() -> Option<Duration> {
+    let end = UNTIL.get();
+    end.map(|end| end.left().saturating_sub(LOOKS_EVERY))
+}
+
 /// How long a pool asked outside [`Sessions`] is waited on before it is
 /// asked again ([`from_pool_within`]). Each ask made while none is idle
 /// begins another open, up to the pool's size.
