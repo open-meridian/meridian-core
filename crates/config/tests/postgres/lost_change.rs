@@ -21,12 +21,15 @@ fn lost(
     meanwhile: impl Fn(&mut postgres::Client),
 ) -> Result<Token, NotSet> {
     let ((called, calls), (done, goes_on)) = (mpsc::channel(), mpsc::channel());
-    let open = unanswered::once(url, change.function(), move |_| {
+    let lost = unanswered::once(url, change.function(), move |_| {
         called.send(()).expect("the test waits for the call");
         goes_on.recv().expect("the test is done to the record");
     });
     std::thread::scope(|threads| {
-        let asked = threads.spawn(|| assignment::set(&Asks::default(), &open, of, change, mover));
+        let asked =
+            threads.spawn(|| assignment::set(&Asks::default(), &lost.open(), of, change, mover));
+        // Dropped where `meanwhile` fails: the helper then waits no longer.
+        let done = done;
         calls.recv().expect("called");
         meanwhile(&mut client(url));
         done.send(()).expect("the call waits");

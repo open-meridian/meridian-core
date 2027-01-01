@@ -277,7 +277,7 @@ fn a_first_row_not_known_to_have_landed_is_read_by_the_write_asked_again() {
         seat,
     };
     let mover = holding("lake-0", zero);
-    let open =
+    let lost =
         meridian_changes::scratch::unanswered::once(&lake.record, "ownership_assign_item", {
             let of = item(&dataset);
             move |client| {
@@ -304,7 +304,7 @@ fn a_first_row_not_known_to_have_landed_is_read_by_the_write_asked_again() {
                 assert!(matches!(made, assignment::Set::Won(_)), "{made:?}");
             }
         });
-    let (one, _) = writer_opening(1, &lake.url, &lake.record, open);
+    let (one, _) = writer_opening(1, &lake.url, &lake.record, lost.open());
     match write(&one, &dataset, "n0") {
         Err(StoreError::RecordUnread(words)) => {
             assert!(words.contains("not known whether it landed"), "{words}");

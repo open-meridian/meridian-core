@@ -65,14 +65,14 @@ fn a_move_whose_intent_is_not_known_is_asked_again_and_lets_go_of_nothing() {
     let (record, partition) = (m.record.clone(), m.partition.clone());
     let by = mover_of(&record);
     super::super::movers::take_raised(&m.stores, &record, &by);
-    let open = unanswered::once(&record, "ownership_move_intent", {
+    let lost = unanswered::once(&record, "ownership_move_intent", {
         let (record, partition, by) = (record.clone(), partition.clone(), by.clone());
         move |_| {
             intent(&record, &partition, (1, 1), &by);
             undone(&record, &partition, &next_holder(&record));
         }
     });
-    let mover = mover_opened_by(&m, open, by.clone());
+    let mover = mover_opened_by(&m, lost.open(), by.clone());
     match mover.run(&partition, 1, &Asked::default()) {
         Err(StoreError::Unavailable(words)) => not_known(&words),
         other => panic!("not asked again: {other:?}"),
@@ -93,7 +93,7 @@ fn a_moves_abort_that_is_not_known_leaves_the_record_to_the_next_sweep() {
     let (record, partition) = (m.record.clone(), m.partition.clone());
     let by = mover_of(&record);
     super::super::movers::take_raised(&m.stores, &record, &by);
-    let open = unanswered::once(&record, "ownership_move_abort", {
+    let lost = unanswered::once(&record, "ownership_move_abort", {
         let (record, partition, by) = (record.clone(), partition.clone(), by.clone());
         move |_| {
             undone(&record, &partition, &by);
@@ -106,7 +106,7 @@ fn a_moves_abort_that_is_not_known_leaves_the_record_to_the_next_sweep() {
         digest_file: Some(differ.clone()),
         ..Default::default()
     };
-    let mover = mover_set(&m, open, by.clone(), settings);
+    let mover = mover_set(&m, lost.open(), by.clone(), settings);
     let said =
         super::looks::said_by(|| format!("{:?}", mover.run(&partition, 1, &Asked::default())));
     let _ = std::fs::remove_file(&differ);
@@ -128,14 +128,14 @@ fn a_sweeps_abort_that_is_not_known_is_left_to_the_next_sweep() {
     let by = mover_of(&record);
     super::super::movers::take_raised(&m.stores, &record, &by);
     intent(&record, &partition, (1, 1), &by);
-    let open = unanswered::once(&record, "ownership_move_abort", {
+    let lost = unanswered::once(&record, "ownership_move_abort", {
         let (record, partition, by) = (record.clone(), partition.clone(), by.clone());
         move |_| {
             undone(&record, &partition, &by);
             intent(&record, &partition, (1, 1), &next_holder(&record));
         }
     });
-    let mover = mover_opened_by(&m, open, by.clone());
+    let mover = mover_opened_by(&m, lost.open(), by.clone());
     let said = super::looks::said_by(|| format!("{:?}", mover.finish_or_undo()));
     not_known(&said);
     assert_eq!(head(&m.urls[0], &partition).3, "open");
@@ -156,7 +156,7 @@ fn a_move_whose_switch_is_not_known_leaves_its_source_let_go() {
     let by = mover_of(&record);
     super::super::movers::take_raised(&m.stores, &record, &by);
     let source = Arc::clone(&m.stores[0]);
-    let open = unanswered::once(&record, "ownership_move_switch", {
+    let lost = unanswered::once(&record, "ownership_move_switch", {
         let (record, partition, by) = (record.clone(), partition.clone(), by.clone());
         move |_: &mut postgres::Client| {
             let switch = Change::Switch {
@@ -173,7 +173,7 @@ fn a_move_whose_switch_is_not_known_leaves_its_source_let_go() {
             made(&record, &partition, &back, &by);
         }
     });
-    let mover = mover_opened_by(&m, open, by.clone());
+    let mover = mover_opened_by(&m, lost.open(), by.clone());
     let said =
         super::looks::said_by(|| format!("{:?}", mover.run(&partition, 1, &Asked::default())));
     not_known(&said);
@@ -191,14 +191,15 @@ fn a_sweeps_switch_that_is_not_known_leaves_its_source_let_go() {
     let by = mover_of(&record);
     super::super::movers::take_raised(&m.stores, &record, &by);
     let source = Arc::clone(&m.stores[0]);
-    let open = unanswered::once(&record, "ownership_move_switch", |_| {});
-    let mover = mover_opened_by(&m, open, by.clone());
+    let lost = unanswered::once(&record, "ownership_move_switch", |_| {});
+    let mover = mover_opened_by(&m, lost.open(), by.clone());
     let said =
         super::looks::said_by(|| format!("{:?}", mover.run(&partition, 1, &Asked::default())));
     assert!(said.contains("not made: its answer was lost"), "{said}");
     assert_eq!(head(&m.urls[0], &partition).3, "let-go", "{said}");
     assert!(now(&record, &partition).moving_to.is_some());
-    let open = unanswered::once(&record, "ownership_move_switch", {
+    drop(lost);
+    let lost = unanswered::once(&record, "ownership_move_switch", {
         let (record, partition, by) = (record.clone(), partition.clone(), by.clone());
         move |_: &mut postgres::Client| {
             let switch = Change::Switch {
@@ -215,7 +216,7 @@ fn a_sweeps_switch_that_is_not_known_leaves_its_source_let_go() {
             made(&record, &partition, &back, &by);
         }
     });
-    let mover = mover_opened_by(&m, open, by.clone());
+    let mover = mover_opened_by(&m, lost.open(), by.clone());
     let said = super::looks::said_by(|| format!("{:?}", mover.finish_or_undo()));
     not_known(&said);
     assert_eq!(head(&m.urls[0], &partition).3, "let-go", "{said}");

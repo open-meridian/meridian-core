@@ -349,7 +349,7 @@ fn a_change_read_back_is_no_silent_record() {
     let raised = format!(
         "UPDATE ownership_assignment SET epoch = epoch + 1 WHERE store = 'bor' AND item = '{undone}'"
     );
-    let open = meridian_changes::scratch::unanswered::once(
+    let lost = meridian_changes::scratch::unanswered::once(
         &m.record,
         "ownership_move_abort",
         move |client| {
@@ -358,7 +358,7 @@ fn a_change_read_back_is_no_silent_record() {
             std::thread::sleep(meridian_changes::as_read::LISTS_WITHIN + a_second);
         },
     );
-    let (_, said) = one_sweep(tag, &m, mover_opened_by(&m, open, by));
+    let (_, said) = one_sweep(tag, &m, mover_opened_by(&m, lost.open(), by));
     assert!(said.contains("has changed since it was read"), "{said}");
     assert!(said.contains(CONTROL_SILENT), "{said}");
     assert_eq!(head(&m.urls[0], &other).3, "open", "{said}");

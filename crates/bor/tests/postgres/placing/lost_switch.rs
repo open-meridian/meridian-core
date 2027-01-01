@@ -10,8 +10,10 @@ use meridian_changes::scratch::unanswered;
 /// A store placing through a record whose next switch of an account has its
 /// answer lost, `meanwhile` done to the record before the read-back; with an
 /// account placed in one of group 0's partitions, and another of them.
-struct Lost {
+struct Lost<T = unanswered::Lost> {
     store: PostgresStore,
+    /// What opens its record, dropped before the record is.
+    opened: T,
     record: Scratch,
     account: String,
     from: String,
@@ -21,7 +23,7 @@ struct Lost {
 
 /// Whether the switch lands, and whether the account is then moved back.
 fn lost(tag: &str, lands: bool, back: bool) -> Lost {
-    placed_through(tag, |record, by, account, from, to| {
+    let opens = |record: &Scratch, by: &assignment::Mover, account: &str, from: &str, to: &str| {
         let (of, from, to) = (account.to_string(), from.to_string(), to.to_string());
         let by = by.clone();
         unanswered::once(record, "ownership_move_account", move |record| {
@@ -32,15 +34,17 @@ fn lost(tag: &str, lands: bool, back: bool) -> Lost {
                 switched(record, &of, &to, &from, &by);
             }
         })
-    })
+    };
+    placed_through(tag, opens, unanswered::Lost::open)
 }
 
 /// [`Lost`], its record opened by what `opens` makes of it, its mover, the
 /// account and the two partitions.
-fn placed_through(
+fn placed_through<T>(
     tag: &str,
-    opens: impl FnOnce(&Scratch, &assignment::Mover, &str, &str, &str) -> Arc<unanswered::Open>,
-) -> Lost {
+    opens: impl FnOnce(&Scratch, &assignment::Mover, &str, &str, &str) -> T,
+    open: impl FnOnce(&T) -> Arc<unanswered::Open>,
+) -> Lost<T> {
     let record = record_of(tag, 2);
     let (to, account) = a_later_group_zero();
     let from = group_zero_but(&to);
@@ -48,15 +52,16 @@ fn placed_through(
     account::place(&mut client, &account, &from).unwrap();
     let seated = seat_of(&record, 0, 2);
     let by = seated().expect("group 0's seat taken");
-    let open = opens(&record, &by, &account, &from, &to);
+    let opened = opens(&record, &by, &account, &from, &to);
     let (url, _migrated) = isolated();
     let store = PostgresStore::connect(&url, 2)
         .unwrap()
         .with_groups(Groups::new(0, 2).unwrap())
         .with_partitions(8);
-    store.places_through_record(open, seated);
+    store.places_through_record(open(&opened), seated);
     Lost {
         store,
+        opened,
         record,
         account,
         from,
@@ -82,7 +87,7 @@ pub(super) fn switched(
         .unwrap();
 }
 
-impl Lost {
+impl<T> Lost<T> {
     /// As a request that reads the account now asks for it.
     fn switch(&self) -> Result<(), StoreError> {
         let read = Store::last_change(&self.store, &self.account)?;
@@ -137,13 +142,11 @@ fn an_accounts_switch_not_known_to_have_landed_is_never_said_not_to_have() {
 /// made when it is asked again.
 #[test]
 fn an_accounts_switch_on_a_frozen_record_is_not_known_in_time() {
-    let mut frozen = None;
-    let lost = placed_through("bor_lost_frozen", |record, _, _, _, _| {
-        let silent = unanswered::Frozen::at(record, "ownership_move_account");
-        frozen.insert(silent).open()
-    });
-    let frozen = frozen.expect("made");
-    let lost = Arc::new(lost);
+    use unanswered::Frozen;
+    let opens = |record: &Scratch, _: &assignment::Mover, _: &str, _: &str, _: &str| {
+        Frozen::at(record, "ownership_move_account")
+    };
+    let lost = Arc::new(placed_through("bor_lost_frozen", opens, Frozen::open));
     let (say, said) = std::sync::mpsc::channel();
     let asked = Arc::clone(&lost);
     std::thread::spawn(move || say.send(asked.switch()));
@@ -153,7 +156,7 @@ fn an_accounts_switch_on_a_frozen_record_is_not_known_in_time() {
         }
         other => panic!("held, or not asked again: {other:?}"),
     }
-    frozen.answers();
+    lost.opened.answers();
     lost.switch().unwrap();
     assert_eq!(lost.held_in(), lost.to);
 }
