@@ -1133,6 +1133,7 @@ impl Store for Spread {
         self.home().currency_codes()
     }
 
+    // INTERIM(v33): a lookup of which account owns a record, a database of the book silent, runs one look (750 ms at most) past its request's time, so an act already committed can be answered late enough that its asker hears "not known"; ended with that time, a net order's member in a database only slow would go unlinked until the sweep; until the book's async conversion, v33.12
     fn owner(&self, record: Record, id: &str) -> Result<Option<String>> {
         // An ID names one account wherever it is held, a copy a move let go
         // included, so the first database that names an owner is taken (DL
