@@ -426,7 +426,7 @@ fn a_fence_stopped_admits_nothing_and_is_no_deposition() {
 /// A pool's connections, counted: what [`pool`] is held to without a
 /// database.
 #[derive(Default)]
-struct Counted(std::sync::atomic::AtomicU32);
+struct Counted(std::sync::Arc<std::sync::atomic::AtomicU32>);
 
 impl r2d2::ManageConnection for Counted {
     type Connection = ();
@@ -926,8 +926,11 @@ fn a_waiter_on_a_full_pool_is_served_though_its_session_comes_back_broken() {
     assert_eq!(served.ok(), Some(1), "the next session, after {after:?}");
     assert!(after < second, "served within a second: {after:?}");
 
-    let full = pool::<Counted>(1).build_unchecked(Counted::default());
+    let counted = Counted::default();
+    let opened = std::sync::Arc::clone(&counted.0);
+    let full = pool::<Counted>(2).build_unchecked(counted);
     let held = answering::from_pool(&full).unwrap();
+    let _other = answering::from_pool(&full).unwrap();
     let waiter = {
         let full = full.clone();
         std::thread::spawn(move || answering::from_pool(&full).map(drop))
@@ -937,8 +940,8 @@ fn a_waiter_on_a_full_pool_is_served_though_its_session_comes_back_broken() {
     drop(held);
     waiter.join().unwrap().expect("the session given back");
     assert!(given_back.elapsed() < second, "as it comes back");
-    let opened = full.state().connections;
-    assert_eq!(opened, 1, "and no other opened");
+    let opened = opened.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(opened, 2, "and no other opened");
 
     let own = Duration::from_millis(450);
     let silent = pool::<Counted>(1)
@@ -957,18 +960,22 @@ fn a_waiter_on_a_full_pool_is_served_though_its_session_comes_back_broken() {
     let asked = Instant::now();
     let end = meridian_clock::Deadline::after(shorter);
     let refused = answering::until(end, || answering::from_pool(&silent).map(drop));
+    assert!(asked.elapsed() >= shorter, "its caller's time, whole");
     assert!(asked.elapsed() < own, "its caller's shorter time");
     assert_eq!(refused.expect_err("held").to_string(), words);
 }
 
-/// A database that refuses every session, in its own words.
-struct Down;
+/// A database that refuses every session, in its own words, each refusal
+/// numbered.
+#[derive(Default)]
+struct Down(std::sync::Arc<std::sync::atomic::AtomicU32>);
 
 impl r2d2::ManageConnection for Down {
     type Connection = ();
     type Error = std::io::Error;
     fn connect(&self) -> Result<(), std::io::Error> {
-        Err(std::io::Error::other("the database system is starting up"))
+        let refused = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(std::io::Error::other(format!("refusal {refused}")))
     }
     fn is_valid(&self, _: &mut ()) -> Result<(), std::io::Error> {
         Ok(())
@@ -986,16 +993,21 @@ impl r2d2::ManageConnection for Down {
 #[test]
 fn a_pool_asked_again_refuses_at_its_own_time_by_the_last_attempts_words() {
     let own = std::time::Duration::from_millis(1500);
-    let down = pool::<Down>(2)
+    let refuses = Down::default();
+    let refusals = std::sync::Arc::clone(&refuses.0);
+    // Of one session, so one attempt at a time: the last is the one counted.
+    let down = pool::<Down>(1)
         .connection_timeout(own)
-        .build_unchecked(Down);
+        .build_unchecked(refuses);
     let asked = std::time::Instant::now();
     let refused = answering::from_pool(&down).expect_err("it is down");
     assert!(asked.elapsed() >= own, "waited the pool's own time");
     assert!(asked.elapsed() < own * 3, "and little longer");
+    let last = refusals.load(std::sync::atomic::Ordering::SeqCst) - 1;
+    assert!(last > 0, "attempted again");
     assert_eq!(
         refused.to_string(),
-        "timed out waiting for connection: the database system is starting up"
+        format!("timed out waiting for connection: refusal {last}")
     );
 }
 

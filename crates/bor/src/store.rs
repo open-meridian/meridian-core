@@ -381,13 +381,13 @@ impl StoreError {
 
     /// A refusal of a request before anything of it was recorded: where a
     /// database, or the ownership record, did not answer it
-    /// ([`meridian_changes::serving::is_silence`]), or the record's login
+    /// ([`meridian_changes::serving::is_unanswered`]), or the record's login
     /// lacks its right, to be asked again whole ([`Self::RecordUnread`]);
     /// any other as it is, for asking again does not end it.
     pub(crate) fn nothing_recorded(self) -> Self {
         match self {
             StoreError::Unavailable(words)
-                if meridian_changes::serving::is_silence(&words)
+                if meridian_changes::serving::is_unanswered(&words)
                     || words.contains(meridian_changes::serving::LACKS_A_RIGHT) =>
             {
                 StoreError::RecordUnread(words)

@@ -156,3 +156,108 @@ fn a_move_whose_let_go_the_record_never_answers_is_made_in_time() {
     let reader = reader(&a, record.open.clone(), &seated);
     assert_eq!(latest_keys(&reader, &a.dataset, &a.low).unwrap(), ["l0"]);
 }
+
+/// What `ask` refuses with, made for a request whose caller waits 700 ms
+/// more: before its caller is gone, and sooner than a silent database or
+/// record is given up on.
+fn refused_to_a_request(what: &str, ask: impl FnOnce() -> Result<(), StoreError>) -> String {
+    const LEFT: Duration = Duration::from_millis(700);
+    let began = std::time::Instant::now();
+    let refused = meridian_bus::read_after::within_deadline(Some(began + LEFT), ask);
+    let refused = refused.expect_err(what).to_string();
+    let took = began.elapsed();
+    assert!(took < LEFT, "{what}: {took:?}, {refused}");
+    refused
+}
+
+/// A write and a read whose database is silent are refused before their
+/// caller is gone, however little it waits, and mark it: the next ask is
+/// refused by its name, at once.
+#[test]
+fn a_request_to_a_silent_database_is_refused_before_its_caller_is_gone() {
+    let mut lake = Lake::new();
+    let (dataset, subject) = lake.standing_in(0, "late");
+    let silence = meridian_changes::scratch::silence::Silence::before(&lake.urls[0]);
+    lake.reached[0] = silence.through(&lake.urls[0]);
+    // Never dropped: a session with a server that never answers.
+    let (stores, member) = lake.fresh();
+    let (store, _member) = (stores[0].clone(), std::mem::ManuallyDrop::new(member));
+    write(&_member, &dataset, &subject, 2).unwrap();
+    silence.falls();
+    refused_to_a_request("a write", || write(&_member, &dataset, &subject, 3));
+    std::thread::sleep(meridian_changes::as_read::ANSWERS_WITHIN);
+    let named = refused_to_a_request("a read", || {
+        store.read(&first_day(&dataset, &subject)).map(drop)
+    });
+    assert!(
+        named.contains(meridian_changes::answering::NOT_ANSWERING),
+        "{named}"
+    );
+}
+
+/// A dataset's first write reads its row in the record: one that never
+/// answers refuses it before its caller is gone, and the same write is made
+/// once the record answers.
+#[test]
+fn a_first_write_beside_a_silent_record_is_refused_before_its_caller_is_gone() {
+    let lake = Lake::new();
+    let kept = seeded("lake_record_late", 2, &[]);
+    let record = Record::behind(&kept);
+    let (stores, _member) = lake.fresh();
+    let store = stores[0].clone();
+    store.places_through_record(record.open.clone(), mover_of(&kept));
+    let dataset = (0..)
+        .map(|n| unique(&format!("coinbase-1:late{n}")))
+        .find(|dataset| owner(dataset, 2) == 0)
+        .unwrap();
+    let begins = || {
+        let rows = vec![day(&dataset, "LCL-LATE", 1)];
+        store.record(&dataset, rows, 1_001).map(drop)
+    };
+    record.hangs_after(0);
+    // Its caller's time ends before the record is taken for silent, and the
+    // refusal says that.
+    let refused = refused_to_a_request("a first write", begins);
+    let ended = refused.contains(meridian_changes::seat::CALLERS_TIME_ENDED);
+    assert!(ended && !refused.contains(CONTROL_SILENT), "{refused}");
+    assert_eq!(lake.heads(0, &dataset), 0);
+    record.answers();
+    begins().unwrap();
+    assert_eq!(lake.rows(0, &dataset), 1);
+}
+
+/// Every session held by reads that wait, their database answering: an ask
+/// by a request is refused for load as its own time ends, with a retry-after
+/// (M3 4.5, check 3), and not as a database that does not answer.
+#[test]
+fn a_request_that_no_session_is_free_for_is_refused_for_load() {
+    let (url, store) = isolated("no_session");
+    let mut locks = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let mut locked = locks.transaction().unwrap();
+    locked
+        .batch_execute("LOCK TABLE lake_change_head IN ACCESS EXCLUSIVE MODE")
+        .unwrap();
+    std::thread::scope(|threads| {
+        for _ in 0..2 {
+            threads.spawn(|| store.head_epoch());
+        }
+        let waits = "SELECT count(*) FROM pg_locks
+                      WHERE NOT granted AND relation = 'lake_change_head'::regclass";
+        let began = std::time::Instant::now();
+        while locked.query_one(waits, &[]).unwrap().get::<_, i64>(0) < 2 {
+            let waited = began.elapsed();
+            assert!(waited < std::time::Duration::from_secs(4), "never held");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let ends = std::time::Instant::now() + std::time::Duration::from_millis(800);
+        let asked = || store.head_epoch().map(drop);
+        let refused = meridian_bus::read_after::within_deadline(Some(ends), asked);
+        locked.rollback().unwrap();
+        let refused = refused.expect_err("no session is free").on_the_bus();
+        let reason = meridian_bus::read_refusal(&refused).map(|(reason, ..)| reason);
+        let overloaded = meridian_pb::v1::RefusalReason::Overloaded as i32;
+        assert_eq!(reason, Some(overloaded), "{refused}");
+        let after = meridian_bus::refusal_retry_after(&refused);
+        assert_eq!(after, Some(1), "{refused}");
+    });
+}

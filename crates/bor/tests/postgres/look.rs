@@ -182,6 +182,42 @@ fn a_look_not_answered_on_a_new_timeline_hands_out_no_connection() {
     assert_eq!(kept(&mut admin, &owned[1]).1, 41, "nothing raised");
 }
 
+/// A request meets the new timeline with less time left than a record 300 ms
+/// slow takes to answer the seat's take again and each read before its
+/// raise: once begun, the take is raised all the same. Before, the reads
+/// ended with the request, and the seat was taken and not raised.
+#[test]
+fn a_seat_taken_again_for_a_request_is_raised_past_the_requests_deadline() {
+    const SLOW: std::time::Duration = std::time::Duration::from_millis(300);
+    let component = "bor-look-test-late";
+    let (_url, store, mut admin, owned) = group_one(component);
+    assert_eq!(store.follow_timeline().unwrap(), Timeline::Same);
+    let record = Scratch::ownership_record(&url(), &unique("look_late").replace('-', "_"));
+    let at = record.to_string();
+    let slow = move || {
+        std::thread::sleep(SLOW);
+        postgres::Client::connect(&at, postgres::NoTls).map_err(|failed| failed.to_string())
+    };
+    store.places_through_record(Arc::new(slow), Arc::new(|| None));
+    meridian_changes::seat::retake_through(
+        component,
+        Arc::new(|_: &meridian_changes::TookOver, _: u64| {
+            std::thread::sleep(SLOW);
+            Ok(Token {
+                generation: 1,
+                epoch: 60,
+            }
+            .into())
+        }),
+    );
+    store.known_by(ANOTHER);
+    store.timeline_watch().unsettled();
+    let ends = std::time::Instant::now() + 2 * SLOW;
+    let asked = meridian_bus::read_after::within_deadline(Some(ends), || store.head_epoch());
+    assert_eq!(kept(&mut admin, &owned[0]).1, 60, "raised: {asked:?}");
+    assert!(!store.timeline_watch().moved(), "settled: {asked:?}");
+}
+
 /// Finding H: a partition never written, moved into group 1 at its item's
 /// own token, is this writer's by that token, as at any head it holds. All
 /// the group owns there, the look still finds the timeline this writer's

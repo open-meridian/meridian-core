@@ -10,17 +10,23 @@ pub struct Refused {
     pub status: meridian_bus::RefusalStatus,
     pub field: &'static str,
     pub words: String,
+    /// Whether it is refused for load: OVERLOADED, whatever `status` is.
+    pub load: bool,
 }
 
 impl Refused {
     /// As the bus says it. One a database or the record did not answer, or
     /// the record refused for a right its login lacks, with a retry-after:
-    /// the check only reads, so the whole request is safe to send again.
+    /// the check only reads, so the whole request is safe to send again. So
+    /// has one refused for load.
     pub fn on_the_bus(&self) -> String {
         use meridian_changes::{moves, serving};
+        if self.load {
+            return StoreError::Overloaded(self.words.clone()).on_the_bus();
+        }
         let unread = self.status == meridian_bus::RefusalStatus::Unavailable;
         if unread
-            && (serving::is_silence(&self.words) || self.words.contains(serving::LACKS_A_RIGHT))
+            && (serving::is_unanswered(&self.words) || self.words.contains(serving::LACKS_A_RIGHT))
         {
             return meridian_bus::refusal_status_retrying(
                 self.status,
@@ -41,6 +47,7 @@ impl Mover {
             status: meridian_bus::RefusalStatus::InvalidArgument,
             field,
             words,
+            load: false,
         };
         if partition == meridian_changes::CONTROL {
             return Err(invalid(
@@ -62,11 +69,13 @@ impl Mover {
             status: meridian_bus::RefusalStatus::Unavailable,
             field: "partition",
             words: failed.to_string(),
+            load: matches!(failed, StoreError::Overloaded(_)),
         };
         let precondition = |words: String| Refused {
             status: meridian_bus::RefusalStatus::FailedPrecondition,
             field: "partition",
             words,
+            load: false,
         };
         // Left in a database its group does not write (the hold), it moves
         // by hand to a group that does.
@@ -188,8 +197,9 @@ pub fn serve(bus: &Arc<meridian_bus::Bus>, mover: &Arc<Mover>) {
         // The mark goes with the thread: not started, it is dropped, and the
         // dataset is free.
         let started = std::thread::Builder::new().spawn(move || {
-            // INTERIM(v32): a move asked by hand that stops with its row still moving is taken up by the next sweep, up to a minute on, and until then its item is refused with "ask again", until the thread that ran it wakes the sweep
-            match mover.run_marked(&request.partition, request.target_group, &asked, marked) {
+            let ran = mover.run_marked(&request.partition, request.target_group, &asked, marked);
+            mover.wake_after(&request.partition, &ran);
+            match ran {
                 Ok(_) if mover.logs => {}
                 Ok(ended) => mover.log(&ended),
                 Err(failed) => tracing::warn!(

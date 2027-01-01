@@ -85,17 +85,33 @@ pub fn is_silence(words: &str) -> bool {
         || words.contains(crate::seat::CONTROL_SILENT)
 }
 
+/// Whether a refusal's words say nothing was answered: a silence
+/// ([`is_silence`]), or the asker's own time ended first
+/// ([`crate::seat::CALLERS_TIME_ENDED`]). Either is asked again whole.
+pub fn is_unanswered(words: &str) -> bool {
+    is_silence(words) || words.contains(crate::seat::CALLERS_TIME_ENDED)
+}
+
 /// `words` of a database given up on unanswered, marked so
-/// ([`is_silence`]).
+/// ([`is_silence`]); by its caller's time, in that one's words and unmarked.
 pub fn unanswered(words: &str) -> String {
-    format!("{words} [sqlstate {LOST}]")
+    use crate::seat::{CALLERS_TIME_ENDED, CALLERS_TIME_SPENT};
+    match words {
+        ended if ended.contains(CALLERS_TIME_ENDED) => ended.to_string(),
+        spent if spent.contains(CALLERS_TIME_SPENT) => format!("{CALLERS_TIME_ENDED}: {spent}"),
+        words => format!("{words} [sqlstate {LOST}]"),
+    }
 }
 
 /// The SQLSTATE of `failed` where it is a connection lost or not made: the
 /// client types neither but by its words.
 fn silence_of(failed: &(dyn std::error::Error + 'static)) -> Option<&'static str> {
-    if failed.is::<crate::answering::NoSession>() {
-        return Some(NOT_MADE);
+    if let Some(none) = failed.downcast_ref::<crate::answering::NoSession>() {
+        use crate::answering::NoSession::{Busy, NoneFree, NotAnswering, TimeEnded};
+        return match none {
+            NotAnswering(_) | Busy(_) => Some(NOT_MADE),
+            NoneFree(_) | TimeEnded(_) => None,
+        };
     }
     let failed = failed.downcast_ref::<postgres::Error>()?;
     match failed.to_string().as_str() {

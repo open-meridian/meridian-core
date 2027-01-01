@@ -280,7 +280,11 @@ where
                 "a batch's leader found its own command gone from its lane".into(),
             ));
         }
-        let outcomes = run(&batch, &mut decider);
+        // Alone, it is this caller's own; of several, no one's time ends it.
+        let outcomes = match batch.len() {
+            1 => run(&batch, &mut decider),
+            _ => meridian_changes::answering::for_others(|| run(&batch, &mut decider)),
+        };
         let mut own = None;
         for (pending, outcome) in batch.into_iter().zip(outcomes) {
             if pending.id == mine {
@@ -331,6 +335,39 @@ mod tests {
         assert!(acted.is_err());
         assert_eq!(*sizes.lock().unwrap(), vec![1]);
         assert!(!lane.state().leading, "the lead is given up");
+    }
+
+    /// A batch of several is not refused by the time its leader's request
+    /// has left: the wait for a session, in `run`, is the others' too.
+    /// Alone, it is its own caller's.
+    #[test]
+    fn a_batch_of_several_is_not_refused_by_its_leaders_deadline() {
+        let spent = |others: usize| {
+            let lane = Lane::default();
+            let asked = Mutex::new(Vec::new());
+            let (to, _answers) = std::sync::mpsc::channel();
+            let waiting = (0..others).map(|n| Pending {
+                id: 1_000 + n as u64,
+                command: command(n, 10),
+                to: to.clone(),
+                from: std::sync::mpsc::channel().1,
+            });
+            lane.state().queue.extend(waiting);
+            let mut decide: Box<Decide<'_>> =
+                Box::new(|_, _| Err(StoreError::Invalid("refused".into())));
+            let now = Some(std::time::Instant::now());
+            let _ = meridian_bus::read_after::within_deadline(now, || {
+                act(&lane, command(9, 10), &mut decide, |batch, _| {
+                    let asks = meridian_changes::as_read::Asks::default();
+                    asked.lock().unwrap().push(asks.in_time(|| ()).is_ok());
+                    let refused = |_| Err(StoreError::Invalid("x".into()));
+                    batch.iter().map(refused).collect()
+                })
+            });
+            asked.into_inner().unwrap()
+        };
+        assert_eq!(spent(0), [false]);
+        assert_eq!(spent(2), [true]);
     }
 
     /// Callers arriving while a batch is in flight join the next one, each

@@ -7,10 +7,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use meridian_bus::read_after::Head;
-use meridian_changes::answering::Sessions;
+use meridian_changes::answering::{NoSession, Sessions};
 use meridian_changes::not_begun::{self, Answered, NoneServes, Withheld};
 
-use super::{unavailable, PostgresStore};
+use super::PostgresStore;
 use crate::migrations;
 use crate::store::{Result, Store, StoreError};
 
@@ -120,4 +120,19 @@ impl PostgresStore {
         };
         Ok((head.generation > 0).then_some(head))
     }
+}
+
+/// A failure of a session, or of an ask on one, as the book refuses it: for
+/// load where none was free for its request in time (M3 4.5, check 3).
+pub(super) fn unavailable(failed: impl std::error::Error + 'static) -> StoreError {
+    let refused: &(dyn std::error::Error + 'static) = &failed;
+    if let Some(NoSession::NoneFree(why)) = refused.downcast_ref() {
+        return StoreError::Overloaded(why.clone());
+    }
+    // With each cause, because this driver's own message for most failures
+    // is the words "db error" and everything useful is one level down; and
+    // its SQLSTATE, so a query cancelled at the serving session's
+    // statement_timeout is answered with this component's own refusal for
+    // load (the resilience spec's section 10a).
+    StoreError::Unavailable(meridian_changes::serving::described(&failed))
 }

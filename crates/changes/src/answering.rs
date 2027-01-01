@@ -5,12 +5,15 @@
 //! for [`ANSWERS_WITHIN`] and nothing has been heard from it since: worked
 //! out at each ask, never a flag a loop clears. A check is an ask no lock or
 //! statement delays: the empty query a session is given at checkout, a
-//! connection being opened, or one look by a waiter that finds no free
-//! session and has heard nothing for the bound ([`Sessions::get`]). A
-//! statement marks nothing. Heard is the server's: its bytes, its reset or
-//! its close, not a wait this member or its kernel ends. While it is not
-//! answering, asks are refused at once by its name, one at a time let
-//! through as the check.
+//! connection being opened, or one look, started by a waiter that finds no
+//! free session and has heard nothing for the bound ([`Sessions::get`]) and
+//! made on a thread of its own, under no caller's time: the waiter leaves it
+//! at its own end, or with the bound of a check already out. A statement
+//! marks nothing, nor does a check its caller's time cuts short: its session
+//! is closed, and a look started as its caller leaves. Heard is the server's:
+//! its bytes, its reset or its close, not a wait this member or its kernel
+//! ends. While it is not answering, asks are refused at once by its name, one
+//! at a time let through to look.
 //!
 //! **A session is ended only by its caller's own time** ([`until`]). The
 //! driver's blocking client has no way to end a statement whose server keeps
@@ -28,7 +31,7 @@ use std::future::Future;
 use std::io;
 use std::pin::{pin, Pin};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, Thread};
 use std::time::Duration;
@@ -40,6 +43,7 @@ use tokio_postgres::config::{Host, SslMode, SslNegotiation};
 use tokio_postgres::tls::{ChannelBinding, MakeTlsConnect, TlsConnect, TlsStream};
 
 use crate::as_read::ANSWERS_WITHIN;
+use crate::seat::CALLERS_TIME_ENDED;
 use crate::tls::DatabaseTls;
 use crate::DATABASE_GIVE_UP;
 
@@ -59,12 +63,19 @@ pub const NO_ANSWER_IN_TIME: &str = "no answer came in the time the ask is given
 thread_local! {
     /// The end of the time this thread's asks are given ([`until`]).
     static UNTIL: Cell<Option<Deadline>> = const { Cell::new(None) };
-    /// Whether what this thread asks is a session's check.
+    /// Whether what this thread asks is for other requests too
+    /// ([`for_others`]).
+    static FOR_OTHERS: Cell<bool> = const { Cell::new(false) };
+    /// The end of the wait for a session this thread is in, where its caller
+    /// has one ([`Sessions::get_timeout`]): its check's too.
+    static CHECKOUT: Cell<Option<Deadline>> = const { Cell::new(None) };
+    /// Whether what this thread asks is a session's check, given its bound.
     static CHECKS: Cell<bool> = const { Cell::new(false) };
     /// Whether the session this thread gives back is to be closed.
     static CLOSES: Cell<bool> = const { Cell::new(false) };
 }
 
+// INTERIM(v32): a write's statement is not ended by its caller's time, and the deadline is not read again before COMMIT (M3 4.5 checks 4 and 5), so a write that meets a silent database is answered when the connection gives up, up to 5 s, and its asker is told nothing in its time; until the async conversions end its statements, the lake's with item 15 (A1) and the book's at v33.12, and v32 item 2 reads the deadline before COMMIT
 /// `ask` made on this thread, each session it waits on ended at `end`: a
 /// blocking client's connection is read on the thread that asks.
 pub fn until<T>(end: Deadline, ask: impl FnOnce() -> T) -> T {
@@ -80,34 +91,134 @@ pub fn ends() -> bool {
 /// `bound` from now and its end, or what is left of this thread's asks where
 /// that is sooner, for what is asked for it on another.
 pub fn within(bound: Duration) -> (Duration, Deadline) {
-    match UNTIL.get().map(|end| (end.left(), end)) {
+    sooner_of(bound, UNTIL.get())
+}
+
+/// How long an ask is waited for, its end, and whether that is the end of the
+/// request it is made for, sooner than its own.
+#[derive(Clone, Copy)]
+pub(crate) struct Waited {
+    pub(crate) within: Duration,
+    pub(crate) until: Deadline,
+    pub(crate) by_request: bool,
+}
+
+impl From<(Duration, Deadline)> for Waited {
+    fn from((within, until): (Duration, Deadline)) -> Self {
+        Self {
+            within,
+            until,
+            by_request: false,
+        }
+    }
+}
+
+/// [`within`], of a read made for the request this thread answers: no longer
+/// than that request has ([`callers_end`]). Never of a change, whose answer
+/// is waited for once it is sent.
+pub(crate) fn read_within(bound: Duration) -> Waited {
+    let callers = callers_end();
+    let (within, until) = sooner_of(bound, callers.map(|(end, _)| end));
+    Waited {
+        within,
+        until,
+        by_request: within < bound && callers.is_some_and(|(_, request)| request),
+    }
+}
+
+fn sooner_of(bound: Duration, end: Option<Deadline>) -> (Duration, Deadline) {
+    match end.map(|end| (end.left(), end)) {
         Some(sooner) if sooner.0 < bound => sooner,
         _ => (bound, Deadline::after(bound)),
     }
 }
 
-/// A check, ended `within` whatever is left of its caller's time: ended
-/// sooner, it would leave a database that answers marked.
-// INTERIM(v33): a session's check runs its whole bound past its caller's end, so where a database falls silent between an account move's two reads, of the head and of the journal, the answer comes about 0.6 s after the deadline (by reading; no test); ended by a move's reads made in one session
-fn check<T>(within: Duration, ask: impl FnOnce() -> T) -> T {
-    ended_at(Deadline::after(within), ask)
+/// The deadline of the request this thread answers, where what it asks is
+/// that one's alone ([`for_others`]).
+fn requests_deadline() -> Option<std::time::Instant> {
+    match FOR_OTHERS.get() {
+        true => None,
+        false => meridian_bus::read_after::deadline(),
+    }
+}
+
+/// When whoever waits for what this thread asks stops waiting, where that is
+/// known: its asks' own end ([`until`]), or the deadline of the request it
+/// answers, less the time the answer needs to get back, where that is
+/// sooner. A read of the record ends then, and a wait for a session sooner
+/// ([`checkout_end`]). A statement ends by [`until`] alone. With it, whether
+/// it is the request's. One instant, however often it is read.
+fn callers_end() -> Option<(Deadline, bool)> {
+    let back = Duration::from_nanos(meridian_bus::constants::ANSWER_BACK.unsigned_abs());
+    let request = requests_deadline().map(|at| at.checked_sub(back).unwrap_or(at));
+    let request = request.map(|at| (Deadline::at(at), true));
+    let asks = UNTIL.get().map(|end| (end, false));
+    let ends = [asks, request].into_iter().flatten();
+    ends.min_by_key(|(end, _)| end.left())
+}
+
+/// When a wait for a session ends for its caller, its check with it:
+/// [`callers_end`], and for a request the smaller of
+/// `CHECKOUT_WAIT_MOST_SECONDS` and half of what its deadline leaves (M3 4.5,
+/// check 3; 8.1), so what it asks on the session has the rest. Read once a
+/// wait: half of what is left is another instant at each read.
+fn checkout_end() -> Option<(Deadline, bool)> {
+    let whole = callers_end();
+    let Some(at) = requests_deadline() else {
+        return whole;
+    };
+    let half = Deadline::at(at).left() / 2;
+    let most = meridian_bus::constants::CHECKOUT_WAIT_MOST_SECONDS;
+    let half = Deadline::after(half.min(most));
+    match whole {
+        Some((end, _)) if end.left() <= half.left() => whole,
+        _ => Some((half, true)),
+    }
+}
+
+/// `ask` made on this thread for other requests too, a batch's by its
+/// leader, or for none, a sweep's; or what follows an act's first write,
+/// which its request's time does not end. No wait of it ends by the deadline
+/// this thread has, and it knows of none. One set inside it
+/// is its own, for a hold ([`crate::moves::hold_now`]), and ends no wait for
+/// a session still.
+pub fn for_others<T>(ask: impl FnOnce() -> T) -> T {
+    let before = FOR_OTHERS.replace(true);
+    let _before = Restores(|| FOR_OTHERS.set(before));
+    meridian_bus::read_after::within_deadline(None, ask)
+}
+
+/// Whether nothing is left until `end`, where there is one.
+fn spent(end: Option<Deadline>) -> bool {
+    end.is_some_and(|end| end.left().is_zero())
 }
 
 fn ended_at<T>(end: Deadline, ask: impl FnOnce() -> T) -> T {
-    struct Before(Option<Deadline>);
-    impl Drop for Before {
-        fn drop(&mut self) {
-            UNTIL.set(self.0);
-        }
-    }
-    let _before = Before(UNTIL.replace(Some(end)));
+    let before = UNTIL.replace(Some(end));
+    let _before = Restores(|| UNTIL.set(before));
     ask()
+}
+
+/// What this thread held before an ask, restored however it is left.
+struct Restores<F: FnMut()>(F);
+
+impl<F: FnMut()> Drop for Restores<F> {
+    fn drop(&mut self) {
+        (self.0)();
+    }
 }
 
 /// This thread's asks, for one waited for elsewhere until `given_up`, ended
 /// just after it: whoever waits has given up by then, in its own words.
 pub(crate) fn given_up_at(given_up: Deadline) {
     UNTIL.set(Some(Deadline::after(given_up.left() + LOOKS_EVERY)));
+}
+
+/// What is left until whoever waits for this thread's ask gives up on it
+/// ([`given_up_at`]); none where its asks are given no end.
+pub(crate) fn left() -> Option<Duration> {
+    let end = UNTIL.get();
+    end.map(|end| end.left().saturating_sub(LOOKS_EVERY))
 }
 
 /// How long a pool asked outside [`Sessions`] is waited on before it is
@@ -126,29 +237,38 @@ pub fn from_pool<M: r2d2::ManageConnection>(
     from_pool_within(pool, pool.connection_timeout())
 }
 
+// INTERIM(v32): the waiters on the four pools asked here (the configuration, instrument and street stores' and the dashboard's sign-in) are not served in the order they asked, so on a pool wholly held one that asked later may be given the session and one before it refused at the pool's own 30 s; until a request's wait for a session ends by its deadline there too (M3 4.5 check 3, v32 item 2), when none waits that long
 /// A session from `pool`, waited for `wait` at most and no longer than its
 /// caller's own time ([`until`]), the pool asked again every
-/// [`ASKED_AGAIN_EVERY`] as [`Sessions::get_timeout`] asks its own. A pool
-/// that keeps none idle wakes no waiter when a session is given back broken
-/// and dropped: asked once, a waiter on a pool wholly held slept out its
-/// wait beside a database that answers. None in the time, it is refused in
-/// the pool's words with the last attempt's own, kept here: each ask that
-/// times out takes them from the pool, and the last may find none.
+/// [`ASKED_AGAIN_EVERY`]. A pool that keeps none idle wakes no waiter when a
+/// session is given back broken and dropped: asked once, a waiter on a pool
+/// wholly held slept out its wait beside a database that answers. Each ask
+/// joins the pool's queue again at its end, and no place is kept as
+/// [`Sessions`] keeps one, so waiters are not served in the order they
+/// asked. None in the time, it is refused in the pool's words with the last
+/// attempt's own, kept here: each ask that times out takes them from the
+/// pool, and the last may find none. Where the pool has a session open by
+/// then, it is refused in the pool's bare words, where an ask had them: the
+/// pool is full, and an attempt's may be of a failure that is over.
 pub fn from_pool_within<M: r2d2::ManageConnection>(
     pool: &r2d2::Pool<M>,
     wait: Duration,
 ) -> Result<r2d2::PooledConnection<M>, r2d2::Error> {
     let caller = UNTIL.get().filter(|end| end.left() < wait);
     let end = caller.unwrap_or_else(|| Deadline::after(wait));
-    let mut said = None;
+    let (mut said, mut bare) = (None, None);
     loop {
         match pool.get_timeout(end.left().min(ASKED_AGAIN_EVERY)) {
             Ok(session) => return Ok(session),
             Err(none) if none.to_string() != NO_WORDS => said = Some(none),
-            Err(none) => said = said.or(Some(none)),
+            Err(none) => bare = Some(none),
         }
         if end.left().is_zero() {
-            return Err(said.expect("asked once at least"));
+            let refused = match pool.state().connections {
+                0 => said.or(bare),
+                _ => bare.or(said),
+            };
+            return Err(refused.expect("asked once at least"));
         }
     }
 }
@@ -165,7 +285,7 @@ struct Said {
     unanswered: Option<Deadline>,
     /// The end of the bound since it was last heard from.
     quiet: Deadline,
-    /// Whether one ask looks.
+    /// Whether a look is under way.
     looking: bool,
 }
 
@@ -205,6 +325,12 @@ impl Answers {
         said.quiet = Deadline::after(ANSWERS_WITHIN);
     }
 
+    /// The end of the bound of a check already sent and unanswered: none
+    /// where none is out.
+    fn check_out(&self) -> Option<Deadline> {
+        self.said().unanswered
+    }
+
     /// Whether nothing was heard from it for the bound, asked or not.
     fn quiet(&self) -> bool {
         self.said().quiet.left().is_zero()
@@ -231,10 +357,18 @@ impl Answers {
     }
 }
 
-/// The one ask that looks; the next may once it is dropped.
-struct Looking<'a>(&'a Answers);
+/// The one look under way; the next may be once it is dropped.
+struct Looking(Arc<Answers>);
 
-impl Drop for Looking<'_> {
+impl Looking {
+    /// None where another is under way.
+    fn begun(answers: &Arc<Answers>) -> Option<Self> {
+        let before = std::mem::replace(&mut answers.said().looking, true);
+        (!before).then(|| Self(Arc::clone(answers)))
+    }
+}
+
+impl Drop for Looking {
     fn drop(&mut self) {
         self.0.said().looking = false;
     }
@@ -248,11 +382,20 @@ pub enum NoSession {
     /// None was free for as long as the ask waits for one: nothing is said
     /// of the database.
     Busy(String),
+    /// None was free by the end of the request it is asked for, its database
+    /// answering: refused for load (M3 4.5, check 3).
+    NoneFree(String),
+    /// The request it is asked for ended first, and nothing is known of its
+    /// database: no silence of it ([`CALLERS_TIME_ENDED`]).
+    TimeEnded(String),
 }
 
 impl std::fmt::Display for NoSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (NoSession::NotAnswering(why) | NoSession::Busy(why)) = self;
+        let (NoSession::NotAnswering(why)
+        | NoSession::Busy(why)
+        | NoSession::NoneFree(why)
+        | NoSession::TimeEnded(why)) = self;
         f.write_str(why)
     }
 }
@@ -381,14 +524,24 @@ impl Sessions {
     }
 
     /// A session that has answered its check, waited for `wait` at most, in
-    /// the order asked, and no longer than its caller's own time ([`until`]).
+    /// the order asked, and no longer than its caller's own time ([`until`]),
+    /// nor than half of what the request it is asked for has left
+    /// ([`checkout_end`]).
     /// Its database not answering, then or meanwhile, it is refused by name;
-    /// held up by the pool alone, by itself.
+    /// held up by the pool alone, by itself; ended by the request's time, by
+    /// that, or for load where every session was held until then.
     pub fn get_timeout(&self, wait: Duration) -> Result<Session, NoSession> {
-        let caller = UNTIL.get().filter(|end| end.left() < wait);
-        let end = caller.unwrap_or_else(|| Deadline::after(wait));
+        let (callers, request) = checkout_end().unzip();
+        let before = CHECKOUT.replace(callers);
+        let _before = Restores(|| CHECKOUT.set(before));
+        let sooner = callers.filter(|end| end.left() < wait);
+        let by_request = sooner.is_some() && request == Some(true);
+        let end = sooner.unwrap_or_else(|| Deadline::after(wait));
         if self.answers.refusal().is_some() {
-            self.look()?;
+            self.look(None)?;
+        }
+        if by_request && end.left().is_zero() {
+            return Err(NoSession::TimeEnded(CALLERS_TIME_ENDED.into()));
         }
         let waker = Waker::from(Arc::new(Wakes(thread::current())));
         let mut waits = Context::from_waker(&waker);
@@ -404,6 +557,8 @@ impl Sessions {
             }
             match place.take() {
                 Some(given) => match self.pool.get_timeout(next) {
+                    // Unasked, its caller's time over: idle again.
+                    Ok(_) if spent(callers) => place = Some(given),
                     Ok(session) => {
                         return Ok(Session {
                             session,
@@ -418,20 +573,31 @@ impl Sessions {
             if let Some(why) = self.answers.refusal() {
                 return Err(NoSession::NotAnswering(why));
             }
+            // Quiet ends before the bound of a check sent since it was last
+            // heard from: a look then is waited for until that bound ends.
+            // Waited for to its own end, this ask waited two.
             if self.answers.quiet() {
-                self.look()?;
+                self.look(self.answers.check_out())?;
             }
         }
-        Err(NoSession::Busy(busy))
+        Err(match by_request {
+            false => NoSession::Busy(busy),
+            true if place.is_none() && !self.answers.quiet() => {
+                NoSession::NoneFree(self.answers.given_up_on(&busy))
+            }
+            true => NoSession::TimeEnded(format!("{CALLERS_TIME_ENDED}: {busy}")),
+        })
     }
 
-    /// One look at the database outside the pool, by one ask at a time:
-    /// refused by its name where it is not answering after it, or while
-    /// another looks.
-    fn look(&self) -> Result<(), NoSession> {
-        if !std::mem::replace(&mut self.answers.said().looking, true) {
-            let _looking = Looking(&self.answers);
-            self.opens.look();
+    /// One look at the database outside the pool, waited for by the ask that
+    /// starts it: refused by its name where it is not answering after that,
+    /// or while another's look is under way. Beside a check `out` already it
+    /// is waited for until that check's bound ends, and is not made after.
+    fn look(&self, out: Option<Deadline>) -> Result<(), NoSession> {
+        if !spent(out) {
+            let ends = [CHECKOUT.get(), out].into_iter().flatten();
+            let waited = ends.min_by_key(Deadline::left);
+            self.opens.look_on(thread::Builder::new(), waited);
         }
         match self.answers.refusal() {
             Some(why) => Err(NoSession::NotAnswering(why)),
@@ -484,14 +650,43 @@ impl Opens {
         until(end, || self.connects(&self.config, self.watched.clone()))
     }
 
+    /// [`Self::look`] on a thread of its own, where none is under way: it
+    /// ends by itself, whoever started it, and is waited for here until
+    /// `waited` at most. One whose thread does not start is no look, and
+    /// marks nothing.
+    fn look_on(&self, thread: thread::Builder, waited: Option<Deadline>) {
+        let answers = self.watched.answers.as_ref();
+        let Some(looking) = answers.and_then(Looking::begun) else {
+            return;
+        };
+        let (ends, ended) = mpsc::channel::<()>();
+        let opens = self.clone();
+        let started = thread.name("database-look".into()).spawn(move || {
+            opens.look();
+            drop(looking);
+            drop(ends);
+        });
+        if let Err(failed) = started {
+            tracing::warn!(%failed, "a look at a database was not started");
+        }
+        // Nothing is sent: the look's end closes the channel.
+        match waited {
+            Some(end) => drop(ended.recv_timeout(end.left())),
+            None => drop(ended.recv()),
+        }
+    }
+
     /// A connection closed at the server's first byte, whatever it says, or
-    /// as a check ends.
+    /// as a check ends. Its bound is its own beside a check already out too:
+    /// one cut short there could leave a check nobody waits for, and mark a
+    /// database that answers.
     fn look(&self) {
         let mut config = self.config.clone();
         config.connect_timeout(ANSWERS_WITHIN);
         let mut watched = self.watched.clone();
         watched.looks = true;
-        let _ = check(CHECKED_WITHIN, || self.connects(&config, watched));
+        let end = Deadline::after(CHECKED_WITHIN);
+        let _ = ended_at(end, || self.connects(&config, watched));
     }
 
     fn connects(
@@ -540,8 +735,14 @@ impl r2d2::ManageConnection for Opens {
 
     /// The check each session taken from the pool is given. The pool drops
     /// one that failed and offers another, not waited for where its database
-    /// is known by then as not answering.
+    /// is known by then as not answering. One its caller's time cuts short
+    /// before its bound marks nothing: a look starts as its caller leaves.
+    /// None other is checked for that caller: it would be ended too.
     fn is_valid(&self, client: &mut postgres::Client) -> Result<(), postgres::Error> {
+        let callers = CHECKOUT.get();
+        if spent(callers) {
+            return Ok(());
+        }
         let answers = self.watched.answers.as_ref();
         let within = match answers.and_then(|answers| answers.refusal()) {
             Some(_) => Duration::ZERO,
@@ -551,9 +752,14 @@ impl r2d2::ManageConnection for Opens {
         let asks = "";
         #[cfg(feature = "scratch")]
         let asks = crate::scratch::read_only::checked_out();
-        CHECKS.set(true);
-        let checked = check(within, || client.simple_query(asks));
-        CHECKS.set(false);
+        let own = Deadline::after(within);
+        let sooner = callers.filter(|end| end.left() < own.left());
+        CHECKS.set(callers.is_none_or(|end| end.left() >= ANSWERS_WITHIN));
+        let checked = ended_at(sooner.unwrap_or(own), || client.simple_query(asks));
+        let counted = CHECKS.replace(false);
+        if checked.is_err() && !counted && spent(callers) {
+            self.look_on(thread::Builder::new(), callers);
+        }
         checked.map(|_| ())
     }
 
@@ -761,4 +967,4 @@ impl TlsStream for Stream {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

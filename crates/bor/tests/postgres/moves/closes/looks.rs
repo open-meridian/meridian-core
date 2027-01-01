@@ -69,7 +69,7 @@ const LINES: [Line; 15] = [
     line("book.look.stray", back_open_beside_its_target),
 ];
 
-fn set(url: &str, partition: &str, columns: &str) {
+pub(super) fn set(url: &str, partition: &str, columns: &str) {
     let changed = losing(url)
         .execute(
             &format!("UPDATE book_partition_head SET {columns} WHERE partition = $1"),
