@@ -876,7 +876,7 @@ async fn a_read_naming_another_partition_than_the_held_books_is_the_stores() {
 /// A batch of several waits for its partition's lock for the hold, and not
 /// for what its leader's caller has left (M3 4.5, check 5: one short-deadline
 /// caller never refuses a batch): led by one whose time is spent, with the
-/// lock held elsewhere for 300 ms, it commits.
+/// lock held elsewhere for 300 ms, the others' acts commit.
 #[test]
 fn a_batch_led_by_a_spent_caller_waits_for_its_partitions_lock() {
     use meridian_bor::postgres::partition_lock_key;
@@ -919,7 +919,13 @@ fn a_batch_led_by_a_spent_caller_waits_for_its_partitions_lock() {
         [alone, spent, behind].map(|acted| acted.join().unwrap())
     });
     for (account, acted) in accounts.iter().zip(acted) {
-        acted.unwrap();
-        assert_eq!(store.journal(account).unwrap().len(), 1, "{account}");
+        // The spent one's own act is refused once its batch reads each
+        // member's deadline (M3 4.5, check 5), and recorded until then.
+        let recorded = match account == &accounts[1] {
+            true => usize::from(acted.is_ok()),
+            false => acted.map(|_| 1).unwrap(),
+        };
+        let written = store.journal(account).unwrap().len();
+        assert_eq!(written, recorded, "{account}");
     }
 }
