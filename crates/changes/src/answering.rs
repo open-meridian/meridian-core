@@ -237,29 +237,38 @@ pub fn from_pool<M: r2d2::ManageConnection>(
     from_pool_within(pool, pool.connection_timeout())
 }
 
+// INTERIM(v32): the waiters on the four pools asked here (the configuration, instrument and street stores' and the dashboard's sign-in) are not served in the order they asked, so on a pool wholly held one that asked later may be given the session and one before it refused at the pool's own 30 s; until a request's wait for a session ends by its deadline there too (M3 4.5 check 3, v32 item 2), when none waits that long
 /// A session from `pool`, waited for `wait` at most and no longer than its
 /// caller's own time ([`until`]), the pool asked again every
-/// [`ASKED_AGAIN_EVERY`] as [`Sessions::get_timeout`] asks its own. A pool
-/// that keeps none idle wakes no waiter when a session is given back broken
-/// and dropped: asked once, a waiter on a pool wholly held slept out its
-/// wait beside a database that answers. None in the time, it is refused in
-/// the pool's words with the last attempt's own, kept here: each ask that
-/// times out takes them from the pool, and the last may find none.
+/// [`ASKED_AGAIN_EVERY`]. A pool that keeps none idle wakes no waiter when a
+/// session is given back broken and dropped: asked once, a waiter on a pool
+/// wholly held slept out its wait beside a database that answers. Each ask
+/// joins the pool's queue again at its end, and no place is kept as
+/// [`Sessions`] keeps one, so waiters are not served in the order they
+/// asked. None in the time, it is refused in the pool's words with the last
+/// attempt's own, kept here: each ask that times out takes them from the
+/// pool, and the last may find none. Where the pool has a session open by
+/// then, it is refused in the pool's bare words, where an ask had them: the
+/// pool is full, and an attempt's may be of a failure that is over.
 pub fn from_pool_within<M: r2d2::ManageConnection>(
     pool: &r2d2::Pool<M>,
     wait: Duration,
 ) -> Result<r2d2::PooledConnection<M>, r2d2::Error> {
     let caller = UNTIL.get().filter(|end| end.left() < wait);
     let end = caller.unwrap_or_else(|| Deadline::after(wait));
-    let mut said = None;
+    let (mut said, mut bare) = (None, None);
     loop {
         match pool.get_timeout(end.left().min(ASKED_AGAIN_EVERY)) {
             Ok(session) => return Ok(session),
             Err(none) if none.to_string() != NO_WORDS => said = Some(none),
-            Err(none) => said = said.or(Some(none)),
+            Err(none) => bare = Some(none),
         }
         if end.left().is_zero() {
-            return Err(said.expect("asked once at least"));
+            let refused = match pool.state().connections {
+                0 => said.or(bare),
+                _ => bare.or(said),
+            };
+            return Err(refused.expect("asked once at least"));
         }
     }
 }

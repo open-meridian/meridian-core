@@ -242,6 +242,12 @@ struct Stops {
 impl Stops {
     /// Each answer `after` its query.
     fn answering(after: Duration) -> Self {
+        Self::starting(0, after)
+    }
+
+    /// [`Self::answering`], once its first `refused` connections are refused
+    /// as Postgres refuses each while it starts (57P03).
+    fn starting(refused: usize, after: Duration) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let stops = Self {
             port: listener.local_addr().unwrap().port(),
@@ -251,7 +257,7 @@ impl Stops {
         let (silent, asked) = (Arc::clone(&stops.silent), Arc::clone(&stops.asked));
         thread::spawn(move || {
             for client in listener.incoming() {
-                asked.fetch_add(1, Ordering::SeqCst);
+                let starts = asked.fetch_add(1, Ordering::SeqCst) < refused;
                 let (mut client, silent) = (client.unwrap(), Arc::clone(&silent));
                 thread::spawn(move || {
                     let mut answer: &[u8] = b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I";
@@ -260,7 +266,11 @@ impl Stops {
                         if silent.load(Ordering::SeqCst) {
                             continue;
                         }
-                        if client.write_all(answer).is_err() {
+                        if starts {
+                            answer = b"E\0\0\0\x3eSFATAL\0VFATAL\0C57P03\0\
+                                Mthe database system is starting up\0\0";
+                        }
+                        if client.write_all(answer).is_err() || starts {
                             return;
                         }
                         answer = b"I\0\0\0\x04Z\0\0\0\x05I";
@@ -285,6 +295,47 @@ impl Stops {
         let session = pool.get().unwrap();
         (pool, session)
     }
+}
+
+/// A raw pool whose database was starting as a waiter first asked, and is up
+/// with its one session held as the wait ends, refuses it as full, in the
+/// bare words: what an attempt said before the session opened is over. One
+/// whose database is starting yet has the last attempt's. Neither goes out as
+/// a silent database: a pool keeps the driver's words for a failure, "db
+/// error" for this one, and not its SQLSTATE (57P03).
+#[test]
+fn a_pool_full_as_a_wait_ends_is_not_refused_for_a_start_that_is_over() {
+    use crate::serving::{described, is_silence};
+    let second = Duration::from_secs(1);
+    let pool = |port: u16| {
+        let url = format!("host=localhost hostaddr=127.0.0.1 port={port} user=u sslmode=disable");
+        let opens = Opens::new(url.parse().unwrap(), made().1, None);
+        let pool = crate::pool(1).connection_timeout(second);
+        pool.build_unchecked(opens)
+    };
+
+    // Each answer comes between two slices of the waiter's, not as one ends.
+    let up = Stops::starting(1, ASKED_AGAIN_EVERY / 2);
+    let full = pool(up.port);
+    let waiter = {
+        let full = full.clone();
+        thread::spawn(move || from_pool(&full).map(drop))
+    };
+    while up.asked.load(Ordering::SeqCst) == 0 {
+        waits(Duration::from_millis(5));
+    }
+    // Asked once, so ahead of a waiter that joins the queue again and again.
+    let held = full.get_timeout(second * 10).expect("it is up");
+    let refused = waiter.join().unwrap().expect_err("its session is held");
+    drop(held);
+    assert_eq!(refused.to_string(), NO_WORDS);
+    assert!(!is_silence(&described(&refused)), "{refused}");
+
+    let down = Stops::starting(usize::MAX, Duration::ZERO);
+    let refused = from_pool(&pool(down.port)).map(drop);
+    let refused = refused.expect_err("it is starting");
+    assert_eq!(refused.to_string(), format!("{NO_WORDS}: db error"));
+    assert!(!is_silence(&described(&refused)), "{refused}");
 }
 
 /// An ask of `pool` by a caller with `left`, refused no later than it ends.
