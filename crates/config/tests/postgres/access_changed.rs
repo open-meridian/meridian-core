@@ -117,12 +117,11 @@ fn each_committed_transaction_is_announced_with_no_follower_and_no_row() {
     );
 }
 
-/// A store is not connected to a database that does not answer: its pool
-/// keeps no session open for nothing, so it would be built all the same,
-/// and the one session a store's connecting proves is what refuses it.
-/// Nothing listens on port 1: the record's store is refused once the pool's own
-/// wait for a session is over, no sooner, by the pool's words and the
-/// attempt's.
+/// No configuration store is connected to a database that refuses. Its
+/// pool opens no session before one is asked for, so the one that
+/// connecting asks for and gives back is what fails: nothing listens on
+/// port 1, and the refusal comes once the pool's own wait for a session is
+/// over, in the pool's words and the last attempt's.
 #[test]
 fn a_store_is_not_connected_to_a_database_that_refuses() {
     let asked = std::time::Instant::now();
