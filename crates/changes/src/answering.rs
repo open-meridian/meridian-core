@@ -65,6 +65,9 @@ thread_local! {
     /// Whether what this thread asks is for other requests too
     /// ([`for_others`]).
     static FOR_OTHERS: Cell<bool> = const { Cell::new(false) };
+    /// The end of the wait for a session this thread is in, where its caller
+    /// has one ([`Sessions::get_timeout`]): its check's too.
+    static CHECKOUT: Cell<Option<Deadline>> = const { Cell::new(None) };
     /// Whether what this thread asks is a session's check, given its bound.
     static CHECKS: Cell<bool> = const { Cell::new(false) };
     /// Whether the session this thread gives back is to be closed.
@@ -129,24 +132,47 @@ fn sooner_of(bound: Duration, end: Option<Deadline>) -> (Duration, Deadline) {
     }
 }
 
+/// The deadline of the request this thread answers, where what it asks is
+/// that one's alone ([`for_others`]).
+fn requests_deadline() -> Option<std::time::Instant> {
+    match FOR_OTHERS.get() {
+        true => None,
+        false => meridian_bus::read_after::deadline(),
+    }
+}
+
 /// When whoever waits for what this thread asks stops waiting, where that is
 /// known: its asks' own end ([`until`]), or the deadline of the request it
 /// answers, less the time the answer needs to get back, where that is
-/// sooner. What is asked before anything is sent ends then: a session's wait
-/// and its check, and a read of the record. A statement ends by [`until`]
-/// alone. With it, whether it is the request's.
+/// sooner. A read of the record ends then, and a wait for a session sooner
+/// ([`checkout_end`]). A statement ends by [`until`] alone. With it, whether
+/// it is the request's. One instant, however often it is read.
 fn callers_end() -> Option<(Deadline, bool)> {
-    let request = match FOR_OTHERS.get() {
-        true => None,
-        false => meridian_bus::read_after::deadline(),
-    };
-    let request = request.map(|at| {
-        let left = meridian_bus::routing::hold_budget(Deadline::at(at).left());
-        (Deadline::after(left), true)
-    });
+    let back = Duration::from_nanos(meridian_bus::constants::ANSWER_BACK.unsigned_abs());
+    let request = requests_deadline().map(|at| at.checked_sub(back).unwrap_or(at));
+    let request = request.map(|at| (Deadline::at(at), true));
     let asks = UNTIL.get().map(|end| (end, false));
     let ends = [asks, request].into_iter().flatten();
     ends.min_by_key(|(end, _)| end.left())
+}
+
+/// When a wait for a session ends for its caller, its check with it:
+/// [`callers_end`], and for a request the smaller of
+/// `CHECKOUT_WAIT_MOST_SECONDS` and half of what its deadline leaves (M3 4.5,
+/// check 3; 8.1), so what it asks on the session has the rest. Read once a
+/// wait: half of what is left is another instant at each read.
+fn checkout_end() -> Option<(Deadline, bool)> {
+    let whole = callers_end();
+    let Some(at) = requests_deadline() else {
+        return whole;
+    };
+    let half = Deadline::at(at).left() / 2;
+    let most = meridian_bus::constants::CHECKOUT_WAIT_MOST_SECONDS;
+    let half = Deadline::after(half.min(most));
+    match whole {
+        Some((end, _)) if end.left() <= half.left() => whole,
+        _ => Some((half, true)),
+    }
 }
 
 /// `ask` made on this thread for other requests too, a batch's by its
@@ -475,13 +501,16 @@ impl Sessions {
     }
 
     /// A session that has answered its check, waited for `wait` at most, in
-    /// the order asked, and no longer than its caller waits ([`until`]; the
-    /// deadline of the request this thread answers).
+    /// the order asked, and no longer than its caller's own time ([`until`]),
+    /// nor than half of what the request it is asked for has left
+    /// ([`checkout_end`]).
     /// Its database not answering, then or meanwhile, it is refused by name;
     /// held up by the pool alone, by itself; ended by the request's time, by
     /// that, or for load where every session was held until then.
     pub fn get_timeout(&self, wait: Duration) -> Result<Session, NoSession> {
-        let (callers, request) = callers_end().unzip();
+        let (callers, request) = checkout_end().unzip();
+        let before = CHECKOUT.replace(callers);
+        let _before = Restores(|| CHECKOUT.set(before));
         let sooner = callers.filter(|end| end.left() < wait);
         let by_request = sooner.is_some() && request == Some(true);
         let end = sooner.unwrap_or_else(|| Deadline::after(wait));
@@ -538,8 +567,7 @@ impl Sessions {
     /// starts it: refused by its name where it is not answering after that,
     /// or while another's look is under way.
     fn look(&self) -> Result<(), NoSession> {
-        let callers = callers_end().map(|(end, _)| end);
-        self.opens.look_on(thread::Builder::new(), callers);
+        self.opens.look_on(thread::Builder::new(), CHECKOUT.get());
         match self.answers.refusal() {
             Some(why) => Err(NoSession::NotAnswering(why)),
             None => Ok(()),
@@ -678,7 +706,7 @@ impl r2d2::ManageConnection for Opens {
     /// before its bound marks nothing: a look starts as its caller leaves.
     /// None other is checked for that caller: it would be ended too.
     fn is_valid(&self, client: &mut postgres::Client) -> Result<(), postgres::Error> {
-        let callers = callers_end().map(|(end, _)| end);
+        let callers = CHECKOUT.get();
         if spent(callers) {
             return Ok(());
         }

@@ -426,6 +426,72 @@ fn a_requests_wait_for_a_session_ends_before_its_deadline() {
     }
 }
 
+/// What `ask` takes, made for a request whose caller waits `left` more.
+fn takes(left: Duration, ask: impl FnOnce()) -> Duration {
+    let began = std::time::Instant::now();
+    meridian_bus::read_after::within_deadline(Some(began + left), ask);
+    began.elapsed()
+}
+
+/// A request waits for a session half of what its deadline leaves (M3 4.5,
+/// check 3), so what it asks next has the other half; its check is in that
+/// wait, and a silent database is marked all the same.
+#[test]
+fn a_requests_wait_for_a_session_ends_at_half_of_what_is_left() {
+    let server = Stops::answering(Duration::ZERO);
+    let (full, _held) = server.pool(1);
+    let took = takes(SHORT * 4, || assert!(full.get().is_err()));
+    assert!(took >= SHORT * 2 && took < SHORT * 2 + LATE, "{took:?}");
+    assert_eq!(full.answers().refusal(), None);
+    let (server, idle) = idle(1, Duration::ZERO);
+    server.falls_silent();
+    let half = Duration::from_millis(600);
+    let took = takes(half * 2, || assert!(idle.get().is_err()));
+    assert!(took >= half && took < CHECKED_WITHIN, "{took:?}");
+    waits(CHECKED_WITHIN + LATE);
+    assert!(idle.answers().refusal().is_some(), "unmarked");
+}
+
+/// Requests that each wait half of their time mark a stopped server with
+/// every session held, within the bound it is quiet for and a look's; and
+/// never one that answers, however late.
+#[test]
+fn requests_that_wait_half_their_time_mark_the_silent_alone() {
+    let (stopped, slow) = (
+        Stops::answering(Duration::ZERO),
+        Stops::answering(SHORT / 2),
+    );
+    let (stops, session) = stopped.pool(1);
+    let _held = std::mem::ManuallyDrop::new(session);
+    let (answers, _busy) = slow.pool(1);
+    stopped.falls_silent();
+    let began = std::time::Instant::now();
+    while stops.answers().refusal().is_none() {
+        takes(SHORT, || assert!(stops.get().is_err()));
+        let out = began.elapsed();
+        assert!(out < ANSWERS_WITHIN * 2 + SHORT + LATE, "unmarked: {out:?}");
+    }
+    let began = std::time::Instant::now();
+    while began.elapsed() < ANSWERS_WITHIN * 3 {
+        takes(SHORT, || assert!(answers.get().is_err()));
+        assert_eq!(answers.answers().refusal(), None);
+    }
+}
+
+/// The end of a request's time is one instant, however often it is read: a
+/// check that finds it passed, and the wait that looks after it, agree, so
+/// no session is given unchecked.
+#[test]
+fn a_requests_end_is_one_instant() {
+    let ends = std::time::Instant::now() + SHORT;
+    meridian_bus::read_after::within_deadline(Some(ends), || {
+        let read = || format!("{:?}", callers_end());
+        let first = read();
+        waits(SHORT / 100);
+        assert_eq!(first, read());
+    });
+}
+
 /// A session not had by its request's end is no silence: the pool's, where
 /// its database answers and every session is held, and the caller's time
 /// where the one free was still being checked. Not had in the pool's own
