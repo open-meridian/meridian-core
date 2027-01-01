@@ -134,9 +134,46 @@ fn a_check_is_given_its_bound_whatever_is_left_to_its_caller() {
         made().1,
         Some(Arc::clone(&answers)),
     );
-    until(Deadline::after(Duration::ZERO), || opens.look());
+    until(Deadline::after(Duration::ZERO), || opens.look(None));
     assert!(answers.said().unanswered.is_none());
     assert_eq!(served.join().unwrap(), None);
+}
+
+/// A waiter that finds its database quiet while a check of it is already
+/// out looks for what is left of that check's bound and no longer: the
+/// database is known by then as not answering, whatever a look would hear
+/// after, and a look given a bound of its own had the ask wait two. Quiet is
+/// counted from when the database was last heard, so it ends before the
+/// bound of any check sent after: here by 300 ms.
+#[test]
+fn a_look_beside_a_check_already_out_ends_with_that_checks_bound() {
+    // Every session taken, none answered or closed.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        let held: Vec<TcpStream> = listener.incoming().flatten().collect();
+        drop(held);
+    });
+    let config = format!("host=localhost hostaddr=127.0.0.1 port={port} user=u");
+    let pool = crate::pool(2).connection_timeout(Duration::from_secs(10));
+    let answers = Answers::of("database 7");
+    let sessions = Sessions::without_waiting(pool, config.parse().unwrap(), made().1, answers);
+    let sessions = sessions.unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "no session is held: the test's own wait, before its first ask"
+    )]
+    thread::sleep(Duration::from_millis(300));
+
+    let asked = std::time::Instant::now();
+    let refused = sessions.get().err().expect("no session of a silent one");
+    let took = asked.elapsed();
+    assert!(matches!(refused, NoSession::NotAnswering(_)), "{refused}");
+    assert!(took >= ANSWERS_WITHIN, "its check's bound, whole: {took:?}");
+    assert!(
+        took < ANSWERS_WITHIN + 2 * LOOKS_EVERY,
+        "and no second: {took:?}"
+    );
 }
 
 /// How a session with `mode` began on a server that `offers` TLS or not, by

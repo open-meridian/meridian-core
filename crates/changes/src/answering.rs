@@ -6,11 +6,11 @@
 //! out at each ask, never a flag a loop clears. A check is an ask no lock or
 //! statement delays: the empty query a session is given at checkout, a
 //! connection being opened, or one look by a waiter that finds no free
-//! session and has heard nothing for the bound ([`Sessions::get`]). A
-//! statement marks nothing. Heard is the server's: its bytes, its reset or
-//! its close, not a wait this member or its kernel ends. While it is not
-//! answering, asks are refused at once by its name, one at a time let
-//! through as the check.
+//! session and has heard nothing for the bound ([`Sessions::get`]), ended
+//! with the bound of a check already out. A statement marks nothing. Heard
+//! is the server's: its bytes, its reset or its close, not a wait this
+//! member or its kernel ends. While it is not answering, asks are refused at
+//! once by its name, one at a time let through as the check.
 //!
 //! **A session is ended only by its caller's own time** ([`until`]). The
 //! driver's blocking client has no way to end a statement whose server keeps
@@ -205,6 +205,12 @@ impl Answers {
         said.quiet = Deadline::after(ANSWERS_WITHIN);
     }
 
+    /// What is left of the bound of a check already sent and unanswered:
+    /// none where none is out.
+    fn left_to_answer(&self) -> Option<Duration> {
+        self.said().unanswered.map(|end| end.left())
+    }
+
     /// Whether nothing was heard from it for the bound, asked or not.
     fn quiet(&self) -> bool {
         self.said().quiet.left().is_zero()
@@ -388,7 +394,7 @@ impl Sessions {
         let caller = UNTIL.get().filter(|end| end.left() < wait);
         let end = caller.unwrap_or_else(|| Deadline::after(wait));
         if self.answers.refusal().is_some() {
-            self.look()?;
+            self.look(None)?;
         }
         let waker = Waker::from(Arc::new(Wakes(thread::current())));
         let mut waits = Context::from_waker(&waker);
@@ -418,8 +424,11 @@ impl Sessions {
             if let Some(why) = self.answers.refusal() {
                 return Err(NoSession::NotAnswering(why));
             }
+            // Quiet ends before the bound of a check sent since it was last
+            // heard from: a look then is given what is left of that bound.
+            // With its own, this ask waited two.
             if self.answers.quiet() {
-                self.look()?;
+                self.look(self.answers.left_to_answer())?;
             }
         }
         Err(NoSession::Busy(busy))
@@ -427,11 +436,13 @@ impl Sessions {
 
     /// One look at the database outside the pool, by one ask at a time:
     /// refused by its name where it is not answering after it, or while
-    /// another looks.
-    fn look(&self) -> Result<(), NoSession> {
-        if !std::mem::replace(&mut self.answers.said().looking, true) {
+    /// another looks. Beside a check already out it lasts what is `left` of
+    /// that check's bound, and is not made where nothing is.
+    fn look(&self, left: Option<Duration>) -> Result<(), NoSession> {
+        let over = left.is_some_and(|left| left.is_zero());
+        if !over && !std::mem::replace(&mut self.answers.said().looking, true) {
             let _looking = Looking(&self.answers);
-            self.opens.look();
+            self.opens.look(left);
         }
         match self.answers.refusal() {
             Some(why) => Err(NoSession::NotAnswering(why)),
@@ -485,13 +496,18 @@ impl Opens {
     }
 
     /// A connection closed at the server's first byte, whatever it says, or
-    /// as a check ends.
-    fn look(&self) {
+    /// as a check ends: its own, or the one already out that `left` is the
+    /// rest of, which sets the time its database is not answering from.
+    fn look(&self, left: Option<Duration>) {
+        let (opens_within, ends) = match left {
+            Some(left) => (left, left),
+            None => (ANSWERS_WITHIN, CHECKED_WITHIN),
+        };
         let mut config = self.config.clone();
-        config.connect_timeout(ANSWERS_WITHIN);
+        config.connect_timeout(opens_within);
         let mut watched = self.watched.clone();
         watched.looks = true;
-        let _ = check(CHECKED_WITHIN, || self.connects(&config, watched));
+        let _ = check(ends, || self.connects(&config, watched));
     }
 
     fn connects(
