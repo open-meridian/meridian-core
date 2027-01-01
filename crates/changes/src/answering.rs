@@ -7,11 +7,12 @@
 //! statement delays: the empty query a session is given at checkout, a
 //! connection being opened, or one look, started by a waiter that finds no
 //! free session and has heard nothing for the bound ([`Sessions::get`]) and
-//! made on a thread of its own, under no caller's time. A
-//! statement marks nothing. Heard is the server's: its bytes, its reset or
-//! its close, not a wait this member or its kernel ends. While it is not
-//! answering, asks are refused at once by its name, one at a time let
-//! through as the check.
+//! made on a thread of its own, under no caller's time. A statement marks
+//! nothing, nor does a check its caller's time cuts short: its session is
+//! closed, and a look started as its caller leaves. Heard is the server's:
+//! its bytes, its reset or its close, not a wait this member or its kernel
+//! ends. While it is not answering, asks are refused at once by its name, one
+//! at a time let through to look.
 //!
 //! **A session is ended only by its caller's own time** ([`until`]). The
 //! driver's blocking client has no way to end a statement whose server keeps
@@ -60,7 +61,7 @@ pub const NO_ANSWER_IN_TIME: &str = "no answer came in the time the ask is given
 thread_local! {
     /// The end of the time this thread's asks are given ([`until`]).
     static UNTIL: Cell<Option<Deadline>> = const { Cell::new(None) };
-    /// Whether what this thread asks is a session's check.
+    /// Whether what this thread asks is a session's check, given its bound.
     static CHECKS: Cell<bool> = const { Cell::new(false) };
     /// Whether the session this thread gives back is to be closed.
     static CLOSES: Cell<bool> = const { Cell::new(false) };
@@ -87,11 +88,15 @@ pub fn within(bound: Duration) -> (Duration, Deadline) {
     }
 }
 
-/// A check, ended `within` whatever is left of its caller's time: ended
-/// sooner, it would leave a database that answers marked.
-// INTERIM(v33): a session's check runs its whole bound past its caller's end, so where a database falls silent between an account move's two reads, of the head and of the journal, the answer comes about 0.6 s after the deadline (by reading; no test); ended by a move's reads made in one session
-fn check<T>(within: Duration, ask: impl FnOnce() -> T) -> T {
-    ended_at(Deadline::after(within), ask)
+/// When whoever waits for what this thread asks stops waiting, where that is
+/// known.
+fn callers_end() -> Option<Deadline> {
+    UNTIL.get()
+}
+
+/// Whether nothing is left until `end`, where there is one.
+fn spent(end: Option<Deadline>) -> bool {
+    end.is_some_and(|end| end.left().is_zero())
 }
 
 fn ended_at<T>(end: Deadline, ask: impl FnOnce() -> T) -> T {
@@ -394,8 +399,9 @@ impl Sessions {
     /// Its database not answering, then or meanwhile, it is refused by name;
     /// held up by the pool alone, by itself.
     pub fn get_timeout(&self, wait: Duration) -> Result<Session, NoSession> {
-        let caller = UNTIL.get().filter(|end| end.left() < wait);
-        let end = caller.unwrap_or_else(|| Deadline::after(wait));
+        let callers = callers_end();
+        let sooner = callers.filter(|end| end.left() < wait);
+        let end = sooner.unwrap_or_else(|| Deadline::after(wait));
         if self.answers.refusal().is_some() {
             self.look()?;
         }
@@ -413,6 +419,8 @@ impl Sessions {
             }
             match place.take() {
                 Some(given) => match self.pool.get_timeout(next) {
+                    // Unasked, its caller's time over: idle again.
+                    Ok(_) if spent(callers) => place = Some(given),
                     Ok(session) => {
                         return Ok(Session {
                             session,
@@ -438,7 +446,7 @@ impl Sessions {
     /// starts it: refused by its name where it is not answering after that,
     /// or while another's look is under way.
     fn look(&self) -> Result<(), NoSession> {
-        self.opens.look_on(thread::Builder::new(), UNTIL.get());
+        self.opens.look_on(thread::Builder::new(), callers_end());
         match self.answers.refusal() {
             Some(why) => Err(NoSession::NotAnswering(why)),
             None => Ok(()),
@@ -523,7 +531,8 @@ impl Opens {
         config.connect_timeout(ANSWERS_WITHIN);
         let mut watched = self.watched.clone();
         watched.looks = true;
-        let _ = check(CHECKED_WITHIN, || self.connects(&config, watched));
+        let end = Deadline::after(CHECKED_WITHIN);
+        let _ = ended_at(end, || self.connects(&config, watched));
     }
 
     fn connects(
@@ -572,8 +581,14 @@ impl r2d2::ManageConnection for Opens {
 
     /// The check each session taken from the pool is given. The pool drops
     /// one that failed and offers another, not waited for where its database
-    /// is known by then as not answering.
+    /// is known by then as not answering. One its caller's time cuts short
+    /// before its bound marks nothing: a look starts as its caller leaves.
+    /// None other is checked for that caller: it would be ended too.
     fn is_valid(&self, client: &mut postgres::Client) -> Result<(), postgres::Error> {
+        let callers = callers_end();
+        if spent(callers) {
+            return Ok(());
+        }
         let answers = self.watched.answers.as_ref();
         let within = match answers.and_then(|answers| answers.refusal()) {
             Some(_) => Duration::ZERO,
@@ -583,9 +598,14 @@ impl r2d2::ManageConnection for Opens {
         let asks = "";
         #[cfg(feature = "scratch")]
         let asks = crate::scratch::read_only::checked_out();
-        CHECKS.set(true);
-        let checked = check(within, || client.simple_query(asks));
-        CHECKS.set(false);
+        let own = Deadline::after(within);
+        let sooner = callers.filter(|end| end.left() < own.left());
+        CHECKS.set(callers.is_none_or(|end| end.left() >= ANSWERS_WITHIN));
+        let checked = ended_at(sooner.unwrap_or(own), || client.simple_query(asks));
+        let counted = CHECKS.replace(false);
+        if checked.is_err() && !counted && spent(callers) {
+            self.look_on(thread::Builder::new(), callers);
+        }
         checked.map(|_| ())
     }
 

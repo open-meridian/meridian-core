@@ -125,7 +125,7 @@ fn server(offers: Option<rustls::ServerConfig>) -> (u16, JoinHandle<Option<bool>
 /// A look whose caller's time is over is answered all the same: ended with
 /// it, it would leave a database that answers marked.
 #[test]
-fn a_check_is_given_its_bound_whatever_is_left_to_its_caller() {
+fn a_look_is_given_its_bound_whatever_is_left_to_its_caller() {
     let (port, served) = server(None);
     let config = format!("host=localhost hostaddr=127.0.0.1 port={port} user=u");
     let answers = Answers::of("database 7");
@@ -328,4 +328,63 @@ fn a_database_that_answers_is_not_marked_by_callers_gone_before_its_look() {
         refused_in_time(&pool, SHORT / 10);
         assert_eq!(pool.answers().refusal(), None);
     }
+}
+
+/// A server of `size` idle sessions, each answered `after` its query.
+fn idle(size: u32, after: Duration) -> (Stops, Sessions) {
+    let server = Stops::answering(after);
+    let (pool, first) = server.pool(size);
+    let held: Vec<_> = (1..size).map(|_| pool.get().unwrap()).collect();
+    drop((first, held));
+    assert_eq!(pool.pool.state().idle_connections, size);
+    (server, pool)
+}
+
+/// A check its caller's time cuts short is none: it marks nothing, and a
+/// look started as its caller leaves marks the database, though nobody asks
+/// again.
+#[test]
+fn a_check_its_caller_cuts_short_marks_nothing_and_a_look_does() {
+    let (server, pool) = idle(1, Duration::ZERO);
+    server.falls_silent();
+    refused_in_time(&pool, SHORT / 5);
+    assert_eq!(pool.pool.state().idle_connections, 0, "its session is kept");
+    assert!(pool.answers().said().looking, "no look was started");
+    thread::sleep(ANSWERS_WITHIN + LATE);
+    assert!(pool.answers().refusal().is_some());
+}
+
+/// A database that answers later than its callers wait is marked by none of
+/// them, each refused at its own end.
+#[test]
+fn a_database_that_answers_is_not_marked_by_checks_cut_short() {
+    let (_server, pool) = idle(2, SHORT / 2);
+    let began = std::time::Instant::now();
+    while began.elapsed() < ANSWERS_WITHIN * 3 {
+        refused_in_time(&pool, SHORT / 5);
+        assert_eq!(pool.answers().refusal(), None);
+    }
+}
+
+/// A caller with no end beside one cut short: its own check marks a silent
+/// database at the bound, as if it had asked alone.
+#[test]
+fn a_long_caller_beside_a_short_one_still_marks() {
+    let (server, pool) = idle(2, Duration::ZERO);
+    server.falls_silent();
+    let began = std::time::Instant::now();
+    thread::scope(|threads| {
+        threads.spawn(|| refused_in_time(&pool, SHORT / 5));
+        let long = pool.get().map(drop);
+        assert!(matches!(long, Err(NoSession::NotAnswering(_))), "{long:?}");
+        assert!(began.elapsed() < ANSWERS_WITHIN + LATE);
+    });
+}
+
+/// One short caller costs a slow database one session, not each idle one.
+#[test]
+fn a_check_cut_short_ends_its_own_session_alone() {
+    let (_server, pool) = idle(4, SHORT / 2);
+    refused_in_time(&pool, SHORT / 5);
+    assert_eq!(pool.pool.state().idle_connections, 3);
 }
