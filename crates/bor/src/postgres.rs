@@ -2247,6 +2247,7 @@ impl PostgresStore {
         self.asked_or(move |why| unread(&account, why), read)
     }
 
+    // INTERIM(v33): a request's read of another database of the book, its every session held and it answering, is refused UNAVAILABLE and in most cases as a database that did not answer, where a read on the request's own thread is refused OVERLOADED: the ask waits on a thread that does not know its request, its 750 ms end before half of what most requests have left, and its refusal is words alone by then; until the book's async conversion, v33.12, where a request's own task waits for the session
     /// [`Self::asked`], a failure refused in the words `refused` makes of it.
     fn asked_or<T: Send + 'static>(
         &self,
