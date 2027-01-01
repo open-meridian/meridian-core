@@ -69,7 +69,7 @@ impl Mover {
             status: meridian_bus::RefusalStatus::Unavailable,
             field: "partition",
             words: failed.to_string(),
-            load: matches!(failed, StoreError::Overloaded(_)),
+            load: failed.is_for_load(),
         };
         let precondition = |words: String| Refused {
             status: meridian_bus::RefusalStatus::FailedPrecondition,

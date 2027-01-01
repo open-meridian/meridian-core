@@ -2443,6 +2443,7 @@ fn again(failed: &StoreError) -> StoreError {
         StoreError::Held(words) => StoreError::Held(words.clone()),
         StoreError::RecordUnread(words) => StoreError::RecordUnread(words.clone()),
         StoreError::Overloaded(words) => StoreError::Overloaded(words.clone()),
+        StoreError::NoneFree(words) => StoreError::NoneFree(words.clone()),
         StoreError::MayBeRecorded { failed, refused } => StoreError::MayBeRecorded {
             failed: failed.clone(),
             refused: Box::new(again(refused)),

@@ -143,7 +143,7 @@ impl PostgresStore {
 pub(super) fn unavailable(failed: impl std::error::Error + 'static) -> StoreError {
     let refused: &(dyn std::error::Error + 'static) = &failed;
     if let Some(NoSession::NoneFree(why)) = refused.downcast_ref() {
-        return StoreError::Overloaded(why.clone());
+        return StoreError::NoneFree(why.clone());
     }
     // With each cause, because this driver's own message for most failures
     // is the words "db error" and everything useful is one level down; and

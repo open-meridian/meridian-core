@@ -226,13 +226,10 @@ fn a_first_write_beside_a_silent_record_is_refused_before_its_caller_is_gone() {
     assert_eq!(lake.rows(0, &dataset), 1);
 }
 
-/// Every session held by reads that wait, their database answering: an ask
-/// by a request is refused for load as its own time ends, with a retry-after
-/// (M3 4.5, check 3), and not as a database that does not answer.
-#[test]
-fn a_request_that_no_session_is_free_for_is_refused_for_load() {
-    let (url, store) = isolated("no_session");
-    let mut locks = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+/// `act` done while every session of `store`, a pool of two in the database
+/// at `url`, is held by a read that waits, its database answering.
+fn with_every_session_held<T>(url: &str, store: &PostgresStore, act: impl FnOnce() -> T) -> T {
+    let mut locks = postgres::Client::connect(url, postgres::NoTls).unwrap();
     let mut locked = locks.transaction().unwrap();
     locked
         .batch_execute("LOCK TABLE lake_change_head IN ACCESS EXCLUSIVE MODE")
@@ -249,15 +246,71 @@ fn a_request_that_no_session_is_free_for_is_refused_for_load() {
             assert!(waited < std::time::Duration::from_secs(4), "never held");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+        let done = act();
+        locked.rollback().unwrap();
+        done
+    })
+}
+
+/// `refused`, as the bus carries it, is for load and says when to ask again.
+fn is_for_load(refused: &str) {
+    let reason = meridian_bus::read_refusal(refused).map(|(reason, ..)| reason);
+    let overloaded = meridian_pb::v1::RefusalReason::Overloaded as i32;
+    assert_eq!(reason, Some(overloaded), "{refused}");
+    let after = meridian_bus::refusal_retry_after(refused);
+    assert_eq!(after, Some(1), "{refused}");
+}
+
+/// Every session held by reads that wait, their database answering: an ask
+/// by a request is refused for load as its own time ends, with a retry-after
+/// (M3 4.5, check 3), and not as a database that does not answer.
+#[test]
+fn a_request_that_no_session_is_free_for_is_refused_for_load() {
+    let (url, store) = isolated("no_session");
+    let refused = with_every_session_held(&url, &store, || {
         let ends = std::time::Instant::now() + std::time::Duration::from_millis(800);
         let asked = || store.head_epoch().map(drop);
-        let refused = meridian_bus::read_after::within_deadline(Some(ends), asked);
-        locked.rollback().unwrap();
-        let refused = refused.expect_err("no session is free").on_the_bus();
-        let reason = meridian_bus::read_refusal(&refused).map(|(reason, ..)| reason);
-        let overloaded = meridian_pb::v1::RefusalReason::Overloaded as i32;
-        assert_eq!(reason, Some(overloaded), "{refused}");
-        let after = meridian_bus::refusal_retry_after(&refused);
-        assert_eq!(after, Some(1), "{refused}");
+        meridian_bus::read_after::within_deadline(Some(ends), asked)
     });
+    is_for_load(&refused.expect_err("no session is free").on_the_bus());
+}
+
+/// So is a write, as its one wait for a session ends: half of what its
+/// caller waits, never asked again in the other half, as a write a move
+/// holds is (M3 4.5, check 3). Nothing of it is recorded.
+#[test]
+fn a_write_that_no_session_is_free_for_is_refused_as_its_wait_ends() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _on = runtime.enter();
+    let (url, store) = isolated("no_session_write");
+    let (store, dataset) = (Arc::new(store), unique("coinbase-1:full"));
+    let (bus, _lake) = ha_lake_and_bus(store.clone(), store.groups(), "coinbase-1", &dataset);
+    let sent = |key: &str| {
+        let write = a_callers_write(&dataset, key, "LCL-FULL", 1, 0).envelope;
+        let stamp = meridian_bus::Stamp {
+            account_scope: Some(vec![]),
+            ..Default::default()
+        };
+        let asked = bus.call_stamped(
+            meridian_lake::service::RECORD_TRADES,
+            "meridian.v1.RecordTradesRequest",
+            write.payload,
+            None,
+            Some(Duration::from_secs(5)),
+            &stamp,
+        );
+        runtime
+            .block_on(asked)
+            .map_err(|refused| refused.to_string())
+    };
+    sent("before").expect("recorded");
+    let (refused, took) = with_every_session_held(&url, &store, || {
+        let began = std::time::Instant::now();
+        (sent("held"), began.elapsed())
+    });
+    let refused = refused.expect_err("no session is free");
+    // After the bus's own words, which name the handler.
+    is_for_load(refused.split_once("failed: ").expect("refused").1);
+    assert!(took < Duration::from_secs(3), "{took:?}: {refused}");
+    assert_eq!(versions(&url, &dataset, "held"), 0, "{refused}");
 }

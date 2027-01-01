@@ -99,6 +99,13 @@ pub enum StoreError {
     #[error("{0}")]
     Overloaded(String),
 
+    /// Refused for load as [`Self::Overloaded`] is, since none of its
+    /// database's sessions was free in the time its request gives one (M3
+    /// 4.5, check 3): never tried again within a hold, since that wait was
+    /// what its caller had for one.
+    #[error("{0}")]
+    NoneFree(String),
+
     /// `refused` as it was tried again, after a transaction of it failed as
     /// `failed` says and may have committed: said as a store that did not
     /// answer, in the refusal's own words.
@@ -176,6 +183,7 @@ impl StoreError {
         match self {
             StoreError::Held(words) => StoreError::Held(format!("{IN_PART}: {words}")),
             StoreError::Overloaded(words) => StoreError::Overloaded(format!("{IN_PART}: {words}")),
+            StoreError::NoneFree(words) => StoreError::NoneFree(format!("{IN_PART}: {words}")),
             StoreError::PastLockBudget(words) => {
                 StoreError::Unavailable(format!("{IN_PART}: {words}"))
             }
@@ -200,6 +208,7 @@ impl StoreError {
             self,
             StoreError::Held(_)
                 | StoreError::Overloaded(_)
+                | StoreError::NoneFree(_)
                 | StoreError::RecordUnread(_)
                 | StoreError::PastLockBudget(_)
         )
@@ -233,8 +242,14 @@ impl StoreError {
         }
     }
 
+    /// Whether it is refused for load, by either kind.
+    pub(crate) fn is_for_load(&self) -> bool {
+        matches!(self, StoreError::Overloaded(_) | StoreError::NoneFree(_))
+    }
+
     /// Whether the write is routed again for as long as a move's hold lasts:
-    /// held, refused for load, or another group's.
+    /// held, refused for load but for want of a session
+    /// ([`Self::NoneFree`]), or another group's.
     pub(crate) fn is_held(&self) -> bool {
         match self {
             StoreError::Held(_) | StoreError::Overloaded(_) | StoreError::NotOwned { .. } => true,
@@ -277,7 +292,9 @@ impl StoreError {
             Self::Unavailable(said) | Self::RecordUnread(said) if is_unanswered(said) => {
                 return Self::RecordUnread(said.clone()).on_the_bus();
             }
-            Self::Overloaded(said) => return Self::Overloaded(said.clone()).on_the_bus(),
+            Self::Overloaded(said) | Self::NoneFree(said) => {
+                return Self::Overloaded(said.clone()).on_the_bus();
+            }
             _ => return words,
         };
         let at = sources.named_datasets.iter().position(|of| of == dataset);
@@ -298,6 +315,7 @@ impl StoreError {
     pub fn on_the_bus(self) -> String {
         let asked = meridian_bus::routing::asked::now().is_some();
         match self {
+            StoreError::NoneFree(words) => StoreError::Overloaded(words).on_the_bus(),
             // Recorded in part: never marked to be asked again whole. Not
             // addressed to an owner value, one held is OVERLOADED as ever.
             StoreError::Unavailable(words) if words.contains(IN_PART) => {
