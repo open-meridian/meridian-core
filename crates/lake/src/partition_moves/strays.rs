@@ -7,7 +7,7 @@ use meridian_changes::back_open::{self, Stray};
 
 use meridian_changes::token::Token;
 
-use super::owed::{read_by, row_held};
+use super::owed::row_held;
 use super::*;
 
 /// A range's rows in two databases as a move compares them: how many, and
@@ -74,8 +74,9 @@ impl Mover {
     /// to be the one they were compared at. Refused here until they are.
     ///
     /// Where the named database's retention has removed every row up to the
-    /// stray's head there is nothing left to compare: it is let go, said so,
-    /// and its rows kept.
+    /// stray's head, as its row there says (`kept_from`), whether or not any
+    /// later one is left, there is nothing left to compare: it is let go,
+    /// said so, and its rows kept.
     // INTERIM(v32): the rows of a source let go uncompared, its named database keeping none as old, stay in its database until a person removes them
     fn stray(
         &self,
@@ -97,19 +98,19 @@ impl Mover {
                 ),
             )),
         };
-        let held_now = |store: &Arc<PostgresStore>| -> Result<Option<back_open::Held>> {
+        let held_now = |store: &Arc<PostgresStore>| -> Result<Option<(back_open::Held, u64)>> {
             let tip = store
                 .range_tip(partition)?
                 .zip(store.token_held(partition)?);
-            Ok(tip.map(|(tip, token)| tip.held_in(&store.named_here(), token)))
+            Ok(tip.map(|(tip, token)| (tip.held_in(&store.named_here(), token), tip.kept_from)))
         };
-        let Some((open, its)) = held_now(named)?.zip(held_now(stray)?) else {
+        let Some(((open, kept_from), (its, _))) = held_now(named)?.zip(held_now(stray)?) else {
             return Ok(None);
         };
         let mut compared: Option<(u64, Digests)> = None;
         let mut uncompared = false;
         let found = back_open::stray_of(row, &open, &its, |at| {
-            uncompared = named.first_kept(partition)?.is_some_and(|first| at < first);
+            uncompared = kept_from > at;
             if uncompared {
                 return Ok(Digests::default());
             }
@@ -141,8 +142,7 @@ impl Mover {
                 let open = tip.held_in(&named.named_here(), token);
                 let found = back_open::stray_of(row, &open, its, |at| {
                     if uncompared {
-                        let first = read_by(named, partition, by, |named, of| named.first_kept(of));
-                        let below = matches!(first, Ok(Some(first)) if at < first);
+                        let below = tip.kept_from > at;
                         return below.then(Digests::default).ok_or_else(again);
                     }
                     let compared = compared.filter(|(then, _)| *then == at && open.rows >= at);

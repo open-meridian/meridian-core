@@ -208,6 +208,9 @@ pub(super) fn look(tx: &mut Transaction<'_>) -> Result<()> {
         let mut written = written.borrow_mut();
         let answering = written.as_mut()?;
         for (partition, routed) in &answering.share.routed {
+            // What confirms the partition to a writer that holds the answer.
+            let open = heads.get(partition).filter(|(open, _)| *open);
+            meridian_changes::held::items::note_head(partition, open.map(|(_, token)| *token));
             if !routed.stands(heads.remove(partition)) {
                 answering.crossed.insert(partition.clone());
             }

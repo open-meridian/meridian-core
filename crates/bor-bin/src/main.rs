@@ -880,54 +880,27 @@ fn run() -> Result<(), String> {
                 None => mover.with_no_record(),
             });
             meridian_bor::partition_moves::serve(&bus, &store, &mover);
-            // A changed count of writer groups (section 6.8, Triggers): each
+            // At start and each minute after, sooner while a move stands:
+            // each move the record holds `moving` finished or undone from
+            // the record, and each account's move closed and never opened,
+            // opened (M2 4.2, Crashes; step 3d); with several groups, each
             // partition its head names for another group than its owner at
-            // the count now moved to it, one at a time, at start and each
-            // minute after.
-            // One group: each move the record holds `moving` finished or
-            // undone from the record, then each account's move closed and
-            // never opened, opened, at start and each minute after (M2 4.2,
-            // Crashes; step 3d); with several, the rebalance below does both.
-            if !groups.several() {
-                let (bus, store, mover) = (bus.clone(), Arc::clone(&store), Arc::clone(&mover));
-                meridian_member::background(async move {
-                    loop {
-                        let (bus, store, mover) =
-                            (bus.clone(), Arc::clone(&store), Arc::clone(&mover));
-                        let _ = tokio::task::spawn_blocking(move || {
-                            meridian_bor::partition_moves::sweep_one_group(
-                                &bus,
-                                store.as_ref(),
-                                &mover,
-                            )
-                        })
-                        .await;
-                        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            // the count now moved to it too, one at a time (section 6.8,
+            // Triggers).
+            let (bus, store) = (bus.clone(), Arc::clone(&store));
+            meridian_member::background(meridian_changes::moves::looks::sweep_forever(
+                meridian_changes::moves::hold(),
+                move || {
+                    let swept = meridian_bor::partition_moves::look(&bus, store.as_ref(), &mover);
+                    if groups.several() && !swept.ended.is_empty() {
+                        tracing::info!(
+                            moved = swept.ended.len(),
+                            "partitions moved by the changed count of writer groups"
+                        );
                     }
-                });
-            }
-            if groups.several() {
-                let (bus, store, mover) = (bus.clone(), Arc::clone(&store), Arc::clone(&mover));
-                meridian_member::background(async move {
-                    loop {
-                        let (bus, store, mover) =
-                            (bus.clone(), Arc::clone(&store), Arc::clone(&mover));
-                        let moved = tokio::task::spawn_blocking(move || {
-                            meridian_bor::partition_moves::rebalance(&bus, store.as_ref(), &mover)
-                                .len()
-                        })
-                        .await
-                        .unwrap_or(0);
-                        if moved > 0 {
-                            tracing::info!(
-                                moved,
-                                "partitions moved by the changed count of writer groups"
-                            );
-                        }
-                        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-                    }
-                });
-            }
+                    swept.standing
+                },
+            ));
         }
         // Its raises done and its handlers in place, a move's among them, it
         // answers what is addressed to its writer group (M5 4.2). A reader

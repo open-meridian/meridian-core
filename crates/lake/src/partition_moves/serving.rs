@@ -4,16 +4,68 @@
 use super::*;
 
 impl Mover {
+    /// [`Self::look`], what each move ended as alone.
+    pub fn sweep(&self) -> Vec<Ended> {
+        self.look().ended
+    }
+
+    /// The control group's sweep, at start and again as
+    /// [`looks::next_look`] says: each move the record holds `moving`
+    /// finished or undone, and each open it owes made, whatever the count of
+    /// writer groups (M2 4.2, Crashes); with several, the moves a changed
+    /// count calls for after ([`Self::rebalance`]). Says what each move
+    /// ended as, and how many it left standing.
+    pub fn look(&self) -> Swept<Ended> {
+        if self.groups.several() {
+            return self.rebalanced();
+        }
+        let (ended, _, silent, unfinished) = self.finished_or_held();
+        let standing = self.left_standing(unfinished, &silent);
+        Swept { ended, standing }
+    }
+
+    /// How many of `left`, the ranges a sweep did not finish the moves of,
+    /// it leaves standing ([`looks::left_standing`]): asked under the lock
+    /// every move takes, so none of this mover's own is under way. All of
+    /// them where the record did not answer the sweep: it is asked no more.
+    fn left_standing(&self, left: Option<BTreeSet<String>>, silent: &Silent) -> Option<usize> {
+        let left = left?;
+        let Some((open, seated)) = self.record.as_ref().filter(|_| !left.is_empty()) else {
+            return Some(0);
+        };
+        if silent.record {
+            return Some(left.len());
+        }
+        let _alone = self.one.lock().expect("moves poisoned");
+        let item = |item| Item {
+            store: "lake".into(),
+            item,
+        };
+        let seat = Seat {
+            store: "lake".into(),
+            writer_group: 0,
+            writer_groups: self.groups.count(),
+        };
+        let left = left.into_iter().map(item).collect();
+        Some(looks::left_standing(open, seat, seated(), left))
+    }
+
+    /// [`Self::look`]'s with several writer groups, what each move ended as
+    /// alone.
+    pub fn rebalance(&self) -> Vec<Ended> {
+        self.rebalanced().ended
+    }
+
     /// The moves a changed count of writer groups calls for (section 6.8,
     /// Triggers; question 10): each open range whose row names another
     /// group than its dataset's rendezvous owner at the count now, moved to
     /// it one at a time, by_hand false; each record logged. A range a move
-    /// is under way in is left to it. Says what each move ended as.
-    pub fn rebalance(&self) -> Vec<Ended> {
+    /// is under way in is left to it.
+    fn rebalanced(&self) -> Swept<Ended> {
         // Each move the record holds `moving` that no mover is under way of
         // -- its mover stopped, or its abort not made -- finished or undone
         // from the record first (M2 4.2, Crashes).
-        let (mut ended, held, mut silent) = self.finished_or_held();
+        let (mut ended, held, mut silent, mut left) = self.finished_or_held();
         // A range left as it is just now, held or not read, is not moved by
         // the count in the same sweep.
         let mut seen = held;
@@ -46,6 +98,11 @@ impl Mover {
                 }
                 drop(alone);
                 drop(under_way);
+                // One of the count's that did not move may stand too.
+                let moved = matches!(done, None | Some(Ok(Ended::Moved(_))));
+                if let Some(left) = left.as_mut().filter(|_| !moved) {
+                    left.insert(partition.clone());
+                }
                 match done {
                     Some(Ok(done)) => ended.push(done),
                     Some(Err(failed)) => tracing::warn!(
@@ -57,9 +114,11 @@ impl Mover {
                 }
             }
         }
-        let _alone = self.one.lock().expect("moves poisoned");
+        let alone = self.one.lock().expect("moves poisoned");
         self.let_go_by_rows();
-        ended
+        drop(alone);
+        let standing = self.left_standing(left, &silent);
+        Swept { ended, standing }
     }
 
     /// `partition` moved where the count now places it, or opened in its

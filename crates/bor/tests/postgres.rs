@@ -3761,7 +3761,11 @@ async fn m11_a_move_between_groups_is_opened_whichever_member_was_asked_and_the_
         meridian_pb::v1::SubjectKind::Person as i32
     );
     assert!(open.deadline_ns > open.published_at_ns, "{open:?}");
-    assert_eq!(open.deadline_ns, zero.deadline_from(open.published_at_ns));
+    // What its own deadline leaves as it is sent, never later (M3 4.4).
+    assert!(
+        open.deadline_ns <= zero.deadline_from(open.published_at_ns),
+        "{open:?}"
+    );
     send(&zero, SET_ACCOUNT_ATTRIBUTE, &set("third"), Some(PERSON))
         .await
         .expect("written once the sweep opened it");
@@ -10344,7 +10348,7 @@ async fn review_c5_a_read_during_the_switch_reads_each_account_once() {
                 counts.iter().all(|n| *n == 1),
                 "{step}: the accounts read {counts:?} times"
             ),
-            Err(StoreError::Unavailable(why)) if *step != "opened" => {
+            Err(StoreError::RecordUnread(why)) if *step != "opened" => {
                 assert!(why.contains(&partition), "{step}: {why}")
             }
             Err(failed) => panic!("{step}: {failed}"),
@@ -10642,7 +10646,7 @@ async fn review_elle_an_account_between_its_close_and_its_open_reads_whole() {
                     !page.records.is_empty(),
                     "{name} read the account as empty between its close and its open"
                 ),
-                Err(meridian_bor::store::StoreError::Unavailable(words)) => assert!(
+                Err(meridian_bor::store::StoreError::RecordUnread(words)) => assert!(
                     words.contains(&account) && words.contains("under way"),
                     "{name}: {words}"
                 ),
@@ -11765,7 +11769,7 @@ async fn a_database_out_of_reach_slows_no_read_of_a_partition_written_in_another
         let refused = Store::book(&view, &gone).map(|book| book.entries.len());
         let took = started.elapsed();
         assert!(
-            matches!(refused, Err(StoreError::Unavailable(_))),
+            matches!(refused, Err(StoreError::RecordUnread(_))),
             "{refused:?}"
         );
         assert!(
@@ -12068,7 +12072,7 @@ async fn a_database_out_of_reach_slows_no_first_read_of_a_partition_written_in_a
         let refused = Store::book(&view, &gone).map(|book| book.entries.len());
         let took = started.elapsed();
         assert!(
-            matches!(refused, Err(StoreError::Unavailable(_))),
+            matches!(refused, Err(StoreError::RecordUnread(_))),
             "{refused:?}"
         );
         assert!(

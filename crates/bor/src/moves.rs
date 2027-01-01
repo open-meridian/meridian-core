@@ -495,17 +495,15 @@ fn made_under(
     open_of(journal, account, &close)
 }
 
-/// How long a request may still take to be answered, as of now: to its
-/// deadline less `ANSWER_BACK`, the bus's default wait where it names none.
-fn left_to_answer(bus: &meridian_bus::Bus, ctx: &Context) -> std::time::Duration {
-    let now = bus.clock().now_ns();
-    let deadline_ns = match ctx.deadline_ns {
-        0 => bus.deadline_from(now),
-        named => named,
-    }
-    .saturating_sub(meridian_bus::constants::ANSWER_BACK);
-    let left = u64::try_from(deadline_ns.saturating_sub(now)).unwrap_or(0);
-    std::time::Duration::from_nanos(left)
+/// How long the request this thread answers may still take, as of now: to
+/// its own deadline, as it was counted at its receipt, less `ANSWER_BACK`;
+/// the bus's default wait where none is known.
+fn left_to_answer(bus: &meridian_bus::Bus) -> std::time::Duration {
+    let left = match meridian_bus::read_after::deadline() {
+        Some(ends) => ends.saturating_duration_since(meridian_clock::steady_moment()),
+        None => std::time::Duration::from_nanos(bus.deadline_from(0).unsigned_abs()),
+    };
+    meridian_bus::routing::hold_budget(left)
 }
 
 /// The close a request's move goes on from.
@@ -559,8 +557,8 @@ fn ask_for_the_open(
 
 /// The open of an account this request's own act closed, or switched, asked
 /// of the `refused` partition's group for a request delivered to this writer (CTO batch 1226c, Q1):
-/// until the deadline the request names less `ANSWER_BACK`, the bus's
-/// default wait where it names none. `None` where it was not made, said in the
+/// until the request's deadline less `ANSWER_BACK`, the bus's default wait
+/// where none is known. `None` where it was not made, said in the
 /// log: [`owed_after`]'s answer then stands, and the sweep finishes it.
 fn opened_by_its_writer(
     bus: &meridian_bus::Bus,
@@ -569,7 +567,7 @@ fn opened_by_its_writer(
     ctx: &Context,
     request: &meridian_domain::v1::MoveAccountRequest,
 ) -> Option<meridian_domain::v1::AccountMoved> {
-    let left = left_to_answer(bus, ctx);
+    let left = left_to_answer(bus);
     let by = meridian_bus::Stamp {
         acting_for_subject: ctx.acting_for.clone(),
         acting_through_delegation: ctx.acting_through_delegation.clone(),
@@ -619,7 +617,7 @@ pub fn move_account_with(
             request.target_partition.as_str(),
             ctx.message_id.as_str(),
         );
-        owed_after(store, asked, &close, left_to_answer(bus, ctx), failed)
+        owed_after(store, asked, &close, left_to_answer(bus), failed)
     })
 }
 
@@ -661,7 +659,11 @@ fn moved_by(
     // answer is never read as "no such partition" (M2 section 5, rule 8).
     let count = store.partition_count();
     let held = (0..count).any(|n| crate::store::partition_named(n) == target)
-        || (target != crate::store::CONTROL_PARTITION && store.heads()?.contains_key(target));
+        || (target != crate::store::CONTROL_PARTITION
+            && store
+                .heads()
+                .map_err(StoreError::nothing_recorded)?
+                .contains_key(target));
     if !held {
         return Err(invalid(
             "target_partition",
@@ -674,8 +676,11 @@ fn moved_by(
     // Before the journal, so that a close opened already is seen there, or
     // the account's newest change is no longer this one and its switch
     // below is refused (M2 4.5; DL 2026-12-25, "CTO batch 1225v", 1).
-    let read = store.last_change(account)?;
-    let journal = store.journal(account)?;
+    // Until the close nothing of the move is recorded: a database that does
+    // not answer a read here is to be asked again, the whole move with it.
+    let unread = StoreError::nothing_recorded;
+    let read = store.last_change(account).map_err(unread)?;
+    let journal = store.journal(account).map_err(unread)?;
     if journal.is_empty() {
         return Err(invalid(
             "account_id",
@@ -748,7 +753,8 @@ fn moved_by(
             // complete (ruled 2026-11-15): until then nothing is closed,
             // and it is answered OVERLOADED with a retry-after, as a move
             // aborted for lag is.
-            if let Some(behind) = store.rollout_holds(account, target)? {
+            let holds = store.rollout_holds(account, target);
+            if let Some(behind) = holds.map_err(unread)? {
                 return Err(StoreError::Overloaded(format!(
                     "the move of account {account} to {target} waits for a rollout in \
                      progress: {behind}; the account stays in {placed}; ask again"
@@ -797,7 +803,8 @@ fn moved_by(
                 )
             };
             let acted = loop {
-                let warmed = store.warm_account(account, target)?;
+                // The copy is no record of the move: made again with it.
+                let warmed = store.warm_account(account, target).map_err(unread)?;
                 if settings.digest_differs() || warmed.as_ref().is_some_and(|w| w.source != w.copy)
                 {
                     let mut warmed = warmed.unwrap_or_default();
@@ -1105,6 +1112,23 @@ pub fn finish_opens(
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// v32 item 15 (M3 4.3: "no wall clock is compared after receipt"): what
+    /// is left for an answer is read of this member's own deadline, never of
+    /// a time the asker's clock names.
+    #[test]
+    fn what_is_left_to_answer_is_counted_on_this_members_own_deadline() {
+        let clock = std::sync::Arc::new(meridian_clock::ManualClock::at(1_000));
+        let backend = std::sync::Arc::new(meridian_bus::MemoryBackend::new());
+        let bus = meridian_bus::Bus::single("bor-1", backend, clock);
+        let left = |ends| meridian_bus::read_after::within_deadline(ends, || left_to_answer(&bus));
+        let second = Duration::from_secs(1);
+        let named = left(Some(std::time::Instant::now() + second));
+        assert!(named <= second - Duration::from_millis(250), "{named:?}");
+        assert!(named > Duration::ZERO);
+        // None known: the bus's default wait, less the way back.
+        assert_eq!(left(None), Duration::from_millis(4_750));
+    }
 
     /// The hold it began with is past the drain: its caller would be told
     /// nothing (M5 5.5).

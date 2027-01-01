@@ -81,6 +81,7 @@ pub use meridian_clock::Clock;
 
 mod as_routed;
 mod configuration;
+mod control;
 mod filings;
 mod paged;
 mod replacements;
@@ -552,10 +553,7 @@ pub struct Lake {
     /// Each series key's record the instrument store holds, once it holds
     /// one (W3.1): a record's ID is never another's.
     series_records: Mutex<BTreeMap<String, String>>,
-    /// The `control` partition's sequence its tail has published to (step
-    /// 3b): what an assessment, an amendment, a priority or an alias
-    /// committed after it is published from.
-    control_published: Mutex<u64>,
+    control_published: control::Published,
     /// Each gap asked again of its data plugin (W10.14), by its ID: the gap
     /// as recorded, the wants still open for it, and when it was asked.
     refetching: Mutex<BTreeMap<String, Refetching>>,
@@ -1109,11 +1107,10 @@ impl Lake {
         // holds as passed over, so it records none of them again.
         let mut switches = crate::switches::Switches::default();
         if !reads_only {
-            match store.source_switches() {
-                Ok(recorded) => switches.replay(&recorded),
-                Err(failed) => {
-                    tracing::warn!(%failed, "the source switches recorded could not be read; held as none")
-                }
+            if let Err(failed) = switches.as_recorded(meridian_changes::timeline::raised(), || {
+                store.source_switches()
+            }) {
+                tracing::warn!(%failed, "the source switches recorded could not be read; read again before one is recorded")
             }
         }
         Arc::new(Lake {
@@ -1137,11 +1134,7 @@ impl Lake {
             built: std::sync::atomic::AtomicU64::new(0),
             generation: std::sync::atomic::AtomicU64::new(0),
             series_records: Mutex::new(BTreeMap::new()),
-            control_published: Mutex::new(
-                store
-                    .read_changes(meridian_changes::CONTROL, i64::MAX as u64, 1)
-                    .map_or(0, |at| at.head),
-            ),
+            control_published: control::Published::at_the_head(store.as_ref()),
             refetching: Mutex::new(BTreeMap::new()),
             switches: Mutex::new(switches),
             lanes: Default::default(),
@@ -1274,6 +1267,14 @@ impl Lake {
             return;
         }
         let mut held = self.switches.lock().expect("switches poisoned");
+        // One a failover lost is recorded again, and none held as recorded
+        // that is not.
+        if let Err(failed) = held.as_recorded(meridian_changes::timeline::raised(), || {
+            self.store.source_switches()
+        }) {
+            tracing::warn!(%failed, "the source switches recorded could not be read; the next default read records this one's");
+            return;
+        }
         let made = held.observe(data_type, switching, self.clock.now_ns());
         if held.over_bound() {
             tracing::warn!(
@@ -1381,36 +1382,6 @@ impl Lake {
             switches: switches.into_iter().skip(skip).take(page).collect(),
             next_cursor,
         })
-    }
-
-    // INTERIM(v32): after a failover of the database that loses its last commits, an assessment, a flag or a calendar's amendment recorded since is not published to the readers until as many more control changes are made as were lost; mended before the release: what was published is set back to the head
-    /// Publish what the `control` partition committed since it was last
-    /// published, after commit (step 3b; ruling 1062's carried item): read
-    /// back from the log, so a follower's quality states, flags, priorities
-    /// and aliases match the writer's whichever act wrote them.
-    fn publish_control(&self) {
-        let mut published = self.control_published.lock().expect("control poisoned");
-        loop {
-            let page = match self.store.read_changes(
-                meridian_changes::CONTROL,
-                *published,
-                meridian_changes::PAGE_MOST,
-            ) {
-                Ok(page) => page,
-                Err(failed) => {
-                    tracing::warn!(%failed, "the control partition's changes were not published");
-                    return;
-                }
-            };
-            let Some(last) = page.changes.last().map(|change| change.sequence) else {
-                return;
-            };
-            meridian_changes::publish(&self.bus, "lake", *published, &page.changes);
-            *published = last;
-            if last >= page.head {
-                return;
-            }
-        }
     }
 
     /// How many reads' answers are held for their next pages.
@@ -5649,6 +5620,8 @@ impl Lake {
             .ok()
             .flatten()
             .map_or(0, |(_, kind)| kind);
+        crate::pages::chosen(readable.iter().map(String::as_str))?;
+        let heads = marks.of(&readable)?;
         let held: BTreeSet<String> = listing.iter().map(|l| l.dataset.clone()).collect();
         let mut by_date: BTreeMap<meridian_domain::date::Date, BTreeSet<&str>> = BTreeMap::new();
         for entry in &listing {
@@ -6105,6 +6078,7 @@ impl Lake {
                 "latest_recorded: {instance} declares no dataset of trades, and reads only its own rows"
             ));
         }
+        let raised = meridian_changes::timeline::raised();
         let heads = self.store.heads_of(&own);
         let mut heads = heads.map_err(|failed| failed.to_string())?;
         // One with no head was never written: no read of it, each of which
@@ -6173,6 +6147,7 @@ impl Lake {
             }
         }
         crate::pages::chosen(own.iter().map(String::as_str))?;
+        crate::pages::stand(raised)?;
         crate::reader::answered(&mut heads);
         Ok(ListTradesReply {
             trades: latest.into_values().collect(),
@@ -6253,7 +6228,8 @@ impl Lake {
         readable.retain(|dataset| named.is_empty() || named.contains(dataset));
         let past = request.as_of_ns != 0 || matches!(when, When::After(_));
         let before = || crate::pages::Marks::before(self.store.as_ref(), readable.clone(), past);
-        let mut heads = marks.unwrap_or_else(before).of(&readable)?.clone();
+        let mut marks = marks.unwrap_or_else(before);
+        marks.of(&readable)?;
         let as_of = if request.as_of_ns == 0 {
             let now = self.clock.now_ns();
             crate::reader::cut_off_its_own(now);
@@ -6302,7 +6278,8 @@ impl Lake {
             },
         )?;
         crate::pages::chosen(readable.iter().map(String::as_str))?;
-        crate::reader::answered(&mut heads);
+        crate::reader::answered(&mut marks.heads);
+        let heads = marks.of(&readable)?;
         let readable: BTreeSet<String> = readable.into_iter().collect();
         let mut barred = answered.not_served;
         barred.retain(|said| named.contains(&said.dataset) && !readable.contains(&said.dataset));
@@ -6315,7 +6292,7 @@ impl Lake {
                     _ => None,
                 })
                 .collect(),
-            watermark: Some(watermark(&heads, &readable)),
+            watermark: Some(watermark(heads, &readable)),
         };
         Ok((reply, barred))
     }
@@ -6345,12 +6322,17 @@ impl Lake {
     ) -> Result<meridian_domain::v1::ShardTookOver, String> {
         // Answered inside the sidecar's wait, counted from when it sent the
         // take, the way back allowed for, or not recorded at all (reviews
-        // c5a2 L1, c5a3 L1).
+        // c5a2 L1, c5a3 L1). One its bus sent again says when it was sent
+        // again: it ends with the request's own deadline where that is the
+        // sooner (M3 4.4).
         let sent_at = envelope
             .meta
             .as_ref()
             .map_or(0, |meta| meta.published_at_ns);
-        let until = take_deadline(std::time::Instant::now(), self.clock.now_ns(), sent_at);
+        let mut until = take_deadline(std::time::Instant::now(), self.clock.now_ns(), sent_at);
+        if let Some(ends) = meridian_bus::read_after::deadline() {
+            until = until.min(ends.checked_sub(TAKE_ANSWER_BACK).unwrap_or(ends));
+        }
         self.take_shard_until(request, envelope, until)
     }
 

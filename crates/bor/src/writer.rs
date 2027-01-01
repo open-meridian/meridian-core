@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex};
 
 use meridian_bus::read_after::{answering_after, Head};
 use meridian_bus::Bus;
+use meridian_changes::held::items::{Items, Says, Under};
 use prost::Message as _;
 
 use meridian_domain::v1::{AccountAttributes, AccountFigures, BookPosition, Break};
@@ -128,15 +129,15 @@ fn asked_of(partition: &str) -> Option<Head> {
 
 /// A book held: its cost, when it was last used, the head its partition had
 /// reached as it was read, or a lower one, where a read said, and the store
-/// databases it was read from or committed in, where a store over several
-/// noted them: what its answer from memory is gated on
-/// ([`meridian_changes::held::Seat`]; verify-b2-part1-fixes V1).
+/// databases it was read from or committed in, each with the token its
+/// partition was held at there: what its answer from memory is gated on
+/// ([`Items`]; verify-b2-part1-fixes V1).
 struct HeldBook {
     book: Book,
     size: usize,
     used: u64,
     read_at: Head,
-    from: std::collections::BTreeSet<usize>,
+    under: Under,
 }
 
 impl HeldBook {
@@ -178,28 +179,16 @@ pub(crate) struct Books {
 
 impl Books {
     pub(crate) fn put(&mut self, book: Book, bound: usize) {
-        self.put_from(book, std::collections::BTreeSet::new(), bound);
+        self.put_under(book, Under::default(), bound);
     }
 
-    /// [`Books::put`], the book read from or committed in the store
-    /// databases `from`.
-    pub(crate) fn put_from(
-        &mut self,
-        book: Book,
-        from: std::collections::BTreeSet<usize>,
-        bound: usize,
-    ) {
-        self.put_read_at(book, Head::default(), from, bound);
+    /// [`Books::put`], the book held `under` its partition's tokens.
+    pub(crate) fn put_under(&mut self, book: Book, under: Under, bound: usize) {
+        self.put_read_at(book, Head::default(), under, bound);
     }
 
     /// The same, of a book read once its partition had reached `read_at`.
-    fn put_read_at(
-        &mut self,
-        mut book: Book,
-        read_at: Head,
-        from: std::collections::BTreeSet<usize>,
-        bound: usize,
-    ) {
+    fn put_read_at(&mut self, mut book: Book, read_at: Head, under: Under, bound: usize) {
         // A book held answers as the record's does: no entry's body in it.
         book.bodies = Bodies::default();
         let account = book.account_id.clone();
@@ -221,7 +210,7 @@ impl Books {
             size,
             used,
             read_at,
-            from,
+            under,
         };
         self.held.insert(account, held);
         while self.bytes > bound {
@@ -242,14 +231,9 @@ impl Books {
     /// database no longer holds (a store database that lost a tail), or one
     /// it cannot tell from it: nothing is held, and the next read is the
     /// record's, never folded forward over it.
-    /// It came from the store databases `from`, as [`Books::put_from`] keeps
-    /// them.
-    pub(crate) fn put_decided(
-        &mut self,
-        book: Book,
-        from: std::collections::BTreeSet<usize>,
-        bound: usize,
-    ) {
+    /// It is held `under` its partition's tokens, as [`Books::put_under`]
+    /// keeps them.
+    pub(crate) fn put_decided(&mut self, book: Book, under: Under, bound: usize) {
         let ahead = self
             .held
             .get(&book.account_id)
@@ -259,7 +243,7 @@ impl Books {
             self.drop_held(&book.account_id);
             return;
         }
-        self.put_from(book, from, bound);
+        self.put_under(book, under, bound);
     }
 
     pub(crate) fn get(&mut self, account: &str) -> Option<Book> {
@@ -274,12 +258,16 @@ impl Books {
         Some(book)
     }
 
-    /// The store databases the book held of `account` came from.
-    pub(crate) fn from(&self, account: &str) -> std::collections::BTreeSet<usize> {
-        self.held
-            .get(account)
-            .map(|held| held.from.clone())
-            .unwrap_or_default()
+    /// The partition of the book held of `account`.
+    fn partition(&self, account: &str) -> Option<String> {
+        let held = self.held.get(account);
+        held.map(|held| held.book.partition.clone())
+    }
+
+    /// The tokens of its partition the book held of `account` is held under.
+    fn under(&self, account: &str) -> Under {
+        let held = self.held.get(account);
+        held.map_or_else(Under::default, |held| held.under.clone())
     }
 
     /// How many books it holds, and their bytes.
@@ -302,6 +290,20 @@ impl Books {
         self.held.clear();
         self.by_use.clear();
         self.bytes = 0;
+    }
+
+    /// Drops the books held of `partition`: its head showed that another
+    /// writes it. A book of it whose read is under way is held as read, and
+    /// answers under the same check.
+    fn drop_partition(&mut self, partition: &str) {
+        let held = self.held.iter();
+        let accounts: Vec<String> = held
+            .filter(|(_, held)| held.book.partition == partition)
+            .map(|(account, _)| account.clone())
+            .collect();
+        for account in &accounts {
+            self.drop_held(account);
+        }
     }
 
     /// Drops every book where a store here raised its epoch on a new
@@ -398,6 +400,10 @@ pub struct Writer {
     /// M2 section 5 rule 5's bound on its held books ([`Writer::held_to`]);
     /// unset, unbounded.
     held_bound: std::sync::OnceLock<Arc<meridian_changes::held::Seat>>,
+    /// The same bound of each partition's own head beside it: a move takes
+    /// a partition from this writer with neither its seat's head nor a
+    /// commit saying so (DL 2026-12-27, 1227y.1).
+    partitions: std::sync::OnceLock<Items>,
 }
 
 /// Whether a book writer holds back commands stamped with a plugin shard's
@@ -498,6 +504,7 @@ impl Writer {
             stamped: StampedHeld::default(),
             owners,
             held_bound: std::sync::OnceLock::new(),
+            partitions: std::sync::OnceLock::new(),
         }
     }
 
@@ -507,9 +514,44 @@ impl Writer {
     /// ([`meridian_changes::held::Seat`]). Over one database each act
     /// committed through it confirms; over several, the spread confirms
     /// the database that admitted each (review-b2-part1 F5), given the
-    /// same seat. Set once; a second is ignored.
+    /// same seat. And each book to its own partition's head beside it
+    /// ([`Items`]), confirmed here by the acts committed through it and by
+    /// the reads that held a book. Set once; a second is ignored.
     pub fn held_to(&self, seat: Arc<meridian_changes::held::Seat>) {
+        let (held, head) = (Arc::clone(&self.inner), Arc::clone(&self.inner));
+        let _ = self.partitions.set(Items::new(
+            Arc::clone(&seat),
+            move |partition, database| held.partition_token(partition, database),
+            move |partition, database, token| {
+                head.partition_shows(partition, database, token)
+                    .map_err(|failed| failed.to_string())
+            },
+        ));
         let _ = self.held_bound.set(seat);
+    }
+
+    /// How many reads of a partition's head its held books were confirmed
+    /// or let go by, past the bound.
+    pub fn partition_head_reads(&self) -> u64 {
+        self.partitions.get().map_or(0, Items::head_reads)
+    }
+
+    /// Taken before a statement on `account_id` is sent: what its answer
+    /// confirms and is held under. For the partition of the book held of it,
+    /// or where none is, for each it may be in: which one it is, only the
+    /// store's answer says, and asking first would be one more read.
+    fn sending(&self, account_id: &str) -> Option<meridian_changes::held::items::Sent> {
+        let partitions = self.partitions.get()?;
+        let known = self.books().partition(account_id);
+        let starts = crate::store::first_partition_of(account_id);
+        let count = self.inner.partition_count();
+        // The book's own keys are where they start, and never move.
+        let every = known.is_none() && crate::store::is_account(account_id) && count > 1;
+        let every: Vec<String> = (0..if every { count } else { 0 })
+            .map(crate::store::partition_named)
+            .collect();
+        let may = every.iter().map(String::as_str);
+        Some(partitions.sending(may.chain([known.as_deref().unwrap_or(starts)])))
     }
 
     /// Its hold on commands stamped with a plugin shard's epoch.
@@ -570,6 +612,7 @@ impl Store for Writer {
             .get()
             .filter(|seat| !seat.several())
             .and_then(|seat| seat.sending(seat.own()));
+        let sent = self.sending(account_id);
         let (acted, from) = meridian_changes::held::noting(|| {
             self.inner.act_stamped(
                 account_id,
@@ -596,6 +639,12 @@ impl Store for Writer {
             if let (Some(seat), Some(sending)) = (self.held_bound.get(), sending) {
                 seat.confirmed(seat.own(), sending);
             }
+            let partition = &decided.entry.partition;
+            let mut under = Under::default();
+            if let (Some(partitions), Some(sent)) = (self.partitions.get(), &sent) {
+                partitions.confirmed(sent, partition, &from);
+                under = partitions.under(sent, partition, &from);
+            }
             // An account moving away is not held here: its next acts are
             // another partition's, perhaps another group's (step 3d). Nor is
             // a book of a commit a new timeline may have lost since.
@@ -603,7 +652,7 @@ impl Store for Writer {
             if crate::journal::closes(&decided.entry).is_some() || books.timelines != timelines {
                 books.forget(account_id);
             } else {
-                books.put_decided(decided.book.clone(), from, self.bound);
+                books.put_decided(decided.book.clone(), under, self.bound);
             }
             drop(books);
             // Told by the store's own commit, with the epoch it committed
@@ -745,6 +794,19 @@ impl Store for Writer {
         self.inner.head_shows(held)
     }
 
+    fn partition_token(&self, partition: &str, database: usize) -> meridian_changes::token::Token {
+        self.inner.partition_token(partition, database)
+    }
+
+    fn partition_shows(
+        &self,
+        partition: &str,
+        database: usize,
+        held: meridian_changes::token::Token,
+    ) -> Result<meridian_changes::held::Shown> {
+        self.inner.partition_shows(partition, database, held)
+    }
+
     fn follow_timeline(&self) -> Result<meridian_changes::timeline::Timeline> {
         // The books held go by the raise's count ([`Books::follow_timelines`]).
         self.inner.follow_timeline()
@@ -767,7 +829,6 @@ impl Store for Writer {
         self.inner.bodies(account_id, entry_ids)
     }
 
-    // INTERIM(v32): a member cut off from the ownership record goes on answering, and deciding acts, from the books it holds of a partition that has moved to another group since, stamped with its old token, for as long as the record is silent to it; mended before the release: a held book answers only while its own partition's head was confirmed within one lease duration
     fn book(&self, account_id: &str) -> Result<crate::book::Book> {
         // Its view of the writer groups changed (the review of 2026-11-23,
         // finding 5): a partition moved away and back was another group's
@@ -786,32 +847,34 @@ impl Store for Writer {
         if !self.inner.writes(account_id) {
             return self.inner.book(account_id);
         }
-        // The book's held copy answers, within M2 section 5 rule 5's bound,
-        // checked last; past it, the record's. One behind the read's own
-        // `read_after` is passed over (section 5): the store's, which has
-        // reached it, answers and is held. The books' lock is let go
-        // first: past the bound the check reads the seat's head, and no
-        // other read waits behind that (review-b2-part1 F2).
+        // The book's held copy answers, within M2 section 5 rule 5's bound
+        // on its seat and on its own partition, checked last; past either,
+        // the record's. One behind the read's own `read_after` is passed
+        // over (section 5): the store's, which has reached it, answers and
+        // is held. The books' lock is let go first: past a bound the check
+        // reads a head, and no other read waits behind that
+        // (review-b2-part1 F2).
         let held = {
             let mut books = self.books();
             if books.behind(account_id) {
                 None
             } else {
-                books
-                    .get(account_id)
-                    .map(|held| (held, books.from(account_id)))
+                let under = books.under(account_id);
+                books.get(account_id).map(|held| (held, under))
             }
         };
-        if let Some((held, from)) = held {
-            use meridian_changes::held::Answer;
+        if let Some((held, under)) = held {
             // Gated on the bound of each database it came from as well
             // (verify-b2-part1-fixes V1).
-            match self.held_bound.get().map(|seat| seat.answers_for(&from)) {
-                None | Some(Answer::Memory) => return Ok(held),
-                Some(Answer::Record) => {}
+            let partitions = self.partitions.get();
+            match partitions.map(|held_to| held_to.answers(&held.partition, &under)) {
+                None | Some(Says::Memory) => return Ok(held),
+                Some(Says::Record) => {}
+                // Moved from here: its partition's books alone.
+                Some(Says::DropItem) => self.books().drop_partition(&held.partition),
                 // Another holds the seat: no book held is kept
                 // (review-b2-part1 F3).
-                Some(Answer::Dropped) => self.books().forget_all(),
+                Some(Says::DropSeat) => self.books().forget_all(),
             }
         }
         // Begun before the store is asked: a book dropped or decided from
@@ -822,8 +885,18 @@ impl Store for Writer {
             account: account_id,
             began,
         };
-        let (book, from) = meridian_changes::held::noting(|| self.inner.book(account_id));
+        let sent = self.sending(account_id);
+        let ((book, from), heads) = meridian_changes::held::items::looking(|| {
+            meridian_changes::held::noting(|| self.inner.book(account_id))
+        });
         let book = book?;
+        // Its partition confirmed too, where the read looked at its head.
+        let mut under = Under::default();
+        if let (Some(partitions), Some(sent)) = (self.partitions.get(), &sent) {
+            let head = heads.get(&book.partition).copied();
+            partitions.read(sent, &book.partition, &from, head);
+            under = partitions.under(sent, &book.partition, &from);
+        }
         meridian_changes::moves::points::reached("book.held.read", account_id)
             .map_err(crate::store::StoreError::Unavailable)?;
         // Held only if the view stood while it was read.
@@ -831,7 +904,7 @@ impl Store for Writer {
             let read_at = asked_of(&book.partition).unwrap_or_default();
             let mut books = self.books();
             if !books.raised_since(account_id, under_way.began) {
-                books.put_read_at(book.clone(), read_at, from, self.bound);
+                books.put_read_at(book.clone(), read_at, under, self.bound);
             }
         }
         Ok(book)

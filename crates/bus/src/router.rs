@@ -112,7 +112,7 @@ pub struct Stamp {
     /// shard generation and routed tokens, the publisher's sequence pair,
     /// and the act and scope statements' bytes. A stamp that sets one sends
     /// it. Of these core stamps only the deadline itself: a request's
-    /// `deadline_ns`, beside its sending, where its stamp gives none
+    /// `deadline_ns`, beside its sending, no later than its stamp gives
     /// (contract 31, row 1; `Bus::asked`).
     pub deadline_ns: i64,
     pub shard_generation: u32,
@@ -152,31 +152,9 @@ pub fn caller_of(meta: Option<&MessageMeta>) -> String {
     caller
 }
 
-/// Requests dropped because their caller's deadline passed while they
-/// waited for their turn, since the process started: counted apart from
-/// the refusals for load (the research batch's item 5).
-static EXPIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// [`EXPIRED`]'s count.
-pub fn expired_requests() -> u64 {
-    EXPIRED.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// A request dropped, its caller gone: counted and said, and answered to
-/// nobody waiting.
-fn expired(topic: &str, caller: &str) -> String {
-    EXPIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    tracing::info!(
-        topic,
-        caller,
-        "a request dropped: its caller's deadline passed while it waited for its turn"
-    );
-    crate::backend::refusal_with_status(
-        crate::backend::RefusalStatus::Unavailable,
-        &[],
-        format!("{topic} was dropped: its caller's deadline passed while it waited for its turn"),
-    )
-}
+mod expired;
+use expired::expired;
+pub use expired::expired_requests;
 
 /// What a lake member answers a write handed to it with ([`Bus::hand_writes_on`]):
 /// its public topic's own handler, never handed on again.
@@ -217,7 +195,7 @@ pub(crate) async fn admitted(
     topic: &str,
     envelope: Envelope,
     handler: Handler,
-    deadline: Option<std::time::Instant>,
+    wait: crate::time_left::Wait,
     asker: crate::sender::Verified,
     counted: crate::sender::Counted,
 ) -> (
@@ -235,16 +213,13 @@ pub(crate) async fn admitted(
     // A request whose caller has stopped waiting is dropped, never run
     // (the research batch's item 5, approved 2026-11-10): while it waits
     // for its turn, or as its turn comes.
-    let admitted = match deadline {
-        Some(deadline) => match tokio::time::timeout_at(deadline.into(), admit).await {
-            Ok(admitted) => admitted,
-            Err(_) => return (Ok(Err(expired(topic, &caller))), false),
-        },
-        None => admit.await,
+    let deadline = wait.ends();
+    let Ok(admitted) = tokio::time::timeout_at(deadline.into(), admit).await else {
+        return (Ok(Err(expired(topic, &caller, &wait))), false);
     };
     match admitted {
-        Ok(_) if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) => {
-            (Ok(Err(expired(topic, &caller))), false)
+        Ok(_) if std::time::Instant::now() >= deadline => {
+            (Ok(Err(expired(topic, &caller, &wait))), false)
         }
         Err(over) => {
             tracing::info!(
@@ -261,7 +236,7 @@ pub(crate) async fn admitted(
             let answered = tokio::task::spawn_blocking(move || {
                 admitted.within(|| {
                     crate::sender::answered_for(asker, counted, || {
-                        crate::read_after::within_deadline(deadline, || handler(envelope))
+                        crate::read_after::within_deadline(Some(deadline), || handler(envelope))
                     })
                 })
             })
@@ -522,7 +497,7 @@ impl Bus {
             default_backend: "default".to_string(),
             handlers: Arc::default(),
             instance_id: instance_id.into(),
-            default_timeout: Duration::from_secs(5),
+            default_timeout: crate::time_left::DEFAULT_WAIT,
             clock,
             observer: RwLock::new(None),
             reads: Arc::default(),
@@ -1194,7 +1169,7 @@ impl Bus {
             .get(&asking::served_here(topic, owner))
             .cloned();
 
-        let timeout = timeout.unwrap_or(self.default_timeout);
+        let timeout = self.wait_of(timeout, stamp);
         let envelope =
             self.request_of(topic, payload_type, payload, correlation_id, timeout, stamp);
 
@@ -1350,19 +1325,27 @@ mod expired_tests {
         });
         let before = expired_requests();
         let refused_before = meridian_budget::process().accounting().refused;
-        let gone = std::time::Instant::now() - Duration::from_millis(1);
+        let gone = std::time::Instant::now() - Duration::from_secs(2);
+        let gone = crate::time_left::Wait::from_delivery(gone, Duration::from_secs(1));
         let answered = admitted(
             "platform.lake.command.record-prices",
             Envelope::default(),
             handler,
-            Some(gone),
+            gone,
             crate::sender::Verified::Here,
             crate::sender::Counted::default(),
         )
         .await
         .0
         .unwrap();
-        assert!(answered.unwrap_err().contains("dropped"));
+        let refused = answered.unwrap_err();
+        let reason = meridian_pb::v1::RefusalReason::DeadlinePassed as i32;
+        assert_eq!(
+            crate::backend::read_refusal(&refused).map(|(reason, _)| reason),
+            Some(reason),
+            "{refused}"
+        );
+        assert_eq!(crate::backend::refusal_retry_after(&refused), None);
         assert!(!ran.load(Ordering::SeqCst), "never run");
         assert_eq!(expired_requests(), before + 1);
         assert_eq!(
@@ -2209,9 +2192,10 @@ fn hand_unless_refusing(
 
 /// `envelope`, a write of `topic`, handed to writer group `group` on its
 /// store's internal topic, and answered with the owner's reply: its answer,
-/// or its refusal word for word. An owner that does not answer -- none
-/// serving, mid-failover, or past the caller's deadline -- is refused
-/// UNAVAILABLE, which the caller may ask again.
+/// or its refusal word for word. Its first sender's pair of times is kept,
+/// and what is left of its wait goes beside it. An owner that does not
+/// answer -- none serving, mid-failover, or past the caller's deadline -- is
+/// refused UNAVAILABLE, which the caller may ask again.
 fn hand(route: &Routing, group: u32, topic: &str, envelope: Envelope) -> HandlerReply {
     let unavailable = |why: String| {
         crate::refusal_with_status(

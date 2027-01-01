@@ -46,6 +46,7 @@ use std::time::{Duration, Instant};
 use meridian_changes::as_read::AsRead;
 use meridian_changes::assignment::{self, Assigned, Change, Item, NotSet, Seated};
 use meridian_changes::groups::Groups;
+use meridian_changes::moves::looks::{self, Swept};
 pub use meridian_changes::moves::{Asked, Settings};
 use meridian_changes::seat::Seat;
 use meridian_changes::under_way::{Marked, UnderWay};
@@ -54,7 +55,7 @@ use meridian_domain::v1::{
     PartitionMoveAborted, PartitionMoved,
 };
 use prost::Message;
-pub use request::serve;
+pub use request::{serve, Refused};
 
 use crate::postgres::{Head, PostgresStore, RangeTip, Switched, Switching};
 use crate::store::{Result, StoreError};
@@ -114,21 +115,6 @@ impl Ended {
             Self::Moved(moved) => Some(moved.to_group),
             Self::Aborted(..) => None,
         }
-    }
-}
-
-/// A move's request refused: its status, the field it names, its words.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Refused {
-    pub status: meridian_bus::RefusalStatus,
-    pub field: &'static str,
-    pub words: String,
-}
-
-impl Refused {
-    /// As the bus says it.
-    pub fn on_the_bus(&self) -> String {
-        meridian_bus::refusal_with_status(self.status, &[self.field.to_string()], &self.words)
     }
 }
 
@@ -483,11 +469,20 @@ impl Mover {
     }
 
     /// [`Self::finish_or_undo`], and the ranges it left as they are: held,
-    /// or not finished this time; and the databases that did not answer it.
-    fn finished_or_held(&self) -> (Vec<Ended>, BTreeSet<String>, Silent) {
+    /// or not finished this time; the databases that did not answer it; and
+    /// the ranges the record held `moving` that it did not finish, none
+    /// where they were not read.
+    fn finished_or_held(
+        &self,
+    ) -> (
+        Vec<Ended>,
+        BTreeSet<String>,
+        Silent,
+        Option<BTreeSet<String>>,
+    ) {
         let (mut left, mut silent) = (BTreeSet::new(), Silent::default());
         let Some((open, _)) = &self.record else {
-            return (Vec::new(), left, silent);
+            return (Vec::new(), left, silent, Some(BTreeSet::new()));
         };
         let alone = self.one.lock().expect("moves poisoned");
         // Under the lock every move takes: given up on in time.
@@ -498,7 +493,7 @@ impl Mover {
             Ok(listed) => listed,
             Err(failed) => {
                 tracing::warn!(%failed, "the record's moves were not read: none finished or undone");
-                return (Vec::new(), left, silent);
+                return (Vec::new(), left, silent, None);
             }
         };
         // The rows each database holds, read once: a row the record holds
@@ -520,7 +515,7 @@ impl Mover {
             })
             .collect();
         let points = self.points_kept(&silent);
-        let mut finished = Vec::new();
+        let (mut finished, mut unfinished) = (Vec::new(), BTreeSet::new());
         let mut past = 0;
         for held in &listed.items {
             let partition = held.item.clone();
@@ -558,6 +553,9 @@ impl Mover {
                         .map(|ended| ended.filter(|ended| ended.moved_to() != Some(named)))
                 }
             };
+            if held.assigned.moving_to.is_some() && !matches!(done, Ok(Some(_))) {
+                unfinished.insert(partition.clone());
+            }
             match done {
                 // Its finish first: it brings what its source holds.
                 Ok(ended) => {
@@ -593,7 +591,7 @@ impl Mover {
         // Last: a source let go just now keeps its latest versions no longer.
         self.let_go_listed(&listed.items, &mut silent);
         self.say_past(past);
-        (finished, left, silent)
+        (finished, left, silent, Some(unfinished))
     }
 
     /// `partition`, its last move owed nothing more, looked for in the other
@@ -693,7 +691,7 @@ impl Mover {
         // batch 1219b item 1).
         let across = !Arc::ptr_eq(source, to);
         let generation = reading.generation();
-        let at_close = tip.held == tip.head && read.closed_sequence == Some(tip.head);
+        let at_close = tip.reaches_head() && read.closed_sequence == Some(tip.head);
         if read.writer_group >= self.groups.count() && !at_close {
             let why = "its row there was let go past its last move's close";
             let words = owed::past_the_count(partition, read, why);
@@ -710,10 +708,10 @@ impl Mover {
         {
             // Raised only after the intent of the mover that moves it on.
             Some("its source is let go under another token, its group past the count")
+        } else if short.is_some() {
+            Some("its source is short of its last move's close")
         } else {
-            short
-                .as_ref()
-                .map(|_| "its source is short of its last move's close")
+            Self::undone_without_latest(partition, source, to)?
         };
         if let Some(why) = undone {
             if across {
@@ -875,19 +873,6 @@ impl Mover {
             if let Some(store) = self.stores.get(database as usize) {
                 store.held_as_found(partition);
             }
-        }
-    }
-
-    /// The control group's sweep, at start and each minute after: each move
-    /// the record holds `moving` finished or undone, and each open it owes
-    /// made, whatever the count of writer groups (M2 4.2, Crashes); with
-    /// several, the moves a changed count calls for after
-    /// ([`Self::rebalance`]). Says what each move ended as.
-    pub fn sweep(&self) -> Vec<Ended> {
-        if self.groups.several() {
-            self.rebalance()
-        } else {
-            self.finish_or_undo()
         }
     }
 

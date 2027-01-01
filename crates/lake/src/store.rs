@@ -265,11 +265,20 @@ impl StoreError {
     /// As the bus carries it to the caller of a read of `sources`: one too
     /// wide names the dataset's own place in the request, where the request
     /// named it, and no field where it did not. Every read's request keeps
-    /// its choice in the same field.
+    /// its choice in the same field. One a database, or the ownership record,
+    /// did not answer ([`meridian_changes::serving::is_silence`]) is told as
+    /// an unread record is, with its retry-after: a read is safe to send
+    /// again whole, the switch or the want it left found as it was made.
     pub(crate) fn of_a_read(&self, sources: &meridian_domain::v1::SourceChoice) -> String {
         let words = self.to_string();
-        let StoreError::TooWide { dataset, .. } = self else {
-            return words;
+        let dataset = match self {
+            StoreError::TooWide { dataset, .. } => dataset,
+            StoreError::Unavailable(said) | StoreError::RecordUnread(said)
+                if meridian_changes::serving::is_silence(said) =>
+            {
+                return StoreError::RecordUnread(said.clone()).on_the_bus();
+            }
+            _ => return words,
         };
         let at = sources.named_datasets.iter().position(|of| of == dataset);
         let at = at.map(|n| format!("sources.named_datasets[{n}]"));
@@ -1794,6 +1803,25 @@ pub trait Store: Send + Sync {
     /// is, at generation 0 where the heads carry none.
     fn head_shows(
         &self,
+        held: meridian_changes::token::Token,
+    ) -> Result<meridian_changes::held::Shown>;
+
+    /// The ranges of `dataset` not closed by a split, each with the store
+    /// database holding its head: the open one's, else one a move let go.
+    /// None where it was never written.
+    fn standing_ranges(&self, dataset: &str) -> Result<Vec<(String, usize)>>;
+
+    /// The token its commits in `range` go under in store database
+    /// `database` (M2 2.3: a token per item); absent where it has none.
+    fn range_token(&self, range: &str, database: usize) -> meridian_changes::token::Token;
+
+    /// [`Store::head_shows`], of `range`'s own head in store database
+    /// `database`: never `Held` where a move let it go
+    /// ([`meridian_changes::held::items`]).
+    fn range_shows(
+        &self,
+        range: &str,
+        database: usize,
         held: meridian_changes::token::Token,
     ) -> Result<meridian_changes::held::Shown>;
 

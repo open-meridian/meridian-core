@@ -22,7 +22,8 @@
 //!   database, held together as the seat's [`Seat`]; a commit confirms the
 //!   bound of the database that admitted it, and each held item is gated on
 //!   the bound of each database it was read from or committed in
-//!   ([`noting`], [`Seat::answers_for`]).
+//!   ([`noting`], [`Seat::answers_for`]). An item a move can take alone is
+//!   confirmed by its own head beside it ([`items`]).
 //!
 //! The bound it gives: after a raise, a deposed writer answers from memory
 //! for less than one lease duration of its own running time. Not zero; the
@@ -40,6 +41,8 @@ use meridian_clock::Clock;
 
 use crate::token::Token;
 
+pub mod items;
+
 /// The token the member holds for its seat now, and a read of the seat's
 /// head at the database compared with the token held, in its statement.
 type Held = Box<dyn Fn() -> Token + Send + Sync>;
@@ -56,8 +59,9 @@ pub struct Bound {
     /// confirming statement was sent at.
     confirmed: Mutex<Option<(Token, i64)>>,
     /// The token held when a head read showed a higher one: the seat is
-    /// dropped there while the member holds it.
-    dropped: Mutex<Option<Token>>,
+    /// dropped there while the member holds it, or until a commit sent after
+    /// that read, at the running reading beside it, is admitted under it.
+    dropped: Mutex<Option<(Token, i64)>>,
     /// Set while a head read past the bound is under way, by its own
     /// thread until it returns: one at a time.
     reading: Arc<AtomicBool>,
@@ -149,6 +153,16 @@ impl Bound {
         }
     }
 
+    /// Another bound on this one's clock and lease duration: an item's
+    /// ([`items`]).
+    fn alike(
+        &self,
+        held: impl Fn() -> Token + Send + Sync + 'static,
+        head: impl Fn(Token) -> Result<Shown, String> + Send + Sync + 'static,
+    ) -> Self {
+        Self::new(Arc::clone(&self.clock), self.within, held, head)
+    }
+
     /// Taken before a statement that may confirm is sent.
     pub fn sending(&self) -> Sending {
         Sending {
@@ -172,6 +186,12 @@ impl Bound {
             Some((token, at)) if token == sending.token && at >= sent => {}
             _ => *confirmed = Some((sending.token, sent)),
         }
+        // A head never written stands above its writer's token until its
+        // first commit takes it at its own.
+        let mut dropped = lock(&self.dropped);
+        if dropped.is_some_and(|(token, read)| token == sending.token && read < sent) {
+            *dropped = None;
+        }
     }
 
     /// What a held copy answers now: the last check before the answer.
@@ -184,7 +204,7 @@ impl Bound {
     /// the read to the record.
     pub fn answers(&self) -> Answer {
         let held = (self.held)();
-        if !held.epoch_absent() && *lock(&self.dropped) == Some(held) {
+        if !held.epoch_absent() && lock(&self.dropped).is_some_and(|(token, _)| token == held) {
             return Answer::Dropped;
         }
         if self.within() {
@@ -198,10 +218,10 @@ impl Bound {
             return Answer::Record;
         }
         let sending = self.sending();
-        if sending.token.epoch_absent() || sending.sent.is_none() {
+        let Some(sent) = sending.sent.filter(|_| !sending.token.epoch_absent()) else {
             self.reading.store(false, Ordering::Release);
             return Answer::Record;
-        }
+        };
         self.head_reads.fetch_add(1, Ordering::Relaxed);
         match self.head_read(sending.token) {
             Ok(Shown::Held) => {
@@ -213,7 +233,7 @@ impl Bound {
                 }
             }
             Ok(Shown::Higher) => {
-                *lock(&self.dropped) = Some(sending.token);
+                *lock(&self.dropped) = Some((sending.token, sent));
                 Answer::Dropped
             }
             Ok(Shown::Other) | Err(_) => Answer::Record,
@@ -262,15 +282,18 @@ impl Bound {
     }
 
     fn within(&self) -> bool {
+        self.confirmed_token().is_some()
+    }
+
+    /// The token held, where it was confirmed within the bound.
+    fn confirmed_token(&self) -> Option<Token> {
         let token = (self.held)();
         if token.epoch_absent() {
-            return false;
+            return None;
         }
-        let Some(now) = self.clock.running_ns() else {
-            return false;
-        };
-        let confirmed = *lock(&self.confirmed);
-        matches!(confirmed, Some((at, sent)) if at == token && now.saturating_sub(sent) < self.within_ns)
+        let now = self.clock.running_ns()?;
+        let (at, sent) = (*lock(&self.confirmed))?;
+        (at == token && now.saturating_sub(sent) < self.within_ns).then_some(token)
     }
 }
 
@@ -358,6 +381,12 @@ impl Seat {
             }
         }
         Answer::Memory
+    }
+
+    /// Whether the bounds [`Seat::answers_for`] asks hold now, no head read.
+    pub fn within_for(&self, databases: &BTreeSet<usize>) -> bool {
+        let mut asked = databases.iter().chain([&self.own]);
+        asked.all(|database| self.bounds.get(*database).is_some_and(Bound::within))
     }
 
     /// How many head reads its bounds made past the bound.

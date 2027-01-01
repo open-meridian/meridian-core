@@ -31,6 +31,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use meridian_changes::timeline::raised;
 use meridian_clock::Deadline;
 use meridian_domain::v1::SourceChoice;
 use meridian_pb::v1::Watermark;
@@ -117,6 +118,10 @@ pub struct Marks {
     /// Those of them whose heads were not read, and why: an answer of one is
     /// refused by it, and no other.
     unread: BTreeMap<String, String>,
+    /// The raises on a new database timeline counted before they were read.
+    /// One come since may be of a failover that lost what they count: a row
+    /// recorded after it is at or below them, and no catch-up gives it.
+    raised: u64,
 }
 
 /// The datasets a read's answer may name, which its mark is of: those it
@@ -176,14 +181,34 @@ pub fn of_the_past(request: &ReadRequest, when: &When) -> bool {
     request.cursor.is_empty() && (named || !(latest || request.window.is_set()))
 }
 
+/// Refused, to be asked again, where a store of the lake's counted a raise
+/// past `counted`, those before a read's heads were read: its rows may be of
+/// a record that lost what the heads count.
+pub fn stand(counted: u64) -> Result<(), String> {
+    if counted == raised() {
+        return Ok(());
+    }
+    Err(meridian_bus::refusal_status_retrying(
+        meridian_bus::RefusalStatus::Unavailable,
+        1,
+        "a database of the lake's was found failed over as this was read: ask again",
+    ))
+}
+
 impl Marks {
     /// The heads of `of`, for a read `of_the_past` or of the latest: asked
     /// before its cut-off is fixed, and never raised after.
     pub fn before(store: &dyn crate::store::Store, of: Vec<String>, of_the_past: bool) -> Marks {
+        let raised = raised();
         crate::reader::marking(of_the_past);
         let (heads, unread) = store.heads_apart(&of);
         let of = of.into_iter().collect();
-        Marks { heads, of, unread }
+        Marks {
+            heads,
+            of,
+            unread,
+            raised,
+        }
     }
 
     /// Those a cursor carries, of a read of `of`. One of them it says nothing
@@ -193,10 +218,12 @@ impl Marks {
             heads,
             of: of.into_iter().collect(),
             unread: BTreeMap::new(),
+            raised: raised(),
         }
     }
 
-    /// The heads, once each of `datasets` was read.
+    /// The heads, once each of `datasets` was read, asked after the answer's
+    /// rows too: refused where they stand no more ([`stand`]).
     // A stated limit: while the control database does not answer, a list of
     // outcomes, of expirations or of an instance's latest trades is refused to
     // a reader of a dataset declared and never written, which the ownership
@@ -205,6 +232,7 @@ impl Marks {
         &self,
         datasets: impl IntoIterator<Item = &'a String>,
     ) -> Result<&BTreeMap<String, u64>, String> {
+        stand(self.raised)?;
         for dataset in datasets {
             if let Some(failed) = self.unread.get(dataset) {
                 return Err(failed.clone());
@@ -589,12 +617,13 @@ impl Held {
         });
     }
 
-    /// The answer held for this read, if it is.
+    /// The answer held for this read, if it is and its marks stand: one
+    /// they don't is made again, at or past them, as one not held.
     pub fn find(&mut self, key: &str, now: Instant) -> Option<Arc<Placed>> {
         self.expire(now);
         self.entries
             .iter()
-            .find(|entry| entry.key == key)
+            .find(|entry| entry.key == key && stand(entry.whole.marks.raised).is_ok())
             .map(|entry| Arc::clone(&entry.whole))
     }
 

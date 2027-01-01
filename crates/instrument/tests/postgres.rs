@@ -1075,6 +1075,9 @@ fn every_company_version_is_kept_once_and_an_identifier_it_carried_finds_it() {
 #[path = "postgres/change_log.rs"]
 mod change_log;
 
+#[path = "postgres/failed_over.rs"]
+mod failed_over;
+
 #[path = "postgres/read_past_head.rs"]
 mod read_past_head;
 

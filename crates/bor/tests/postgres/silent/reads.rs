@@ -199,7 +199,7 @@ fn a_read_made_again_in_a_database_fallen_silent_is_refused_by_name_within_the_b
                 .iter()
                 .all(|w| why.contains(*w))
         };
-        let refused = matches!(&read, Ok(Ok(Err(StoreError::Unavailable(why)))) if named(why));
+        let refused = matches!(&read, Ok(Ok(Err(StoreError::RecordUnread(why)))) if named(why));
         (
             (!refused).then(|| format!("{read:?}")),
             looks.load(Ordering::SeqCst),

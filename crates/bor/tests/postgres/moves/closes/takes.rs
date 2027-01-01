@@ -138,6 +138,51 @@ fn a_move_is_switched_from_a_let_go_source_only_at_the_records_token() {
     assert_eq!((after.writer_group, after.moving_to), (0, None));
 }
 
+/// A sweep says how many moves it left standing: one whose source is let go,
+/// its group's seat taken in the record and the raise held back. With the
+/// raise released, the next finishes it and leaves none. A mover whose seat
+/// another has taken counts none: they are that one's.
+#[test]
+fn a_sweep_says_how_many_moves_it_left_standing() {
+    let (moved, _) = opened_and_written("bor_take_standing");
+    stopped(&mover_back(&moved), &moved.record, &moved.partition, 0);
+    let by = take_of(&moved.record, 1, "bor-1-again");
+    let row = now(&moved.record, &moved.partition);
+    let source = head(&moved.urls[1], &moved.partition);
+    assert!(row.moving_to.is_some() && source.3 == "let-go", "{row:?}");
+    let bus = Bus::single(
+        "bor-take-standing",
+        Arc::new(MemoryBackend::new()),
+        Arc::new(meridian_clock::SystemClock),
+    );
+    let swept_by = |holder: &str| {
+        let mover = mover_over(
+            moved.stores.clone(),
+            moved.stores[0].groups(),
+            &moved.record,
+            taken_by(&moved.record, holder),
+        );
+        let (bus, store) = (&bus, Arc::clone(&moved.stores[0]));
+        move || meridian_bor::partition_moves::look(bus, store.as_ref(), &mover)
+    };
+    let deposed = swept_by("bor-0-next");
+    let swept = deposed();
+    assert!(swept.ended.is_empty(), "{swept:?}");
+    assert_eq!(swept.standing, Some(1));
+    assert_eq!(now(&moved.record, &moved.partition), row, "left moving");
+    let mover = swept_by("bor-0-later");
+    assert_eq!(deposed().standing, Some(0), "another's to finish");
+    assert_eq!(now(&moved.record, &moved.partition), row, "left moving");
+    moved.targets_store().take_over(&by).expect("raised");
+    let swept = mover();
+    assert!(
+        matches!(&swept.ended[..], [Ended::Moved(_), ..]),
+        "{swept:?}"
+    );
+    assert_eq!(swept.standing, Some(0), "{swept:?}");
+    assert_eq!(now(&moved.record, &moved.partition).moving_to, None);
+}
+
 /// The same within one database, where the mover's own group is the source.
 #[test]
 fn a_move_within_one_database_is_switched_only_at_the_records_token() {

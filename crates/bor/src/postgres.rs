@@ -26,6 +26,7 @@ use meridian_changes::answering::{Answers, Session as Connection, Sessions};
 use meridian_changes::as_read::AsRead;
 use meridian_changes::back_open::Owed;
 use meridian_changes::groups::Groups;
+use meridian_changes::serving;
 use meridian_changes::transaction;
 use postgres::{GenericClient, Row, Transaction};
 use prost::Message;
@@ -58,6 +59,7 @@ mod placing;
 pub(crate) use placing::ACCOUNTS_LET_GO;
 mod seed;
 mod shares;
+mod shown;
 mod stamped;
 pub(crate) mod whole;
 pub use conservation::{conservation_is_on, conservation_once};
@@ -2251,7 +2253,18 @@ impl PostgresStore {
             + Send
             + 'static,
     ) -> Result<T> {
-        let (pool, failed) = (self.pool.clone(), refused.clone());
+        // A connection lost or not made says so by its state; any other
+        // failure, a cancelled read of this short bound among them, by its
+        // words alone, as before.
+        let told = move |why: &(dyn std::error::Error + 'static)| {
+            let said = serving::described(why);
+            match serving::is_silence(&said) {
+                true => said,
+                false => why.to_string(),
+            }
+        };
+        let (pool, words) = (self.pool.clone(), refused.clone());
+        let failed = move |why: &(dyn std::error::Error + 'static)| words(&told(why));
         let look = move || {
             let mut conn = pool
                 .get_timeout(HEAD_CHECKOUT)
@@ -2271,7 +2284,7 @@ impl PostgresStore {
         };
         self.asks.in_time(look).unwrap_or_else(|silent| {
             let named = self.pool.answers().refusal();
-            Err(refused(&named.unwrap_or(silent)))
+            Err(refused(&serving::unanswered(&named.unwrap_or(silent))))
         })
     }
 
@@ -3672,36 +3685,20 @@ impl Store for PostgresStore {
         &self,
         held: meridian_changes::token::Token,
     ) -> Result<meridian_changes::held::Shown> {
-        use meridian_changes::held::Shown;
-        // A token outside the stored range is never one held.
-        let Ok((generation, epoch)) = held.stored() else {
-            return Ok(Shown::Other);
-        };
-        let mut conn = self.conn()?;
-        // The whole token compared in the statement (review-b2-part1 F8);
-        // neither row is one a move lets go. The control head is group 0's
-        // own row in every database, and a take raises it in each (3.3).
-        let row = if self.groups.several() && !self.groups.holds_control() {
-            // A group past the first: its own row's (step 3d).
-            conn.query_opt(
-                "SELECT (generation, epoch) = ($1::integer, $2::bigint), \
-                        (generation, epoch) > ($1::integer, $2::bigint) \
-                 FROM book_writer_group WHERE writer_group = $3",
-                &[&generation, &epoch, &(self.groups.mine() as i32)],
-            )
-            .map_err(unavailable)?
-        } else {
-            conn.query_opt(
-                "SELECT (generation, epoch) = ($1::integer, $2::bigint), \
-                        (generation, epoch) > ($1::integer, $2::bigint) \
-                 FROM book_partition_head WHERE partition = $3",
-                &[&generation, &epoch, &CONTROL_PARTITION],
-            )
-            .map_err(unavailable)?
-        };
-        Ok(row.map_or(Shown::Other, |row| {
-            Shown::from_compared(row.get(0), row.get(1))
-        }))
+        self.seat_head_shows(held)
+    }
+
+    fn partition_token(&self, partition: &str, _: usize) -> meridian_changes::token::Token {
+        self.fence.token_of(partition)
+    }
+
+    fn partition_shows(
+        &self,
+        partition: &str,
+        _: usize,
+        held: meridian_changes::token::Token,
+    ) -> Result<meridian_changes::held::Shown> {
+        self.partition_head_shows(partition, held)
     }
 
     fn head_epoch(&self) -> Result<u64> {

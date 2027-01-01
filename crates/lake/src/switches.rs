@@ -17,8 +17,9 @@
 //!   are judged by are: a record names the subjects it is for, at most 500,
 //!   one record per 500.
 //!
-//! What is held is rebuilt from the records at start ([`Switches::replay`]),
-//! so a writer taking over does not record a switch again. Only the
+//! What is held is rebuilt from the records at start, so a writer taking over
+//! does not record a switch again, and wherever a database was found failed
+//! over since, which may have lost one ([`Switches::as_recorded`]). Only the
 //! writer records: a reader member never writes.
 
 use std::collections::BTreeMap;
@@ -51,11 +52,31 @@ struct Passed {
 #[derive(Debug, Default)]
 pub struct Switches {
     held: BTreeMap<Key, Passed>,
+    /// The raises on a new database timeline counted before the records held
+    /// were read; none while they never were.
+    timelines: Option<u64>,
     /// Whether the bound turned a switch away since the lake last said so.
     over: bool,
 }
 
 impl Switches {
+    /// Holds what `recorded` answers, where nothing was read of it yet or a
+    /// raise was counted past those `raised` before it is asked. What is held
+    /// stays as it was where it cannot be read.
+    pub fn as_recorded<E>(
+        &mut self,
+        raised: u64,
+        recorded: impl FnOnce() -> Result<Vec<SourceSwitched>, E>,
+    ) -> Result<(), E> {
+        if self.timelines != Some(raised) {
+            let recorded = recorded()?;
+            self.held.clear();
+            self.replay(&recorded);
+            self.timelines = Some(raised);
+        }
+        Ok(())
+    }
+
     /// What the records say is passed over now: each switch held, each
     /// switch back letting it go, in the order recorded.
     pub fn replay(&mut self, recorded: &[SourceSwitched]) {

@@ -15,6 +15,8 @@ mod one_re_route;
 mod past_the_count;
 #[path = "routed/record_unread.rs"]
 mod record_unread;
+#[path = "routed/silence_told.rs"]
+mod silence_told;
 
 use super::*;
 use meridian_bor::spread::Spread;

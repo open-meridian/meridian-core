@@ -162,7 +162,9 @@ pub enum StoreError {
     /// Refused since the ownership record did not answer for the act's item,
     /// its seat or its account, or its partition's head, not found open here
     /// yet, was not read: nothing said of whose it is, and
-    /// nothing recorded (M2 6.1). In words, and UNAVAILABLE with a
+    /// nothing recorded (M2 6.1). So is a read, or a move before its first
+    /// record, one of the book's databases did not answer
+    /// ([`Self::nothing_recorded`]). In words, and UNAVAILABLE with a
     /// retry-after where it was addressed to an owner value (M5 5.3).
     #[error("the book is unavailable: {0}")]
     RecordUnread(String),
@@ -366,6 +368,23 @@ impl StoreError {
         match self {
             StoreError::RecordUnread(words) => StoreError::Unavailable(words),
             failed => failed,
+        }
+    }
+
+    /// A refusal of a request before anything of it was recorded: where a
+    /// database, or the ownership record, did not answer it
+    /// ([`meridian_changes::serving::is_silence`]), or the record's login
+    /// lacks its right, to be asked again whole ([`Self::RecordUnread`]);
+    /// any other as it is, for asking again does not end it.
+    pub(crate) fn nothing_recorded(self) -> Self {
+        match self {
+            StoreError::Unavailable(words)
+                if meridian_changes::serving::is_silence(&words)
+                    || words.contains(meridian_changes::serving::LACKS_A_RIGHT) =>
+            {
+                StoreError::RecordUnread(words)
+            }
+            refused => refused,
         }
     }
 
@@ -1158,6 +1177,20 @@ pub trait Store: Send + Sync {
     /// none.
     fn head_shows(
         &self,
+        held: meridian_changes::token::Token,
+    ) -> Result<meridian_changes::held::Shown>;
+
+    /// The token its commits in `partition` go under in store database
+    /// `database` (M2 2.3: a token per item); absent where it has none.
+    fn partition_token(&self, partition: &str, database: usize) -> meridian_changes::token::Token;
+
+    /// [`Store::head_shows`], of `partition`'s own head in store database
+    /// `database`: never `Held` where a move let it go
+    /// ([`meridian_changes::held::items`]).
+    fn partition_shows(
+        &self,
+        partition: &str,
+        database: usize,
         held: meridian_changes::token::Token,
     ) -> Result<meridian_changes::held::Shown>;
 

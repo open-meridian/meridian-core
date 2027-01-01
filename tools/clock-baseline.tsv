@@ -5,7 +5,7 @@ crates/analytics/src/queue.rs	1
 crates/analytics/src/service.rs	2
 crates/analytics/src/standing.rs	4
 crates/analytics/src/standing/coordinator.rs	3
-crates/bor-bin/src/main.rs	4
+crates/bor-bin/src/main.rs	2
 crates/bor/src/booking_service.rs	1
 crates/bor/src/cash.rs	1
 crates/bor/src/deadline.rs	1
@@ -54,7 +54,7 @@ crates/dashboard-sign-in/src/delegation.rs	2
 crates/first-run-bin/src/main.rs	2
 crates/first-run/src/service.rs	3
 crates/instrument/src/service.rs	5
-crates/lake-bin/src/main.rs	7
+crates/lake-bin/src/main.rs	6
 crates/lake/src/hot.rs	1
 crates/lake/src/hot/counts.rs	5
 crates/lake/src/memory.rs	2

@@ -47,6 +47,21 @@ fn due_in(d: usize, store: &PostgresStore, mut share: Share, now_ns: i64) -> Res
     }
 }
 
+/// Refused, to be asked again, where `part` holds rows of an account `page`
+/// holds from another database: a replica that lags still has one its move
+/// took to the other. Asked of replicas alone, whose refusal the primary
+/// answers: on the primaries an account an older binary began again stands in
+/// two for good, and no asking again ends it.
+fn in_one_database<P: Filled>(page: &P, part: &P) -> Result<()> {
+    match page.accounts().intersection(&part.accounts()).next() {
+        Some(account) => Err(StoreError::Unavailable(format!(
+            "account {account} stands in two of the book's databases, as their replicas have \
+             them: ask again"
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// What a read of every account begins with.
 struct Look {
     /// Each database's share.
@@ -388,7 +403,7 @@ impl Spread {
     /// 1). By the moves' own entries, past the heads the look began with:
     /// the accounts' rows say nothing of a move opened and let go meanwhile.
     fn moved_since(&self, look: &Look) -> Result<Vec<String>> {
-        // INTERIM(v33): over replicas, a read of every account can count one twice or leave one out, silently, where one of them lags: no move was made during the read, so this look does not see it (by reading; no test); ended by a read of every account saying how far each replica is (M2 section 5 rule 4)
+        // INTERIM(v33): over replicas, positions at a date or a watermark can leave an account out, or count one twice across two pages, silently, where a replica lags; twice within one page is answered by the primary; an order's history asked with no account named can come out empty, or twice within one page too, its rows naming no account: no move was made during the read, so this look does not see it (the page refused is tested, the rest by reading); ended by a read of every account saying how far each replica is (M2 section 5 rule 4)
         let written = |partition: &String| {
             let holds = |share: &Share| share.partitions.contains(partition);
             look.shares.iter().position(holds)
@@ -441,15 +456,14 @@ impl Spread {
             Ok(found)
         });
         opened.map_err(|refused| match refused {
-            StoreError::Held(partition) => {
-                StoreError::Unavailable(self.past_the_count(&partition).unwrap_or_else(|| {
-                    format!(
-                        "partition {partition} moved, or was taken over, while every account was \
+            StoreError::Held(partition) => match self.past_the_count(&partition) {
+                Some(words) => StoreError::Unavailable(words),
+                None => StoreError::RecordUnread(format!(
+                    "partition {partition} moved, or was taken over, while every account was \
                          read, and is not open again yet: ask again"
-                    )
-                }))
-            }
-            refused => refused,
+                )),
+            },
+            refused => refused.nothing_recorded(),
         })
     }
 
@@ -582,6 +596,9 @@ impl Spread {
                     Answered::Whole(part) => part,
                     Answered::Crossed(crossed) => return Ok(Answered::Crossed(crossed)),
                 };
+                if self.replicas {
+                    in_one_database(&page, &part)?;
+                }
                 let next = part.cursor().to_string();
                 page.take(part);
                 if !next.is_empty() {

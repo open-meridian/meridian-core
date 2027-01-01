@@ -125,6 +125,7 @@ pub fn serve(bus: &Arc<meridian_bus::Bus>, store: &Arc<dyn Store>, mover: &Arc<M
         // The mark goes with the thread: not started, it is dropped, and the
         // partition is free.
         let started = std::thread::Builder::new().spawn(move || {
+            // INTERIM(v32): a move asked by hand that stops with its row still moving is taken up by the next sweep, up to a minute on, and until then its item is refused with "ask again", until the thread that ran it wakes the sweep
             match mover.run_marked(&request.partition, request.target_group, &asked, marked) {
                 Ok(_) if mover.journalling.is_some() => {}
                 Ok(ended) => journal(&bus3, store.as_ref(), &ended),
@@ -153,12 +154,29 @@ pub fn serve(bus: &Arc<meridian_bus::Bus>, store: &Arc<dyn Store>, mover: &Arc<M
     });
 }
 
+/// The control group's sweep, at start and again as [`looks::next_look`]
+/// says: the moves the record holds `moving` finished or undone, whatever
+/// the count of groups, then what one group ([`one_group`]) or several
+/// ([`rebalanced`]) ask for. Says what each move ended as, and how many it
+/// left standing.
+pub fn look(bus: &meridian_bus::Bus, store: &dyn Store, mover: &Mover) -> Swept<Ended> {
+    match mover.groups.several() {
+        true => rebalanced(bus, store, mover),
+        false => one_group(bus, store, mover),
+    }
+}
+
+/// [`look`]'s with several writer groups, what each move ended as alone.
+pub fn rebalance(bus: &meridian_bus::Bus, store: &dyn Store, mover: &Mover) -> Vec<Ended> {
+    rebalanced(bus, store, mover).ended
+}
+
 /// The moves a changed count of writer groups calls for (section 6.8,
 /// Triggers; question 10): each partition whose head names another group
 /// than its rendezvous owner at the count now, moved to it one at a time,
 /// warm-up first, by_hand false; each record journalled. A partition a move
-/// is under way of is left to it. Says what each move ended as.
-pub fn rebalance(bus: &meridian_bus::Bus, store: &dyn Store, mover: &Mover) -> Vec<Ended> {
+/// is under way of is left to it.
+fn rebalanced(bus: &meridian_bus::Bus, store: &dyn Store, mover: &Mover) -> Swept<Ended> {
     let count = mover.stores[0].partition_count().max(1);
     let mut ended = Vec::new();
     // Each head made since the start and not named yet -- a raised
@@ -182,7 +200,7 @@ pub fn rebalance(bus: &meridian_bus::Bus, store: &dyn Store, mover: &Mover) -> V
     // Each move the record holds `moving` that no mover is under way of --
     // its mover stopped, or its abort not made -- finished or undone from
     // the record first (M2 4.2, Crashes).
-    let finished = mover.finish_or_undo();
+    let (finished, mut left) = mover.finished_or_left();
     if mover.journalling.is_none() {
         for done in &finished {
             journal(bus, store, done);
@@ -203,6 +221,11 @@ pub fn rebalance(bus: &meridian_bus::Bus, store: &dyn Store, mover: &Mover) -> V
             journal(bus, store, done);
         }
         drop((alone, marked));
+        // One of the count's that did not move may stand too.
+        let moved = matches!(done, None | Some(Ok(Ended::Moved(_))));
+        if let Some(left) = left.as_mut().filter(|_| !moved) {
+            left.insert(partition.clone());
+        }
         match done {
             Some(Ok(done)) => ended.push(done),
             Some(Err(failed)) => tracing::warn!(
@@ -220,25 +243,26 @@ pub fn rebalance(bus: &meridian_bus::Bus, store: &dyn Store, mover: &Mover) -> V
     // than two switches' bound, so a move under way finishes its own.
     let before = mover.clock.now_ns() - 2 * mover.settings.switch.as_nanos() as i64;
     crate::moves::finish_opens(bus, store, &mover.stores, before);
-    ended
+    let standing = mover.left_standing(left);
+    Swept { ended, standing }
 }
 
-/// The control group's sweep with one writer group, at start and each
-/// minute after: each move the record holds `moving` finished or undone
+/// The control group's sweep with one writer group: each move the record
+/// holds `moving` finished or undone
 /// from the record first, whatever the count of groups (M2 4.2, Crashes),
 /// each finished one journalled; then each account's move closed and never
-/// opened, opened (step 3d). With several groups, [`rebalance`] does both.
-/// Answers the moves it finished.
-pub fn sweep_one_group(bus: &meridian_bus::Bus, store: &dyn Store, mover: &Mover) -> Vec<Ended> {
-    let finished = mover.finish_or_undo();
+/// opened, opened (step 3d). With several groups, [`rebalanced`] does both.
+fn one_group(bus: &meridian_bus::Bus, store: &dyn Store, mover: &Mover) -> Swept<Ended> {
+    let (ended, left) = mover.finished_or_left();
     if mover.journalling.is_none() {
-        for done in &finished {
+        for done in &ended {
             journal(bus, store, done);
         }
     }
     let before = mover.clock.now_ns() - 2 * mover.settings.switch.as_nanos() as i64;
     crate::moves::finish_opens(bus, store, &mover.stores, before);
-    finished
+    let standing = mover.left_standing(left);
+    Swept { ended, standing }
 }
 
 /// `partition` moved where the count now places it, or opened in its

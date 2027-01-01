@@ -15,6 +15,8 @@ use crate::routing::{Token, ANY};
 mod named;
 #[path = "asking_owner_twice_tests.rs"]
 mod owner_twice;
+#[path = "asking_pair_tests.rs"]
+mod pair;
 #[path = "asking_reading_tests.rs"]
 mod reading;
 
@@ -602,7 +604,8 @@ impl Backend for Timed {
 /// Review b2-part2a F2 (M5 5.4: the whole rule inside the caller's
 /// deadline, the time left travelling with each attempt): the re-route is
 /// given what is left of the deadline, not the whole of it again, and the
-/// call ends by its deadline.
+/// call ends by its deadline. 400 ms are left here: the 100 ms this test left
+/// at first are too few for an answer, so no re-route is sent then.
 #[tokio::test(start_paused = true)]
 async fn a_reroute_is_given_what_is_left_of_the_deadline() {
     let given = Arc::new(Mutex::new(Vec::new()));
@@ -618,15 +621,64 @@ async fn a_reroute_is_given_what_is_left_of_the_deadline() {
     bus.route_by(Arc::clone(&map), items(&[])).unwrap();
     let started = tokio::time::Instant::now();
     let _ = bus
-        .call(WANTS, "t", Vec::new(), None, Some(Duration::from_secs(1)))
+        .call(
+            WANTS,
+            "t",
+            Vec::new(),
+            None,
+            Some(Duration::from_millis(1_300)),
+        )
         .await;
     let took = started.elapsed();
     let given = given.lock().unwrap().clone();
     assert_eq!(given.len(), 2, "{given:?}");
-    assert_eq!(given[0], ("g1".to_string(), Duration::from_secs(1)));
+    assert_eq!(given[0], ("g1".to_string(), Duration::from_millis(1_300)));
     assert_eq!(given[1].0, "g2");
-    assert!(given[1].1 <= Duration::from_millis(100), "{given:?}");
-    assert!(took <= Duration::from_secs(1), "the call took {took:?}");
+    assert!(given[1].1 <= Duration::from_millis(400), "{given:?}");
+    assert!(
+        took <= Duration::from_millis(1_300),
+        "the call took {took:?}"
+    );
+}
+
+/// An attempt that ended with no answer may be recorded, so none follows it
+/// (M5 5.4, "not known"; the CTO's ruling of 2026-12-28): a refusal that says
+/// its attempt recorded nothing is then true of the whole request. With most
+/// of the request's time left, asked of its owner, of the owner a refusal
+/// named, and of any.
+#[tokio::test(start_paused = true)]
+async fn no_attempt_follows_one_that_ended_without_an_answer() {
+    for (placed, asked) in [
+        (Some("g1"), &["g1"][..]),
+        (Some("g0"), &["g0", "g1"][..]),
+        (None, &[ANY][..]),
+    ] {
+        let heard = Heard::default();
+        let bus = bus_over(Owners {
+            heard: Arc::clone(&heard),
+            answer: Box::new(|topic, owner, _| {
+                Some(match owner {
+                    "g0" => not_the_owner("g1", 6),
+                    _ => Err(BusError::Timeout {
+                        topic: topic.to_string(),
+                        timeout_ms: 1,
+                    }),
+                })
+            }),
+        });
+        let map = Arc::new(OwnerMap::new());
+        let placed: Vec<_> = placed
+            .map(|at| entry("lake", "control", at, 4))
+            .into_iter()
+            .collect();
+        map.seed(&placed, 3);
+        bus.route_by(map, items(&[])).unwrap();
+        let ended = bus
+            .call(WANTS, "t", Vec::new(), None, Some(Duration::from_secs(5)))
+            .await;
+        assert_eq!(owners_heard(&heard), asked);
+        assert!(matches!(ended, Err(BusError::Timeout { .. })), "{ended:?}");
+    }
 }
 
 /// Review b2-part2b F2 (M5 5.1, 5.3; M2 4.5): an account moved from P0,
@@ -792,7 +844,7 @@ fn a_routed_token_replaces_the_one_its_item_held_and_keeps_the_others() {
         owner: "g1".into(),
         routed: Some(Token::new(2, 7).routed("a")),
     };
-    let sent = stamped(&envelope, &to);
+    let sent = stamped(&envelope, &to, 0, Duration::ZERO);
     let tokens: Vec<(String, u32, u64)> = sent
         .meta
         .unwrap()

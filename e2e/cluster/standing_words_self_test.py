@@ -83,7 +83,7 @@ def both_rolls(last="03:27:30", again="u-76zdr", restarted=False):
         lines = [said for when, said in log if since <= when <= now["at"]] if WHO in args and "--previous" not in args else []
         return SimpleNamespace(returncode=0 if lines else 1, stdout="\n".join(lines[-tail:] if tail else lines))
     run = rolls.Rolls("ns", "fo", FULL, OURS, ("conductor",), ("conductor",), run=kubectl, say=lambda said: None,
-                      threaded=False, published=lambda: "", kept_at=None, clock=lambda: now["at"],
+                      threaded=False, kept_at=None, clock=lambda: now["at"],
                       wait=lambda seconds: now.update(at=now["at"] + seconds))
     first, s = Checks(), Checks()
     run.begin(first, "the rollback")

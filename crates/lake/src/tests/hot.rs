@@ -9,6 +9,7 @@ use super::*;
 use crate::hot::{noted, Bounds, HotStore};
 
 mod counts;
+mod no_rows;
 mod unanswered;
 
 const SUBJECTS: [&str; 3] = [BTC, USDC, AAPL];
@@ -1241,7 +1242,7 @@ fn a_layer_restarted_after_restatements_applied_in_place_answers_the_same() {
 /// The bound of a writer's held copy: one lease duration (6 s) on a manual
 /// clock, the member holding [`HELD`] and its database's head read from
 /// `head`.
-fn held_to_a_bound(
+pub(super) fn held_to_a_bound(
     hot: &HotStore,
     head: Arc<std::sync::Mutex<meridian_changes::token::Token>>,
 ) -> Arc<ManualClock> {
@@ -1262,7 +1263,7 @@ fn held_to_a_bound(
     clock
 }
 
-const HELD: meridian_changes::token::Token = meridian_changes::token::Token {
+pub(super) const HELD: meridian_changes::token::Token = meridian_changes::token::Token {
     generation: 1,
     epoch: 5,
 };

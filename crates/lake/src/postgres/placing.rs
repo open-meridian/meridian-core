@@ -148,7 +148,8 @@ impl PostgresStore {
             .list_in_time_by_type(&open, rows_of_all)
             .map_err(|failed| match failed {
                 Unread::NoRight(words) => unread(format!(
-                    "this login lacks a right the read needs, which its grant gives: {words}"
+                    "{}, which its grant gives: {words}",
+                    meridian_changes::serving::LACKS_A_RIGHT
                 )),
                 Unread::Failed(words) => unread(words),
             })?;

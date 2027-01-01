@@ -849,6 +849,25 @@ impl Store for Spread {
         self.own().head_shows(held)
     }
 
+    fn partition_token(&self, partition: &str, database: usize) -> meridian_changes::token::Token {
+        let store = self.stores.get(database);
+        store.map_or_else(Default::default, |store| {
+            store.partition_token(partition, database)
+        })
+    }
+
+    fn partition_shows(
+        &self,
+        partition: &str,
+        database: usize,
+        held: meridian_changes::token::Token,
+    ) -> Result<meridian_changes::held::Shown> {
+        match self.stores.get(database) {
+            Some(store) => store.partition_shows(partition, database, held),
+            None => Ok(meridian_changes::held::Shown::Other),
+        }
+    }
+
     fn follow_timeline(&self) -> Result<meridian_changes::timeline::Timeline> {
         use meridian_changes::timeline::Timeline;
         let mut failed = None;

@@ -474,6 +474,7 @@ impl Store for ReaderStore {
         let mut unread: BTreeMap<String, String> = not_begun
             .map(|(dataset, why)| (dataset, StoreError::Unavailable(why).to_string()))
             .collect();
+        // INTERIM(v32): after a failover of the lake's database that lost its last commits, a latest read a reader member answers before it has read the lost partition back, about a second, can be marked above the record, so a catch-up from that mark misses the rows recorded next, and a later page of an answer begun before the failover is given from the rows as they were; ended in ha by A2, the lake's synchronous commit, but for a commit whose wait for the standby was cancelled, and what is left then, that and a mark or cursor taken before a restore, gets a v33 row in this one's place
         let mut heads = (self.applied)();
         heads.retain(|partition, _| crate::range::is_of_any(partition, datasets));
         if of_the_past && self.replica_reached().is_none() {
@@ -688,6 +689,23 @@ impl Store for ReaderStore {
         _held: meridian_changes::token::Token,
     ) -> Result<meridian_changes::held::Shown> {
         Ok(meridian_changes::held::Shown::Other)
+    }
+
+    fn standing_ranges(&self, dataset: &str) -> Result<Vec<(String, usize)>> {
+        self.primary.standing_ranges(dataset)
+    }
+
+    fn range_token(&self, _: &str, _: usize) -> meridian_changes::token::Token {
+        self.token()
+    }
+
+    fn range_shows(
+        &self,
+        _: &str,
+        _: usize,
+        held: meridian_changes::token::Token,
+    ) -> Result<meridian_changes::held::Shown> {
+        self.head_shows(held)
     }
 
     fn read_changes(

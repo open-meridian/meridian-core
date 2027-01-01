@@ -163,6 +163,7 @@ impl Head {
     /// says no token and the other's sequence is not past it: it stands at
     /// the higher sequence and says no token then, so it is held to no less
     /// than its sequences alone would hold it to.
+    // INTERIM(v33): a session that holds a token and then sees a mark with none, at a sequence not past its own, stands at the sequence with no token; a reader on a lost tail under an older token at or past that sequence then answers it without its own write; a reader's mark lacks its token from a failover whose row it could not read until its next look, or its partition's next page; by reading, no test; ended by write acknowledgements that say their token, after which a mark of no token not past the session's own tells it nothing and it keeps its token
     pub fn having_seen(self, seen: Head) -> Head {
         match (self.token(), seen.token()) {
             (Some(_), Some(_)) if self.reached(&seen) => self,

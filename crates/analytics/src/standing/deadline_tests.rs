@@ -88,6 +88,93 @@ async fn the_askers_deadline_covers_both_hops() {
     }
 }
 
+/// v32 item 15: a member that refuses the hop as past its deadline is read
+/// as one silent for the hop's timeout is. Where the asker's time cut the
+/// hop short, that time ran out: the member may hold the job, and the caller
+/// never takes it for gone and holds the job itself. Given the hop's own
+/// timeout, the member did not answer, and the caller goes on without it.
+/// This test held every such refusal to be the first, so one member whose
+/// clock is ahead stopped each renewal before the member that held the job
+/// was asked (the review of item 15, F3).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hop_refused_as_past_its_deadline_is_the_askers_time_run_out() {
+    let bus = Arc::new(Bus::single(
+        crate::INSTANCE,
+        Arc::new(MemoryBackend::new()),
+        Arc::new(ManualClock::at(0)),
+    ));
+    bus.serve(&asked_of("c-b"), |_| {
+        let reason = meridian_pb::v1::RefusalReason::DeadlinePassed as i32;
+        Err(meridian_bus::refusal(reason, "refused at admission"))
+    });
+    let handle = tokio::runtime::Handle::current();
+    let peers = BusPeers::start(bus, handle, "c-a".into(), TIMEOUT);
+    for asked in [Asked::RunJob, Asked::RenewJobs, Asked::ReadJobAnswer] {
+        let short = Some(Duration::from_secs(1));
+        for (left, read) in [(short, Some(RefusalStatus::Unavailable)), (None, None)] {
+            let peers = Arc::clone(&peers);
+            let refused = blocking(move || {
+                within_deadline(left.map(|left| Instant::now() + left), || {
+                    peers.ask("c-b", asked, Vec::new(), "reporting-1", &None)
+                })
+            });
+            let refused = refused.await.unwrap_err();
+            let status = meridian_bus::read_refusal_status(&refused).map(|(status, ..)| status);
+            assert_eq!(status, read, "{left:?}: {refused}");
+        }
+    }
+}
+
+/// Three coordinators: c-b's clock is ahead, so it refuses every hop as past
+/// its deadline, and the last holds the job. A renewal asked of c-a asks c-b
+/// first, and still reaches the holder.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_coordinator_that_refuses_every_hop_stops_no_renewal_of_anothers_job() {
+    let (stores, _live) = live_stores(stores());
+    let clock = Arc::new(ManualClock::at(NOW));
+    let job = standing_job(vec![measure("market_value", &[], Refresh::PerChange, 0, 0)]);
+    let datasets = ["alpaca-1:daily", "coinbase-1:daily", "tradier-1:options"];
+    let its_key = key(&job, &scope(), &datasets.map(String::from).into());
+    // A last member the job's key falls to, by its name.
+    let names = ('c'..='z')
+        .map(|last| ["c-a".to_string(), "c-b".into(), format!("c-{last}")])
+        .find(|names| owner(&its_key, names) == Some(&names[2]))
+        .expect("a name the key falls to");
+    let three = names.each_ref().map(|name| {
+        let c = coordinator(&stores, &clock, Settings::default());
+        let handle = tokio::runtime::Handle::current();
+        let peers = BusPeers::start(Arc::clone(&stores.bus), handle, name.clone(), TIMEOUT);
+        c.use_peers(Arc::clone(&peers) as Arc<dyn Peers>);
+        let (held, ahead) = (Arc::clone(&c), name == "c-b");
+        stores.bus.serve(&asked_of(name), move |envelope| {
+            if ahead {
+                let reason = meridian_pb::v1::RefusalReason::DeadlinePassed as i32;
+                return Err(meridian_bus::refusal(reason, "refused at admission"));
+            }
+            let answer = held.handed(&envelope);
+            Ok(answer.unwrap_or_else(|refused| (REFUSED_TYPE.into(), refused.into_bytes())))
+        });
+        (c, peers)
+    });
+    let heard = Instant::now() + SAID_EVERY * 5;
+    while !three.iter().all(|(_, peers)| peers.live().len() == 3) {
+        assert!(Instant::now() < heard, "each coordinator hears the others");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let [(asked, _), _, (holding, _)] = &three;
+    let (c, job) = (Arc::clone(asked), Some(job));
+    let registered = blocking(move || {
+        c.run_job_for(RunJobRequest { job }, "reporting-1".into(), scope(), false)
+    });
+    let job_id = registered.await.unwrap().job_id;
+    assert_eq!(holding.standing_held().len(), 1);
+    let (c, job_ids) = (Arc::clone(asked), vec![job_id]);
+    let renewed =
+        blocking(move || c.renew_jobs(RenewJobsRequest { job_ids }, "reporting-1", false));
+    let renewed = renewed.await.expect("c-b's refusal ends no renewal");
+    assert!(renewed.unknown_job_ids.is_empty(), "{renewed:?}");
+}
+
 /// A member silent for the hop's own timeout did not answer, however much
 /// time its asker has left: the caller goes on without it.
 #[tokio::test(flavor = "multi_thread")]

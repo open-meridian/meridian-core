@@ -139,6 +139,8 @@ def ended_ahead(roll, event, pod, ahead):
         (pod.get("component", "").removesuffix("-reader") in ahead, "its store is not one the rollback held as moved"),
         (first and first["uid"] == pod.get("uid"), "the pod was not there at the roll's first look"),
         (first and first["runs"].get(event["container"], (0, None))[0] >= 1, "it had not restarted by the roll's first look"),
+        # Two ends between two looks are a fault on a correct run too: only the last one's words, times and exit can be
+        # read. The kubelet's back-off keeps them 10 s and more apart but for a pod's first, so it takes looks that far apart.
         (event["by"] == 1 and event["exit"] == 1, "one exit with 1 is wanted"),
         (last or said and all(UNRETRIEVABLE in w for w in said) or agreed and not said,
          f"its last words {'say something else' if said else 'were not read' + left}"),

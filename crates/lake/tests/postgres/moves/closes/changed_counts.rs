@@ -96,7 +96,7 @@ impl Lake {
         };
         assert_eq!(rows.iter().filter(open).count(), 1, "{rows:?}");
         let tip = self.stores(0, 3)[d].range_tip(&self.range).unwrap();
-        assert_eq!(tip.unwrap().held, head as u64, "its rows");
+        assert_eq!(tip.unwrap().reach(), head as u64, "its rows");
     }
 
     /// The rows database 0 holds of the range past `closed` are the trades
@@ -184,6 +184,38 @@ fn an_open_owed_past_a_lowered_count_is_moved_on_from_its_copy() {
         };
         assert_eq!((moved.from_group, moved.to_group), (2, to));
     }
+}
+
+/// Its row there back as an earlier stay left it, at the close and with none
+/// of its latest versions: no copy to move it on from. Held as it is, and
+/// once the count is raised again copied from its source and opened.
+#[test]
+fn an_open_owed_past_a_lowered_count_is_not_moved_on_without_its_latest_versions() {
+    held_without_its_latest(0);
+}
+
+/// The same where its row there names the group its open is owed to: a move
+/// to it was undone and its row not named back, the same move run again with
+/// nothing written, and what that brought lost by a failover.
+#[test]
+fn a_copy_naming_its_own_group_is_not_moved_on_from_without_its_latest_versions() {
+    held_without_its_latest(2);
+}
+
+fn held_without_its_latest(names: u32) {
+    let (made, closed) = owed_to_group_2("lake-lowered-stay", NO_STREAM);
+    let latest = |d: usize| super::latest_lost::latest_rows(&made.urls[d], &made.range);
+    let whole = latest(0);
+    let named = format!("writer_group = {names}");
+    set(&made.urls[2], &made.range, &named);
+    super::latest_lost::latest_as(&made.urls[2], &made.range, &[]);
+    let stores = made.stores(0, 2);
+    let mover = made.mover_over(stores.clone(), "lake-0-lowered", 2);
+    let words = made.unchanged(&mover, &stores, 2);
+    assert!(words.contains("writer groups to 3 again"), "{words}");
+    made.mover("lake-0-back", 3).finish_or_undo();
+    made.served(2, 2, closed);
+    assert_eq!(latest(2), whole);
 }
 
 /// The same by hand, to the group the count places it in.

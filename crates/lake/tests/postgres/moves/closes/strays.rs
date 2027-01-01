@@ -280,6 +280,12 @@ fn a_stray_the_named_range_has_aged_out_is_let_go_and_keeps_its_rows() {
         let aged = if all { 3 } else { 2 };
         let aged = format!("DELETE FROM lake_row WHERE partition = $1 AND sequence < {aged}");
         change_rows(&made, 0, &aged);
+        let kept = if all {
+            "kept_from = 3"
+        } else {
+            "kept_from = 2"
+        };
+        made.set(0, kept);
         if !all {
             stays_held(&made, &mover, "the two differ there");
             continue;
@@ -294,6 +300,19 @@ fn a_stray_the_named_range_has_aged_out_is_let_go_and_keeps_its_rows() {
             .get(0);
         assert_eq!(kept, 2, "its rows");
     }
+}
+
+/// Every row of the stray removed before the named database's are: the two
+/// differ, and it is held. Once those are removed too there is nothing left
+/// to compare, and it is let go. Before, the named database's first row was
+/// asked for, of which there is none: it was held for good.
+#[test]
+fn a_stray_with_every_row_removed_is_let_go_once_the_named_ranges_are_too() {
+    let (made, mover) = stray("lake-stray-emptied");
+    super::no_rows::emptied(&made.urls[2], &made.range, true);
+    stays_held(&made, &mover, "the two differ there");
+    super::no_rows::emptied(&made.urls[0], &made.range, true);
+    let_go(&made, &mover);
 }
 
 /// A write to a range held as a mismatch, open in two databases, is refused

@@ -12,7 +12,6 @@ import json
 import re
 import time
 
-import rolls_published
 from refusals import LOGIN_REFUSED, on_its_connection, since_its_connection
 
 STORES = ("bor", "conductor", "lake", "street")
@@ -97,15 +96,22 @@ def ready(pod):
     return any(c["type"] == "Ready" and c["status"] == "True" for c in pod.get("status", {}).get("conditions") or [])
 
 
-def shared_faults(users, pods, theirs):
-    """Why the rolled-back release does not serve on SHARED: a ready store's
-    pod of its images (`theirs`) on another user or none; no such pod."""
+def had(component, before):
+    """The login a store of the release before signed in with: its own, where
+    the Secrets held one `before` the upgrade (from 32.1 on), else SHARED."""
+    return component if component + PASSWORD in before else SHARED
+
+
+def rolled_back_faults(users, pods, theirs, before):
+    """Why the rolled-back release does not serve on the logins it `had`: a
+    ready store's pod of its images (`theirs`) on another user or none; no
+    such pod."""
     serving = [((p["metadata"].get("labels") or {}).get("meridian.dev/component"), p["metadata"]["name"]) for p in pods
                if ready(p) and not p["metadata"].get("deletionTimestamp")
                and any(c["image"] in theirs for c in p["spec"]["containers"])]
     serving = [who for who in serving if who[0] in STORES]
     return [f"{who[1]} is signed in as {', '.join(sorted(users.get(who, ()))) or 'nobody'}"
-            for who in serving if users.get(who) != {SHARED}] + ([] if serving else ["no store's pod is ready"])
+            for who in serving if users.get(who) != {had(who[0], before)}] + ([] if serving else ["no store's pod is ready"])
 
 
 def seats(leases, pods, theirs):
@@ -165,7 +171,7 @@ class Logins:
     def __init__(self, s, kubectl, connections, pods, secret, helm):
         self.s, self.kubectl, self.connections, self.pods, self.secret = s, kubectl, connections, pods, secret
         self.before = held(kubectl, secret)
-        self.first, self.clock, self.wait = None, time.time, time.sleep
+        self.first = None
         self.theirs = {c["image"] for p in pods() for c in p["spec"]["containers"] if "/meridian-runtime:" in c["image"]}
         self.turns, _ = seats(self._leases(), [], ())
         s.note(f"broker logins, over Helm {helm.strip()}: before, the Secret holds "
@@ -175,43 +181,7 @@ class Logins:
         every = json.loads(self.kubectl("get", "leases.coordination.k8s.io", "-o", "json")).get("items") or []
         return [lease for lease in every if "_" in ((lease.get("spec") or {}).get("holderIdentity") or "_")]
 
-    def _gone_holders(self, watched):
-        """The published release's gone holders (rolls_published.py,
-        `gone_holder`), waited out: a line for each, or none where any Lease
-        is not held by a pod of this release for another reason, each of
-        those a fault at once. `watched` is the roll's watch and the
-        published chart's version."""
-        import rolls_going  # here: rolls.py reads this module as it is read
-        now = self.clock()  # before the Leases are read: a Lease is never judged past as of a later time
-        (roll, version), leases, pods, waits = watched, self._leases(), self.pods(), []
-        there = {p["metadata"]["name"] for p in pods}
-        for lease in leases:
-            if not seats([lease], pods, self.theirs)[1]:
-                continue
-            name, spec = lease["metadata"]["name"], lease.get("spec") or {}
-            holder = (spec.get("holderIdentity") or "").split("_", 1)[0]
-            last = [e for e in roll["events"] if e["what"] == "holder" and e["who"] == name][-1:]
-            took = next(((e, seen) for e, seen in rolls_going.taken_going(roll, {name})
-                         if last and e is last[0] and e["held"] == holder and rolls_going.going_before(e, seen)), None)
-            why, until = rolls_published.gone_holder(
-                version, name, spec, bool(holder) and holder not in there, roll["pods"].get(holder, {}).get("images", []),
-                self.theirs, took, now)
-            if why:
-                return []
-            began = roll["first"]["at"]
-            waits.append((until, f"{name}: {holder}, of the published release {version} and gone, seen going "
-                          f"{took[1] - began:+.0f}s and holding {took[0]['at'] - began:+.0f}s into the roll; its Lease "
-                          f"lapses by its own renewTime {spec['renewTime']} and {spec['leaseDurationSeconds']}s"))
-        if waits:
-            waited = max(0.0, max(until for until, _ in waits) - self.clock())
-            self.wait(waited)
-            return [f"{line}, and two looks: waited {waited:.1f}s and judged again" for _, line in waits]
-        return []
-
-    def _seated(self, when, watched=None):
-        allowed = self._gone_holders(watched) if watched else []
-        for line in allowed:
-            self.s.note(f"{when}: allowed, for the published release alone (rolls_published.py): {line}")
+    def _seated(self, when):
         turns, faults = seats(self._leases(), self.pods(), self.theirs)
         self.s.check(not faults, f"{when}: every Lease is held by a pod of this release"
                      + (f" ({'; '.join(faults[:6])})" if faults else f" ({len(turns)})"))
@@ -232,13 +202,13 @@ class Logins:
                 return faults
             time.sleep(5)
 
-    def upgraded(self, watched=None):
+    def upgraded(self):
         self.first = held(self.kubectl, self.secret)
         faults = upgrade_faults(self.before, self.first)
         self.s.check(not faults, "after the upgrade every broker password held before is unchanged, and the four "
                      "stores' keys are the only ones added" + (f" ({'; '.join(faults)})" if faults else ""))
         self.each_as_itself("after the upgrade")
-        self._seated("after the upgrade", watched)
+        self._seated("after the upgrade")
 
     def each_as_itself(self, when):
         faults = self._settles(signed_in_faults)
@@ -257,9 +227,10 @@ class Logins:
         moved = changed(self.first, now)
         self.s.check(not moved, "rolled back: each of the four stores' passwords is the one the first upgrade made"
                      + (f" (changed or gone: {', '.join(moved)})" if moved else ""))
-        faults = self._settles(lambda users, pods: shared_faults(users, pods, self.theirs))
+        faults = self._settles(lambda users, pods: rolled_back_faults(users, pods, self.theirs, self.before))
+        wanted = " or ".join(sorted({SHARED if had(store, self.before) == SHARED else "itself" for store in STORES}))
         self.s.check(not faults, f"rolled back: every ready store's pod of the published release is signed in as "
-                     f"{SHARED}" + (f" ({'; '.join(faults[:6])})" if faults else ""))
+                     f"{wanted}, as before the upgrade" + (f" ({'; '.join(faults[:6])})" if faults else ""))
 
     def upgraded_again(self):
         now = held(self.kubectl, self.secret)

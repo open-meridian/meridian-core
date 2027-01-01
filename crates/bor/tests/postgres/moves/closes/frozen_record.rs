@@ -90,3 +90,47 @@ fn a_sweeps_abort_on_a_frozen_record_is_not_known_and_holds_no_move() {
     let row = now(&record, &partition);
     assert_eq!((row.writer_group, row.moving_to), (0, None));
 }
+
+/// A live mover's move toward the count, the record silent from its switch
+/// on, its source let go: the sweep that ran it says it left one standing,
+/// and the loop finishes it within a few seconds of the record's answering.
+#[test]
+fn a_live_movers_move_left_by_a_silent_record_is_finished_as_it_answers() {
+    let tag = "bor_frozen_live";
+    let (m, _) = super::takes::opened_and_written(tag);
+    let (record, partition) = (m.record.clone(), m.partition.clone());
+    let by = mover_of(&record);
+    super::super::movers::take_raised(&m.stores, &record, &by);
+    let frozen = Frozen::at(&record, "ownership_move_switch");
+    let mover = mover_set(&m, frozen.open(), by, Settings::default());
+    let store = Arc::clone(&m.stores[0]);
+    let bus = Bus::single(
+        tag,
+        Arc::new(MemoryBackend::new()),
+        Arc::new(meridian_clock::SystemClock),
+    );
+    let (say, said) = std::sync::mpsc::channel();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let hold = std::time::Duration::from_secs(meridian_changes::moves::HOLD_SECONDS);
+    let looks = meridian_changes::moves::looks::sweep_forever(hold, move || {
+        let swept = meridian_bor::partition_moves::look(&bus, store.as_ref(), &mover);
+        let _ = say.send((swept.standing, format!("{swept:?}")));
+        swept.standing
+    });
+    let looping = runtime.spawn(looks);
+    let a_minute = std::time::Duration::from_secs(60);
+    let first = said.recv_timeout(a_minute).expect("swept");
+    assert_eq!(first.0, Some(1), "{first:?}");
+    let row = now(&record, &partition);
+    assert!(row.moving_to.is_some(), "{row:?}");
+    assert_eq!(head(&m.urls[1], &partition).3, "let-go");
+    frozen.answers();
+    let answered = std::time::Instant::now();
+    let next = said.recv_timeout(a_minute * 2).expect("swept again");
+    let took = answered.elapsed();
+    looping.abort();
+    let row = now(&record, &partition);
+    assert_eq!((row.writer_group, row.moving_to), (0, None), "{next:?}");
+    assert_eq!(next.0, Some(0), "{next:?}");
+    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+}

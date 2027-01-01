@@ -15,11 +15,12 @@
 //!   (`HotStore::unanswered`'s INTERIM).
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 
 use meridian_bus::read_after::{answering_after, behind};
 
-use super::HotStore;
+use super::ranges::Ranges;
+use super::{Came, HotStore};
 use crate::range::{is_of, is_of_any};
 use crate::row::Observation;
 use crate::service::met_by_children;
@@ -52,6 +53,8 @@ struct Dataset {
     /// A partition with none was never written: 0.
     at: Option<BTreeMap<String, u64>>,
     above: BTreeMap<String, Above>,
+    /// Its ranges as they stood before its first key was loaded.
+    ranges: Ranges,
     /// Which beginning it is: a head read for one dropped since is no other's.
     begun: u64,
 }
@@ -124,28 +127,37 @@ impl Taken {
         held.at.is_none().then_some(held.begun)
     }
 
-    /// `heads` read for `begun`; none where they could not be. False where
-    /// the dataset has no places still.
+    /// `read` for `begun`, its ranges and then its heads; none where they
+    /// could not be. False where the dataset has no places still.
     pub(super) fn begin(
         &mut self,
         dataset: &str,
         begun: u64,
-        heads: Option<BTreeMap<String, u64>>,
+        read: Option<(Ranges, BTreeMap<String, u64>)>,
     ) -> bool {
         let Some(held) = self.datasets.get_mut(dataset) else {
             return false;
         };
         if held.at.is_none() && held.begun == begun {
-            let Some(heads) = heads else {
+            let Some((ranges, heads)) = read else {
                 self.datasets.remove(dataset);
                 return false;
             };
             held.at = Some(heads);
+            held.ranges = ranges;
             // One whose gap is past its bound already is dropped by its next
             // commit.
             held.moved(self.at_once);
         }
         held.at.is_some()
+    }
+
+    /// Whether each partition a commit wrote while `dataset`'s places were
+    /// read is one of `ranges`.
+    fn written_within(&self, dataset: &str, ranges: &Ranges) -> bool {
+        let written = self.datasets.get(dataset).map(|held| held.above.keys());
+        let is_one = |of: &String| ranges.iter().any(|(range, _)| range == of);
+        written.is_none_or(|mut written| written.all(is_one))
     }
 
     /// Whether memory has row `at` of `done`, a commit to `dataset`: a write
@@ -187,6 +199,12 @@ impl Taken {
             held.above.entry(partition.into()).or_default().extend(runs);
         }
         held.moved(self.at_once)
+    }
+
+    /// The ranges of `dataset` its rows are held under, where it is held.
+    pub(super) fn ranges(&self, dataset: &str) -> Option<Ranges> {
+        let held = self.datasets.get(dataset).filter(|held| held.at.is_some());
+        held.map(|held| Ranges::clone(&held.ranges))
     }
 
     pub(super) fn drop_dataset(&mut self, dataset: &str) {
@@ -239,28 +257,41 @@ impl Taken {
 
 /// The partition row `at` of `done` is in: its dataset's full range where
 /// none is said.
-fn partition_of<'a>(dataset: &'a str, done: &'a Recorded, at: usize) -> &'a str {
+pub(super) fn partition_of<'a>(dataset: &'a str, done: &'a Recorded, at: usize) -> &'a str {
     done.partitions.get(at).map_or(dataset, String::as_str)
 }
 
 impl HotStore {
-    /// Whether memory's places of `dataset` are known, its heads read now
+    /// Whether memory's places of `dataset` are known, its ranges and heads read now
     /// where they are not: before a key of it is loaded.
     pub(super) fn begun(&self, dataset: &str) -> bool {
         let Some(begun) = self.layer().taken.begins(dataset) else {
             return true;
         };
-        let (heads, unread) = self.inner.heads_apart(&[dataset.to_string()]);
-        let heads = unread.is_empty().then_some(heads);
-        self.layer().taken.begin(dataset, begun, heads)
+        let read = self.ranges_now(dataset).and_then(|ranges| {
+            let (heads, unread) = self.inner.heads_apart(&[dataset.to_string()]);
+            unread.is_empty().then_some((ranges, heads))
+        });
+        let mut layer = self.layer();
+        // First written, or split, since its ranges were read: what it is
+        // held to lacks one, and its next load reads them again.
+        let read = read.filter(|(ranges, _)| {
+            self.ranges.get().is_none() || layer.taken.written_within(dataset, ranges)
+        });
+        layer.taken.begin(dataset, begun, read)
     }
 
-    /// One commit's batches of a dataset in the store databases `from`, in
-    /// the order they were numbered: their rows applied to what each key
-    /// holds, but those memory has already, each key then held to those
-    /// databases too, and its place moved on.
-    pub(crate) fn committed(&self, dataset: &str, parts: &[&Recorded], from: &BTreeSet<usize>) {
+    /// One commit's batches of a dataset, in the order they were numbered:
+    /// their rows applied to what each key holds, but those memory has
+    /// already, each key then held to the store databases it came of too,
+    /// and its place moved on. One a raise on a new database timeline came
+    /// after is not held: the record may have lost it.
+    pub(crate) fn committed(&self, dataset: &str, parts: &[&Recorded], came: &Came) {
         let mut layer = self.layer();
+        if came.timelines != layer.timelines {
+            drop(layer);
+            return self.evict_dataset(dataset);
+        }
         for done in parts {
             let new = |at: &usize| !layer.taken.holds(dataset, done, *at);
             let new: Vec<usize> = (0..done.rows.len()).filter(new).collect();
@@ -268,30 +299,30 @@ impl HotStore {
                 &mut layer,
                 dataset,
                 new.iter().map(|at| &done.rows[*at]),
-                from,
+                &came.from,
             );
         }
         let kept = layer.taken.took(dataset, parts);
+        let ranges = layer.taken.ranges(dataset);
         drop(layer);
-        if !kept {
+        if !self.confirms(dataset, parts, came, ranges) || !kept {
             self.evict_dataset(dataset);
         }
     }
 
-    /// The parts of one commit to `dataset` ended, each as it did, in the
-    /// store databases `from`.
+    /// The parts of one commit to `dataset` ended, each as it did.
     pub(super) fn ended<'a>(
         &self,
         dataset: &str,
         parts: impl Iterator<Item = &'a Result<Recorded>>,
-        from: &BTreeSet<usize>,
+        came: &Came,
     ) {
         let (mut done, mut failed) = (Vec::new(), Vec::new());
         parts.for_each(|part| match part {
             Ok(part) => done.push(part),
             Err(why) => failed.push(why),
         });
-        self.committed(dataset, &done, from);
+        self.committed(dataset, &done, came);
         for failed in failed {
             self.unanswered(dataset, failed);
         }

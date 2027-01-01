@@ -93,7 +93,7 @@ def both_rolls(held=("conductor",), second=4, again=UID, then=RAN, waiting=()):
         lines = list(waiting) if "--previous" not in args and now["at"] == 2 else lines
         return SimpleNamespace(returncode=0 if lines else 1, stdout="\n".join(lines))
     run = rolls.Rolls("ns", "fo", FULL, OURS, ("bor", "conductor"), ("bor", "conductor"), run=kubectl,
-                      say=lambda line: None, threaded=False, published=lambda: "", kept_at=None,
+                      say=lambda line: None, threaded=False, kept_at=None,
                       clock=lambda: 100.0 + now["at"] + now["waited"],
                       wait=lambda seconds: now.update(waited=now["waited"] + seconds))
     first, s = Checks(), Checks()

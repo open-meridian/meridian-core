@@ -259,6 +259,22 @@ async fn a_write_fenced_after_a_dataset_is_recorded_says_so() {
 /// rest as a writer that recorded nothing of it: relayed, not word for word.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_part_taken_short_and_then_refused_says_some_are_recorded() {
+    let refused = refused_after_a_part(|| fenced().on_the_bus()).await;
+    says_some_are_recorded(&refused, meridian_changes::STOPPED);
+}
+
+/// Refused as past its deadline, which says that its attempt recorded
+/// nothing: true of the hand-on refused, not of the write.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_part_taken_short_and_then_past_its_deadline_says_some_are_recorded() {
+    let refused = refused_after_a_part(past_its_deadline).await;
+    says_some_are_recorded(&refused, "past their caller's deadline");
+    assert!(!refused.contains("recorded nothing"), "{refused}");
+}
+
+/// Two rows handed to a group that takes one, and refuses the other with
+/// `then` when it is handed again: what the write is refused with.
+async fn refused_after_a_part(then: fn() -> String) -> String {
     let g = two_groups();
     let asked = AtomicUsize::new(0);
     g.broker.groups.lock().unwrap().insert(
@@ -272,12 +288,11 @@ async fn a_part_taken_short_and_then_refused_says_some_are_recorded() {
                 }
                 .encode_to_vec(),
             )),
-            _ => Err(fenced().on_the_bus()),
+            _ => Err(then()),
         }),
     );
     let prices = vec![price(HOURLY, "k", "7"), price(HOURLY, "l", "8")];
-    let refused = write(&g, 0, prices, "").await.unwrap_err();
-    says_some_are_recorded(&refused, meridian_changes::STOPPED);
+    write(&g, 0, prices, "").await.unwrap_err()
 }
 
 /// The kinds of a want's changes, one of daily's prices, after a write

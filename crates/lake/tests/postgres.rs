@@ -4912,7 +4912,6 @@ mod bounded {
     use meridian_lake::row::Observation;
     use meridian_lake::service;
     use meridian_lake::store::Store;
-    use meridian_lake::PostgresStore;
     use meridian_pb::v1::{DatasetDeclaration, Decimal, ObservationMode};
     use prost::Message;
 
@@ -4941,7 +4940,7 @@ mod bounded {
     /// instrument store stood in, and the calendar's every read answered
     /// `reply`.
     pub fn serve(
-        store: Arc<PostgresStore>,
+        store: Arc<impl Store + 'static>,
         dataset: &str,
         data_types: &[&str],
         calendar: Option<ReadCalendarReply>,
@@ -8211,7 +8210,7 @@ struct Members {
 
 /// A member's stores of both databases, sharing `groups`.
 fn stores_of(
-    urls: &[Scratch],
+    urls: &[impl std::ops::Deref<Target = str>],
     groups: meridian_changes::groups::Groups,
     pool: u32,
 ) -> Vec<Arc<PostgresStore>> {

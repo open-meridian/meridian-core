@@ -8,6 +8,8 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+pub mod looks;
+
 /// The retry-after a write held past the hold is answered with.
 pub const HELD_RETRY_SECONDS: u32 = 1;
 

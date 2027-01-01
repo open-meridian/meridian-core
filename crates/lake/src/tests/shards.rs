@@ -722,3 +722,39 @@ async fn a_take_is_answered_before_its_wants_are_delivered_again() {
     };
     assert_eq!(ids(&again), ids(&standing), "not each delivered again");
 }
+
+/// v32 item 15 (M3 4.4): a take sent again carries the time of its sending
+/// again, and ends no later than its sidecar's own wait did: one with nothing
+/// left of it is not numbered or recorded, however lately it was sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_take_sent_again_ends_with_its_sidecar_s_own_wait() {
+    let (bus, _zero, _one, lake) = two_groups();
+    lake.with_book_groups(1);
+    let book = book_group(&bus, 0);
+    let envelope = Envelope {
+        meta: Some(meridian_bus::MessageMeta {
+            publisher_instance_id: INSTANCE.into(),
+            published_at_ns: NOW,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let request = TakeShardRequest {
+        instance: INSTANCE.into(),
+        shard: 0,
+        holder: "feed-pod-b_1".into(),
+        lease_uid: "uid-1".into(),
+        ..Default::default()
+    };
+    let late = tokio::task::spawn_blocking(move || {
+        // Less than its answer's way back.
+        let ends = std::time::Instant::now() + Duration::from_millis(200);
+        meridian_bus::read_after::within_deadline(Some(ends), || {
+            lake.take_shard(request, &envelope)
+        })
+    })
+    .await
+    .unwrap();
+    assert!(late.is_err(), "{late:?}");
+    assert_eq!(book.epoch(INSTANCE, 0), 0, "a late take was raised");
+}

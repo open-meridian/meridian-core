@@ -418,6 +418,11 @@ impl Writer {
                     self.fence
                         .adopt_committing_on(token, identity.clone(), || commit.commit())
                         .map_err(|e| described(&e))?;
+                    // Counted first: a connection taken meanwhile waits for
+                    // the watch to settle, so none reads before the count.
+                    if moved {
+                        count_raised();
+                    }
                     self.watch.settled(&identity);
                     if !moved {
                         tracing::info!(
@@ -428,7 +433,6 @@ impl Writer {
                         );
                         return Ok(Timeline::First);
                     }
-                    count_raised();
                     tracing::warn!(
                         epoch = token.epoch,
                         identity,

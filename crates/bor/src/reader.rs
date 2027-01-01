@@ -46,8 +46,8 @@ use crate::store::{
 use crate::writer::Books;
 
 /// A reader member's applied position: each partition's head as far as it
-/// has applied the writer's change log, under the token said of it: the one
-/// its row had as the partition was last held from it.
+/// has applied the writer's change log, under the token its row last said
+/// while every change applied since is of that row's epoch; else under none.
 pub type Applied = Arc<dyn Fn() -> Mark + Send + Sync>;
 
 /// A reader member's book: its books held over the primary, the primary,
@@ -279,6 +279,19 @@ impl Store for ReaderStore {
         _held: meridian_changes::token::Token,
     ) -> Result<meridian_changes::held::Shown> {
         Ok(meridian_changes::held::Shown::Other)
+    }
+
+    fn partition_token(&self, _: &str, _: usize) -> meridian_changes::token::Token {
+        self.token()
+    }
+
+    fn partition_shows(
+        &self,
+        _: &str,
+        _: usize,
+        held: meridian_changes::token::Token,
+    ) -> Result<meridian_changes::held::Shown> {
+        self.head_shows(held)
     }
 
     fn read_changes(
