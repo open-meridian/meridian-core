@@ -18,6 +18,8 @@ use crate::row::{DataType, Observation};
 pub use meridian_changes::shard_fence::{ShardFenced, ShardStamp, CONTROL_SHARD_TOOK_OVER};
 use meridian_changes::{Change, ReadChangesReply, ReadError};
 
+mod kinds;
+
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error("the lake's store is unavailable: {0}")]
@@ -201,19 +203,6 @@ impl StoreError {
         }
     }
 
-    /// Whether it refuses a write for now, before it is looked up, by a
-    /// retry-after that says nothing of it was recorded.
-    pub(crate) fn is_for_now(&self) -> bool {
-        matches!(
-            self,
-            StoreError::Held(_)
-                | StoreError::Overloaded(_)
-                | StoreError::NoneFree(_)
-                | StoreError::RecordUnread(_)
-                | StoreError::PastLockBudget(_)
-        )
-    }
-
     /// What refuses a write whose earlier transaction `failed` with its
     /// outcome not known: one refused before it is looked up is not known to
     /// be nowhere. Any other refusal is what it is.
@@ -239,22 +228,6 @@ impl StoreError {
                 Some(words.clone())
             }
             _ => None,
-        }
-    }
-
-    /// Whether it is refused for load, by either kind.
-    pub(crate) fn is_for_load(&self) -> bool {
-        matches!(self, StoreError::Overloaded(_) | StoreError::NoneFree(_))
-    }
-
-    /// Whether the write is routed again for as long as a move's hold lasts:
-    /// held, refused for load but for want of a session
-    /// ([`Self::NoneFree`]), or another group's.
-    pub(crate) fn is_held(&self) -> bool {
-        match self {
-            StoreError::Held(_) | StoreError::Overloaded(_) | StoreError::NotOwned { .. } => true,
-            StoreError::MayBeRecorded { refused, .. } => refused.is_held(),
-            _ => false,
         }
     }
 
