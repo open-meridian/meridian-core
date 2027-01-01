@@ -129,7 +129,9 @@ async fn a_booking_whose_child_is_another_groups_is_posted_and_never_held() {
 /// The review of B2 part 4's book, finding 3: accounts switched to another
 /// database and not opened there can't be read. One sweep in each group
 /// still makes the child of a booking between two others and posts it, and
-/// waits a move's hold once for them all.
+/// waits a move's hold once for them all. That hold spent, the accounts
+/// after it are still read: a sweep whose wait for a session ended with the
+/// hold read none of them, and posted nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn accounts_that_cant_be_read_stop_no_other_accounts_children() {
     let h = blocking(two_databases);
@@ -152,7 +154,10 @@ async fn accounts_that_cant_be_read_stop_no_other_accounts_children() {
             let hold = meridian_changes::moves::hold();
             assert!(began.elapsed() < hold * 2, "{name}: {:?}", began.elapsed());
         }
-        assert!(h.one.1.book(&parent).unwrap().ledger.bookings[&id].posted);
+        assert!(
+            h.one.1.book(&parent).unwrap().ledger.bookings[&id].posted,
+            "the accounts read after the hold was spent had their child made and posted"
+        );
     });
     blocking(move || drop(h));
 }
