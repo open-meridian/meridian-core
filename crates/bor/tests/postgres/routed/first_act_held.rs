@@ -349,6 +349,67 @@ async fn an_act_whose_owners_are_not_read_again_is_told_when_to_ask_again() {
     });
 }
 
+/// Both acts refused in `member`'s read of its owners, each in words alone:
+/// no retry-after, no "ask again", and nothing written.
+fn acts_stand(h: &TwoDatabases, partition: &str, [first, placed]: [&str; 2], why: &str) {
+    let entries = || [0, 1].map(|d| entries_in(h, d, [placed, placed]));
+    let (before, now) = (entries(), token_of(h, partition));
+    let writer = writer_of(&h.one, first);
+    let acts = [
+        act_routed(&writer, 1, (partition, first), now).map(drop),
+        asked_of(&h.one.1, &routing::writer(1), (partition, placed), now).map(drop),
+    ];
+    for refused in acts.map(Result::unwrap_err) {
+        assert!(
+            refused.contains("writer groups cannot be read") && refused.contains(why),
+            "{refused}"
+        );
+        assert!(!refused.contains("ask again"), "{refused}");
+        silence_told::stands(&refused);
+    }
+    assert_eq!(rows_of(h, first), [None, None], "no row in the book");
+    assert_eq!(entries(), before, "nothing written");
+}
+
+/// The record answering that it has no such function, as this member reads
+/// its owners again: asking again does not end that, so neither act is told
+/// to. Before, each was, as of a silence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_act_whose_owners_read_finds_its_function_gone_is_not_told_to_ask_again() {
+    let (h, partition, [first, placed], _) = moved_home("ACC-S11-GONE").await;
+    blocking(move || {
+        // That read's alone: what the act asks besides is answered.
+        h.one.1.database(0).names_through_record(Arc::new({
+            let url = h.record.to_string();
+            move || {
+                let mut client = postgres::Client::connect(&url, postgres::NoTls)
+                    .map_err(|failed| failed.to_string())?;
+                client
+                    .batch_execute("SET search_path = pg_temp")
+                    .map_err(|failed| failed.to_string())?;
+                Ok(client)
+            }
+        }));
+        acts_stand(&h, &partition, [&first, &placed], "does not exist");
+    });
+}
+
+/// This member's login refused its right as it reads its owners again:
+/// neither act is told to ask again, which mends no grant, and each is told
+/// the right in the server's words. Before, each was told when to (CTO
+/// 1228e, 4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_act_whose_member_lacks_its_right_on_the_record_is_not_told_to_ask_again() {
+    let (h, partition, [first, placed], _) = moved_home("ACC-S11-RIGHT").await;
+    blocking(move || {
+        let words = "permission denied for function ownership_items [sqlstate 42501]";
+        h.one.1.database(0).names_through_record(Arc::new(move || {
+            Err(meridian_changes::generation::Unread::NoRight(words.into()))
+        }));
+        acts_stand(&h, &partition, [&first, &placed], words);
+    });
+}
+
 /// Acts of the book's own at a partition let go and not switched: held for
 /// the switch. Switched to another group, the account is still not placed and
 /// they are to be asked again, never "not the owner", which the book's own

@@ -229,6 +229,7 @@ pub const ASKED_AGAIN_EVERY: Duration = Duration::from_millis(100);
 /// What a pool says of a wait that ended with no attempt's words to give.
 const NO_WORDS: &str = "timed out waiting for connection";
 
+// INTERIM(v33): a session refused for its login or its password is taken for a database that did not answer, and its asker told to ask again, which mends neither, by the book ([`Sessions`]) and, at a read of their changes, by the configuration, instrument and street stores (asked here): the pool gives the refusal's words without an SQLSTATE; until the wait for a session is the request's own task's, v33.12, and keeps the refusal's code
 /// A session from `pool`, waited for as long as the pool's own time
 /// ([`from_pool_within`]).
 pub fn from_pool<M: r2d2::ManageConnection>(

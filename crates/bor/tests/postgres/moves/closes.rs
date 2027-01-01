@@ -23,6 +23,8 @@ mod forgets;
 mod frozen_record;
 #[path = "closes/holds.rs"]
 mod holds;
+#[path = "closes/lacks_a_right.rs"]
+mod lacks_a_right;
 #[path = "closes/looks.rs"]
 mod looks;
 #[path = "closes/lower.rs"]

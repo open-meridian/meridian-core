@@ -69,7 +69,7 @@ fn a_partition_placed_nowhere_with_no_head_at_its_owners_home_is_refused_by_name
     );
     let read = Store::accounts(&book);
     assert!(
-        matches!(&read, Err(meridian_bor::store::StoreError::Unavailable(why))
+        matches!(&read, Err(meridian_bor::store::StoreError::MovedAgain(why))
             if why.contains(&partition)),
         "no head at home: {read:?}"
     );

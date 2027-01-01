@@ -26,6 +26,8 @@ mod elsewhere;
 mod frozen_record;
 #[path = "closes/held_since.rs"]
 mod held_since;
+#[path = "closes/lacks_a_right.rs"]
+mod lacks_a_right;
 #[path = "closes/latest_lost.rs"]
 mod latest_lost;
 #[path = "closes/let_go_again.rs"]

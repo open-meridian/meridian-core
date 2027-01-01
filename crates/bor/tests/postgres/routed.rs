@@ -7,6 +7,8 @@ mod deposed;
 mod each_account;
 #[path = "routed/lost_switch.rs"]
 mod lost_switch;
+#[path = "routed/moved_again.rs"]
+mod moved_again;
 #[path = "routed/on_any.rs"]
 mod on_any;
 #[path = "routed/one_re_route.rs"]

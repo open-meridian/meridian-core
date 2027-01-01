@@ -60,7 +60,7 @@ async fn every_read_an_account_moves_within_gives_it_once_or_is_refused() {
             });
             match answered {
                 Ok(given) if given == before => {}
-                Err(StoreError::Unavailable(_)) => {}
+                Err(StoreError::MovedAgain(_)) => {}
                 other => wrong.push(format!(
                     "{name}, by group {group}: {before}, then {other:?}"
                 )),
@@ -126,7 +126,7 @@ async fn a_read_an_account_moves_within_twice_is_refused_naming_it() {
     let read = blocking(|| Store::accounts(h.zero.1.as_ref()));
     points::disarm("book.read.database", "0");
     assert!(
-        matches!(&read, Err(StoreError::Unavailable(why))
+        matches!(&read, Err(StoreError::MovedAgain(why))
             if why.contains(&account) && why.contains("ask again")),
         "{read:?}"
     );

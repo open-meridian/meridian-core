@@ -3717,7 +3717,8 @@ impl Store for PostgresStore {
         most_bytes: usize,
     ) -> std::result::Result<meridian_changes::ReadChangesReply, meridian_changes::ReadError> {
         use meridian_changes::{ReadChangesReply, ReadError};
-        let failed = |failed: StoreError| ReadError::Unavailable(failed.to_string());
+        let failed =
+            |failed: StoreError| ReadError::refused(failed.to_string(), failed.on_the_bus());
         self.reaches_partition(partition).map_err(failed)?;
         let mut conn = self.conn().map_err(failed)?;
         let (page, head, lowest_kept, epoch) = transaction::read_ending(

@@ -22,6 +22,7 @@
 
 use postgres::GenericClient;
 
+use crate::serving::described;
 use crate::timeline::IDENTITY;
 use crate::{check_kept, origin, Change, Page, ReadChangesReply, ReadError, CONTROL, FENCED};
 
@@ -845,7 +846,7 @@ impl Spec {
         if partition != self.partition && partition != CONTROL {
             return Err(ReadError::UnknownPartition(partition.to_string()));
         }
-        let unavailable = |failed: postgres::Error| ReadError::Unavailable(failed.to_string());
+        let unavailable = |failed: postgres::Error| ReadError::Unavailable(described(&failed));
         crate::transaction::write(client, unavailable, |tx| {
             tx.batch_execute(BY_KEY).map_err(unavailable)?;
             self.read_by_key(&mut **tx, partition, after, most_bytes)
@@ -859,7 +860,7 @@ impl Spec {
         after: u64,
         most_bytes: usize,
     ) -> Result<ReadChangesReply, ReadError> {
-        let unavailable = |failed: postgres::Error| ReadError::Unavailable(failed.to_string());
+        let unavailable = |failed: postgres::Error| ReadError::Unavailable(described(&failed));
         let head_row = client
             .query_opt(
                 &format!(

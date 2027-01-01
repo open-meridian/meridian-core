@@ -23,6 +23,9 @@ use postgres::{Client, NoTls};
 use crate::token::Token;
 use crate::{captured, transaction, FENCED};
 
+mod refused_reads;
+pub use refused_reads::a_read_not_answered_says_when_to_ask_again;
+
 /// The store hook: a store's own writes, as the suite runs them. Each
 /// store's tests implement it over stores of their own, on a database or
 /// schema the test isolates (a takeover raises its database's epoch).
@@ -483,5 +486,10 @@ fn an_altered_row_past_a_reads_batch_is_refused(client: &mut Client, spec: &capt
         matches!(&refused, Err(crate::ReadError::Unavailable(why))
             if why.contains(&format!("change {sequence} of partition {partition} does not match its digest"))),
         "conformance (3.7): a row altered past a read's batch was served: {refused:?}"
+    );
+    let told = refused.expect_err("refused").on_the_bus();
+    assert!(
+        meridian_bus::refusal_retry_after(&told).is_none(),
+        "conformance (3.7): asking again does not mend a digest: {told}"
     );
 }

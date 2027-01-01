@@ -135,10 +135,10 @@ impl PostgresStore {
         let dataset = crate::range::dataset_of(partition);
         self.finish_owed_splits(&mut self.conn()?, &[dataset]);
         let unread = |words: String| {
-            StoreError::Unavailable(format!(
+            StoreError::Unavailable(meridian_changes::serving::to_ask_again(format!(
                 "{partition} is not split: the control database's row of it cannot be read \
-                 ({words}): ask again"
-            ))
+                 ({words})"
+            )))
         };
         let (open, of) = (Arc::clone(&placing.open), partition.to_string());
         let (above, read) = in_time(move || {

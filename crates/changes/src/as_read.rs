@@ -20,6 +20,7 @@ use crate::assignment::{self, Assigned, Item, Mover};
 use crate::generation::{said, Unread};
 use crate::last_switch;
 use crate::seat::{self, silent, silent_where_cancelled, Seat};
+use crate::serving;
 use crate::token::Token;
 
 /// How a session on the record is opened.
@@ -36,11 +37,15 @@ pub fn by_type(open: &Arc<OpenRecord>) -> Arc<OpenByType> {
 }
 
 /// A session `open` makes for an ask given a time, or that the record is
-/// silent.
+/// silent; one refused for a right its login lacks, in the server's words
+/// ([`serving::lacks_a_right`]).
 pub fn opened(
     open: impl FnOnce() -> Result<postgres::Client, String>,
 ) -> Result<postgres::Client, String> {
-    let opened = open().map_err(|failed| silent(&failed));
+    let opened = open().map_err(|failed| match serving::lacks_a_right(&failed) {
+        true => failed,
+        false => silent(&failed),
+    });
     #[cfg(feature = "scratch")]
     let opened = opened.map(|mut client| {
         crate::scratch::read_only::opened(&mut client);
@@ -57,7 +62,7 @@ pub const ANSWERS_WITHIN: Duration = Duration::from_millis(750);
 /// How long a look at the record that may list a store's items is waited
 /// for in all, once the record has answered its first statement (M2 6.1): a
 /// record with many items is slow, not silent.
-pub const LISTS_WITHIN: Duration = crate::serving::STATEMENT_TIMEOUT;
+pub const LISTS_WITHIN: Duration = serving::STATEMENT_TIMEOUT;
 
 /// The reads given up on and still waiting on their server, each past its
 /// own bound, at most: past it a read is refused unasked, so a record that
@@ -538,10 +543,13 @@ impl AsRead {
     /// As [`Self::still`], for a move under way that asks between its parts,
     /// so as to end where its row or its seat changed and not at its let-go:
     /// a record that does not answer, or whose row is locked, or that its
-    /// request left no time to ask, ends nothing, the let-go asks again.
+    /// request left no time to ask, ends nothing, the let-go asks again. Nor
+    /// does one that refuses this mover's login a right, which says nothing
+    /// of the row.
     pub fn not_changed(&self) -> Result<(), String> {
         self.still().or_else(|why| match why {
             why if why.contains(seat::CONTROL_SILENT) || why.contains(ROW_LOCKED) => Ok(()),
+            why if serving::lacks_a_right(&why) => Ok(()),
             why if why.contains(seat::CALLERS_TIME_SPENT) => Ok(()),
             why if why.contains(seat::CALLERS_TIME_ENDED) => Ok(()),
             why => Err(why),
@@ -753,11 +761,8 @@ mod tests {
         }
     }
 
-    /// A move that asks between its parts whether its row changed is not
-    /// ended by its request's time, as it is not by a silent record: the
-    /// act it goes on to asks again, and is refused.
-    #[test]
-    fn a_requests_time_spent_says_nothing_changed() {
+    /// A reading of an item open at its writer, the record asked by `open`.
+    fn read_by(open: Arc<OpenRecord>) -> AsRead {
         let token = Token {
             generation: 1,
             epoch: 1,
@@ -783,13 +788,35 @@ mod tests {
             holder: "bor-0".into(),
             seat: token,
         };
-        let open: Arc<OpenRecord> = Arc::new(|| Err("asked".into()));
-        let read = AsRead::new(open, item, row, seat, actor);
+        AsRead::new(open, item, row, seat, actor)
+    }
+
+    /// A move that asks between its parts whether its row changed is not
+    /// ended by its request's time, as it is not by a silent record: the
+    /// act it goes on to asks again, and is refused.
+    #[test]
+    fn a_requests_time_spent_says_nothing_changed() {
+        let read = read_by(Arc::new(|| Err("asked".into())));
         meridian_bus::read_after::within_deadline(Some(Instant::now()), || {
             let refused = read.still().unwrap_err();
             assert!(refused.contains(seat::CALLERS_TIME_SPENT), "{refused}");
             assert_eq!(read.not_changed(), Ok(()));
         });
+    }
+
+    /// A session refused for a right its login lacks is told in the server's
+    /// words, never as the record's silence; and a move under way, which
+    /// asks between its parts, is ended by it no more than by a silence.
+    #[test]
+    fn a_session_refused_for_a_right_is_no_silence_and_ends_no_move() {
+        let lacks = "the connect to the record: permission denied [sqlstate 42501]";
+        let refused = opened(|| Err(lacks.into())).err().expect("refused");
+        assert_eq!(refused, lacks);
+        for words in [lacks, "no route to host"] {
+            let read = read_by(Arc::new(|| Err(words.into())));
+            assert!(read.still().unwrap_err().contains(words), "{words}");
+            assert_eq!(read.not_changed(), Ok(()), "{words}");
+        }
     }
 
     /// Asks ended by their callers refuse no other ask of a database that is

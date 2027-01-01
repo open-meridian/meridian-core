@@ -42,7 +42,7 @@ fn reached(silence: &Arc<Silence>, database: usize) -> std::mem::ManuallyDrop<Tw
 }
 
 /// `said` is no silence: no retry-after, and the bus is told of none.
-fn stands(said: &str) {
+pub(super) fn stands(said: &str) {
     assert_eq!(meridian_bus::refusal_retry_after(said), None, "{said}");
     assert!(
         meridian_bus::read_refusal_status(said).is_none(),
@@ -50,7 +50,7 @@ fn stands(said: &str) {
     );
 }
 
-fn run(url: &str, sql: &str) {
+pub(super) fn run(url: &str, sql: &str) {
     let mut client = postgres::Client::connect(url, postgres::NoTls).unwrap();
     client.batch_execute(sql).unwrap();
 }
@@ -93,6 +93,29 @@ async fn a_read_of_an_account_in_a_silent_database_is_told_when_to_ask_again() {
         .remove(0);
     silence.falls();
     blocking(|| hold_ended(&refused(&h.one.1, |book| book.book(&account).map(drop))));
+}
+
+/// A database gone silent under a read of every account, once where each
+/// partition is read was decided. Before, in words alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_read_of_every_account_a_database_falls_silent_under_is_told_when_to_ask_again() {
+    let silence = Arc::new(Silence::before(&url()));
+    let h = blocking({
+        let silence = Arc::clone(&silence);
+        move || reached(&silence, 1)
+    });
+    let _swept = Swept::after(&h);
+    blocking(|| {
+        h.zero.1.accounts().expect("both answer");
+        let falls = Arc::new(move |_: &str| {
+            silence.falls();
+            Ok(())
+        });
+        points::arm("book.read.shared", "book", falls);
+        let said = refused(&h.zero.1, |book| book.accounts());
+        points::disarm("book.read.shared", "book");
+        hold_ended(&said);
+    });
 }
 
 /// What the account's database answers stands: a record, kept before
@@ -182,8 +205,9 @@ async fn a_read_of_every_account_is_told_when_to_ask_again_but_not_past_the_coun
 }
 
 /// A listing's first page at a member that holds no map yet, the record
-/// silent; then answering, and refusing its login the right to be read, told
-/// as an act's read of the owners is (87b8f4c3).
+/// silent; then answering, and refusing its login the right to be read: in
+/// the server's words, naming the right, and not told to ask again, which
+/// mends no grant (CTO 1228e, 4).
 #[test]
 fn a_listings_first_page_with_the_record_silent_is_told_when_to_ask_again() {
     let h = databases_placing(2, None, &[]);
@@ -221,7 +245,8 @@ fn a_listings_first_page_with_the_record_silent_is_told_when_to_ask_again() {
     }
     let said = refused(&member, listed);
     assert!(said.contains("[sqlstate 42501]"), "{said}");
-    hold_ended(&said);
+    assert!(!said.contains("ask again"), "{said}");
+    stands(&said);
 }
 
 /// An account's move whose source, or target, went silent: nothing closed,

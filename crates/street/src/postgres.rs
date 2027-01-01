@@ -2854,7 +2854,7 @@ impl meridian_changes::ChangeLog for PostgresStore {
         most_bytes: usize,
     ) -> std::result::Result<meridian_changes::ReadChangesReply, meridian_changes::ReadError> {
         let mut conn = meridian_changes::answering::from_pool(&self.pool)
-            .map_err(|failed| meridian_changes::ReadError::Unavailable(failed.to_string()))?;
+            .map_err(meridian_changes::ReadError::no_session)?;
         CHANGES.read(&mut conn, partition, after, most_bytes)
     }
 }

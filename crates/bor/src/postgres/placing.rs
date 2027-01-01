@@ -173,9 +173,9 @@ impl PostgresStore {
             return Ok(partition.to_string());
         };
         let placed_not = |words: String| {
-            StoreError::RecordUnread(format!(
-                "account {account_id} cannot be placed: {words}: ask again"
-            ))
+            StoreError::RecordUnread(meridian_changes::serving::to_ask_again(format!(
+                "account {account_id} cannot be placed: {words}"
+            )))
         };
         let account = account_id.to_string();
         let (held, client) = placing
@@ -721,9 +721,9 @@ impl PostgresStore {
             return Ok(None);
         };
         let unread = |words: String| {
-            StoreError::RecordUnread(format!(
-                "account {account_id}'s partition cannot be read: {words}: ask again"
-            ))
+            StoreError::RecordUnread(meridian_changes::serving::to_ask_again(format!(
+                "account {account_id}'s partition cannot be read: {words}"
+            )))
         };
         let account = account_id.to_string();
         placing
@@ -829,9 +829,9 @@ impl PostgresStore {
             return Ok(None);
         };
         let unread = |words: String| {
-            StoreError::RecordUnread(format!(
-                "partition {partition}'s {what} cannot be read: {words}: ask again"
-            ))
+            StoreError::RecordUnread(meridian_changes::serving::to_ask_again(format!(
+                "partition {partition}'s {what} cannot be read: {words}"
+            )))
         };
         let item = meridian_changes::assignment::Item {
             store: "bor".into(),
@@ -877,8 +877,12 @@ impl PostgresStore {
             return Ok(None);
         };
         let unread = |words: String| {
+            let again = match meridian_changes::serving::is_unanswered(&words) {
+                true => ": ask again",
+                false => "",
+            };
             StoreError::Unavailable(format!(
-                "the book's writer groups cannot be read from the record: {words}: ask again"
+                "the book's writer groups cannot be read from the record: {words}{again}"
             ))
         };
         // By the naming's own opener where one is set: a session refused for
@@ -1414,10 +1418,10 @@ pub(super) fn not_its_last_entrys(
 /// read (`words`): refused to be asked again, naming the control database
 /// and the partition (M2 6.1; section 5 rule 8).
 fn token_not_read(partition: &str, words: String) -> StoreError {
-    StoreError::RecordUnread(format!(
+    StoreError::RecordUnread(meridian_changes::serving::to_ask_again(format!(
         "partition {partition}'s token is not learnt: the control database's row of it cannot \
-         be read ({words}): ask again"
-    ))
+         be read ({words})"
+    )))
 }
 
 /// `account_id` held for the book's own open of it, where the record
