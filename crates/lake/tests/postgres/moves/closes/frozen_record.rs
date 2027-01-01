@@ -158,3 +158,44 @@ fn a_move_by_hand_left_by_a_silent_record_is_ended_as_it_answers() {
     assert_eq!(now(&record, &partition).moving_to, None, "{next}");
     assert!(took < hold, "{took:?} {next}");
 }
+
+/// Two of group 0's ranges, in the record's order, each row open and its
+/// range let go: each owed its open.
+fn two_owed_opens(tag: &str) -> (Across, Scratch, [String; 2]) {
+    let (a, record, first) = across_recorded(tag);
+    let second = (0..)
+        .map(|n| format!("{first}-{n}"))
+        .find(|range| meridian_changes::groups::owner(range, 2) == 0)
+        .unwrap();
+    a.zero
+        .record(&second, vec![trade(&second, "s", "BTC-USD", 31)], 4_000)
+        .unwrap();
+    a.zeros[0].pin_owners().unwrap();
+    assignment::seed(&mut session(&record), &item(&second), 0, 0, 1).unwrap();
+    let owed = [first, second];
+    for range in &owed {
+        set_state(&a, range, "let-go");
+    }
+    (a, record, owed)
+}
+
+fn set_state(a: &Across, range: &str, state: &str) {
+    let set = "UPDATE lake_partition SET state = $2 WHERE dataset = $1";
+    let changed = session(&a.urls[0]).execute(set, &[&range, &state]).unwrap();
+    assert_eq!(changed, 1, "{range}");
+}
+
+/// The record silent from the first of two owed opens on, none seen moving:
+/// how many moves stand is not known, never none.
+#[test]
+fn a_sweep_cut_short_by_a_silent_record_does_not_say_none_stands() {
+    let (a, record, owed) = two_owed_opens("lake_silent_owed");
+    let frozen = Frozen::at(&record, "ownership_item_now");
+    let mover = a.mover().through_record(frozen.open(), mover_of(&record));
+    let swept = mover.look();
+    frozen.answers();
+    assert_eq!(swept.standing, None, "{swept:?}");
+    for range in &owed {
+        assert_eq!(range_row(&a.urls[0], range).3, "let-go");
+    }
+}

@@ -26,15 +26,19 @@ impl Mover {
 
     /// How many of `left`, the ranges a sweep did not finish the moves of,
     /// it leaves standing ([`looks::left_standing`]): asked under the lock
-    /// every move takes, so none of this mover's own is under way. All of
-    /// them where the record did not answer the sweep: it is asked no more.
+    /// every move takes, so none of this mover's own is under way. Where the
+    /// record did not answer the sweep it is asked no more: all of them
+    /// stand, and with none seen left, how many do is not known.
     fn left_standing(&self, left: Option<BTreeSet<String>>, silent: &Silent) -> Option<usize> {
         let left = left?;
-        let Some((open, seated)) = self.record.as_ref().filter(|_| !left.is_empty()) else {
+        let Some((open, seated)) = self.record.as_ref() else {
             return Some(0);
         };
         if silent.record {
-            return Some(left.len());
+            return (!left.is_empty()).then_some(left.len());
+        }
+        if left.is_empty() {
+            return Some(0);
         }
         let _alone = self.one.lock().expect("moves poisoned");
         let item = |item| Item {

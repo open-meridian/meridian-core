@@ -254,3 +254,64 @@ fn a_sweep_asks_a_silent_record_once() {
     assert_eq!(asked.load(Ordering::SeqCst), 1, "{took:?}");
     assert!(took < ANSWERS_WITHIN * 2, "{took:?}");
 }
+
+/// Two of group 0's partitions, in the record's order, each row open and its
+/// head let go: each owed its open; and the mover's seat.
+fn two_owed_opens(
+    tag: &str,
+) -> (
+    MovedAcross,
+    [String; 2],
+    meridian_changes::assignment::Mover,
+) {
+    let m = written_in_the_first(tag, 2);
+    let owed = [m.partition.clone(), group_zeros(&m.record, 1)];
+    let by = mover_of(&m.record);
+    super::super::movers::take_raised(&m.stores, &m.record, &by);
+    for partition in &owed {
+        super::looks::set(&m.urls[0], partition, "state = 'let-go'");
+    }
+    (m, owed, by)
+}
+
+/// One sweep by `mover`: what it left standing, and all it said.
+fn one_sweep(tag: &str, m: &MovedAcross, mover: Mover) -> (Option<usize>, String) {
+    let (say, standing) = std::sync::mpsc::channel();
+    let (store, bus) = (Arc::clone(&m.stores[0]), a_bus(tag));
+    let said = super::looks::said_by(move || {
+        let swept = meridian_bor::partition_moves::look(&bus, store.as_ref(), &mover);
+        let _ = say.send(swept.standing);
+        format!("{swept:?}")
+    });
+    (standing.recv().expect("swept"), said)
+}
+
+fn a_bus(tag: &str) -> Bus {
+    Bus::single(
+        tag,
+        Arc::new(MemoryBackend::new()),
+        Arc::new(meridian_clock::SystemClock),
+    )
+}
+
+/// The record silent from the first of two owed opens on, none seen moving:
+/// how many moves stand is not known, never none; and the sweep says once
+/// that it stopped asking, and why.
+#[test]
+fn a_sweep_cut_short_by_a_silent_record_does_not_say_none_stands() {
+    let tag = "bor_silent_owed";
+    let (m, owed, by) = two_owed_opens(tag);
+    let frozen = Frozen::at(&m.record, "ownership_item_now");
+    let mover = mover_opened_by(&m, frozen.open(), by);
+    let (standing, said) = one_sweep(tag, &m, mover);
+    frozen.answers();
+    assert_eq!(standing, None, "{said}");
+    assert_eq!(
+        said.matches("this sweep asks it no more").count(),
+        1,
+        "{said}"
+    );
+    for partition in &owed {
+        assert_eq!(head(&m.urls[0], partition).3, "let-go");
+    }
+}
