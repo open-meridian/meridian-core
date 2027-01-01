@@ -2095,7 +2095,7 @@ impl Store for Spread {
         most_bytes: usize,
     ) -> std::result::Result<ReadChangesReply, ReadError> {
         self.holding(partition)
-            .map_err(|unread| ReadError::Unavailable(unread.to_string()))?
+            .map_err(|unread| ReadError::refused(unread.to_string(), unread.on_the_bus()))?
             .read_changes(partition, after, most_bytes)
     }
 }

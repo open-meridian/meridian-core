@@ -527,7 +527,8 @@ impl Spread {
         if self.count() == 1 || partition == CONTROL_PARTITION {
             return read(self.database(self.of(partition)));
         }
-        let unavailable = |failed: StoreError| ReadError::Unavailable(failed.to_string());
+        let refused =
+            |failed: StoreError| ReadError::refused(failed.to_string(), failed.on_the_bus());
         let mut found = Found::new();
         for last in [false, true] {
             let share = Share {
@@ -537,17 +538,17 @@ impl Spread {
                 routed: [(partition.to_string(), self.routed(partition, &found))].into(),
             };
             let store = self.database(self.sent(partition, &found));
-            match answering_for(&share, || Ok(read(store))).map_err(unavailable)? {
+            match answering_for(&share, || Ok(read(store))).map_err(refused)? {
                 Answered::Whole(answer) => return answer,
                 Answered::Crossed(_) if last => break,
                 Answered::Crossed(crossed) => {
-                    found = self.found_again(&crossed).map_err(unavailable)?;
+                    found = self.found_again(&crossed).map_err(refused)?;
                 }
             }
         }
-        Err(ReadError::Unavailable(format!(
+        Err(refused(StoreError::MovedAgain(format!(
             "partition {partition} moved, or was taken over, while its changes were read: ask again"
-        )))
+        ))))
     }
 
     /// A read naming an account from its database; one of every account

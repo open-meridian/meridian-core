@@ -20,11 +20,7 @@ struct ReadBack {
 /// P0, held to 90 under its owner's token, read back once from a writer that
 /// answers the record's head, 95, and refuses any other read as `refused`.
 async fn read_back_refused(refused: String) -> ReadBack {
-    let bus = Arc::new(Bus::single(
-        "member-test-not-now",
-        Arc::new(meridian_bus::MemoryBackend::new()),
-        Arc::new(meridian_clock::SystemClock),
-    ));
+    let bus = a_bus();
     let asked = Arc::new(Mutex::new(Vec::new()));
     let asks = asked.clone();
     let topic = meridian_changes::read_changes_topic("book");
@@ -44,6 +40,45 @@ async fn read_back_refused(refused: String) -> ReadBack {
             reply.encode_to_vec(),
         ))
     });
+    read_back(&bus, &asked).await
+}
+
+fn a_bus() -> Arc<Bus> {
+    Arc::new(Bus::single(
+        "member-test-not-now",
+        Arc::new(meridian_bus::MemoryBackend::new()),
+        Arc::new(meridian_clock::SystemClock),
+    ))
+}
+
+/// A store's change log whose read of changes fails as its database left it,
+/// and whose head alone answers, 95: what it was asked is kept.
+struct Unread(Arc<Mutex<Vec<u64>>>, ReadError);
+
+impl meridian_changes::ChangeLog for Unread {
+    fn read_changes(&self, _: &str, after: u64, _: usize) -> Result<ReadChangesReply, ReadError> {
+        self.0.lock().unwrap().push(after);
+        if after != i64::MAX as u64 {
+            return Err(self.1.clone());
+        }
+        Ok(ReadChangesReply {
+            head: 95,
+            ..Default::default()
+        })
+    }
+}
+
+/// [`read_back_refused`], of a writer serving its log as every store does
+/// (`meridian_changes::serve`), its read of changes failed as `words`.
+async fn read_back_unread(words: &str) -> ReadBack {
+    let bus = a_bus();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let log = Unread(asked.clone(), ReadError::Unavailable(words.into()));
+    meridian_changes::serve(&bus, "book", Arc::new(log));
+    read_back(&bus, &asked).await
+}
+
+async fn read_back(bus: &Arc<Bus>, asked: &Mutex<Vec<u64>>) -> ReadBack {
     let record = Record::of(&[("P0", 95)]);
     let apply = Arc::new(Applied::default());
     let following = Following {
@@ -55,7 +90,7 @@ async fn read_back_refused(refused: String) -> ReadBack {
     let mut stands = HashMap::from([("P0".to_string(), 90)]);
     let last = applied_of(&written(&record, 90, 5));
     let struck = Lineage {
-        bus: &bus,
+        bus,
         domain: "book",
         following: Some(&following),
     }
@@ -110,4 +145,23 @@ async fn a_read_back_refused_by_a_digest_is_held_from_the_records_head() {
     assert_eq!(read.asked, [89, i64::MAX as u64]);
     assert!(!read.unchecked && read.struck);
     assert_eq!((read.resets, read.stands), (1, 95));
+}
+
+/// Its writer's database silent at the read-back, or the read cancelled, and
+/// answering by the time the head would be asked: P0 is not struck. Each in
+/// the words a store's own read fails with (`conformance::refused_reads`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_back_its_writers_database_did_not_answer_is_asked_again() {
+    let ended = "db error: FATAL: terminating connection [sqlstate 57P01]";
+    asked_again_at_the_next_look(&read_back_unread(ended).await);
+    let cancelled = "db error: ERROR: canceling statement [sqlstate 57014]";
+    asked_again_at_the_next_look(&read_back_unread(cancelled).await);
+}
+
+/// A digest refused by the writer's store is an answer: no time to ask again
+/// is said, and P0 is held from the record's head.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_back_its_writers_store_refuses_by_a_digest_is_held_from_the_head() {
+    let read = read_back_unread("change 90 of partition P0 does not match its digest").await;
+    assert_eq!(read.asked, [89, i64::MAX as u64]);
 }

@@ -167,3 +167,27 @@ fn a_store_is_not_connected_to_a_database_that_refuses() {
     );
     assert!(refused.contains("error connecting to server"), "{refused}");
 }
+
+/// A read of its changes the database cancels, or stops answering, is told
+/// when to ask again, and its head meanwhile is answered.
+#[test]
+fn a_read_of_its_changes_not_answered_says_when_to_ask_again() {
+    let mut hook = Hook::default();
+    hook.open("refused-reads");
+    hook.write("act").expect("a change to read");
+    let url = hook.url.as_ref().expect("opened").to_string();
+    let log = PostgresStore::connect(&url, 2).unwrap();
+    let partition: String = postgres::Client::connect(&url, postgres::NoTls)
+        .unwrap()
+        .query_one(
+            "SELECT partition FROM book_entry WHERE partition <> 'control' LIMIT 1",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    conformance::a_read_not_answered_says_when_to_ask_again(
+        &url,
+        ("book_entry", &partition),
+        move |partition, after, most| Store::read_changes(&log, partition, after, most),
+    );
+}
