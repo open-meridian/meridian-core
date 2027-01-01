@@ -95,6 +95,29 @@ async fn a_read_of_an_account_in_a_silent_database_is_told_when_to_ask_again() {
     blocking(|| hold_ended(&refused(&h.one.1, |book| book.book(&account).map(drop))));
 }
 
+/// A database gone silent under a read of every account, once where each
+/// partition is read was decided. Before, in words alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_read_of_every_account_a_database_falls_silent_under_is_told_when_to_ask_again() {
+    let silence = Arc::new(Silence::before(&url()));
+    let h = blocking({
+        let silence = Arc::clone(&silence);
+        move || reached(&silence, 1)
+    });
+    let _swept = Swept::after(&h);
+    blocking(|| {
+        h.zero.1.accounts().expect("both answer");
+        let falls = Arc::new(move |_: &str| {
+            silence.falls();
+            Ok(())
+        });
+        points::arm("book.read.shared", "book", falls);
+        let said = refused(&h.zero.1, |book| book.accounts());
+        points::disarm("book.read.shared", "book");
+        hold_ended(&said);
+    });
+}
+
 /// What the account's database answers stands: a record, kept before
 /// digests, that does not decode, and a relation it does not have. Neither is told to be asked
 /// again, for asking again does not end it. A read it cancelled at its

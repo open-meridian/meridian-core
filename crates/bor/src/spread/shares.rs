@@ -359,8 +359,13 @@ impl Spread {
     /// ([`Self::open_again`]), and the read made once more; crossed again,
     /// refused to be asked again, naming the partition. So where an account
     /// moved between two databases under it ([`Self::moved_since`]), naming
-    /// the account. A database that does not answer refuses it too (rule 8).
-    fn whole<T>(&self, mut read: impl FnMut(&Look) -> Result<Answered<T>>) -> Result<T> {
+    /// the account. A database that does not answer refuses it too (rule 8),
+    /// to be asked again whole ([`StoreError::nothing_recorded`]).
+    fn whole<T>(&self, read: impl FnMut(&Look) -> Result<Answered<T>>) -> Result<T> {
+        self.whole_of(read).map_err(StoreError::nothing_recorded)
+    }
+
+    fn whole_of<T>(&self, mut read: impl FnMut(&Look) -> Result<Answered<T>>) -> Result<T> {
         let mut look = self.shares(&Found::new())?;
         let found = match read(&look)? {
             Answered::Whole(answer) => {
