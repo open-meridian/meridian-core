@@ -199,3 +199,48 @@ fn a_sweep_cut_short_by_a_silent_record_does_not_say_none_stands() {
         assert_eq!(range_row(&a.urls[0], range).3, "let-go");
     }
 }
+
+/// Another's lock on the record's row of one range: what asks for that row
+/// is not answered in time, and the record is not silent, so the other
+/// range's owed open is made in the same sweep.
+#[test]
+fn a_locked_row_of_one_range_hides_no_other() {
+    let (a, record, [locked, other]) = two_owed_opens("lake_locked_row");
+    let mut holding = session(&record);
+    let mut held = holding.transaction().unwrap();
+    held.query_one(
+        "SELECT 1 FROM ownership_assignment WHERE store = 'lake' AND item = $1 FOR UPDATE",
+        &[&locked],
+    )
+    .unwrap();
+    let swept = (a.mover().through_record(opener(&record), mover_of(&record))).look();
+    assert_eq!(range_row(&a.urls[0], &locked).3, "let-go", "{swept:?}");
+    assert_eq!(range_row(&a.urls[0], &other).3, "open", "{swept:?}");
+}
+
+/// A change whose answer is lost and whose read-back answers, its row changed
+/// meanwhile: its words name the record's silence, and it is not silent. The range after it
+/// has its owed open made in the same sweep.
+#[test]
+fn a_change_read_back_is_no_silent_record() {
+    let (a, record, [undone, other]) = two_owed_opens("lake_read_back");
+    set_state(&a, &undone, "open");
+    let seat = mover_of(&record);
+    intent(&record, &undone, (1, 1), &seat().expect("seated"));
+    let a_second = std::time::Duration::from_secs(1);
+    let raised = format!(
+        "UPDATE ownership_assignment SET epoch = epoch + 1 WHERE store = 'lake' AND item = '{undone}'"
+    );
+    let open = meridian_changes::scratch::unanswered::once(
+        &record,
+        "ownership_move_abort",
+        move |client| {
+            client.batch_execute(&raised).expect("changed");
+            // Past the time a change has: given up on, its session open.
+            std::thread::sleep(meridian_changes::as_read::LISTS_WITHIN + a_second);
+        },
+    );
+    let swept = a.mover().through_record(open, seat).look();
+    assert!(now(&record, &undone).moving_to.is_some(), "{swept:?}");
+    assert_eq!(range_row(&a.urls[0], &other).3, "open", "{swept:?}");
+}

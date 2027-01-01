@@ -243,7 +243,7 @@ impl Mover {
         away: Option<(u32, usize)>,
         silent: &mut Silent,
     ) -> Option<Result<Ended>> {
-        if let Err(failed) = silent.ask_record(|| self.assigned_now(partition)) {
+        if let Err(failed) = silent.ask_record(WaitsFor::ARow, || self.assigned_now(partition)) {
             tracing::warn!(partition, %failed, "a range is not moved by the count yet");
             return None;
         }

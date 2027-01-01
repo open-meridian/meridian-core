@@ -11,9 +11,19 @@ use super::*;
 pub(super) struct Silent {
     pub(super) databases: BTreeSet<usize>,
     pub(super) record: bool,
+    /// How the record is asked whether it answers at all.
+    open: Option<Arc<OpenRecord>>,
 }
 
 impl Silent {
+    /// One sweep's, of the record `open` opens.
+    pub(super) fn of(open: Option<&Arc<OpenRecord>>) -> Self {
+        Self {
+            open: open.cloned(),
+            ..Self::default()
+        }
+    }
+
     /// Whether database `d` did not answer.
     pub(super) fn holds(&self, d: usize) -> bool {
         self.databases.contains(&d)
@@ -42,8 +52,13 @@ impl Silent {
 
     /// What `ask` reads or does by the record: [`Self::ask`]'s, only where
     /// its refusal is the record's own silence. One range's refusal by it is
-    /// an answer.
-    pub(super) fn ask_record<T>(&mut self, ask: impl FnOnce() -> Result<T>) -> Result<T> {
+    /// an answer; and so is that of an ask that waited for a row, where the
+    /// record then answers one that waits for none.
+    pub(super) fn ask_record<T>(
+        &mut self,
+        waits: WaitsFor,
+        ask: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
         use meridian_changes::seat::{silent, CONTROL_SILENT};
         if self.record {
             return Err(StoreError::Unavailable(silent(
@@ -52,7 +67,9 @@ impl Silent {
         }
         let answered = ask();
         if let Err(StoreError::Unavailable(words) | StoreError::RecordUnread(words)) = &answered {
-            self.record = words.contains(CONTROL_SILENT);
+            let answers = || self.open.as_ref().is_some_and(as_read::answers);
+            self.record =
+                words.contains(CONTROL_SILENT) && (waits == WaitsFor::Nothing || !answers());
             if self.record {
                 tracing::warn!(%words, "the ownership record did not answer: this sweep asks it no more, and the next asks it");
             }

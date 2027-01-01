@@ -78,6 +78,27 @@ pub fn in_time<T: Send + 'static>(
     answered(&ASKING, silent, ask)
 }
 
+/// What an ask of the record may wait for before it is answered.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WaitsFor {
+    Nothing,
+    /// A row another transaction may hold: an item's or its group's seat's
+    /// ([`assignment::now`]).
+    ARow,
+}
+
+/// Whether the record answers an ask that waits for no row, in the time a
+/// read of it has: what tells one that is silent from a row held there.
+pub fn answers(open: &Arc<OpenRecord>) -> bool {
+    let open = Arc::clone(open);
+    let asked = in_time(move || {
+        let mut client = opened(&*open)?;
+        let answered = client.simple_query("SELECT 1");
+        answered.map_err(|failed| silent(&failed.to_string()))
+    });
+    asked.is_ok()
+}
+
 /// What `look` reads of a store's other databases under a lock in one of
 /// them, waited for as [`in_time`] waits for the record.
 pub fn elsewhere_in_time<T: Send + 'static>(

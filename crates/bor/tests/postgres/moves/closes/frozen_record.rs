@@ -315,3 +315,51 @@ fn a_sweep_cut_short_by_a_silent_record_does_not_say_none_stands() {
         assert_eq!(head(&m.urls[0], partition).3, "let-go");
     }
 }
+
+/// Another's lock on the record's row of one partition: what asks for that
+/// row is not answered in time, and the record is not silent, so the other
+/// partition's owed open is made in the same sweep.
+#[test]
+fn a_locked_row_of_one_partition_hides_no_other() {
+    let tag = "bor_locked_row";
+    let (m, [locked, other], by) = two_owed_opens(tag);
+    let mut holding = postgres::Client::connect(&m.record, postgres::NoTls).unwrap();
+    let mut held = holding.transaction().unwrap();
+    held.query_one(
+        "SELECT 1 FROM ownership_assignment WHERE store = 'bor' AND item = $1 FOR UPDATE",
+        &[&locked],
+    )
+    .unwrap();
+    let (standing, said) = one_sweep(tag, &m, mover_opened_by(&m, opener(&m.record), by));
+    assert_eq!(head(&m.urls[0], &locked).3, "let-go", "{said}");
+    assert_eq!(head(&m.urls[0], &other).3, "open", "{said}");
+    assert_eq!(standing, Some(0), "{said}");
+}
+
+/// A change whose answer is lost and whose read-back answers, its row changed
+/// meanwhile: its words name the record's silence, and it is not silent. The partition after
+/// it has its owed open made in the same sweep.
+#[test]
+fn a_change_read_back_is_no_silent_record() {
+    let tag = "bor_read_back";
+    let (m, [undone, other], by) = two_owed_opens(tag);
+    super::looks::set(&m.urls[0], &undone, "state = 'open'");
+    intent(&m.record, &undone, (1, 1), &by);
+    let a_second = std::time::Duration::from_secs(1);
+    let raised = format!(
+        "UPDATE ownership_assignment SET epoch = epoch + 1 WHERE store = 'bor' AND item = '{undone}'"
+    );
+    let open = meridian_changes::scratch::unanswered::once(
+        &m.record,
+        "ownership_move_abort",
+        move |client| {
+            client.batch_execute(&raised).expect("changed");
+            // Past the time a change has: given up on, its session open.
+            std::thread::sleep(meridian_changes::as_read::LISTS_WITHIN + a_second);
+        },
+    );
+    let (_, said) = one_sweep(tag, &m, mover_opened_by(&m, open, by));
+    assert!(said.contains("has changed since it was read"), "{said}");
+    assert!(said.contains(CONTROL_SILENT), "{said}");
+    assert_eq!(head(&m.urls[0], &other).3, "open", "{said}");
+}
