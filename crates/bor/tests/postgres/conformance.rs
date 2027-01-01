@@ -186,6 +186,7 @@ fn a_read_of_its_changes_not_answered_says_when_to_ask_again() {
         .unwrap()
         .get(0);
     conformance::a_read_not_answered_says_when_to_ask_again(
+        meridian_clock::SystemClock,
         &url,
         ("book_entry", &partition),
         move |partition, after, most| Store::read_changes(&log, partition, after, most),

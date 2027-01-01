@@ -4,13 +4,13 @@
 //! store's tests, through the handler the store serves.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use meridian_bus::{Bus, BusError, MemoryBackend, RefusalStatus};
 use postgres::{Client, NoTls};
 use prost::Message as _;
 
-use crate::{ChangeLog, ReadChangesReply, ReadChangesRequest, ReadError};
+use crate::{transaction, ChangeLog, ReadChangesReply, ReadChangesRequest, ReadError};
 
 /// A store's own read of its changes, served as its log.
 struct Log<R>(R);
@@ -35,6 +35,7 @@ where
 /// server, UNAVAILABLE, each with a retry-after. Asked for the head alone
 /// meanwhile, and for the changes once the table is let go, it answers.
 pub fn a_read_not_answered_says_when_to_ask_again(
+    clock: impl meridian_clock::Clock + 'static,
     url: &str,
     (table, partition): (&str, &str),
     read: impl Fn(&str, u64, usize) -> Result<ReadChangesReply, ReadError> + Send + Sync + 'static,
@@ -46,8 +47,11 @@ pub fn a_read_not_answered_says_when_to_ask_again(
         .expect("a runtime");
     let bus = {
         let _within = runtime.enter();
-        let clock = Arc::new(meridian_clock::SystemClock);
-        let bus = Bus::single("conformance", Arc::new(MemoryBackend::new()), clock);
+        let bus = Bus::single(
+            "conformance",
+            Arc::new(MemoryBackend::new()),
+            Arc::new(clock),
+        );
         let bus = Arc::new(bus);
         crate::serve(&bus, "conformance", Arc::new(Log(read)));
         bus
@@ -81,26 +85,26 @@ pub fn a_read_not_answered_says_when_to_ask_again(
     let mut holds = Client::connect(url, NoTls).expect("a session");
     let mut server = Client::connect(url, NoTls).expect("a session");
     let mut refused = |ends: &str| {
-        let mut held = holds.transaction().expect("a transaction");
-        held.batch_execute(&format!("LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE"))
-            .expect("the log is held");
-        let waits = asked(last);
-        let until = Instant::now() + Duration::from_secs(10);
-        let waiter = "SELECT pid FROM pg_locks WHERE relation = $1::text::regclass AND NOT granted";
-        let waiter: i32 = loop {
-            if let Some(row) = server.query_opt(waiter, &[&table]).expect("the locks") {
-                break row.get(0);
-            }
-            assert!(Instant::now() < until, "the read never waits for {table}");
-            server.query("SELECT pg_sleep(0.01)", &[]).expect("a wait");
-        };
-        let alone = answer(i64::MAX as u64).expect("the head alone is read");
-        assert_eq!(alone.head, head);
-        let ended = format!("SELECT {ends}($1)");
-        server.execute(&ended, &[&waiter]).expect("ended");
-        let refused = runtime.block_on(waits).expect("the ask");
-        held.rollback().expect("let go");
-        match refused {
+        let lock = format!("LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE");
+        let waiters = "SELECT pid FROM pg_locks
+                        WHERE relation = $1::text::regclass AND NOT granted";
+        let refused = transaction::write(&mut holds, std::convert::identity, |held| {
+            held.batch_execute(&lock)?;
+            let waits = asked(last);
+            let waiter: i32 = (0..1_000)
+                .find_map(|_| {
+                    server.query("SELECT pg_sleep(0.01)", &[]).expect("a wait");
+                    let waiter = server.query_opt(waiters, &[&table]).expect("the locks");
+                    waiter.map(|row| row.get(0))
+                })
+                .expect("the read waits for its log");
+            let alone = answer(i64::MAX as u64).expect("the head alone is read");
+            assert_eq!(alone.head, head);
+            let ended = format!("SELECT {ends}($1)");
+            server.execute(&ended, &[&waiter]).expect("ended");
+            Ok(runtime.block_on(waits).expect("the ask"))
+        });
+        match refused.expect("the log is held, then let go") {
             Err(BusError::HandlerFailed { detail, .. }) => detail,
             other => panic!("{ends}: refused by its handler: {other:?}"),
         }

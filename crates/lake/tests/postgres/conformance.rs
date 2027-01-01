@@ -145,6 +145,7 @@ fn a_read_of_its_changes_not_answered_says_when_to_ask_again() {
     let log = PostgresStore::connect(&url, 2).unwrap();
     let partition = hook.dataset.clone();
     conformance::a_read_not_answered_says_when_to_ask_again(
+        meridian_clock::SystemClock,
         &url,
         ("lake_row", &partition),
         move |partition, after, most| Store::read_changes(&log, partition, after, most),

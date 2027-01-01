@@ -178,6 +178,7 @@ fn a_read_of_its_changes_not_answered_says_when_to_ask_again() {
     let url = hook.url.as_ref().expect("opened").to_string();
     let log = PostgresStore::connect(&url, 2).unwrap();
     conformance::a_read_not_answered_says_when_to_ask_again(
+        meridian_clock::SystemClock,
         &url,
         ("instrument_change", "instrument"),
         move |partition, after, most| {
