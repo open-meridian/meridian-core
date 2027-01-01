@@ -200,7 +200,8 @@ const READ: &str = "the read of the seat (SELECT ownership_seat_now)";
 
 /// The seat now, read through its function: what a taker reads first.
 pub fn now(client: &mut postgres::Client, seat: &Seat) -> Result<Now, String> {
-    read_now(client, seat).map_err(|failed| format!("{READ}: {}", said(&failed)))
+    read_now(client, seat)
+        .map_err(|failed| format!("{READ}: {}", crate::as_read::said_locking(&failed)))
 }
 
 /// [`now`] as a take first reads it: a login that may not call the read
@@ -220,10 +221,8 @@ fn read_now(client: &mut postgres::Client, seat: &Seat) -> Result<Now, postgres:
     let group = i32::try_from(seat.writer_group).unwrap_or(i32::MAX);
     #[cfg(feature = "scratch")]
     read_only::left_out(client, read_only::LeftOut::SeatNow);
-    let row = client.query_one(
-        "SELECT holder, epoch, generation, writer_groups FROM ownership_seat_now($1, $2)",
-        &[&seat.store, &group],
-    )?;
+    // Its columns: holder, epoch, generation, writer_groups.
+    let row = crate::as_read::read_locking(client, "ownership_seat_now", [&seat.store, &group])?;
     #[cfg(feature = "scratch")]
     read_only::opened(client);
     let epoch: i64 = row.try_get(1)?;

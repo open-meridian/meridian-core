@@ -16,12 +16,14 @@ impl Mover {
     /// count calls for after ([`Self::rebalance`]). Says what each move
     /// ended as, and how many it left standing.
     pub fn look(&self) -> Swept<Ended> {
-        if self.groups.several() {
-            return self.rebalanced();
-        }
-        let (ended, _, silent, unfinished) = self.finished_or_held();
-        let standing = self.left_standing(unfinished, &silent);
-        Swept { ended, standing }
+        in_one_sweep(|| {
+            if self.groups.several() {
+                return self.rebalanced();
+            }
+            let (ended, _, silent, unfinished) = self.finished_or_held();
+            let standing = self.left_standing(unfinished, &silent);
+            Swept { ended, standing }
+        })
     }
 
     /// How many of `left`, the ranges a sweep did not finish the moves of,
@@ -78,7 +80,7 @@ impl Mover {
     /// [`Self::look`]'s with several writer groups, what each move ended as
     /// alone.
     pub fn rebalance(&self) -> Vec<Ended> {
-        self.rebalanced().ended
+        in_one_sweep(|| self.rebalanced()).ended
     }
 
     /// The moves a changed count of writer groups calls for (section 6.8,
@@ -243,7 +245,7 @@ impl Mover {
         away: Option<(u32, usize)>,
         silent: &mut Silent,
     ) -> Option<Result<Ended>> {
-        if let Err(failed) = silent.ask_record(WaitsFor::ARow, || self.assigned_now(partition)) {
+        if let Err(failed) = silent.ask_record(|| self.assigned_now(partition)) {
             tracing::warn!(partition, %failed, "a range is not moved by the count yet");
             return None;
         }

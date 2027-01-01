@@ -161,15 +161,15 @@ pub fn serve(bus: &Arc<meridian_bus::Bus>, store: &Arc<dyn Store>, mover: &Arc<M
 /// ([`rebalanced`]) ask for. Says what each move ended as, and how many it
 /// left standing.
 pub fn look(bus: &meridian_bus::Bus, store: &dyn Store, mover: &Mover) -> Swept<Ended> {
-    match mover.groups.several() {
+    in_one_sweep(|| match mover.groups.several() {
         true => rebalanced(bus, store, mover),
         false => one_group(bus, store, mover),
-    }
+    })
 }
 
 /// [`look`]'s with several writer groups, what each move ended as alone.
 pub fn rebalance(bus: &meridian_bus::Bus, store: &dyn Store, mover: &Mover) -> Vec<Ended> {
-    rebalanced(bus, store, mover).ended
+    in_one_sweep(|| rebalanced(bus, store, mover)).ended
 }
 
 /// The moves a changed count of writer groups calls for (section 6.8,
@@ -179,7 +179,7 @@ pub fn rebalance(bus: &meridian_bus::Bus, store: &dyn Store, mover: &Mover) -> V
 /// is under way of is left to it.
 fn rebalanced(bus: &meridian_bus::Bus, store: &dyn Store, mover: &Mover) -> Swept<Ended> {
     let count = mover.stores[0].partition_count().max(1);
-    let (mut ended, mut silent) = (Vec::new(), mover.asking());
+    let (mut ended, mut silent) = (Vec::new(), Silent::default());
     // Each head made since the start and not named yet -- a raised
     // `bor.partitions`, made by a member after this group's start -- named
     // its rendezvous owner at the count now, so a write of it is
@@ -195,9 +195,7 @@ fn rebalanced(bus: &meridian_bus::Bus, store: &dyn Store, mover: &Mover) -> Swep
     // winning: an aborted move's copy names the target's group. Read over
     // every database, by the record where it is wired, before the count is
     // compared (DL 2026-12-24 22:30, 3).
-    if let Err(failed) = silent.ask_by_record(WaitsFor::Nothing, || {
-        PostgresStore::read_owners_from(&mover.stores)
-    }) {
+    if let Err(failed) = silent.ask_by_record(|| PostgresStore::read_owners_from(&mover.stores)) {
         tracing::warn!(%failed, "the partitions' owners were not read");
     }
     // Each move the record holds `moving` that no mover is under way of --
@@ -242,9 +240,7 @@ fn rebalanced(bus: &meridian_bus::Bus, store: &dyn Store, mover: &Mover) -> Swep
             ),
             None => {}
         }
-        if let Err(failed) =
-            silent.ask_by_record(WaitsFor::ARow, || mover.let_go_copies(&partition))
-        {
+        if let Err(failed) = silent.ask_by_record(|| mover.let_go_copies(&partition)) {
             tracing::warn!(partition, %failed, "a moved partition's copies were not let go");
         }
     }
@@ -268,7 +264,7 @@ fn finish_opens(bus: &meridian_bus::Bus, store: &dyn Store, mover: &Mover, silen
 /// each finished one journalled; then each account's move closed and never
 /// opened, opened (step 3d). With several groups, [`rebalanced`] does both.
 fn one_group(bus: &meridian_bus::Bus, store: &dyn Store, mover: &Mover) -> Swept<Ended> {
-    let mut silent = mover.asking();
+    let mut silent = Silent::default();
     let (ended, left) = mover.finished_or_left(&mut silent);
     if mover.journalling.is_none() {
         for done in &ended {
@@ -293,7 +289,7 @@ fn rebalance_one(mover: &Mover, partition: &str, silent: &mut Silent) -> Option<
         }
     };
     let wanted = meridian_changes::groups::owner(partition, mover.groups.count());
-    let (now, named) = match silent.ask_by_record(WaitsFor::ARow, || mover.placed_now(partition)) {
+    let (now, named) = match silent.ask_by_record(|| mover.placed_now(partition)) {
         Ok(placed) => placed,
         Err(failed) => {
             tracing::warn!(partition, %failed, "a partition's owner was not read");
@@ -306,8 +302,7 @@ fn rebalance_one(mover: &Mover, partition: &str, silent: &mut Silent) -> Option<
     // Its owner kept, its records in another database than its owner's (a
     // raised database count, or a move's open owed): moved there, its
     // group unchanged.
-    let away = match silent.ask_by_record(WaitsFor::ARow, || mover.misplaced(partition, now, named))
-    {
+    let away = match silent.ask_by_record(|| mover.misplaced(partition, now, named)) {
         Ok(away) => away,
         Err(failed) => {
             tracing::warn!(partition, %failed, "a partition's databases were not read");
@@ -351,11 +346,11 @@ fn rebalance_one(mover: &Mover, partition: &str, silent: &mut Silent) -> Option<
     }
     // Its row's writer group past the count: open, it stands as it is; let
     // go, the sweep moved it on or held it.
-    match silent.ask_record(WaitsFor::ARow, || mover.assigned_now(partition)) {
+    match silent.ask_record(|| mover.assigned_now(partition)) {
         Ok(Some(row)) if mover.past_the_count(&row) => None,
-        Ok(_) => Some(silent.ask_by_record(WaitsFor::ARow, || {
-            mover.run_alone(partition, target, &Asked::default(), away)
-        })),
+        Ok(_) => Some(
+            silent.ask_by_record(|| mover.run_alone(partition, target, &Asked::default(), away)),
+        ),
         Err(failed) => Some(Err(failed)),
     }
 }

@@ -244,3 +244,49 @@ fn a_change_read_back_is_no_silent_record() {
     assert!(now(&record, &undone).moving_to.is_some(), "{swept:?}");
     assert_eq!(range_row(&a.urls[0], &other).3, "open", "{swept:?}");
 }
+
+/// Another's lock on writer group 1's seat, which the token of each of its
+/// ranges reads: three of them are left as they are, and waited for once in
+/// all. The range of group 0 after them in the record's order has its owed
+/// open made in the same sweep, which ends within one ask's time and a margin.
+#[test]
+fn a_locked_seat_of_one_group_is_waited_for_once_in_a_sweep() {
+    use meridian_changes::as_read::ANSWERS_WITHIN;
+    let (a, record, zeros) = across_recorded("lake_locked_seat");
+    let ones: Vec<String> = (0..)
+        .map(|n| format!("a{n}-{zeros}"))
+        .filter(|range| meridian_changes::groups::owner(range, 2) == 1)
+        .take(3)
+        .collect();
+    let mut client = session(&record);
+    for one in &ones {
+        a.one
+            .record(one, vec![trade(one, "s", "BTC-USD", 31)], 4_000)
+            .unwrap();
+        assignment::seed(&mut client, &item(one), 1, 1, 1).unwrap();
+    }
+    a.zeros[1].pin_owners().unwrap();
+    let set = |d: usize, range: &str| {
+        let let_go = "UPDATE lake_partition SET state = 'let-go' WHERE dataset = $1";
+        let changed = session(&a.urls[d]).execute(let_go, &[&range]).unwrap();
+        assert_eq!(changed, 1, "{range}");
+    };
+    ones.iter().for_each(|one| set(1, one));
+    set(0, &zeros);
+    let mover = a.mover().through_record(opener(&record), mover_of(&record));
+    let mut held = client.transaction().unwrap();
+    held.query_one(
+        "SELECT 1 FROM ownership_seat WHERE store = 'lake' AND writer_group = 1 FOR UPDATE",
+        &[],
+    )
+    .unwrap();
+    let began = std::time::Instant::now();
+    let swept = mover.look();
+    let took = began.elapsed();
+    assert_eq!(range_row(&a.urls[0], &zeros).3, "open", "{swept:?}");
+    for one in &ones {
+        assert_eq!(range_row(&a.urls[1], one).3, "let-go", "{swept:?}");
+    }
+    assert_eq!(swept.standing, Some(0), "{swept:?}");
+    assert!(took < ANSWERS_WITHIN * 2, "{took:?} {swept:?}");
+}

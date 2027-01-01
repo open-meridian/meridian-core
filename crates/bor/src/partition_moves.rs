@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use meridian_changes::as_read::WaitsFor;
+use meridian_changes::as_read::in_one_sweep;
 use meridian_changes::assignment::{self, Assigned, Change, Item, NotSet, Seated};
 use meridian_changes::back_open;
 use meridian_changes::groups::Groups;
@@ -351,12 +351,7 @@ impl Mover {
     /// journals; answers them. Nothing where the moves are not run through
     /// the record.
     pub fn finish_or_undo(&self) -> Vec<Ended> {
-        self.finished_or_left(&mut self.asking()).0
-    }
-
-    /// One sweep's asks of this mover's record.
-    fn asking(&self) -> Silent {
-        Silent::of(self.record.as_ref().map(|(open, _)| open))
+        in_one_sweep(|| self.finished_or_left(&mut Silent::default()).0)
     }
 
     /// [`Self::finish_or_undo`], and the partitions the record held `moving`
@@ -368,7 +363,7 @@ impl Mover {
         };
         let _alone = self.one.lock().expect("moves poisoned");
         // Under the lock every move takes: given up on in time.
-        let listed = silent.ask_record(WaitsFor::Nothing, || {
+        let listed = silent.ask_record(|| {
             (self.asks)
                 .list_in_time(open, |client| assignment::list(client, "bor", None))
                 .map_err(StoreError::Unavailable)
@@ -400,9 +395,7 @@ impl Mover {
                     continue;
                 }
                 let here = held.assigned.database.unwrap_or(0) as usize;
-                match silent.ask_by_record(WaitsFor::ARow, || {
-                    self.owed(&partition, &held.assigned, &heads)
-                }) {
+                match silent.ask_by_record(|| self.owed(&partition, &held.assigned, &heads)) {
                     // Owed nothing now. What an act refused before left held
                     // ends here where its open was committed after all, its
                     // answer lost, or another made it.
@@ -414,9 +407,7 @@ impl Mover {
                     }
                     // Owed to a writer group past the count.
                     Ok(owed::Left::On) => {
-                        match silent.ask_by_record(WaitsFor::ARow, || {
-                            self.moved_on(&partition, &held.assigned)
-                        }) {
+                        match silent.ask_by_record(|| self.moved_on(&partition, &held.assigned)) {
                             Ok(ended) => {
                                 if let Some((bus, store)) = &self.journalling {
                                     journal(bus, store.as_ref(), &ended);
@@ -437,9 +428,8 @@ impl Mover {
                 }
                 continue;
             };
-            let done = silent.ask_by_record(WaitsFor::ARow, || {
-                self.finish_or_undo_one(&partition, &held.assigned, to, false)
-            });
+            let done = silent
+                .ask_by_record(|| self.finish_or_undo_one(&partition, &held.assigned, to, false));
             match done {
                 Ok(Some(ended)) => {
                     if let Some((bus, store)) = &self.journalling {

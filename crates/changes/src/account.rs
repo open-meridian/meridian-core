@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use crate::as_read::{Asks, OpenRecord};
 use crate::assignment::{Mover, NotSet};
-use crate::changed::{changed, Came};
+use crate::changed::{changed, Came, NOT_KNOWN};
 use crate::generation::said;
 
 /// Every refusal of the accounts' seed begins with this.
@@ -279,7 +279,7 @@ pub fn move_to(
             return Ok(Ok(held));
         }
         Ok(Err(NotSet::Failed(format!(
-            "{words}; not known whether it landed: account {account} was changed since this move \
+            "{words}; {NOT_KNOWN}: account {account} was changed since this move \
              read it, and is not in {to}"
         ))))
     })

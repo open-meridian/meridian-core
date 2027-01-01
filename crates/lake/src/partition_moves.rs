@@ -43,7 +43,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use meridian_changes::as_read::{self, AsRead, WaitsFor};
+use meridian_changes::as_read::{in_one_sweep, AsRead};
 use meridian_changes::assignment::{self, Assigned, Change, Item, NotSet, Seated};
 use meridian_changes::groups::Groups;
 use meridian_changes::moves::looks::{self, Swept};
@@ -468,12 +468,7 @@ impl Mover {
     /// Each finished move logged in the lake's control; answers them.
     /// Nothing where the moves are not run through the record.
     pub fn finish_or_undo(&self) -> Vec<Ended> {
-        self.finished_or_held().0
-    }
-
-    /// One sweep's asks of this mover's record.
-    fn asking(&self) -> Silent {
-        Silent::of(self.record.as_ref().map(|(open, _)| open))
+        in_one_sweep(|| self.finished_or_held().0)
     }
 
     /// [`Self::finish_or_undo`], and the ranges it left as they are: held,
@@ -488,7 +483,7 @@ impl Mover {
         Silent,
         Option<BTreeSet<String>>,
     ) {
-        let (mut left, mut silent) = (BTreeSet::new(), self.asking());
+        let (mut left, mut silent) = (BTreeSet::new(), Silent::default());
         let Some((open, _)) = &self.record else {
             return (Vec::new(), left, silent, Some(BTreeSet::new()));
         };
@@ -497,7 +492,7 @@ impl Mover {
         let listed = (self.asks)
             .list_in_time(open, |client| assignment::list(client, "lake", None))
             .map_err(StoreError::Unavailable);
-        let listed = match silent.ask_record(WaitsFor::Nothing, || listed) {
+        let listed = match silent.ask_record(|| listed) {
             Ok(listed) => listed,
             Err(failed) => {
                 tracing::warn!(%failed, "the record's moves were not read: none finished or undone");
@@ -528,9 +523,8 @@ impl Mover {
         for held in &listed.items {
             let partition = held.item.clone();
             let done = match held.assigned.moving_to {
-                Some(to) => silent.ask_record(WaitsFor::ARow, || {
-                    self.finish_or_undo_one(&partition, &held.assigned, to, false)
-                }),
+                Some(to) => silent
+                    .ask_record(|| self.finish_or_undo_one(&partition, &held.assigned, to, false)),
                 None => {
                     let here = held.assigned.database.unwrap_or(0) as usize;
                     let Some(listed) = heads.get(here).and_then(Option::as_ref) else {
@@ -558,9 +552,7 @@ impl Mover {
                     let named = held.assigned.writer_group;
                     let by_count = Asked::default();
                     silent
-                        .ask_record(WaitsFor::ARow, || {
-                            self.open_owed(&partition, &held.assigned, &by_count, None)
-                        })
+                        .ask_record(|| self.open_owed(&partition, &held.assigned, &by_count, None))
                         .map(|ended| ended.filter(|ended| ended.moved_to() != Some(named)))
                 }
             };
@@ -1020,9 +1012,7 @@ impl Mover {
             // nor is that database's silence.
             let of_record = match named {
                 Some(read) => read,
-                None => {
-                    *named.insert(silent.ask_record(WaitsFor::ARow, || self.named_now(partition))?)
-                }
+                None => *named.insert(silent.ask_record(|| self.named_now(partition))?),
             };
             if of_record.is_none_or(|database| database as usize == d) {
                 if let Some(owner) = owner? {

@@ -188,8 +188,7 @@ impl Mover {
                     // Its open owed still: that source is not asked for its
                     // lock, which one that does not answer holds up.
                     Ok(true) => match self.is_open(named as usize, partition) {
-                        Ok(true) => silent
-                            .ask_record(WaitsFor::ARow, || self.let_go_in(d, partition, row.token)),
+                        Ok(true) => silent.ask_record(|| self.let_go_in(d, partition, row.token)),
                         Ok(false) => Ok(None),
                         Err(failed) => {
                             silent.databases.insert(named as usize);

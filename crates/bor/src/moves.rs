@@ -28,7 +28,6 @@ use crate::decide::{Context, Draft, Made};
 use crate::journal::{Body, ACCOUNT_MOVED};
 use crate::partition_moves::Silent;
 use crate::store::{Result, StoreError};
-use meridian_changes::as_read::WaitsFor;
 
 pub use meridian_changes::moves::{
     held_until, hold, hold_now, ANSWERED_BEFORE, HELD_RETRY_SECONDS, HOLD_SECONDS, HOLD_SECONDS_VAR,
@@ -1050,7 +1049,7 @@ pub(crate) fn opens_finished(
                 moved.closing_sequence,
             );
             let places = || asked_for_its_open(databases, &moved);
-            let asked = match silent.ask_by_record(WaitsFor::ARow, places) {
+            let asked = match silent.ask_by_record(places) {
                 Ok(asked) => asked,
                 Err(failed) => {
                     tracing::warn!(
@@ -1109,7 +1108,7 @@ pub(crate) fn opens_finished(
                 }
                 other => other.map(|_| ()),
             };
-            match silent.ask_by_record(WaitsFor::ARow, open) {
+            match silent.ask_by_record(open) {
                 Ok(()) => {
                     opened += 1;
                     tracing::info!(

@@ -363,3 +363,50 @@ fn a_change_read_back_is_no_silent_record() {
     assert!(said.contains(CONTROL_SILENT), "{said}");
     assert_eq!(head(&m.urls[0], &other).3, "open", "{said}");
 }
+
+/// Another's lock on writer group 1's seat, which the token of each of its
+/// partitions reads: three of them are left as they are, told as locked,
+/// and waited for once in all. The partition of group 0 after them in the
+/// record's order has its owed open made in the same sweep, which ends
+/// within one ask's time and a margin.
+#[test]
+fn a_locked_seat_of_one_group_is_waited_for_once_in_a_sweep() {
+    use meridian_changes::as_read::ANSWERS_WITHIN;
+    let tag = "bor_locked_seat";
+    let m = written_in_the_first(tag, 2);
+    let by = mover_of(&m.record);
+    super::super::movers::take_raised(&m.stores, &m.record, &by);
+    let ones: Vec<String> = (0..8)
+        .map(meridian_bor::store::partition_named)
+        .filter(|partition| meridian_changes::groups::owner(partition, 2) == 1)
+        .take(3)
+        .collect();
+    assert!(ones.iter().all(|one| *one < m.partition), "{ones:?}");
+    let mut client = postgres::Client::connect(&m.record, postgres::NoTls).unwrap();
+    for one in &ones {
+        assignment::seed(&mut client, &item(one), 1, 1, 1).unwrap();
+        super::looks::set(&m.urls[1], one, "state = 'let-go'");
+    }
+    super::looks::set(&m.urls[0], &m.partition, "state = 'let-go'");
+    let mut held = client.transaction().unwrap();
+    held.query_one(
+        "SELECT 1 FROM ownership_seat WHERE store = 'bor' AND writer_group = 1 FOR UPDATE",
+        &[],
+    )
+    .unwrap();
+    let mover = mover_opened_by(&m, opener(&m.record), by);
+    let began = std::time::Instant::now();
+    let (standing, said) = one_sweep(tag, &m, mover);
+    let took = began.elapsed();
+    assert_eq!(head(&m.urls[0], &m.partition).3, "open", "{said}");
+    for one in &ones {
+        assert_eq!(head(&m.urls[1], one).3, "let-go", "{said}");
+    }
+    assert!(
+        said.contains(meridian_changes::as_read::ROW_LOCKED),
+        "{said}"
+    );
+    assert!(!said.contains(CONTROL_SILENT), "{said}");
+    assert_eq!(standing, Some(0), "{said}");
+    assert!(took < ANSWERS_WITHIN * 2, "{took:?} {said}");
+}
