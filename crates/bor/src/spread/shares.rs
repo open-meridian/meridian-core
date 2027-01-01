@@ -382,7 +382,7 @@ impl Spread {
         let answer = match read(&look)? {
             Answered::Whole(answer) => answer,
             Answered::Crossed(crossed) => {
-                return Err(StoreError::Unavailable(format!(
+                return Err(StoreError::MovedAgain(format!(
                 "partition {} moved, or was taken over, while every account was read: ask again",
                 crossed.join(", ")
             )))
@@ -390,7 +390,7 @@ impl Spread {
         };
         match self.moved_since(&look)? {
             moved if moved.is_empty() => Ok(answer),
-            moved => Err(StoreError::Unavailable(format!(
+            moved => Err(StoreError::MovedAgain(format!(
                 "account {} moved between databases while every account was read: ask again",
                 moved.join(", ")
             ))),

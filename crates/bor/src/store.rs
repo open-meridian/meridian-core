@@ -169,6 +169,14 @@ pub enum StoreError {
     #[error("the book is unavailable: {0}")]
     RecordUnread(String),
 
+    /// A read whose account, or whose partition, moved again as it was made
+    /// again where the first move took it: nothing recorded, and asked again
+    /// it is answered where the account is by then (CTO 1228f, 1).
+    /// UNAVAILABLE, with a retry-after, however it was asked, and never
+    /// waited on here.
+    #[error("{0}")]
+    MovedAgain(String),
+
     /// An act refused for load or for a rollout, no hold of its own ended:
     /// an account's move aborted for its target's lag or its switch's
     /// bound, or waiting for the book's rollout. OVERLOADED, with a
@@ -430,6 +438,11 @@ impl StoreError {
             StoreError::Precondition { field, words } => meridian_bus::refusal_with_status(
                 meridian_bus::RefusalStatus::FailedPrecondition,
                 &[field.to_string()],
+                words,
+            ),
+            StoreError::MovedAgain(words) => meridian_bus::refusal_status_retrying(
+                meridian_bus::RefusalStatus::Unavailable,
+                crate::moves::HELD_RETRY_SECONDS,
                 words,
             ),
             // A command the broker delivered, its hold ended first (M5 5.5):

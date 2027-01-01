@@ -308,7 +308,7 @@ impl Spread {
             let answer = match answered {
                 Answered::Whole(answer) => answer,
                 Answered::Crossed(_) if crossed_before => {
-                    return Err(StoreError::Unavailable(format!(
+                    return Err(StoreError::MovedAgain(format!(
                         "partition {partition} moved, or was taken over, while account \
                          {account_id} was read: ask again"
                     )))
@@ -316,7 +316,7 @@ impl Spread {
                 Answered::Crossed(crossed) => {
                     crossed_before = true;
                     found = self.found_again(&crossed).map_err(|failed| {
-                        StoreError::Unavailable(format!(
+                        StoreError::MovedAgain(format!(
                             "partition {partition} moved, or was taken over, while account \
                              {account_id} was read, and where it is now could not be read: \
                              {failed}"
@@ -334,7 +334,7 @@ impl Spread {
                     return Ok(answer);
                 }
                 Placed::Named(_) if named => {
-                    return Err(StoreError::Unavailable(format!(
+                    return Err(StoreError::MovedAgain(format!(
                         "partition {partition} moved again while account {account_id} was \
                          read: ask again"
                     )))
@@ -344,7 +344,7 @@ impl Spread {
                     found.insert(partition.clone(), database);
                 }
                 Placed::In(_) if followed => {
-                    return Err(StoreError::Unavailable(format!(
+                    return Err(StoreError::MovedAgain(format!(
                         "account {account_id} moved again while it was read: ask again"
                     )))
                 }
