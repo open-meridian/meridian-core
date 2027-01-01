@@ -50,6 +50,27 @@ impl Mover {
         Some(looks::left_standing(open, seat, seated(), left))
     }
 
+    /// What [`looks::sweep_forever`] is given to be woken by this mover.
+    pub fn wake(&self) -> looks::Wake {
+        self.wake.clone()
+    }
+
+    /// The sweep woken after a move by hand of `partition` that ended in an
+    /// error, or whose abort the record does not hold yet.
+    pub(super) fn wake_after(&self, partition: &str, ran: &Result<Ended>) {
+        let stands = match ran {
+            Ok(Ended::Moved(_)) => false,
+            Ok(Ended::Aborted(..)) => {
+                let left = Some([partition.to_string()].into());
+                self.left_standing(left, &Silent::default()) != Some(0)
+            }
+            Err(_) => true,
+        };
+        if stands {
+            self.wake.wake();
+        }
+    }
+
     /// [`Self::look`]'s with several writer groups, what each move ended as
     /// alone.
     pub fn rebalance(&self) -> Vec<Ended> {

@@ -110,6 +110,8 @@ pub struct Mover {
     asks: meridian_changes::as_read::Asks,
     /// Its writer has no record named to it: no move is run.
     refuses: bool,
+    /// Ends the sweep's wait after a move by hand ([`Self::wake_after`]).
+    wake: looks::Wake,
 }
 
 /// A move intended in the record (M2 4.2 step 1): its item, and its row as
@@ -147,6 +149,7 @@ impl Mover {
             record: None,
             asks: Default::default(),
             refuses: false,
+            wake: Default::default(),
         }
     }
 
@@ -463,6 +466,26 @@ impl Mover {
         };
         let left = left.into_iter().map(item).collect();
         Some(looks::left_standing(open, seat, seated(), left))
+    }
+
+    /// What [`looks::sweep_forever`] is given to be woken by this mover.
+    pub fn wake(&self) -> looks::Wake {
+        self.wake.clone()
+    }
+
+    /// The sweep woken after a move by hand of `partition` that ended in an
+    /// error, or whose abort the record does not hold yet.
+    fn wake_after(&self, partition: &str, ran: &Result<Ended>) {
+        let stands = match ran {
+            Ok(Ended::Moved(_)) => false,
+            Ok(Ended::Aborted(..)) => {
+                self.left_standing(Some([partition.to_string()].into())) != Some(0)
+            }
+            Err(_) => true,
+        };
+        if stands {
+            self.wake.wake();
+        }
     }
 
     /// Whether `row` names a writer group past the count of them.

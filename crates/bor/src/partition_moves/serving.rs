@@ -125,8 +125,9 @@ pub fn serve(bus: &Arc<meridian_bus::Bus>, store: &Arc<dyn Store>, mover: &Arc<M
         // The mark goes with the thread: not started, it is dropped, and the
         // partition is free.
         let started = std::thread::Builder::new().spawn(move || {
-            // INTERIM(v32): a move asked by hand that stops with its row still moving is taken up by the next sweep, up to a minute on, and until then its item is refused with "ask again", until the thread that ran it wakes the sweep
-            match mover.run_marked(&request.partition, request.target_group, &asked, marked) {
+            let ran = mover.run_marked(&request.partition, request.target_group, &asked, marked);
+            mover.wake_after(&request.partition, &ran);
+            match ran {
                 Ok(_) if mover.journalling.is_some() => {}
                 Ok(ended) => journal(&bus3, store.as_ref(), &ended),
                 Err(failed) => tracing::warn!(

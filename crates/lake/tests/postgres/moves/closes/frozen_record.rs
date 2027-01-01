@@ -92,3 +92,69 @@ fn a_sweeps_abort_on_a_frozen_record_is_not_known_and_holds_no_move() {
     let row = now(&record, &partition);
     assert_eq!((row.writer_group, row.moving_to), (0, None));
 }
+
+/// A move asked by hand in the minute's wait, the record silent from its
+/// switch on, its source let go: the thread that ran it wakes the sweep,
+/// and the product's loop ends the move within the hold of the record's
+/// answering.
+#[test]
+fn a_move_by_hand_left_by_a_silent_record_is_ended_as_it_answers() {
+    use meridian_lake::partition_moves::{serve, MOVE_PARTITION};
+    use std::time::{Duration, Instant};
+    let (a, record, partition) = across_recorded("lake_frozen_by_hand");
+    let frozen = Frozen::at(&record, "ownership_move_switch");
+    let mover = Arc::new(a.mover().through_record(frozen.open(), mover_of(&record)));
+    let bus = Arc::new(meridian_bus::Bus::single(
+        "lake-by-hand",
+        Arc::new(meridian_bus::MemoryBackend::new()),
+        Arc::new(meridian_clock::SystemClock),
+    ));
+    serve(&bus, &mover);
+    let (say, said) = std::sync::mpsc::channel();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let hold = Duration::from_secs(meridian_changes::moves::HOLD_SECONDS);
+    let wake = mover.wake();
+    let looks = meridian_changes::moves::looks::sweep_forever(hold, wake, move || {
+        let swept = mover.look();
+        let _ = say.send((swept.standing, format!("{swept:?}")));
+        swept.standing
+    });
+    runtime.spawn(looks);
+    let swept = || said.recv_timeout(Duration::from_secs(120)).expect("swept");
+    let first = swept();
+    assert_eq!(first.0, Some(0), "{first:?}");
+    let request = meridian_domain::v1::MoveLakePartitionRequest {
+        partition: partition.clone(),
+        target_group: 1,
+        reason: "group 0 is being serviced".into(),
+    };
+    let person = meridian_bus::Stamp {
+        acting_for_subject: "a deployment admin".into(),
+        ..Default::default()
+    };
+    let asked = bus.call_stamped(
+        MOVE_PARTITION,
+        "meridian.v1.MoveLakePartitionRequest",
+        prost::Message::encode_to_vec(&request),
+        None,
+        Some(Duration::from_secs(20)),
+        &person,
+    );
+    runtime.block_on(asked).expect("the move is begun");
+    // Woken as the move ended, the record silent still.
+    let woken = swept();
+    assert_eq!(woken.0, None, "{woken:?}");
+    assert!(now(&record, &partition).moving_to.is_some());
+    assert_eq!(range_row(&a.urls[0], &partition).3, "let-go");
+    frozen.answers();
+    let answered = Instant::now();
+    let next = loop {
+        let (standing, next) = swept();
+        if standing == Some(0) {
+            break next;
+        }
+    };
+    let took = answered.elapsed();
+    assert_eq!(now(&record, &partition).moving_to, None, "{next}");
+    assert!(took < hold, "{took:?} {next}");
+}

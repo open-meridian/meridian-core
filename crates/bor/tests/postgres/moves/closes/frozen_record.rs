@@ -91,6 +91,57 @@ fn a_sweeps_abort_on_a_frozen_record_is_not_known_and_holds_no_move() {
     assert_eq!((row.writer_group, row.moving_to), (0, None));
 }
 
+/// The product's loop run over `mover`, as the book's binary runs it, its
+/// moves by hand asked over `bus`: what each sweep says it left standing, and
+/// did.
+struct Looping {
+    runtime: tokio::runtime::Runtime,
+    bus: Arc<Bus>,
+    said: std::sync::mpsc::Receiver<(Option<usize>, String)>,
+}
+
+const A_MINUTE: std::time::Duration = std::time::Duration::from_secs(60);
+
+impl Looping {
+    fn over(tag: &str, m: &MovedAcross, mover: Mover) -> Self {
+        let (mover, store) = (Arc::new(mover), Arc::clone(&m.stores[0]));
+        let bus = Arc::new(Bus::single(
+            tag,
+            Arc::new(MemoryBackend::new()),
+            Arc::new(meridian_clock::SystemClock),
+        ));
+        let serving: Arc<dyn Store> = store.clone();
+        meridian_bor::partition_moves::serve(&bus, &serving, &mover);
+        let (say, said) = std::sync::mpsc::channel();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let hold = std::time::Duration::from_secs(meridian_changes::moves::HOLD_SECONDS);
+        let (on, wake) = (Arc::clone(&bus), mover.wake());
+        let looks = meridian_changes::moves::looks::sweep_forever(hold, wake, move || {
+            let swept = meridian_bor::partition_moves::look(&on, store.as_ref(), &mover);
+            let _ = say.send((swept.standing, format!("{swept:?}")));
+            swept.standing
+        });
+        runtime.spawn(looks);
+        Self { runtime, bus, said }
+    }
+
+    /// The next sweep's, waited for through a minute's wait.
+    fn swept(&self) -> (Option<usize>, String) {
+        self.said.recv_timeout(A_MINUTE * 2).expect("swept")
+    }
+
+    /// The sweep that leaves none standing, and how long after `since` it
+    /// ended.
+    fn none_left(&self, since: std::time::Instant) -> (String, std::time::Duration) {
+        loop {
+            let (standing, said) = self.swept();
+            if standing == Some(0) {
+                return (said, since.elapsed());
+            }
+        }
+    }
+}
+
 /// A live mover's move toward the count, the record silent from its switch
 /// on, its source let go: the sweep that ran it says it left one standing,
 /// and the loop finishes it within a few seconds of the record's answering.
@@ -103,34 +154,52 @@ fn a_live_movers_move_left_by_a_silent_record_is_finished_as_it_answers() {
     super::super::movers::take_raised(&m.stores, &record, &by);
     let frozen = Frozen::at(&record, "ownership_move_switch");
     let mover = mover_set(&m, frozen.open(), by, Settings::default());
-    let store = Arc::clone(&m.stores[0]);
-    let bus = Bus::single(
-        tag,
-        Arc::new(MemoryBackend::new()),
-        Arc::new(meridian_clock::SystemClock),
-    );
-    let (say, said) = std::sync::mpsc::channel();
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let hold = std::time::Duration::from_secs(meridian_changes::moves::HOLD_SECONDS);
-    let looks = meridian_changes::moves::looks::sweep_forever(hold, move || {
-        let swept = meridian_bor::partition_moves::look(&bus, store.as_ref(), &mover);
-        let _ = say.send((swept.standing, format!("{swept:?}")));
-        swept.standing
-    });
-    let looping = runtime.spawn(looks);
-    let a_minute = std::time::Duration::from_secs(60);
-    let first = said.recv_timeout(a_minute).expect("swept");
+    let looping = Looping::over(tag, &m, mover);
+    let first = looping.swept();
     assert_eq!(first.0, Some(1), "{first:?}");
     let row = now(&record, &partition);
     assert!(row.moving_to.is_some(), "{row:?}");
     assert_eq!(head(&m.urls[1], &partition).3, "let-go");
     frozen.answers();
-    let answered = std::time::Instant::now();
-    let next = said.recv_timeout(a_minute * 2).expect("swept again");
-    let took = answered.elapsed();
-    looping.abort();
+    let (next, took) = looping.none_left(std::time::Instant::now());
     let row = now(&record, &partition);
-    assert_eq!((row.writer_group, row.moving_to), (0, None), "{next:?}");
-    assert_eq!(next.0, Some(0), "{next:?}");
+    assert_eq!((row.writer_group, row.moving_to), (0, None), "{next}");
     assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+}
+
+/// A move asked by hand in the minute's wait, the record silent from its
+/// switch on, its source let go: the thread that ran it wakes the sweep,
+/// and the loop ends the move within the hold of the record's answering.
+#[test]
+fn a_move_by_hand_left_by_a_silent_record_is_ended_as_it_answers() {
+    use meridian_bor::partition_moves::MOVE_PARTITION;
+    let tag = "bor_frozen_by_hand";
+    let m = written_in_the_first(tag, 2);
+    let (record, partition) = (m.record.clone(), m.partition.clone());
+    let by = mover_of(&record);
+    super::super::movers::take_raised(&m.stores, &record, &by);
+    let frozen = Frozen::at(&record, "ownership_move_switch");
+    let mover = mover_set(&m, frozen.open(), by, Settings::default());
+    let looping = Looping::over(tag, &m, mover);
+    let first = looping.swept();
+    assert_eq!(first.0, Some(0), "{first:?}");
+    let request = MoveBookPartitionRequest {
+        partition: partition.clone(),
+        target_group: 1,
+        reason: "group 0 is being serviced".into(),
+    };
+    let asked = send(&looping.bus, MOVE_PARTITION, &request, Some(PERSON));
+    looping.runtime.block_on(asked).expect("the move is begun");
+    // Woken as the move ended, the record silent still.
+    let woken = looping.swept();
+    assert_eq!(woken.0, None, "{woken:?}");
+    let row = now(&record, &partition);
+    assert!(row.moving_to.is_some(), "{row:?}");
+    assert_eq!(head(&m.urls[0], &partition).3, "let-go");
+    frozen.answers();
+    let (next, took) = looping.none_left(std::time::Instant::now());
+    let row = now(&record, &partition);
+    assert_eq!(row.moving_to, None, "{next}");
+    let hold = std::time::Duration::from_secs(meridian_changes::moves::HOLD_SECONDS);
+    assert!(took < hold, "{took:?} {next}");
 }

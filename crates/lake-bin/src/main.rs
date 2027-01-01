@@ -943,6 +943,7 @@ fn run() -> Result<(), String> {
             // with several groups, then the moves a changed count calls for.
             meridian_member::background(meridian_changes::moves::looks::sweep_forever(
                 meridian_changes::moves::hold(),
+                mover.wake(),
                 move || {
                     let swept = mover.look();
                     if !swept.ended.is_empty() {

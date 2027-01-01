@@ -160,6 +160,8 @@ pub struct Mover {
     /// How many ranges the last sweep left where they are written, their
     /// rows naming a group past the count: said again only where it changed.
     past: std::sync::atomic::AtomicUsize,
+    /// Ends the sweep's wait after a move by hand ([`Self::wake_after`]).
+    wake: looks::Wake,
 }
 
 /// A move intended in the record (M2 4.2 step 1): its item, and its row as
@@ -208,6 +210,7 @@ impl Mover {
             held_said: Mutex::default(),
             let_gone: Mutex::default(),
             refuses: false,
+            wake: Default::default(),
             past: Default::default(),
         }
     }
