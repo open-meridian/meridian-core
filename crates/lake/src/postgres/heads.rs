@@ -68,7 +68,7 @@ impl PostgresStore {
     /// answers (M2 3.3, lower; 4.1 step 4). `tx` commits on the synchronous
     /// standby where this database has one, though the lake's batches do not
     /// (4.2 step 2). `act` names the act to a test ([`at_look`]).
-    // INTERIM(v32): a move's commit whose wait for the standby was cancelled is taken as made, since no notice handler is installed to see the warning, and is lost only by a failover to a server without it, until v32 item 2's own connection driver reads it
+    // INTERIM(v32): a move's commit whose wait for the standby was cancelled is taken as made, since no notice handler is installed to see the warning, and is lost only by a failover to a server without it, until item 15's async conversion (A1) reads it
     pub(super) fn lock_as_read(
         &self,
         act: &str,

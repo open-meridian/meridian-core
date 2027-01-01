@@ -70,6 +70,7 @@ thread_local! {
     static CLOSES: Cell<bool> = const { Cell::new(false) };
 }
 
+// INTERIM(v32): a write's statement is not ended by its caller's time, and the deadline is not read again before COMMIT (M3 4.5 checks 4 and 5), so a write that meets a silent database is answered when the connection gives up, up to 5 s, and its asker is told nothing in its time; until the async conversions end its statements, the lake's with item 15 (A1) and the book's at v33.12, and v32 item 2 reads the deadline before COMMIT
 /// `ask` made on this thread, each session it waits on ended at `end`: a
 /// blocking client's connection is read on the thread that asks.
 pub fn until<T>(end: Deadline, ask: impl FnOnce() -> T) -> T {

@@ -179,7 +179,7 @@ impl PostgresStore {
 
     /// The store over the sessions `made` makes of its pool.
     fn over(url: &str, pool_size: u32, made: meridian_changes::answering::Made) -> Result<Self> {
-        // INTERIM(v32): no notice handler is installed, so a COMMIT whose wait for the standby was cancelled warns unseen and the entry committed here alone is acknowledged (the record-store spec's section 13, row 5), until v32 item 2's own connection driver reads it
+        // INTERIM(v32): no notice handler is installed, so a COMMIT whose wait for the standby was cancelled warns unseen and the entry committed here alone is acknowledged (the record-store spec's section 13, row 5), until the book's async conversion, v33.12, reads it
         let config = meridian_changes::database_config(url).map_err(unavailable)?;
         let tls = meridian_changes::tls::database_tls().map_err(unavailable)?;
         let watch = std::sync::Arc::new(meridian_changes::timeline::Watch::default());
