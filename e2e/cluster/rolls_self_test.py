@@ -11,7 +11,6 @@ import time
 from types import SimpleNamespace
 
 import rolls
-import rolls_published
 
 FULL = "fo-meridian-runtime"
 OURS, THEIRS = "meridian-runtime:local", "ghcr.io/open-meridian/meridian-runtime:e3dd285"
@@ -324,7 +323,7 @@ class Checks:
         return [what for ok, what in self.checked if not ok]
 
 
-def driven(looks, said=None, before=(), leased=("bor",), stepping=("bor",), unanswered=0, published="", kept=None,
+def driven(looks, said=None, before=(), leased=("bor",), stepping=("bor",), unanswered=0, kept=None,
            podless=(), jobs_read=True, nobody=(), ahead=(), began=100.0, **how):
     """`Rolls` driven over `looks` as e2e/failover/run.py drives it, a look
     a second from `began`: `(checks, asked, printed, seats)`. `said` is each pod's log,
@@ -333,8 +332,7 @@ def driven(looks, said=None, before=(), leased=("bor",), stepping=("bor",), unan
     not answered. Where no look has a Job's pod, each of the chart's Jobs is
     there and done from the second on. The release's Jobs are those its pods
     name, and `podless`, `(name, succeeded)` each; `jobs_read` false and they
-    are not answered. `published` is the chart the run came from, and `kept`
-    where the restarted containers' logs go."""
+    are not answered. `kept` is where the restarted containers' logs go."""
     if not any("job-name" in p["metadata"]["labels"] for pods, _ in looks for p in pods):
         jobs = [job_pod(f"{name}-7") for name in ("migrate", "first-run", "settings-key", "dashboard-key")]
         looks = looks[:1] + [([*pods, *jobs], holders) for pods, holders in looks[1:]]
@@ -366,7 +364,7 @@ def driven(looks, said=None, before=(), leased=("bor",), stepping=("bor",), unan
             line for at, line in (said or {}).get(args[4], []) if at <= now["at"]]
         return SimpleNamespace(returncode=0 if lines else 1, stdout="\n".join(lines))
     run = rolls.Rolls("ns", "fo", FULL, OURS, leased, stepping, run=kubectl, say=printed.append, threaded=False,
-                      published=lambda: published, kept_at=kept,
+                      kept_at=kept,
                       clock=lambda: began + now["at"] + now["waited"],
                       wait=lambda seconds: now.update(waited=now["waited"] + seconds))
     run.begin(s, "the roll", **({"nobody": nobody} if nobody else {}), **({"ahead": ahead} if ahead else {}))
@@ -951,196 +949,38 @@ def a_roll_keeps_its_restarted_containers_logs_and_says_the_database_pods_replac
               for line in s.noted + printed), True, f"the database pods replaced are printed ({s.noted})")
 
 
-def the_published_releases_restarts_are_allowed_by_name_and_no_others(holds):
-    """The named allowance (rolls_published.py), each of its conditions
-    planted broken. The lines are CI run 51541545223's."""
-    last = rolls_published.LACKING
-    lease = ("INFO meridian_member::member::standing: this member holds the lease: taking the writer's partitions over "
-             "component=\"bor\"")
-    cut = ("ERROR meridian_bor: the book is unavailable: db error: FATAL: terminating connection due to administrator "
-           "command [sqlstate 57P01]")
-    seat = "INFO meridian_member::member: took the seat through the ownership record component=\"bor\" epoch=121 items=0"
-    fenced = ("ERROR meridian_member::member: stepping down: this member no longer writes component=\"bor\" "
-              "why=\"the store's epoch is 124, past this writer's 123\"")
-    a, b = [lease, cut], [seat, fenced]
-
-    def rolled(said=a, ended=1, image=THEIRS, again=(0,), version=last, times=1, component="bor", **how):
-        """A roll in which `<component>-old-1` restarted `times`, a look
-        each, the database's pods `again` replaced."""
-        name = f"{component}-old-1"
-        looks = [([pod("bor-new-w"), pod(name, image), *upgraded(), *database()], {"bor": "bor-new-w"})]
-        looks += [([pod("bor-new-w"), pod(name, image, restarts=n, ended=ended), *upgraded(), *database(*again)],
-                   {"bor": "bor-new-w"}) for n in range(1, times + 1)]
-        return driven(looks, before=[(name, said)], published=version, upgrade=True, **how)[0]
-
-    def red(s, *said):
-        return len(s.failed()) == 1 and "no container of the runtime restarted" in s.failed()[0] \
-            and all(each in s.failed()[0] for each in said)
-    for what, how, line in (("cut off after it took the Lease", {}, cut),
-                            ("fenced after its own seat", {"said": b, "ended": 75}, fenced)):
-        s = rolled(**how)
-        holds(s.failed() == [] and any("allowed" in note and line in note and last in note for note in s.noted), True,
-              f"published: a writer of it {what}, a database pod replaced, is allowed and printed with its line "
-              f"({s.failed()} {s.noted})")
-    ended = "INFO async_nats: event: closed"
-    detail = ["ERROR meridian_bor: the book is unavailable: db error: FATAL: the database system is not accepting "
-              "connections", "DETAIL: Hot standby mode is disabled. [sqlstate 57P03]", ""]
-    for what, said in (("a line of no error after it", [lease, cut, ended]),
-                       ("the database's own detail on lines of their own", [lease, *detail]),
-                       ("an earlier error of another cause", [lease, "ERROR meridian_bor: another cause", cut])):
-        s = rolled(said=said)
-        holds(s.failed() == [], True, f"published: a writer cut off, {what}, is allowed ({s.failed()})")
-    # The proof is the error it ended on: one it recovered from proves nothing.
-    another, pool = "ERROR meridian_bor: another cause", "ERROR r2d2: error connecting to server"
-    for what, said, code in (("cut off, then ended on another cause", [lease, cut, another], 1),
-                             ("a connection refused, then another cause", [lease, pool, another], 1),
-                             ("another cause, then a connection refused", [lease, another, pool], 1),
-                             ("cut off, then a panic", [lease, cut, "thread 'main' panicked at src/main.rs:1:1:"], 1),
-                             ("cut off, then an error with no level", [lease, cut, "Error: another cause"], 1),
-                             ("fenced, then another cause", [seat, fenced, CAUSE], 75),
-                             ("fenced before its own seat", [fenced, seat], 75)):
-        s = rolled(said=said, ended=code)
-        holds(red(s, "-old-1"), True, f"published, planted: {what} fails ({s.failed()})")
-    major, minor, build = last.split(".")
-    for version in (f"{major}.{minor}.{int(build) + 1}", f"{major}.{int(minor) + 1}.0"):
-        s = rolled(version=version)
-        holds(red(s, version, "LACKING"), True, f"published, planted: a newer version's restart fails ({s.failed()})")
-    for version in ("", "latest", f"{last}-rc1"):
-        s = rolled(version=version)
-        holds(red(s, "is not known"), True, f"published, planted: with its version {version!r} it fails ({s.failed()})")
-    s = rolled(again=())
-    holds(red(s, "no pod of the database's set replaced"), True,
-          f"published, planted: a restart with no database pod replaced fails ({s.failed()})")
-    s = rolled(again=(0, 1), times=2)
-    holds(s.failed() == [], True, f"published: two of one store, two database pods replaced, are allowed ({s.failed()})")
-    s = rolled(again=(0, 1), times=3)
-    holds(red(s, "2 of the bor allowed already"), True, f"published, planted: one too many fails ({s.failed()})")
-    s = rolled(image=OURS)
-    holds(red(s, "no container restarts in this roll"), True,
-          f"published, planted: the same restart of this checkout's release fails ({s.failed()})")
-    for what, how in (("said nothing of the database", {"said": [lease, "ERROR meridian_bor: another cause"]}),
-                      ("cut off before it held the Lease", {"said": [cut, lease]}),
-                      ("ended with 1 fenced", {"said": b}), ("ended with 75 cut off", {"ended": 75}),
-                      ("fenced with no seat of its own shown", {"said": [fenced], "ended": 75}),
-                      ("fenced, giving another cause", {"said": [seat, CAUSE], "ended": 75}),
-                      ("its log not read", {"said": []}), ("of a workload with no Lease", {"component": "dashboard"})):
-        s = rolled(**how)
-        holds(red(s, "-old-1"), True, f"published, planted: a restart {what} fails ({s.failed()})")
-
-    # The published chart's Job pods, refused their rights after a rollback.
-    # Its words are its code's (crates/first-run/src/cluster.rs and
-    # crates/first-run-bin at eece34f2): the run's log kept none.
-    refused = ('ERROR meridian_first_run: the first-run job stopped failed=GET /api/v1/namespaces/default/secrets/d -> '
-               '403: {"kind":"Status","status":"Failure","reason":"Forbidden","code":403}')
-    w = [pod("bor-old-1", THEIRS), *upgraded()]
-
-    def jobs(version=last, image=THEIRS, said=refused, job="first-run-2", previous=()):
-        name = f"{FULL}-{job}-x7k2p"
-        looks = [(w, {"bor": "bor-old-1"})] + [
-            ([*w, job_pod("migrate-2", image=THEIRS), job_pod(job, done=False, image=image, restarts=n, ended=1)],
-             {"bor": "bor-old-1"}) for n in (1, 2)]
-        lines = [(0, line) for line in ([said] if isinstance(said, str) else said) if line]
-        return driven(looks, said={name: lines}, before=[(name, previous)] if previous else (),
-                      published=version, upgrade=True)[0]
-    unread = "unable to retrieve container logs for containerd://a24a8af8165f"
-    s = jobs(previous=[unread])
-    holds(s.failed() == [] and any("allowed" in note and "-> 403" in note for note in s.noted), True,
-          f"published: its Job on its 403, said in its own log where the last container's was not kept, is allowed "
-          f"({s.failed()} {s.noted})")
-    for what, how in (("a newer version", {"version": f"{major}.{minor}.{int(build) + 1}"}),
-                      ("this checkout's image", {"image": OURS}), ("no 403 said", {"said": "ERROR: another cause"}),
-                      ("a 403 before another cause", {"said": [refused, refused.replace("403", "500")]}),
-                      ("a 403 said after another cause", {"said": [stamped(3, refused.replace("403", "500")),
-                                                                   stamped(1, refused)]}),
-                      ("no log read", {"said": "", "previous": [unread]}), ("the migrate Job", {"job": "migrate-2"})):
-        s = jobs(**how)
-        holds(len(s.failed()) == 1 and "every Job of this roll's revision" in s.failed()[0], True,
-              f"published, planted: a Job's restart with {what} fails ({s.failed()})")
-
-
-def the_published_lakes_end_on_its_streams_broker_is_allowed_by_name(holds):
-    """The published lake's one more ending (rolls_published.py, STREAM),
-    each of its conditions planted broken. The line is CI run 51675426015's,
-    as far as its log kept it; what follows is the client library's."""
-    last = rolls_published.LACKING
-    major, minor, build = last.split(".")
-    lease = ("INFO meridian_member::member::standing: this member holds the lease: taking the writer's partitions over "
-             "component=\"lake\"")
-    cut = ("ERROR meridian_lake: the write-ahead stream's broker: handler for `nats://fo-meridian-runtime-broker-jetstream-0"
-           ".fo-meridian-runtime-broker-jetstream-members.meridian-failover-e2e.svc.cluster.local:4222,"
-           "nats://fo-meridian-runtime-broker-jets")
-    whole = cut + "tream-1:4222` failed: "
-    dns = whole + "DNS error: failed to lookup address information: Name or service not known"
-    database_cut = "ERROR meridian_lake: the lake is unavailable: db error: FATAL [sqlstate 57P01]"
-
-    def rolled(line=cut, at=2.5, said=None, ended=1, by=1, times=1, image=THEIRS, version=last, component="lake",
-               again=True, data=(), beside=None):
-        """A roll in which `<component>-old-1` ended at `at`, saying `line`,
-        `times` times. The broker's first server is gone at the third look,
-        there and not ready at the fourth and ready from the fifth: made
-        `again`, or the same pod. `beside` is what `<component>-old-2`, ended
-        once too, said, and `data` the database's pods replaced."""
-        name, other = f"{component}-old-1", f"{component}-old-2"
-
-        def look(n):
-            servers = upgraded()
-            if n >= 2:
-                servers[0] = pod(BROKERS[0], ready=n > 3, component="broker")
-                servers[0]["metadata"]["uid"] = "again" if again else ""
-            ends = max(0, n - 4)
-            return ([pod(f"{component}-new-w"), pod(name, image, restarts=ends * by, ended=ended if ends else None),
-                     pod(other, image, restarts=1 if ends and beside else 0, ended=1 if ends and beside else None),
-                     *(servers[1:] if n == 2 and again else servers), *database(*(data if n >= 2 else ()))],
-                    {component: f"{component}-new-w"})
-        lines = said or [lease, line if at is None else stamped(at, line)]
-        return driven([look(n) for n in range(5 + times)], before=[(name, lines), (other, beside or [])],
-                      leased=(component,), stepping=(component,), published=version, upgrade=True)[0]
-
-    def red(s, *said):
-        return len(s.failed()) == 1 and "no container of the runtime restarted" in s.failed()[0] \
-            and all(each in s.failed()[0] for each in said)
-    for what, line, told in (("the detail cut, which is said", cut, "is cut"),
-                             ("a name that did not resolve", dns, "DNS error"),
-                             ("a server that timed out", whole + "timed out", "timed out")):
-        s = rolled(line)
-        holds(s.failed() == [] and any("allowed" in note and told in note and last in note and "1 of at most 1" in note
-                                       for note in s.noted), True,
-              f"published: the lake ended on its stream's broker while a server was gone, {what}, is allowed "
-              f"({s.failed()} {s.noted})")
-    s = rolled(at=3.5)
-    holds(s.failed() == [], True, f"published: and while the server was there and not ready ({s.failed()})")
-    s = rolled(data=(0,), beside=[lease, database_cut])
-    holds(s.failed() == [] and sum("1 of at most 1" in note for note in s.noted) == 2, True,
-          f"published: it and a lake its database cut off, one pod of each set replaced, are counted apart "
-          f"({s.failed()} {s.noted})")
-    s = rolled(again=False)
-    holds(red(s, "no pod of the broker's set replaced"), True,
-          f"published, planted: with no broker server replaced it fails ({s.failed()})")
-    s = rolled(again=False, data=(0, 1, 2))
-    holds(red(s, "no pod of the broker's set replaced"), True,
-          f"published, planted: nor do the database's pods count for it ({s.failed()})")
-    s = rolled(times=2)
-    holds(red(s, "1 of the lake allowed already"), True, f"published, planted: one too many fails ({s.failed()})")
-    for detail in ("authorization violation: nats: Authorization Violation", "failed signing nonce"):
-        s = rolled(whole + detail)
-        holds(red(s, "refused its credential"), True, f"published, planted: \"{detail}\" fails ({s.failed()})")
-    s = rolled(version=f"{major}.{minor}.{int(build) + 1}")
-    holds(red(s, "LACKING"), True, f"published, planted: a newer version's fails ({s.failed()})")
-    for what, at in (("before a server went", 0.5), ("after it was ready again", 4.5), ("at no time its log gives", None)):
-        s = rolled(at=at)
-        holds(red(s, "no broker server gone or not ready when it ended"), True,
-              f"published, planted: an exit {what} fails ({s.failed()})")
-    then = stamped(2.5, cut)
-    for what, how in (("of this checkout's release", {"image": OURS}), ("ended with 75", {"ended": 75}),
-                      ("two exits between two looks", {"by": 2}), ("before it held the Lease", {"said": [then, lease]}),
-                      ("then ended on another cause", {"said": [lease, then, "ERROR meridian_lake: another cause"]}),
-                      ("said within another error", {"line": cut.replace("lake: ", "lake: another cause: ", 1)}),
-                      ("said by another store", {"line": cut.replace("meridian_lake", "meridian_bor"),
-                                                 "component": "bor"}),
-                      ("said by the lake's reader", {"component": "lake-reader"})):
-        s = rolled(**how)
-        holds(any("no container of the runtime restarted" in each for each in s.failed()), True,
-              f"published, planted: the lake's stream's broker, {what}, fails ({s.failed()})")
+def the_published_releases_restarts_are_held_to_the_same_rules(holds):
+    """What charts to 0.1.1048 were once allowed by name, each now a fault
+    as it is of this checkout's. The lines are CI run 51541545223's, the
+    lake's in the form of its code's."""
+    lease = "INFO meridian_member::member::standing: this member holds the lease: taking the writer's partitions over"
+    seat = "INFO meridian_member::member: took the seat through the ownership record epoch=121 items=0"
+    for what, component, ended, said in (
+            ("cut off from its database after its take", "bor", 1,
+             [lease, "ERROR meridian_bor: the book is unavailable: db error: FATAL: terminating connection due to "
+                     "administrator command [sqlstate 57P01]"]),
+            ("fenced after its own seat", "bor", 75,
+             [seat, "ERROR meridian_member::member: stepping down: this member no longer writes component=\"bor\" "
+                    "why=\"the store's epoch is 124, past this writer's 123\""]),
+            ("ended on its stream's broker", "lake", 1,
+             [lease, "ERROR meridian_lake: the write-ahead stream's broker: a client of `nats://b:4222` failed: DNS error"])):
+        for how in ({"upgrade": True}, {}):
+            name, new = f"{component}-old-1", f"{component}-new-w"
+            looks = [([pod(new, component=component), pod(name, THEIRS, component=component, restarts=n,
+                                                          ended=ended if n else None), *upgraded(), *database(*again)],
+                      {component: new}) for n, again in ((0, ()), (1, (0,)))]
+            s = driven(looks, before=[(name, said)], leased=(component,), stepping=(component,), **how)[0]
+            failed = [each for each in s.failed() if "no container of the runtime restarted" in each]
+            holds(len(failed) == 1 and name in failed[0], True,
+                  f"a published writer {what}, a database pod replaced, is a fault ({s.failed()})")
+    w, job = [pod("bor-old-1", THEIRS), *upgraded()], f"{FULL}-first-run-2-x7k2p"
+    looks = [(w, {"bor": "bor-old-1"})] + [
+        ([*w, job_pod("migrate-2", image=THEIRS), job_pod("first-run-2", done=False, image=THEIRS, restarts=n, ended=1)],
+         {"bor": "bor-old-1"}) for n in (1, 2)]
+    s = driven(looks, said={job: [(0, "ERROR meridian_first_run: the first-run job stopped failed=GET /x -> 403: {}")]})[0]
+    failed = [each for each in s.failed() if "every Job of this roll's revision" in each]
+    holds(len(failed) == 1 and job in failed[0] and "of the published release" in failed[0], True,
+          f"a published Job restarting on a 403 is a fault ({s.failed()})")
 
 
 def the_second_upgrades_first_look_allows_nobody_for_the_stores_named(holds):
@@ -1483,8 +1323,7 @@ def self_test(holds):
     a_roll_keeps_which_pod_went_first_and_what_each_said_last(holds)
     a_roll_holds_its_jobs_to_succeeding_on_a_line_of_their_own(holds)
     a_roll_keeps_its_restarted_containers_logs_and_says_the_database_pods_replaced(holds)
-    the_published_releases_restarts_are_allowed_by_name_and_no_others(holds)
-    the_published_lakes_end_on_its_streams_broker_is_allowed_by_name(holds)
+    the_published_releases_restarts_are_held_to_the_same_rules(holds)
     the_second_upgrades_first_look_allows_nobody_for_the_stores_named(holds)
     the_second_upgrade_allows_a_moved_stores_published_copy_its_crash_loop_and_no_other(holds)
     a_standing_copys_wait_starts_at_its_last_stretch_not_ready_before_the_first_look(holds)

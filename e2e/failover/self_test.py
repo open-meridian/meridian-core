@@ -1485,7 +1485,6 @@ from self_test_second_database import (  # noqa: E402,F401
     TheSecondDatabaseIsHeldToEachOfTheTen,
 )
 from self_test_broker_logins import TheStoresBrokerLogins  # noqa: E402,F401
-from self_test_gone_holder import ThePublishedReleasesGoneHolder  # noqa: E402,F401
 # e2e-cluster-reconfigure in two parts, every step in one of them.
 from self_test_reconfigure_parts import TheTwoPartsHoldTheWholeRun  # noqa: E402,F401
 from self_test_upgrade_answers import HowLongAComponentWentUnanswered, TheAskingThread, WhatIsAsked  # noqa: E402,F401

@@ -28,8 +28,8 @@ leased component's roll across a grammar change"):
 - a Job's pod is no member, and is held on a line of its own: every Job of
   the roll's own revision, of those the release then has, succeeded with no
   restart (`jobs_as_ruled`);
-- a pod of the published release restarts by a named allowance alone, which
-  ends with the releases that need it (rolls_published.py);
+- a pod of the published release is held to the same: one of it restarts
+  only on a schema ahead of it (rollout.refused_as_ruled, `ended_ahead`);
 - no member of this checkout's release takes a store's Lease once every
   server of the broker is rolled back (`taken_once_the_broker_rolled`):
   the loop the gate prevents;
@@ -77,7 +77,6 @@ from broker_logins import by_its_own_login
 from ended_ahead import SCHEMA_AHEAD, UNRETRIEVABLE, ended_ahead, judged_in  # noqa: F401 (rollout.py reads SCHEMA_AHEAD here)
 from refusals import AT_THE_LOGIN, NO_CONNECTION, REFUSED_AT_THE_LOGIN, at_its_first_connection, login_refused, placed_in_a_roll
 from rolled_forward import taken_at
-from rolls_published import Published, earlier
 from standing_words import carried, left_standing, standing_from
 
 DELETION_COST = "controller.kubernetes.io/pod-deletion-cost"
@@ -86,7 +85,7 @@ KEPT_COST = "1000"
 # How a member that stepped down ends (crates/member/src/member.rs,
 # STEPPED_DOWN), and the cause a writer the broker refuses gives
 # (crates/member/src/member/refused.rs, REFUSED_BY_THE_BROKER).
-# INTERIM(v33): this checkout's lake stepping down where its plugin shards' epochs were not raised within one lease duration of its take is ruled (the decisions log, 2026-12-24, batch h point 2) and is red in a watched roll: with one database, as the ha upgrade run has, the step asks nothing, so an allowance here would be code nothing reaches; a run with several databases brings one, held to these terms: the lake only, exit 75, by one, saying the shards' step-down words; its why a cause of the connection's class (CUT's kind, rolls_published.py), never another SQLSTATE; the watch saw it hold the Lease and saw a database pod replaced in that roll, with no more step-downs than those; the next holder took the Lease sooner than a lapse; and the time from its Lease to its step-down is within the stated figure
+# INTERIM(v33): this checkout's lake stepping down where its plugin shards' epochs were not raised within one lease duration of its take is ruled (the decisions log, 2026-12-24, batch h point 2) and is red in a watched roll: with one database, as the ha upgrade run has, the step asks nothing, so an allowance here would be code nothing reaches; a run with several databases brings one, held to these terms: the lake only, exit 75, by one, saying the shards' step-down words; its why a cause of the connection's class (57P01, 57P03, or a connect that failed), never another SQLSTATE; the watch saw it hold the Lease and saw a database pod replaced in that roll, with no more step-downs than those; the next holder took the Lease sooner than a lapse; and the time from its Lease to its step-down is within the stated figure
 STEPPED_DOWN = 75
 REFUSED_BY_THE_BROKER = "the broker refuses this writer's subscriptions"
 # What a writer stepping down says once its Lease is given up (crates/member/src/member.rs).
@@ -435,30 +434,6 @@ def replaced(roll, component=DATABASE):
                    and roll["pods"][e["who"]]["component"] == component})
 
 
-def away_when(roll, line, component=BROKER):
-    """Whether the watch saw a pod of a component's set gone or not ready
-    when a log line was said: at the look before it or the one after, by
-    the time kubectl puts on the line. A pod replaced between those two
-    looks was gone between them. Never of a line with no time."""
-    at = said_at(line)
-    if at is None:
-        return False
-    for name, pod in roll["first"]["pods"].items():
-        if pod["component"] != component:
-            continue
-        ready = pod["ready"]
-        for event in roll["events"]:
-            if event["who"] != name or event["what"] not in ("made", "ready", "not ready", "gone"):
-                continue
-            if event["what"] != "ready" and event["after"] <= at < event["at"]:
-                return True
-            if event["at"] <= at:
-                ready = event["what"] == "ready"
-        if not ready:
-            return True
-    return False
-
-
 def listed(answer):
     """The release's Jobs as the API answers them, `{name: succeeded}`: none
     (not an empty one) where it did not."""
@@ -469,7 +444,7 @@ def listed(answer):
         return None
 
 
-def jobs_as_ruled(roll, there, ours, full, published, refusing=()):
+def jobs_as_ruled(roll, there, ours, full, refusing=()):
     """`(revision, succeeded, faults)`: the revision the roll's own Jobs are
     named by, those that succeeded, and why the rest are not as ruled.
 
@@ -477,9 +452,8 @@ def jobs_as_ruled(roll, there, ours, full, published, refusing=()):
     rollback runs the Jobs of the revision it goes back to: so this roll's
     are those of its migrate Job's, made in it. Every pod of each made in the
     roll succeeded with no restart. A Job of another revision, there from
-    the roll before, is held only to not restarting. On the published image
-    a restart, or a Job not done, is `published`'s to allow
-    (rolls_published.py).
+    the roll before, is held only to not restarting. A Job's pod is held so
+    on either image.
 
     `there` is the release's own Jobs after the roll (`listed`), which says
     how many there are: one of this revision that never made a pod, by a
@@ -505,9 +479,8 @@ def jobs_as_ruled(roll, there, ours, full, published, refusing=()):
             continue
         # Read in more than one call, so put back in the order said.
         said = sorted(roll["jobs"].get(who, []), key=lambda line: said_at(line) or 0)
-        why = published.job(who, pod["component"], said) if ours not in pod["images"] else "of the upgraded release"
-        if why:
-            faults.append(f"{', '.join(wrong)} ({why}; it last said: {said[-1][:300] if said else 'nothing read'})")
+        whose = "upgraded" if ours in pod["images"] else "published"
+        faults.append(f"{', '.join(wrong)} (of the {whose} release; it last said: {said[-1][:300] if said else 'nothing read'})")
     if there is None:
         return revision, succeeded, [*faults, "the release's Jobs were not read, so one that never made a pod is not known"]
     looked = {pod["job"] for who, pod in jobs.items() if who in made}
@@ -625,7 +598,7 @@ def refused_twice(said):
     return False if whole or len(again) > 1 else None
 
 
-def restarts_as_ruled(roll, leased, ours, full, across=False, refusing=(), published=None, ahead=()):
+def restarts_as_ruled(roll, leased, ours, full, across=False, refusing=(), ahead=()):
     """`(faults, allowed)`: why the runtime's containers that restarted in
     a watched roll are not as ruled, and the restarts allowed, a line each.
 
@@ -648,8 +621,7 @@ def restarts_as_ruled(roll, leased, ours, full, across=False, refusing=(), publi
     refusal shown, one too many, and a restart whose last words were not
     read are each a fault. A roll never looked at is one too.
 
-    A pod of the published release is `published`'s to allow, where given
-    (rolls_published.py). A Job's pod is not judged here (`jobs_as_ruled`),
+    A Job's pod is not judged here (`jobs_as_ruled`),
     nor are the pods off this checkout's image of the workloads
     `refusing`, and their readers', which a rollback across a ruled
     migration holds to ending with exit 1 on a schema ahead of them
@@ -682,10 +654,6 @@ def restarts_as_ruled(roll, leased, ours, full, across=False, refusing=(), publi
                            f"the {component}'s published copy, on a schema ahead of it since the rollback, "
                            f"{sum(shown.values())} so far in this roll ({shown['last']} by its last words, "
                            f"{shown['kept']} by words the watch read of that container, its by the kubelet's times)")
-            continue
-        if published and ours not in pod.get("images", []):
-            why = published.restart(component, event)
-            faults += [f"{ended}: {why}{unshown}"] if why else []
             continue
         lease, since = f"{full}-{component}", last.get(who)
         # Who held its Lease since its exit before: the holder at the look
@@ -1172,8 +1140,6 @@ class Watch:
         for event in changed(roll["last"] or now, now):
             if event["what"] == "restarted":
                 event["said"] = self.lines(event["who"], "-c", event["container"], "--previous", f"--tail={BEFORE}")
-                if len(event["said"]) >= BEFORE:  # cut, it may be: a writer's proof is said at its take (rolls_published.py)
-                    event["earlier"] = earlier(event["said"], lambda: self.lines(event["who"], "-c", event["container"], "--previous"))
                 if now["pods"][event["who"]]["job"]:
                     self.job_said(event["who"], event["said"])
             elif event["what"] in ("ready", "not ready") and not event["going"]:
@@ -1229,16 +1195,15 @@ class Rolls:
     broker's refusal steps down (crates/member/src/member/refused.rs: a
     store's, never the launcher's). `ours` is this checkout's image. `s` is
     the run's checks (`check`, `note`); `say` prints a line of the run's
-    log; `clock` and `wait` are the time. `published` answers the chart
-    version the run came from, and `kept_at` is where restarted containers'
-    logs go (none: nowhere)."""
+    log; `clock` and `wait` are the time. `kept_at` is where restarted
+    containers' logs go (none: nowhere)."""
 
     def __init__(self, namespace, release, full, ours, leased, stepping, run=subprocess.run, say=print,
-                 threaded=True, clock=time.time, wait=time.sleep, published=lambda: "", kept_at=KEPT_AT):
+                 threaded=True, clock=time.time, wait=time.sleep, kept_at=KEPT_AT):
         self.namespace, self.release, self.full, self.ours = namespace, release, full, ours
         self.leased, self.stepping, self.run, self.say, self.threaded = list(leased), stepping, run, say, threaded
         self.clock, self.wait = clock, wait
-        self.published, self.kept_at, self.wrote = published, kept_at, False
+        self.kept_at, self.wrote = kept_at, False
         self.watch, self.kept, self.nobody, self.ahead, self.judged, self.stood = None, {}, [], [], {}, {}
 
     def begin(self, s, what, nobody=(), ahead=(), again=None):
@@ -1375,7 +1340,7 @@ class Rolls:
         does not wait for the broker's servers itself (`broker` false:
         NATS's one-way step)."""
         # A standby's words the roll before read, where this roll's reads join them (standing_words.py).
-        roll, watch = carried(self.watch.stop(), self.stood), self.watch
+        roll = carried(self.watch.stop(), self.stood)
         self.judged, self.stood = judged_in(roll, but, self.ours), left_standing(roll)
         for key, was in sorted(self.judged.items()):
             s.note(f"{what}: kept for the roll after it, the end of {was['who']}/{key[1]} (pod {key[0]}) at restart count "
@@ -1391,12 +1356,8 @@ class Rolls:
                       else f"{first} went first, as steered" if first else "the roll deleted no pod of it"))
         again = replaced(roll)
         s.note(f"{what}: pods of the database's set replaced in this roll: {len(again)} ({', '.join(again) or 'none'})")
-        published = Published(self.published(), {DATABASE: again, BROKER: replaced(roll, BROKER)}, self.stepping,
-                              lambda line: away_when(roll, line),
-                              seen=(roll["pods"], lambda who: self.last_said(watch, roll, who),
-                                    lambda component, at: holder_at(roll, f"{self.full}-{component}", at)))
         faults, allowed = restarts_as_ruled(roll, self.stepping if across else (), self.ours, self.full,
-                                            across=across, refusing=but, published=published,
+                                            across=across, refusing=but,
                                             ahead=self.ahead if upgrade else ())
         for line in () if across else allowed:
             s.note(f"{what}: allowed, in the second upgrade after a rollback across a migration alone: {line}")
@@ -1405,12 +1366,9 @@ class Rolls:
                    f"\"{REFUSED_BY_THE_BROKER}\", or \"{REFUSED_AT_THE_LOGIN}\", after the watch saw it hold its Lease: {len(allowed)} step-down(s) "
                    f"({'; '.join(allowed) or 'none stepped down'})"
                    if across else "") + (f"; not as ruled: {'; '.join(faults)}" if faults else ""))
-        revision, succeeded, failed = jobs_as_ruled(roll, there, self.ours, self.full, published,
-                                                    refusing=but)
+        revision, succeeded, failed = jobs_as_ruled(roll, there, self.ours, self.full, refusing=but)
         s.check(not failed, f"{what}: every Job of this roll's revision {revision or '(not known)'} succeeded with no "
                 f"restart ({', '.join(succeeded) or 'none'})" + (f"; not as ruled: {'; '.join(failed)}" if failed else ""))
-        for line in published.allowed:
-            s.note(f"{what}: allowed, for the published release alone (rolls_published.py): {line}")
         others = [f"{e['who']}/{e['container']} ({e['by']}, exit {e['exit']})" for e in roll["events"]
                   if e["what"] == "restarted" and not e["runtime"]]
         if others:
