@@ -929,6 +929,21 @@ impl PostgresStore {
         }))
     }
 
+    /// `account_id` found in `partition` where an act took it for elsewhere:
+    /// this store's view of it, and that of each of the book's databases'
+    /// stores that holds one. A member takes the first it finds
+    /// ([`Self::placement_cached`]), so one left behind would begin every
+    /// later act where the account was, one batch more each. A store with
+    /// no view is given none, which would be one more to go stale.
+    pub(super) fn follows(&self, account_id: &str, partition: &str) {
+        self.place(account_id, partition);
+        for other in self.other_databases() {
+            if other.placement_cached(account_id).is_some() {
+                other.place(account_id, partition);
+            }
+        }
+    }
+
     /// Where this store last found `account_id`, from its cache alone.
     pub(crate) fn placement_cached(&self, account_id: &str) -> Option<String> {
         self.placed

@@ -3277,11 +3277,11 @@ impl PostgresStore {
                     if now.is_empty() || self.closed_toward_another(&now) =>
                 {
                     let found = self.found_for(&mut command, false)?;
-                    self.place(account_id, &found);
+                    self.follows(account_id, &found);
                     partition = found;
                 }
                 Err(StoreError::Moved(now)) => {
-                    self.place(account_id, &now);
+                    self.follows(account_id, &now);
                     command.nowhere_else = false;
                     partition = now;
                 }
