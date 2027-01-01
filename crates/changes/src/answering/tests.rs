@@ -8,6 +8,16 @@ use std::thread::JoinHandle;
 use super::*;
 use crate::tls;
 
+/// This thread waits `time`, as a server that is slow does or a test that
+/// lets time pass.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a test's own wait, no transaction open (rule 1 binds transactions)"
+)]
+pub(crate) fn waits(time: Duration) {
+    std::thread::sleep(time);
+}
+
 /// A socket that fails each read so.
 struct Fails(io::ErrorKind);
 
@@ -209,7 +219,7 @@ impl Stops {
                 thread::spawn(move || {
                     let mut answer: &[u8] = b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I";
                     while client.read(&mut [0; 512]).is_ok_and(|read| read > 0) {
-                        thread::sleep(after);
+                        waits(after);
                         if silent.load(Ordering::SeqCst) {
                             continue;
                         }
@@ -276,10 +286,10 @@ fn a_look_goes_on_past_the_caller_that_started_it() {
     let (pool, session) = server.pool(1);
     let _held = std::mem::ManuallyDrop::new(session);
     server.falls_silent();
-    thread::sleep(ANSWERS_WITHIN);
+    waits(ANSWERS_WITHIN);
     refused_in_time(&pool, SHORT / 5);
     assert_eq!(pool.answers().refusal(), None);
-    thread::sleep(ANSWERS_WITHIN);
+    waits(ANSWERS_WITHIN);
     assert!(pool.answers().refusal().is_some());
 }
 
@@ -290,7 +300,7 @@ fn many_waiters_start_one_look() {
     let (pool, session) = server.pool(1);
     let _held = std::mem::ManuallyDrop::new(session);
     server.falls_silent();
-    thread::sleep(ANSWERS_WITHIN);
+    waits(ANSWERS_WITHIN);
     let before = server.asked.load(Ordering::SeqCst);
     thread::scope(|threads| {
         for _ in 0..8 {
@@ -311,7 +321,7 @@ fn a_look_that_does_not_start_marks_nothing() {
     let before = server.asked.load(Ordering::SeqCst);
     let more_than_there_is = thread::Builder::new().stack_size(1 << 62);
     pool.opens.look_on(more_than_there_is, None);
-    thread::sleep(ANSWERS_WITHIN + LATE);
+    waits(ANSWERS_WITHIN + LATE);
     assert_eq!(server.asked.load(Ordering::SeqCst), before);
     assert_eq!(pool.answers().refusal(), None);
     assert!(!pool.answers().said().looking);
@@ -350,7 +360,7 @@ fn a_check_its_caller_cuts_short_marks_nothing_and_a_look_does() {
     refused_in_time(&pool, SHORT / 5);
     assert_eq!(pool.pool.state().idle_connections, 0, "its session is kept");
     assert!(pool.answers().said().looking, "no look was started");
-    thread::sleep(ANSWERS_WITHIN + LATE);
+    waits(ANSWERS_WITHIN + LATE);
     assert!(pool.answers().refusal().is_some());
 }
 
@@ -435,7 +445,7 @@ fn a_wait_made_for_others_too_does_not_end_at_ones_deadline() {
     let (pool, session) = server.pool(1);
     thread::scope(|threads| {
         threads.spawn(move || {
-            thread::sleep(SHORT);
+            waits(SHORT);
             drop(session);
         });
         let now = std::time::Instant::now();

@@ -593,11 +593,16 @@ mod tests {
             let asked = meridian_bus::read_after::within_deadline(Some(ends), ask);
             (asked, began.elapsed())
         };
-        let slow = || std::thread::sleep(SLOW);
-        let reads: [&dyn Fn() -> Result<(), String>; 2] =
-            [&|| in_time(move || Ok(slow())), &|| {
-                asks.in_time(slow).map_err(|why| silent(&why))
-            }];
+        let slow = || crate::answering::tests::waits(SLOW);
+        let reads: [&dyn Fn() -> Result<(), String>; 2] = [
+            &|| {
+                in_time(move || {
+                    slow();
+                    Ok(())
+                })
+            },
+            &|| asks.in_time(slow).map_err(|why| silent(&why)),
+        ];
         for read in reads {
             let (refused, took) = by(500, read);
             assert!(refused.is_err() && took < Duration::from_millis(500));
