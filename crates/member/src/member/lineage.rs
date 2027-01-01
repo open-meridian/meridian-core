@@ -433,6 +433,12 @@ impl std::fmt::Display for NotRead {
     }
 }
 
+impl From<NotRead> for String {
+    fn from(failed: NotRead) -> Self {
+        failed.words
+    }
+}
+
 impl From<BusError> for NotRead {
     fn from(failed: BusError) -> Self {
         let passing = [RefusalReason::DeadlinePassed, RefusalReason::Overloaded];
