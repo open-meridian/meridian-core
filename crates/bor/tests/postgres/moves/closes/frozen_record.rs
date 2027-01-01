@@ -410,3 +410,50 @@ fn a_locked_seat_of_one_group_is_waited_for_once_in_a_sweep() {
     assert_eq!(standing, Some(0), "{said}");
     assert!(took < ANSWERS_WITHIN * 2, "{took:?} {said}");
 }
+
+/// The bound a sweep's read puts on its wait for a locked row is that read's
+/// alone, answered or refused: its session, used next by another act, waits
+/// for a lock as its server says.
+#[test]
+fn a_sweeps_read_leaves_its_sessions_lock_timeout_as_the_server_says() {
+    use meridian_changes::as_read::{in_one_sweep, in_time, ROW_LOCKED};
+    use meridian_changes::seat::{self, Seat};
+    let m = written_in_the_first("bor_lock_timeout", 2);
+    let waits = |client: &mut postgres::Client| -> String {
+        client.query_one("SHOW lock_timeout", &[]).unwrap().get(0)
+    };
+    let mut holding = postgres::Client::connect(&m.record, postgres::NoTls).unwrap();
+    let servers = waits(&mut holding);
+    let mut held = holding.transaction().unwrap();
+    let (open, of) = (opener(&m.record), item(&m.partition));
+    let read = move |refused: bool| {
+        let (open, of) = (Arc::clone(&open), of.clone());
+        let group_zeros = Seat {
+            store: "bor".into(),
+            writer_group: 0,
+            writer_groups: 2,
+        };
+        in_time(move || {
+            let mut client = open()?;
+            let row = assignment::now(&mut client, &of);
+            let after_the_row = waits(&mut client);
+            seat::now(&mut client, &group_zeros)?;
+            let locked = row.is_err_and(|why| why.contains(ROW_LOCKED));
+            assert_eq!(locked, refused);
+            Ok([after_the_row, waits(&mut client)])
+        })
+        .expect("answered")
+    };
+    let each = [servers.clone(), servers];
+    in_one_sweep(|| {
+        assert_eq!(read(false), each);
+        held.query_one(
+            "SELECT 1 FROM ownership_assignment WHERE store = 'bor' AND item = $1 FOR UPDATE",
+            &[&m.partition],
+        )
+        .unwrap();
+        // The first waits its time, the next 1 ms.
+        assert_eq!(read(true), each);
+        assert_eq!(read(true), each);
+    });
+}
