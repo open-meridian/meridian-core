@@ -261,12 +261,11 @@ stage-lint:       gate-begin-lint lint check-leftovers-end
 #             in, or else to the crates whose sources name it; `workspace` to
 #             every crate.
 #   sim       the ownership model's heavy searches (test-sim-ownership), from
-#             the rust stage's build: where a change is the model's, or how
-#             its searches are built and run (.config/, fresh-sources.sh).
-#             Left to CI's sim-1 and sim-2, and said so, where only
-#             Cargo.toml, Cargo.lock or Dockerfile.rust reaches them: a pull
-#             request changing one is certain to run both (tools/pre_push.py's
-#             self-test holds each such path to tools/ci_tier.py's rules).
+#             the rust stage's build, where a change is the model's or how its
+#             searches are built and run. Left to CI's sim-1 and sim-2, and
+#             said so, where only Cargo.toml, Cargo.lock or Dockerfile.rust
+#             reaches them: its pull request is certain to run both, which
+#             tools/pre_push.py's self-test holds to tools/ci_tier.py's rules.
 #   store     the Postgres suites of those crates that have one, by test-store's
 #             own script and settings (tools/store-suites.sh), from the rust
 #             stage's build (Dockerfile.rust's store); none where the crates
