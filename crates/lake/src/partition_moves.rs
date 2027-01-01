@@ -676,6 +676,8 @@ impl Mover {
         if !tip.let_go {
             // Asked first, as no act under its row's lock did: a row another
             // holds locked is waited for as a read's is, not as a change's.
+            crate::postgres::at_look("lake.look.abort", partition)
+                .map_err(StoreError::Unavailable)?;
             reading.still().map_err(StoreError::Unavailable)?;
             let mover = Self::seated(seated).map_err(StoreError::Unavailable)?;
             let abort = Change::Abort { read: read.clone() };

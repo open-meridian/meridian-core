@@ -46,6 +46,8 @@ impl Mover {
         if read.moving_to.map(|(_, database)| database) == read.database {
             // No other side is fenced, so nothing asked this under a lock: a
             // row another holds locked is waited for as a read's is.
+            crate::postgres::at_look("lake.look.undo", partition)
+                .map_err(StoreError::Unavailable)?;
             reading.still().map_err(StoreError::Unavailable)?;
         }
         let abort = Change::Abort { read: read.clone() };
