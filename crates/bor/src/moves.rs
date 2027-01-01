@@ -26,7 +26,9 @@
 use crate::book::Book;
 use crate::decide::{Context, Draft, Made};
 use crate::journal::{Body, ACCOUNT_MOVED};
+use crate::partition_moves::Silent;
 use crate::store::{Result, StoreError};
+use meridian_changes::as_read::WaitsFor;
 
 pub use meridian_changes::moves::{
     held_until, hold, hold_now, ANSWERED_BEFORE, HELD_RETRY_SECONDS, HOLD_SECONDS, HOLD_SECONDS_VAR,
@@ -1011,8 +1013,23 @@ pub fn finish_opens(
     databases: &[std::sync::Arc<crate::postgres::PostgresStore>],
     before_ns: i64,
 ) -> usize {
+    opens_finished(bus, store, databases, before_ns, &mut Silent::default())
+}
+
+/// [`finish_opens`] in a sweep whose asks of the record are `silent`'s: none
+/// once it does not answer, each close after left to the next sweep.
+pub(crate) fn opens_finished(
+    bus: &meridian_bus::Bus,
+    store: &dyn crate::store::Store,
+    databases: &[std::sync::Arc<crate::postgres::PostgresStore>],
+    before_ns: i64,
+    silent: &mut Silent,
+) -> usize {
     let mut opened = 0;
     for database in databases {
+        if silent.record {
+            break;
+        }
         let closes = match database.closes_without_opens(before_ns) {
             Ok(closes) => closes,
             Err(failed) => {
@@ -1021,6 +1038,9 @@ pub fn finish_opens(
             }
         };
         for close in closes {
+            if silent.record {
+                break;
+            }
             let Some(moved) = crate::journal::moved_of(&close) else {
                 continue;
             };
@@ -1029,7 +1049,8 @@ pub fn finish_opens(
                 &moved.from_partition,
                 moved.closing_sequence,
             );
-            let asked = match asked_for_its_open(databases, &moved) {
+            let places = || asked_for_its_open(databases, &moved);
+            let asked = match silent.ask_by_record(WaitsFor::ARow, places) {
                 Ok(asked) => asked,
                 Err(failed) => {
                     tracing::warn!(
@@ -1071,7 +1092,7 @@ pub fn finish_opens(
                 reason: moved.reason.clone(),
                 idempotency_key: String::new(),
             };
-            let asked = match finish_move(bus, store, &ctx, &request) {
+            let open = || match finish_move(bus, store, &ctx, &request) {
                 // The partition it was refused for another group's, its new
                 // one or, not switched yet, the one it closed in: asked of
                 // that group's writer. The sweep answers no request, so nothing hands it
@@ -1088,7 +1109,7 @@ pub fn finish_opens(
                 }
                 other => other.map(|_| ()),
             };
-            match asked {
+            match silent.ask_by_record(WaitsFor::ARow, open) {
                 Ok(()) => {
                     opened += 1;
                     tracing::info!(

@@ -12,8 +12,8 @@ use super::*;
 
 /// Whether the record did not answer one sweep. The next asks it again.
 #[derive(Default)]
-pub(super) struct Silent {
-    pub(super) record: bool,
+pub(crate) struct Silent {
+    pub(crate) record: bool,
     /// How it is asked whether it answers at all.
     open: Option<Arc<OpenRecord>>,
 }
@@ -42,7 +42,7 @@ impl Silent {
 
     /// [`Self::ask_record`] of what asks the book's databases too: silent by
     /// the record's own words alone, as one of theirs says nothing of it.
-    pub(super) fn ask_by_record<T>(
+    pub(crate) fn ask_by_record<T>(
         &mut self,
         waits: WaitsFor,
         ask: impl FnOnce() -> Result<T>,

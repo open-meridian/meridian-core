@@ -68,7 +68,7 @@ mod silence;
 mod strays;
 pub use opens::{follow_owners, refuse_moves};
 pub use serving::{journal, look, rebalance, serve};
-use silence::Silent;
+pub(crate) use silence::Silent;
 
 /// How the mover opens a session on the ownership record.
 pub type OpenRecord = dyn Fn() -> std::result::Result<postgres::Client, String> + Send + Sync;

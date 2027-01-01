@@ -323,3 +323,39 @@ fn a_close_whose_target_moved_since_is_opened_once_where_the_record_names_it() {
         Ok(())
     });
 }
+
+/// Three closes owed their opens, the record silent as the sweep comes to
+/// them: it is asked for the first alone, one ask's wait and not three.
+#[test]
+fn a_silent_record_is_asked_once_for_the_opens_owed() {
+    use meridian_changes::as_read::ANSWERS_WITHIN;
+    run(async {
+        let (from, to) = (partition_of(0, 0), partition_of(0, 1));
+        let silence = Arc::new(Silence::before(&url()));
+        // Never dropped: its pools would wait for their silent sessions.
+        let h = std::mem::ManuallyDrop::new(blocking({
+            let silence = Arc::clone(&silence);
+            move || {
+                databases_reached(2, None, &[], &|d, url| match d {
+                    2 => silence.through(url),
+                    _ => url.to_string(),
+                })
+            }
+        }));
+        let _swept = Swept::after(&h);
+        let accounts = accounts_in("ACC-OPEN-3", &from, 3, &h.zero.0, h.zero.1.as_ref()).await;
+        for account in &accounts {
+            stopped_before_its_open(&h, account, &to).await;
+        }
+        silence.falls();
+        let began = std::time::Instant::now();
+        let opened = blocking(|| one_pass(&h, h.zero.1.as_ref()));
+        let took = began.elapsed();
+        silence.ends();
+        assert_eq!(opened, 0);
+        assert!(took >= ANSWERS_WITHIN, "the record was not asked: {took:?}");
+        assert!(took < ANSWERS_WITHIN * 2, "{took:?}");
+        assert_eq!(blocking(|| one_pass(&h, h.zero.1.as_ref())), 3);
+        Ok(())
+    });
+}

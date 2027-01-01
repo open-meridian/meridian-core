@@ -250,18 +250,16 @@ fn rebalanced(bus: &meridian_bus::Bus, store: &dyn Store, mover: &Mover) -> Swep
     }
     // Each account's move closed and never opened, opened: a close older
     // than two switches' bound, so a move under way finishes its own.
-    finish_opens(bus, store, mover, &silent);
+    finish_opens(bus, store, mover, &mut silent);
     let standing = mover.left_standing(left, &silent);
     Swept { ended, standing }
 }
 
 /// Each account's move closed and never opened, opened, as the record places
-/// it: none where it did not answer the sweep.
-fn finish_opens(bus: &meridian_bus::Bus, store: &dyn Store, mover: &Mover, silent: &Silent) {
-    if !silent.record {
-        let before = mover.clock.now_ns() - 2 * mover.settings.switch.as_nanos() as i64;
-        crate::moves::finish_opens(bus, store, &mover.stores, before);
-    }
+/// it: none once it does not answer the sweep.
+fn finish_opens(bus: &meridian_bus::Bus, store: &dyn Store, mover: &Mover, silent: &mut Silent) {
+    let before = mover.clock.now_ns() - 2 * mover.settings.switch.as_nanos() as i64;
+    crate::moves::opens_finished(bus, store, &mover.stores, before, silent);
 }
 
 /// The control group's sweep with one writer group: each move the record
@@ -277,7 +275,7 @@ fn one_group(bus: &meridian_bus::Bus, store: &dyn Store, mover: &Mover) -> Swept
             journal(bus, store, done);
         }
     }
-    finish_opens(bus, store, mover, &silent);
+    finish_opens(bus, store, mover, &mut silent);
     let standing = mover.left_standing(left, &silent);
     Swept { ended, standing }
 }
