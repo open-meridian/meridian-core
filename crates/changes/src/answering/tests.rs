@@ -428,6 +428,23 @@ fn a_database_that_answers_is_not_marked_by_callers_gone_before_its_look() {
     }
 }
 
+/// A look beside a check whose bound is nearly over is left by its waiter as
+/// that ends, and keeps its own: a database that answers it later than what
+/// was left is refused to that one ask, and is not left marked.
+#[test]
+fn a_look_beside_a_check_nearly_out_goes_on_past_its_waiter() {
+    let server = Stops::answering(SHORT / 5);
+    let (pool, _held) = server.pool(1);
+    let out = Deadline::after(SHORT / 25);
+    pool.answers().said().unanswered = Some(out);
+    let began = std::time::Instant::now();
+    let refused = pool.look(pool.answers().check_out());
+    assert!(matches!(refused, Err(NoSession::NotAnswering(_))));
+    assert!(began.elapsed() < SHORT / 5, "{:?}", began.elapsed());
+    waits(LATE);
+    assert_eq!(pool.answers().refusal(), None);
+}
+
 /// A server of `size` idle sessions, each answered `after` its query.
 fn idle(size: u32, after: Duration) -> (Stops, Sessions) {
     let server = Stops::answering(after);
