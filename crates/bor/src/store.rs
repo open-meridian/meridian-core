@@ -396,6 +396,18 @@ impl StoreError {
         }
     }
 
+    /// This failure in the words of `what` it ended, its kind its own: one to
+    /// be asked again still is, and no other is.
+    pub(crate) fn under(self, what: &str) -> Self {
+        let under = |words: String| format!("{what}: {words}");
+        match self {
+            StoreError::Unavailable(words) => StoreError::Unavailable(under(words)),
+            StoreError::RecordUnread(words) => StoreError::RecordUnread(under(words)),
+            StoreError::Overloaded(words) => StoreError::Overloaded(under(words)),
+            failed => failed,
+        }
+    }
+
     /// As the bus carries it: a refusal's code ahead of its words, which the
     /// sidecar puts beside the status (open point 13).
     pub fn on_the_bus(&self) -> String {

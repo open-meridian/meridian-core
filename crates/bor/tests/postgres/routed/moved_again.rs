@@ -149,8 +149,38 @@ async fn a_read_of_every_account_a_partition_moves_within_twice_is_told_to_ask_a
     blocking(move || drop(h));
 }
 
+/// `member`'s read naming `account`, `partition` moved under it and `then`
+/// run, so where it is now is not read: as the bus carries it.
+fn moved_then(
+    h: &Arc<TwoDatabases>,
+    (member, delivered): (&Spread, bool),
+    (account, partition): (&str, &str),
+    (back, then): (u64, impl Fn() + Send + Sync + 'static),
+) -> String {
+    let moves = partition_there_and_back(partition.to_string());
+    let (inner, done) = (Arc::downgrade(h), AtomicBool::new(false));
+    let armed = Arc::new(move |_: &str| {
+        if !done.swap(true, Ordering::SeqCst) {
+            moves(&inner.upgrade().expect("the book"), back);
+            then();
+        }
+        Ok(())
+    });
+    points::arm("book.read.held", account, armed);
+    let read = || named(member, account).map_err(|refused| refused.on_the_bus());
+    let said = match delivered {
+        true => asked::within_any(read),
+        false => read(),
+    };
+    points::disarm("book.read.held", account);
+    let said = said.expect_err("where it is now is not known");
+    assert!(said.contains("where it is now could not be read"), "{said}");
+    said
+}
+
 /// Its partition moved under the read, and the record silent since, so where
-/// it is now is not known: told so too, and answered once the record does.
+/// it is now is not known: told to ask again in words, and where it was
+/// delivered with a retry-after; then answered once the record does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_read_moved_under_with_the_record_silent_is_told_to_ask_again_however_it_was_asked() {
     let h = Arc::new(blocking(two_databases));
@@ -164,22 +194,91 @@ async fn a_read_moved_under_with_the_record_silent_is_told_to_ask_again_however_
             false => postgres::Client::connect(&url, postgres::NoTls).map_err(|e| e.to_string()),
         });
         let before = named(&member, &account).expect("read");
-        let moves = partition_there_and_back(partition.clone());
-        let (inner, falls) = (Arc::downgrade(&h), Arc::clone(&silent));
-        let armed = Arc::new(move |_: &str| {
-            if !falls.swap(true, Ordering::SeqCst) {
-                moves(&inner.upgrade().expect("the book"), 0);
+        for (back, delivered) in [(0, true), (1, false)] {
+            let falls = Arc::clone(&silent);
+            let falls = move || falls.store(true, Ordering::SeqCst);
+            let asked = (&*member, delivered);
+            let said = moved_then(&h, asked, (&account, &partition), (back, falls));
+            assert!(said.contains("ask again"), "{said}");
+            if delivered {
+                hold_ended(&said);
             }
-            Ok(())
+            silent.store(false, Ordering::SeqCst);
+            assert_eq!(named(&member, &account).expect("where it went"), before);
+        }
+    });
+    blocking(move || drop(h));
+}
+
+/// The same with the record answering that it has no such function: asking
+/// again ends that no more than it does where an account's own read meets
+/// it, so neither the words nor a retry-after say it does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_read_moved_under_with_the_records_function_gone_is_not_told_to_ask_again() {
+    let h = Arc::new(blocking(two_databases));
+    let partition = partition_of(0, 3);
+    let account = written("ACC-AGAIN-F", &partition, &h.zero).await.unwrap();
+    blocking(|| {
+        let url = h.record.to_string();
+        let member = record::asking(&h, move || {
+            postgres::Client::connect(&url, postgres::NoTls).map_err(|e| e.to_string())
         });
-        points::arm("book.read.held", &account, armed);
-        let said = named(&member, &account).map_err(|refused| refused.on_the_bus());
-        points::disarm("book.read.held", &account);
-        let said = said.expect_err("where it is now is not known");
-        hold_ended(&said);
-        assert!(said.contains("could not be read"), "{said}");
-        silent.store(false, Ordering::SeqCst);
+        let before = named(&member, &account).expect("read");
+        let url = h.record.to_string();
+        let gone = move || silence_told::run(&url, &renamed("ownership_list_items", "away"));
+        let asked = (&*member, true);
+        let said = moved_then(&h, asked, (&account, &partition), (0, gone));
+        silence_told::run(&h.record, &renamed("away", "ownership_list_items"));
+        assert!(
+            said.contains("ownership_list_items") && said.contains("does not exist"),
+            "{said}"
+        );
+        silence_told::stands(&said);
+        assert!(!said.contains("ask again"), "{said}");
         assert_eq!(named(&member, &account).expect("where it went"), before);
     });
     blocking(move || drop(h));
+}
+
+fn renamed(from: &str, to: &str) -> String {
+    format!("ALTER FUNCTION {from} RENAME TO {to}")
+}
+
+/// A partition whose record names one database after another under a read
+/// of an account it holds no row of: refused as moved again the second time.
+#[test]
+fn a_read_whose_record_names_another_database_twice_is_told_to_ask_again_in_a_second() {
+    let partition = partition_of(0, 3);
+    let h = databases_placing(2, None, &[(partition.clone(), 1)]);
+    let (account, url) = ("ACC-AGAIN-D", h.record.to_string());
+    let mut record = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    meridian_changes::account::place(&mut record, account, &partition).unwrap();
+    let names = |d: u32| {
+        format!("UPDATE ownership_assignment SET database = {d} WHERE store = 'bor' AND item = '{partition}'")
+    };
+    // No map of its own: its first look goes to the partition's home.
+    let member = record::asking(&h, {
+        let url = url.clone();
+        move || postgres::Client::connect(&url, postgres::NoTls).map_err(|e| e.to_string())
+    });
+    let (looks, moved, at) = (Arc::new(AtomicU64::new(0)), names(0), url.clone());
+    let looked = Arc::clone(&looks);
+    let armed = Arc::new(move |_: &str| {
+        if looked.fetch_add(1, Ordering::SeqCst) == 1 {
+            silence_told::run(&at, &moved);
+        }
+        Ok(())
+    });
+    points::arm("book.read.held", account, armed);
+    let said = named(&member, account).map_err(|refused| refused.on_the_bus());
+    points::disarm("book.read.held", account);
+    let said = said.expect_err("moved again under it");
+    hold_ended(&said);
+    assert!(
+        said.contains(&partition) && said.contains("moved again"),
+        "{said}"
+    );
+    assert_eq!(looks.load(Ordering::SeqCst), 2, "nothing waited for");
+    silence_told::run(&url, &names(1));
+    assert_eq!(named(&member, account).expect("where it is"), 0);
 }

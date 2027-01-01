@@ -877,8 +877,12 @@ impl PostgresStore {
             return Ok(None);
         };
         let unread = |words: String| {
+            let again = match meridian_changes::serving::is_unanswered(&words) {
+                true => ": ask again",
+                false => "",
+            };
             StoreError::Unavailable(format!(
-                "the book's writer groups cannot be read from the record: {words}: ask again"
+                "the book's writer groups cannot be read from the record: {words}{again}"
             ))
         };
         // By the naming's own opener where one is set: a session refused for

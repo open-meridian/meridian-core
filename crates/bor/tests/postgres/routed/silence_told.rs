@@ -42,7 +42,7 @@ fn reached(silence: &Arc<Silence>, database: usize) -> std::mem::ManuallyDrop<Tw
 }
 
 /// `said` is no silence: no retry-after, and the bus is told of none.
-fn stands(said: &str) {
+pub(super) fn stands(said: &str) {
     assert_eq!(meridian_bus::refusal_retry_after(said), None, "{said}");
     assert!(
         meridian_bus::read_refusal_status(said).is_none(),
@@ -50,7 +50,7 @@ fn stands(said: &str) {
     );
 }
 
-fn run(url: &str, sql: &str) {
+pub(super) fn run(url: &str, sql: &str) {
     let mut client = postgres::Client::connect(url, postgres::NoTls).unwrap();
     client.batch_execute(sql).unwrap();
 }

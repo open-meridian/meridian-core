@@ -220,12 +220,11 @@ impl Spread {
     }
 
     /// The owners read again from the record for an act, whose silence is
-    /// told as its every other is ([`StoreError::RecordUnread`]).
+    /// told as its every other is ([`StoreError::nothing_recorded`]).
     pub(super) fn owners_read_again(&self) -> Result<()> {
-        match PostgresStore::read_owners_from(&self.stores) {
-            Err(StoreError::Unavailable(words)) => Err(StoreError::RecordUnread(words)),
-            read => read.map(drop),
-        }
+        PostgresStore::read_owners_from(&self.stores)
+            .map(drop)
+            .map_err(StoreError::nothing_recorded)
     }
 
     /// What a first act is answered where `partition`'s head is let go in
@@ -316,10 +315,9 @@ impl Spread {
                 Answered::Crossed(crossed) => {
                     crossed_before = true;
                     found = self.found_again(&crossed).map_err(|failed| {
-                        StoreError::MovedAgain(format!(
+                        failed.under(&format!(
                             "partition {partition} moved, or was taken over, while account \
-                             {account_id} was read, and where it is now could not be read: \
-                             {failed}"
+                             {account_id} was read, and where it is now could not be read"
                         ))
                     })?;
                     continue;
