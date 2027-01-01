@@ -93,12 +93,15 @@ mod tests {
             "{ran_out}; not known whether it landed: the read-back failed: {}",
             silent("no route to host")
         );
+        let read_back_locked =
+            format!("{ran_out}; not known whether it landed: the read-back failed: {ROW_LOCKED}");
         let since = "not known whether it landed: bor's item P3 has changed since it was read";
         for (words, falls) in [
             (ran_out.clone(), true),
             (not_read, true),
             (format!("{ran_out}; {since}"), false),
             (format!("the read of the item: {ROW_LOCKED}"), false),
+            (read_back_locked, false),
         ] {
             let mut sweep = Silent::default();
             let _ = sweep.ask_by_record(|| refused(&words));

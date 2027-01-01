@@ -218,6 +218,92 @@ fn a_locked_row_of_one_range_hides_no_other() {
     assert_eq!(range_row(&a.urls[0], &other).3, "open", "{swept:?}");
 }
 
+/// Two of group 0's ranges, the first moving `to` with its row here as
+/// `state` and its row of the record locked by another, the other owed its
+/// open: the sweep leaves the first as it is and makes the other's open,
+/// having waited as a read does, not as a change.
+fn a_locked_row_of_a_move_hides_no_other(tag: &str, to: (u32, u32), state: &str) {
+    use meridian_changes::as_read::{LISTS_WITHIN, ROW_LOCKED};
+    let (a, record, [locked, other]) = two_owed_opens(tag);
+    set_state(&a, &locked, state);
+    let seat = mover_of(&record);
+    intent(&record, &locked, to, &seat().expect("seated"));
+    if state == "let-go" {
+        // Short of its last move's close: never finished there, undone.
+        let closed = "UPDATE ownership_assignment SET closed_sequence = 9999
+                       WHERE store = 'lake' AND item = $1";
+        session(&record).execute(closed, &[&locked]).unwrap();
+    }
+    let mut holding = session(&record);
+    let mut held = holding.transaction().unwrap();
+    held.query_one(
+        "SELECT 1 FROM ownership_assignment WHERE store = 'lake' AND item = $1 FOR UPDATE",
+        &[&locked],
+    )
+    .unwrap();
+    let mover = a.mover().through_record(opener(&record), seat);
+    let began = std::time::Instant::now();
+    let said = said_by(|| format!("{:?}", mover.look()));
+    let took = began.elapsed();
+    drop(held);
+    assert_eq!(range_row(&a.urls[0], &locked).3, state, "{said}");
+    assert!(now(&record, &locked).moving_to.is_some(), "{said}");
+    assert_eq!(range_row(&a.urls[0], &other).3, "open", "{took:?} {said}");
+    assert!(
+        said.contains(ROW_LOCKED) && !said.contains(CONTROL_SILENT),
+        "{said}"
+    );
+    assert!(said.contains("standing: Some(1)"), "{said}");
+    assert!(took < LISTS_WITHIN, "{took:?} {said}");
+}
+
+/// The move's source not let go: undone by the record's abort alone.
+#[test]
+fn a_locked_row_of_a_move_not_let_go_hides_no_other() {
+    a_locked_row_of_a_move_hides_no_other("lake_locked_moving", (1, 1), "open");
+}
+
+/// The move let go within its database, and short of its last one's close:
+/// undone with no act under its row's lock before the abort.
+#[test]
+fn a_locked_row_of_a_move_let_go_within_its_database_hides_no_other() {
+    a_locked_row_of_a_move_hides_no_other("lake_locked_let_go", (1, 0), "let-go");
+}
+
+/// A row locked as the sweep's change of it is under way, and locked still
+/// at its read-back: whether the change landed is not known, and the record
+/// is not silent, so the other range's owed open is made.
+#[test]
+fn a_row_locked_at_a_changes_read_back_hides_no_other() {
+    use meridian_changes::as_read::ROW_LOCKED;
+    let (a, record, [undone, other]) = two_owed_opens("lake_locked_read_back");
+    set_state(&a, &undone, "open");
+    let seat = mover_of(&record);
+    intent(&record, &undone, (1, 1), &seat().expect("seated"));
+    let locks = format!(
+        "BEGIN; SELECT 1 FROM ownership_assignment WHERE store = 'lake' AND item = '{undone}' \
+         FOR UPDATE"
+    );
+    let (swept, over) = std::sync::mpsc::channel::<()>();
+    let lost = meridian_changes::scratch::unanswered::once(
+        &record,
+        "ownership_move_abort",
+        move |client| {
+            client.batch_execute(&locks).expect("locked");
+            let _ = over.recv_timeout(IN_TIME * 2);
+            client.batch_execute("ROLLBACK").expect("let go of");
+        },
+    );
+    let mover = a.mover().through_record(lost.open(), seat);
+    let said = said_by(|| format!("{:?}", mover.look()));
+    drop(swept);
+    assert!(
+        said.contains("not known whether it landed") && said.contains(ROW_LOCKED),
+        "{said}"
+    );
+    assert_eq!(range_row(&a.urls[0], &other).3, "open", "{said}");
+}
+
 /// A change whose answer is lost and whose read-back answers, its row changed
 /// meanwhile: its words name the record's silence, and it is not silent. The range after it
 /// has its owed open made in the same sweep.

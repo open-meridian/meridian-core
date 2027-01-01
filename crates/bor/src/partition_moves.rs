@@ -591,6 +591,9 @@ impl Mover {
             return Ok(None);
         };
         if !tip.let_go {
+            // Asked first, as no act under its head's lock did: a row another
+            // holds locked is waited for as a read's is, not as a change's.
+            reading.still().map_err(StoreError::Unavailable)?;
             let abort = Change::Abort { read: read.clone() };
             self.set(&item, &abort, &mover).map_err(not_set)?;
             if across {
@@ -669,6 +672,9 @@ impl Mover {
                     &reading,
                 )?;
                 source.mark_source(partition, &reading, closing, whole::Before::Undo)?;
+            } else {
+                // As above.
+                reading.still().map_err(StoreError::Unavailable)?;
             }
             let abort = Change::Abort { read: read.clone() };
             self.set(&item, &abort, &mover).map_err(not_set)?;

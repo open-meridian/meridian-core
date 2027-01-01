@@ -336,6 +336,94 @@ fn a_locked_row_of_one_partition_hides_no_other() {
     assert_eq!(standing, Some(0), "{said}");
 }
 
+/// Two of group 0's partitions, the first moving `to` with its head as
+/// `state` and its row locked by another, the other owed its open: the sweep
+/// leaves the first as it is, told as locked, and makes the other's open,
+/// having waited as a read does, not as a change.
+fn a_locked_row_of_a_move_hides_no_other(tag: &str, to: (u32, u32), state: &str) {
+    use meridian_changes::as_read::{LISTS_WITHIN, ROW_LOCKED};
+    let (m, [locked, other], by) = two_owed_opens(tag);
+    super::looks::set(&m.urls[0], &locked, &format!("state = '{state}'"));
+    intent(&m.record, &locked, to, &by);
+    if state == "let-go" {
+        // Short of its last move's close: never finished there, undone.
+        postgres::Client::connect(&m.record, postgres::NoTls)
+            .and_then(|mut record| {
+                let closed = "UPDATE ownership_assignment SET closed_sequence = 9999
+                               WHERE store = 'bor' AND item = $1";
+                record.execute(closed, &[&locked])
+            })
+            .unwrap();
+    }
+    let mut holding = postgres::Client::connect(&m.record, postgres::NoTls).unwrap();
+    let mut held = holding.transaction().unwrap();
+    held.query_one(
+        "SELECT 1 FROM ownership_assignment WHERE store = 'bor' AND item = $1 FOR UPDATE",
+        &[&locked],
+    )
+    .unwrap();
+    let mover = mover_opened_by(&m, opener(&m.record), by);
+    let began = std::time::Instant::now();
+    let (standing, said) = one_sweep(tag, &m, mover);
+    let took = began.elapsed();
+    drop(held);
+    assert_eq!(head(&m.urls[0], &locked).3, state, "{said}");
+    assert!(now(&m.record, &locked).moving_to.is_some(), "{said}");
+    assert_eq!(head(&m.urls[0], &other).3, "open", "{took:?} {said}");
+    assert!(
+        said.contains(ROW_LOCKED) && !said.contains(CONTROL_SILENT),
+        "{said}"
+    );
+    assert_eq!(standing, Some(1), "{said}");
+    assert!(took < LISTS_WITHIN, "{took:?} {said}");
+}
+
+/// The move's source not let go: undone by the record's abort alone.
+#[test]
+fn a_locked_row_of_a_move_not_let_go_hides_no_other() {
+    a_locked_row_of_a_move_hides_no_other("bor_locked_moving", (1, 1), "open");
+}
+
+/// The move let go within its database, and short of its last one's close:
+/// undone with no act under its head's lock before the abort.
+#[test]
+fn a_locked_row_of_a_move_let_go_within_its_database_hides_no_other() {
+    a_locked_row_of_a_move_hides_no_other("bor_locked_let_go", (1, 0), "let-go");
+}
+
+/// A row locked as the sweep's change of it is under way, and locked still
+/// at its read-back: whether the change landed is not known, and the record
+/// is not silent, so the other partition's owed open is made.
+#[test]
+fn a_row_locked_at_a_changes_read_back_hides_no_other() {
+    use meridian_changes::as_read::ROW_LOCKED;
+    let tag = "bor_locked_read_back";
+    let (m, [undone, other], by) = two_owed_opens(tag);
+    super::looks::set(&m.urls[0], &undone, "state = 'open'");
+    intent(&m.record, &undone, (1, 1), &by);
+    let locks = format!(
+        "BEGIN; SELECT 1 FROM ownership_assignment WHERE store = 'bor' AND item = '{undone}' \
+         FOR UPDATE"
+    );
+    let (swept, over) = std::sync::mpsc::channel::<()>();
+    let lost = meridian_changes::scratch::unanswered::once(
+        &m.record,
+        "ownership_move_abort",
+        move |client| {
+            client.batch_execute(&locks).expect("locked");
+            let _ = over.recv_timeout(IN_TIME * 2);
+            client.batch_execute("ROLLBACK").expect("let go of");
+        },
+    );
+    let (_, said) = one_sweep(tag, &m, mover_opened_by(&m, lost.open(), by));
+    drop(swept);
+    assert!(
+        said.contains("not known whether it landed") && said.contains(ROW_LOCKED),
+        "{said}"
+    );
+    assert_eq!(head(&m.urls[0], &other).3, "open", "{said}");
+}
+
 /// A change whose answer is lost and whose read-back answers, its row changed
 /// meanwhile: its words name the record's silence, and it is not silent. The partition after
 /// it has its owed open made in the same sweep.

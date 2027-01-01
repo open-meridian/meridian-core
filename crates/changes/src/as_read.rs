@@ -119,8 +119,9 @@ thread_local! {
 /// Postgres itself where another transaction holds the row it reads, before
 /// the ask is given up on: a locked row is so told from a silent record. One
 /// sweep waits for locked rows once in all: after the first found, its reads
-/// wait for none. Its changes of the record, and what is asked outside a
-/// sweep, wait as they did.
+/// wait for none, the read-back of a change whose answer was lost among them.
+/// Its changes of the record themselves, and what is asked outside a sweep,
+/// wait as they did.
 pub fn in_one_sweep<T>(sweep: impl FnOnce() -> T) -> T {
     asking_for(Some(Arc::default()), sweep)
 }
@@ -258,7 +259,7 @@ impl Asks {
         let open = Arc::clone(open);
         std::thread::Builder::new()
             .name("record-list".into())
-            .spawn(move || {
+            .spawn(for_the_sweep(move || {
                 answering::given_up_at(answered_by);
                 let mut lacks = None;
                 let opening = || {
@@ -279,7 +280,7 @@ impl Asks {
                 let read = read.map_err(|failed| lacks.unwrap_or(Unread::Failed(failed)));
                 let _ = say.send(Some(read));
                 drop(ask);
-            })
+            }))
             .map_err(|failed| silent(&failed.to_string()))?;
         let (mut within, mut until) = (answers_within, answered_by);
         loop {
