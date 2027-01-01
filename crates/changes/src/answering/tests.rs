@@ -632,6 +632,38 @@ fn a_session_not_had_in_its_requests_time_is_no_silence() {
     assert!(is_silence(&own), "{own}");
 }
 
+/// A request's wait through which every session was held is refused for load
+/// though it ends within a look at its database, quiet by then: with no word
+/// of whether that answers, which isn't known. So it is not once a place in
+/// the pool was had, nor where the database is known not to answer, which is
+/// refused by its name.
+#[test]
+fn a_requests_wait_cut_short_within_a_look_is_refused_for_load() {
+    let asked = |pool: &Sessions| {
+        pool.answers().said().quiet = Deadline::after(Duration::ZERO);
+        let ends = std::time::Instant::now() + SHORT;
+        let asked = || pool.get().map(drop).unwrap_err();
+        meridian_bus::read_after::within_deadline(Some(ends), asked)
+    };
+    let server = Stops::answering(Duration::ZERO);
+    let (full, _held) = server.pool(1);
+    server.falls_silent();
+    let refused = asked(&full);
+    assert!(full.answers().said().looking, "no look was under way");
+    let NoSession::NoneFree(words) = refused else {
+        panic!("{refused:?}");
+    };
+    let held = "database 7: timed out waiting for connection: every session is held";
+    assert_eq!(words, held);
+    waits(CHECKED_WITHIN + LATE);
+    let named = asked(&full);
+    assert!(matches!(named, NoSession::NotAnswering(_)), "{named:?}");
+    let (server, checked) = idle(1, Duration::ZERO);
+    server.falls_silent();
+    let had = asked(&checked);
+    assert!(matches!(had, NoSession::TimeEnded(_)), "{had:?}");
+}
+
 /// What is asked on a session once it is given is not ended by the deadline
 /// of the request: a write's statement and its COMMIT are answered.
 #[test]

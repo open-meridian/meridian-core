@@ -296,9 +296,9 @@ fn a_write_that_no_session_is_free_for_is_refused_as_its_wait_ends() {
             "meridian.v1.RecordTradesRequest",
             write.payload,
             None,
-            // Half of it ends between two of the wait's looks at a quiet
-            // database, 750 ms apart: a look cut short says less.
-            Some(Duration::from_secs(4)),
+            // Half of it may end within one of the wait's looks at a quiet
+            // database, which is cut short then and changes nothing.
+            Some(Duration::from_secs(5)),
             &stamp,
         );
         runtime
@@ -313,6 +313,7 @@ fn a_write_that_no_session_is_free_for_is_refused_as_its_wait_ends() {
     let refused = refused.expect_err("no session is free");
     // After the bus's own words, which name the handler.
     is_for_load(refused.split_once("failed: ").expect("refused").1);
-    assert!(took < Duration::from_millis(2_500), "{took:?}: {refused}");
+    // Its half, a look within it or not, and the way back.
+    assert!(took < Duration::from_secs(3), "{took:?}: {refused}");
     assert_eq!(versions(&url, &dataset, "held"), 0, "{refused}");
 }

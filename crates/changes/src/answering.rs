@@ -383,11 +383,13 @@ pub enum NoSession {
     /// None was free for as long as the ask waits for one: nothing is said
     /// of the database.
     Busy(String),
-    /// None was free by the end of the request it is asked for, its database
-    /// answering: refused for load (M3 4.5, check 3).
+    /// Every session was held through the wait of the request it is asked
+    /// for: refused for load (M3 4.5, check 3). Nothing of it was sent, so it
+    /// is asked again either way, its database known to answer or not.
     NoneFree(String),
-    /// The request it is asked for ended first, and nothing is known of its
-    /// database: no silence of it ([`CALLERS_TIME_ENDED`]).
+    /// The time of the request it is asked for was over before it waited, or
+    /// ended as the session given it was opened or checked: nothing is known
+    /// of its database, and it is no silence of it ([`CALLERS_TIME_ENDED`]).
     TimeEnded(String),
 }
 
@@ -583,9 +585,7 @@ impl Sessions {
         }
         Err(match by_request {
             false => NoSession::Busy(busy),
-            true if place.is_none() && !self.answers.quiet() => {
-                NoSession::NoneFree(self.answers.given_up_on(&busy))
-            }
+            true if place.is_none() => NoSession::NoneFree(self.answers.given_up_on(&busy)),
             true => NoSession::TimeEnded(format!("{CALLERS_TIME_ENDED}: {busy}")),
         })
     }
