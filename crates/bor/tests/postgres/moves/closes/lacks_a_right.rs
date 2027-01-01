@@ -44,3 +44,19 @@ fn a_move_let_go_and_refused_for_a_right_is_left_to_be_finished() {
     let row = now(&m.record, &m.partition);
     assert_eq!((row.writer_group, row.moving_to), (1, None));
 }
+
+/// The record's refusal ends the sessions its mover opened and no other: the
+/// record is a schema of the one database every test of a run shares.
+#[test]
+fn a_record_that_refuses_its_mover_ends_no_session_but_the_movers() {
+    let name = unique("bor_right_beside").replace('-', "_");
+    let record = Scratch::ownership_record(&super::super::super::url(), &name);
+    let mut beside = postgres::Client::connect(&record, postgres::NoTls).unwrap();
+    let refusing = Refusing::at(&record);
+    let opens = refusing.open();
+    let mut movers = opens().unwrap();
+    refusing.refuses(1);
+    assert!(movers.simple_query("SELECT 1").is_err(), "left open");
+    assert!(opens().is_err() && opens().is_ok());
+    beside.simple_query("SELECT 1").expect("another test's");
+}
