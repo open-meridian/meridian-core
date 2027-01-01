@@ -2051,6 +2051,7 @@ fn again(failed: &StoreError) -> StoreError {
         StoreError::Unavailable(words) => StoreError::Unavailable(words.clone()),
         StoreError::Held(words) => StoreError::Held(words.clone()),
         StoreError::RecordUnread(words) => StoreError::RecordUnread(words.clone()),
+        StoreError::Overloaded(words) => StoreError::Overloaded(words.clone()),
         StoreError::ShardFenced(fenced) => StoreError::ShardFenced(fenced.clone()),
         StoreError::NotOwned { partition, group } => StoreError::NotOwned {
             partition: partition.clone(),
@@ -4809,6 +4810,11 @@ fn unreadable(failed: prost::DecodeError) -> StoreError {
 }
 
 fn unavailable(failed: impl std::error::Error + 'static) -> StoreError {
+    use meridian_changes::answering::NoSession;
+    let refused: &(dyn std::error::Error + 'static) = &failed;
+    if let Some(NoSession::NoneFree(why)) = refused.downcast_ref() {
+        return StoreError::Overloaded(why.clone());
+    }
     // With each cause, because this driver's own message for most failures
     // is the words "db error" and everything useful is one level down; and
     // its SQLSTATE, so a query cancelled at the serving session's

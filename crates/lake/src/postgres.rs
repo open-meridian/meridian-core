@@ -708,7 +708,7 @@ impl PostgresStore {
     fn conn_by(&self, end: meridian_clock::Deadline) -> Result<Connection> {
         let given = self.pool.get_timeout(end.left());
         let mut conn = given.map_err(|failed| match (&failed, self.not_connected.why()) {
-            (NoSession::Busy(_), Some(why)) => {
+            (NoSession::Busy(_) | NoSession::TimeEnded(_), Some(why)) => {
                 StoreError::Unavailable(format!("timed out waiting for connection: {why}"))
             }
             _ => unavailable(failed),
@@ -6656,6 +6656,11 @@ pub const RESEAT_TRY: std::time::Duration = std::time::Duration::from_secs(5);
 pub const RESEAT_TRY_AT_MOST: std::time::Duration = std::time::Duration::from_secs(15);
 
 fn unavailable(failed: impl std::error::Error + 'static) -> StoreError {
+    use meridian_changes::answering::NoSession;
+    let refused: &(dyn std::error::Error + 'static) = &failed;
+    if let Some(NoSession::NoneFree(why)) = refused.downcast_ref() {
+        return StoreError::Overloaded(why.clone());
+    }
     // With each cause, because this driver's own message for most failures
     // is the words "db error" and everything useful is one level down; and
     // its SQLSTATE, so a query cancelled at the serving session's

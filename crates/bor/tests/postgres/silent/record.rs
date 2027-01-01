@@ -48,6 +48,17 @@ fn refused_in<T: std::fmt::Debug + Send + 'static>(
     member: &Arc<Spread>,
     ask: impl FnOnce(&Spread) -> Result<T, StoreError> + Send + 'static,
 ) {
+    let refused = refusal_in(bound, what, member, ask);
+    assert!(refused.contains(CONTROL_SILENT), "{what}: {refused}");
+}
+
+/// What `ask`, so made, is refused with within `bound`.
+fn refusal_in<T: std::fmt::Debug + Send + 'static>(
+    bound: Duration,
+    what: &str,
+    member: &Arc<Spread>,
+    ask: impl FnOnce(&Spread) -> Result<T, StoreError> + Send + 'static,
+) -> String {
     let (said, answer) = std::sync::mpsc::channel();
     let member = Arc::clone(member);
     std::thread::spawn(move || said.send(ask(&member)));
@@ -61,10 +72,7 @@ fn refused_in<T: std::fmt::Debug + Send + 'static>(
         ),
         "{what}: {refused:?}"
     );
-    assert!(
-        refused.to_string().contains(CONTROL_SILENT),
-        "{what}: {refused}"
-    );
+    refused.to_string()
 }
 
 /// Each read of the record for an account this member has not seen, and for
@@ -121,7 +129,7 @@ fn what_asks_a_record_that_never_answers_is_refused_in_time() {
 
 /// The same reads made for a request whose caller waits 700 ms more, less
 /// than a silent record is waited for: each refused before its caller is
-/// gone.
+/// gone, by that caller's time, and the record not called silent for it.
 #[test]
 fn a_request_beside_a_silent_record_is_refused_before_its_caller_is_gone() {
     const LEFT: Duration = Duration::from_millis(700);
@@ -141,9 +149,13 @@ fn a_request_beside_a_silent_record_is_refused_before_its_caller_is_gone() {
             .place_first("ACC-NEVER-SEEN", "ACC-NEVER-SEEN")
             .map(drop)
     });
-    refused_in(LEFT, "a first placement", &member, placed);
+    let placed = refusal_in(LEFT, "a first placement", &member, placed);
     let needed = late(|member| member.placement_needed("ACC-NEVER-SEEN").map(drop));
-    refused_in(LEFT, "whether to place it", &member, needed);
+    let needed = refusal_in(LEFT, "whether to place it", &member, needed);
+    for refused in [placed, needed] {
+        let ended = refused.contains(meridian_changes::seat::CALLERS_TIME_ENDED);
+        assert!(ended && !refused.contains(CONTROL_SILENT), "{refused}");
+    }
     drop(hangs);
 }
 

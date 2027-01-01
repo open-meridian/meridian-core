@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use meridian_clock::Deadline;
 
-use crate::answering;
+use crate::answering::{self, Waited};
 use crate::assignment::{self, Assigned, Item, Mover};
 use crate::generation::Unread;
 use crate::last_switch;
@@ -82,8 +82,18 @@ pub fn in_time<T: Send + 'static>(
 }
 
 /// [`ANSWERS_WITHIN`] from now, whoever asks.
-fn whole_bound() -> (Duration, Deadline) {
-    (ANSWERS_WITHIN, Deadline::after(ANSWERS_WITHIN))
+fn whole_bound() -> Waited {
+    (ANSWERS_WITHIN, Deadline::after(ANSWERS_WITHIN)).into()
+}
+
+/// Why an ask `waited` for so long is refused: where its request's end cut
+/// it short, by that, and its database is not called silent for it.
+fn not_answered(waited: Waited) -> String {
+    let words = format!("not answered within {} ms", waited.within.as_millis());
+    match waited.by_request {
+        true => format!("{}: {words}", seat::CALLERS_TIME_ENDED),
+        false => words,
+    }
 }
 
 /// What `look` reads of a store's other databases under a lock in one of
@@ -121,7 +131,7 @@ impl Asks {
         look: impl FnOnce() -> T + Send + 'static,
     ) -> Result<T, String> {
         let within = answering::within(bound);
-        one_of(each_within(within, bound, [(self, look)]))
+        one_of(each_within(within.into(), bound, [(self, look)]))
     }
 
     /// What `read` reads in a session on the record `open` opens, which may
@@ -247,20 +257,22 @@ impl Drop for Ask {
 pub fn each_in_time<'a, T: Send + 'static, L: FnOnce() -> T + Send + 'static>(
     looks: impl IntoIterator<Item = (&'a Asks, L)>,
 ) -> impl Iterator<Item = Result<T, String>> {
-    each_within(answering::within(ANSWERS_WITHIN), ANSWERS_WITHIN, looks)
+    let within = answering::within(ANSWERS_WITHIN);
+    each_within(within.into(), ANSWERS_WITHIN, looks)
 }
 
 fn one_of<T>(mut answers: impl Iterator<Item = Result<T, String>>) -> Result<T, String> {
     answers.next().unwrap_or_else(|| Err("not asked".into()))
 }
 
-/// `looks` waited for `within` and until its end, each counted as given up
-/// on past its own `bound` alone.
+/// `looks` waited for as `waited` says, each counted as given up on past its
+/// own `bound` alone.
 fn each_within<'a, T: Send + 'static, L: FnOnce() -> T + Send + 'static>(
-    (within, until): (Duration, Deadline),
+    waited: Waited,
     bound: Duration,
     looks: impl IntoIterator<Item = (&'a Asks, L)>,
 ) -> impl Iterator<Item = Result<T, String>> {
+    let until = waited.until;
     let (answer, answers) = mpsc::channel();
     let own = Deadline::after(bound);
     let mut asked = 0;
@@ -286,14 +298,14 @@ fn each_within<'a, T: Send + 'static, L: FnOnce() -> T + Send + 'static>(
     (0..asked).map(move |_| {
         answers
             .recv_timeout(until.left())
-            .unwrap_or_else(|_| Err(format!("not answered within {} ms", within.as_millis())))
+            .unwrap_or_else(|_| Err(not_answered(waited)))
     })
 }
 
 fn answered<T: Send + 'static>(
     asking: &'static AtomicUsize,
     silent: fn(&str) -> String,
-    (within, until): (Duration, Deadline),
+    waited: Waited,
     ask: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     struct Asking(&'static AtomicUsize);
@@ -302,6 +314,7 @@ fn answered<T: Send + 'static>(
             self.0.fetch_sub(1, Ordering::SeqCst);
         }
     }
+    let until = waited.until;
     in_its_callers_time(until).map_err(|spent| silent(&spent))?;
     let before = asking.fetch_add(1, Ordering::SeqCst);
     let asking = Asking(asking);
@@ -318,12 +331,8 @@ fn answered<T: Send + 'static>(
             close_left();
         })
         .map_err(|failed| silent(&failed.to_string()))?;
-    answered.recv_timeout(until.left()).unwrap_or_else(|_| {
-        Err(silent(&format!(
-            "not answered within {} ms",
-            within.as_millis()
-        )))
-    })
+    let answer = answered.recv_timeout(until.left());
+    answer.unwrap_or_else(|_| Err(silent(&not_answered(waited))))
 }
 
 /// The kept sessions dropped and not closed yet.
@@ -438,6 +447,7 @@ impl AsRead {
         self.still().or_else(|why| match why {
             why if why.contains(seat::CONTROL_SILENT) => Ok(()),
             why if why.contains(seat::CALLERS_TIME_SPENT) => Ok(()),
+            why if why.contains(seat::CALLERS_TIME_ENDED) => Ok(()),
             why => Err(why),
         })
     }
@@ -612,6 +622,35 @@ mod tests {
             assert!(!words.contains(seat::CONTROL_SILENT), "{words}");
         }
         assert_eq!(by(0, &|| asks.within(ANSWERS_WITHIN, slow)).0, Ok(()));
+    }
+
+    /// A read given up on at its request's end, sooner than its record is
+    /// called silent, says so in words of its own, which no one takes for a
+    /// silence: the record answers in 400 ms, and the caller has 500 ms left.
+    /// Its own bound passed, it is silent, whatever its request has left.
+    #[test]
+    fn a_read_its_request_gives_up_on_is_no_silence() {
+        let waited = |left: u64, answers: u64| {
+            let ends = Instant::now() + Duration::from_millis(left);
+            let slow = Duration::from_millis(answers);
+            meridian_bus::read_after::within_deadline(Some(ends), || {
+                let record = in_time(move || {
+                    crate::answering::tests::waits(slow);
+                    Ok(())
+                });
+                let asks = Asks::default();
+                let database = asks.in_time(move || crate::answering::tests::waits(slow));
+                let unread = |why: String| crate::serving::unanswered(&why);
+                [record.unwrap_err(), unread(database.unwrap_err())]
+            })
+        };
+        for words in waited(500, 400) {
+            assert!(words.contains("its caller's time ended"), "{words}");
+            assert!(!crate::serving::is_silence(&words), "{words}");
+        }
+        for words in waited(5_000, 1_000) {
+            assert!(crate::serving::is_silence(&words), "{words}");
+        }
     }
 
     /// A move that asks between its parts whether its row changed is not

@@ -426,6 +426,41 @@ fn a_requests_wait_for_a_session_ends_before_its_deadline() {
     }
 }
 
+/// A session not had by its request's end is no silence: the pool's, where
+/// its database answers and every session is held, and the caller's time
+/// where the one free was still being checked. Not had in the pool's own
+/// time, it is worded as before.
+#[test]
+fn a_session_not_had_in_its_requests_time_is_no_silence() {
+    use crate::serving::{described, is_silence};
+    let asked = |pool: &Sessions, left: Duration| {
+        let ends = std::time::Instant::now() + left;
+        let asked = || pool.get().map(drop).unwrap_err();
+        described(&meridian_bus::read_after::within_deadline(
+            Some(ends),
+            asked,
+        ))
+    };
+    let (_answers, full, _held) = {
+        let server = Stops::answering(Duration::ZERO);
+        let (pool, session) = server.pool(1);
+        (server, pool, session)
+    };
+    let (_slow, checked) = idle(1, SHORT);
+    let held = asked(&full, SHORT);
+    assert!(held.contains("every session is held"), "{held}");
+    let unchecked = asked(&checked, SHORT);
+    let spent = asked(&full, Duration::ZERO);
+    for words in [&unchecked, &spent] {
+        assert!(words.contains("its caller's time ended"), "{words}");
+    }
+    for words in [held, unchecked, spent] {
+        assert!(!is_silence(&words), "{words}");
+    }
+    let own = described(&full.get_timeout(SHORT / 5).map(drop).unwrap_err());
+    assert!(is_silence(&own), "{own}");
+}
+
 /// What is asked on a session once it is given is not ended by the deadline
 /// of the request: a write's statement and its COMMIT are answered.
 #[test]

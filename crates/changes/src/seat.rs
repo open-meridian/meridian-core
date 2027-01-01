@@ -687,9 +687,10 @@ pub const CONTROL_SILENT: &str = "the control database (the ownership record) do
 /// `failed`, a session on the record that could not be opened, or a
 /// statement on one that ran past its timeout, named as the control
 /// database's silence (T12); one refused unasked since its caller's time was
-/// spent ([`CALLERS_TIME_SPENT`]) says that alone, and nothing of the database.
+/// spent ([`CALLERS_TIME_SPENT`]), or ended by it ([`CALLERS_TIME_ENDED`]),
+/// says that alone, and nothing of the database.
 pub fn silent(failed: &str) -> String {
-    match failed.contains(CALLERS_TIME_SPENT) {
+    match failed.contains(CALLERS_TIME_SPENT) || failed.contains(CALLERS_TIME_ENDED) {
         true => failed.to_string(),
         false => format!("{CONTROL_SILENT}: {failed}"),
     }
@@ -698,6 +699,10 @@ pub fn silent(failed: &str) -> String {
 /// What an ask of a database is refused with, unasked, where nothing is left
 /// of its caller's time ([`crate::answering::until`]).
 pub const CALLERS_TIME_SPENT: &str = "not asked: its caller's time was spent";
+
+/// What an ask of a database is refused with that the request it is made for
+/// ended, sooner than the database is taken for silent.
+pub const CALLERS_TIME_ENDED: &str = "its caller's time ended before an answer came";
 
 /// `failed`, an act's statement on the record, named as the control
 /// database's silence where it ran past its timeout ([`silent`]), and as

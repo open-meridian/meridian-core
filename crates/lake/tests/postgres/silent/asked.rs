@@ -215,10 +215,49 @@ fn a_first_write_beside_a_silent_record_is_refused_before_its_caller_is_gone() {
         store.record(&dataset, rows, 1_001).map(drop)
     };
     record.hangs_after(0);
+    // Its caller's time ends before the record is taken for silent, and the
+    // refusal says that.
     let refused = refused_to_a_request("a first write", begins);
-    assert!(refused.contains(CONTROL_SILENT), "{refused}");
+    let ended = refused.contains(meridian_changes::seat::CALLERS_TIME_ENDED);
+    assert!(ended && !refused.contains(CONTROL_SILENT), "{refused}");
     assert_eq!(lake.heads(0, &dataset), 0);
     record.answers();
     begins().unwrap();
     assert_eq!(lake.rows(0, &dataset), 1);
+}
+
+/// Every session held by reads that wait, their database answering: an ask
+/// by a request is refused for load as its own time ends, with a retry-after
+/// (M3 4.5, check 3), and not as a database that does not answer.
+#[test]
+fn a_request_that_no_session_is_free_for_is_refused_for_load() {
+    let (url, store) = isolated("no_session");
+    let mut locks = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let mut locked = locks.transaction().unwrap();
+    locked
+        .batch_execute("LOCK TABLE lake_change_head IN ACCESS EXCLUSIVE MODE")
+        .unwrap();
+    std::thread::scope(|threads| {
+        for _ in 0..2 {
+            threads.spawn(|| store.head_epoch());
+        }
+        let waits = "SELECT count(*) FROM pg_locks
+                      WHERE NOT granted AND relation = 'lake_change_head'::regclass";
+        let began = std::time::Instant::now();
+        while locked.query_one(waits, &[]).unwrap().get::<_, i64>(0) < 2 {
+            let waited = began.elapsed();
+            assert!(waited < std::time::Duration::from_secs(4), "never held");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let ends = std::time::Instant::now() + std::time::Duration::from_millis(800);
+        let asked = || store.head_epoch().map(drop);
+        let refused = meridian_bus::read_after::within_deadline(Some(ends), asked);
+        locked.rollback().unwrap();
+        let refused = refused.expect_err("no session is free").on_the_bus();
+        let reason = meridian_bus::read_refusal(&refused).map(|(reason, ..)| reason);
+        let overloaded = meridian_pb::v1::RefusalReason::Overloaded as i32;
+        assert_eq!(reason, Some(overloaded), "{refused}");
+        let after = meridian_bus::refusal_retry_after(&refused);
+        assert_eq!(after, Some(1), "{refused}");
+    });
 }

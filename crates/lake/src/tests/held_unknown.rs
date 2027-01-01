@@ -130,3 +130,28 @@ fn a_refusal_of_a_part_never_says_that_nothing_is_recorded() {
         assert_eq!(meridian_bus::refusal_retry_after(&said), None, "{said}");
     }
 }
+
+/// A read refused for load says when to ask again, as a write does; so does
+/// one its caller's time ended before its database answered, as a read of a
+/// silent one does.
+#[test]
+fn a_read_refused_for_load_or_by_its_callers_time_says_when_to_ask_again() {
+    use meridian_bus::refusal_retry_after;
+    let sources = meridian_domain::v1::SourceChoice::default();
+    let load = StoreError::Overloaded("every session is held".into()).of_a_read(&sources);
+    let reason = meridian_bus::read_refusal(&load).map(|(reason, _)| reason);
+    let overloaded = meridian_pb::v1::RefusalReason::Overloaded as i32;
+    assert_eq!(reason, Some(overloaded), "{load}");
+    assert_eq!(refusal_retry_after(&load), Some(1), "{load}");
+    let ended = StoreError::Unavailable("its caller's time ended before an answer came".into());
+    let asked = || ended.of_a_read(&sources);
+    let silent = || StoreError::Unavailable("lost [sqlstate 08006]".into()).of_a_read(&sources);
+    for delivered in [false, true] {
+        let [ended, silent] =
+            [&asked as &dyn Fn() -> String, &silent].map(|read| match delivered {
+                true => meridian_bus::routing::asked::within_any(read),
+                false => read(),
+            });
+        assert_eq!(refusal_retry_after(&ended), refusal_retry_after(&silent));
+    }
+}

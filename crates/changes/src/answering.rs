@@ -42,6 +42,7 @@ use tokio_postgres::config::{Host, SslMode, SslNegotiation};
 use tokio_postgres::tls::{ChannelBinding, MakeTlsConnect, TlsConnect, TlsStream};
 
 use crate::as_read::ANSWERS_WITHIN;
+use crate::seat::CALLERS_TIME_ENDED;
 use crate::tls::DatabaseTls;
 use crate::DATABASE_GIVE_UP;
 
@@ -89,11 +90,36 @@ pub fn within(bound: Duration) -> (Duration, Deadline) {
     sooner_of(bound, UNTIL.get())
 }
 
+/// How long an ask is waited for, its end, and whether that is the end of the
+/// request it is made for, sooner than its own.
+#[derive(Clone, Copy)]
+pub(crate) struct Waited {
+    pub(crate) within: Duration,
+    pub(crate) until: Deadline,
+    pub(crate) by_request: bool,
+}
+
+impl From<(Duration, Deadline)> for Waited {
+    fn from((within, until): (Duration, Deadline)) -> Self {
+        Self {
+            within,
+            until,
+            by_request: false,
+        }
+    }
+}
+
 /// [`within`], of a read made for the request this thread answers: no longer
 /// than that request has ([`callers_end`]). Never of a change, whose answer
 /// is waited for once it is sent.
-pub(crate) fn read_within(bound: Duration) -> (Duration, Deadline) {
-    sooner_of(bound, callers_end())
+pub(crate) fn read_within(bound: Duration) -> Waited {
+    let callers = callers_end();
+    let (within, until) = sooner_of(bound, callers.map(|(end, _)| end));
+    Waited {
+        within,
+        until,
+        by_request: within < bound && callers.is_some_and(|(_, request)| request),
+    }
 }
 
 fn sooner_of(bound: Duration, end: Option<Deadline>) -> (Duration, Deadline) {
@@ -108,18 +134,19 @@ fn sooner_of(bound: Duration, end: Option<Deadline>) -> (Duration, Deadline) {
 /// answers, less the time the answer needs to get back, where that is
 /// sooner. What is asked before anything is sent ends then: a session's wait
 /// and its check, and a read of the record. A statement ends by [`until`]
-/// alone.
-fn callers_end() -> Option<Deadline> {
+/// alone. With it, whether it is the request's.
+fn callers_end() -> Option<(Deadline, bool)> {
     let request = match FOR_OTHERS.get() {
         true => None,
         false => meridian_bus::read_after::deadline(),
     };
     let request = request.map(|at| {
         let left = meridian_bus::routing::hold_budget(Deadline::at(at).left());
-        Deadline::after(left)
+        (Deadline::after(left), true)
     });
-    let ends = [UNTIL.get(), request].into_iter().flatten();
-    ends.min_by_key(Deadline::left)
+    let asks = UNTIL.get().map(|end| (end, false));
+    let ends = [asks, request].into_iter().flatten();
+    ends.min_by_key(|(end, _)| end.left())
 }
 
 /// `ask` made on this thread for other requests too, a batch's by its
@@ -306,11 +333,20 @@ pub enum NoSession {
     /// None was free for as long as the ask waits for one: nothing is said
     /// of the database.
     Busy(String),
+    /// None was free by the end of the request it is asked for, its database
+    /// answering: refused for load (M3 4.5, check 3).
+    NoneFree(String),
+    /// The request it is asked for ended first, and nothing is known of its
+    /// database: no silence of it ([`CALLERS_TIME_ENDED`]).
+    TimeEnded(String),
 }
 
 impl std::fmt::Display for NoSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (NoSession::NotAnswering(why) | NoSession::Busy(why)) = self;
+        let (NoSession::NotAnswering(why)
+        | NoSession::Busy(why)
+        | NoSession::NoneFree(why)
+        | NoSession::TimeEnded(why)) = self;
         f.write_str(why)
     }
 }
@@ -442,13 +478,18 @@ impl Sessions {
     /// the order asked, and no longer than its caller waits ([`until`]; the
     /// deadline of the request this thread answers).
     /// Its database not answering, then or meanwhile, it is refused by name;
-    /// held up by the pool alone, by itself.
+    /// held up by the pool alone, by itself; ended by the request's time, by
+    /// that, or for load where every session was held until then.
     pub fn get_timeout(&self, wait: Duration) -> Result<Session, NoSession> {
-        let callers = callers_end();
+        let (callers, request) = callers_end().unzip();
         let sooner = callers.filter(|end| end.left() < wait);
+        let by_request = sooner.is_some() && request == Some(true);
         let end = sooner.unwrap_or_else(|| Deadline::after(wait));
         if self.answers.refusal().is_some() {
             self.look()?;
+        }
+        if by_request && end.left().is_zero() {
+            return Err(NoSession::TimeEnded(CALLERS_TIME_ENDED.into()));
         }
         let waker = Waker::from(Arc::new(Wakes(thread::current())));
         let mut waits = Context::from_waker(&waker);
@@ -484,14 +525,21 @@ impl Sessions {
                 self.look()?;
             }
         }
-        Err(NoSession::Busy(busy))
+        Err(match by_request {
+            false => NoSession::Busy(busy),
+            true if place.is_none() && !self.answers.quiet() => {
+                NoSession::NoneFree(self.answers.given_up_on(&busy))
+            }
+            true => NoSession::TimeEnded(format!("{CALLERS_TIME_ENDED}: {busy}")),
+        })
     }
 
     /// One look at the database outside the pool, waited for by the ask that
     /// starts it: refused by its name where it is not answering after that,
     /// or while another's look is under way.
     fn look(&self) -> Result<(), NoSession> {
-        self.opens.look_on(thread::Builder::new(), callers_end());
+        let callers = callers_end().map(|(end, _)| end);
+        self.opens.look_on(thread::Builder::new(), callers);
         match self.answers.refusal() {
             Some(why) => Err(NoSession::NotAnswering(why)),
             None => Ok(()),
@@ -630,7 +678,7 @@ impl r2d2::ManageConnection for Opens {
     /// before its bound marks nothing: a look starts as its caller leaves.
     /// None other is checked for that caller: it would be ended too.
     fn is_valid(&self, client: &mut postgres::Client) -> Result<(), postgres::Error> {
-        let callers = callers_end();
+        let callers = callers_end().map(|(end, _)| end);
         if spent(callers) {
             return Ok(());
         }

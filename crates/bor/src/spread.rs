@@ -1026,7 +1026,9 @@ impl Store for Spread {
             return Ok(kept);
         }
         match self.control_head() {
-            Err(failed @ StoreError::Unavailable(_)) if self.count() > 1 => {
+            Err(failed @ (StoreError::Unavailable(_) | StoreError::Overloaded(_)))
+                if self.count() > 1 =>
+            {
                 self.last_control.unread(generation).ok_or(failed)
             }
             head => Ok(head?.unwrap_or(0)),
