@@ -1074,7 +1074,10 @@ def told(roll, last=12):
         else:
             lines.append(f"{when} {who}: {event['what']}")
             if event["what"] == "gone":
-                lines += [f"    {who}, last: {line[:300]}" for line in roll["said"].get(who, [])[-last:]]
+                lines += [f"    {who}, last: {line[:300]}" for line in roll["said"].get(who, [])[-last:]] or [
+                    f"    {who}, which held {lease}: nothing it said was read" for lease in sorted(
+                        {name for name, held in roll["first"]["holders"].items() if held == who}
+                        | {e["who"] for e in roll["events"] if e["what"] == "holder" and e["held"] == who})]
     return lines
 
 
@@ -1144,6 +1147,12 @@ class Watch:
                     self.job_said(event["who"], event["said"])
             elif event["what"] in ("ready", "not ready") and not event["going"]:
                 event["said"] = self.said(event["who"], "--all-containers", "--tail=400")
+            elif event["what"] == "holder":
+                # The pod it passed from, read now: it may be gone by the next look, never seen going.
+                lost = now["pods"].get(roll["last"]["holders"].get(event["who"], ""))
+                if lost and not lost["going"]:
+                    name = roll["last"]["holders"][event["who"]]
+                    roll["said"][name] = self.lines(name, "--all-containers", f"--tail={BEFORE}") or roll["said"].get(name, [])
             roll["events"].append(event)
         for name, pod in now["pods"].items():
             if pod["going"]:

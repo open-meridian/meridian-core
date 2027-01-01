@@ -949,6 +949,23 @@ def a_roll_keeps_its_restarted_containers_logs_and_says_the_database_pods_replac
               for line in s.noted + printed), True, f"the database pods replaced are printed ({s.noted})")
 
 
+def a_gone_holders_last_lines_are_printed_though_no_look_saw_it_going(holds):
+    """A pod that lost its store's Lease and was gone by the next look: its
+    lines went with it (the local ha upgrade of 2026-12-30, a stalled
+    cluster's 28 looks in 332 s: whose take refused our conductor's was
+    inferred, that pod's log not kept)."""
+    old, new = "bor-old-1", "bor-new-w"
+    looks = [([pod(new), pod(old, THEIRS), *upgraded()], {"bor": old}), ([pod(new), pod(old, THEIRS), *upgraded()], {"bor": new}),
+             ([pod(new), *upgraded()], {"bor": new})]
+    _, asked, printed, _ = driven(looks, said={old: [(0, "its take's line"), (1, "its last line")]}, upgrade=True)
+    holds(any(f"{old}, last: its last line" in line for line in printed), True,
+          f"a gone holder's lines, read at the look that saw its Lease pass, are printed ({printed})")
+    holds(sum(old in each and "logs" in each for each in asked), 1, "by one read, at that look")
+    _, _, printed, _ = driven(looks, upgrade=True)
+    holds(any(f"{old}, which held {FULL}-bor: nothing it said was read" in line for line in printed), True,
+          f"and one nothing was read of is said so ({printed})")
+
+
 def the_published_releases_restarts_are_held_to_the_same_rules(holds):
     """What charts to 0.1.1048 were once allowed by name, each now a fault
     as it is of this checkout's. The lines are CI run 51541545223's, the
@@ -1323,6 +1340,7 @@ def self_test(holds):
     a_roll_keeps_which_pod_went_first_and_what_each_said_last(holds)
     a_roll_holds_its_jobs_to_succeeding_on_a_line_of_their_own(holds)
     a_roll_keeps_its_restarted_containers_logs_and_says_the_database_pods_replaced(holds)
+    a_gone_holders_last_lines_are_printed_though_no_look_saw_it_going(holds)
     the_published_releases_restarts_are_held_to_the_same_rules(holds)
     the_second_upgrades_first_look_allows_nobody_for_the_stores_named(holds)
     the_second_upgrade_allows_a_moved_stores_published_copy_its_crash_loop_and_no_other(holds)
