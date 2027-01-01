@@ -111,8 +111,8 @@ impl Owed {
     /// the next account is waited for as ever.
     fn book(&mut self, store: &dyn Store, account: &str) -> Option<Book> {
         let until = self.spent.or_else(read_after::deadline);
-        let read = || answering::for_others(|| store.book(account));
-        match read_after::within_deadline(until, read) {
+        let read = || read_after::within_deadline(until, || store.book(account));
+        match answering::for_others(read) {
             Ok(book) => Some(book),
             Err(failed) => {
                 tracing::warn!(

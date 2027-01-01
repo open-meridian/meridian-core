@@ -469,3 +469,20 @@ fn a_panic_inside_a_request_refuses_no_later_work_of_its_thread() {
     assert_eq!(meridian_bus::read_after::deadline(), None);
     assert!(pool.get().is_ok());
 }
+
+/// A batch waits at a move's hold for the hold, whatever its leader's caller
+/// has left; what it asks for itself alone has what it was given for it.
+#[test]
+fn a_hold_made_for_others_too_is_the_whole_hold() {
+    use crate::moves::{hold, hold_now};
+    let now = Some(std::time::Instant::now());
+    meridian_bus::read_after::within_deadline(now, || {
+        assert_eq!(hold_now(), Duration::ZERO);
+        for_others(|| {
+            assert_eq!(hold_now(), hold());
+            let none = meridian_bus::read_after::within_deadline(now, hold_now);
+            assert_eq!(none, Duration::ZERO);
+        });
+        assert_eq!(hold_now(), Duration::ZERO);
+    });
+}

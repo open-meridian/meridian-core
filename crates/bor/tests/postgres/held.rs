@@ -872,3 +872,54 @@ async fn a_read_naming_another_partition_than_the_held_books_is_the_stores() {
     assert_eq!(read_after(bus, writer, &account, None), all, "and held");
     blocking(move || drop((members, url)));
 }
+
+/// A batch of several waits for its partition's lock for the hold, and not
+/// for what its leader's caller has left (M3 4.5, check 5: one short-deadline
+/// caller never refuses a batch): led by one whose time is spent, with the
+/// lock held elsewhere for 300 ms, it commits.
+#[test]
+fn a_batch_led_by_a_spent_caller_waits_for_its_partitions_lock() {
+    use meridian_bor::postgres::partition_lock_key;
+    use std::thread::{scope, sleep};
+    use std::time::{Duration, Instant};
+    let (url, store) = isolated();
+    let accounts = [1, 2, 3].map(|n| format!("ACC-LED-{n}"));
+    let key = partition_lock_key("P0");
+    let holds = || {
+        let mut holder = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+        let taken = holder.execute("SELECT pg_advisory_lock($1)", &[&key]);
+        taken.map(|_| holder).unwrap()
+    };
+    let waiting = |most: usize| {
+        let began = Instant::now();
+        while store.waiting("P0") < most {
+            assert!(began.elapsed() < Duration::from_secs(20), "never {most}");
+            sleep(Duration::from_millis(1));
+        }
+    };
+    let acts = |account: &str| super::seats::act_once(store.as_ref(), account);
+    let now = Some(Instant::now());
+    let spent = || meridian_bus::read_after::within_deadline(now, || acts(&accounts[1]));
+    let acted = scope(|threads| {
+        let first = holds();
+        // One alone at the lock, then the two behind it in its lane, the
+        // spent one first, and another session behind it at the lock.
+        let alone = threads.spawn(|| acts(&accounts[0]));
+        assert_eq!(lock_waits(&url, |waits| waits == 1), 1);
+        let spent = threads.spawn(spent);
+        waiting(1);
+        let behind = threads.spawn(|| acts(&accounts[2]));
+        waiting(2);
+        let again = threads.spawn(holds);
+        assert_eq!(lock_waits(&url, |waits| waits == 2), 2);
+        drop(first);
+        let again = again.join().unwrap();
+        sleep(Duration::from_millis(300));
+        drop(again);
+        [alone, spent, behind].map(|acted| acted.join().unwrap())
+    });
+    for (account, acted) in accounts.iter().zip(acted) {
+        acted.unwrap();
+        assert_eq!(store.journal(account).unwrap().len(), 1, "{account}");
+    }
+}
