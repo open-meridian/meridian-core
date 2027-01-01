@@ -63,9 +63,11 @@ mod changed;
 mod opens;
 mod owed;
 mod serving;
+mod silence;
 mod strays;
 pub use opens::{follow_owners, refuse_moves};
 pub use serving::{journal, look, rebalance, serve};
+use silence::Silent;
 
 /// How the mover opens a session on the ownership record.
 pub type OpenRecord = dyn Fn() -> std::result::Result<postgres::Client, String> + Send + Sync;
@@ -348,18 +350,23 @@ impl Mover {
     /// journals; answers them. Nothing where the moves are not run through
     /// the record.
     pub fn finish_or_undo(&self) -> Vec<Ended> {
-        self.finished_or_left().0
+        self.finished_or_left(&mut Silent::default()).0
     }
 
     /// [`Self::finish_or_undo`], and the partitions the record held `moving`
-    /// that it did not finish, none where they were not read.
-    fn finished_or_left(&self) -> (Vec<Ended>, Option<BTreeSet<String>>) {
+    /// that it did not finish, none where they were not read. The record in
+    /// `silent` is not asked, and every partition after is left to the next.
+    fn finished_or_left(&self, silent: &mut Silent) -> (Vec<Ended>, Option<BTreeSet<String>>) {
         let Some((open, _)) = &self.record else {
             return (Vec::new(), Some(BTreeSet::new()));
         };
         let _alone = self.one.lock().expect("moves poisoned");
         // Under the lock every move takes: given up on in time.
-        let listed = (self.asks).list_in_time(open, |client| assignment::list(client, "bor", None));
+        let listed = silent.ask_record(|| {
+            (self.asks)
+                .list_in_time(open, |client| assignment::list(client, "bor", None))
+                .map_err(StoreError::Unavailable)
+        });
         let listed = match listed {
             Ok(listed) => listed,
             Err(failed) => {
@@ -383,8 +390,11 @@ impl Mover {
                 continue;
             }
             let Some(to) = held.assigned.moving_to else {
+                if silent.record {
+                    continue;
+                }
                 let here = held.assigned.database.unwrap_or(0) as usize;
-                match self.owed(&partition, &held.assigned, &heads) {
+                match silent.ask_by_record(|| self.owed(&partition, &held.assigned, &heads)) {
                     // Owed nothing now. What an act refused before left held
                     // ends here where its open was committed after all, its
                     // answer lost, or another made it.
@@ -395,17 +405,19 @@ impl Mover {
                         }
                     }
                     // Owed to a writer group past the count.
-                    Ok(owed::Left::On) => match self.moved_on(&partition, &held.assigned) {
-                        Ok(ended) => {
-                            if let Some((bus, store)) = &self.journalling {
-                                journal(bus, store.as_ref(), &ended);
+                    Ok(owed::Left::On) => {
+                        match silent.ask_by_record(|| self.moved_on(&partition, &held.assigned)) {
+                            Ok(ended) => {
+                                if let Some((bus, store)) = &self.journalling {
+                                    journal(bus, store.as_ref(), &ended);
+                                }
+                                finished.push(ended);
                             }
-                            finished.push(ended);
+                            Err(failed) => {
+                                tracing::warn!(partition, %failed, "a partition is not moved on yet")
+                            }
                         }
-                        Err(failed) => {
-                            tracing::warn!(partition, %failed, "a partition is not moved on yet")
-                        }
-                    },
+                    }
                     Err(failed) => tracing::warn!(
                         partition,
                         %failed,
@@ -415,7 +427,9 @@ impl Mover {
                 }
                 continue;
             };
-            match self.finish_or_undo_one(&partition, &held.assigned, to, false) {
+            let done = silent
+                .ask_by_record(|| self.finish_or_undo_one(&partition, &held.assigned, to, false));
+            match done {
                 Ok(Some(ended)) => {
                     if let Some((bus, store)) = &self.journalling {
                         journal(bus, store.as_ref(), &ended);
@@ -442,18 +456,25 @@ impl Mover {
                 }
             }
         }
-        self.stand_past_the_count(standing);
+        // Counted over every partition, or not said.
+        if !silent.record {
+            self.stand_past_the_count(standing);
+        }
         (finished, Some(left))
     }
 
     /// How many of `left`, the partitions a sweep did not finish the moves
     /// of, it leaves standing ([`looks::left_standing`]): asked under the
-    /// lock every move takes, so none of this mover's own is under way.
-    fn left_standing(&self, left: Option<BTreeSet<String>>) -> Option<usize> {
+    /// lock every move takes, so none of this mover's own is under way. All
+    /// of them where the record did not answer the sweep: it is asked no more.
+    fn left_standing(&self, left: Option<BTreeSet<String>>, silent: &Silent) -> Option<usize> {
         let left = left?;
         let Some((open, seated)) = self.record.as_ref().filter(|_| !left.is_empty()) else {
             return Some(0);
         };
+        if silent.record {
+            return Some(left.len());
+        }
         let _alone = self.one.lock().expect("moves poisoned");
         let item = |item| Item {
             store: "bor".into(),
@@ -479,7 +500,8 @@ impl Mover {
         let stands = match ran {
             Ok(Ended::Moved(_)) => false,
             Ok(Ended::Aborted(..)) => {
-                self.left_standing(Some([partition.to_string()].into())) != Some(0)
+                let left = Some([partition.to_string()].into());
+                self.left_standing(left, &Silent::default()) != Some(0)
             }
             Err(_) => true,
         };

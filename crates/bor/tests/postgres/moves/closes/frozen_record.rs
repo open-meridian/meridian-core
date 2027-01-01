@@ -147,7 +147,19 @@ impl Looping {
 /// and the loop finishes it within a few seconds of the record's answering.
 #[test]
 fn a_live_movers_move_left_by_a_silent_record_is_finished_as_it_answers() {
-    let tag = "bor_frozen_live";
+    left_by_the_sweep("bor_frozen_live", 0);
+}
+
+/// The record silent at the sweep after it too, two writer groups' partitions
+/// to ask it of: still within the hold, as that sweep asks it once.
+#[test]
+fn a_record_silent_at_the_second_sweep_too_keeps_the_next_one_soon() {
+    left_by_the_sweep("bor_frozen_again", 1);
+}
+
+/// A move the sweep ran, left standing, the record silent for `more` sweeps
+/// after it: finished within the hold of its answering.
+fn left_by_the_sweep(tag: &str, more: usize) {
     let (m, _) = super::takes::opened_and_written(tag);
     let (record, partition) = (m.record.clone(), m.partition.clone());
     let by = mover_of(&record);
@@ -160,6 +172,10 @@ fn a_live_movers_move_left_by_a_silent_record_is_finished_as_it_answers() {
     let row = now(&record, &partition);
     assert!(row.moving_to.is_some(), "{row:?}");
     assert_eq!(head(&m.urls[1], &partition).3, "let-go");
+    for _ in 0..more {
+        let silent = looping.swept();
+        assert_eq!(silent.0, None, "{silent:?}");
+    }
     frozen.answers();
     let (next, took) = looping.none_left(std::time::Instant::now());
     let row = now(&record, &partition);
@@ -202,4 +218,39 @@ fn a_move_by_hand_left_by_a_silent_record_is_ended_as_it_answers() {
     assert_eq!(row.moving_to, None, "{next}");
     let hold = std::time::Duration::from_secs(meridian_changes::moves::HOLD_SECONDS);
     assert!(took < hold, "{took:?} {next}");
+}
+
+/// With several writer groups, a sweep against a record that does not answer
+/// asks it once, and ends within that one ask's wait, not one for each
+/// partition.
+#[test]
+fn a_sweep_asks_a_silent_record_once() {
+    use meridian_changes::as_read::ANSWERS_WITHIN;
+    use meridian_changes::scratch::silence::Silence;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let tag = "bor_silent_once";
+    let m = written_in_the_first(tag, 2);
+    let by = mover_of(&m.record);
+    super::super::movers::take_raised(&m.stores, &m.record, &by);
+    let silence = Silence::before(&m.record);
+    let (through, asked) = (silence.through(&m.record), Arc::new(AtomicUsize::new(0)));
+    let asks = Arc::clone(&asked);
+    let open = move || {
+        asks.fetch_add(1, Ordering::SeqCst);
+        postgres::Client::connect(&through, postgres::NoTls).map_err(|failed| failed.to_string())
+    };
+    let mover = mover_opened_by(&m, Arc::new(open), by);
+    let bus = Bus::single(
+        tag,
+        Arc::new(MemoryBackend::new()),
+        Arc::new(meridian_clock::SystemClock),
+    );
+    silence.falls();
+    let began = std::time::Instant::now();
+    let swept = meridian_bor::partition_moves::look(&bus, m.stores[0].as_ref(), &mover);
+    let took = began.elapsed();
+    silence.ends();
+    assert_eq!(swept.standing, None, "{swept:?}");
+    assert_eq!(asked.load(Ordering::SeqCst), 1, "{took:?}");
+    assert!(took < ANSWERS_WITHIN * 2, "{took:?}");
 }
