@@ -1255,6 +1255,8 @@ jobs:
           # The failure classes a part of the ha failover run injects
           # (tools/ci_tier.py CLUSTERS, "failure"); empty for the profile's all.
           FAILURE: ${{ matrix.failure }}
+          # The part of the reconfigure run (e2e/failover/reconfigure_parts.py).
+          RECONFIGURE_PART: ${{ matrix.target == 'e2e-cluster-reconfigure' && matrix.part || '' }}
         # Teed to a file the steps after it keep, its exit status unchanged.
         run: |
           set -o pipefail
@@ -1262,7 +1264,8 @@ jobs:
           if [ "$AGENTS" != 0 ]; then zones="zone-a zone-b zone-c"; fi
           make e2e-cluster-k3d E2E_CLUSTER_TARGET="$TARGET" IMAGES=pulled ${K3S:+E2E_K3S_IMAGE="rancher/k3s:$K3S"} \
             ${CHART:+E2E_UPGRADE_VERSION="$CHART"} ${ENFORCED:+E2E_CLUSTER_ENFORCED="$ENFORCED"} \
-            ${FAILURE:+FAILURE="$FAILURE"} PROFILE="$PROFILE" E2E_K3D_AGENTS="$AGENTS" E2E_K3D_ZONES="$zones" 2>&1 | tee "$RUNNER_TEMP/make.log"
+            ${FAILURE:+FAILURE="$FAILURE"} \
+            ${RECONFIGURE_PART:+E2E_RECONFIGURE_PART="$RECONFIGURE_PART"} PROFILE="$PROFILE" E2E_K3D_AGENTS="$AGENTS" E2E_K3D_ZONES="$zones" 2>&1 | tee "$RUNNER_TEMP/make.log"
 
       # k3s's, k3d's and the node's images were all loaded above, so making
       # the cluster pulls from no registry: the make says what kube-system
@@ -1433,7 +1436,7 @@ jobs:
         continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.target == 'e2e-cluster-reconfigure' && 'reconfigure-claims' || format('failover-claims-{0}{1}', matrix.profile, matrix.part && format('-{0}', matrix.part) || '') }}
+          name: ${{ matrix.target == 'e2e-cluster-reconfigure' && format('reconfigure-claims-{0}', matrix.part) || format('failover-claims-{0}{1}', matrix.profile, matrix.part && format('-{0}', matrix.part) || '') }}
           path: workspace/meridian-core/.e2e-failover-claims.jsonl
           include-hidden-files: true
           if-no-files-found: warn
@@ -1478,7 +1481,7 @@ jobs:
         continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.target == 'e2e-cluster-reconfigure' && 'reconfigure-history' || format('failover-history-{0}{1}', matrix.profile, matrix.part && format('-{0}', matrix.part) || '') }}
+          name: ${{ matrix.target == 'e2e-cluster-reconfigure' && format('reconfigure-history-{0}', matrix.part) || format('failover-history-{0}{1}', matrix.profile, matrix.part && format('-{0}', matrix.part) || '') }}
           # And what Elle found in it and in its planted copy, whole
           # (tools/elle-check.sh, --output json).
           path: |

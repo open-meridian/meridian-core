@@ -2,6 +2,7 @@
 for serving as callers met it."""
 
 import calendar
+import re
 import time
 
 
@@ -12,6 +13,18 @@ def ready_at(pod):
         if c.get("type") == "Ready" and c.get("status") == "True" and c.get("lastTransitionTime"):
             return calendar.timegm(time.strptime(c["lastTransitionTime"], "%Y-%m-%dT%H:%M:%SZ"))
     return None
+
+
+def taken_at(event):
+    """When a Lease passed to its holder, of the event that saw it: the
+    Lease's own `acquireTime`, where it lies after the look before and no
+    later than the look that saw it; that look's own time where it gives
+    none, or one outside them."""
+    stamp = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d+)?Z", event.get("acquired") or "")
+    if not stamp:
+        return event["at"]
+    taken = calendar.timegm(time.strptime(stamp[1], "%Y-%m-%dT%H:%M:%S")) + float(stamp[2] or 0)
+    return taken if event["after"] < taken <= event["at"] else event["at"]
 
 
 def longest_run(times_ms, apart_ms):

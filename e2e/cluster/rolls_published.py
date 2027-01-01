@@ -25,9 +25,12 @@ here):
 - a store's writer, each restart proved from the error it ended on
   (`ended_on`), never an earlier one it recovered from: exit 1 after it said
   it holds the Lease, its binary's own last error the database's connection
-  cut or refused (CUT); or exit 75 after it took its own seat, its member's
-  last error that it was fenced (FENCED); where the watch saw a pod of the
-  database's set replaced in that roll, and no more a store than those;
+  cut or refused (CUT), or, at its take alone, its own refusal that its
+  store's database is not reached, the database not answering (UNREACHED;
+  CI runs 52250208980 and 52539617371); or exit 75 after it took its own
+  seat, its member's last error that it was fenced (FENCED); where the watch
+  saw a pod of the database's set replaced in that roll, and no more a store
+  than those;
 - a store's writer whose Lease lapsed under its seat take (`Published.lapsed`),
   counted with those: exit 1, its binary's own last error the record's
   refusal of its seat for another member's since its read (DEPOSED); after
@@ -45,7 +48,21 @@ here):
   while the watch saw a server gone or not ready (rolls.py, `away_when`);
   and never where the broker refused its credential (CREDENTIAL). Where the
   log cut the error before its cause, the allowed line says so;
-- a start-up Job (GRANTED), where the last error it said is a 403.
+- a start-up Job (GRANTED), where the last error it said is a 403;
+- a Lease still naming a pod that is gone, at the check after the upgrade
+  (broker_logins.py, `Logins._seated`; `gone_holder` here): the release's
+  launcher listens for a stop only once it serves, so its standby, told to
+  stop, looks on through its termination grace, takes the Lease its writer
+  let go and is ended holding it, where this checkout's hears the stop and
+  takes nothing (merge queue run 52657159698). A fifth lack. Allowed where
+  the pod is gone, was on the published release's image, and the watch of
+  that roll saw it going at a look before the one that saw it hold the
+  launcher's Lease, no other component's: the check then waits until the
+  Lease's own renewTime and leaseDurationSeconds and two looks have passed
+  -- a standby counts the lapse from when it saw the last renewal, a look
+  late at most, and finds it at a look (lease.rs) -- and judges once, a pod
+  of this checkout's holding it then or a fault. Past that moment and still
+  naming the pod, it is a fault at once, and so is any other holder.
 
 Nothing of this checkout's image is asked here. rolls.py holds each other
 restart to its rules, and prints each allowed one with its line.
@@ -54,12 +71,16 @@ restart to its rules, and prints each allowed one with its line.
 import calendar
 import re
 
-# INTERIM(v32): restarts of the published release are allowed in the ha upgrade run, to chart 0.1.1036, whose release lacks the four fixes; red by itself once a newer chart is the published one, and this file goes then
+# INTERIM(v32): restarts of the published release are allowed in the ha upgrade run, to chart 0.1.1048, whose release lacks the four fixes; red by itself once a newer chart is the published one, and this file goes then
 # The last published chart whose release lacks them. A chart's version is its
 # CI run's number (.github/workflows/publish.yaml).
-LACKING = "0.1.1036"
+LACKING = "0.1.1048"
 HOLDS = "this member holds the lease"
 CUT = re.compile(r"57P01|57P03|the connect to |error connecting to server")
+# The first fix's lack too, in the words its release has for a database that
+# does not answer (main's crates/member/src/member.rs, `seated_once_reached`).
+UNREACHED = re.compile(r"took nothing: its store's database is not reached, and a seat is taken only while it is: "
+                       r".*does not answer: ask again")
 SEATED = "took the seat through the ownership record"
 # Its seat take refused for another's since its read, as the record words it
 # (crates/config/migrations/0044: "now, not the <holder>@<epoch> this take
@@ -71,6 +92,11 @@ GAVE_BACK = "its seat take was refused: giving its lease back"
 TIMELINE = "reached the database on a new timeline"
 # A Lease's duration, in seconds, as the chart sets it (deploy/chart/values.yaml).
 LASTS = 6.0
+# A standby's look at a Lease it waits for: twice a renewal (crates/member/src/lease.rs,
+# `look_every`), the chart's leases.renewSeconds being 2 (deploy/chart/values.yaml).
+LOOK = 2 / 2
+# The one component whose gone holder is waited out (`gone_holder`).
+LAUNCHER = "-launcher"
 FENCED = re.compile(r"stepping down: .*why=\"(another member .*holds the lease|the store's epoch is \d+, past|"
                     r".*was fenced)")
 # The lake's own words, then what the bus says of a client not made: the
@@ -113,6 +139,29 @@ def lapsed(version):
     return ""
 
 
+def gone_holder(version, lease, spec, gone, images, theirs, took, now):
+    """A Lease (`lease`, `spec`) named for a pod that is not this checkout's, at the
+    check after the upgrade: `(why it is a fault at once, when to judge it
+    again)`, the second where the first is empty. `gone` is whether the pod
+    is no longer there, `images` what the roll's watch kept of it, `theirs`
+    the published release's images, `took` the take the watch saw it make
+    after a look saw it going (rolls_going.py, `going_before`), `now` the
+    clock's seconds, read before the Lease was. Every time is the Lease's
+    own, and the look the product's."""
+    late = lapsed(version)
+    renewed, lasts = when(f"{spec.get('renewTime') or ''} "), spec.get("leaseDurationSeconds")
+    why = ("no Lease of the launcher's" if not lease.endswith(LAUNCHER)
+           else "its holder is still there" if not gone
+           else "the watch of the roll was not handed over, or saw it going at no look before its take" if took is None
+           else "its holder was not on the published release's image" if not set(images) & set(theirs)
+           else late if late
+           else "the Lease says no renewTime and duration of its own"
+           if renewed is None or not isinstance(lasts, (int, float)) or lasts <= 0
+           else f"{now - renewed - lasts:.1f}s past its own renewTime and duration, more than two looks, and still naming it"
+           if now > renewed + lasts + 2 * LOOK else "")
+    return why, None if why else renewed + lasts + 2 * LOOK
+
+
 def ended_on(lines):
     """The last error a container said, `(what it said before, who said it,
     the error)`, the error with the database's detail of it. No error where
@@ -135,15 +184,38 @@ def ended_on(lines):
     return [], "", ""
 
 
+def earlier(said, whole):
+    """Of an ended container's log, the lines before the last `said` the
+    watch keeps of it (rolls.BEFORE) that a proof looks for: its word that
+    it holds the Lease, and that it took its seat, in the order said. A
+    writer says each once, at its take, and may write on for longer than the
+    kept lines reach (the ha upgrade run of 2026-12-30 on this checkout at
+    6aa7246f: the published lake, fenced 5 minutes 52 s after its take, its
+    400 kept lines beginning 3 minutes 53 s before, was refused, and the
+    conductor fenced the same way with 218 lines was allowed). `whole`
+    reads the log again with no cut, as much as the kubelet has of it, a
+    file it rotates at its size: asked once, at the restart, and only where
+    the kept lines may not be all of it. A read that does not end with the
+    kept lines is of another container, or none, and gives nothing."""
+    lines = whole()
+    cut = len(lines) - len(said)
+    return [line for line in lines[:cut] if HOLDS in line or SEATED in line] if cut > 0 and lines[cut:] == said else []
+
+
 def proof(component, event):
     """`(whose, the error)`: the error that shows why a published writer
     ended, and the set whose pod's replacement it came of. No error where
-    none shows it."""
+    none shows it. Its word that it holds the Lease, and of its seat, are
+    looked for in its whole log (`earlier`); the error in its last lines."""
     before, who, error = ended_on(event["said"])
+    before = [*event.get("earlier", ()), *before]
     whose, cause = ("broker", STREAM) if STREAM.search(error) else ("database", CUT)
     of, first, cause = {1: (f"meridian_{component}", HOLDS, cause),
                         75: ("meridian_member::member", SEATED, FENCED)}.get(event["exit"], ("", "", None))
     shown = cause and who == of and cause.search(error) and any(first in line for line in before)
+    if not shown and event["exit"] == 1 and who == of and UNREACHED.search(error):
+        held = max((at for at, line in enumerate(before) if HOLDS in line), default=None)
+        shown = held is not None and not any(SEATED in line for line in before[held + 1:])
     return (whose, error) if shown else ("", "")
 
 

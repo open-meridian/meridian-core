@@ -1422,7 +1422,9 @@ class OldMembersFollowed(unittest.TestCase):
 
     def test_a_follower_past_its_bound_is_ended_and_its_logs_kept(self):
         following, said = self.followed(lambda: run.follow_store_logs("a raise"), ends="past its bound")
-        self.assertEqual(sorted(following.killed), sorted(Members.MEMBERS))
+        # Each is ended; one may be twice, by its own thread at the bound and
+        # by stop_following at the same moment: the second does nothing.
+        self.assertEqual(set(following.killed), set(Members.MEMBERS))
         self.assertIn(f"(its bound of {run.FOLLOW_SECONDS} s)", said)
         self.assertIn("pod/bor-group-1-0 said its last lines", said)
 
@@ -1483,6 +1485,9 @@ from self_test_second_database import (  # noqa: E402,F401
     TheSecondDatabaseIsHeldToEachOfTheTen,
 )
 from self_test_broker_logins import TheStoresBrokerLogins  # noqa: E402,F401
+from self_test_gone_holder import ThePublishedReleasesGoneHolder  # noqa: E402,F401
+# e2e-cluster-reconfigure in two parts, every step in one of them.
+from self_test_reconfigure_parts import TheTwoPartsHoldTheWholeRun  # noqa: E402,F401
 from self_test_upgrade_answers import HowLongAComponentWentUnanswered, TheAskingThread, WhatIsAsked  # noqa: E402,F401
 # A move's writes and its key sent again, one planted fault for each assertion.
 from self_test_one_outcome import (  # noqa: E402,F401

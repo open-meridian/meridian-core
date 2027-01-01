@@ -27,6 +27,7 @@ import time
 import urllib.error
 import urllib.request
 
+import footprint_pods
 import rollout
 import staying
 
@@ -2111,18 +2112,16 @@ def footprint(s):
         return None, why
 
     readings, missing, why = 12, 0, ""
-    peak = None
+    peak, at_peak = None, {}
     for _ in range(readings):
         said, failed = reading()
         if said is None:
             missing, why = missing + 1, failed
         else:
-            total = 0.0
-            for line in said.splitlines():
-                parts = line.split()
-                if len(parts) >= 3 and parts[0] in ours and parts[2].endswith("Mi"):
-                    total += float(parts[2][:-2])
-            peak = total if peak is None else max(peak, total)
+            held = footprint_pods.of_top(said, ours)
+            total = sum(held.values())
+            if peak is None or total > peak:
+                peak, at_peak = total, held
         time.sleep(5)
     disk = None
     if ROUTE == "brought":
@@ -2130,6 +2129,8 @@ def footprint(s):
         disk = round(int(size) / 1048576, 1) if size.isdigit() else None
     s.note(f"footprint: {len(ours)} pods running, memory at its peak {peak} MiB "
            f"({readings - missing} of {readings} readings), disk {disk} MiB")
+    for line in footprint_pods.lines(at_peak, footprint_pods.of_kubelet(footprint_pods.summaries(), ours)):
+        s.note(line)
     # A missing reading may have been the peak, so it never passes as within
     # the baseline: any missing fails this check, and the peak is then not
     # written for footprint-judge, which holds the median of the jobs that

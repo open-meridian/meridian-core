@@ -93,3 +93,25 @@ fn the_store_passes_the_shared_suite() {
         &mut Hook::default(),
     );
 }
+
+/// A store is not connected to a database that does not answer: its pool
+/// keeps no session open for nothing, so it would be built all the same,
+/// and the one session a store's connecting proves is what refuses it.
+/// Nothing listens on port 1: the street's store is refused once the pool's own
+/// wait for a session is over, no sooner, by the pool's words and the
+/// attempt's.
+#[test]
+fn a_store_is_not_connected_to_a_database_that_refuses() {
+    let asked = std::time::Instant::now();
+    let refused = meridian_street::PostgresStore::connect("postgres://nobody@127.0.0.1:1/none", 8)
+        .err()
+        .expect("no session: no store");
+    let waited = asked.elapsed().as_secs();
+    assert!((25..=45).contains(&waited), "the pool's wait: {waited} s");
+    let refused = refused.to_string();
+    assert!(
+        refused.contains("timed out waiting for connection"),
+        "{refused}"
+    );
+    assert!(refused.contains("error connecting to server"), "{refused}");
+}

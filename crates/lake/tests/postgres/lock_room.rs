@@ -294,7 +294,7 @@ fn a_place_is_given_back_after_an_error_a_panic_and_a_caller_that_gave_up() {
     let ended = answering::until(Deadline::after(Duration::from_millis(100)), || {
         store.record(dataset, vec![row], 2)
     });
-    assert!(matches!(ended, Err(StoreError::Held(_))), "{ended:?}");
+    assert!(matches!(ended, Err(StoreError::Overloaded(_))), "{ended:?}");
     assert_eq!(store.locks_in_flight(), (Some(A_READ), A_READ, 0));
     go.send(()).unwrap();
     first.join().unwrap();
@@ -375,7 +375,10 @@ fn a_write_to_a_range_made_since_it_was_counted_is_counted_at_its_lineage() {
 
     let (go, first) = held(&store, other);
     let refused = store.record(split, row("b", 2), 4);
-    assert!(matches!(refused, Err(StoreError::Held(_))), "{refused:?}");
+    assert!(
+        matches!(refused, Err(StoreError::Overloaded(_))),
+        "{refused:?}"
+    );
     assert_eq!(store.locks_in_flight().1, A_READ);
     go.send(()).unwrap();
     first.join().unwrap();
@@ -778,7 +781,15 @@ fn a_session_is_closed_after_a_transaction_past_the_share_and_kept_after_another
     store.record(narrow, row(narrow), 2).unwrap();
     assert_eq!(only(), Some(first), "kept within the share");
 
-    let another = |than: i32| soon(|| only().is_some_and(|now| now != than));
+    // Closed as it is given back, and none opened in its place: a pool keeps
+    // none idle (2026-12-28), where it opened the next unasked and this only
+    // waited for it. Nothing it proved is lost: the closed session is gone,
+    // and the one the next ask within the share is served by is another.
+    let another = |than: i32| {
+        let gone = soon(|| lake.sessions().is_empty());
+        read(&store, narrow).unwrap();
+        gone && only().is_some_and(|now| now != than)
+    };
     assert_eq!(read(&store, wide).unwrap(), ["m0"]);
     assert!(another(first), "kept after a read past the share");
     let second = only().unwrap();

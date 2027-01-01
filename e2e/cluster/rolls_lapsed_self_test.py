@@ -1,6 +1,7 @@
 """The cases of a published writer whose Lease lapsed under its seat take
 (rolls_published.py, `Published.lapsed`; the decisions log, 2026-12-26,
-"CONSENSUS 1226x"). Run by `rollout.py --self-test`, beside
+"CONSENSUS 1226x"), and of one whose take did not reach its database
+(UNREACHED, below). Run by `rollout.py --self-test`, beside
 rolls_self_test.py, which is at its size.
 
 The lines are PR CI 52049036432's (the ha upgrade job, 160941849521), the
@@ -191,6 +192,60 @@ def a_refused_seat_take_not_shown_to_be_a_lapsed_lease_stays_a_fault(holds):
               f"planted, through the roll: {what} fails ({s.failed()} {s.noted})")
 
 
+# The merge queue's run 52539617371 (the ha upgrade job, 162560261861), the
+# rollback: bor-594df78d77-gq668, of the published release 0.1.1048, took the
+# Lease while the database's set was replaced, and ended 6.2 s after.
+BOOK = f"{FULL}-bor-594df78d77-gq668"
+BOOK_HELD = ("2026-12-29T14:46:00.363311512Z 2026-12-29T14:46:00.361510Z  INFO meridian_member::member::standing: this "
+             f"member holds the lease: taking the writer's partitions over component=\"bor\" member={BOOK}")
+BOOK_POOL = "2026-12-29T14:46:04.911504429Z 2026-12-29T14:46:04.911370Z ERROR r2d2: error performing TLS handshake"
+BOOK_CLOSED = "2026-12-29T14:46:06.240231719Z 2026-12-29T14:46:06.239782Z  INFO async_nats: event: closed"
+BOOK_SEATED = ("2026-12-29T14:46:02.000000000Z 2026-12-29T14:46:02.000000Z  INFO meridian_member::member: took the seat "
+               "through the ownership record component=\"bor\" generation=7 epoch=185 items=0")
+UNREACHED = ("2026-12-29T14:46:06.568866760Z 2026-12-29T14:46:06.568609Z ERROR meridian_bor: bor took nothing: its "
+             "store's database is not reached, and a seat is taken only while it is: the book's database: the book is "
+             "unavailable: the book's database does not answer: ask again")
+TOOK_NOTHING = [BOOK_HELD, BOOK_POOL, BOOK_CLOSED, UNREACHED]
+
+
+def a_published_writer_whose_take_did_not_reach_its_database_is_allowed_by_name(holds):
+    """The red run's end is allowed with its line, for any store's writer;
+    each term planted broken is a fault, and so is this checkout's own."""
+    def book(said=TOOK_NOTHING, **how):
+        return judged(said=said, **{"component": "bor", "who": BOOK, **how})
+    why, allowed = book()
+    holds(why == "" and len(allowed) == 1 and "1 of at most 3 of the bor in this roll for the database's" in allowed[0]
+          and "does not answer: ask again" in allowed[0], True, f"the red run's end is allowed, and said ({why!r} {allowed})")
+    lake = [line.replace("bor", "lake").replace("the book", "the lake") for line in TOOK_NOTHING]
+    why, allowed = judged(said=lake, component="lake", who=BOOK.replace("bor", "lake"))
+    holds(why == "" and len(allowed) == 1, True, f"and the lake's, run 52250208980's end ({why!r} {allowed})")
+    earlier = [BOOK_HELD, BOOK_SEATED, *TOOK_NOTHING]
+    holds(book(said=earlier)[0] == "", True, "a seat it took under an earlier grant of the Lease does not count against this one")
+    ours = UNREACHED.replace("is not reached, and a seat is taken only while it is",
+                             "did not answer in a way it can go on, and a seat is taken only once it does")
+    major, minor, build = LAST.split(".")
+    for what, how, said in (
+            ("with a seat of its own after its Lease", {"said": [BOOK_HELD, BOOK_SEATED, UNREACHED]}, "is not shown to be"),
+            ("with no word that it held the Lease", {"said": [BOOK_POOL, UNREACHED]}, "is not shown to be"),
+            ("in the words this checkout has for it", {"said": [BOOK_HELD, ours]}, "is not shown to be"),
+            ("of a database that did answer, refusing",
+             {"said": [BOOK_HELD, UNREACHED.replace("does not answer: ask again", "refused")]}, "is not shown to be"),
+            ("with another error after it", {"said": [*TOOK_NOTHING, "ERROR meridian_bor: another cause"]}, "is not shown to be"),
+            ("said by another than its own binary",
+             {"said": [BOOK_HELD, UNREACHED.replace("meridian_bor", "meridian_member")]}, "is not shown to be"),
+            ("with exit 75", {"ended": 75}, "is not shown to be"),
+            ("with no pod of the database's set replaced", {"again": 0}, "no pod of the database's set replaced"),
+            ("past the database pods replaced", {"again": 1, "first": [TOOK_NOTHING]}, "1 of the bor allowed already"),
+            ("at a newer chart", {"version": f"{major}.{minor}.{int(build) + 1}"}, "LACKING")):
+        why, allowed = book(**how)
+        holds(said in why and allowed == [], True, f"planted: this end {what} fails, and says why ({why!r} {allowed})")
+    for what, image, red in (("of the published release", THEIRS, 0), ("of this checkout's image", OURS, 1)):
+        s = rolled(said=TOOK_NOTHING, image=image, component="bor", who=BOOK, other=f"{FULL}-bor-594df78d77-v8zqh",
+                   after=f"{FULL}-bor-594df78d77-v8zqh")
+        holds(len(restarted(s)), red, f"through the roll: the same lines {what} ({s.failed()})")
+
+
 def self_test(holds):
     a_published_writer_whose_lease_lapsed_under_its_seat_take_is_allowed_by_name(holds)
     a_refused_seat_take_not_shown_to_be_a_lapsed_lease_stays_a_fault(holds)
+    a_published_writer_whose_take_did_not_reach_its_database_is_allowed_by_name(holds)

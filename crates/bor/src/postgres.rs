@@ -3209,11 +3209,7 @@ impl PostgresStore {
         // An account never placed, with several partitions: placed by its
         // owner label first, never by its ID instead (step 3d; ruled
         // 2026-11-13). The book's writer places it before its act.
-        if self.placement_needed(account_id)? {
-            return Err(StoreError::NotPlaced(format!(
-                "account {account_id} is not placed in a partition yet: its owner label was not read"
-            )));
-        }
+        self.placed_for_its_act(account_id)?;
         // The partition the account was last found in: a guess its batch
         // checks under the partition's lock (step 3d; section 6.3), and an
         // account found elsewhere there is acted on in its partition.
@@ -3378,6 +3374,9 @@ impl Store for PostgresStore {
         crate::moves::holding(crate::moves::hold_now(), || {
             // What an earlier attempt was refused for is not this one's.
             meridian_bus::routing::asked::forget();
+            // What a test arms to hold a try while the account's move goes on.
+            meridian_changes::moves::points::reached("book.act.tried", account_id)
+                .map_err(StoreError::Unavailable)?;
             self.act_once(
                 account_id,
                 message_id,

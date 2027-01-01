@@ -139,7 +139,7 @@ fn a_write_refused_behind_a_lone_deep_read_is_told_what_holds_more() {
     let said = refused(write);
     go.send(()).unwrap();
     first.join().unwrap();
-    assert!(matches!(said, StoreError::Held(_)), "{said:?}");
+    assert!(matches!(said, StoreError::Overloaded(_)), "{said:?}");
     let said = said.on_the_bus();
     assert!(says_what_holds_more(&said), "{said}");
 
@@ -148,7 +148,7 @@ fn a_write_refused_behind_a_lone_deep_read_is_told_what_holds_more() {
     let said = refused(write);
     go.send(()).unwrap();
     first.join().unwrap();
-    assert!(matches!(said, StoreError::Held(_)), "{said:?}");
+    assert!(matches!(said, StoreError::Overloaded(_)), "{said:?}");
     let said = said.on_the_bus();
     assert!(said.contains("no room yet"), "{said}");
     assert!(said.ends_with("; ask again"), "{said}");
@@ -175,4 +175,67 @@ fn a_read_refused_behind_a_lone_deep_read_or_deep_itself_is_told_what_holds_more
         reading.join().unwrap();
     }
     assert!(said.contains("; ask again [sqlstate"), "{said}");
+}
+
+/// Review landing-6 F3: past its hold, a write there is no room for is
+/// refused for load whether it was addressed to its owner or not, never as
+/// one a move holds.
+#[test]
+fn a_routed_write_there_is_no_room_for_is_refused_for_load() {
+    use super::super::routed::on_any::Offers;
+    use meridian_bus::routing::asked::{self, Asked};
+    let lake = Lake::of(2);
+    let (its, other) = (&lake.datasets[0], &lake.datasets[1]);
+    let store = lake.member_of(A_WRITE);
+    let store = Arc::new(store.with_waits(Duration::from_millis(100)));
+    store
+        .record(its, vec![trade(its, "m0", "INS-1", FROM_NS)], 2)
+        .unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _within = runtime.enter();
+    let offers = Arc::new(Offers::default());
+    let (_bus, _lake) = ha_lake_on(offers.clone(), store.clone(), store.groups(), "lake-1", its);
+    let handler = offers.offered.lock().unwrap()[service::RECORD_TRADES].clone();
+    let write = |key: &str| meridian_bus::Envelope {
+        meta: Some(meridian_bus::MessageMeta {
+            topic: service::RECORD_TRADES.into(),
+            publisher_instance_id: "coinbase-1".into(),
+            published_at_ns: SystemClock.now_ns(),
+            message_id: format!("room-{key}"),
+            ..Default::default()
+        }),
+        payload_type: "meridian.v1.RecordTradesRequest".into(),
+        payload: meridian_domain::v1::RecordTradesRequest {
+            trades: match trade(its, key, "INS-1", FROM_NS + 1) {
+                Observation::Trade(trade) => vec![*trade],
+                _ => unreachable!(),
+            },
+            want_id: String::new(),
+        }
+        .encode_to_vec(),
+    };
+    // Answered half a second before its caller stops waiting.
+    let asks = |envelope| {
+        let by = std::time::Instant::now() + Duration::from_secs(2);
+        meridian_bus::read_after::within_deadline(Some(by), || handler(envelope))
+    };
+    let to_its_owner = |envelope| asked::within(Asked::new("g0", &[]), || asks(envelope));
+
+    let (go, first) = held(&store, other);
+    let began = std::time::Instant::now();
+    let routed = to_its_owner(write("r1")).map(drop);
+    let hold = began.elapsed();
+    let direct = asks(write("d1")).map(drop);
+    go.send(()).unwrap();
+    first.join().unwrap();
+    assert!(hold >= Duration::from_secs(1), "not held: {hold:?}");
+    for refused in [direct, routed].map(Result::unwrap_err) {
+        let (reason, words) = meridian_bus::read_refusal(&refused).expect(&refused);
+        let overloaded = meridian_pb::v1::RefusalReason::Overloaded as i32;
+        assert_eq!(reason, overloaded, "{refused}");
+        assert!(words.contains("no room yet"), "{refused}");
+        let again = meridian_bus::refusal_retry_after(&refused);
+        assert_eq!(again, Some(1), "{refused}");
+    }
+    to_its_owner(write("r2")).expect("there is room now");
 }

@@ -91,7 +91,8 @@ pub enum StoreError {
     RecordUnread(String),
 
     /// Refused for load, OVERLOADED with a retry-after whatever it was
-    /// addressed to: a batch refused twice for more month tables than its
+    /// addressed to: a write its database's lock table has no room for yet
+    /// ([`crate::gate`]); a batch refused twice for more month tables than its
     /// transaction makes (v31a.17), made before it is asked again; and a
     /// count of the listing that is being read or could not be.
     #[error("{0}")]
@@ -311,9 +312,7 @@ impl StoreError {
             {
                 StoreError::Unavailable(words).on_the_bus()
             }
-            // The bus reads a cancelled query's mark, or a full lock
-            // table's, as a write recorded nowhere, to be sent again.
-            StoreError::MayBeRecorded { .. } => self.to_string().replace("[sqlstate ", "["),
+            StoreError::MayBeRecorded { .. } => unmarked(&self),
             // A request the broker delivered, its hold ended first (M5 5.5).
             StoreError::Held(words) if meridian_bus::routing::asked::delivered() => {
                 meridian_bus::refusal_status_retrying(
@@ -395,6 +394,14 @@ impl StoreError {
             other => other.to_string(),
         }
     }
+}
+
+/// `failed` in its words, for an answer that says its rows are, or may be,
+/// recorded: without the database's mark of a cancelled query, or of a full
+/// lock table, which the bus reads anywhere in an answer as a write
+/// recorded nowhere, to be sent again.
+pub(crate) fn unmarked(failed: &StoreError) -> String {
+    failed.to_string().replace("[sqlstate ", "[")
 }
 
 /// The retry-after of a write past its database's whole lock budget: an

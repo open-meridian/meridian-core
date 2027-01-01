@@ -12,11 +12,15 @@ import sys
 from unittest import mock
 
 import ended_ahead_self_test
+import footprint_pods
 import moved_self_test
+import rolls_going_self_test
 import rolls_lapsed_self_test
 import rolls_login_self_test
+import rolls_proof_self_test
 import rolls_self_test
 import rolls_times_self_test
+import standing_words_self_test
 
 from last_words_self_test import a_restarted_containers_last_words_are_read_at_the_check
 from rollout import *  # noqa: F401,F403  (the helpers under test, by the names rollout.py gives them)
@@ -1474,10 +1478,14 @@ def self_test():
     with mock.patch.object(rolls_self_test.rolls, "by_its_own_login", lambda component: False):
         rolls_self_test.self_test(holds)
         rolls_times_self_test.self_test(holds)
+    rolls_going_self_test.self_test(holds)
     rolls_lapsed_self_test.self_test(holds)
     rolls_login_self_test.self_test(holds)
     ended_ahead_self_test.self_test(holds)
+    standing_words_self_test.self_test(holds)
+    rolls_proof_self_test.self_test(holds)
     moved_self_test.self_test(holds)
+    footprint_pods.self_test(holds)
     for line in failed:
         print(f"rollout self-test: {line}", file=sys.stderr)
     if not failed:

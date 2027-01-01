@@ -242,7 +242,14 @@ CLUSTERS = [
     # base installs 12.9 (external), scaled 18.9, reconfigure 21.1, failover
     # tolerant 16.9, failover ha 31.6.
     {"target": "e2e-cluster-scaled", "agents": 3, "timeout": 30, "binaries": EVERY_BINARY},
-    {"target": "e2e-cluster-reconfigure", "agents": 3, "timeout": 35, "binaries": EVERY_BINARY},
+    # The live install moved between the profiles, in two, each on an install
+    # of its own (e2e/failover/reconfigure_parts.py): part 1 the start-only
+    # setting lowered in ha, part 2 every other step; the whole run on one
+    # install is failover-repeat's. On a slow runner the whole run was cut off
+    # at its limit with every check ok so far. By PR 276's green run of it,
+    # 28.2 minutes: part 1 16.9, part 2 21.0. Each keeps the whole run's limit.
+    {"target": "e2e-cluster-reconfigure", "part": 1, "agents": 3, "timeout": 35, "binaries": EVERY_BINARY},
+    {"target": "e2e-cluster-reconfigure", "part": 2, "agents": 3, "timeout": 35, "binaries": EVERY_BINARY},
     {"target": "e2e-cluster-failover", "profile": "tolerant", "timeout": 30,
      "binaries": EVERY_BINARY},
     # The ha run in two, each on an install of its own with half the
@@ -295,8 +302,10 @@ def cluster_name(run: dict) -> str:
 # them, so these are made with the stages and the harness (ci.yaml's
 # e2e-cluster-k3d) and every other run only once a job of seconds made with
 # them has ended (e2e-cluster-order, e2e-cluster-k3d-short): those have the
-# slack to wait. The same runs, under the same names.
-FIRST = ["e2e-cluster-k3d (e2e-cluster-reconfigure)", "e2e-cluster-k3d (e2e-cluster-failover, ha, part 1)",
+# slack to wait. The same runs, under the same names; six since reconfigure
+# runs in two parts (CLUSTERS), both kept here.
+FIRST = ["e2e-cluster-k3d (e2e-cluster-reconfigure, part 1)", "e2e-cluster-k3d (e2e-cluster-reconfigure, part 2)",
+         "e2e-cluster-k3d (e2e-cluster-failover, ha, part 1)",
          "e2e-cluster-k3d (e2e-cluster-failover, ha, part 2)", "e2e-cluster-k3d (e2e-cluster-failover, tolerant)",
          "e2e-cluster-k3d (e2e-cluster-scaled)"]
 
@@ -313,7 +322,8 @@ FAST = {
 }
 FAILOVER = ["e2e-cluster-k3d (e2e-cluster-failover, tolerant)", "e2e-cluster-k3d (e2e-cluster-failover, ha, part 1)",
             "e2e-cluster-k3d (e2e-cluster-failover, ha, part 2)",
-            "e2e-cluster-k3d (e2e-cluster-scaled)", "e2e-cluster-k3d (e2e-cluster-reconfigure)",
+            "e2e-cluster-k3d (e2e-cluster-scaled)", "e2e-cluster-k3d (e2e-cluster-reconfigure, part 1)",
+            "e2e-cluster-k3d (e2e-cluster-reconfigure, part 2)",
             "e2e-cluster-k3d (e2e-cluster-upgrade, ha)"]
 ALL_CLUSTERS = [cluster_name(run) for run in CLUSTERS]
 # What else a path the pull request touches selects, after the pre-push

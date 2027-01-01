@@ -76,7 +76,9 @@ import time
 from broker_logins import by_its_own_login
 from ended_ahead import SCHEMA_AHEAD, UNRETRIEVABLE, ended_ahead, judged_in  # noqa: F401 (rollout.py reads SCHEMA_AHEAD here)
 from refusals import AT_THE_LOGIN, NO_CONNECTION, REFUSED_AT_THE_LOGIN, at_its_first_connection, login_refused, placed_in_a_roll
-from rolls_published import Published
+from rolled_forward import taken_at
+from rolls_published import Published, earlier
+from standing_words import carried, left_standing, standing_from
 
 DELETION_COST = "controller.kubernetes.io/pod-deletion-cost"
 # Above the implicit 0 of the standby beside it: the standby comes first.
@@ -277,9 +279,9 @@ def look(pods, leases, at):
             "named": {lease: spec.get("holderIdentity") or "" for lease, spec in specs.items()},
             "rises": {lease: spec.get("leaseTransitions") for lease, spec in specs.items()},
             "renewed": {lease: spec.get("renewTime") for lease, spec in specs.items()},
+            "acquired": {lease: spec.get("acquireTime") for lease, spec in specs.items()},
             "lasts": {lease: spec.get("leaseDurationSeconds") for lease, spec in specs.items()},
-            "holders": {item["metadata"]["name"]: ((item.get("spec") or {}).get("holderIdentity") or "").split("_", 1)[0]
-                        for item in leases}}
+            "holders": {lease: (spec.get("holderIdentity") or "").split("_", 1)[0] for lease, spec in specs.items()}}
 
 
 def changed(before, now):
@@ -321,7 +323,7 @@ def changed(before, now):
         was, named = before.get("named", before["holders"]).get(lease, ""), now.get("named", now["holders"]).get(lease, "")
         if before["holders"].get(lease, "") != now["holders"].get(lease, "") or was != named:
             events.append({"at": at, "what": "holder", "who": lease, "held": now["holders"].get(lease, ""),
-                           "after": before["at"], "name": named,
+                           "after": before["at"], "name": named, "acquired": now.get("acquired", {}).get(lease),
                            "was": (was, before.get("renewed", {}).get(lease), before.get("lasts", {}).get(lease))})
         rose = [look.get("rises", {}).get(lease) for look in (before, now)]
         if None not in rose and rose[1] > rose[0]:
@@ -883,26 +885,6 @@ def held_up(said, start, end, rolled, turned=False, counted=None):
     return faults, ", ".join(f"\"{text}\" {for_:.1f}s" for text, for_ in lasted.items()) or "nothing said"
 
 
-def standing_from(readiness, began):
-    """`(when, which)`: from when a copy there and not ready at a roll's
-    first look (`began`) is timed, by its words of its readiness before it
-    (`of_readiness`); that look where it said none by then. The first word of
-    its last stretch not ready; or its last word, where that is "ready" and its pod is not.
-    What it said before is the roll before's, judged there. Where no "ready" comes before the stretch in the
-    lines read, its oldest word, and said so: the tail may not reach the stretch's start."""
-    before = [said for said in readiness if said[0] <= began]
-    if not before:
-        return began, "the first look, with no word of its readiness by then"
-    if before[-1][1] == READY:
-        return before[-1][0], "its last word \"ready\" and its pod not"
-    stretch = []
-    for said in reversed(before):
-        if said[1] == READY:
-            return stretch[-1][0], "the first word of its last stretch not ready before the first look"
-        stretch.append(said)
-    return stretch[-1][0], "the oldest word its log's tail kept: the stretch may have begun before it"
-
-
 def slow_to_be_ready(roll, leased, ours, full, asking=None, nobody=()):
     """`(faults, waited)`, from a watched upgrade: each time a pod of a
     leased store on this checkout's image (`ours`) was not ready, from when
@@ -912,7 +894,7 @@ def slow_to_be_ready(roll, leased, ours, full, asking=None, nobody=()):
     it lasted (`held_up`). By its last word alone, a standby that stalled
     for 900 s and then said "ready" passed (the review of
     c2c7e322..b925dfdd, 4). The time ends where a member of this release
-    takes the Lease, itself or another: it follows no published writer then.
+    takes the Lease (`taken_at`), itself or another: it follows no published writer then.
 
     One ready or never so by the roll's end with no word at all as a
     standby is a fault, and so is one still there and not ready at the end.
@@ -962,9 +944,9 @@ def slow_to_be_ready(roll, leased, ours, full, asking=None, nobody=()):
             # review of the harness, 2026-12-25, finding 2).
             ends = [(max(ready_at(e), start) if e["what"] == "ready" else e["at"], e["what"]) for e in mine
                     if e["what"] in ("ready", "going", "gone") and (e["at"] > seen_at or not turned)]
-            ends += [(e["at"], "held") for e in roll["events"] if e["what"] == "holder" and e["who"] == lease
+            ends += [(max(taken_at(e), start), "held") for e in roll["events"] if e["what"] == "holder" and e["who"] == lease
                      and e["at"] >= start and e["held"] and ours in roll["pods"].get(e["held"], {}).get("images", [])]
-            # A Lease taken at the look that saw it ready ended the time.
+            # A Lease taken as it was seen ready ended the time.
             end, how = min(ends, key=lambda one: (one[0], one[1] != "held"), default=(last["at"], "end"))
             when = (f"{who} " + (f"turned not ready +{round(start - began)}s" if turned
                                  else f"was not ready from {round(start - began)}s, {stood[1]}," if stood
@@ -1190,6 +1172,8 @@ class Watch:
         for event in changed(roll["last"] or now, now):
             if event["what"] == "restarted":
                 event["said"] = self.lines(event["who"], "-c", event["container"], "--previous", f"--tail={BEFORE}")
+                if len(event["said"]) >= BEFORE:  # cut, it may be: a writer's proof is said at its take (rolls_published.py)
+                    event["earlier"] = earlier(event["said"], lambda: self.lines(event["who"], "-c", event["container"], "--previous"))
                 if now["pods"][event["who"]]["job"]:
                     self.job_said(event["who"], event["said"])
             elif event["what"] in ("ready", "not ready") and not event["going"]:
@@ -1255,7 +1239,7 @@ class Rolls:
         self.leased, self.stepping, self.run, self.say, self.threaded = list(leased), stepping, run, say, threaded
         self.clock, self.wait = clock, wait
         self.published, self.kept_at, self.wrote = published, kept_at, False
-        self.watch, self.kept, self.nobody, self.ahead, self.judged = None, {}, [], [], {}
+        self.watch, self.kept, self.nobody, self.ahead, self.judged, self.stood = None, {}, [], [], {}, {}
 
     def begin(self, s, what, nobody=(), ahead=(), again=None):
         """Before a roll is applied: the watch started, and each leased
@@ -1390,8 +1374,9 @@ class Rolls:
         rules that begin there judged nothing: a fault, but where the run
         does not wait for the broker's servers itself (`broker` false:
         NATS's one-way step)."""
-        roll, watch = self.watch.stop(), self.watch
-        self.judged = judged_in(roll, but, self.ours)
+        # A standby's words the roll before read, where this roll's reads join them (standing_words.py).
+        roll, watch = carried(self.watch.stop(), self.stood), self.watch
+        self.judged, self.stood = judged_in(roll, but, self.ours), left_standing(roll)
         for key, was in sorted(self.judged.items()):
             s.note(f"{what}: kept for the roll after it, the end of {was['who']}/{key[1]} (pod {key[0]}) at restart count "
                    f"{key[2]}: " + (was["verdict"] or f"as ruled, exit 1, saying \"{was['words'][0]}\""))

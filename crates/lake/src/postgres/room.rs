@@ -259,8 +259,12 @@ impl Waits {
     }
 }
 
-/// How long a look at the server whose wait is spent is given to find a
-/// session ([`PostgresStore::room`]).
+/// How long a look at the server whose wait is spent is given for a session
+/// ([`PostgresStore::room`]): one that is idle, or, the pool keeping none
+/// idle and every other held or closed as it was given back, one opened in
+/// that time (the connect, TLS, the timeline's read and [`Opened`]'s). None
+/// in it, the look fails and what asked is refused to ask again, or
+/// retention's round removes nothing: late, never wrong.
 const A_LOOK: Duration = Duration::from_millis(50);
 
 /// What the other sessions of `client`'s server hold in its lock table.
@@ -355,8 +359,8 @@ impl PostgresStore {
         let held = || {
             let spent = StoreError::Unavailable("its caller waits no longer".into());
             in_its_own_time(sooner(own, gone), spent, || {
-                // The wait spent, a session that is idle: none is given in
-                // no time at all.
+                // The wait spent, a session that is idle or opened within a
+                // look: none is given in no time at all.
                 let by = match until.left().is_zero() {
                     true => Deadline::after(A_LOOK),
                     false => until,
@@ -851,7 +855,9 @@ fn months_of(found: &BTreeMap<String, u64>, dataset: &str) -> BTreeMap<String, u
 }
 
 /// Refused for load, before anything is sent or with nothing kept: a read
-/// in the words a full lock table is answered in, a write as one held.
+/// in the words a full lock table is answered in, a write as
+/// [`StoreError::Overloaded`], and one the stream's writer took as
+/// [`StoreError::Held`], the one kind it waits on and tells its callers of.
 /// `alone` where it or what it waited for is past the member's share: what
 /// lets more go beside each other is said too.
 fn no_room(asks: Asks, alone: bool, why: &str) -> StoreError {
@@ -866,7 +872,8 @@ fn no_room(asks: Asks, alone: bool, why: &str) -> StoreError {
         Asks::Read | Asks::Upkeep | Asks::Scrub => {
             StoreError::Unavailable(format!("{said} {}", meridian_bus::OUT_OF_LOCKS))
         }
-        Asks::Write | Asks::Taken => StoreError::Held(said),
+        Asks::Write => StoreError::Overloaded(said),
+        Asks::Taken => StoreError::Held(said),
     }
 }
 

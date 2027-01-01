@@ -11,6 +11,12 @@ saw its count rise once more at +44 s, the pod going, and read no last
 words. The count's rise to 4 tells that the container of count 3 ended: the
 one the rollback read. Its status's two times were not printed by that run:
 05:37:53 for both is taken from its line's own time.
+
+PR CI 52677435146's (the ha upgrade job, 163027799422) are the second
+case's: conductor-857db5f7c7-5z8t9's end at restart count 3 was kept by the
+rollback, saying the schema at 04:48:23.85; the second upgrade's watch saw
+it going and its count risen at one look, +46 s, read no last words, and
+had itself read that same line of the waiting pod before.
 """
 
 import json
@@ -25,6 +31,11 @@ AHEAD = ("2026-12-26T05:37:53.674020300Z 2026-12-26T05:37:53.673907Z ERROR merid
          f"store's database is at schema version 49, which is {rolls.SCHEMA_AHEAD} (47).")
 OTHER = "2026-12-26T05:37:53.674020300Z ERROR meridian_conductor: the key could not be read"
 RAN = ("2026-12-26T05:37:53Z", "2026-12-26T05:37:53Z")
+WHO_52677435146, UID_52677435146 = "fo-meridian-runtime-conductor-857db5f7c7-5z8t9", "00bb721f-8b9a-47c1-a0bb-d07994ad88aa"
+AHEAD_52677435146 = ("2026-12-30T04:48:23.856592093Z 2026-12-30T04:48:23.855638Z ERROR meridian_conductor: the configuration "
+                     f"store's database is at schema version 51, which is {rolls.SCHEMA_AHEAD} (48). Run the release that "
+                     "migrated it, or restore a database at 48.")
+RAN_52677435146 = ("2026-12-30T04:48:23Z", "2026-12-30T04:48:23Z")
 
 
 def copy(count, name=WHO, uid=UID, image=THEIRS, code=1, ran=RAN, going=False, running=False):
@@ -38,27 +49,31 @@ def copy(count, name=WHO, uid=UID, image=THEIRS, code=1, ran=RAN, going=False, r
     return made
 
 
-def rolled_back(said=(AHEAD,), held=("conductor",), **how):
+def rolled_back(said=(AHEAD,), held=("conductor",), who=WHO, **how):
     """The record a rollback leaves (`judged_in`) of a roll whose last look
     saw the copy at count 3, its restart to it read as `said`."""
-    last = rolls.look([copy(3, **how)], [], 150.0)
-    events = [{"at": 150.0, "what": "restarted", "who": WHO, "container": "conductor", "by": 1, "count": 3, "exit": 1,
+    last = rolls.look([copy(3, name=who, **how)], [], 150.0)
+    events = [{"at": 150.0, "what": "restarted", "who": who, "container": "conductor", "by": 1, "count": 3, "exit": 1,
                "runtime": True, "said": list(said)}]
     return judged_in({"last": last, "events": events, "words": {}}, held, OURS)
 
 
-def upgraded_again(record, said=(), count=4, uid=UID, by=1, ran=RAN, code=1):
+def upgraded_again(record, said=(), count=4, uid=UID, by=1, ran=RAN, code=1, who=WHO, kept=()):
     """`ended_ahead` of the second upgrade's restart to `count`, the copy
-    there at its first look at count 3, the rollback's `record` carried."""
-    roll = {"first": {"pods": {WHO: {"uid": uid, "runs": {"conductor": (count - by, 1)}}}}, "words": {}, "judged": record}
-    return rolls.ended_ahead(roll, {"who": WHO, "container": "conductor", "by": by, "count": count, "exit": code,
+    there at its first look at count 3, the rollback's `record` carried;
+    `kept` the lines its own watch read of the copy's container."""
+    roll = {"first": {"pods": {who: {"uid": uid, "runs": {"conductor": (count - by, 1)}}}}, "judged": record,
+            "words": {who: [(uid, "conductor", line) for line in kept]}}
+    return rolls.ended_ahead(roll, {"who": who, "container": "conductor", "by": by, "count": count, "exit": code,
                                     "ran": list(ran), "said": list(said)}, {"component": "conductor", "uid": uid},
                              ["conductor"])
 
 
-def both_rolls(held=("conductor",), second=4, again=UID, then=RAN):
+def both_rolls(held=("conductor",), second=4, again=UID, then=RAN, waiting=()):
     """`Rolls` driven as e2e/failover/run.py drives it over a rollback and
-    the upgrade after it, two looks each: the second upgrade's checks."""
+    the upgrade after it, two looks each: the second upgrade's checks.
+    `waiting` is what a read of the copy gives in the second upgrade while
+    it waits to start again: its ended container's lines."""
     looks = [[copy(2, ran=("2026-12-26T05:37:28Z",) * 2)], [copy(3)], [copy(3, uid=again)],
              [copy(second, uid=again, going=True, ran=then)]]
     now = {"at": 0, "waited": 0}
@@ -75,6 +90,7 @@ def both_rolls(held=("conductor",), second=4, again=UID, then=RAN):
                 for c, held_by in (("bor", "bor-old-1_17"), ("conductor", ""))]}))
         # The rollback read the ended container's words; the second upgrade, the pod going, none.
         lines = [AHEAD] if "--previous" in args and now["at"] == 1 else []
+        lines = list(waiting) if "--previous" not in args and now["at"] == 2 else lines
         return SimpleNamespace(returncode=0 if lines else 1, stdout="\n".join(lines))
     run = rolls.Rolls("ns", "fo", FULL, OURS, ("bor", "conductor"), ("bor", "conductor"), run=kubectl,
                       say=lambda line: None, threaded=False, published=lambda: "", kept_at=None,
@@ -151,5 +167,38 @@ def a_restart_the_rollback_judged_is_not_judged_again_and_any_other_is(holds):
         holds(len(restarted(both_rolls(**how)[0])) == 1, True, f"planted: {what} fails")
 
 
+def the_judged_end_stands_where_the_second_upgrades_watch_read_its_words_too(holds):
+    """PR CI 52677435146: no last words read at the restart, the rollback's
+    verdict of that same container the ruled one, and the watch's own lines
+    of it, within its times, saying the schema too. The record stood only
+    where the watch had read nothing of it or something else."""
+    red = {"who": WHO_52677435146, "uid": UID_52677435146, "ran": RAN_52677435146}
+    record = rolled_back(said=(AHEAD_52677435146,), **red)
+    holds(list(record) == [(UID_52677435146, "conductor", 3)] and not record[(UID_52677435146, "conductor", 3)]["verdict"],
+          True, f"the rollback's record of the red run's copy, at restart count 3 ({record})")
+    way, unshown = upgraded_again(record, kept=[AHEAD_52677435146], **red)
+    holds((way, unshown) == ("kept", ""), True, "the red run's figures: no last words read, the rollback's verdict of that "
+          f"container the ruled one, and the watch's own line of it within its times saying the schema ({way!r}, {unshown})")
+    # The words the watch read are judged, by the kubelet's times; none is passed for being there.
+    for what, how, why in (
+            ("no record of the rollback's", {"record": {}}, "left no verdict"),
+            ("a record of another container, by its times", {"ran": ("2026-12-30T04:48:44Z",) * 2}, "and this one ran"),
+            ("a record that is not the ruled one", {"record": rolled_back(said=(OTHER.replace("2026-12-26T05:37:53", "2026-12-30T04:48:23"),), **red)}, "the rollback's verdict"),
+            ("last words read that say something else", {"said": [OTHER]}, "say something else")):
+        way, unshown = upgraded_again(how.pop("record", record), kept=[AHEAD_52677435146], **{**red, **how})
+        holds(way == "" and why in unshown, True, f"planted: {what}, the watch's line saying the schema, fails ({unshown})")
+    late = AHEAD_52677435146.replace("04:48:23", "04:48:44")
+    way, unshown = upgraded_again({}, said=[rolls.UNRETRIEVABLE + " for containerd://2b99"], kept=[late], **red)
+    holds(way == "" and "no line of this container within its times" in unshown, True,
+          f"planted: a line saying the schema outside the ended container's times shows nothing ({unshown})")
+    # Through `Rolls`: the second upgrade's first look reads the waiting copy's line, and the restart is allowed by it.
+    s, _ = both_rolls(waiting=(AHEAD,))
+    holds(restarted(s) == [] and any("by words the watch read of that container" in note and "1 by words" in note
+                                     for note in s.noted), True,
+          f"the two rolls, the waiting copy's line read at the second's first look: allowed, by those words ({s.failed()} {s.noted})")
+    holds(len(restarted(both_rolls(waiting=(AHEAD,), held=())[0])) == 1, True, "planted: the same, the rollback holding nothing, fails")
+
+
 def self_test(holds):
     a_restart_the_rollback_judged_is_not_judged_again_and_any_other_is(holds)
+    the_judged_end_stands_where_the_second_upgrades_watch_read_its_words_too(holds)

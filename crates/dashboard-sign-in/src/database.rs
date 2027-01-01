@@ -149,8 +149,7 @@ impl Database {
         // bounds (the resilience spec's section 10a).
         meridian_changes::serving::applied(&mut config);
         let manager = r2d2_postgres::PostgresConnectionManager::new(config, tls);
-        let pool = meridian_changes::pool(pool_size)
-            .build(manager)
+        let pool = meridian_changes::built(meridian_changes::pool(pool_size), manager)
             .map_err(|failed| format!("{failed}"))?;
         Ok(Self { pool })
     }
@@ -213,8 +212,7 @@ impl Database {
     }
 
     pub fn conn(&self) -> Result<Connection, String> {
-        self.pool
-            .get()
+        meridian_changes::answering::from_pool(&self.pool)
             .map_err(|failed| format!("no connection to the dashboard's database: {failed}"))
     }
 }
@@ -324,5 +322,23 @@ mod tests {
         }
         let versions: Vec<i64> = THEN.iter().map(|(version, _)| *version).collect();
         assert_eq!(versions, [8, 16]);
+    }
+
+    /// Nothing listens on port 1: the dashboard's database is not connected
+    /// once the pool's own wait for a session is over, no sooner, by the
+    /// pool's words. Its pool keeps no session open for nothing, so it would
+    /// be built all the same: the one session connecting proves refuses it.
+    #[test]
+    fn a_database_that_refuses_is_not_connected() {
+        let asked = std::time::Instant::now();
+        let refused = Database::connect("postgres://nobody@127.0.0.1:1/none", 4)
+            .err()
+            .expect("no session: no database");
+        let waited = asked.elapsed().as_secs();
+        assert!((25..=45).contains(&waited), "the pool's wait: {waited} s");
+        assert!(
+            refused.contains("timed out waiting for connection"),
+            "{refused}"
+        );
     }
 }
