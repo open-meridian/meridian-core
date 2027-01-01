@@ -228,8 +228,14 @@ impl PostgresStore {
 
     /// Follow the database's timeline on `conn` for this writer (M2 4.6):
     /// the pair it holds compared with its group's row, one look at a time.
-    /// Nothing where it writes under no token.
+    /// Nothing where it writes under no token. Once begun it is ended by no
+    /// request's deadline: a seat taken again is raised, whoever's ask
+    /// looked.
     pub(super) fn follow_on(&self, conn: &mut Connection) -> Result<Timeline> {
+        meridian_changes::answering::for_others(|| self.followed_on(conn))
+    }
+
+    fn followed_on(&self, conn: &mut Connection) -> Result<Timeline> {
         let _alone = self.watch.alone();
         let (mine, held) = self.fence.pair();
         let sent = self.fence.sent_on();

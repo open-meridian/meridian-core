@@ -123,8 +123,9 @@ fn callers_end() -> Option<Deadline> {
 }
 
 /// `ask` made on this thread for other requests too, a batch's by its
-/// leader, or for none, a sweep's: no wait of it ends by the deadline this
-/// thread has, which is not theirs, and it knows of none. One set inside it
+/// leader, or for none, a sweep's; or what follows an act's first write,
+/// which its request's time does not end. No wait of it ends by the deadline
+/// this thread has, and it knows of none. One set inside it
 /// is its own, for a hold ([`crate::moves::hold_now`]), and ends no wait for
 /// a session still.
 pub fn for_others<T>(ask: impl FnOnce() -> T) -> T {
