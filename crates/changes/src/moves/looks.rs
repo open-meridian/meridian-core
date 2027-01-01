@@ -70,7 +70,7 @@ impl Wake {
 /// `sweep` run at once and again each [`next_look`] after it ends, or as
 /// `wake` is told, off the runtime's threads; it answers its
 /// [`Swept::standing`]. A woken one that did not read the record's moves
-/// left one standing: the one it was woken for.
+/// left one standing: the one it was woken for, whose hold is its own.
 pub async fn sweep_forever(
     hold: Duration,
     wake: Wake,
@@ -83,6 +83,8 @@ pub async fn sweep_forever(
             .await
             .unwrap_or(None)
             .or(woken.then_some(1));
+        // What it was woken for has a hold of its own, whatever stood before.
+        since = since.filter(|_| !woken);
         let (wait, first) = next_look(standing, since, meridian_clock::moment(), hold);
         since = first;
         woken = tokio::select! {
@@ -253,6 +255,20 @@ mod tests {
             .await;
             assert_eq!(seen, expected, "{then:?}");
         }
+    }
+
+    /// Woken past an older move's hold, that move standing still: what it was
+    /// woken for has a hold of its own, from the wake.
+    #[tokio::test(start_paused = true)]
+    async fn a_wake_past_an_older_moves_hold_has_a_hold_of_its_own() {
+        let wake = Wake::default();
+        let told = wake.clone();
+        tokio::spawn(async move {
+            meridian_clock::wait(Duration::from_secs(30)).await;
+            told.wake();
+        });
+        let seen = looks_woken(Duration::from_secs(95), wake, |_| Some(1)).await;
+        assert_eq!(seen, [0, 2, 4, 6, 30, 32, 34, 36]);
     }
 
     /// Any number of wakes while it sweeps, or before it does, make one
