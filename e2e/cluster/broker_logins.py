@@ -96,15 +96,22 @@ def ready(pod):
     return any(c["type"] == "Ready" and c["status"] == "True" for c in pod.get("status", {}).get("conditions") or [])
 
 
-def shared_faults(users, pods, theirs):
-    """Why the rolled-back release does not serve on SHARED: a ready store's
-    pod of its images (`theirs`) on another user or none; no such pod."""
+def had(component, before):
+    """The login a store of the release before signed in with: its own, where
+    the Secrets held one `before` the upgrade (from 32.1 on), else SHARED."""
+    return component if component + PASSWORD in before else SHARED
+
+
+def rolled_back_faults(users, pods, theirs, before):
+    """Why the rolled-back release does not serve on the logins it `had`: a
+    ready store's pod of its images (`theirs`) on another user or none; no
+    such pod."""
     serving = [((p["metadata"].get("labels") or {}).get("meridian.dev/component"), p["metadata"]["name"]) for p in pods
                if ready(p) and not p["metadata"].get("deletionTimestamp")
                and any(c["image"] in theirs for c in p["spec"]["containers"])]
     serving = [who for who in serving if who[0] in STORES]
     return [f"{who[1]} is signed in as {', '.join(sorted(users.get(who, ()))) or 'nobody'}"
-            for who in serving if users.get(who) != {SHARED}] + ([] if serving else ["no store's pod is ready"])
+            for who in serving if users.get(who) != {had(who[0], before)}] + ([] if serving else ["no store's pod is ready"])
 
 
 def seats(leases, pods, theirs):
@@ -220,9 +227,10 @@ class Logins:
         moved = changed(self.first, now)
         self.s.check(not moved, "rolled back: each of the four stores' passwords is the one the first upgrade made"
                      + (f" (changed or gone: {', '.join(moved)})" if moved else ""))
-        faults = self._settles(lambda users, pods: shared_faults(users, pods, self.theirs))
+        faults = self._settles(lambda users, pods: rolled_back_faults(users, pods, self.theirs, self.before))
+        wanted = " or ".join(sorted({SHARED if had(store, self.before) == SHARED else "itself" for store in STORES}))
         self.s.check(not faults, f"rolled back: every ready store's pod of the published release is signed in as "
-                     f"{SHARED}" + (f" ({'; '.join(faults[:6])})" if faults else ""))
+                     f"{wanted}, as before the upgrade" + (f" ({'; '.join(faults[:6])})" if faults else ""))
 
     def upgraded_again(self):
         now = held(self.kubectl, self.secret)

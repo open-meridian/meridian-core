@@ -62,14 +62,19 @@ class TheStoresBrokerLogins(unittest.TestCase):
         self.assertEqual(faults(OWN, kept), ["bor-kept is signed in as nobody"])
         self.assertEqual(faults(OWN, pods + [pod("bor", "bor-old", "ip-old", going=True)]), [])
 
-    def test_the_rolled_back_release_serves_on_the_shared_login(self):
+    def test_the_rolled_back_release_serves_on_the_logins_it_had(self):
         pods = [pod("bor", image="theirs"), pod("lake", image="ours")]
 
-        def faults(pods, **users):
-            return logins.shared_faults(logins.signed_in(said(**users), pods), pods, {"theirs"})
+        def faults(pods, before=OLD, **users):
+            return logins.rolled_back_faults(logins.signed_in(said(**users), pods), pods, {"theirs"}, before)
         self.assertEqual(faults(pods, bor="runtime"), [])
         self.assertEqual(faults(pods, lake="lake"), ["bor-0 is signed in as nobody"])
         self.assertEqual(faults([pod("bor", image="theirs", ready=False)], bor="runtime"), ["no store's pod is ready"])
+        self.assertEqual(faults(pods, bor="bor"), ["bor-0 is signed in as bor"], "its release had no login of its own")
+        # A release whose stores had their own before the upgrade: never the shared one again.
+        self.assertEqual(faults(pods, NEW, bor="bor"), [])
+        self.assertEqual(faults(pods, NEW, bor="runtime"), ["bor-0 is signed in as runtime"])
+        self.assertEqual(faults(pods, NEW, bor="lake"), ["bor-0 is signed in as lake"])
 
     def test_the_two_secrets_are_read_as_one(self):
         def kubectl(kept, *asked):
@@ -84,12 +89,13 @@ class TheStoresBrokerLogins(unittest.TestCase):
         with self.assertRaises(AssertionError):
             logins.held(partial(kubectl, {"b-stores": FOUR}), "b")
 
-    def over(self, *steps):
+    def over(self, *steps, back="runtime"):
         """The checks over the two Secrets as each step finds them: before,
-        upgraded, rolled back, upgraded again."""
+        upgraded, rolled back (its stores signed in as `back`, or each as
+        itself), upgraded again."""
         s, turns, now = Checks(), iter(steps), {}
         pods = [pod(store, image="ghcr.io/x/meridian-runtime:1") for store in logins.STORES]
-        users = [said(**OWN), said(**dict.fromkeys(OWN, "runtime")), said(**OWN)]
+        users = [said(**OWN), said(**(dict.fromkeys(OWN, back) if back else OWN)), said(**OWN)]
 
         def kubectl(*asked):
             if "leases.coordination.k8s.io" in asked:
@@ -119,6 +125,9 @@ class TheStoresBrokerLogins(unittest.TestCase):
         self.assertEqual(len(self.over(OLD, NEW, anew, NEW)), 1)
         self.assertEqual(len(self.over(OLD, NEW, {**NEW, "runtime": "x"}, NEW)), 1)
         self.assertEqual(len(self.over(OLD, NEW, NEW, {**NEW, "runtime-password": "x"})), 1)
+        # From a release that has the four already (0.1.1057 on).
+        self.assertEqual(self.over(NEW, NEW, NEW, NEW, back=None), [])
+        self.assertEqual(len(self.over(NEW, NEW, NEW, NEW)), 1, "rolled back onto the shared login")
 
     def test_the_book_run_ahead_is_given_the_login_it_reads(self):
         held, applied = {"b": OLD, "b-stores": FOUR}, []
