@@ -7,9 +7,10 @@
 //! statement delays: the empty query a session is given at checkout, a
 //! connection being opened, or one look, started by a waiter that finds no
 //! free session and has heard nothing for the bound ([`Sessions::get`]) and
-//! made on a thread of its own, under no caller's time. A statement marks
-//! nothing, nor does a check its caller's time cuts short: its session is
-//! closed, and a look started as its caller leaves. Heard is the server's:
+//! made on a thread of its own, under no caller's time: the waiter leaves it
+//! at its own end, or with the bound of a check already out. A statement
+//! marks nothing, nor does a check its caller's time cuts short: its session
+//! is closed, and a look started as its caller leaves. Heard is the server's:
 //! its bytes, its reset or its close, not a wait this member or its kernel
 //! ends. While it is not answering, asks are refused at once by its name, one
 //! at a time let through to look.
@@ -308,6 +309,12 @@ impl Answers {
         said.quiet = Deadline::after(ANSWERS_WITHIN);
     }
 
+    /// The end of the bound of a check already sent and unanswered: none
+    /// where none is out.
+    fn check_out(&self) -> Option<Deadline> {
+        self.said().unanswered
+    }
+
     /// Whether nothing was heard from it for the bound, asked or not.
     fn quiet(&self) -> bool {
         self.said().quiet.left().is_zero()
@@ -515,7 +522,7 @@ impl Sessions {
         let by_request = sooner.is_some() && request == Some(true);
         let end = sooner.unwrap_or_else(|| Deadline::after(wait));
         if self.answers.refusal().is_some() {
-            self.look()?;
+            self.look(None)?;
         }
         if by_request && end.left().is_zero() {
             return Err(NoSession::TimeEnded(CALLERS_TIME_ENDED.into()));
@@ -550,8 +557,11 @@ impl Sessions {
             if let Some(why) = self.answers.refusal() {
                 return Err(NoSession::NotAnswering(why));
             }
+            // Quiet ends before the bound of a check sent since it was last
+            // heard from: a look then is waited for until that bound ends.
+            // Waited for to its own end, this ask waited two.
             if self.answers.quiet() {
-                self.look()?;
+                self.look(self.answers.check_out())?;
             }
         }
         Err(match by_request {
@@ -565,9 +575,14 @@ impl Sessions {
 
     /// One look at the database outside the pool, waited for by the ask that
     /// starts it: refused by its name where it is not answering after that,
-    /// or while another's look is under way.
-    fn look(&self) -> Result<(), NoSession> {
-        self.opens.look_on(thread::Builder::new(), CHECKOUT.get());
+    /// or while another's look is under way. Beside a check `out` already it
+    /// is waited for until that check's bound ends, and is not made after.
+    fn look(&self, out: Option<Deadline>) -> Result<(), NoSession> {
+        if !spent(out) {
+            let ends = [CHECKOUT.get(), out].into_iter().flatten();
+            let waited = ends.min_by_key(Deadline::left);
+            self.opens.look_on(thread::Builder::new(), waited);
+        }
         match self.answers.refusal() {
             Some(why) => Err(NoSession::NotAnswering(why)),
             None => Ok(()),
@@ -621,9 +636,9 @@ impl Opens {
 
     /// [`Self::look`] on a thread of its own, where none is under way: it
     /// ends by itself, whoever started it, and is waited for here until
-    /// `callers`, its caller's own end, at most. One whose thread does not
-    /// start is no look, and marks nothing.
-    fn look_on(&self, thread: thread::Builder, callers: Option<Deadline>) {
+    /// `waited` at most. One whose thread does not start is no look, and
+    /// marks nothing.
+    fn look_on(&self, thread: thread::Builder, waited: Option<Deadline>) {
         let answers = self.watched.answers.as_ref();
         let Some(looking) = answers.and_then(Looking::begun) else {
             return;
@@ -639,14 +654,16 @@ impl Opens {
             tracing::warn!(%failed, "a look at a database was not started");
         }
         // Nothing is sent: the look's end closes the channel.
-        match callers {
+        match waited {
             Some(end) => drop(ended.recv_timeout(end.left())),
             None => drop(ended.recv()),
         }
     }
 
     /// A connection closed at the server's first byte, whatever it says, or
-    /// as a check ends.
+    /// as a check ends. Its bound is its own beside a check already out too:
+    /// one cut short there could leave a check nobody waits for, and mark a
+    /// database that answers.
     fn look(&self) {
         let mut config = self.config.clone();
         config.connect_timeout(ANSWERS_WITHIN);
