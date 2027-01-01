@@ -360,10 +360,14 @@ thread_local! {
 /// Run `answer` with the call's deadline known to it, the deadline being
 /// when its caller stops waiting.
 pub fn within_deadline<R>(deadline: Option<Instant>, answer: impl FnOnce() -> R) -> R {
-    let before = DEADLINE.with(|held| held.replace(deadline));
-    let answered = answer();
-    DEADLINE.with(|held| held.set(before));
-    answered
+    struct Before(Option<Instant>);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            DEADLINE.set(self.0);
+        }
+    }
+    let _before = Before(DEADLINE.replace(deadline));
+    answer()
 }
 
 /// The deadline of the call this thread answers, where its caller said one.
@@ -414,10 +418,14 @@ pub fn answered_by_primary() -> bool {
 }
 
 fn answering<R>(asked: &Watermark, from_primary: bool, answer: impl FnOnce() -> R) -> R {
-    let before = ANSWERING.with(|held| held.replace(Some((asked.clone(), from_primary))));
-    let answered = answer();
-    ANSWERING.with(|held| *held.borrow_mut() = before);
-    answered
+    struct Before(Option<(Watermark, bool)>);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            ANSWERING.set(self.0.take());
+        }
+    }
+    let _before = Before(ANSWERING.replace(Some((asked.clone(), from_primary))));
+    answer()
 }
 
 /// Where a read held to its `read_after` is answered from.
@@ -1359,6 +1367,21 @@ mod tests {
 
     fn deadline_now_unset() -> Option<Instant> {
         deadline()
+    }
+
+    /// What a panic leaves by is restored behind it: the thread's next work
+    /// has no deadline of the call it ended, and answers no read of it.
+    #[test]
+    fn a_panic_leaves_no_deadline_and_no_read_on_its_thread() {
+        let panics = |answer: &dyn Fn()| {
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(answer));
+            assert!(caught.is_err());
+        };
+        panics(&|| within_deadline(Some(Instant::now()), || panic!("inside a call")));
+        assert_eq!(deadline(), None);
+        panics(&|| answering(&mark("P0", 7), true, || panic!("inside a read")));
+        assert_eq!(answering_after(), None);
+        assert!(!answering_from_primary());
     }
 
     #[test]

@@ -455,3 +455,17 @@ fn a_wait_made_for_others_too_does_not_end_at_ones_deadline() {
         assert!(given);
     });
 }
+
+/// A panic inside a request leaves its deadline on no thread: what the thread
+/// does next is given a session.
+#[test]
+fn a_panic_inside_a_request_refuses_no_later_work_of_its_thread() {
+    let (_server, pool) = idle(1, Duration::ZERO);
+    let now = std::time::Instant::now();
+    let caught = std::panic::catch_unwind(|| {
+        meridian_bus::read_after::within_deadline(Some(now), || panic!("inside a request"))
+    });
+    assert!(caught.is_err());
+    assert_eq!(meridian_bus::read_after::deadline(), None);
+    assert!(pool.get().is_ok());
+}
