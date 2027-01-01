@@ -119,6 +119,34 @@ fn what_asks_a_record_that_never_answers_is_refused_in_time() {
     drop(hangs);
 }
 
+/// The same reads made for a request whose caller waits 700 ms more, less
+/// than a silent record is waited for: each refused before its caller is
+/// gone.
+#[test]
+fn a_request_beside_a_silent_record_is_refused_before_its_caller_is_gone() {
+    const LEFT: Duration = Duration::from_millis(700);
+    let h = two_databases();
+    let hangs = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = hangs.local_addr().unwrap().port();
+    let never = format!("postgres://meridian@127.0.0.1:{port}/record?sslmode=disable");
+    let member = asking(&h, move || session(&never));
+    let late = |ask: fn(&Spread) -> Result<(), StoreError>| {
+        move |member: &Spread| {
+            let ends = Instant::now() + LEFT;
+            meridian_bus::read_after::within_deadline(Some(ends), || ask(member))
+        }
+    };
+    let placed = late(|member| {
+        member
+            .place_first("ACC-NEVER-SEEN", "ACC-NEVER-SEEN")
+            .map(drop)
+    });
+    refused_in(LEFT, "a first placement", &member, placed);
+    let needed = late(|member| member.placement_needed("ACC-NEVER-SEEN").map(drop));
+    refused_in(LEFT, "whether to place it", &member, needed);
+    drop(hangs);
+}
+
 /// The record falls silent as it is asked to write a first placement: the
 /// placement is refused within the bound the ownership statements have, and
 /// asked again once it answers, made. Before, it was waited for without a

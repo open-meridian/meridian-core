@@ -388,3 +388,60 @@ fn a_check_cut_short_ends_its_own_session_alone() {
     refused_in_time(&pool, SHORT / 5);
     assert_eq!(pool.pool.state().idle_connections, 3);
 }
+
+/// An ask by a request whose caller waits `left` more, the bus having said
+/// so: refused before its caller is gone.
+fn refused_before_its_caller_is_gone(left: Duration, ask: impl FnOnce() -> bool) {
+    let began = std::time::Instant::now();
+    let refused = meridian_bus::read_after::within_deadline(Some(began + left), ask);
+    let took = began.elapsed();
+    assert!(refused && took < left, "out {took:?} of {left:?}");
+}
+
+/// The wait for a free session, and a session's check, end before the
+/// deadline of the request they are made for, the time its answer needs to
+/// get back kept.
+#[test]
+fn a_requests_wait_for_a_session_ends_before_its_deadline() {
+    for idle in [false, true] {
+        let server = Stops::answering(Duration::ZERO);
+        let (pool, session) = server.pool(1);
+        let mut held = Some(session);
+        if idle {
+            held = None;
+        }
+        server.falls_silent();
+        refused_before_its_caller_is_gone(SHORT, || pool.get().is_err());
+        std::mem::forget(held);
+    }
+}
+
+/// What is asked on a session once it is given is not ended by the deadline
+/// of the request: a write's statement and its COMMIT are answered.
+#[test]
+fn a_requests_statement_is_not_ended_by_its_deadline() {
+    let (_server, pool) = idle(1, SHORT);
+    let mut session = pool.get().unwrap();
+    let now = std::time::Instant::now();
+    meridian_bus::read_after::within_deadline(Some(now), || session.simple_query("")).unwrap();
+    assert!(now.elapsed() >= SHORT);
+}
+
+/// A wait made for others' requests too ends at none of theirs: the one
+/// that asks for them all is not theirs to be refused by.
+#[test]
+fn a_wait_made_for_others_too_does_not_end_at_ones_deadline() {
+    let server = Stops::answering(Duration::ZERO);
+    let (pool, session) = server.pool(1);
+    thread::scope(|threads| {
+        threads.spawn(move || {
+            thread::sleep(SHORT);
+            drop(session);
+        });
+        let now = std::time::Instant::now();
+        let given = meridian_bus::read_after::within_deadline(Some(now), || {
+            for_others(|| pool.get().is_ok())
+        });
+        assert!(given);
+    });
+}

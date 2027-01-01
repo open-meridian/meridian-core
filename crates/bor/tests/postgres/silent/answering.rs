@@ -232,3 +232,32 @@ fn an_ask_given_up_on_is_ended_and_leaves_the_count() {
     let answered = ask(&asks);
     assert!(matches!(answered, Ok(Ok(_))), "{:?}", answered.err());
 }
+
+/// A request to a silent database is refused before its caller is gone,
+/// however little it waits, and marks it: the next ask is refused by the
+/// database's name.
+#[test]
+fn a_request_to_a_silent_database_is_refused_before_its_caller_is_gone() {
+    const LEFT: Duration = Duration::from_millis(700);
+    let (url, _made) = isolated();
+    PostgresStore::connect(&url, 1)
+        .unwrap()
+        .migrate(&meridian_clock::SystemClock)
+        .unwrap();
+    let silence = Silence::before(&url);
+    // Never dropped: a session with a server that never answers.
+    let store = PostgresStore::connect(&clear(&silence.through(&url)), 2).unwrap();
+    let store = std::mem::ManuallyDrop::new(store);
+    store.journal("ACC-LATE").unwrap();
+    silence.falls();
+    let late = || {
+        let began = Instant::now();
+        let read = || store.journal("ACC-LATE").map(drop);
+        let refused = meridian_bus::read_after::within_deadline(Some(began + LEFT), read);
+        assert!(began.elapsed() < LEFT, "{:?}", began.elapsed());
+        refused.expect_err("its database is silent").to_string()
+    };
+    late();
+    std::thread::sleep(ANSWERS_WITHIN);
+    assert!(late().contains(NOT_ANSWERING));
+}

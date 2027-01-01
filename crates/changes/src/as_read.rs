@@ -69,13 +69,21 @@ static ASKING: AtomicUsize = AtomicUsize::new(0);
 /// never answers refuses no read of the record.
 static LOOKING: AtomicUsize = AtomicUsize::new(0);
 
-/// `ask`'s answer, waited for no longer than [`ANSWERS_WITHIN`]: past it the
-/// record is silent, and the ask is ended with its session
-/// just after ([`answering::given_up_at`]).
+/// What `ask` reads of the record, waited for no longer than
+/// [`ANSWERS_WITHIN`]: past it the record is silent, and the ask is ended
+/// with its session just after ([`answering::given_up_at`]). Nor past the end
+/// of the request it is read for ([`answering::read_within`]), taken here: the
+/// thread that reads does not know it. Never a change of the record.
 pub fn in_time<T: Send + 'static>(
     ask: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
-    answered(&ASKING, silent, ask)
+    let within = answering::read_within(ANSWERS_WITHIN);
+    answered(&ASKING, silent, within, ask)
+}
+
+/// [`ANSWERS_WITHIN`] from now, whoever asks.
+fn whole_bound() -> (Duration, Deadline) {
+    (ANSWERS_WITHIN, Deadline::after(ANSWERS_WITHIN))
 }
 
 /// What `look` reads of a store's other databases under a lock in one of
@@ -84,7 +92,7 @@ pub fn elsewhere_in_time<T: Send + 'static>(
     look: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, String> {
     let words = |failed: &str| format!("the store's other databases were not read: {failed}");
-    answered(&LOOKING, words, move || Ok(look()))
+    answered(&LOOKING, words, whole_bound(), move || Ok(look()))
 }
 
 /// The asks of one of a store's databases not answered yet, counted for it
@@ -94,24 +102,26 @@ pub struct Asks(Arc<Mutex<BTreeMap<u64, Deadline>>>);
 
 impl Asks {
     /// What `look` reads of this database, its connection's checkout with
-    /// it, waited for no longer than [`ANSWERS_WITHIN`].
+    /// it, waited for no longer than [`ANSWERS_WITHIN`], nor than the request
+    /// it is read for has ([`answering::read_within`]).
     pub fn in_time<T: Send + 'static>(
         &self,
         look: impl FnOnce() -> T + Send + 'static,
     ) -> Result<T, String> {
-        self.within(ANSWERS_WITHIN, look)
+        let within = answering::read_within(ANSWERS_WITHIN);
+        one_of(each_within(within, ANSWERS_WITHIN, [(self, look)]))
     }
 
-    /// [`Self::in_time`], waited for no longer than `bound`, nor than its
-    /// caller's own time ([`answering::until`]).
+    /// [`Self::in_time`], of a change of this database: waited for no longer
+    /// than `bound`, nor than its caller's own time ([`answering::until`]),
+    /// and not ended by the request it is made for.
     pub fn within<T: Send + 'static>(
         &self,
         bound: Duration,
         look: impl FnOnce() -> T + Send + 'static,
     ) -> Result<T, String> {
-        each_within(bound, [(self, look)])
-            .next()
-            .unwrap_or_else(|| Err("not asked".into()))
+        let within = answering::within(bound);
+        one_of(each_within(within, bound, [(self, look)]))
     }
 
     /// What `read` reads in a session on the record `open` opens, which may
@@ -237,15 +247,21 @@ impl Drop for Ask {
 pub fn each_in_time<'a, T: Send + 'static, L: FnOnce() -> T + Send + 'static>(
     looks: impl IntoIterator<Item = (&'a Asks, L)>,
 ) -> impl Iterator<Item = Result<T, String>> {
-    each_within(ANSWERS_WITHIN, looks)
+    each_within(answering::within(ANSWERS_WITHIN), ANSWERS_WITHIN, looks)
 }
 
+fn one_of<T>(mut answers: impl Iterator<Item = Result<T, String>>) -> Result<T, String> {
+    answers.next().unwrap_or_else(|| Err("not asked".into()))
+}
+
+/// `looks` waited for `within` and until its end, each counted as given up
+/// on past its own `bound` alone.
 fn each_within<'a, T: Send + 'static, L: FnOnce() -> T + Send + 'static>(
+    (within, until): (Duration, Deadline),
     bound: Duration,
     looks: impl IntoIterator<Item = (&'a Asks, L)>,
 ) -> impl Iterator<Item = Result<T, String>> {
     let (answer, answers) = mpsc::channel();
-    let (within, until) = answering::within(bound);
     let own = Deadline::after(bound);
     let mut asked = 0;
     for (asks, look) in looks {
@@ -277,6 +293,7 @@ fn each_within<'a, T: Send + 'static, L: FnOnce() -> T + Send + 'static>(
 fn answered<T: Send + 'static>(
     asking: &'static AtomicUsize,
     silent: fn(&str) -> String,
+    (within, until): (Duration, Deadline),
     ask: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     struct Asking(&'static AtomicUsize);
@@ -285,13 +302,13 @@ fn answered<T: Send + 'static>(
             self.0.fetch_sub(1, Ordering::SeqCst);
         }
     }
+    in_its_callers_time(until).map_err(|spent| silent(&spent))?;
     let before = asking.fetch_add(1, Ordering::SeqCst);
     let asking = Asking(asking);
     if before >= UNANSWERED_AT_MOST {
         return Err(silent(&format!("{before} reads are not answered")));
     }
     let (answer, answered) = mpsc::channel();
-    let until = Deadline::after(ANSWERS_WITHIN);
     std::thread::Builder::new()
         .name("record-read".into())
         .spawn(move || {
@@ -304,7 +321,7 @@ fn answered<T: Send + 'static>(
     answered.recv_timeout(until.left()).unwrap_or_else(|_| {
         Err(silent(&format!(
             "not answered within {} ms",
-            ANSWERS_WITHIN.as_millis()
+            within.as_millis()
         )))
     })
 }
@@ -337,7 +354,7 @@ impl Drop for Kept {
             left.push(client);
             drop(left);
             // Its thread closes what is left once it has answered.
-            let _ = in_time(|| Ok(()));
+            let _ = answered(&ASKING, silent, whole_bound(), || Ok(()));
         }
     }
 }
@@ -415,10 +432,12 @@ impl AsRead {
 
     /// As [`Self::still`], for a move under way that asks between its parts,
     /// so as to end where its row or its seat changed and not at its let-go:
-    /// a record that does not answer ends nothing, the let-go asks again.
+    /// a record that does not answer, or that its request left no time to
+    /// ask, ends nothing, the let-go asks again.
     pub fn not_changed(&self) -> Result<(), String> {
         self.still().or_else(|why| match why {
             why if why.contains(seat::CONTROL_SILENT) => Ok(()),
+            why if why.contains(seat::CALLERS_TIME_SPENT) => Ok(()),
             why => Err(why),
         })
     }
@@ -558,6 +577,75 @@ mod tests {
         // Each dropped with nothing said, whichever thread had it.
         drop(open);
         assert_eq!(asked.recv(), Err(mpsc::RecvError), "asked");
+    }
+
+    /// A read of the record's row made for a request ends before the
+    /// request's deadline, whoever counts it; spent, the record is not asked,
+    /// and is not called silent for it. A change of the record does not end
+    /// by that deadline: its answer is waited for.
+    #[test]
+    fn a_requests_read_of_the_record_ends_before_its_deadline() {
+        const SLOW: Duration = Duration::from_millis(600);
+        let asks = Asks::default();
+        let by = |left: u64, ask: &dyn Fn() -> Result<(), String>| {
+            let began = Instant::now();
+            let ends = began + Duration::from_millis(left);
+            let asked = meridian_bus::read_after::within_deadline(Some(ends), ask);
+            (asked, began.elapsed())
+        };
+        let slow = || std::thread::sleep(SLOW);
+        let reads: [&dyn Fn() -> Result<(), String>; 2] =
+            [&|| in_time(move || Ok(slow())), &|| {
+                asks.in_time(slow).map_err(|why| silent(&why))
+            }];
+        for read in reads {
+            let (refused, took) = by(500, read);
+            assert!(refused.is_err() && took < Duration::from_millis(500));
+            let (refused, _) = by(0, read);
+            let words = refused.unwrap_err();
+            assert!(words.contains(seat::CALLERS_TIME_SPENT), "{words}");
+            assert!(!words.contains(seat::CONTROL_SILENT), "{words}");
+        }
+        assert_eq!(by(0, &|| asks.within(ANSWERS_WITHIN, slow)).0, Ok(()));
+    }
+
+    /// A move that asks between its parts whether its row changed is not
+    /// ended by its request's time, as it is not by a silent record: the
+    /// act it goes on to asks again, and is refused.
+    #[test]
+    fn a_requests_time_spent_says_nothing_changed() {
+        let token = Token {
+            generation: 1,
+            epoch: 1,
+        };
+        let row = Assigned {
+            writer_group: 0,
+            database: Some(0),
+            moving_to: None,
+            token,
+            closed_sequence: None,
+            item_epoch: None,
+        };
+        let seat = Seat {
+            store: "bor".into(),
+            writer_group: 0,
+            writer_groups: 1,
+        };
+        let item = Item {
+            store: "bor".into(),
+            item: "P0".into(),
+        };
+        let actor = Mover {
+            holder: "bor-0".into(),
+            seat: token,
+        };
+        let open: Arc<OpenRecord> = Arc::new(|| Err("asked".into()));
+        let read = AsRead::new(open, item, row, seat, actor);
+        meridian_bus::read_after::within_deadline(Some(Instant::now()), || {
+            let refused = read.still().unwrap_err();
+            assert!(refused.contains(seat::CALLERS_TIME_SPENT), "{refused}");
+            assert_eq!(read.not_changed(), Ok(()));
+        });
     }
 
     /// Asks ended by their callers refuse no other ask of a database that is

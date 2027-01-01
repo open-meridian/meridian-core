@@ -156,3 +156,69 @@ fn a_move_whose_let_go_the_record_never_answers_is_made_in_time() {
     let reader = reader(&a, record.open.clone(), &seated);
     assert_eq!(latest_keys(&reader, &a.dataset, &a.low).unwrap(), ["l0"]);
 }
+
+/// What `ask` refuses with, made for a request whose caller waits 700 ms
+/// more: before its caller is gone, and sooner than a silent database or
+/// record is given up on.
+fn refused_to_a_request(what: &str, ask: impl FnOnce() -> Result<(), StoreError>) -> String {
+    const LEFT: Duration = Duration::from_millis(700);
+    let began = std::time::Instant::now();
+    let refused = meridian_bus::read_after::within_deadline(Some(began + LEFT), ask);
+    let refused = refused.expect_err(what).to_string();
+    let took = began.elapsed();
+    assert!(took < LEFT, "{what}: {took:?}, {refused}");
+    refused
+}
+
+/// A write and a read whose database is silent are refused before their
+/// caller is gone, however little it waits, and mark it: the next ask is
+/// refused by its name, at once.
+#[test]
+fn a_request_to_a_silent_database_is_refused_before_its_caller_is_gone() {
+    let mut lake = Lake::new();
+    let (dataset, subject) = lake.standing_in(0, "late");
+    let silence = meridian_changes::scratch::silence::Silence::before(&lake.urls[0]);
+    lake.reached[0] = silence.through(&lake.urls[0]);
+    // Never dropped: a session with a server that never answers.
+    let (stores, member) = lake.fresh();
+    let (store, _member) = (stores[0].clone(), std::mem::ManuallyDrop::new(member));
+    write(&_member, &dataset, &subject, 2).unwrap();
+    silence.falls();
+    refused_to_a_request("a write", || write(&_member, &dataset, &subject, 3));
+    std::thread::sleep(meridian_changes::as_read::ANSWERS_WITHIN);
+    let named = refused_to_a_request("a read", || {
+        store.read(&first_day(&dataset, &subject)).map(drop)
+    });
+    assert!(
+        named.contains(meridian_changes::answering::NOT_ANSWERING),
+        "{named}"
+    );
+}
+
+/// A dataset's first write reads its row in the record: one that never
+/// answers refuses it before its caller is gone, and the same write is made
+/// once the record answers.
+#[test]
+fn a_first_write_beside_a_silent_record_is_refused_before_its_caller_is_gone() {
+    let lake = Lake::new();
+    let kept = seeded("lake_record_late", 2, &[]);
+    let record = Record::behind(&kept);
+    let (stores, _member) = lake.fresh();
+    let store = stores[0].clone();
+    store.places_through_record(record.open.clone(), mover_of(&kept));
+    let dataset = (0..)
+        .map(|n| unique(&format!("coinbase-1:late{n}")))
+        .find(|dataset| owner(dataset, 2) == 0)
+        .unwrap();
+    let begins = || {
+        let rows = vec![day(&dataset, "LCL-LATE", 1)];
+        store.record(&dataset, rows, 1_001).map(drop)
+    };
+    record.hangs_after(0);
+    let refused = refused_to_a_request("a first write", begins);
+    assert!(refused.contains(CONTROL_SILENT), "{refused}");
+    assert_eq!(lake.heads(0, &dataset), 0);
+    record.answers();
+    begins().unwrap();
+    assert_eq!(lake.rows(0, &dataset), 1);
+}

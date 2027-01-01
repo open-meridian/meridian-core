@@ -133,7 +133,12 @@ impl<T, R> Lane<T, R> {
             writes.push(waiting.write);
         }
         let count = writes.len();
-        let mut outcomes = run(writes).into_iter();
+        // Alone, it is this caller's own; of several, no one's time ends it.
+        let mut outcomes = match count {
+            1 => run(writes),
+            _ => crate::answering::for_others(|| run(writes)),
+        }
+        .into_iter();
         let own = outcomes.next().unwrap_or_else(&gone);
         for to in senders.into_iter().skip(1) {
             let _ = to.send(Turn::Done(outcomes.next().unwrap_or_else(&gone)));
@@ -184,6 +189,41 @@ impl<T, R> Drop for Leading<'_, T, R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A batch of several is not refused by the time its leader's request
+    /// has left: its leader asks for the others too. Alone, it is.
+    #[test]
+    fn a_batch_of_several_is_not_refused_by_its_leaders_deadline() {
+        let asked = |batch: Vec<u32>| -> Vec<bool> {
+            let asks = crate::as_read::Asks::default();
+            batch.iter().map(|_| asks.in_time(|| ()).is_ok()).collect()
+        };
+        let lane: Lane<u32, bool> = Lane::default();
+        let spent = |write| {
+            let now = Some(std::time::Instant::now());
+            meridian_bus::read_after::within_deadline(now, || {
+                lane.commit(write, 10, asked, || false)
+            })
+        };
+        assert!(!spent(0));
+        let (began, in_flight) = channel();
+        std::thread::scope(|threads| {
+            let lane = &lane;
+            threads.spawn(move || {
+                let both_wait = |batch: Vec<u32>| {
+                    began.send(()).unwrap();
+                    while lane.waiting() < 2 {
+                        std::thread::yield_now();
+                    }
+                    batch.iter().map(|_| true).collect()
+                };
+                lane.commit(1, 10, both_wait, || false)
+            });
+            in_flight.recv().unwrap();
+            let two = [2, 3].map(|write| threads.spawn(move || spent(write)));
+            assert_eq!(two.map(|led| led.join().unwrap()), [true, true]);
+        });
+    }
 
     #[test]
     fn a_write_at_an_idle_partition_is_its_own_batch() {

@@ -61,6 +61,9 @@ pub const NO_ANSWER_IN_TIME: &str = "no answer came in the time the ask is given
 thread_local! {
     /// The end of the time this thread's asks are given ([`until`]).
     static UNTIL: Cell<Option<Deadline>> = const { Cell::new(None) };
+    /// Whether what this thread asks is for other requests too
+    /// ([`for_others`]).
+    static FOR_OTHERS: Cell<bool> = const { Cell::new(false) };
     /// Whether what this thread asks is a session's check, given its bound.
     static CHECKS: Cell<bool> = const { Cell::new(false) };
     /// Whether the session this thread gives back is to be closed.
@@ -82,16 +85,49 @@ pub fn ends() -> bool {
 /// `bound` from now and its end, or what is left of this thread's asks where
 /// that is sooner, for what is asked for it on another.
 pub fn within(bound: Duration) -> (Duration, Deadline) {
-    match UNTIL.get().map(|end| (end.left(), end)) {
+    sooner_of(bound, UNTIL.get())
+}
+
+/// [`within`], of a read made for the request this thread answers: no longer
+/// than that request has ([`callers_end`]). Never of a change, whose answer
+/// is waited for once it is sent.
+pub(crate) fn read_within(bound: Duration) -> (Duration, Deadline) {
+    sooner_of(bound, callers_end())
+}
+
+fn sooner_of(bound: Duration, end: Option<Deadline>) -> (Duration, Deadline) {
+    match end.map(|end| (end.left(), end)) {
         Some(sooner) if sooner.0 < bound => sooner,
         _ => (bound, Deadline::after(bound)),
     }
 }
 
 /// When whoever waits for what this thread asks stops waiting, where that is
-/// known.
+/// known: its asks' own end ([`until`]), or the deadline of the request it
+/// answers, less the time the answer needs to get back, where that is
+/// sooner. What is asked before anything is sent ends then: a session's wait
+/// and its check, and a read of the record. A statement ends by [`until`]
+/// alone.
 fn callers_end() -> Option<Deadline> {
-    UNTIL.get()
+    let request = match FOR_OTHERS.get() {
+        true => None,
+        false => meridian_bus::read_after::deadline(),
+    };
+    let request = request.map(|at| {
+        let left = meridian_bus::routing::hold_budget(Deadline::at(at).left());
+        Deadline::after(left)
+    });
+    let ends = [UNTIL.get(), request].into_iter().flatten();
+    ends.min_by_key(Deadline::left)
+}
+
+/// `ask` made on this thread for other requests too, a batch's by its
+/// leader: no wait of it ends by the deadline of the request this thread
+/// answers, which the others do not have.
+pub fn for_others<T>(ask: impl FnOnce() -> T) -> T {
+    let before = FOR_OTHERS.replace(true);
+    let _before = Restores(|| FOR_OTHERS.set(before));
+    ask()
 }
 
 /// Whether nothing is left until `end`, where there is one.
@@ -100,14 +136,18 @@ fn spent(end: Option<Deadline>) -> bool {
 }
 
 fn ended_at<T>(end: Deadline, ask: impl FnOnce() -> T) -> T {
-    struct Before(Option<Deadline>);
-    impl Drop for Before {
-        fn drop(&mut self) {
-            UNTIL.set(self.0);
-        }
-    }
-    let _before = Before(UNTIL.replace(Some(end)));
+    let before = UNTIL.replace(Some(end));
+    let _before = Restores(|| UNTIL.set(before));
     ask()
+}
+
+/// What this thread held before an ask, restored however it is left.
+struct Restores<F: FnMut()>(F);
+
+impl<F: FnMut()> Drop for Restores<F> {
+    fn drop(&mut self) {
+        (self.0)();
+    }
 }
 
 /// This thread's asks, for one waited for elsewhere until `given_up`, ended
@@ -395,7 +435,8 @@ impl Sessions {
     }
 
     /// A session that has answered its check, waited for `wait` at most, in
-    /// the order asked, and no longer than its caller's own time ([`until`]).
+    /// the order asked, and no longer than its caller waits ([`until`]; the
+    /// deadline of the request this thread answers).
     /// Its database not answering, then or meanwhile, it is refused by name;
     /// held up by the pool alone, by itself.
     pub fn get_timeout(&self, wait: Duration) -> Result<Session, NoSession> {
