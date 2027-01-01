@@ -62,6 +62,7 @@ mod shares;
 mod shown;
 mod stamped;
 pub(crate) mod whole;
+use answering::unavailable;
 pub use conservation::{conservation_is_on, conservation_once};
 pub(crate) use heads::{not_changed, past_the_count, raised_again};
 pub use seed::SeedHeld;
@@ -4807,20 +4808,6 @@ fn apply_migrations(conn: &mut Connection, clock: &dyn meridian_clock::Clock) ->
 
 fn unreadable(failed: prost::DecodeError) -> StoreError {
     StoreError::Unavailable(format!("a record of the book did not read: {failed}"))
-}
-
-fn unavailable(failed: impl std::error::Error + 'static) -> StoreError {
-    use meridian_changes::answering::NoSession;
-    let refused: &(dyn std::error::Error + 'static) = &failed;
-    if let Some(NoSession::NoneFree(why)) = refused.downcast_ref() {
-        return StoreError::Overloaded(why.clone());
-    }
-    // With each cause, because this driver's own message for most failures
-    // is the words "db error" and everything useful is one level down; and
-    // its SQLSTATE, so a query cancelled at the serving session's
-    // statement_timeout is answered with this component's own refusal for
-    // load (the resilience spec's section 10a).
-    StoreError::Unavailable(meridian_changes::serving::described(&failed))
 }
 
 /// Raise the epoch of every partition `groups`' group owns in `tx` -- every
