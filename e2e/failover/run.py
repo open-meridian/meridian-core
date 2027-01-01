@@ -9963,8 +9963,7 @@ def went_forward(began):
 # The ha upgrade run's three rolls, each watched and held to its rules
 # (rolls.py): the leased stores, of which the launcher's writer is never
 # stepped down by the broker's refusal (crates/member/src/member/refused.rs).
-ROLLS = rolls_going.Rolls(NAMESPACE, RELEASE, FULL, IMAGE, STORES, [c for c in STORES if c != "launcher"],
-                          published=lambda: next(iter(PUBLISHED[2:]), ""))
+ROLLS = rolls_going.Rolls(NAMESPACE, RELEASE, FULL, IMAGE, STORES, [c for c in STORES if c != "launcher"])
 
 
 def upgraded_from_published(s):
@@ -10085,7 +10084,7 @@ def upgraded_from_published(s):
     s.check(not stale, f"after: no container runs a published image ({'; '.join(stale[:4]) or 'none'})")
     s.check(chart_restricted.cluster(NAMESPACE, FULL) == 0,
             "after: every pod the API server would refuse at Pod Security's restricted level is one the exceptions list")
-    logins.upgraded((roll, next(iter(PUBLISHED[2:]), "")))
+    logins.upgraded()
     answers_said(s, roll)
     standing_by_this_release(s)
     refused_nothing_on_its_connection(s)
