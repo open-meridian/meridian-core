@@ -63,8 +63,8 @@ impl Silent {
         }
         let answered = ask();
         if let Err(StoreError::Unavailable(words) | StoreError::RecordUnread(words)) = &answered {
-            let answers = || self.open.as_ref().is_some_and(as_read::answers);
-            self.record = is_silent(words) && (waits == WaitsFor::Nothing || !answers());
+            self.record =
+                is_silent(words) && !as_read::held_there(self.open.as_ref(), waits, words);
             if self.record {
                 tracing::warn!(%words, "the ownership record did not answer: this sweep asks it no more, and the next asks it");
             }
@@ -102,6 +102,28 @@ mod tests {
             assert!(!sweep.record, "{words}");
         }
         assert!(sweep.ask_record(WaitsFor::Nothing, || Ok(())).is_ok());
+    }
+
+    /// An ask that waits for a row and ran out of its time is told from the
+    /// record's silence by one more; one refused its session waited for none.
+    #[test]
+    fn only_an_ask_that_ran_out_of_its_time_is_followed_by_another() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for (words, more) in [
+            ("no session within its bound", 0),
+            ("not answered within 750 ms", 1),
+        ] {
+            let opened = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&opened);
+            let open: Arc<OpenRecord> = Arc::new(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Err("none".into())
+            });
+            let mut sweep = Silent::of(Some(&open));
+            let _ = sweep.ask_by_record(WaitsFor::ARow, || refused(&silent(words)));
+            assert!(sweep.record, "{words}");
+            assert_eq!(opened.load(Ordering::SeqCst), more, "{words}");
+        }
     }
 
     /// One of the book's databases silent is not the record's silence: the

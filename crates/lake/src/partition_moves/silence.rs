@@ -67,9 +67,8 @@ impl Silent {
         }
         let answered = ask();
         if let Err(StoreError::Unavailable(words) | StoreError::RecordUnread(words)) = &answered {
-            let answers = || self.open.as_ref().is_some_and(as_read::answers);
-            self.record =
-                words.contains(CONTROL_SILENT) && (waits == WaitsFor::Nothing || !answers());
+            self.record = words.contains(CONTROL_SILENT)
+                && !as_read::held_there(self.open.as_ref(), waits, words);
             if self.record {
                 tracing::warn!(%words, "the ownership record did not answer: this sweep asks it no more, and the next asks it");
             }

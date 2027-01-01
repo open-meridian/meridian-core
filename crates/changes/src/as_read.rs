@@ -87,9 +87,22 @@ pub enum WaitsFor {
     ARow,
 }
 
+/// What an ask given up on unanswered says: its time ran out, whatever it
+/// waited for.
+const GIVEN_UP: &str = "not answered within";
+
+/// Whether `words`, the record's silence by what an ask that `waits` was
+/// told, are of a row held there and not of the record: the ask ran out of
+/// its time, and the record `open` opens answers one that waits for none. A
+/// session refused or lost waited for no row.
+pub fn held_there(open: Option<&Arc<OpenRecord>>, waits: WaitsFor, words: &str) -> bool {
+    let ran_out = words.contains(GIVEN_UP) || words.contains(crate::serving::CANCELLED);
+    waits == WaitsFor::ARow && ran_out && open.is_some_and(answers)
+}
+
 /// Whether the record answers an ask that waits for no row, in the time a
-/// read of it has: what tells one that is silent from a row held there.
-pub fn answers(open: &Arc<OpenRecord>) -> bool {
+/// read of it has.
+fn answers(open: &Arc<OpenRecord>) -> bool {
     let open = Arc::clone(open);
     let asked = in_time(move || {
         let mut client = opened(&*open)?;
@@ -195,7 +208,7 @@ impl Asks {
                 Ok(Some(read)) => return read,
                 Ok(None) => (within, until) = (lists_within, listed_by),
                 Err(_) => {
-                    let failed = format!("not answered within {} ms", within.as_millis());
+                    let failed = format!("{GIVEN_UP} {} ms", within.as_millis());
                     return Err(Unread::Failed(silent(&failed)));
                 }
             }
@@ -291,7 +304,7 @@ fn each_within<'a, T: Send + 'static, L: FnOnce() -> T + Send + 'static>(
     (0..asked).map(move |_| {
         answers
             .recv_timeout(until.left())
-            .unwrap_or_else(|_| Err(format!("not answered within {} ms", within.as_millis())))
+            .unwrap_or_else(|_| Err(format!("{GIVEN_UP} {} ms", within.as_millis())))
     })
 }
 
@@ -324,7 +337,7 @@ fn answered<T: Send + 'static>(
         .map_err(|failed| silent(&failed.to_string()))?;
     answered.recv_timeout(until.left()).unwrap_or_else(|_| {
         Err(silent(&format!(
-            "not answered within {} ms",
+            "{GIVEN_UP} {} ms",
             ANSWERS_WITHIN.as_millis()
         )))
     })
