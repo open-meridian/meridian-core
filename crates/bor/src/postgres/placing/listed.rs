@@ -56,10 +56,10 @@ impl PostgresStore {
             }
         });
         changed.map_err(|words| {
-            StoreError::RecordUnread(format!(
+            StoreError::RecordUnread(meridian_changes::serving::to_ask_again(format!(
                 "whether the book moved since the listing's first page cannot be read from the \
-                 record, in the control database: {words}: ask again"
-            ))
+                 record, in the control database: {words}"
+            )))
         })
     }
 }

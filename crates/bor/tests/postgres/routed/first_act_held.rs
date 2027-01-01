@@ -394,6 +394,22 @@ async fn an_act_whose_owners_read_finds_its_function_gone_is_not_told_to_ask_aga
     });
 }
 
+/// This member's login refused its right as it reads its owners again:
+/// neither act is told to ask again, which mends no grant, and each is told
+/// the right in the server's words. Before, each was told when to (CTO
+/// 1228e, 4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_act_whose_member_lacks_its_right_on_the_record_is_not_told_to_ask_again() {
+    let (h, partition, [first, placed], _) = moved_home("ACC-S11-RIGHT").await;
+    blocking(move || {
+        let words = "permission denied for function ownership_items [sqlstate 42501]";
+        h.one.1.database(0).names_through_record(Arc::new(move || {
+            Err(meridian_changes::generation::Unread::NoRight(words.into()))
+        }));
+        acts_stand(&h, &partition, [&first, &placed], words);
+    });
+}
+
 /// Acts of the book's own at a partition let go and not switched: held for
 /// the switch. Switched to another group, the account is still not placed and
 /// they are to be asked again, never "not the owner", which the book's own

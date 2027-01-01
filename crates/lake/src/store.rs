@@ -323,7 +323,7 @@ impl StoreError {
             }
             // Delivered by the broker, and the ownership record unread (M2
             // 6.1): UNAVAILABLE, its retry-after.
-            StoreError::RecordUnread(_) if meridian_bus::routing::asked::delivered() => {
+            StoreError::RecordUnread(ref words) if meridian_changes::serving::retries(words) => {
                 meridian_bus::refusal_status_retrying(
                     meridian_bus::RefusalStatus::Unavailable,
                     meridian_changes::moves::HELD_RETRY_SECONDS,

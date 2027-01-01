@@ -15,19 +15,16 @@ pub struct Refused {
 }
 
 impl Refused {
-    /// As the bus says it. One a database or the record did not answer, or
-    /// the record refused for a right its login lacks, with a retry-after:
-    /// the check only reads, so the whole request is safe to send again. So
-    /// has one refused for load.
+    /// As the bus says it. One a database or the record did not answer with a
+    /// retry-after: the check only reads, so the whole request is safe to
+    /// send again. So has one refused for load.
     pub fn on_the_bus(&self) -> String {
         use meridian_changes::{moves, serving};
         if self.load {
             return StoreError::Overloaded(self.words.clone()).on_the_bus();
         }
         let unread = self.status == meridian_bus::RefusalStatus::Unavailable;
-        if unread
-            && (serving::is_unanswered(&self.words) || self.words.contains(serving::LACKS_A_RIGHT))
-        {
+        if unread && serving::is_unanswered(&self.words) {
             return meridian_bus::refusal_status_retrying(
                 self.status,
                 moves::HELD_RETRY_SECONDS,
@@ -225,4 +222,40 @@ pub fn serve(bus: &Arc<meridian_bus::Bus>, mover: &Arc<Mover>) {
             .encode_to_vec(),
         ))
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A request the record did not answer is told when to ask again; one
+    /// its login is refused a right for is told that right in words alone,
+    /// for asking again mends no grant (CTO 1228e, 4).
+    #[test]
+    fn a_right_lacked_is_not_told_when_to_ask_again() {
+        let refused = |words: &str| {
+            let refused = Refused {
+                status: meridian_bus::RefusalStatus::Unavailable,
+                field: "partition",
+                words: words.into(),
+                load: false,
+            };
+            meridian_bus::refusal_retry_after(&refused.on_the_bus())
+        };
+        let silent = meridian_changes::seat::silent("no route to host");
+        assert!(refused(&silent).is_some());
+        let lacks = meridian_changes::serving::LACKS_A_RIGHT;
+        for words in [lacks, "permission denied [sqlstate 42501]"] {
+            assert_eq!(refused(words), None, "{words}");
+        }
+        // Delivered, and as a write is told it.
+        meridian_bus::routing::asked::within_any(|| {
+            let told = |words: &str| {
+                let told = StoreError::RecordUnread(words.into()).on_the_bus();
+                meridian_bus::refusal_retry_after(&told)
+            };
+            assert!(told(&silent).is_some());
+            assert_eq!(told("permission denied [sqlstate 42501]"), None);
+        });
+    }
 }

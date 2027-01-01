@@ -381,15 +381,12 @@ impl StoreError {
 
     /// A refusal of a request before anything of it was recorded: where a
     /// database, or the ownership record, did not answer it
-    /// ([`meridian_changes::serving::is_unanswered`]), or the record's login
-    /// lacks its right, to be asked again whole ([`Self::RecordUnread`]);
-    /// any other as it is, for asking again does not end it.
+    /// ([`meridian_changes::serving::is_unanswered`]), to be asked again whole
+    /// ([`Self::RecordUnread`]); any other as it is, for asking again does
+    /// not end it.
     pub(crate) fn nothing_recorded(self) -> Self {
         match self {
-            StoreError::Unavailable(words)
-                if meridian_changes::serving::is_unanswered(&words)
-                    || words.contains(meridian_changes::serving::LACKS_A_RIGHT) =>
-            {
+            StoreError::Unavailable(words) if meridian_changes::serving::is_unanswered(&words) => {
                 StoreError::RecordUnread(words)
             }
             refused => refused,
@@ -468,7 +465,7 @@ impl StoreError {
             }
             // Delivered by the broker, and the ownership record unread (M2
             // 6.1): UNAVAILABLE, its retry-after.
-            StoreError::RecordUnread(_) if meridian_bus::routing::asked::delivered() => {
+            StoreError::RecordUnread(words) if meridian_changes::serving::retries(words) => {
                 meridian_bus::refusal_status_retrying(
                     meridian_bus::RefusalStatus::Unavailable,
                     crate::moves::HELD_RETRY_SECONDS,

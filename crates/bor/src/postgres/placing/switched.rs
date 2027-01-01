@@ -15,10 +15,9 @@ impl PostgresStore {
         placing
             .asked(move |mut client| meridian_changes::account::last_change(&mut client, &account))
             .map_err(|words| {
-                StoreError::RecordUnread(format!(
-                    "account {account_id}'s newest change in the record cannot be read: {words}: \
-                     ask again"
-                ))
+                StoreError::RecordUnread(meridian_changes::serving::to_ask_again(format!(
+                    "account {account_id}'s newest change in the record cannot be read: {words}"
+                )))
             })
     }
 
