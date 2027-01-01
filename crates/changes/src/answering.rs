@@ -123,8 +123,8 @@ fn callers_end() -> Option<Deadline> {
 }
 
 /// `ask` made on this thread for other requests too, a batch's by its
-/// leader: no wait of it ends by the deadline of the request this thread
-/// answers, which the others do not have.
+/// leader, or for none, a sweep's: no wait of it ends by the deadline this
+/// thread has, which is not theirs.
 pub fn for_others<T>(ask: impl FnOnce() -> T) -> T {
     let before = FOR_OTHERS.replace(true);
     let _before = Restores(|| FOR_OTHERS.set(before));

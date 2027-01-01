@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 use meridian_bus::read_after;
+use meridian_changes::answering;
 use meridian_domain::v1::BookingState;
 
 use crate::book::Book;
@@ -105,10 +106,13 @@ impl Owed {
 
     /// An account's book, or none, warned of. The first not read is waited
     /// for through a move's hold, and none after it: a partition not opened
-    /// would else cost a pass that hold for each of its accounts.
+    /// would else cost a pass that hold for each of its accounts. That ends
+    /// the hold alone: the sweep answers no request, and a session to read
+    /// the next account is waited for as ever.
     fn book(&mut self, store: &dyn Store, account: &str) -> Option<Book> {
         let until = self.spent.or_else(read_after::deadline);
-        match read_after::within_deadline(until, || store.book(account)) {
+        let read = || answering::for_others(|| store.book(account));
+        match read_after::within_deadline(until, read) {
             Ok(book) => Some(book),
             Err(failed) => {
                 tracing::warn!(
