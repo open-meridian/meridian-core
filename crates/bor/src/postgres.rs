@@ -3252,7 +3252,7 @@ impl PostgresStore {
                     found => found?,
                 };
                 if found != partition {
-                    self.place(account_id, &found);
+                    self.follows(account_id, &found);
                     partition = found;
                     continue;
                 }
@@ -3314,7 +3314,7 @@ impl PostgresStore {
                             continue;
                         }
                     }
-                    self.place(account_id, &to);
+                    self.follows(account_id, &to);
                     command.nowhere_else = false;
                     if !self.groups.owns(&to) {
                         let group = self.groups.owner(&to);
@@ -3327,14 +3327,15 @@ impl PostgresStore {
                 }
                 other => {
                     // Where it is now: its new partition once a move's
-                    // close commits (step 3d).
-                    match &other {
-                        Ok(Acted::Committed(decided)) => self.place(
-                            account_id,
-                            &crate::journal::closes(&decided.entry).unwrap_or(partition),
-                        ),
-                        Ok(_) => self.place(account_id, &partition),
-                        Err(_) => {}
+                    // close commits (step 3d), in every view that holds it.
+                    let closed = match &other {
+                        Ok(Acted::Committed(decided)) => crate::journal::closes(&decided.entry),
+                        _ => None,
+                    };
+                    match closed {
+                        Some(to) => self.follows(account_id, &to),
+                        None if other.is_ok() => self.place(account_id, &partition),
+                        None => {}
                     }
                     return other;
                 }

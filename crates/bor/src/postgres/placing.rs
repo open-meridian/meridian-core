@@ -933,7 +933,8 @@ impl PostgresStore {
         }))
     }
 
-    /// `account_id` found in `partition` where an act took it for elsewhere:
+    /// `account_id` found in `partition` where an act took it for elsewhere,
+    /// or closed toward it by one:
     /// this store's view of it, and that of each of the book's databases'
     /// stores that holds one. A member takes the first it finds
     /// ([`Self::placement_cached`]), so one left behind would begin every
