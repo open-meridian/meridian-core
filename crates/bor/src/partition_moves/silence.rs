@@ -83,8 +83,9 @@ mod tests {
     }
 
     /// An ask that ran out of its time is the record's silence, believed at
-    /// once. A row locked there, and a change the record read back though its
-    /// answer was lost, are its answers.
+    /// once. A row locked there, a change the record read back though its
+    /// answer was lost, and a read-back refused for a right its login lacks,
+    /// are its answers.
     #[test]
     fn an_answer_that_refuses_is_told_from_an_ask_that_ran_out_of_its_time() {
         use meridian_changes::as_read::ROW_LOCKED;
@@ -95,6 +96,10 @@ mod tests {
         );
         let read_back_locked =
             format!("{ran_out}; not known whether it landed: the read-back failed: {ROW_LOCKED}");
+        let read_back_no_right = format!(
+            "{ran_out}; not known whether it landed: the read-back failed: permission denied \
+             for function ownership_item_now [sqlstate 42501]"
+        );
         let since = "not known whether it landed: bor's item P3 has changed since it was read";
         for (words, falls) in [
             (ran_out.clone(), true),
@@ -102,6 +107,7 @@ mod tests {
             (format!("{ran_out}; {since}"), false),
             (format!("the read of the item: {ROW_LOCKED}"), false),
             (read_back_locked, false),
+            (read_back_no_right, false),
         ] {
             let mut sweep = Silent::default();
             let _ = sweep.ask_by_record(|| refused(&words));

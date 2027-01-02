@@ -64,3 +64,29 @@ impl Silent {
         answered
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A change's ask that ran out of its time, its read-back refused for a
+    /// right its login lacks, is answered: the next range is asked of.
+    /// Refused unread, the record is silent for the sweep.
+    #[test]
+    fn a_read_back_refused_for_a_right_ends_no_sweep() {
+        let ran_out = meridian_changes::seat::silent("not answered within 750 ms");
+        let unread = "not known whether it landed: the read-back failed";
+        for (why, falls) in [
+            (
+                "permission denied for function ownership_item_now [sqlstate 42501]",
+                false,
+            ),
+            ("no route to host [sqlstate 08001]", true),
+        ] {
+            let mut sweep = Silent::default();
+            let words = format!("{ran_out}; {unread}: {why}");
+            let _ = sweep.ask_record(|| Err::<(), _>(StoreError::Unavailable(words)));
+            assert_eq!(sweep.record, falls, "{why}");
+        }
+    }
+}
