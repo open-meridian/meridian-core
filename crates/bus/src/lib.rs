@@ -93,7 +93,8 @@ pub use backend::{
 };
 pub use memory::MemoryBackend;
 pub use nats::{
-    header_words, reads_two_ways, servers_asked, user_in, NatsBackend, INTERNAL_TLS_CA,
+    header_words, publish_alone, reads_two_ways, servers_asked, user_in, NatsBackend,
+    INTERNAL_TLS_CA,
 };
 pub use router::{caller_of, kind_of, ItemsOf, CANCELLED_QUERY, OUT_OF_LOCKS};
 pub use router::{
