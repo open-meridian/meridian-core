@@ -1253,7 +1253,8 @@ async fn an_open_whose_named_source_holds_no_row_of_its_account_is_refused_by_na
     // Opened at group 1's database by its writer's next write there.
     write_once(&h.one.0, &theirs[0], 1).await.unwrap();
     for (account, to, held) in &moving {
-        let opened = super::placing::moved_by_request(&h, 1, account, to).await;
+        // Asked once: a last answer of several has too little time left.
+        let opened = asker::once(super::placing::moved_by_request(&h, 1, account, to)).await;
         if opened.is_ok() {
             assert_eq!(
                 &blocking(|| projected(&h, 1, account)),
