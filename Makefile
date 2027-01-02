@@ -2194,6 +2194,20 @@ test-broker: network runtime-image tests-image
 		grep -q "$$ran" .test-broker-owners.log \
 			|| { echo "test-broker FAILED: $$ran did not run (.test-broker-owners.log)" >&2; exit 1; }; \
 	done
+	@# The broker's own component report, as the login it admits for it
+	@# (contract 32, row 15; spec/the-broker-restarts-within-a-bound, T12).
+	@$(COMPOSE_TEST) run --rm -T -e MERIDIAN_JUNIT_RUN=broker-report tests \
+		run-tests -p meridian-broker-config-bin --lib -- --ignored --exact \
+		report::tests::a_report_carries_the_count_after_a_supervised_restart \
+		report::tests::the_reporter_opens_no_subscription_and_is_refused_nothing \
+		>.test-broker-report.log 2>&1 \
+		|| { echo "test-broker FAILED: the broker's own report. The last 40 lines, and the whole of it in .test-broker-report.log:" >&2; \
+		     tail -40 .test-broker-report.log >&2; exit 1; }
+	@for ran in a_report_carries_the_count_after_a_supervised_restart \
+			the_reporter_opens_no_subscription_and_is_refused_nothing; do \
+		grep -q "$$ran" .test-broker-report.log \
+			|| { echo "test-broker FAILED: $$ran did not run (.test-broker-report.log)" >&2; exit 1; }; \
+	done
 	@# The seat's one property on the three-server cluster (DL 2026-12-23,
 	@# the roll across the grammar, third round): a writer one server
 	@# refuses and the next holds keeps its Lease, one every server refuses

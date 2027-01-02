@@ -1939,12 +1939,15 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "meridian-bus",
+ "meridian-domain",
  "meridian-first-run",
  "meridian-grants",
  "meridian-member",
+ "prost 0.13.5",
  "serde_json",
  "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

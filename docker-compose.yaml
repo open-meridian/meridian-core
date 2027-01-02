@@ -653,6 +653,9 @@ services:
       MERIDIAN_TEST_BROKER_URL_CONDUCTOR: nats://conductor:conductor-dev-only@nats:4222
       MERIDIAN_TEST_BROKER_URL_LAKE: nats://lake:lake-dev-only@nats:4222
       MERIDIAN_TEST_BROKER_URL_STREET: nats://street:street-dev-only@nats:4222
+      # The broker's own, which publishes its component report and hears
+      # nothing (contract 32, row 15).
+      MERIDIAN_TEST_BROKER_URL_BROKER: nats://broker:broker-dev-only@nats:4222
       # The login the four shared before v32, kept for the roll alone.
       MERIDIAN_TEST_BROKER_URL_RUNTIME: nats://runtime:runtime-dev-only@nats:4222
       # The instrument store's own (contract v20).

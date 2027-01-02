@@ -530,6 +530,10 @@ spec:
             # with the chart's certificate for the broker's names.
             - --tls
             - /etc/meridian-internal-tls-server
+            # Where it says its own component report: this server, by the
+            # name its certificate is under, which no loopback address is.
+            - --report-at
+            - {{ printf "$(MERIDIAN_BROKER_SERVER_NAME).%s:4222" $members | quote }}
             {{- end }}
           securityContext:
             allowPrivilegeEscalation: false
@@ -552,6 +556,17 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
+            # The member its component report names, as every component's
+            # does: beside it the cluster's own count of the pod's restarts
+            # is read (contract 32, row 15).
+            - name: MERIDIAN_POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            {{- if .Values.tls.internal.enabled }}
+            - name: MERIDIAN_INTERNAL_TLS_CA
+              value: /etc/meridian-internal-tls-server/ca.crt
+            {{- end }}
           ports:
             - name: client
               containerPort: 4222

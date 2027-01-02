@@ -6,35 +6,37 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use tokio::sync::watch;
+
 use crate::serve::{supervise, Configuration, Server};
 use crate::supervise::{Bounds, BOUNDS, RESTARTS_MOST};
 
 /// The waits short, the cap and its window as they ship.
-const QUICK: Bounds = Bounds {
+pub(crate) const QUICK: Bounds = Bounds {
     after: Duration::from_millis(10),
     after_most: Duration::from_millis(40),
     jitter: Duration::from_millis(5),
     ..BOUNDS
 };
 
-struct Scratch(PathBuf);
+pub(crate) struct Scratch(PathBuf);
 
 impl Scratch {
-    fn new(name: &str) -> Scratch {
+    pub(crate) fn new(name: &str) -> Scratch {
         let dir = std::env::temp_dir().join(format!("broker-serve-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         Scratch(dir)
     }
 
-    fn path(&self, name: &str) -> String {
+    pub(crate) fn path(&self, name: &str) -> String {
         self.0.join(name).to_str().unwrap().to_string()
     }
 
     /// The fake server: `body` after a line naming its pid and the
     /// configuration it was started with (its `-c` argument's contents) in
     /// `started`.
-    fn child(&self, before: &str, body: &str) -> String {
+    pub(crate) fn child(&self, before: &str, body: &str) -> String {
         let script = self.path("nats-server");
         let started = self.path("started");
         std::fs::write(
@@ -47,7 +49,7 @@ impl Scratch {
         script
     }
 
-    fn lines(&self, name: &str) -> Vec<String> {
+    pub(crate) fn lines(&self, name: &str) -> Vec<String> {
         std::fs::read_to_string(self.0.join(name))
             .unwrap_or_default()
             .lines()
@@ -63,7 +65,7 @@ impl Drop for Scratch {
 }
 
 /// The configuration as `say` says it each time it is read.
-struct Said<F: FnMut() -> String>(F);
+pub(crate) struct Said<F: FnMut() -> String>(pub(crate) F);
 
 impl<F: FnMut() -> String> Configuration for Said<F> {
     async fn now(&mut self) -> Result<String, String> {
@@ -71,12 +73,13 @@ impl<F: FnMut() -> String> Configuration for Said<F> {
     }
 }
 
-fn server<'a>(
+pub(crate) fn server<'a>(
     nats: &'a str,
     out: &'a str,
     log: &'a str,
     bounds: Bounds,
     every_ms: u64,
+    said: &'a watch::Sender<String>,
 ) -> Server<'a> {
     Server {
         nats,
@@ -85,10 +88,11 @@ fn server<'a>(
         bounds,
         termination_log: log,
         memory_events: &[],
+        said,
     }
 }
 
-fn on_runtime<F: Future>(work: F) -> F::Output {
+pub(crate) fn on_runtime<F: Future>(work: F) -> F::Output {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -97,7 +101,7 @@ fn on_runtime<F: Future>(work: F) -> F::Output {
 }
 
 /// Until `ready` says so, for at most `seconds`.
-async fn until(seconds: u64, mut ready: impl FnMut() -> bool) -> bool {
+pub(crate) async fn until(seconds: u64, mut ready: impl FnMut() -> bool) -> bool {
     for _ in 0..seconds * 50 {
         if ready() {
             return true;
@@ -118,7 +122,8 @@ fn a_child_that_exits_is_started_again_and_serve_goes_on() {
         &format!("[ \"$(wc -l < {started})\" -lt 2 ] && exit 3\nexec sleep 30"),
     );
     let (out, log) = (scratch.path("nats.conf"), scratch.path("termination-log"));
-    let server = server(&nats, &out, &log, QUICK, 50);
+    let (said, _) = watch::channel(String::new());
+    let server = server(&nats, &out, &log, QUICK, 50, &said);
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let mut terminated = Box::pin(async move {
         let _ = stopped.await;
@@ -155,7 +160,8 @@ fn a_child_that_always_exits_ends_serve_at_the_cap_and_not_before() {
     let scratch = Scratch::new("t2");
     let nats = scratch.child("", "exit 1");
     let (out, log) = (scratch.path("nats.conf"), scratch.path("termination-log"));
-    let server = server(&nats, &out, &log, QUICK, 50);
+    let (said, _) = watch::channel(String::new());
+    let server = server(&nats, &out, &log, QUICK, 50, &said);
     let (_stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let mut terminated = Box::pin(async move {
         let _ = stopped.await;
@@ -212,7 +218,8 @@ fn a_termination_during_a_wait_ends_serve_with_no_further_child() {
         after_most: Duration::from_secs(30),
         ..QUICK
     };
-    let server = server(&nats, &out, &log, long, 50);
+    let (said, _) = watch::channel(String::new());
+    let server = server(&nats, &out, &log, long, 50, &said);
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let mut terminated = Box::pin(async move {
         let _ = stopped.await;
@@ -254,7 +261,8 @@ fn a_termination_with_a_child_running_ends_both() {
         "while :; do sleep 0.05; done",
     );
     let (out, log) = (scratch.path("nats.conf"), scratch.path("termination-log"));
-    let server = server(&nats, &out, &log, QUICK, 50);
+    let (said, _) = watch::channel(String::new());
+    let server = server(&nats, &out, &log, QUICK, 50, &said);
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let mut terminated = Box::pin(async move {
         let _ = stopped.await;
@@ -296,7 +304,8 @@ fn a_change_after_a_restart_is_signalled_to_the_new_child() {
         &format!("[ \"$(wc -l < {started})\" -lt 2 ] && exit 3\nwhile :; do sleep 0.05; done"),
     );
     let (out, log) = (scratch.path("nats.conf"), scratch.path("termination-log"));
-    let server = server(&nats, &out, &log, QUICK, 50);
+    let (said, _) = watch::channel(String::new());
+    let server = server(&nats, &out, &log, QUICK, 50, &said);
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let mut terminated = Box::pin(async move {
         let _ = stopped.await;
@@ -348,7 +357,8 @@ fn a_change_during_a_wait_signals_nothing_and_the_next_child_starts_from_it() {
         after_most: Duration::from_millis(800),
         ..QUICK
     };
-    let server = server(&nats, &out, &log, waits, 300);
+    let (said, _) = watch::channel(String::new());
+    let server = server(&nats, &out, &log, waits, 300, &said);
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let mut terminated = Box::pin(async move {
         let _ = stopped.await;

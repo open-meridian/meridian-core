@@ -21,11 +21,13 @@
 //! which the watcher could read the broker's environment, and with it every
 //! component's password. A child that stops is started again by `serve`'s
 //! supervisor, within a bound and counted, up to a cap
-//! (spec/the-broker-restarts-within-a-bound; `supervise`).
+//! (spec/the-broker-restarts-within-a-bound; `supervise`), and `serve` says
+//! the count in the broker's component report (`report`).
 
 use meridian_grants::Contract;
 use meridian_member::broker::{rendered, users, Instance};
 
+mod report;
 #[cfg(test)]
 mod serve_tests;
 mod supervise;
@@ -131,6 +133,10 @@ mod serve {
         /// internal CA, where the deployment's internal TLS is on; empty
         /// for none (ruling 1084).
         tls: String,
+        /// Where this pod's own server takes its component report: loopback,
+        /// or, over the internal TLS, this server's own name, which its
+        /// certificate is under.
+        report_at: String,
     }
 
     fn args() -> Result<Args, String> {
@@ -149,6 +155,7 @@ mod serve {
             max_payload: super::MAX_PAYLOAD.into(),
             jetstream_memory: super::JETSTREAM_MEMORY.into(),
             tls: String::new(),
+            report_at: "127.0.0.1:4222".into(),
         };
         let mut args = std::env::args().skip(2);
         while let Some(argument) = args.next() {
@@ -178,6 +185,7 @@ mod serve {
                     parsed.jetstream_memory = super::size(&value, "broker.jetstream.maxMemory")?
                 }
                 "--tls" => parsed.tls = value,
+                "--report-at" => parsed.report_at = value,
                 "--every" => {
                     parsed.every = Duration::from_secs(
                         value
@@ -301,11 +309,15 @@ mod serve {
 
     pub fn run() -> Result<(), String> {
         let args = args()?;
-        tokio::runtime::Builder::new_multi_thread()
+        let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
-            .map_err(|failed| failed.to_string())?
-            .block_on(serve(args))
+            .map_err(|failed| failed.to_string())?;
+        let served = runtime.block_on(serve(args));
+        // Not waited for: a report may be looking its server's name up, on a
+        // thread of its own that nothing can end.
+        runtime.shutdown_background();
+        served
     }
 
     /// The configuration as the cluster says it now: the chart's instances
@@ -361,6 +373,7 @@ mod serve {
         let mut terminated = Box::pin(async move {
             terminate.recv().await;
         });
+        let (said, hears) = tokio::sync::watch::channel(String::new());
         let server = Server {
             nats: &args.nats,
             out: &args.out,
@@ -368,8 +381,15 @@ mod serve {
             bounds: crate::supervise::BOUNDS,
             termination_log: crate::supervise::TERMINATION_LOG,
             memory_events: &crate::supervise::MEMORY_EVENTS,
+            said: &said,
         };
-        supervise(&server, current, &mut cluster, &mut terminated).await
+        let supervising = supervise(&server, current, &mut cluster, &mut terminated);
+        let Some(url) = crate::report::own_server(&args.report_at) else {
+            tracing::warn!("the broker's login is not given: its restarts are in this log alone");
+            return supervising.await;
+        };
+        let reporting = crate::report::forever(url, meridian_member::REPORT_INWARD_EVERY, hears);
+        crate::report::beside(reporting, supervising).await
     }
 
     /// How `serve` runs its child: the server, where its configuration is
@@ -382,6 +402,8 @@ mod serve {
         pub bounds: crate::supervise::Bounds,
         pub termination_log: &'a str,
         pub memory_events: &'a [&'a str],
+        /// What the supervisor did so far, for the broker's component report.
+        pub said: &'a tokio::sync::watch::Sender<String>,
     }
 
     /// How often the loop looks at a restart that is due and at the
@@ -441,6 +463,7 @@ mod serve {
         terminated: &mut (impl std::future::Future<Output = ()> + Unpin),
     ) -> Result<(), String> {
         let mut supervisor = Supervisor::new(server.bounds);
+        server.said.send_replace(supervisor.report(false));
         written(server.out, &current)?;
         let mut broker = Some(started(server, &mut supervisor)?);
         let mut due: Option<i64> = None;
@@ -469,6 +492,7 @@ mod serve {
                                 "the broker's server stopped; its supervisor starts it again"
                             );
                             due = Some(due_ns);
+                            server.said.send_replace(supervisor.report(false));
                         }
                         Next::GiveUp { report } => {
                             tracing::error!(%report, "the broker's server stopped; its supervisor gave up");
