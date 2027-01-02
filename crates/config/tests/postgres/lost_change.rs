@@ -219,3 +219,12 @@ fn a_split_whose_answer_was_lost_is_not_known_where_its_rows_changed_since() {
         made(record, &p2, &intent(&read, (1, 0), "moved"), &mover);
     }));
 }
+
+/// A test whose change never reached the record lost no answer: what it
+/// stands aside for fails it.
+#[test]
+#[should_panic(expected = "was never called")]
+fn a_stand_in_never_called_fails_its_test() {
+    let (url, _kept, _) = movable("own_never_called", "bor");
+    drop(unanswered::once(&url, "ownership_move_intent", |_| {}));
+}

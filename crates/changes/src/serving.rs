@@ -99,6 +99,7 @@ pub fn lacks_a_right(words: &str) -> bool {
         .any(|said| words.contains(said))
 }
 
+// INTERIM(v33): any other read of the record that failed is told to ask again, a function its schema lacks among them, which asking again does not mend, so its asker asks until its caller's time ends; until a refusal of the record's carries its SQLSTATE's kind and not words alone
 /// Whether a request refused since the record was not read, in `words`, is
 /// told when to ask again: one the broker delivered, but where its login
 /// lacks a right ([`lacks_a_right`]), which is told in words alone.

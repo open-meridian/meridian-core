@@ -83,20 +83,25 @@ impl Frozen {
 /// The thread that waits for a function's first call and does to the record
 /// what its test says. Dropped, it waits for a call no longer, and is waited
 /// for where one came. A record that was not done to as its test says fails
-/// the test, whatever it asserts: the thread's panic is then the test's.
+/// the test, whatever it asserts: the thread's panic is then the test's. So
+/// does a function never called, whose answer was then never lost.
 struct Aside {
     over: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+    /// Its thread, that answers whether the function was called.
+    thread: Option<JoinHandle<bool>>,
 }
 
 impl Drop for Aside {
     fn drop(&mut self) {
         self.over.store(true, Ordering::SeqCst);
         let done = self.thread.take().map(JoinHandle::join);
-        if let Some(Err(panic)) = done {
-            if !std::thread::panicking() {
-                std::panic::resume_unwind(panic);
-            }
+        if std::thread::panicking() {
+            return;
+        }
+        match done {
+            Some(Err(panic)) => std::panic::resume_unwind(panic),
+            Some(Ok(called)) => assert!(called, "the function that stands aside was never called"),
+            None => {}
         }
     }
 }
@@ -142,9 +147,14 @@ fn called(
     let held = Arc::clone(&over);
     let thread = std::thread::spawn(move || {
         let called = "SELECT is_called FROM answers_lost, pg_sleep(0.01)";
-        while !(client.query_one(called, &[]).expect("the record")).get::<_, bool>(0) {
-            if over.load(Ordering::SeqCst) {
-                return;
+        loop {
+            // Read before it is asked: a call made by then is found.
+            let over = over.load(Ordering::SeqCst);
+            if (client.query_one(called, &[]).expect("the record")).get(0) {
+                break;
+            }
+            if over {
+                return false;
             }
         }
         client
@@ -154,6 +164,7 @@ fn called(
             ))
             .expect("the function is its own again");
         then(&mut client);
+        true
     });
     Aside {
         over: held,
