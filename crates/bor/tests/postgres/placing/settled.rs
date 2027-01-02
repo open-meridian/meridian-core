@@ -3,6 +3,7 @@
 //! to 5; 4.5, "the record is read on a member's cache miss").
 
 use super::*;
+use meridian_bor::partition_moves::{Asked, Ended};
 use meridian_changes::moves::points;
 use meridian_changes::scratch::silence::Silence;
 
@@ -380,6 +381,187 @@ async fn a_write_held_where_its_account_is_let_go_is_held_for_its_open_where_the
         blocking(|| entries_with(&h, &account, reason)),
         [(0, from.clone())],
         "written once, in the partition it came back to"
+    );
+    blocking(move || drop(h));
+}
+
+/// M2 4.5 (a member's view is a guess its act's batch corrects): an account
+/// placed in one of its group's partitions written in another database, as
+/// the member's own store learnt it, moves on within that other database.
+/// The next act finds it where it went, and every view the member holds of
+/// it is corrected. Before, that database's store alone was: the member asks
+/// its own store's view first, so each later act began in the partition left
+/// and took one batch more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_account_followed_within_another_database_is_followed_in_every_view_of_its_member() {
+    let (from, to) = (partition_of(0, 0), partition_of(0, 1));
+    let h = blocking({
+        let placed = [(from.clone(), 1), (to.clone(), 1)];
+        move || databases_placing(2, None, &placed)
+    });
+    let account = accounts_in("ACC-FOLLOWED", &from, 1, &h.zero.0, h.zero.1.as_ref())
+        .await
+        .remove(0);
+    let views = || {
+        blocking(|| [0, 1].map(|d| Store::partition_of(h.zero.1.database(d).as_ref(), &account)))
+    };
+    assert_eq!(views()[0].as_deref(), Some(from.as_str()), "learnt");
+    let moved = moved_by_request(&h, 0, &account, &to).await;
+    assert!(moved.is_ok(), "switched, opened and settled: {moved:?}");
+    write_once(&h.zero.0, &account, 1).await.expect("written");
+    let stale: Vec<_> = (views().into_iter().flatten())
+        .filter(|view| *view != to)
+        .collect();
+    assert!(stale.is_empty(), "a view left where it was: {stale:?}");
+    assert_eq!(
+        blocking(|| h.zero.1.partition_of(&account)).as_deref(),
+        Some(to.as_str()),
+        "where the member's next act of it begins"
+    );
+    blocking(move || drop(h));
+}
+
+/// Where each of the member's two databases' stores holds `account` to be.
+fn views(h: &TwoDatabases, account: &str) -> [Option<String>; 2] {
+    [0, 1].map(|d| Store::partition_of(h.zero.1.database(d).as_ref(), account))
+}
+
+/// An account of writer group 0 written in `from`, and one of group 1's
+/// partitions, `to`, in the databases numbered so.
+async fn viewed(its: u32, beside: u32) -> (TwoDatabases, String, [String; 2]) {
+    let (from, to) = (partition_of(0, 0), partition_of(1, 0));
+    let h = blocking({
+        let placed = [(from.clone(), its), (to.clone(), beside)];
+        move || databases_placing(2, None, &placed)
+    });
+    let account = accounts_in("ACC-VIEWED", &from, 1, &h.zero.0, h.zero.1.as_ref())
+        .await
+        .remove(0);
+    (h, account, [from, to])
+}
+
+/// The same of an account its member closes toward another group's
+/// partition: every view the member holds names it once the close commits,
+/// with no act of it after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_account_closed_by_its_member_is_followed_in_every_view_of_it() {
+    let (h, account, [from, to]) = viewed(1, 1).await;
+    stopped_after_its_close(&h, 0, &account, &from, &to).await;
+    let views = blocking(|| views(&h, &account));
+    assert_eq!(views, [Some(to.clone()), Some(to)]);
+    blocking(move || drop(h));
+}
+
+/// And of one closed by another member, its row let go where it was: an act
+/// answered from the close leaves no view where the account is no longer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_account_found_closed_is_followed_in_every_view_of_its_member() {
+    let (h, account, [from, to]) = viewed(1, 0).await;
+    let moved = moved_by_request(&h, 0, &account, &to).await;
+    assert!(moved.is_ok(), "switched, opened and settled: {moved:?}");
+    let left = blocking(|| {
+        for d in [0, 1] {
+            // As a member that did not make the close still holds it.
+            h.zero.1.database(d).learn_placement(&account, &from);
+        }
+        book_row(&h.urls[1], &account)
+    });
+    assert_eq!(left, None, "its row is where it was closed");
+    let written = asker::once(write_once(&h.zero.0, &account, 1)).await;
+    assert!(written.is_ok(), "re-routed once: {written:?}");
+    let views = blocking(|| views(&h, &account));
+    assert_eq!(views, [Some(to.clone()), Some(to)]);
+    blocking(move || drop(h));
+}
+
+/// And of one back in its group's partition, which the member still holds to
+/// be another group's: found before the act, in every view.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_account_back_with_its_group_is_followed_in_every_view_of_its_member() {
+    let (h, account, [from, to]) = viewed(0, 1).await;
+    let views = blocking(|| {
+        for d in [0, 1] {
+            h.zero.1.database(d).learn_placement(&account, &to);
+        }
+        super::super::seats::act_once(h.zero.1.as_ref(), &account).expect("written");
+        views(&h, &account)
+    });
+    assert_eq!(views, [Some(from.clone()), Some(from)]);
+    blocking(move || drop(h));
+}
+
+/// M2 4.2 step 5 and M5 5.3, the same miss by a partition's move: a write
+/// held while its account's whole partition moves to the other writer
+/// group's database, none of its tries made until the partition is open
+/// there and its accounts are let go where they were. Its next try finds no
+/// row and no view, and the record names the other group: answered "not the
+/// owner", it is asked of that group's member once and written there, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_write_held_through_its_whole_partitions_move_to_another_group_is_written_there_once() {
+    const SWITCHING: &str = "book.switch.committed";
+    let h = Arc::new(blocking(two_databases));
+    let partition = partition_of(0, 0);
+    let account = accounts_in(
+        "ACC-HELD-WHOLE",
+        &partition,
+        1,
+        &h.zero.0,
+        h.zero.1.as_ref(),
+    )
+    .await
+    .remove(0);
+    let ((reached, is_reached), (go_on, goes_on)) =
+        (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+    let goes_on = std::sync::Mutex::new(goes_on);
+    points::arm(
+        SWITCHING,
+        &partition,
+        Arc::new(move |_| {
+            let _ = reached.send(());
+            // Never past the test's own end, should it fail meanwhile.
+            let _ = (goes_on.lock().unwrap()).recv_timeout(std::time::Duration::from_secs(8));
+            Ok(())
+        }),
+    );
+    let moving = tokio::task::spawn_blocking({
+        let (h, partition) = (Arc::clone(&h), partition.clone());
+        move || {
+            h.mover.begin(&partition);
+            h.mover.run(&partition, 1, &Asked::default())
+        }
+    });
+    blocking(|| is_reached.recv_timeout(TRIED_WITHIN)).expect("let go and not switched");
+    let tries = Held::armed(&account);
+    let reason = "held through its partition's move";
+    let write = written_once(&h, &account, reason);
+    assert!(
+        blocking(|| tries.shut()),
+        "held while its partition is let go, its next try waiting"
+    );
+    go_on.send(()).expect("the mover waits");
+    let moved = moving.await.unwrap();
+    points::disarm(SWITCHING, &partition);
+    assert!(matches!(moved, Ok(Ended::Moved(..))), "{moved:?}");
+    blocking(|| {
+        followed_once(&h.one.1);
+        h.mover.let_go_copies(&partition).expect("let go");
+    });
+    assert_eq!(
+        blocking(|| book_row(&h.urls[0], &account)),
+        None,
+        "let go with its partition, before the write's next try"
+    );
+    tries.let_go();
+    let written = write.await.unwrap();
+    tries.disarm();
+    assert!(
+        written.is_ok(),
+        "written by the group it went to: {written:?}"
+    );
+    assert_eq!(
+        blocking(|| entries_with(&h, &account, reason)),
+        [(1, partition.clone())],
+        "written once, in the database it went to"
     );
     blocking(move || drop(h));
 }

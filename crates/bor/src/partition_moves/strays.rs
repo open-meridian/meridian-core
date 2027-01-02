@@ -118,8 +118,7 @@ fn unplaced_there(
     if lacking.is_empty() {
         return Ok(None);
     }
-    let mut client = record()
-        .map_err(|failed| StoreError::Unavailable(meridian_changes::seat::silent(&failed)))?;
+    let mut client = meridian_changes::as_read::opened(record).map_err(StoreError::Unavailable)?;
     for account in lacking {
         let now = meridian_changes::account::now(&mut client, &account)
             .map_err(StoreError::Unavailable)?;

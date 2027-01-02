@@ -52,10 +52,10 @@ pub(super) type Away = BTreeMap<String, std::result::Result<String, String>>;
 /// What refuses `item`'s write alone where the record does not answer for
 /// it: to be asked again, naming the control database and the item.
 fn unlearnt(item: &str, words: String) -> StoreError {
-    StoreError::RecordUnread(format!(
+    StoreError::RecordUnread(meridian_changes::serving::to_ask_again(format!(
         "{item}'s token is not learnt: the control database's row of it cannot be read \
-         ({words}): ask again"
-    ))
+         ({words})"
+    )))
 }
 
 /// `refused` where the record did not answer: the same words, and marked to
@@ -643,7 +643,9 @@ impl PostgresStore {
         let open = Arc::clone(&placing.open);
         let rows = in_time(move || rows_of_all(&mut opened(&*open)?));
         let rows = rows.map_err(|words| {
-            let unread = format!("{item}'s split cannot be read ({words}): ask again");
+            let unread = meridian_changes::serving::to_ask_again(format!(
+                "{item}'s split cannot be read ({words})"
+            ));
             self.fence.ask_again(item, unread.clone());
             StoreError::RecordUnread(unread)
         })?;
@@ -709,10 +711,9 @@ impl PostgresStore {
             return Ok(None);
         };
         let unread = |words: String| {
-            format!(
-                "{item}'s row in the control database cannot be read ({words}): not raised, ask \
-                 again"
-            )
+            meridian_changes::serving::to_ask_again(format!(
+                "{item}'s row in the control database cannot be read ({words}): not raised"
+            ))
         };
         let (open, named) = (Arc::clone(&placing.open), lakes(item));
         in_time(move || {
@@ -1042,7 +1043,9 @@ pub(crate) fn whereabouts_unread(
 fn not_asked(range: &str, words: &str) -> String {
     meridian_changes::not_served(
         range,
-        &format!("where the ownership record places it cannot be read ({words}): ask again"),
+        &meridian_changes::serving::to_ask_again(format!(
+            "where the ownership record places it cannot be read ({words})"
+        )),
     )
 }
 

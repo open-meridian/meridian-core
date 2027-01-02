@@ -63,10 +63,10 @@ impl PostgresStore {
             None => placing.asked(move |client| reach.out(|| Ok(client), databases)),
         }
         .map_err(|failed| {
-            StoreError::RecordUnread(format!(
-                "where the book's partitions are could not be read: {}: ask again",
+            StoreError::RecordUnread(meridian_changes::serving::to_ask_again(format!(
+                "where the book's partitions are could not be read: {}",
                 named_silent(failed)
-            ))
+            )))
         })?;
         Ok(Some(out).filter(|out| !out.is_empty()))
     }

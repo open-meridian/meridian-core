@@ -29,7 +29,8 @@ const LOGGED_EVERY: Duration = Duration::from_secs(60);
 /// would be told to ask again without end.
 pub(super) fn expired(topic: &str, caller: &str, wait: &Wait) -> String {
     let refused = EXPIRED.fetch_add(1, Ordering::Relaxed) + 1;
-    LOGGED.log(topic, caller, wait, refused);
+    let now = meridian_clock::moment().into_std();
+    LOGGED.log(topic, caller, wait, refused, now);
     crate::backend::refusal(
         meridian_pb::v1::RefusalReason::DeadlinePassed as i32,
         words(topic, wait),
@@ -59,17 +60,18 @@ fn words(topic: &str, wait: &Wait) -> String {
     )
 }
 
-/// When each case's line was last logged: at most one each [`LOGGED_EVERY`],
+/// When each case's line was last written: at most one each [`LOGGED_EVERY`],
 /// so a member that refuses every request sent to it says so without a line
 /// for each.
 struct Logged(Mutex<[Option<Instant>; 3]>);
 
 impl Logged {
-    /// `refused` is how many this process has refused, this one included.
+    /// `refused` is how many this process has refused, this one included,
+    /// and `now` when it is: the lines are counted by when they are written,
+    /// never by the requests' own ends, which lie anywhere.
     // INTERIM(v33): a member whose clock is ahead of its askers' by a request's whole wait refuses every one of theirs, and only this line and the refusal's words say that the clocks differ; one ahead by less shortens every wait and nothing says so; until v33.5's clock-skew notice (M3 4.3)
-    fn log(&self, topic: &str, caller: &str, wait: &Wait, refused: u64) {
+    fn log(&self, topic: &str, caller: &str, wait: &Wait, refused: u64, now: Instant) {
         let over = wait.over();
-        let now = wait.ends();
         {
             let mut logged = self.0.lock().unwrap_or_else(|held| held.into_inner());
             let last = &mut logged[over as usize];

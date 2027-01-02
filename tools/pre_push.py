@@ -30,13 +30,21 @@ whether it touched the stores or crates they depend on, such as their
 migrations: the stage is skipped, and names the suites it leaves to CI,
 which runs them all (decisions log 2026-12-08, selection A; 2026-12-10, o1).
 
+A stage named by --ci "<stage>=<crate>:<job>,<job>" runs that crate's long
+searches, which CI runs in those jobs. It runs where the map names it, and
+where a change to a crate reaches its own; where only a path of every crate
+(`workspace`) does, it is skipped and left to those jobs, which such a change's
+pull request runs: every path of the map that leaves it so is one
+tools/ci_tier.py runs them for, or the self-test fails (ruling of 2027-01-01).
+
 What changed is `git diff --name-only <base>...HEAD`, the base origin/main by
 default (PRE_PUSH_BASE). With no base to compare to, every stage is chosen,
 and the run says so.
 
     pre_push.py plan --map "<glob>=<stage> ..." --always "<stage> ..."
                      [--base REF] [--order "<stage> ..."]
-                     [--suites "<stage>=<test target> ..."] --out FILE
+                     [--suites "<stage>=<test target> ..."]
+                     [--ci "<stage>=<crate>:<job>,<job> ..."] --out FILE
     pre_push.py --self-test
 
 Prints which stages were chosen and why, and writes FILE as make arguments:
@@ -186,6 +194,16 @@ def parse_suites(text: str) -> list[tuple[str, str]]:
     return suites
 
 
+def parse_ci(text: str) -> list[tuple[str, str, list[str]]]:
+    found = []
+    for entry in text.split():
+        m = re.fullmatch(r"([^=]+)=([^:]+):([^,]+(?:,[^,]+)*)", entry)
+        if not m:
+            sys.exit(f"pre-push: --ci entry '{entry}' is not <stage>=<crate>:<job>[,<job>]")
+        found.append((m.group(1), m.group(2), m.group(3).split(",")))
+    return found
+
+
 def parse_map(text: str) -> list[tuple[str, list[str]]]:
     rules = []
     for pair in text.split():
@@ -198,6 +216,7 @@ def parse_map(text: str) -> list[tuple[str, list[str]]]:
 
 def plan(root: pathlib.Path, rules: list[tuple[str, list[str]]], always: list[str],
          order: list[str], paths: list[str] | None, suites: list[tuple[str, str]] = (),
+         ci: list[tuple[str, str, list[str]]] = (),
          ) -> tuple[list[str], list[str], list[str], dict[str, list[str]]]:
     """(stages in order, crates whose tests run, lines saying why, and each
     suites stage's packages)."""
@@ -208,9 +227,12 @@ def plan(root: pathlib.Path, rules: list[tuple[str, list[str]]], always: list[st
     every_stage = list(dict.fromkeys(always + [s for _, ss in rules for s in ss
                                                if s not in (CRATE, WORKSPACE)]
                                      + ([RUST] if uses_crates else [])
-                                     + ([s for s, _ in suites] if uses_crates else [])))
+                                     + ([s for s, _ in suites] if uses_crates else [])
+                                     + ([s for s, _, _ in ci] if uses_crates else [])))
     why: dict[str, list[str]] = {s: ["every push"] for s in always}
     crates: set[str] = set()
+    changed: set[str] = set()  # the crates a path changed, without `workspace`'s
+    of_every: list[str] = []   # the paths that are every crate's
     because: dict[str, str] = {}
     lines = []
     if paths is None:
@@ -230,6 +252,7 @@ def plan(root: pathlib.Path, rules: list[tuple[str, list[str]]], always: list[st
                         for name in deps:
                             because.setdefault(name, path)
                         crates |= set(deps)
+                        of_every.append(path)
                     elif stage == CRATE:
                         parts = path.split("/")
                         if parts[0] == "crates" and len(parts) > 2 and parts[1] in by_dir:
@@ -241,6 +264,7 @@ def plan(root: pathlib.Path, rules: list[tuple[str, list[str]]], always: list[st
                             for name in named:
                                 because.setdefault(name, path)
                             crates |= named
+                            changed |= named
                     else:
                         why.setdefault(stage, []).append(path)
     tested = dependents(deps, crates)
@@ -259,6 +283,14 @@ def plan(root: pathlib.Path, rules: list[tuple[str, list[str]]], always: list[st
             elif reached:
                 chosen[stage] = reached
                 why.setdefault(stage, []).append(f"the {target} suites of {' '.join(reached)}")
+    for stage, crate, jobs in ci:
+        if stage in why:
+            continue
+        if crate in dependents(deps, changed):
+            why[stage] = [f"a crate changed reaches {crate}"]
+        elif of_every and crate in tested:
+            left[stage] = (f"left to CI's {' and '.join(jobs)}, which the pull request of a change to "
+                           f"{' or '.join(of_every)} runs")
     known = order + [s for s in every_stage if s not in order]
     stages = [s for s in known if s in why]
     for stage in known:
@@ -291,12 +323,35 @@ def run_plan(args: argparse.Namespace) -> int:
         print(f"pre-push: {len(paths)} path(s) changed against {args.base} "
               f"(git diff --name-only {args.base}...HEAD)")
     stages, crates, lines, chosen = plan(ROOT, rules, args.always.split(), args.order.split(), paths,
-                                         parse_suites(args.suites))
+                                         parse_suites(args.suites), parse_ci(args.ci))
     print("\n".join(lines))
     suites = "".join(f' PRE_PUSH_SUITES_{stage}="{" ".join(packages)}"' for stage, packages in chosen.items())
     pathlib.Path(args.out).write_text(
         f'PRE_PUSH_STAGES="{" ".join(stages)}" PRE_PUSH_TESTS="{filterset(crates)}"{suites}\n')
     return 0
+
+
+def makefile_list(makefile: str, name: str) -> str:
+    """One of the Makefile's lists, its lines joined; empty where it has none."""
+    found = re.search(rf"^{name} := ((?:[^\n]*\\\n)*[^\n]*)$", makefile, re.M)
+    return " ".join(found.group(1).replace("\\\n", " ").split()) if found else ""
+
+
+def uncertain(own_map: str, own_ci: str) -> list[str]:
+    """The map's paths of every crate that leave a stage to CI's jobs though
+    CI's own rules (tools/ci_tier.py) do not run every one of those jobs on
+    the pull request of a change to that path alone."""
+    import ci_tier  # which reads this file, through job_map
+    found = []
+    for stage, _, jobs in parse_ci(own_ci):
+        for glob, stages in parse_map(own_map):
+            if WORKSPACE not in stages or stage in stages:
+                continue
+            chosen = ci_tier.select([glob])
+            if not chosen.get("full") and not set(jobs) <= set(chosen.get("stages", [])):
+                found.append(f"PRE_PUSH_MAP leaves the {stage} stage to CI for {glob}, and a pull request changing it "
+                             f"is not certain to run {' and '.join(jobs)}: name {stage} beside {WORKSPACE} there")
+    return found
 
 
 def self_test() -> int:
@@ -377,6 +432,44 @@ def self_test() -> int:
                 problems.append(f"{' + '.join(touched)}: store runs {chosen.get('store')}, want {want}")
             if left and not (said and all(s in said[0] for s in left)):
                 problems.append(f"{' + '.join(touched)}: no line names the suites left to CI, {' '.join(left)}")
+        # This repository's own map: the ownership model's searches, the sim
+        # stage, run here where the change is the model's or how it is run, and
+        # are left to CI's sim-1 and sim-2, and said so, only where the pull
+        # request is certain to run both.
+        makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+        own_map, own_order, own_ci = (makefile_list(makefile, f"PRE_PUSH_{name}") for name in ("MAP", "ORDER", "CI"))
+        left_there = "left to CI's sim-1 and sim-2"
+        for paths, runs, says in (
+            (["crates/sim/src/ownership/tests.rs"], True, None),
+            ([".config/nextest.toml"], True, None),
+            (["tools/fresh-sources.sh"], True, None),
+            (["Cargo.toml"], False, left_there),
+            (["Cargo.lock"], False, left_there),
+            (["Dockerfile.rust"], False, left_there),
+            (["Cargo.lock", "crates/bor/src/lib.rs"], False, left_there),
+            (["Cargo.lock", "crates/sim/Cargo.toml"], True, None),
+            (["crates/bor/src/lib.rs"], False, "no changed path maps to it"),
+            (["docs/a.md"], False, "no changed path maps to it"),
+            (None, True, None),
+        ):
+            stages, _, lines, _ = plan(ROOT, parse_map(own_map), ["checks"], own_order.split(), paths, suites,
+                                       parse_ci(own_ci))
+            said = [line for line in lines if line.startswith("pre-push: sim ")]
+            if ("sim" in stages) is not runs or len(said) != 1 or (says or "RUN") not in said[0]:
+                problems.append(f"{paths}: the sim stage {'runs' if runs else 'is skipped'}, and is said: "
+                                f"got {stages}, {said}")
+        problems += uncertain(own_map, own_ci)
+        # A crate the model comes to depend on: no pull request's rule runs
+        # the legs for it, so a change to it runs them here. And a workspace
+        # path whose pull request may not run them is never left to it.
+        on_bus = parse_ci("sim=meridian-sidecar:sim-1,sim-2")
+        for paths, runs in ((["crates/bus/src/lib.rs"], True), (["Cargo.lock"], False),
+                            (["Cargo.lock", "crates/bus/src/lib.rs"], True), (["crates/lone/src/lib.rs"], False)):
+            stages, _, _, _ = plan(root, rules, ["checks"], ["checks", "rust", "sim"], paths, (), on_bus)
+            if ("sim" in stages) is not runs:
+                problems.append(f"{paths}: a crate the sim stage's is built on: got {stages}")
+        if not uncertain(own_map.replace(".config/*=workspace,sim", ".config/*=workspace"), own_ci):
+            problems.append("a workspace path whose pull request may not run sim-1 and sim-2 is left to them, unsaid")
         stages, tested, _, _ = plan(root, parse_map("src/*=test docs/*=docs"), ["lint"],
                                     ["lint", "test", "docs"], ["src/a.py", "README.md"])
         if stages != ["lint", "test"] or tested != []:
@@ -405,6 +498,7 @@ def main() -> int:
     p.add_argument("--order", default="")
     p.add_argument("--base", default="origin/main")
     p.add_argument("--suites", default="")
+    p.add_argument("--ci", default="")
     p.add_argument("--out", required=True)
     args = parser.parse_args()
     return run_plan(args)

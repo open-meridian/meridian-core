@@ -820,8 +820,8 @@ fn a_serving_session_never_compiles_the_count_of_rows_as_reported() {
         .collect();
     assert!(
         as_given.iter().any(|line| line.trim() == "JIT:"),
-        "{ROWS} rows as reported no longer price the plan past jit_above_cost on a session \
-         with jit on, so this test proves nothing: {as_given:#?}"
+        "this test proves nothing: {ROWS} rows as reported no longer price the plan past \
+         jit_above_cost, or this server was built without the JIT it needs: {as_given:#?}"
     );
     assert!(
         !plan.iter().any(|line| line.trim() == "JIT:"),
@@ -8423,22 +8423,16 @@ fn a_database_out_of_reach_slows_no_read_of_a_dataset_written_in_another() {
     std::thread::sleep(std::time::Duration::from_millis(500));
     // With no read before it: its home, asked first, holds its ranges, and
     // database 1 is not asked at all.
-    let started = std::time::Instant::now();
-    let read = latest_keys(&fresh, &stays, &low);
-    let took = started.elapsed();
-    assert_eq!(read.ok(), Some(vec!["l0".to_string(), "l1".to_string()]));
-    assert!(
-        took < std::time::Duration::from_secs(1),
-        "a member's first read of a dataset database 0 writes waited {took:?} on database 1"
-    );
-    let started = std::time::Instant::now();
-    let read = latest_keys(&reader, &stays, &low);
-    let took = started.elapsed();
-    assert_eq!(read.ok(), Some(vec!["l0".to_string(), "l1".to_string()]));
-    assert!(
-        took < std::time::Duration::from_secs(1),
-        "a read of a dataset database 0 writes waited {took:?} on database 1"
-    );
+    for (member, which) in [(&fresh, "first"), (&reader, "later")] {
+        let started = std::time::Instant::now();
+        let read = latest_keys(member, &stays, &low);
+        let took = started.elapsed();
+        assert_eq!(read.ok(), Some(vec!["l0".to_string(), "l1".to_string()]));
+        assert!(
+            took < std::time::Duration::from_secs(1),
+            "a {which} read of a dataset database 0 writes waited {took:?} on database 1"
+        );
+    }
     // Its range's row in database 0 a move's pointer, and the database it
     // may have gone to not read: refused, within the bound.
     let started = std::time::Instant::now();
@@ -8452,6 +8446,11 @@ fn a_database_out_of_reach_slows_no_read_of_a_dataset_written_in_another() {
         took < std::time::Duration::from_secs(3),
         "refused only after {took:?}"
     );
+    // Asked for a request, for load: that look ends sooner than it does.
+    let ends = started + std::time::Duration::from_secs(20);
+    let ask = || latest_keys(&reader, &moves, &low);
+    let refused = meridian_bus::read_after::within_deadline(Some(ends), ask).unwrap_err();
+    assert!(matches!(refused, StoreError::NoneFree(_)), "{refused:?}");
     admin.batch_execute("ROLLBACK").unwrap();
     for holder in held {
         holder.join().unwrap();

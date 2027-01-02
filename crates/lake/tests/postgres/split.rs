@@ -1251,7 +1251,7 @@ fn a_split_not_known_to_be_in_the_record_is_owed_and_found_made() {
     let lake = lake("notknown");
     let (record, dataset, halves) = (lake.record.clone(), lake.dataset.clone(), lake.halves());
     let held = Arc::clone(&lake.held);
-    let open = meridian_changes::scratch::unanswered::once(
+    let lost = meridian_changes::scratch::unanswered::once(
         &lake.record,
         "ownership_split_item",
         move |client| {
@@ -1274,7 +1274,7 @@ fn a_split_not_known_to_be_in_the_record_is_owed_and_found_made() {
         },
     );
     let next = lake.one_more_of_group_0();
-    wired(&next, open, &lake.held);
+    wired(&next, lost.open(), &lake.held);
     let holder = "lake-0_b2";
     taken_over(&next, &lake.record, (0, 2), holder, Some(&lake.held));
     next.split_partition(&lake.dataset, "tests", "a test", 1_500)

@@ -77,25 +77,72 @@ const NOT_MADE: &str = "08001";
 /// carry ([`described`]): its connection lost or not made (class 08), or
 /// its server stopping, crashed or starting (57P01 to 57P03); or the
 /// ownership record's, by its own words. Never a query cancelled
-/// ([`CANCELLED`]), nor any other answer of the server's: those stand.
+/// ([`CANCELLED`]), nor any other answer of the server's, a right lacked
+/// among them ([`lacks_a_right`]): those stand.
 pub fn is_silence(words: &str) -> bool {
-    ["08", "57P01]", "57P02]", "57P03]"]
+    let silent = ["08", "57P01]", "57P02]", "57P03]"]
         .iter()
         .any(|state| words.contains(&format!("[sqlstate {state}")))
-        || words.contains(crate::seat::CONTROL_SILENT)
+        || words.contains(crate::seat::CONTROL_SILENT);
+    silent && !lacks_a_right(words)
+}
+
+/// Whether a refusal's words are of a right its login lacks, by their
+/// SQLSTATE ([`described`]) or as this crate says it ([`NO_EXECUTE`],
+/// [`LACKS_A_RIGHT`]): an answer, which asking again does not change (CTO
+/// 1228e, 4). It holds while every function that read calls was granted by
+/// an earlier release. To a move under way it is no answer about its row
+/// ([`crate::as_read::AsRead::not_changed`]).
+pub fn lacks_a_right(words: &str) -> bool {
+    ["[sqlstate 42501]", NO_EXECUTE, LACKS_A_RIGHT]
+        .iter()
+        .any(|said| words.contains(said))
+}
+
+// INTERIM(v33): any other read of the record that failed is told to ask again, a function its schema lacks among them, which asking again does not mend, so its asker asks until its caller's time ends; until a refusal of the record's carries its SQLSTATE's kind and not words alone
+/// Whether a request refused since the record was not read, in `words`, is
+/// told when to ask again: one the broker delivered, but where its login
+/// lacks a right ([`lacks_a_right`]), which is told in words alone.
+pub fn retries(words: &str) -> bool {
+    meridian_bus::routing::asked::delivered() && !lacks_a_right(words)
+}
+
+/// `words`, a read of the record's that failed, its asker told to ask again:
+/// but not where its login lacks a right ([`lacks_a_right`]).
+pub fn to_ask_again(words: String) -> String {
+    match lacks_a_right(&words) {
+        true => words,
+        false => format!("{words}: ask again"),
+    }
+}
+
+/// Whether a refusal's words say nothing was answered: a silence
+/// ([`is_silence`]), or the asker's own time ended first
+/// ([`crate::seat::CALLERS_TIME_ENDED`]). Either is asked again whole.
+pub fn is_unanswered(words: &str) -> bool {
+    is_silence(words) || words.contains(crate::seat::CALLERS_TIME_ENDED)
 }
 
 /// `words` of a database given up on unanswered, marked so
-/// ([`is_silence`]).
+/// ([`is_silence`]); by its caller's time, in that one's words and unmarked.
 pub fn unanswered(words: &str) -> String {
-    format!("{words} [sqlstate {LOST}]")
+    use crate::seat::{CALLERS_TIME_ENDED, CALLERS_TIME_SPENT};
+    match words {
+        ended if ended.contains(CALLERS_TIME_ENDED) => ended.to_string(),
+        spent if spent.contains(CALLERS_TIME_SPENT) => format!("{CALLERS_TIME_ENDED}: {spent}"),
+        words => format!("{words} [sqlstate {LOST}]"),
+    }
 }
 
 /// The SQLSTATE of `failed` where it is a connection lost or not made: the
 /// client types neither but by its words.
 fn silence_of(failed: &(dyn std::error::Error + 'static)) -> Option<&'static str> {
-    if failed.is::<crate::answering::NoSession>() {
-        return Some(NOT_MADE);
+    if let Some(none) = failed.downcast_ref::<crate::answering::NoSession>() {
+        use crate::answering::NoSession::{Busy, NoneFree, NotAnswering, TimeEnded};
+        return match none {
+            NotAnswering(_) | Busy(_) => Some(NOT_MADE),
+            NoneFree(_) | TimeEnded(_) => None,
+        };
     }
     let failed = failed.downcast_ref::<postgres::Error>()?;
     match failed.to_string().as_str() {
@@ -806,6 +853,20 @@ mod tests {
         }
         assert!(!is_silence("a record of the book did not read: 08006"));
         assert!(is_silence(&crate::seat::silent("no route to host")));
+    }
+
+    /// A right lacked is told as such however it is said, by nobody as a
+    /// silence, and its asker is not told to ask again; a silence's is.
+    #[test]
+    fn a_right_lacked_is_not_told_to_ask_again() {
+        for said in ["denied [sqlstate 42501]", NO_EXECUTE, LACKS_A_RIGHT] {
+            assert!(lacks_a_right(said), "{said}");
+            assert!(!is_silence(&crate::seat::silent(said)), "{said}");
+            assert_eq!(to_ask_again(said.into()), said);
+        }
+        let silent = crate::seat::silent("no route to host");
+        assert!(!lacks_a_right(&silent));
+        assert_eq!(to_ask_again(silent.clone()), format!("{silent}: ask again"));
     }
 
     /// A server that lets a session in and ends before it answers its first

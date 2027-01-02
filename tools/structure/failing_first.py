@@ -1,7 +1,8 @@
 """S7's trailer: a fix names the test that failed first. The same function as
-the SDK's and the CLI's check_failing_first, kept so by hand, but for one arm
+the SDK's and the CLI's check_failing_first, kept so by hand, but for what
 theirs lack until they follow: a named file this same change made and moved
-since (`moved`)."""
+since (`moved`), a name resolved to a definition in code (`resolves`), and a
+test this same change reversed since (`reversal`; ruling of 2027-01-01)."""
 
 from __future__ import annotations
 
@@ -51,15 +52,13 @@ def branch_of(root: Path, given: str | None = None) -> str:
     return given or os.environ.get("GITHUB_HEAD_REF") or git(root, "rev-parse", "--abbrev-ref", "HEAD").strip()
 
 
-def rust_tests(text: str) -> list[tuple[list[str], str, bool]]:
-    """Each test function the text defines: the inline modules it is in, its
-    name, and whether it takes cases (`name[case]`), which Rust's do not."""
+def rust_functions(text: str) -> list[tuple[list[str], str, bool]]:
+    """Each function the text defines, in code: the inline modules it is in,
+    its name, and whether an attribute makes it a test."""
     code = NOT_CODE.sub(lambda m: "" if m.group(0).startswith("/") else '""', text)
     blocks = list(RUST_BLOCK.finditer(code))
     found = []
     for m in RUST_FN.finditer(code):
-        if not RUST_TEST.search(m.group(1)):
-            continue
         within: list[str | None] = []
         for block in blocks:
             if block.start() >= m.start():
@@ -68,7 +67,36 @@ def rust_tests(text: str) -> list[tuple[list[str], str, bool]]:
                 within.append(block.group(1))
             elif within:
                 within.pop()
-        found.append(([name for name in within if name], m.group(2), False))
+        found.append(([name for name in within if name], m.group(2), bool(RUST_TEST.search(m.group(1)))))
+    return found
+
+
+def rust_tests(text: str) -> list[tuple[list[str], str, bool]]:
+    """Each test function the text defines: the inline modules it is in, its
+    name, and whether it takes cases (`name[case]`), which Rust's do not."""
+    return [(within, name, False) for within, name, a_test in rust_functions(text) if a_test]
+
+
+def python_functions(text: str) -> list[tuple[list[str], str, bool]]:
+    """Each function the text defines: the classes it is in, its name, and
+    whether pytest or unittest reads it as a test. A class that holds a test
+    is one too, as both run it by its name."""
+    found = []
+
+    def walk(body: list[ast.stmt], classes: list[str]) -> None:
+        for node in body:
+            if isinstance(node, ast.ClassDef):
+                inner = len(found)
+                walk(node.body, [*classes, node.name])
+                if any(a_test for _, _, a_test in found[inner:]):
+                    found.append((classes, node.name, False))
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                found.append((classes, node.name, node.name.startswith("test_")))
+
+    try:
+        walk(ast.parse(text).body, [])
+    except (SyntaxError, ValueError):
+        return []
     return found
 
 
@@ -98,39 +126,123 @@ def defined(path: str, text: str, test: str, case: str | None) -> int:
     function, the parts before it the end of the modules (or classes) the
     function is in, the file's own path among them, and a case only of a test
     that takes them."""
-    *modules, name = test.split("::")
+    name = test.split("::")[-1]
+    tests = rust_tests(text) if path.endswith(".rs") else python_tests(text)
+    return sum(1 for within, found, cases in tests
+               if found == name and (cases or not case) and in_modules(path, within, test))
+
+
+def in_modules(path: str, within: list[str], test: str) -> bool:
+    """Whether a function in these modules of the file is in the ones the
+    line gives before its name, if it gives any."""
+    modules = test.split("::")[:-1]
     parts = list(Path(path).with_suffix("").parts)
     if parts[-1] in ("lib", "main", "mod"):
         parts.pop()
-    tests = rust_tests(text) if path.endswith(".rs") else python_tests(text)
-    return sum(1 for within, found, cases in tests
-               if found == name and (cases or not case)
-               and (not modules or [*parts, *within][-len(modules):] == modules))
+    return not modules or [*parts, *within][-len(modules):] == modules
+
+
+def says(text: str, test: str) -> bool:
+    """Whether the text has each part of the name, as a word, anywhere."""
+    return all(re.search(rf"\b{re.escape(part)}\b", text) for part in test.split("::"))
+
+
+def definitions(path: str, text: str, test: str) -> int:
+    """How many times the file's code defines what a line names: a test of
+    that name (`defined`, its cases aside: a fixture can give them); or, where
+    no test has the name, a function that does, as a suite's case its tests
+    call and a self-test are. A comment or a string that says the name defines
+    nothing. A file neither Rust nor Python is read for the words."""
+    if not path.endswith((".rs", ".py")):
+        return int(says(text, test))
+    name = test.split("::")[-1]
+    functions = rust_functions(text) if path.endswith(".rs") else python_functions(text)
+    if any(found == name and a_test for _, found, a_test in functions):
+        return defined(path, text, test, None)
+    return sum(1 for within, found, _ in functions if found == name and in_modules(path, within, test))
+
+
+def defines(root: Path, commit: str, path: str, test: str) -> bool:
+    """Whether the commit's own file defines what a line names."""
+    return definitions(path, git(root, "show", f"{commit}:{path}"), test) > 0
+
+
+def change_commits(root: Path, base: str) -> list[tuple[str, list[str], list[str]]]:
+    """The change's commits, each after every one that descends from it: its
+    ID, its parents, and its message's lines."""
+    log = git(root, "log", "--topo-order", "--format=%x01%H %P%n%B", f"{base}..HEAD").split("\x01")[1:]
+    found = []
+    for commit in log:
+        ids, _, message = commit.partition("\n")
+        found.append((ids.split()[0], ids.split()[1:], [said.strip() for said in message.splitlines()]))
+    return found
 
 
 def carriers(root: Path, base: str, line: str) -> list[str]:
     """The change's commits whose message carries the line."""
-    commits = git(root, "log", "--format=%x01%H%n%B", f"{base}..HEAD").split("\x01")[1:]
-    return [commit.split("\n", 1)[0] for commit in commits
-            if line in (said.strip() for said in commit.splitlines()[1:])]
+    return [commit for commit, _, said in change_commits(root, base) if line in said]
 
 
-def moved(root: Path, base: str, since: str, line: str, touched: set[str]) -> tuple[str | None, str]:
+def reversal(root: Path, base: str, line: str, touched: set[str]) -> tuple[str | None, str]:
+    """The commit of this change that reversed the test a line names, as
+    (commit, ""), or (None, why the line does not hold). A line whose test is
+    no longer defined, where it says or in another file the change touches,
+    holds only if every commit that carries it defined the test; a later
+    commit of the change took the definition out, and its message names the
+    test, outside its `Failing-First:` lines; and that commit carries a
+    `Failing-First:` line of its own, whose test its tree defines."""
+    m = FAILING_FIRST.match(line)
+    path, test = m.group(1), m.group(2)
+    name = test.split("::")[-1]
+    still = [at for at in sorted(touched) if at.endswith((".rs", ".py")) and (root / at).is_file()
+             and definitions(at, text_of(root, at) or "", test)]
+    if still:
+        return None, f"{test} is still defined, in {', '.join(still)}"
+    commits = change_commits(root, base)
+    carrying = [commit for commit, _, said in commits if line in said]
+    if not carrying:
+        return None, "no commit of this change was found carrying the line"
+    for commit in carrying:
+        if not defines(root, commit, path, test):
+            return None, f"{commit[:12]}, which carries the line, does not define {test} in {path}"
+    later = set.intersection(*(set(git(root, "rev-list", "--ancestry-path", f"{commit}..HEAD").split())
+                               for commit in carrying))
+    for commit, parents, said in commits:
+        if (commit not in later or defines(root, commit, path, test)
+                or not all(defines(root, parent, path, test) for parent in parents)):
+            continue
+        prose = "\n".join(one for one in said if not one.startswith("Failing-First:"))
+        if not re.search(rf"\b{re.escape(name)}\b", prose):
+            return None, f"{commit[:12]} took {name} out of {path}, and its message does not name it"
+        own = [FAILING_FIRST.match(one) for one in said if one.startswith("Failing-First:")]
+        if not any(one and defines(root, commit, one.group(1), one.group(2)) for one in own):
+            return None, (f"{commit[:12]} took {name} out of {path}, and carries no `Failing-First:` line of its own "
+                          "naming a test it defines")
+        return commit, ""
+    return None, f"no later commit of this change took {name} out of {path}"
+
+
+def moved(root: Path, base: str, since: str, line: str, touched: set[str],
+          here: str | None) -> tuple[str | None, str]:
     """Where the test is that a line names in a file no longer here, as
     (file, ""), or (None, why the line does not hold). It holds only for a
-    test this change made and moved: the commit that carries the line has the
-    file, the test's whole name in it; the change's base has no such file; and
-    the files here that the change touches define the test exactly once."""
+    test this change made and moved: the commit that carries the line defines
+    it in the file; the change's base has no such file; and the files here
+    that the change touches define the test exactly once. A file still here
+    (`here`, its text) that no longer defines the test is followed too, where
+    it still says the test's name; that it is older than the change is no
+    matter there, as for a test that stayed."""
     m = FAILING_FIRST.match(line)
     path, test, case = m.group(1), m.group(2), m.group(3)
+    if here is not None and not says(here, test):
+        return None, "and it does not say where the test went"
     commits = carriers(root, base, line)
     if not commits:
         return None, "and no commit of this change was found carrying the line"
     for commit in commits:
-        text = git(root, "show", f"{commit}:{path}")
-        if not all(re.search(rf"\b{re.escape(part)}\b", text) for part in test.split("::")):
+        if not defines(root, commit, path, test):
             return None, f"and {commit[:12]}, which carries the line, has no {path} with {test} in it"
-    if git(root, "ls-tree", "--name-only", since, "--", path):
+    if here is None and git(root, "ls-tree", "--name-only", since, "--", path):
         return None, f"and {path} is older than this change, so the test is not known to be this change's own"
     name = test.split("::")[-1]
     defining, naming = [], []
@@ -138,7 +250,8 @@ def moved(root: Path, base: str, since: str, line: str, touched: set[str]) -> tu
         if not candidate.endswith((".rs", ".py")) or not (root / candidate).is_file():
             continue
         text = text_of(root, candidate) or ""
-        defining += [candidate] * defined(candidate, text, test, case)
+        defining += [candidate] * (defined(candidate, text, test, case) if here is None
+                                   else definitions(candidate, text, test))
         if re.search(rf"\b{re.escape(name)}\b", text):
             naming.append(candidate)
     if not defining:
@@ -152,10 +265,11 @@ def moved(root: Path, base: str, since: str, line: str, touched: set[str]) -> tu
 
 def check_failing_first(root: Path, base: str, branch: str, notes: list[str] | None = None) -> list[str]:
     """Every `Failing-First:` line in the change is `Failing-First: <file>::<test
-    name>`, its file there at the head, the name in it, and the file touched by
-    the change; a fix, a branch named `fix-...`, carries one. A file gone from
-    the head is followed to where this change moved its test (`moved`), said
-    in `notes`."""
+    name>`, its file there at the head, the name defined in its code, and the
+    file touched by the change; a fix, a branch named `fix-...`, carries one. A
+    test its file no longer defines is followed to where this change moved it
+    (`moved`), or to the commit of this change that reversed it (`reversal`),
+    said in `notes`."""
     since = change_base(root, base)
     if since is None:
         return [f"S7: the base {base} is not a commit here, so what changed cannot be read: fetch it"]
@@ -168,20 +282,20 @@ def check_failing_first(root: Path, base: str, branch: str, notes: list[str] | N
             failures.append(f"S7: `{line}` is not `Failing-First: <file>::<test name>`")
             continue
         path, test = m.group(1), m.group(2)
-        if not (root / path).is_file():
-            place, why = moved(root, base, since, line, touched)
-            if place is None:
-                failures.append(f"S7: `{line}` names {path}, which is not a file here, {why}")
-            elif notes is not None:
-                notes.append(f"S7: `{line}`: {path} moved to {place}")
-            continue
         text = text_of(root, path) if (root / path).is_file() else None
-        if text is None:
-            failures.append(f"S7: `{line}` names {path}, which is not a file here")
-            continue
-        missing = [part for part in test.split("::") if not re.search(rf"\b{re.escape(part)}\b", text)]
-        if missing:
-            failures.append(f"S7: `{line}`: {path} holds no {missing[-1]}")
+        if text is None or not definitions(path, text, test):
+            place, why = moved(root, base, since, line, touched, text)
+            by, not_reversed = reversal(root, base, line, touched) if place is None else (None, "")
+            if place is None and by is None:
+                failures.append((f"S7: `{line}` names {path}, which is not a file here, " if text is None else
+                                 f"S7: `{line}`: {path} holds no {test} in its code, ")
+                                + f"{why}; nor did this change reverse it: {not_reversed}")
+                continue
+            if notes is not None:
+                notes.append(f"S7: `{line}`: " + (f"{path} moved to {place}" if text is None and place else
+                                                 f"moved to {place}" if place else f"reversed by {by[:12]}"))
+            if text is None or by is not None:
+                continue
         if path not in touched:
             failures.append(f"S7: `{line}`: this change does not touch {path}, so its test is not the fix's")
     if branch.startswith("fix-") and not lines:

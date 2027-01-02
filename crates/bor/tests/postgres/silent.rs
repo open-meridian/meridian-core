@@ -1158,7 +1158,8 @@ async fn unsettled_beside_a_gone_record() -> Result<(), String> {
     for (row, lost) in [("absent", &control), ("unread", &own)] {
         lost.breaks();
         let began = Instant::now();
-        let answered = write_within(&h.one.0, &account, row, SERVED_WITHIN).await;
+        // Asked once: a last answer of several has too little time left.
+        let answered = asker::once(write_within(&h.one.0, &account, row, SERVED_WITHIN)).await;
         let took = began.elapsed();
         match &answered {
             Err(refused)

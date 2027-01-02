@@ -9,10 +9,28 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::as_read::{Asks, OpenRecord};
+use crate::as_read::{Asks, OpenRecord, ROW_LOCKED};
 use crate::assignment::NotSet;
 use crate::generation::{end, session, Session};
 use crate::seat::silent_where_cancelled;
+use crate::serving::lacks_a_right;
+
+/// What a change says whose answer is lost, and its read-back does not tell.
+pub(crate) const NOT_KNOWN: &str = "not known whether it landed";
+
+/// ... and where the read-back was not answered either.
+const NOT_READ_BACK: &str = "the read-back failed";
+
+/// Whether `words`, a change's or an act's that made one, are of a change
+/// whose answer was lost and whose read-back the record answered, if only
+/// that a row it reads is locked ([`ROW_LOCKED`]) or that its login lacks a
+/// right ([`lacks_a_right`]): they name its silence, and it has answered
+/// since.
+pub fn read_back(words: &str) -> bool {
+    let unread = words.split_once(NOT_READ_BACK).map(|(_, why)| why);
+    words.contains(NOT_KNOWN)
+        && unread.is_none_or(|why| why.contains(ROW_LOCKED) || lacks_a_right(why))
+}
 
 /// What a change came to that the record did not refuse, by its answer or
 /// by what is read back.
@@ -81,7 +99,7 @@ pub(crate) fn changed<T: Send + 'static>(
     })
     .unwrap_or_else(|unread| {
         Err(NotSet::Failed(format!(
-            "{words}; not known whether it landed: the read-back failed: {unread}"
+            "{words}; {NOT_KNOWN}: {NOT_READ_BACK}: {unread}"
         )))
     })
 }

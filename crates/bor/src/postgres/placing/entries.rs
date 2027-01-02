@@ -19,9 +19,9 @@ impl PostgresStore {
         let listed = placing
             .asked(|mut client| assignment::list(&mut client, "bor", None))
             .map_err(|words| {
-                StoreError::RecordUnread(format!(
-                    "where the book's partitions are cannot be read: {words}: ask again"
-                ))
+                StoreError::RecordUnread(meridian_changes::serving::to_ask_again(format!(
+                    "where the book's partitions are cannot be read: {words}"
+                )))
             })?;
         let rows = listed.items.into_iter();
         Ok(Some(rows.map(|row| (row.item, row.assigned)).collect()))

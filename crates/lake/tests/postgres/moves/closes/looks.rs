@@ -54,6 +54,12 @@ enum Stands {
     OpenInBoth,
     /// Group 1's, let go in its one database, and its move undone.
     Undone,
+    /// Group 1's, open in its one database, moving to group 0 within it: its
+    /// mover stopped before its let-go.
+    Intended,
+    /// Group 1's, let go in its one database, moving to group 0 within it,
+    /// and short of its last move's close: undone, and opened by nobody.
+    LetGoShort,
     /// Let go in its one database toward group 1, its open owed, and the
     /// count lowered to one.
     PastTheCount,
@@ -109,7 +115,7 @@ const fn owed(upto: usize) -> Line {
     }
 }
 
-const LINES: [Line; 15] = [
+const LINES: [Line; 17] = [
     owed(1),
     // The same act where what it decides is a hold.
     Line {
@@ -165,6 +171,20 @@ const LINES: [Line; 15] = [
         ends: [&[(0, 0)], &[(0, 1)]],
         ..owed(1)
     },
+    // The two of an abort with no act under its row's lock before it.
+    Line {
+        stands: Stands::Intended,
+        looks: &["lake.look.abort"],
+        row: Elsewhere { group: 1, ..BACK },
+        ends: [&[(0, 1)], &[(0, 1)]],
+        ..owed(1)
+    },
+    Line {
+        stands: Stands::LetGoShort,
+        looks: &["lake.look.undo"],
+        ends: [&[], &[]],
+        ..owed(1)
+    },
     // Moved on from a group past the count: undone in the record by the next
     // mover, whose sweep after moves it on.
     Line {
@@ -201,6 +221,17 @@ struct Made {
     record: Scratch,
 }
 
+/// `partition`'s row of `record` moving to group 0 in database 0, its last
+/// move closed at `closed` where that is given.
+fn moving_home(record: &str, partition: &str, closed: Option<i64>) {
+    let moving = "UPDATE ownership_assignment
+                     SET state = 'moving', target_group = 0, target_database = 0,
+                         closed_sequence = coalesce($2, closed_sequence)
+                   WHERE store = 'lake' AND item = $1";
+    let changed = session(record).execute(moving, &[&partition, &closed]);
+    assert_eq!(changed.unwrap(), 1, "the record says it moves");
+}
+
 impl Made {
     fn of(stands: Stands, tag: &str) -> Self {
         let between = |lost: fn(&str, &str, i64)| {
@@ -220,16 +251,25 @@ impl Made {
                     record,
                 };
             }
-            Stands::LetGoLost | Stands::Undone => {
+            Stands::LetGoLost | Stands::Undone | Stands::LetGoShort | Stands::Intended => {
                 let (url, zero, partition, record) = let_go_lost(&tag.replace('-', "_"));
-                if let Stands::Undone = stands {
+                let state = match stands {
+                    Stands::Intended => "open",
+                    _ => "let-go",
+                };
+                match stands {
+                    Stands::Intended => moving_home(&record, &partition, None),
+                    Stands::LetGoShort => moving_home(&record, &partition, Some(9_999)),
+                    _ => {}
+                }
+                if !matches!(stands, Stands::LetGoLost) {
                     let epoch = super::now(&record, &partition).token.epoch as i64;
                     session(&url)
                         .execute(
                             "UPDATE lake_partition
-                                SET state = 'let-go', writer_group = 1, epoch = $2
+                                SET state = $3, writer_group = 1, epoch = $2
                               WHERE dataset = $1",
-                            &[&partition, &epoch],
+                            &[&partition, &epoch, &state],
                         )
                         .unwrap();
                 }

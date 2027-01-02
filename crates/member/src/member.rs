@@ -2921,10 +2921,10 @@ async fn read_again(
                 behind.gaps,
                 domain,
                 partition,
-                &failed,
+                &failed.words,
                 "a partition first heard whose page was refused could not be held from the record's head",
             );
-            return (!timed_out(&failed), false);
+            return (!timed_out(&failed.words), false);
         }
     };
     let struck = following.is_some_and(|following| {

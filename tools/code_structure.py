@@ -107,15 +107,21 @@ S10 What ships under Apache-2.0 (licence_scan) carries no GPL or AGPL
     lock holds, the chart's LICENSE and NOTICE are the repository's, and
     the licence allow-list and the generator's accepted list agree.
 S7  A fix names the test that failed first: every `Failing-First: <file>::
-    <test name>` line in the change's commits names a file at the head that
-    holds the name and that the change touches; a branch named `fix-...`
-    carries one. A named file gone from the head holds only where this same
-    change made it and moved the test since: the commit that carries the
-    line has the test in that file, the change's base has no such file, and
-    the files the change touches define the test, as a test, exactly once. The branch is the one --branch gives (a merge queue's run
-    passes its pull request's head ref, which its event does not carry),
-    else CI's head ref, else the local branch; queue-branch reads that pull
-    request's branch from the queue's ref, with `gh api`.
+    <test name>` line in the change's commits names a file at the head whose
+    code defines the name (a comment or a string that says it does not) and
+    that the change touches; a branch named `fix-...` carries one. A named
+    file gone from the head holds only where this same change made it and
+    moved the test since: the commit that carries the line defines the test in
+    that file, the change's base has no such file, and the files the change
+    touches define the test, as a test, exactly once. So does a file still
+    there that says where its test went. A test this same change reversed
+    holds only where the commit that carries the line defined it, a later
+    commit took the definition out and names the test in its message, and that
+    commit carries a line of its own naming a test it defines. The branch is
+    the one --branch gives (a merge queue's run passes its pull request's head
+    ref, which its event does not carry), else CI's head ref, else the local
+    branch; queue-branch reads that pull request's branch from the queue's
+    ref, with `gh api`.
     A test held out of the runs (an `#[ignore]`, a per-test retry override
     in .config/nextest.toml, a pytest skip or xfail) is run elsewhere, its
     reason naming a make target in ignored_run_by whose recipe runs ignored

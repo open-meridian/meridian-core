@@ -50,14 +50,14 @@ fn a_move_whose_intent_is_not_known_is_asked_again_and_lets_go_of_nothing() {
     let (a, record, partition) = across_recorded("lake_unknown_intent");
     let seat = mover_of(&record);
     let by = seat().expect("seated");
-    let open = unanswered::once(&record, "ownership_move_intent", {
+    let lost = unanswered::once(&record, "ownership_move_intent", {
         let (record, partition, by) = (record.clone(), partition.clone(), by.clone());
         move |_| {
             intent(&record, &partition, (1, 1), &by);
             undone(&record, &partition, &next_holder(&record));
         }
     });
-    let mover = a.mover().through_record(open, Arc::clone(&seat));
+    let mover = a.mover().through_record(lost.open(), Arc::clone(&seat));
     assert!(mover.begin(&partition));
     match mover.run(&partition, 1, &Asked::default()) {
         Err(StoreError::Unavailable(words)) => not_known(&words),
@@ -78,7 +78,7 @@ fn a_moves_abort_that_is_not_known_leaves_the_record_to_the_next_sweep() {
     let (url, zero, partition, record) = seated_lake("lake_unknown_abort");
     let seat = mover_of(&record);
     let by = seat().expect("seated");
-    let open = unanswered::once(&record, "ownership_move_abort", {
+    let lost = unanswered::once(&record, "ownership_move_abort", {
         let (record, partition, by) = (record.clone(), partition.clone(), by.clone());
         move |_| {
             undone(&record, &partition, &by);
@@ -91,7 +91,7 @@ fn a_moves_abort_that_is_not_known_leaves_the_record_to_the_next_sweep() {
         digest_file: Some(differ.clone()),
         ..Default::default()
     };
-    let moves = mover(&zero, settings).through_record(open, seat);
+    let moves = mover(&zero, settings).through_record(lost.open(), seat);
     let said = said_by(|| format!("{:?}", moves.run(&partition, 1, &Asked::default())));
     let _ = std::fs::remove_file(&differ);
     assert!(said.contains("not known aborted in the record"), "{said}");
@@ -113,14 +113,14 @@ fn a_sweeps_abort_that_is_not_known_is_left_to_the_next_sweep() {
     let seat = mover_of(&record);
     let by = seat().expect("seated");
     intent(&record, &partition, (1, 1), &by);
-    let open = unanswered::once(&record, "ownership_move_abort", {
+    let lost = unanswered::once(&record, "ownership_move_abort", {
         let (record, partition, by) = (record.clone(), partition.clone(), by.clone());
         move |_| {
             undone(&record, &partition, &by);
             intent(&record, &partition, (1, 1), &next_holder(&record));
         }
     });
-    let mover = a.mover().through_record(open, Arc::clone(&seat));
+    let mover = a.mover().through_record(lost.open(), Arc::clone(&seat));
     let said = said_by(|| format!("{:?}", mover.finish_or_undo()));
     not_known(&said);
     assert_eq!(range_row(&a.urls[0], &partition).3, "open");
@@ -140,7 +140,7 @@ fn a_move_whose_switch_is_not_known_leaves_its_source_let_go() {
     let seat = mover_of(&record);
     let by = seat().expect("seated");
     let url = a.urls[0].to_string();
-    let open = unanswered::once(&record, "ownership_move_switch", {
+    let lost = unanswered::once(&record, "ownership_move_switch", {
         let (record, partition, by) = (record.clone(), partition.clone(), by.clone());
         move |_: &mut postgres::Client| {
             let switch = Change::Switch {
@@ -157,7 +157,7 @@ fn a_move_whose_switch_is_not_known_leaves_its_source_let_go() {
             made(&record, &partition, &back, &by);
         }
     });
-    let mover = a.mover().through_record(open, Arc::clone(&seat));
+    let mover = a.mover().through_record(lost.open(), Arc::clone(&seat));
     assert!(mover.begin(&partition));
     let said = said_by(|| format!("{:?}", mover.run(&partition, 1, &Asked::default())));
     not_known(&said);
@@ -174,14 +174,15 @@ fn a_sweeps_switch_that_is_not_known_leaves_its_source_let_go() {
     let seat = mover_of(&record);
     let by = seat().expect("seated");
     let url = a.urls[0].to_string();
-    let open = unanswered::once(&record, "ownership_move_switch", |_| {});
-    let mover = a.mover().through_record(open, Arc::clone(&seat));
+    let lost = unanswered::once(&record, "ownership_move_switch", |_| {});
+    let mover = a.mover().through_record(lost.open(), Arc::clone(&seat));
     assert!(mover.begin(&partition));
     let said = said_by(|| format!("{:?}", mover.run(&partition, 1, &Asked::default())));
     assert!(said.contains("not made: its answer was lost"), "{said}");
     assert_eq!(range_row(&a.urls[0], &partition).3, "let-go", "{said}");
     assert!(now(&record, &partition).moving_to.is_some());
-    let open = unanswered::once(&record, "ownership_move_switch", {
+    drop(lost);
+    let lost = unanswered::once(&record, "ownership_move_switch", {
         let (record, partition, by) = (record.clone(), partition.clone(), by.clone());
         move |_: &mut postgres::Client| {
             let switch = Change::Switch {
@@ -198,7 +199,7 @@ fn a_sweeps_switch_that_is_not_known_leaves_its_source_let_go() {
             made(&record, &partition, &back, &by);
         }
     });
-    let mover = a.mover().through_record(open, Arc::clone(&seat));
+    let mover = a.mover().through_record(lost.open(), Arc::clone(&seat));
     let said = said_by(|| format!("{:?}", mover.finish_or_undo()));
     not_known(&said);
     assert_eq!(range_row(&a.urls[0], &partition).3, "let-go", "{said}");

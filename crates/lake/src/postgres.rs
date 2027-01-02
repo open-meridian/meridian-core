@@ -48,6 +48,7 @@ pub(crate) use heads::at_look;
 pub use moves::{Head, RangeTip, Standing, SwitchTimes, Switched, Switching};
 pub use seed::SeedHeld;
 
+use self::answering::unavailable;
 use self::placing::Away;
 use crate::gate::{Asks, A_MONTH_READ, A_MONTH_WRITTEN};
 use crate::memory::{as_of, number, number_parts, served_of};
@@ -708,7 +709,7 @@ impl PostgresStore {
     fn conn_by(&self, end: meridian_clock::Deadline) -> Result<Connection> {
         let given = self.pool.get_timeout(end.left());
         let mut conn = given.map_err(|failed| match (&failed, self.not_connected.why()) {
-            (NoSession::Busy(_), Some(why)) => {
+            (NoSession::Busy(_) | NoSession::TimeEnded(_), Some(why)) => {
                 StoreError::Unavailable(format!("timed out waiting for connection: {why}"))
             }
             _ => unavailable(failed),
@@ -2442,6 +2443,7 @@ fn again(failed: &StoreError) -> StoreError {
         StoreError::Held(words) => StoreError::Held(words.clone()),
         StoreError::RecordUnread(words) => StoreError::RecordUnread(words.clone()),
         StoreError::Overloaded(words) => StoreError::Overloaded(words.clone()),
+        StoreError::NoneFree(words) => StoreError::NoneFree(words.clone()),
         StoreError::MayBeRecorded { failed, refused } => StoreError::MayBeRecorded {
             failed: failed.clone(),
             refused: Box::new(again(refused)),
@@ -4412,7 +4414,7 @@ impl Store for PostgresStore {
         let mut tx = conn.transaction().map_err(unavailable)?;
         // Its commit waits for the standby as an open's does: the record is
         // written after it (DL 2026-12-24 22:37, 1).
-        // INTERIM(v32): a split's commit whose wait for the standby was cancelled is taken as made, since no notice handler is installed to see the warning, and is lost only by a failover to a server without it, until v32 item 2's own connection driver reads it
+        // INTERIM(v32): a split's commit whose wait for the standby was cancelled is taken as made, since no notice handler is installed to see the warning, and is lost only by a failover to a server without it, until item 15's async conversion (A1) reads it
         tx.batch_execute("SET LOCAL synchronous_commit = on")
             .map_err(unavailable)?;
         // Its batches wait for this one commit (section 6.1).
@@ -5853,7 +5855,8 @@ impl Store for PostgresStore {
         most_bytes: usize,
     ) -> std::result::Result<meridian_changes::ReadChangesReply, meridian_changes::ReadError> {
         use meridian_changes::{ReadChangesReply, ReadError};
-        let failed = |failed: StoreError| ReadError::Unavailable(failed.to_string());
+        let failed =
+            |failed: StoreError| ReadError::refused(failed.to_string(), failed.on_the_bus());
         self.reaches(|item| item == partition).map_err(failed)?;
         let (_place, mut conn) = if partition == meridian_changes::CONTROL {
             (
@@ -6654,15 +6657,6 @@ pub const RESEAT_TRY: std::time::Duration = std::time::Duration::from_secs(5);
 /// ends within 16 s, a try and the release, under Kubernetes' 30 s.
 // INTERIM(v33): the 15 s of one try of the plugin shards' raise as the lake starts counts a database that answers or refuses; not in it, and bounded by nothing here: on a new database timeline, the connection's own `follow_on` (its lock, the seat's re-take, its statements, and its wait of the pool's own 30 s for database 0 where that is out too); COMMIT's wait for the synchronous standby where a row was made, which `statement_timeout` may not end (not tested); and a server or a link that goes silent (packets dropped, or a stopped process whose host still acknowledges them), where each step in flight, an idle connection's check at its checkout included, waits the connection's own give-up (5 s unacknowledged, about 9 s idle) or for ever; and a database that is back can be found later than the 6 s, the pool trying again only every 15 s by then; so a holder whose raise hangs so keeps its Lease past the 39 s stated; owned by the proposal owed for M2 4.1.1(d), as the take's and the raise's own sum is (the reviews of PR 254's two waits; the CTO, 2026-12-24, batch h point 1)
 pub const RESEAT_TRY_AT_MOST: std::time::Duration = std::time::Duration::from_secs(15);
-
-fn unavailable(failed: impl std::error::Error + 'static) -> StoreError {
-    // With each cause, because this driver's own message for most failures
-    // is the words "db error" and everything useful is one level down; and
-    // its SQLSTATE, so a query cancelled at the serving session's
-    // statement_timeout is answered with this component's own refusal for
-    // load (the resilience spec's section 10a).
-    StoreError::Unavailable(meridian_changes::serving::described(&failed))
-}
 
 /// How many times a takeover ended by a deadlock is tried again (review
 /// c5s, L8): each is a batch of a group past the count meeting it, so a few.

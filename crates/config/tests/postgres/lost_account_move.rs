@@ -20,7 +20,8 @@ fn lost(
     meanwhile: impl Fn(&mut postgres::Client) + Send + Sync + 'static,
 ) -> Result<String, NotSet> {
     let read = newest(url);
-    let open = unanswered::once(url, "ownership_move_account", meanwhile);
+    let lost = unanswered::once(url, "ownership_move_account", meanwhile);
+    let open = lost.open();
     account::move_to(&Default::default(), &open, "ACC-1", "P0", "P1", by, read)
 }
 

@@ -1,6 +1,8 @@
 //! A change to the record whose answer is lost, or never comes (M2 2.3).
 
-use std::sync::{Arc, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
 
 use super::silence::Silence;
 
@@ -15,22 +17,40 @@ pub fn once(
     url: &str,
     function: &str,
     then: impl Fn(&mut postgres::Client) + Send + 'static,
-) -> Arc<Open> {
+) -> Lost {
     let record = url.to_string();
-    let open: Arc<Open> = Arc::new(move || connected(&record));
-    called(url, function, Arc::downgrade(&open), move |client| {
-        then(client);
-        ended(client);
-    });
-    open
+    Lost {
+        open: Arc::new(move || connected(&record)),
+        _aside: called(url, function, move |client| {
+            then(client);
+            ended(client);
+        }),
+    }
+}
+
+/// What [`once`] gives back: held by its test until the test is done with
+/// the record, and dropped before the record is, since its drop waits for
+/// what is being done there.
+#[must_use = "its drop waits for what is done to the record"]
+pub struct Lost {
+    open: Arc<Open>,
+    _aside: Aside,
+}
+
+impl Lost {
+    /// How a member opens it.
+    pub fn open(&self) -> Arc<Open> {
+        Arc::clone(&self.open)
+    }
 }
 
 /// The record at `url`, silent from the next call of `function` on, that
-/// call's session with it, until [`Self::answers`].
+/// call's session with it, until [`Self::answers`]. Held as [`Lost`] is.
 pub struct Frozen {
     url: String,
     silence: Arc<Silence>,
     open: Arc<Open>,
+    _aside: Aside,
 }
 
 impl Frozen {
@@ -39,11 +59,11 @@ impl Frozen {
         let through = silence.through(url);
         let open: Arc<Open> = Arc::new(move || connected(&through));
         let falls = Arc::clone(&silence);
-        called(url, function, Arc::downgrade(&open), move |_| falls.falls());
         Self {
             url: url.to_string(),
             silence,
             open,
+            _aside: called(url, function, move |_| falls.falls()),
         }
     }
 
@@ -60,16 +80,41 @@ impl Frozen {
     }
 }
 
+/// The thread that waits for a function's first call and does to the record
+/// what its test says. Dropped, it waits for a call no longer, and is waited
+/// for where one came. A record that was not done to as its test says fails
+/// the test, whatever it asserts: the thread's panic is then the test's. So
+/// does a function never called, whose answer was then never lost.
+struct Aside {
+    over: Arc<AtomicBool>,
+    /// Its thread, that answers whether the function was called.
+    thread: Option<JoinHandle<bool>>,
+}
+
+impl Drop for Aside {
+    fn drop(&mut self) {
+        self.over.store(true, Ordering::SeqCst);
+        let done = self.thread.take().map(JoinHandle::join);
+        if std::thread::panicking() {
+            return;
+        }
+        match done {
+            Some(Err(panic)) => std::panic::resume_unwind(panic),
+            Some(Ok(called)) => assert!(called, "the function that stands aside was never called"),
+            None => {}
+        }
+    }
+}
+
 /// `function` stands aside for one that comes to nothing once it is
-/// [`ended`]; as it is first called, for as long as `open` is held, it is its
-/// own again and `then` is done. A sequence says both, which no rollback
-/// takes back.
+/// [`ended`]; as it is first called, for as long as what this gives back is
+/// held, it is its own again and `then` is done. A sequence says both, which
+/// no rollback takes back.
 fn called(
     url: &str,
     function: &str,
-    open: Weak<Open>,
     then: impl Fn(&mut postgres::Client) + Send + 'static,
-) {
+) -> Aside {
     let mut client = connected(url).expect("the record answers");
     let its = client
         .query_one(
@@ -98,29 +143,18 @@ fn called(
         ))
         .expect("the function stands aside");
     let function = function.to_string();
-    std::thread::spawn(move || {
-        /// A test whose record was not done to as it says fails, whatever
-        /// it asserts.
-        struct Whole;
-        impl Drop for Whole {
-            fn drop(&mut self) {
-                if std::thread::panicking() {
-                    std::process::abort();
-                }
-            }
-        }
-        let _whole = Whole;
-        let is_called = |client: &mut postgres::Client| -> Option<bool> {
-            let row = client.query_one("SELECT is_called FROM answers_lost, pg_sleep(0.01)", &[]);
-            row.ok().map(|row| row.get(0))
-        };
+    let over = Arc::new(AtomicBool::new(false));
+    let held = Arc::clone(&over);
+    let thread = std::thread::spawn(move || {
+        let called = "SELECT is_called FROM answers_lost, pg_sleep(0.01)";
         loop {
-            match is_called(&mut client) {
-                Some(true) => break,
-                // The test ended, its record with it.
-                None => return,
-                Some(false) if open.strong_count() == 0 => return,
-                Some(false) => {}
+            // Read before it is asked: a call made by then is found.
+            let over = over.load(Ordering::SeqCst);
+            if (client.query_one(called, &[]).expect("the record")).get(0) {
+                break;
+            }
+            if over {
+                return false;
             }
         }
         client
@@ -130,7 +164,12 @@ fn called(
             ))
             .expect("the function is its own again");
         then(&mut client);
+        true
     });
+    Aside {
+        over: held,
+        thread: Some(thread),
+    }
 }
 
 /// The call under way comes to nothing.

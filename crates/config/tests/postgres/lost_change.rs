@@ -21,12 +21,15 @@ fn lost(
     meanwhile: impl Fn(&mut postgres::Client),
 ) -> Result<Token, NotSet> {
     let ((called, calls), (done, goes_on)) = (mpsc::channel(), mpsc::channel());
-    let open = unanswered::once(url, change.function(), move |_| {
+    let lost = unanswered::once(url, change.function(), move |_| {
         called.send(()).expect("the test waits for the call");
         goes_on.recv().expect("the test is done to the record");
     });
     std::thread::scope(|threads| {
-        let asked = threads.spawn(|| assignment::set(&Asks::default(), &open, of, change, mover));
+        let asked =
+            threads.spawn(|| assignment::set(&Asks::default(), &lost.open(), of, change, mover));
+        // Dropped where `meanwhile` fails: the helper then waits no longer.
+        let done = done;
         calls.recv().expect("called");
         meanwhile(&mut client(url));
         done.send(()).expect("the call waits");
@@ -215,4 +218,13 @@ fn a_split_whose_answer_was_lost_is_not_known_where_its_rows_changed_since() {
     not_known(lost(&url, &p2, &of("P2", &read), &mover, |record| {
         made(record, &p2, &intent(&read, (1, 0), "moved"), &mover);
     }));
+}
+
+/// A test whose change never reached the record lost no answer: what it
+/// stands aside for fails it.
+#[test]
+#[should_panic(expected = "was never called")]
+fn a_stand_in_never_called_fails_its_test() {
+    let (url, _kept, _) = movable("own_never_called", "bor");
+    drop(unanswered::once(&url, "ownership_move_intent", |_| {}));
 }

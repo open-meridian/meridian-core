@@ -1253,7 +1253,8 @@ async fn an_open_whose_named_source_holds_no_row_of_its_account_is_refused_by_na
     // Opened at group 1's database by its writer's next write there.
     write_once(&h.one.0, &theirs[0], 1).await.unwrap();
     for (account, to, held) in &moving {
-        let opened = super::placing::moved_by_request(&h, 1, account, to).await;
+        // Asked once: a last answer of several has too little time left.
+        let opened = asker::once(super::placing::moved_by_request(&h, 1, account, to)).await;
         if opened.is_ok() {
             assert_eq!(
                 &blocking(|| projected(&h, 1, account)),
@@ -1333,7 +1334,10 @@ async fn a_partition_moved_home_within_its_group_is_written_where_the_record_nam
     // The record silent: refused naming the control database, and where the
     // member holds the partition to be is kept.
     blocking(|| item_reads_fail(&h, true));
-    let refused = write_within(&h.one.0, &account, "the record silent", within)
+    // Asked once: an asker that asked again until its time was spent read
+    // its last answer, which had too little of it left (`left`'s tests).
+    let silent = write_within(&h.one.0, &account, "the record silent", within);
+    let refused = asker::once(silent)
         .await
         .expect_err("never written where a silent record was not read");
     assert!(refused.contains("control database"), "{refused}");

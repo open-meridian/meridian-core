@@ -68,7 +68,7 @@ async fn crossed(
         matches!(
             answered,
             Ok(1)
-                | Err(meridian_bor::store::StoreError::Unavailable(_))
+                | Err(meridian_bor::store::StoreError::MovedAgain(_))
                 | Err(meridian_bor::store::StoreError::RecordUnread(_))
         ),
         "answered once, or refused to be asked again: {answered:?}"
@@ -156,7 +156,7 @@ async fn a_read_a_partition_left_and_came_back_within_is_made_again() {
             assert!(accounts.contains(&account), "{accounts:?}");
             assert_eq!(looks.load(Ordering::SeqCst), 2, "made again");
         }
-        Err(meridian_bor::store::StoreError::Unavailable(_))
+        Err(meridian_bor::store::StoreError::MovedAgain(_))
         | Err(meridian_bor::store::StoreError::RecordUnread(_)) => {}
         Err(failed) => panic!("{failed:?}"),
     }
@@ -353,9 +353,13 @@ async fn every_read_on_a_replica_behind_a_partitions_move_is_refused() {
     });
     let answered: Vec<_> = answered
         .into_iter()
-        .filter(|(_, read)| {
-            !matches!(read, Err(meridian_bor::store::StoreError::Unavailable(why))
-                if why.contains(&partition))
+        // The look for orders due asks each database for itself.
+        .filter(|(name, read)| match (*name, read) {
+            ("expiring", Err(meridian_bor::store::StoreError::Unavailable(why)))
+            | (_, Err(meridian_bor::store::StoreError::MovedAgain(why))) => {
+                !why.contains(&partition)
+            }
+            _ => true,
         })
         .collect();
     assert!(
@@ -430,7 +434,7 @@ async fn a_replica_ahead_of_the_map_answers_every_account_and_one_behind_it_refu
             .unwrap();
         let behind = Store::accounts(&reader().1);
         assert!(
-            matches!(&behind, Err(meridian_bor::store::StoreError::Unavailable(why))
+            matches!(&behind, Err(meridian_bor::store::StoreError::MovedAgain(why))
                 if why.contains(&partition)),
             "the head behind the map: {behind:?}"
         );

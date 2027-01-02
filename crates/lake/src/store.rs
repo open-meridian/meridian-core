@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 
+use meridian_changes::serving::is_unanswered;
 use meridian_domain::date::Date;
 use meridian_domain::v1::{
     DateCheck, DateCheckReason, EntitlementsChangedEvent, ObservationsWantedEvent, QualityState,
@@ -16,6 +17,8 @@ use meridian_domain::v1::{
 use crate::row::{DataType, Observation};
 pub use meridian_changes::shard_fence::{ShardFenced, ShardStamp, CONTROL_SHARD_TOOK_OVER};
 use meridian_changes::{Change, ReadChangesReply, ReadError};
+
+mod kinds;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -98,6 +101,13 @@ pub enum StoreError {
     #[error("{0}")]
     Overloaded(String),
 
+    /// Refused for load as [`Self::Overloaded`] is, since none of its
+    /// database's sessions was free in the time its request gives one (M3
+    /// 4.5, check 3): never tried again within a hold, since that wait was
+    /// what its caller had for one.
+    #[error("{0}")]
+    NoneFree(String),
+
     /// `refused` as it was tried again, after a transaction of it failed as
     /// `failed` says and may have committed: said as a store that did not
     /// answer, in the refusal's own words.
@@ -175,6 +185,7 @@ impl StoreError {
         match self {
             StoreError::Held(words) => StoreError::Held(format!("{IN_PART}: {words}")),
             StoreError::Overloaded(words) => StoreError::Overloaded(format!("{IN_PART}: {words}")),
+            StoreError::NoneFree(words) => StoreError::NoneFree(format!("{IN_PART}: {words}")),
             StoreError::PastLockBudget(words) => {
                 StoreError::Unavailable(format!("{IN_PART}: {words}"))
             }
@@ -190,18 +201,6 @@ impl StoreError {
             }
             other => other,
         }
-    }
-
-    /// Whether it refuses a write for now, before it is looked up, by a
-    /// retry-after that says nothing of it was recorded.
-    pub(crate) fn is_for_now(&self) -> bool {
-        matches!(
-            self,
-            StoreError::Held(_)
-                | StoreError::Overloaded(_)
-                | StoreError::RecordUnread(_)
-                | StoreError::PastLockBudget(_)
-        )
     }
 
     /// What refuses a write whose earlier transaction `failed` with its
@@ -232,16 +231,6 @@ impl StoreError {
         }
     }
 
-    /// Whether the write is routed again for as long as a move's hold lasts:
-    /// held, refused for load, or another group's.
-    pub(crate) fn is_held(&self) -> bool {
-        match self {
-            StoreError::Held(_) | StoreError::Overloaded(_) | StoreError::NotOwned { .. } => true,
-            StoreError::MayBeRecorded { refused, .. } => refused.is_held(),
-            _ => false,
-        }
-    }
-
     /// A write of `dataset` whose rows' ranges were not read, to be asked
     /// again. Why is said in the log, not here: the bus reads a cancelled
     /// query's words as a write refused for load.
@@ -266,17 +255,18 @@ impl StoreError {
     /// wide names the dataset's own place in the request, where the request
     /// named it, and no field where it did not. Every read's request keeps
     /// its choice in the same field. One a database, or the ownership record,
-    /// did not answer ([`meridian_changes::serving::is_silence`]) is told as
-    /// an unread record is, with its retry-after: a read is safe to send
-    /// again whole, the switch or the want it left found as it was made.
+    /// did not answer ([`is_unanswered`]) is told as an unread record is, with
+    /// its retry-after: a read is safe to send again whole, the switch or the
+    /// want it left found as it was made. So is one refused for load.
     pub(crate) fn of_a_read(&self, sources: &meridian_domain::v1::SourceChoice) -> String {
         let words = self.to_string();
         let dataset = match self {
-            StoreError::TooWide { dataset, .. } => dataset,
-            StoreError::Unavailable(said) | StoreError::RecordUnread(said)
-                if meridian_changes::serving::is_silence(said) =>
-            {
-                return StoreError::RecordUnread(said.clone()).on_the_bus();
+            Self::TooWide { dataset, .. } => dataset,
+            Self::Unavailable(said) | Self::RecordUnread(said) if is_unanswered(said) => {
+                return Self::RecordUnread(said.clone()).on_the_bus();
+            }
+            Self::Overloaded(said) | Self::NoneFree(said) => {
+                return Self::Overloaded(said.clone()).on_the_bus();
             }
             _ => return words,
         };
@@ -298,6 +288,7 @@ impl StoreError {
     pub fn on_the_bus(self) -> String {
         let asked = meridian_bus::routing::asked::now().is_some();
         match self {
+            StoreError::NoneFree(words) => StoreError::Overloaded(words).on_the_bus(),
             // Recorded in part: never marked to be asked again whole. Not
             // addressed to an owner value, one held is OVERLOADED as ever.
             StoreError::Unavailable(words) if words.contains(IN_PART) => {
@@ -323,7 +314,7 @@ impl StoreError {
             }
             // Delivered by the broker, and the ownership record unread (M2
             // 6.1): UNAVAILABLE, its retry-after.
-            StoreError::RecordUnread(_) if meridian_bus::routing::asked::delivered() => {
+            StoreError::RecordUnread(ref words) if meridian_changes::serving::retries(words) => {
                 meridian_bus::refusal_status_retrying(
                     meridian_bus::RefusalStatus::Unavailable,
                     meridian_changes::moves::HELD_RETRY_SECONDS,

@@ -67,11 +67,8 @@ impl std::io::Write for Log {
     }
 }
 
-/// A member whose clock is ahead refuses every request sent to it: one line
-/// a minute says so, with how many were refused, and not one a request. The
-/// other cases are not hidden behind it, and are no warning.
-#[test]
-fn a_late_requests_line_says_its_case_its_age_and_its_budget_once_a_minute() {
+/// What a process that has logged none yet says of what `refuses` logs.
+fn said_as(refuses: impl FnOnce(&Logged)) -> String {
     let log = Log::default();
     let writer = log.clone();
     let logging = tracing_subscriber::fmt()
@@ -79,16 +76,26 @@ fn a_late_requests_line_says_its_case_its_age_and_its_budget_once_a_minute() {
         .with_writer(move || writer.clone())
         .finish();
     let _logging = tracing::subscriber::set_default(logging);
-    let logged = Logged(Mutex::new([None; 3]));
-    let began = Instant::now();
-    for n in 0..61 {
-        let received = began + Duration::from_secs(n);
-        logged.log(TOPIC, "dashboard-1", &wait(received, 5_000, 6_500), n + 1);
-    }
-    logged.log(TOPIC, "dashboard-1", &wait(began, 5_000, 2_000), 62);
-    logged.log(TOPIC, "dashboard-1", &wait(began, 200, 0), 63);
+    refuses(&Logged(Mutex::new([None; 3])));
+    let said = log.0.lock().unwrap().clone();
+    String::from_utf8(said).unwrap()
+}
 
-    let said = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+/// A member whose clock is ahead refuses every request sent to it: one line
+/// a minute says so, with how many were refused, and not one a request. The
+/// other cases are not hidden behind it, and are no warning.
+#[test]
+fn a_late_requests_line_says_its_case_its_age_and_its_budget_once_a_minute() {
+    let began = Instant::now();
+    let said = said_as(|logged| {
+        for n in 0..61 {
+            let now = began + Duration::from_secs(n);
+            let late = wait(now, 5_000, 6_500);
+            logged.log(TOPIC, "dashboard-1", &late, n + 1, now);
+        }
+        logged.log(TOPIC, "dashboard-1", &wait(began, 5_000, 2_000), 62, began);
+        logged.log(TOPIC, "dashboard-1", &wait(began, 200, 0), 63, began);
+    });
     let lines: Vec<&str> = said.lines().collect();
     let expected = [
         ("WARN", "past at receipt", 6_500, 5_000, 1),
@@ -110,4 +117,21 @@ fn a_late_requests_line_says_its_case_its_age_and_its_budget_once_a_minute() {
             assert!(line.contains(&part), "{part} in {line}");
         }
     }
+}
+
+/// The minute is between the lines, not between the requests' own ends: two
+/// whose waits end over a minute apart, both found over within a second,
+/// are one line.
+#[test]
+fn two_requests_refused_within_a_second_are_one_line_however_far_apart_they_ended() {
+    let refused = Instant::now() + Duration::from_secs(120);
+    let ended = |ago: u64| wait(refused - Duration::from_secs(ago), 5_000, 2_000);
+    let (older, newer) = (ended(90), ended(4));
+    assert!(newer.ends() - older.ends() > LOGGED_EVERY && newer.ends() < refused);
+    let said = said_as(|logged| {
+        logged.log(TOPIC, "dashboard-1", &older, 1, refused);
+        let soon = refused + Duration::from_millis(900);
+        logged.log(TOPIC, "dashboard-1", &newer, 2, soon);
+    });
+    assert_eq!(said.lines().count(), 1, "{said}");
 }

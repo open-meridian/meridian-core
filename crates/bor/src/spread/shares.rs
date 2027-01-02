@@ -359,8 +359,13 @@ impl Spread {
     /// ([`Self::open_again`]), and the read made once more; crossed again,
     /// refused to be asked again, naming the partition. So where an account
     /// moved between two databases under it ([`Self::moved_since`]), naming
-    /// the account. A database that does not answer refuses it too (rule 8).
-    fn whole<T>(&self, mut read: impl FnMut(&Look) -> Result<Answered<T>>) -> Result<T> {
+    /// the account. A database that does not answer refuses it too (rule 8),
+    /// to be asked again whole ([`StoreError::nothing_recorded`]).
+    fn whole<T>(&self, read: impl FnMut(&Look) -> Result<Answered<T>>) -> Result<T> {
+        self.whole_of(read).map_err(StoreError::nothing_recorded)
+    }
+
+    fn whole_of<T>(&self, mut read: impl FnMut(&Look) -> Result<Answered<T>>) -> Result<T> {
         let mut look = self.shares(&Found::new())?;
         let found = match read(&look)? {
             Answered::Whole(answer) => {
@@ -382,7 +387,7 @@ impl Spread {
         let answer = match read(&look)? {
             Answered::Whole(answer) => answer,
             Answered::Crossed(crossed) => {
-                return Err(StoreError::Unavailable(format!(
+                return Err(StoreError::MovedAgain(format!(
                 "partition {} moved, or was taken over, while every account was read: ask again",
                 crossed.join(", ")
             )))
@@ -390,7 +395,7 @@ impl Spread {
         };
         match self.moved_since(&look)? {
             moved if moved.is_empty() => Ok(answer),
-            moved => Err(StoreError::Unavailable(format!(
+            moved => Err(StoreError::MovedAgain(format!(
                 "account {} moved between databases while every account was read: ask again",
                 moved.join(", ")
             ))),
@@ -522,7 +527,8 @@ impl Spread {
         if self.count() == 1 || partition == CONTROL_PARTITION {
             return read(self.database(self.of(partition)));
         }
-        let unavailable = |failed: StoreError| ReadError::Unavailable(failed.to_string());
+        let refused =
+            |failed: StoreError| ReadError::refused(failed.to_string(), failed.on_the_bus());
         let mut found = Found::new();
         for last in [false, true] {
             let share = Share {
@@ -532,17 +538,17 @@ impl Spread {
                 routed: [(partition.to_string(), self.routed(partition, &found))].into(),
             };
             let store = self.database(self.sent(partition, &found));
-            match answering_for(&share, || Ok(read(store))).map_err(unavailable)? {
+            match answering_for(&share, || Ok(read(store))).map_err(refused)? {
                 Answered::Whole(answer) => return answer,
                 Answered::Crossed(_) if last => break,
                 Answered::Crossed(crossed) => {
-                    found = self.found_again(&crossed).map_err(unavailable)?;
+                    found = self.found_again(&crossed).map_err(refused)?;
                 }
             }
         }
-        Err(ReadError::Unavailable(format!(
+        Err(refused(StoreError::MovedAgain(format!(
             "partition {partition} moved, or was taken over, while its changes were read: ask again"
-        )))
+        ))))
     }
 
     /// A read naming an account from its database; one of every account
