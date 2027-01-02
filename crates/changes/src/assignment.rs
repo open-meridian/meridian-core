@@ -38,8 +38,9 @@
 use crate::scratch::read_only;
 use std::sync::Arc;
 
-use crate::as_read::{Asks, OpenRecord};
-use crate::changed::{changed, Came};
+use crate::as_read::{read_locking, said_locking, Asks, OpenRecord};
+pub use crate::changed::read_back;
+use crate::changed::{changed, Came, NOT_KNOWN};
 use crate::generation::{end, said, Session};
 use crate::token::Token;
 
@@ -235,15 +236,10 @@ pub fn now(client: &mut postgres::Client, item: &Item) -> Result<Option<Assigned
     const READ: &str = "the read of the item (SELECT ownership_item_now)";
     #[cfg(feature = "scratch")]
     read_only::left_out(client, read_only::LeftOut::ItemNow);
-    let row = client
-        .query_one(
-            // Every column it answers: `item_epoch` is absent before 0046.
-            "SELECT * FROM ownership_item_now($1, $2)",
-            &[&item.store, &item.item],
-        )
-        .map_err(|failed| {
-            crate::seat::silent_where_cancelled(format!("{READ}: {}", said(&failed)))
-        })?;
+    // Every column it answers: `item_epoch` is absent before 0046.
+    let row = read_locking(client, "ownership_item_now", [&item.store, &item.item]).map_err(
+        |failed| crate::seat::silent_where_cancelled(format!("{READ}: {}", said_locking(&failed))),
+    )?;
     #[cfg(feature = "scratch")]
     read_only::opened(client);
     let read = || -> Result<Option<Assigned>, postgres::Error> {
@@ -917,7 +913,7 @@ pub fn set(
         let Item { store, item: name } = &item;
         if !not_made(client, &item, &change, &mover)? {
             return Ok(Err(NotSet::Failed(format!(
-                "{words}; not known whether it landed: {store}'s item {name} has changed since \
+                "{words}; {NOT_KNOWN}: {store}'s item {name} has changed since \
                  it was read, or the seat it was changed by"
             ))));
         }

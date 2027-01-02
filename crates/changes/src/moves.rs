@@ -56,8 +56,9 @@ pub const ANSWERED_BEFORE: Duration = Duration::from_millis(500);
 /// 43675491409, ha: a partition's switch between databases held its writes
 /// 5.4 s; an order whose caller waited 5 s was held the hold's 5 s, and
 /// its caller timed out with no answer), nor past a drain under way
-/// ([`draining`]). Every store's hold is this one: the book's and the
-/// lake's.
+/// ([`draining`]). A batch of several waits for no one caller's
+/// ([`crate::answering::for_others`]). Every store's hold is this one: the
+/// book's and the lake's.
 pub fn hold_now() -> Duration {
     let now = Instant::now();
     let left = |ends: Instant| {

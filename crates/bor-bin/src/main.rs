@@ -890,6 +890,7 @@ fn run() -> Result<(), String> {
             let (bus, store) = (bus.clone(), Arc::clone(&store));
             meridian_member::background(meridian_changes::moves::looks::sweep_forever(
                 meridian_changes::moves::hold(),
+                mover.wake(),
                 move || {
                     let swept = meridian_bor::partition_moves::look(&bus, store.as_ref(), &mover);
                     if groups.several() && !swept.ended.is_empty() {

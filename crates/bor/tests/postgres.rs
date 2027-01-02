@@ -11941,7 +11941,7 @@ async fn a_head_left_written_behind_a_moves_pointers_is_never_read_as_the_partit
         // 2026-12-25 02:07, 3). Before, read there.
         let refused = Store::book(&view, &account).map(|book| book.entries.len());
         match refused {
-            Err(meridian_bor::store::StoreError::Unavailable(words)) => {
+            Err(meridian_bor::store::StoreError::MovedAgain(words)) => {
                 assert!(
                     words.contains(&partition) && words.contains(&account),
                     "{words}"
@@ -12450,7 +12450,7 @@ async fn a_read_where_every_head_is_a_pointer_goes_to_the_pointer_furthest_on() 
         // 02:07, 3). Before, read at the pointer furthest on.
         let refused = Store::book(&view, &account).map(|book| book.entries.len());
         match refused {
-            Err(meridian_bor::store::StoreError::Unavailable(words)) => {
+            Err(meridian_bor::store::StoreError::MovedAgain(words)) => {
                 assert!(
                     words.contains(&partition) && words.contains(&account),
                     "{words}"

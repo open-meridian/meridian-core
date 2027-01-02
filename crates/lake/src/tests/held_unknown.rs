@@ -78,11 +78,15 @@ fn overloaded() -> StoreError {
     StoreError::Overloaded("overloaded: its sessions".into())
 }
 
+fn none_free() -> StoreError {
+    StoreError::NoneFree("every session is held".into())
+}
+
 /// Its try again refused as the ownership record is not read, or for load:
 /// said to be unknown, by nothing its caller would read as recorded nowhere.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_write_refused_for_now_after_an_unknown_outcome_is_said_to_be_unknown() {
-    for refused in [unread, overloaded] {
+    for refused in [unread, overloaded, none_free] {
         let h = harness();
         lost_then(&h, usize::MAX, refused);
         let said = within(&h, Duration::from_millis(1_500)).unwrap_err();
@@ -102,6 +106,29 @@ async fn a_write_refused_for_load_after_an_unknown_outcome_ends_unchanged() {
     assert_eq!((reply.recorded, reply.unchanged), (0, 1));
 }
 
+/// One refused since no session was free in its request's time is refused
+/// as that time ends, for load and with its retry-after, and never tried
+/// again within the hold: that time was what it had.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_no_session_was_free_for_is_not_tried_again_within_the_hold() {
+    let h = harness();
+    let tries = Arc::new(AtomicUsize::new(0));
+    let tried = Arc::clone(&tries);
+    h.store.on_write(move |_| {
+        tried.fetch_add(1, Ordering::SeqCst);
+        Err(none_free())
+    });
+    let said = within(&h, Duration::from_secs(5)).unwrap_err();
+    assert_eq!(tries.load(Ordering::SeqCst), 1, "{said}");
+    assert_eq!(said, overloaded_as(none_free()), "{said}");
+    assert_eq!(meridian_bus::refusal_retry_after(&said), Some(1), "{said}");
+}
+
+/// How the bus carries a batch's own refusal for load, in `of`'s words.
+fn overloaded_as(of: StoreError) -> String {
+    StoreError::Overloaded(of.to_string()).on_the_bus()
+}
+
 /// Another database having recorded the rest: no refusal says by its
 /// retry-after that nothing was, and one tried again within the hold still is.
 #[test]
@@ -113,10 +140,12 @@ fn a_refusal_of_a_part_never_says_that_nothing_is_recorded() {
     for (refused, holds) in [
         (held(), true),
         (overloaded(), true),
+        (none_free(), false),
         (past(), false),
         (unread(), false),
         (lost(held()), true),
         (lost(overloaded()), true),
+        (lost(none_free()), false),
         (lost(past()), false),
         (lost(unread()), false),
     ] {
@@ -128,5 +157,30 @@ fn a_refusal_of_a_part_never_says_that_nothing_is_recorded() {
             "{said}"
         );
         assert_eq!(meridian_bus::refusal_retry_after(&said), None, "{said}");
+    }
+}
+
+/// A read refused for load says when to ask again, as a write does; so does
+/// one its caller's time ended before its database answered, as a read of a
+/// silent one does.
+#[test]
+fn a_read_refused_for_load_or_by_its_callers_time_says_when_to_ask_again() {
+    use meridian_bus::refusal_retry_after;
+    let sources = meridian_domain::v1::SourceChoice::default();
+    let load = StoreError::Overloaded("every session is held".into()).of_a_read(&sources);
+    let reason = meridian_bus::read_refusal(&load).map(|(reason, _)| reason);
+    let overloaded = meridian_pb::v1::RefusalReason::Overloaded as i32;
+    assert_eq!(reason, Some(overloaded), "{load}");
+    assert_eq!(refusal_retry_after(&load), Some(1), "{load}");
+    let ended = StoreError::Unavailable("its caller's time ended before an answer came".into());
+    let asked = || ended.of_a_read(&sources);
+    let silent = || StoreError::Unavailable("lost [sqlstate 08006]".into()).of_a_read(&sources);
+    for delivered in [false, true] {
+        let [ended, silent] =
+            [&asked as &dyn Fn() -> String, &silent].map(|read| match delivered {
+                true => meridian_bus::routing::asked::within_any(read),
+                false => read(),
+            });
+        assert_eq!(refusal_retry_after(&ended), refusal_retry_after(&silent));
     }
 }

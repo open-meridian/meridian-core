@@ -793,7 +793,7 @@ impl Spread {
             for d in others {
                 // On the short wait only where a pointer sent the read on.
                 let asked = self.database(d).standing_of(dataset, astray).map_err(|failed| {
-                    StoreError::Unavailable(format!(
+                    failed.said_as(format!(
                         "dataset {dataset}'s ranges in database {d}, which may hold one, could not be read ({failed}): ask again"
                     ))
                 })?;
@@ -2095,7 +2095,7 @@ impl Store for Spread {
         most_bytes: usize,
     ) -> std::result::Result<ReadChangesReply, ReadError> {
         self.holding(partition)
-            .map_err(|unread| ReadError::Unavailable(unread.to_string()))?
+            .map_err(|unread| ReadError::refused(unread.to_string(), unread.on_the_bus()))?
             .read_changes(partition, after, most_bytes)
     }
 }

@@ -184,3 +184,38 @@ fn a_first_placement_delivered_with_the_record_silent_is_told_to_be_asked_again(
     hold_ended(&as_told);
     hold_ended(&as_asked);
 }
+
+/// An account's first act delivered to a member whose login the record
+/// refuses a session: told the right in the server's words, with no
+/// retry-after and no "ask again", and placed nowhere. Before, told as the
+/// control database's silence.
+#[test]
+fn a_first_placement_refused_for_a_right_is_not_told_to_be_asked_again() {
+    let words = "the connect to the record: permission denied for database [sqlstate 42501]";
+    let h = databases_placing(2, None, &[]);
+    let member = record::asking(&h, move || Err(words.into()));
+    let mine = partition_of(0, 0);
+    let account = (0..)
+        .map(|n| format!("ACC-FIRST-RIGHT-{n}"))
+        .find(|account| meridian_bor::store::placement_of(account, 8) == mine)
+        .unwrap();
+    let refused = asked::within_any(|| {
+        let placed = Store::place_first(member.as_ref(), &account, &account);
+        placed.expect_err("its login lacks a right").on_the_bus()
+    });
+    assert!(
+        refused.contains(words) && refused.contains(&account),
+        "{refused}"
+    );
+    assert!(!refused.contains("ask again"), "{refused}");
+    assert!(
+        !refused.contains(meridian_changes::seat::CONTROL_SILENT),
+        "{refused}"
+    );
+    silence_told::stands(&refused);
+    for url in &h.urls {
+        let mut client = postgres::Client::connect(url, postgres::NoTls).unwrap();
+        let row = "SELECT 1 FROM book_account WHERE account_id = $1";
+        assert!(client.query_opt(row, &[&account]).unwrap().is_none());
+    }
+}

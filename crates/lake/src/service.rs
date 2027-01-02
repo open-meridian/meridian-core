@@ -807,7 +807,7 @@ fn refusal_of(failed: crate::store::StoreError, field: &str, keys: &[(i16, Strin
 /// that read failed (the hot layer's `Count`), counted as a refusal for
 /// load; as the store said it otherwise.
 fn count_refused(failed: crate::store::StoreError) -> String {
-    if matches!(failed, crate::store::StoreError::Overloaded(_)) {
+    if failed.is_for_load() {
         meridian_budget::count_refusal();
     }
     failed.on_the_bus()

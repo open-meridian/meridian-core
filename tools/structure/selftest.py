@@ -611,6 +611,113 @@ def self_test() -> int:
             found, _ = after_moving({"tests/test_y.py": text}, path="tests/test_x.py", first=cased,
                                     line="Failing-First: tests/test_x.py::TestFill::test_kept[1]")
             expect("S7: a moved pytest id resolves by its class and its cases, or fails", (found == []) is held_there)
+
+        # The name a line gives is a definition in code, not a word.
+        def naming(path: str, text: str, test: str = "keeps_the_fill") -> list[str]:
+            change({path: text}, f"fix\n\nFailing-First: {path}::{test}")
+            return check_failing_first(root, "trunk", "fix-x")
+
+        a_class = "class TestFill(unittest.TestCase):\n    def test_kept(self): ...\n"
+        for said, path, text, test in [
+            ("a suite's case its tests call", "src/s.rs", "pub async fn keeps_the_fill(s: &S) {}\n", "keeps_the_fill"),
+            ("a self-test's function", "e2e/s.py", "def keeps_the_fill(holds): ...\n", "keeps_the_fill"),
+            ("a class of tests", "e2e/s.py", a_class, "TestFill"),
+            ("a name in a file of another language", "e2e/s.test.mjs", 'test("keeps_the_fill", f);\n', "keeps_the_fill"),
+            ("a test in the module named", "src/s.rs", in_module, "fills::keeps_the_fill"),
+        ]:
+            expect(f"S7: a line naming {said} holds", naming(path, text, test) == [])
+        for said, path, text, test in [
+            ("a comment says", "src/s.rs", f"// {a_test.replace(chr(10), ' ')}\n/// `keeps_the_fill` is gone.\nfn o() {{}}\n",
+             "keeps_the_fill"),
+            ("a string says", "src/s.rs", f'const T: &str = r#"\n{a_test}"#;\n', "keeps_the_fill"),
+            ("a Python comment says", "e2e/s.py", "# def keeps_the_fill(holds): ...\n", "keeps_the_fill"),
+            ("a Python string says", "e2e/s.py", 'T = "def keeps_the_fill(): ..."\n', "keeps_the_fill"),
+            ("a call says", "src/s.rs", "fn o() { keeps_the_fill(); }\n", "keeps_the_fill"),
+            ("another module has", "src/s.rs", in_module, "others::keeps_the_fill"),
+            ("a class of no test has", "e2e/s.py", "class TestFill: ...\n", "TestFill"),
+        ]:
+            expect(f"S7: a line naming what only {said} fails",
+                   any("in its code" in f for f in naming(path, text, test)))
+        found, _ = after_moving({"src/one.rs": a_test}, first=f"// {a_test.replace(chr(10), ' ')}\n")
+        expect("S7: a moved line whose commit had the test in a comment alone fails",
+               any("which carries the line, has no src/bin_a/broker.rs with keeps_the_fill in it" in f for f in found))
+
+        def commit(files: dict[str, str], message: str) -> None:
+            for at, text in files.items():
+                write(at, text)
+            subprocess.run(["git", *env, "-C", str(root), "commit", "--allow-empty", "-qm", message], check=True)
+
+        def checked() -> tuple[list[str], list[str]]:
+            notes: list[str] = []
+            return check_failing_first(root, "trunk", "the-fill", notes), notes
+
+        # A test this change moved out of a file that stays, which says so.
+        old, old_line = "src/fill.rs", "Failing-First: src/fill.rs::keeps_the_fill"
+        for said, first, then, why in [
+            ("made and moved, defined once, holds", a_test, {old: "// keeps_the_fill is in one.rs\n", "src/one.rs": a_test},
+             None),
+            ("moved, its file silent, fails", a_test, {old: "fn o() {}\n", "src/one.rs": a_test},
+             "does not say where the test went"),
+            ("moved to two files fails", a_test,
+             {old: "// keeps_the_fill\n", "src/one.rs": a_test, "src/two.rs": a_test}, "is defined 2 times"),
+            ("its commit never defined fails", "// keeps_the_fill\n",
+             {old: "// keeps_the_fill\n", "src/one.rs": a_test}, "which carries the line, has no src/fill.rs with"),
+            ("named in its old file and defined nowhere fails", a_test, {old: "// keeps_the_fill\n"},
+             "no file this change touches defines the test"),
+        ]:
+            change({old: first}, f"the test\n\n{old_line}")
+            commit(then, "moved")
+            found, notes = checked()
+            expect(f"S7: a test {said}", found == [] and notes == [f"S7: `{old_line}`: moved to src/one.rs"]
+                   if why is None else any(why in f for f in found) and notes == [])
+
+        # A test this change reversed: the line that named it holds where its
+        # commit defined it, and the later commit that took it out names it
+        # and names a test of its own; without any one of them it fails.
+        reverse, reverse_line = "#[test]\nfn drops_the_fill() {}\n", "Failing-First: src/fill.rs::drops_the_fill"
+        named = f"keeps_the_fill asked for what the ruling ended\n\n{reverse_line}"
+        for said, steps, why in [
+            ("holds by all three", [({old: a_test}, old_line), ({old: reverse}, named)], None),
+            ("whose line's commit had it in a comment alone fails",
+             [({old: "// keeps_the_fill\n"}, old_line), ({old: a_test}, "the test"), ({old: reverse}, named)],
+             "which carries the line, does not define keeps_the_fill"),
+            ("by a commit that does not name it fails",
+             [({old: a_test}, old_line), ({old: reverse}, f"the ruling's\n\n{reverse_line}")], "does not name it"),
+            ("by a commit that names it in a Failing-First line alone fails",
+             [({old: a_test}, old_line),
+              ({old: reverse, "src/a.py": "# keeps_the_fill\n"},
+               f"the ruling's\n\n{reverse_line}\nFailing-First: src/a.py::keeps_the_fill")], "does not name it"),
+            ("named by another commit than the one that took it out fails",
+             [({old: a_test}, old_line), ({old: reverse}, f"the ruling's\n\n{reverse_line}"), ({}, named)],
+             "does not name it"),
+            ("by a commit with no line of its own fails",
+             [({old: a_test}, old_line), ({old: reverse}, "keeps_the_fill ended")],
+             "carries no `Failing-First:` line of its own"),
+            ("by a commit whose own line names a comment fails",
+             [({old: a_test}, old_line), ({old: "// drops_the_fill\n"}, named), ({old: reverse}, "its test")],
+             "carries no `Failing-First:` line of its own"),
+            ("and still defined in another file fails",
+             [({old: a_test}, old_line), ({old: reverse, "src/one.rs": a_test}, named)], "is still defined, in src/one.rs"),
+        ]:
+            change(steps[0][0], f"the test\n\n{steps[0][1]}")
+            for files, message in steps[1:]:
+                commit(files, message)
+            found, notes = checked()
+            expect(f"S7: a reversed test {said}",
+                   found == [] and len(notes) == 1 and notes[0].startswith(f"S7: `{old_line}`: reversed by ")
+                   if why is None else any(why in f and f"`{old_line}`" in f for f in found))
+        # Taken out beside the line's commit, not after it.
+        change({old: a_test}, "the test")
+        subprocess.run(["git", "-C", str(root), "branch", "-qf", "beside"], check=True)
+        commit({old: reverse}, named)
+        subprocess.run(["git", "-C", str(root), "checkout", "-q", "beside"], check=True)
+        commit({old: a_test + "// more\n"}, f"its line\n\n{old_line}")
+        taken = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], check=True, capture_output=True,
+                               text=True).stdout.strip()
+        subprocess.run(["git", "-C", str(root), "checkout", "-q", "-"], check=True)
+        subprocess.run(["git", *env, "-C", str(root), "merge", "-q", "-s", "ours", "-m", "both", taken], check=True)
+        expect("S7: a reversed test taken out by no commit later than its line's fails",
+               any("no later commit of this change took keeps_the_fill out" in f for f in checked()[0]))
         expect("S7: a base that is not there fails rather than passing unread",
                any("not a commit here" in f for f in check_failing_first(root, "origin/nowhere", "fix-x")))
 

@@ -167,3 +167,22 @@ fn the_store_passes_the_shared_suite() {
         &mut Hook::default(),
     );
 }
+
+/// A read of its changes the database cancels, or stops answering, is told
+/// when to ask again, and its head meanwhile is answered.
+#[test]
+fn a_read_of_its_changes_not_answered_says_when_to_ask_again() {
+    let mut hook = Hook::default();
+    hook.open("refused-reads");
+    hook.write("mint").expect("a change to read");
+    let url = hook.url.as_ref().expect("opened").to_string();
+    let log = PostgresStore::connect(&url, 2).unwrap();
+    conformance::a_read_not_answered_says_when_to_ask_again(
+        meridian_clock::SystemClock,
+        &url,
+        ("instrument_change", "instrument"),
+        move |partition, after, most| {
+            meridian_changes::ChangeLog::read_changes(&log, partition, after, most)
+        },
+    );
+}

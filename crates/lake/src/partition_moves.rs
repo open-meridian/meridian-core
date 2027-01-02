@@ -43,7 +43,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use meridian_changes::as_read::AsRead;
+use meridian_changes::as_read::{in_one_sweep, AsRead};
 use meridian_changes::assignment::{self, Assigned, Change, Item, NotSet, Seated};
 use meridian_changes::groups::Groups;
 use meridian_changes::moves::looks::{self, Swept};
@@ -160,6 +160,8 @@ pub struct Mover {
     /// How many ranges the last sweep left where they are written, their
     /// rows naming a group past the count: said again only where it changed.
     past: std::sync::atomic::AtomicUsize,
+    /// Ends the sweep's wait after a move by hand ([`Self::wake_after`]).
+    wake: looks::Wake,
 }
 
 /// A move intended in the record (M2 4.2 step 1): its item, and its row as
@@ -208,6 +210,7 @@ impl Mover {
             held_said: Mutex::default(),
             let_gone: Mutex::default(),
             refuses: false,
+            wake: Default::default(),
             past: Default::default(),
         }
     }
@@ -465,7 +468,7 @@ impl Mover {
     /// Each finished move logged in the lake's control; answers them.
     /// Nothing where the moves are not run through the record.
     pub fn finish_or_undo(&self) -> Vec<Ended> {
-        self.finished_or_held().0
+        in_one_sweep(|| self.finished_or_held().0)
     }
 
     /// [`Self::finish_or_undo`], and the ranges it left as they are: held,
@@ -669,7 +672,13 @@ impl Mover {
             );
             return Ok(None);
         };
+        let reading = self.reading(partition, read)?;
         if !tip.let_go {
+            // Asked first, as no act under its row's lock did: a row another
+            // holds locked is waited for as a read's is, not as a change's.
+            crate::postgres::at_look("lake.look.abort", partition)
+                .map_err(StoreError::Unavailable)?;
+            reading.still().map_err(StoreError::Unavailable)?;
             let mover = Self::seated(seated).map_err(StoreError::Unavailable)?;
             let abort = Change::Abort { read: read.clone() };
             self.set(&item, &abort, &mover).map_err(not_set)?;
@@ -685,7 +694,6 @@ impl Mover {
             );
             return Ok(None);
         }
-        let reading = self.reading(partition, read)?;
         // A move between databases finished or undone under a later
         // generation: the other side's row fenced first (DL 2026-12-19, M2
         // batch 1219b item 1).

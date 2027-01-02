@@ -161,7 +161,14 @@ async fn a_partition_that_arrives_never_takes_back_an_account_that_left_it() {
         written.is_err(),
         "never written in {left}, which it left: {written:?}"
     );
-    let opened = super::super::placing::moved_by_request(&h, 0, &account, &to).await;
+    // Asked once: the refusal says to ask again, and an asker that did, until
+    // its time was spent, left its last ask too little of it to be answered
+    // in, which was told "its caller's time ended" and never the refusal
+    // (merge queue run 53240446081).
+    let opened = asker::once(super::super::placing::moved_by_request(
+        &h, 0, &account, &to,
+    ))
+    .await;
     let refused = opened.expect_err("never opened without what it holds");
     assert!(
         refused.contains(left.as_str()) && refused.contains("holds no row"),
@@ -210,7 +217,11 @@ async fn a_stale_row_beside_its_partition_is_neither_opened_over_nor_copied() {
             )
             .unwrap()
     });
-    let opened = super::super::placing::moved_by_request(&h, 0, &account, &to).await;
+    // Asked once, as above.
+    let opened = asker::once(super::super::placing::moved_by_request(
+        &h, 0, &account, &to,
+    ))
+    .await;
     let refused = opened.expect_err("never opened over a stale row");
     assert!(refused.contains("holds no row"), "{refused}");
     moved_and_written(&h, &left, 1, &there).await;

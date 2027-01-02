@@ -169,6 +169,14 @@ pub enum StoreError {
     #[error("the book is unavailable: {0}")]
     RecordUnread(String),
 
+    /// A read whose account, or whose partition, moved again as it was made
+    /// again where the first move took it: nothing recorded, and asked again
+    /// it is answered where the account is by then (CTO 1228f, 1).
+    /// UNAVAILABLE, with a retry-after, however it was asked, and never
+    /// waited on here.
+    #[error("{0}")]
+    MovedAgain(String),
+
     /// An act refused for load or for a rollout, no hold of its own ended:
     /// an account's move aborted for its target's lag or its switch's
     /// bound, or waiting for the book's rollout. OVERLOADED, with a
@@ -373,18 +381,27 @@ impl StoreError {
 
     /// A refusal of a request before anything of it was recorded: where a
     /// database, or the ownership record, did not answer it
-    /// ([`meridian_changes::serving::is_silence`]), or the record's login
-    /// lacks its right, to be asked again whole ([`Self::RecordUnread`]);
-    /// any other as it is, for asking again does not end it.
+    /// ([`meridian_changes::serving::is_unanswered`]), to be asked again whole
+    /// ([`Self::RecordUnread`]); any other as it is, for asking again does
+    /// not end it.
     pub(crate) fn nothing_recorded(self) -> Self {
         match self {
-            StoreError::Unavailable(words)
-                if meridian_changes::serving::is_silence(&words)
-                    || words.contains(meridian_changes::serving::LACKS_A_RIGHT) =>
-            {
+            StoreError::Unavailable(words) if meridian_changes::serving::is_unanswered(&words) => {
                 StoreError::RecordUnread(words)
             }
             refused => refused,
+        }
+    }
+
+    /// This failure in the words of `what` it ended, its kind its own: one to
+    /// be asked again still is, and no other is.
+    pub(crate) fn under(self, what: &str) -> Self {
+        let under = |words: String| format!("{what}: {words}");
+        match self {
+            StoreError::Unavailable(words) => StoreError::Unavailable(under(words)),
+            StoreError::RecordUnread(words) => StoreError::RecordUnread(under(words)),
+            StoreError::Overloaded(words) => StoreError::Overloaded(under(words)),
+            failed => failed,
         }
     }
 
@@ -432,6 +449,11 @@ impl StoreError {
                 &[field.to_string()],
                 words,
             ),
+            StoreError::MovedAgain(words) => meridian_bus::refusal_status_retrying(
+                meridian_bus::RefusalStatus::Unavailable,
+                crate::moves::HELD_RETRY_SECONDS,
+                words,
+            ),
             // A command the broker delivered, its hold ended first (M5 5.5):
             // UNAVAILABLE, its retry-after.
             StoreError::Held(words) if meridian_bus::routing::asked::delivered() => {
@@ -443,7 +465,7 @@ impl StoreError {
             }
             // Delivered by the broker, and the ownership record unread (M2
             // 6.1): UNAVAILABLE, its retry-after.
-            StoreError::RecordUnread(_) if meridian_bus::routing::asked::delivered() => {
+            StoreError::RecordUnread(words) if meridian_changes::serving::retries(words) => {
                 meridian_bus::refusal_status_retrying(
                     meridian_bus::RefusalStatus::Unavailable,
                     crate::moves::HELD_RETRY_SECONDS,

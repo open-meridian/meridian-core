@@ -26,7 +26,9 @@
 use crate::book::Book;
 use crate::decide::{Context, Draft, Made};
 use crate::journal::{Body, ACCOUNT_MOVED};
+use crate::partition_moves::Silent;
 use crate::store::{Result, StoreError};
+use meridian_changes::answering::for_others;
 
 pub use meridian_changes::moves::{
     held_until, hold, hold_now, ANSWERED_BEFORE, HELD_RETRY_SECONDS, HOLD_SECONDS, HOLD_SECONDS_VAR,
@@ -354,11 +356,9 @@ fn aborted(
             at_ns,
         )
     });
-    crate::partition_moves::journal(
-        bus,
-        store,
-        &crate::partition_moves::Ended::Aborted(record, finding),
-    );
+    // Ended, whatever is left of its request: its record is kept all the same.
+    let ended = crate::partition_moves::Ended::Aborted(record, finding);
+    for_others(|| crate::partition_moves::journal(bus, store, &ended));
     let why = match cause {
         MoveAbortCause::Lag => "its target's lag stayed above readyLagMs",
         MoveAbortCause::Timeout => "its close did not finish within moves.switchSeconds",
@@ -863,8 +863,7 @@ fn moved_by(
                 }
                 // Closed by this same request, delivered twice at once, since
                 // the journal was read: it goes on from that close.
-                crate::store::Acted::Duplicate(_) => store
-                    .journal(account)?
+                crate::store::Acted::Duplicate(_) => for_others(|| store.journal(account))?
                     .into_iter()
                     .rev()
                     .find(|entry| entry.idempotency_key == key)
@@ -889,15 +888,20 @@ fn moved_by(
     // paragraph): never for a close opened already -- a re-sent request
     // after the account moved on and back would move the record's row
     // again; opened since this read the journal, the record refuses it.
-    if !journal.iter().any(|entry| entry.idempotency_key == key) {
-        found.switched =
-            store.switch_account(account, &closed.from_partition, &closed.to_partition, read)?;
-    }
-    // A member stopped between the switch and the open leaves the record
-    // naming the target, not opened there (M2 4.2 step 5): a test stops it
-    // here.
-    meridian_changes::moves::points::reached("book.account.switched", account)
-        .map_err(StoreError::Unavailable)?;
+    // The close is made, so no wait from here on ends by the request's
+    // deadline (CTO batch 1228e, 7 a).
+    let opened_already = journal.iter().any(|entry| entry.idempotency_key == key);
+    for_others(|| {
+        if !opened_already {
+            let (from, to) = (&closed.from_partition, &closed.to_partition);
+            found.switched = store.switch_account(account, from, to, read)?;
+        }
+        // A member stopped between the switch and the open leaves the record
+        // naming the target, not opened there (M2 4.2 step 5): a test stops
+        // it here.
+        meridian_changes::moves::points::reached("book.account.switched", account)
+            .map_err(StoreError::Unavailable)
+    })?;
     // The open is its own entry, not the request's: the close carries the
     // request's message ID, and the book holds a message once (its unique
     // book_entry_message). Within one database the open under the same ID
@@ -907,13 +911,15 @@ fn moved_by(
         message_id: String::new(),
         ..ctx.clone()
     };
-    let acted = store.act(account, "", &key, key.as_bytes(), &mut |book, head| {
+    let mut opens = |book: &Book, head: u64| {
         open(book, head, &opening, &closed).map(|made| crate::service::decided(made, Vec::new()))
-    });
+    };
+    let acted = for_others(|| store.act(account, "", &key, key.as_bytes(), &mut opens));
     let acted = match acted {
         // Delivered to this writer, addressed or on `any`, which closed
         // or switched it: nothing hands it on (M5 5.3), so its new partition's writer is asked for the open
-        // here, the lane of the refused act let go.
+        // here, the lane of the refused act let go: in what its caller's
+        // time leaves.
         Err(StoreError::NotOwned { partition, group })
             if (found.here || found.switched) && meridian_bus::routing::asked::delivered() =>
         {
@@ -929,8 +935,7 @@ fn moved_by(
             crate::service::announce(bus, &decided, None, None);
             crate::journal::moved_of(&decided.entry)
         }
-        crate::store::Acted::Duplicate(_) => store
-            .journal(account)?
+        crate::store::Acted::Duplicate(_) => for_others(|| store.journal(account))?
             .iter()
             .rev()
             .find(|entry| entry.idempotency_key == key)
@@ -939,10 +944,12 @@ fn moved_by(
     .ok_or_else(|| StoreError::Unavailable("the move's open is not read back".into()))?;
     // Where it crossed databases, the one it left lets go of what it
     // projected of it (step 3d; section 6.4).
-    settle(store, account);
-    // Its record in `control`, now where this writer holds it; the control
-    // partition's writer journals it otherwise, from the open.
-    record(bus, store, &opened);
+    for_others(|| {
+        settle(store, account);
+        // Its record in `control`, now where this writer holds it; the
+        // control partition's writer journals it otherwise, from the open.
+        record(bus, store, &opened);
+    });
     Ok(opened)
 }
 
@@ -1011,8 +1018,23 @@ pub fn finish_opens(
     databases: &[std::sync::Arc<crate::postgres::PostgresStore>],
     before_ns: i64,
 ) -> usize {
+    opens_finished(bus, store, databases, before_ns, &mut Silent::default())
+}
+
+/// [`finish_opens`] in a sweep whose asks of the record are `silent`'s: none
+/// once it does not answer, each close after left to the next sweep.
+pub(crate) fn opens_finished(
+    bus: &meridian_bus::Bus,
+    store: &dyn crate::store::Store,
+    databases: &[std::sync::Arc<crate::postgres::PostgresStore>],
+    before_ns: i64,
+    silent: &mut Silent,
+) -> usize {
     let mut opened = 0;
     for database in databases {
+        if silent.record {
+            break;
+        }
         let closes = match database.closes_without_opens(before_ns) {
             Ok(closes) => closes,
             Err(failed) => {
@@ -1021,6 +1043,9 @@ pub fn finish_opens(
             }
         };
         for close in closes {
+            if silent.record {
+                break;
+            }
             let Some(moved) = crate::journal::moved_of(&close) else {
                 continue;
             };
@@ -1029,7 +1054,8 @@ pub fn finish_opens(
                 &moved.from_partition,
                 moved.closing_sequence,
             );
-            let asked = match asked_for_its_open(databases, &moved) {
+            let places = || asked_for_its_open(databases, &moved);
+            let asked = match silent.ask_by_record(places) {
                 Ok(asked) => asked,
                 Err(failed) => {
                     tracing::warn!(
@@ -1071,7 +1097,7 @@ pub fn finish_opens(
                 reason: moved.reason.clone(),
                 idempotency_key: String::new(),
             };
-            let asked = match finish_move(bus, store, &ctx, &request) {
+            let open = || match finish_move(bus, store, &ctx, &request) {
                 // The partition it was refused for another group's, its new
                 // one or, not switched yet, the one it closed in: asked of
                 // that group's writer. The sweep answers no request, so nothing hands it
@@ -1088,7 +1114,7 @@ pub fn finish_opens(
                 }
                 other => other.map(|_| ()),
             };
-            match asked {
+            match silent.ask_by_record(open) {
                 Ok(()) => {
                     opened += 1;
                     tracing::info!(

@@ -781,10 +781,9 @@ fn a_session_is_closed_after_a_transaction_past_the_share_and_kept_after_another
     store.record(narrow, row(narrow), 2).unwrap();
     assert_eq!(only(), Some(first), "kept within the share");
 
-    // Closed as it is given back, and none opened in its place: a pool keeps
-    // none idle (2026-12-28), where it opened the next unasked and this only
-    // waited for it. Nothing it proved is lost: the closed session is gone,
-    // and the one the next ask within the share is served by is another.
+    // Closed as it is given back, and none opened in its place until one is
+    // asked for: whether the member comes to have no session, and then, a
+    // read within the share made, one that is not `than`.
     let another = |than: i32| {
         let gone = soon(|| lake.sessions().is_empty());
         read(&store, narrow).unwrap();

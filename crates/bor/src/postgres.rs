@@ -62,6 +62,7 @@ mod shares;
 mod shown;
 mod stamped;
 pub(crate) mod whole;
+use answering::unavailable;
 pub use conservation::{conservation_is_on, conservation_once};
 pub(crate) use heads::{not_changed, past_the_count, raised_again};
 pub use seed::SeedHeld;
@@ -179,7 +180,7 @@ impl PostgresStore {
 
     /// The store over the sessions `made` makes of its pool.
     fn over(url: &str, pool_size: u32, made: meridian_changes::answering::Made) -> Result<Self> {
-        // INTERIM(v32): no notice handler is installed, so a COMMIT whose wait for the standby was cancelled warns unseen and the entry committed here alone is acknowledged (the record-store spec's section 13, row 5), until v32 item 2's own connection driver reads it
+        // INTERIM(v32): no notice handler is installed, so a COMMIT whose wait for the standby was cancelled warns unseen and the entry committed here alone is acknowledged (the record-store spec's section 13, row 5), until the book's async conversion, v33.12, reads it
         let config = meridian_changes::database_config(url).map_err(unavailable)?;
         let tls = meridian_changes::tls::database_tls().map_err(unavailable)?;
         let watch = std::sync::Arc::new(meridian_changes::timeline::Watch::default());
@@ -2051,6 +2052,7 @@ fn again(failed: &StoreError) -> StoreError {
         StoreError::Unavailable(words) => StoreError::Unavailable(words.clone()),
         StoreError::Held(words) => StoreError::Held(words.clone()),
         StoreError::RecordUnread(words) => StoreError::RecordUnread(words.clone()),
+        StoreError::Overloaded(words) => StoreError::Overloaded(words.clone()),
         StoreError::ShardFenced(fenced) => StoreError::ShardFenced(fenced.clone()),
         StoreError::NotOwned { partition, group } => StoreError::NotOwned {
             partition: partition.clone(),
@@ -2245,6 +2247,7 @@ impl PostgresStore {
         self.asked_or(move |why| unread(&account, why), read)
     }
 
+    // INTERIM(v33): a request's read of another database of the book, its every session held and it answering, is refused UNAVAILABLE and in most cases as a database that did not answer, where a read on the request's own thread is refused OVERLOADED: the ask waits on a thread that does not know its request, its 750 ms end before half of what most requests have left, and its refusal is words alone by then; until the book's async conversion, v33.12, where a request's own task waits for the session
     /// [`Self::asked`], a failure refused in the words `refused` makes of it.
     fn asked_or<T: Send + 'static>(
         &self,
@@ -3249,7 +3252,7 @@ impl PostgresStore {
                     found => found?,
                 };
                 if found != partition {
-                    self.place(account_id, &found);
+                    self.follows(account_id, &found);
                     partition = found;
                     continue;
                 }
@@ -3274,11 +3277,11 @@ impl PostgresStore {
                     if now.is_empty() || self.closed_toward_another(&now) =>
                 {
                     let found = self.found_for(&mut command, false)?;
-                    self.place(account_id, &found);
+                    self.follows(account_id, &found);
                     partition = found;
                 }
                 Err(StoreError::Moved(now)) => {
-                    self.place(account_id, &now);
+                    self.follows(account_id, &now);
                     command.nowhere_else = false;
                     partition = now;
                 }
@@ -3311,7 +3314,7 @@ impl PostgresStore {
                             continue;
                         }
                     }
-                    self.place(account_id, &to);
+                    self.follows(account_id, &to);
                     command.nowhere_else = false;
                     if !self.groups.owns(&to) {
                         let group = self.groups.owner(&to);
@@ -3324,14 +3327,15 @@ impl PostgresStore {
                 }
                 other => {
                     // Where it is now: its new partition once a move's
-                    // close commits (step 3d).
-                    match &other {
-                        Ok(Acted::Committed(decided)) => self.place(
-                            account_id,
-                            &crate::journal::closes(&decided.entry).unwrap_or(partition),
-                        ),
-                        Ok(_) => self.place(account_id, &partition),
-                        Err(_) => {}
+                    // close commits (step 3d), in every view that holds it.
+                    let closed = match &other {
+                        Ok(Acted::Committed(decided)) => crate::journal::closes(&decided.entry),
+                        _ => None,
+                    };
+                    match closed {
+                        Some(to) => self.follows(account_id, &to),
+                        None if other.is_ok() => self.place(account_id, &partition),
+                        None => {}
                     }
                     return other;
                 }
@@ -3714,7 +3718,8 @@ impl Store for PostgresStore {
         most_bytes: usize,
     ) -> std::result::Result<meridian_changes::ReadChangesReply, meridian_changes::ReadError> {
         use meridian_changes::{ReadChangesReply, ReadError};
-        let failed = |failed: StoreError| ReadError::Unavailable(failed.to_string());
+        let failed =
+            |failed: StoreError| ReadError::refused(failed.to_string(), failed.on_the_bus());
         self.reaches_partition(partition).map_err(failed)?;
         let mut conn = self.conn().map_err(failed)?;
         let (page, head, lowest_kept, epoch) = transaction::read_ending(
@@ -4806,15 +4811,6 @@ fn apply_migrations(conn: &mut Connection, clock: &dyn meridian_clock::Clock) ->
 
 fn unreadable(failed: prost::DecodeError) -> StoreError {
     StoreError::Unavailable(format!("a record of the book did not read: {failed}"))
-}
-
-fn unavailable(failed: impl std::error::Error + 'static) -> StoreError {
-    // With each cause, because this driver's own message for most failures
-    // is the words "db error" and everything useful is one level down; and
-    // its SQLSTATE, so a query cancelled at the serving session's
-    // statement_timeout is answered with this component's own refusal for
-    // load (the resilience spec's section 10a).
-    StoreError::Unavailable(meridian_changes::serving::described(&failed))
 }
 
 /// Raise the epoch of every partition `groups`' group owns in `tx` -- every

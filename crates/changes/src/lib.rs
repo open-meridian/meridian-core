@@ -66,6 +66,8 @@ mod not_connected;
 pub mod owner_map;
 pub mod owning;
 pub mod reach;
+mod read_error;
+pub use read_error::ReadError;
 pub mod records;
 #[cfg(feature = "scratch")]
 pub mod scratch;
@@ -154,45 +156,9 @@ pub fn page_most(asked: u64) -> usize {
     }
 }
 
-/// Why a read of changes was not answered.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ReadError {
-    /// The store keeps no such partition.
-    UnknownPartition(String),
-    /// The asker is below the partition's lowest kept: it reloads the
-    /// partition's state at its head and follows from there.
-    Behind {
-        after_sequence: u64,
-        lowest_kept: u64,
-    },
-    /// The store could not be read.
-    Unavailable(String),
-}
-
 /// The words a refusal behind retention starts with, which a follower reads
 /// to know it must reload rather than retry.
 pub const BEHIND: &str = "after_sequence is behind the partition's lowest kept";
-
-impl std::fmt::Display for ReadError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ReadError::UnknownPartition(partition) => {
-                write!(f, "no partition {partition} is kept here")
-            }
-            ReadError::Behind {
-                after_sequence,
-                lowest_kept,
-            } => write!(
-                f,
-                "{BEHIND}: after_sequence {after_sequence}, lowest kept {lowest_kept}; \
-                 reload the partition at its head and follow from there"
-            ),
-            ReadError::Unavailable(detail) => write!(f, "the store could not be read: {detail}"),
-        }
-    }
-}
-
-impl std::error::Error for ReadError {}
 
 /// What an act is refused with where it needs an item its writer holds and
 /// does not serve (M2 4.1, the new owner's side, per item).
@@ -314,7 +280,7 @@ pub fn serve(bus: &Arc<Bus>, domain: &str, log: Arc<dyn ChangeLog>) {
                 request.after_sequence,
                 page_most(request.page_size),
             )
-            .map_err(|failed| failed.to_string())?;
+            .map_err(|failed| failed.on_the_bus())?;
         tracing::debug!(
             topic = named.as_str(),
             changes = reply.changes.len(),

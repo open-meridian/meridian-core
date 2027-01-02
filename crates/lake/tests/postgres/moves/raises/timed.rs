@@ -73,3 +73,62 @@ fn an_ask_with_an_end_of_a_store_that_writes_nothing_goes_on() {
     let _looking = reader.timeline_watch().alone();
     assert_eq!(asked_in_time(&reader), Ok(store.epoch()));
 }
+
+/// A request of 600 ms makes the look that raises a take held here, two
+/// ranges opened since under tokens of their own, each learnt from a record
+/// 300 ms slow: once begun, the raise is made past the request's deadline.
+/// Before, the second range's read ended with the request, and nothing was
+/// raised.
+#[test]
+fn a_take_held_is_raised_past_the_deadline_of_the_request_that_looks() {
+    const SLOW: Duration = Duration::from_millis(300);
+    let (a, record, _, store, own) = serving("lake_timed_late", "lake-timed-test-late");
+    let other = (0..)
+        .map(|n| unique(&format!("coinbase-1:other{n}")))
+        .find(|dataset| meridian_changes::groups::owner(dataset, 2) == 1)
+        .unwrap();
+    written(&*store, &other, "first").expect("written");
+    drop(store);
+    let held = take_items_of(&record, 1, "lake-1");
+    let since = [own, other];
+    let opened = session(&record)
+        .query(
+            "UPDATE ownership_assignment SET epoch = epoch + 100
+              WHERE store = 'lake' AND item = ANY($1) RETURNING item, epoch",
+            &[&since.as_slice()],
+        )
+        .unwrap();
+    assert_eq!(opened.len(), 2);
+    for row in &opened {
+        let (range, epoch): (String, i64) = (row.get(0), row.get(1));
+        let set = "UPDATE lake_partition SET epoch = $2 WHERE dataset = $1";
+        session(&a.urls[1]).execute(set, &[&range, &epoch]).unwrap();
+    }
+    let late = PostgresStore::connect(&a.urls[1], 4)
+        .unwrap()
+        .with_groups(Groups::new(1, 2).unwrap())
+        .with_databases(2)
+        .in_database(1);
+    let (answers, seat) = (opener(&record), held.token.expect("a token"));
+    let slow = move || {
+        std::thread::sleep(SLOW);
+        answers()
+    };
+    let seated = assignment::Mover {
+        holder: held.member.clone(),
+        seat,
+    };
+    late.places_through_record(Arc::new(slow), Arc::new(move || Some(seated.clone())));
+    late.hold_taken(&held);
+    late.timeline_watch().unsettled();
+    let ends = std::time::Instant::now() + 2 * SLOW;
+    let asked = meridian_bus::read_after::within_deadline(Some(ends), || late.head_epoch());
+    let raised = session(&a.urls[1])
+        .query_one(
+            "SELECT epoch FROM lake_writer_group WHERE writer_group = 1",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(raised.get::<_, i64>(0), seat.epoch as i64, "{asked:?}");
+    assert!(!late.timeline_watch().moved(), "settled: {asked:?}");
+}

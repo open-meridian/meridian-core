@@ -202,7 +202,7 @@ async fn an_account_whose_partition_has_no_open_head_at_home_is_refused_by_name(
     });
     let read = blocking(|| h.zero.1.book(&account).map(|book| book.entries.len()));
     assert!(
-        matches!(&read, Err(StoreError::Unavailable(why)) if why.contains(&from)),
+        matches!(&read, Err(StoreError::MovedAgain(why)) if why.contains(&from)),
         "{read:?}"
     );
     blocking(move || drop(h));

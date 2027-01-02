@@ -390,3 +390,91 @@ async fn a_move_sent_again_is_answered_as_it_was_first_from_a_third_partition() 
     });
     blocking(move || drop(h));
 }
+
+/// 1228e.7 a: a request's deadline ends no wait after the act's first write.
+/// It passes as the account's close is made, or as a close made before is
+/// found: the account is switched and opened all the same. Before, the
+/// switch was refused for want of time, and the account stayed closed until
+/// the sweep.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_move_whose_deadline_passes_once_its_account_is_closed_still_opens_it() {
+    const LEFT: Duration = Duration::from_millis(1_500);
+    let h = blocking(two_databases);
+    let (from, to) = (partition_of(0, 0), partition_of(0, 1));
+    let accounts = accounts_in("ACC-LATE-OPEN", &from, 2, &h.zero.0, h.zero.1.as_ref()).await;
+    stopped_after_its_close(&h, 0, &accounts[1], &from, &to).await;
+    for (account, point) in accounts.iter().zip([CLOSED, "book.account.found-closed"]) {
+        let passes = Arc::new(|_: &str| {
+            std::thread::sleep(LEFT);
+            Ok(())
+        });
+        points::arm(point, account, passes);
+        let moved = blocking(|| delivered(&h, 0, (account, &to), &unique("late-open"), LEFT));
+        points::disarm(point, account);
+        let moved = moved.unwrap_or_else(|refused| panic!("{point}: {refused}"));
+        assert!(moved.opening_sequence > 0, "{point}: {moved:?}");
+        assert_eq!(blocking(|| moves_of(&h, account)), 2, "{point}");
+        let held = blocking(|| held_in(&h, account));
+        assert_eq!(held.as_deref(), Some(to.as_str()), "{point}");
+    }
+    blocking(move || drop(h));
+}
+
+/// The digest of an account's copy differs, and its request's deadline has
+/// passed by then: the abort and its finding are in the book's record all
+/// the same. Before, the journal was refused for want of time, and only the
+/// log said the digests differed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_digest_that_differs_past_its_requests_deadline_leaves_its_finding() {
+    const LEFT: Duration = Duration::from_millis(1_000);
+    let h = blocking(two_databases);
+    let (from, to) = (partition_of(0, 0), partition_of(0, 1));
+    let account = accounts_in("ACC-LATE-DIGEST", &from, 1, &h.zero.0, h.zero.1.as_ref())
+        .await
+        .remove(0);
+    let files = std::env::temp_dir().join(unique("bor-late-digest"));
+    std::fs::create_dir_all(&files).unwrap();
+    let (lag, digest) = (files.join("lag"), files.join("digest"));
+    std::fs::write(&lag, "60000").unwrap();
+    std::fs::write(&digest, "").unwrap();
+    let settings = meridian_changes::moves::Settings {
+        switch: 5 * LEFT,
+        lag_file: Some(lag.clone()),
+        digest_file: Some(digest),
+        ..Default::default()
+    };
+    // The gate holds the move until its caller's time is spent.
+    let lagged = std::thread::spawn(move || {
+        std::thread::sleep(LEFT);
+        std::fs::remove_file(&lag).unwrap();
+    });
+    let (bus, book) = member_of(&h, 0);
+    let at_ns = bus.clock().now_ns();
+    let ctx = meridian_bor::decide::Context {
+        acting_for: PERSON.into(),
+        received_at_ns: at_ns,
+        ..Default::default()
+    };
+    let request = meridian_domain::v1::MoveAccountRequest {
+        account_id: account.clone(),
+        target_partition: to,
+        reason: "a digest that differs".into(),
+        idempotency_key: String::new(),
+    };
+    let refused = blocking(|| {
+        meridian_bus::read_after::within_deadline(Some(Instant::now() + LEFT), || {
+            meridian_bor::moves::move_account_with(&bus, book.as_ref(), &ctx, &request, &settings)
+        })
+    });
+    lagged.join().unwrap();
+    let refused = refused.unwrap_err().to_string();
+    assert!(refused.contains("digest differs"), "{refused}");
+    let control = blocking(|| h.zero.1.journal(meridian_bor::store::CONTROL_ACCOUNT)).unwrap();
+    for record in ["partition-move-aborted", "finding:move"] {
+        let key = format!("control-record:{record}:{from}:{at_ns}");
+        let kept = control.iter().any(|entry| entry.idempotency_key == key);
+        assert!(kept, "{key} is not on control");
+    }
+    std::fs::remove_dir_all(&files).unwrap();
+    blocking(move || drop(h));
+}

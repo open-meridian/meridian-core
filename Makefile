@@ -260,6 +260,12 @@ stage-lint:       gate-begin-lint lint check-leftovers-end
 #             (Dockerfile.rust's fast). `crate` maps a path to the crate it is
 #             in, or else to the crates whose sources name it; `workspace` to
 #             every crate.
+#   sim       the ownership model's heavy searches (test-sim-ownership), from
+#             the rust stage's build, where a change is the model's or how its
+#             searches are built and run. Left to CI's sim-1 and sim-2, and
+#             said so, where only Cargo.toml, Cargo.lock or Dockerfile.rust
+#             reaches them: its pull request is certain to run both, which
+#             tools/pre_push.py's self-test holds to tools/ci_tier.py's rules.
 #   store     the Postgres suites of those crates that have one, by test-store's
 #             own script and settings (tools/store-suites.sh), from the rust
 #             stage's build (Dockerfile.rust's store); none where the crates
@@ -281,19 +287,22 @@ stage-lint:       gate-begin-lint lint check-leftovers-end
 # (tools/gate.py), and prints each stage's peak disk and time at the end.
 PRE_PUSH_BASE ?= origin/main
 PRE_PUSH_ALWAYS := checks
-PRE_PUSH_ORDER := checks rust store codegen chart contract image
+PRE_PUSH_ORDER := checks rust sim store codegen chart contract image
 # store: the `postgres` suite of each crate whose unit tests the rust stage
 # runs and that has one (store-suites, below); none when those crates include
 # two or more stores.
 PRE_PUSH_SUITES := store=postgres
+# sim: meridian-sim's heavy searches, which CI's sim-1 and sim-2 run.
+PRE_PUSH_CI := sim=meridian-sim:sim-1,sim-2
 PRE_PUSH_MAP := \
 	crates/*=crate \
+	crates/sim/*=sim \
 	deploy/*=crate \
 	Cargo.toml=workspace,codegen \
 	Cargo.lock=workspace \
 	Dockerfile.rust=workspace \
-	.config/*=workspace \
-	tools/fresh-sources.sh=workspace \
+	.config/*=workspace,sim \
+	tools/fresh-sources.sh=workspace,sim \
 	proto/*=codegen,contract \
 	codegen/*=codegen \
 	Dockerfile.codegen=codegen \
@@ -330,7 +339,7 @@ PRE_PUSH_MAP := \
 	deploy/nats/*=image
 # The fast gate's budgets, GB above the start as GATE_BUDGETS; the rust stage
 # is charged like the compile, and the stages after it above what it left.
-PRE_PUSH_BUDGETS ?= checks=4 rust=9 store=4 codegen=4 chart=4 contract=9 image=9
+PRE_PUSH_BUDGETS ?= checks=4 rust=9 sim=4 store=4 codegen=4 chart=4 contract=9 image=9
 PRE_PUSH_BUDGETS_COLD ?= rust=11 contract=11 image=11
 # The nextest filterset of the crates whose tests run; set by pre-push.
 PRE_PUSH_TESTS ?=
@@ -339,7 +348,8 @@ pre-push:
 	@$(PY) tools/pre_push.py --self-test >/dev/null
 	@mkdir -p .gate
 	@$(PY) tools/pre_push.py plan --base "$(PRE_PUSH_BASE)" --always "$(PRE_PUSH_ALWAYS)" \
-		--order "$(PRE_PUSH_ORDER)" --map "$(PRE_PUSH_MAP)" --suites "$(PRE_PUSH_SUITES)" --out .gate/pre-push.plan
+		--order "$(PRE_PUSH_ORDER)" --map "$(PRE_PUSH_MAP)" --suites "$(PRE_PUSH_SUITES)" \
+		--ci "$(PRE_PUSH_CI)" --out .gate/pre-push.plan
 	@began=$$(date +%s); \
 	eval "$(MAKE) --no-print-directory pre-push-run $$(cat .gate/pre-push.plan)" \
 		|| { echo "pre-push: FAILED after $$(( $$(date +%s) - began ))s" >&2; exit 1; }; \
@@ -377,9 +387,10 @@ pre-push-run: gate-start $(addprefix pre-push-,$(PRE_PUSH_STAGES))
 pre-push-checks:   gate-begin-checks contract-diff check-structure ci-mirror-check ci-tier-check licence-check-test check-crate-boundaries check-one-clock check-test-targets session-script check-local-storage claims-check e2e-harness-check advisories
 	@$(GATE) end checks
 pre-push-rust:     gate-begin-rust fast-rust
-	@case '$(PRE_PUSH_TESTS)' in *'package(meridian-sim)'*) \
-		$(MAKE) --no-print-directory test-sim-ownership SIM_FROM=fast ;; esac
 	@$(GATE) end rust
+pre-push-sim:      gate-begin-sim
+	@$(MAKE) --no-print-directory test-sim-ownership SIM_FROM=fast
+	@$(GATE) end sim
 pre-push-store:    gate-begin-store gate-mark-store store-suites
 	@$(GATE) release store
 	@$(GATE) end store
@@ -510,7 +521,8 @@ licence-check-test:
 #       crossing the limit, is split; a file size_interim holds stays at its
 #       lines;
 #   S7  check-failing-first: every `Failing-First: <file>::<test name>`
-#       line names a test in a file the change touches, and a `fix-` branch
+#       line names a test defined in the code of a file the change touches,
+#       or one the change moved or reversed since, and a `fix-` branch
 #       carries one (a merge queue's run is given its pull request's branch:
 #       FAILING_FIRST_BRANCH, from CI);
 #   S7  check-quarantine: every test held out of the runs (an #[ignore], a
@@ -807,10 +819,10 @@ test: tests-image
 # their PR budgets each takes every thread it is given, so they run here, one
 # at a time, under nextest's sim-ownership profile (.config/nextest.toml),
 # within that profile's limit a test. The sim-1 and sim-2 stages run them
-# from the tests image, a leg each; the fast gate's rust stage, where a
-# change reaches meridian-sim, every one from its own build (SIM_FROM=fast:
-# Dockerfile.rust's sim-tests). Each search's states, depth and time are in
-# the log, and printed from it where all pass.
+# from the tests image, a leg each; the fast gate's sim stage, where
+# PRE_PUSH_MAP selects it, every one from the rust stage's build
+# (SIM_FROM=fast: Dockerfile.rust's sim-tests). Each search's states, depth
+# and time are in the log, and printed from it where all pass.
 #
 # `make test-sim-ownership` runs every search; SIM_LEG=1 or SIM_LEG=2, that
 # leg's alone. Each search is in exactly one leg (ci-tier-check fails on one
@@ -872,7 +884,7 @@ test-sim-ownership: $(if $(filter fast,$(SIM_FROM)),sim-tests-image,tests-image)
 		|| { echo "test-sim-ownership FAILED: leg $(SIM_LEG) names $(words $(SIM_LEG_SEARCHES)) searches, and the run was:" >&2; grep Summary $(SIM_LOG) >&2; exit 1; }
 
 # meridian-sim's lib test binary from the fast gate's build (Dockerfile.rust's
-# sim-tests), for test-sim-ownership in the rust stage.
+# sim-tests), for test-sim-ownership in the sim stage.
 sim-tests-image:
 	@$(DOCKER) build -f Dockerfile.rust $(FETCHED) --target sim-tests --progress=plain -t $(SIM_TESTS_IMAGE) . >.sim-tests-image.log 2>&1 \
 		|| { echo "sim-tests-image FAILED: meridian-sim's tests did not compile. What cargo said, and the whole of it in .sim-tests-image.log:" >&2; \
