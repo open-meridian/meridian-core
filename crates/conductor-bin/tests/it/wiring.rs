@@ -745,6 +745,81 @@ async fn a_components_report_reaches_the_one_holding_the_key() {
     }
 }
 
+/// The broker's two counts, named apart (contract 32, row 15;
+/// spec/the-broker-restarts-within-a-bound, section 4): each server is a
+/// member of its own in the conductor's answer, its supervisor's restarts in
+/// its words and the cluster's own count beside them, never added.
+#[tokio::test]
+async fn each_servers_supervised_restarts_are_read_beside_the_clusters_own_count() {
+    use meridian_domain::v1::{ComponentReport, ReadComponentHealthReply};
+
+    let bus = Arc::new(Bus::single(
+        "conductor-1",
+        Arc::new(MemoryBackend::new()),
+        Arc::new(meridian_clock::SystemClock),
+    ));
+    let pods = [("broker-0", (1, "Error")), ("broker-1", (0, ""))]
+        .map(|(pod, (restarts, reason))| (pod.to_string(), (restarts, reason.to_string())));
+    meridian_member::serve_component_health(
+        &bus,
+        meridian_member::members_heard(&bus),
+        Arc::new(std::sync::Mutex::new(pods.into())),
+        ComponentReport::default,
+    );
+    let words = |restarts: u32| {
+        format!("supervised restarts since this container started: {restarts}; the last stop killed by SIGKILL at 2027-01-01T00:00:00.000000Z")
+    };
+    for (server, restarts) in [("broker-0", 4), ("broker-1", 2)] {
+        let report = ComponentReport {
+            component: "broker".into(),
+            member: server.into(),
+            detail: words(restarts),
+            ..Default::default()
+        };
+        bus.publish(
+            meridian_member::COMPONENT_REPORT_TOPIC,
+            "meridian.v1.ComponentReport",
+            report.encode_to_vec(),
+            None,
+            None,
+        )
+        .unwrap();
+    }
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let read = loop {
+        let (_, answer) = bus
+            .call(
+                meridian_member::READ_COMPONENT_HEALTH_TOPIC,
+                "meridian.v1.ReadComponentHealthRequest",
+                Vec::new(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let members = ReadComponentHealthReply::decode(&answer[..])
+            .unwrap()
+            .members;
+        let servers: Vec<_> = members
+            .into_iter()
+            .filter(|member| member.component == "broker")
+            .map(|m| (m.member, m.detail, m.restarts, m.last_restart_reason))
+            .collect();
+        if servers.len() == 2 {
+            break servers;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{servers:?}");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    assert_eq!(
+        read,
+        [
+            ("broker-0".to_string(), words(4), 1, "Error".to_string()),
+            ("broker-1".to_string(), words(2), 0, String::new()),
+        ]
+    );
+}
+
 /// The dashboard's assertion for an `ems`'s admin on its page at Manage, the
 /// `ems` role's admin (W4.9, W11.22).
 fn ems_admin(key: &SigningKey, instance: &str) -> CallerAssertion {

@@ -14,7 +14,9 @@
 //! not answering nine asks in a row, three minutes, is a notice too,
 //! `component-unheard` about the conductor, to the deployment admins
 //! (approved 2026-11-20):
-//! nobody's health is judged while it is silent. The lake's write-ahead
+//! nobody's health is judged while it is silent. The broker heard once and
+//! then in none of nine answers in a row is the same notice, about the
+//! broker ([`broker`]). The lake's write-ahead
 //! stream stuck full, as the lake's writer says first in its report's words
 //! (v31a item 5, 0-J), is a standing notice to the deployment admins,
 //! `component-write-ahead-stuck-full`, and its clearing once no member says
@@ -38,6 +40,8 @@ use prost::Message;
 
 use crate::admin::Admin;
 use crate::latency::notices::Notice;
+
+mod broker;
 
 /// The conductor's read of every member's health (W6.40).
 pub const READ_COMPONENT_HEALTH: &str = "platform.deployment.query.read-component-health";
@@ -84,13 +88,39 @@ struct Kept {
     climbing: bool,
 }
 
-/// The conductor's silence: asks unanswered in a row, the first of them,
-/// and whether its notice has been kept.
+/// A silence, the conductor's or the broker's: the asks it lasted in a row,
+/// the first of them, and whether its notice has been kept.
 #[derive(Debug, Default)]
 struct Unheard {
     asks: u32,
     since_ns: i64,
     open: bool,
+}
+
+impl Unheard {
+    /// Silent at one more ask: whether a notice is due, at the
+    /// [`UNHEARD_ASKS`]th in a row and each after it until one is kept.
+    fn again(&mut self, now_ns: i64) -> bool {
+        if self.asks == 0 {
+            self.since_ns = now_ns;
+        }
+        self.asks = self.asks.saturating_add(1);
+        !self.open && self.asks >= UNHEARD_ASKS
+    }
+
+    /// Its notice, about `of`: its window the hour of the ask that opens it.
+    fn opened(&self, of: &str, about: String, now_ns: i64) -> Opened {
+        let kind = "component-unheard".to_string();
+        let window_ns = now_ns.div_euclid(HOUR_NS) * HOUR_NS;
+        Opened {
+            of: of.into(),
+            plugin: false,
+            event: format!("{kind}|{of}|{window_ns}"),
+            about,
+            kind,
+            window_ns,
+        }
+    }
 }
 
 /// One notice to file: its kind and the dashboard's words for it.
@@ -121,6 +151,7 @@ pub struct Opened {
 pub struct Judge {
     members: BTreeMap<String, Kept>,
     unheard: Unheard,
+    broker: broker::Broker,
     /// The core components whose write-ahead stream stands stuck full, as
     /// one of their members said (v31a item 5), each with its spell: the
     /// time its stream went stuck. One is here once its stuck notice is
@@ -292,6 +323,7 @@ impl Judge {
         opened.extend(self.refused(members, now_ns));
         opened.extend(self.rate_limited(members, now_ns));
         opened.extend(self.sender_refused.judge(members));
+        opened.extend(self.broker.judge(members, now_ns));
         opened
     }
 
@@ -410,28 +442,15 @@ impl Judge {
     /// kind's is the hour it opened in (decision 40), so every copy names one
     /// event, and a silence opening again within that hour files none again.
     pub fn unanswered(&mut self, now_ns: i64) -> Vec<Opened> {
-        let unheard = &mut self.unheard;
-        if unheard.asks == 0 {
-            unheard.since_ns = now_ns;
-        }
-        unheard.asks = unheard.asks.saturating_add(1);
-        if unheard.open || unheard.asks < UNHEARD_ASKS {
+        if !self.unheard.again(now_ns) {
             return Vec::new();
         }
-        let kind = "component-unheard".to_string();
-        let window_ns = now_ns.div_euclid(HOUR_NS) * HOUR_NS;
-        vec![Opened {
-            of: "conductor".into(),
-            plugin: false,
-            event: format!("{kind}|conductor|{window_ns}"),
-            about: format!(
-                "the conductor has not answered for {} asks in a row, since {}: no component's or plugin's health is judged until it does",
-                unheard.asks,
-                crate::custody::utc(unheard.since_ns)
-            ),
-            kind,
-            window_ns,
-        }]
+        let about = format!(
+            "the conductor has not answered for {} asks in a row, since {}: no component's or plugin's health is judged until it does",
+            self.unheard.asks,
+            crate::custody::utc(self.unheard.since_ns)
+        );
+        vec![self.unheard.opened("conductor", about, now_ns)]
     }
 
     /// The conductor answered, whether or not its answer reads: its silence
@@ -449,6 +468,7 @@ impl Judge {
     pub fn kept(&mut self, opened: &[Opened]) {
         for one in opened {
             match one.kind.as_str() {
+                "component-unheard" if one.of == broker::BROKER => self.broker.kept(),
                 "component-unheard" => self.unheard.open = true,
                 // A stuck spell stands from its notice kept to its drained
                 // notice kept.
