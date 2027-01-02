@@ -317,3 +317,33 @@ fn a_write_that_no_session_is_free_for_is_refused_as_its_wait_ends() {
     assert!(took < Duration::from_secs(3), "{took:?}: {refused}");
     assert_eq!(versions(&url, &dataset, "held"), 0, "{refused}");
 }
+
+/// A write past its member's share of its server's locks asks the server for
+/// room first, and waits for a session for that no longer than the store's
+/// own time, sooner than its request's: refused for load all the same,
+/// nothing said of a record of it.
+#[test]
+fn a_write_whose_look_for_room_finds_no_session_is_refused_for_load() {
+    let (url, store) = isolated("no_session_room");
+    let store = store.among(200).with_lock_budget(10_000);
+    let store = store.with_waits(Duration::from_millis(300));
+    let dataset = unique("coinbase-1:room-full");
+    let record = |key: &str, at| {
+        store
+            .record(&dataset, vec![trade(&dataset, key, "INS-1", at)], at)
+            .map(drop)
+    };
+    record("before", 1).expect("recorded");
+    let (share, ..) = store.locks_in_flight();
+    assert!(share.is_some_and(|share| share < 144), "{share:?}");
+    let refused = with_every_session_held(&url, &store, || {
+        let ends = std::time::Instant::now() + Duration::from_secs(20);
+        meridian_bus::read_after::within_deadline(Some(ends), || record("held", 2))
+    });
+    let refused = refused.expect_err("no session is free");
+    assert!(matches!(refused, StoreError::NoneFree(_)), "{refused:?}");
+    let refused = refused.on_the_bus();
+    is_for_load(&refused);
+    assert!(!refused.contains("may be recorded"), "{refused}");
+    assert_eq!(versions(&url, &dataset, "held"), 0, "{refused}");
+}

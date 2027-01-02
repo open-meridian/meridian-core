@@ -733,7 +733,8 @@ impl Spread {
     ///   sends no read on: it moves nowhere, and where it was split in the
     ///   database it moved to, its closed row there is what its source's
     ///   pointer is held by.
-    /// - **Refused UNAVAILABLE** where such a database cannot be asked:
+    /// - **Refused UNAVAILABLE** where such a database cannot be asked, or
+    ///   for load where its every session is held and a request asks:
     ///   never answered without a range a move took there or a dataset
     ///   held there, nor held for a pool's 30 s by the outage of a
     ///   database only a pointer names (the review of 2026-11-23, finding
@@ -793,9 +794,13 @@ impl Spread {
             for d in others {
                 // On the short wait only where a pointer sent the read on.
                 let asked = self.database(d).standing_of(dataset, astray).map_err(|failed| {
-                    StoreError::Unavailable(format!(
+                    let why = format!(
                         "dataset {dataset}'s ranges in database {d}, which may hold one, could not be read ({failed}): ask again"
-                    ))
+                    );
+                    match failed {
+                        StoreError::NoneFree(_) => StoreError::NoneFree(why),
+                        _ => StoreError::Unavailable(why),
+                    }
                 })?;
                 if asked.iter().any(|row| !row.closed && row.served) {
                     databases.insert(d);

@@ -8452,6 +8452,15 @@ fn a_database_out_of_reach_slows_no_read_of_a_dataset_written_in_another() {
         took < std::time::Duration::from_secs(3),
         "refused only after {took:?}"
     );
+    // Asked for a request, for load: that look ends sooner than it does.
+    let ends = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let refused = meridian_bus::read_after::within_deadline(Some(ends), || {
+        latest_keys(&reader, &moves, &low)
+    });
+    assert!(
+        matches!(refused, Err(StoreError::NoneFree(_))),
+        "{refused:?}"
+    );
     admin.batch_execute("ROLLBACK").unwrap();
     for holder in held {
         holder.join().unwrap();

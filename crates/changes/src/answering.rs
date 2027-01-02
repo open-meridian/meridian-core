@@ -380,12 +380,13 @@ impl Drop for Looking {
 pub enum NoSession {
     /// The database is not answering: refused by its name.
     NotAnswering(String),
-    /// None was free for as long as the ask waits for one: nothing is said
-    /// of the database.
+    /// None was free for as long as the ask waits for one, made for no one
+    /// request or given its turn: nothing is said of the database.
     Busy(String),
-    /// Every session was held through the wait of the request it is asked
-    /// for: refused for load (M3 4.5, check 3). Nothing of it was sent, so it
-    /// is asked again either way, its database known to answer or not.
+    /// Every session was held through the wait of an ask made for a request,
+    /// whichever end it had: refused for load (M3 4.5, check 3). Nothing of
+    /// it was sent, so it is asked again either way, its database known to
+    /// answer or not.
     NoneFree(String),
     /// The time of the request it is asked for was over before it waited, or
     /// ended as the session given it was opened or checked: nothing is known
@@ -532,7 +533,8 @@ impl Sessions {
     /// ([`checkout_end`]).
     /// Its database not answering, then or meanwhile, it is refused by name;
     /// held up by the pool alone, by itself; ended by the request's time, by
-    /// that, or for load where every session was held until then.
+    /// that. Every session held until its wait ended, whichever end came
+    /// first, one asked for a request is refused for load.
     pub fn get_timeout(&self, wait: Duration) -> Result<Session, NoSession> {
         let (callers, request) = checkout_end().unzip();
         let before = CHECKOUT.replace(callers);
@@ -583,10 +585,12 @@ impl Sessions {
                 self.look(self.answers.check_out())?;
             }
         }
-        Err(match by_request {
-            false => NoSession::Busy(busy),
-            true if place.is_none() => NoSession::NoneFree(self.answers.given_up_on(&busy)),
-            true => NoSession::TimeEnded(format!("{CALLERS_TIME_ENDED}: {busy}")),
+        Err(match place {
+            None if requests_deadline().is_some() => {
+                NoSession::NoneFree(self.answers.given_up_on(&busy))
+            }
+            Some(_) if by_request => NoSession::TimeEnded(format!("{CALLERS_TIME_ENDED}: {busy}")),
+            _ => NoSession::Busy(busy),
         })
     }
 

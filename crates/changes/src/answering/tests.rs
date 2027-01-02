@@ -632,6 +632,27 @@ fn a_session_not_had_in_its_requests_time_is_no_silence() {
     assert!(is_silence(&own), "{own}");
 }
 
+/// So it is where the wait ends by an end of its own, sooner than its
+/// request's ([`Sessions::get_timeout`]'s): which came first says nothing of
+/// the database. Made for no request, or for others too, it is the pool's.
+#[test]
+fn a_requests_wait_with_a_sooner_end_of_its_own_is_refused_for_load() {
+    let server = Stops::answering(Duration::ZERO);
+    let (full, _held) = server.pool(1);
+    let asked = || full.get_timeout(SHORT / 2).map(drop).unwrap_err();
+    let ends = std::time::Instant::now() + Duration::from_secs(20);
+    let of_a_request =
+        |ask: &dyn Fn() -> NoSession| meridian_bus::read_after::within_deadline(Some(ends), ask);
+    let refused = of_a_request(&asked);
+    assert!(matches!(refused, NoSession::NoneFree(_)), "{refused:?}");
+    let refused = of_a_request(&|| until(Deadline::after(SHORT / 2), asked));
+    assert!(matches!(refused, NoSession::NoneFree(_)), "{refused:?}");
+    let for_all = of_a_request(&|| for_others(asked));
+    for own in [asked(), for_all] {
+        assert!(matches!(own, NoSession::Busy(_)), "{own:?}");
+    }
+}
+
 /// A request's wait through which every session was held is refused for load
 /// though it ends within a look at its database, quiet by then: with no word
 /// of whether that answers, which isn't known. So it is not once a place in
