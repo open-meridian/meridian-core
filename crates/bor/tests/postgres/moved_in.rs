@@ -1333,7 +1333,10 @@ async fn a_partition_moved_home_within_its_group_is_written_where_the_record_nam
     // The record silent: refused naming the control database, and where the
     // member holds the partition to be is kept.
     blocking(|| item_reads_fail(&h, true));
-    let refused = write_within(&h.one.0, &account, "the record silent", within)
+    // Asked once: an asker that asked again until its time was spent read
+    // its last answer, which had too little of it left (`left`'s tests).
+    let silent = write_within(&h.one.0, &account, "the record silent", within);
+    let refused = asker::once(silent)
         .await
         .expect_err("never written where a silent record was not read");
     assert!(refused.contains("control database"), "{refused}");
