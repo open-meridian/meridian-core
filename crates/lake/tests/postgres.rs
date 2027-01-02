@@ -820,8 +820,8 @@ fn a_serving_session_never_compiles_the_count_of_rows_as_reported() {
         .collect();
     assert!(
         as_given.iter().any(|line| line.trim() == "JIT:"),
-        "{ROWS} rows as reported no longer price the plan past jit_above_cost on a session \
-         with jit on, so this test proves nothing: {as_given:#?}"
+        "this test proves nothing: {ROWS} rows as reported no longer price the plan past \
+         jit_above_cost, or this server was built without the JIT it needs: {as_given:#?}"
     );
     assert!(
         !plan.iter().any(|line| line.trim() == "JIT:"),
