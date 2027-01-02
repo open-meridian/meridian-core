@@ -22,6 +22,15 @@ impl StoreError {
         matches!(self, StoreError::Overloaded(_) | StoreError::NoneFree(_))
     }
 
+    /// `why`, of a read this refused: for want of a session still where it is
+    /// ([`Self::NoneFree`]), and else of a database not read.
+    pub(crate) fn said_as(&self, why: String) -> StoreError {
+        match self {
+            StoreError::NoneFree(_) => StoreError::NoneFree(why),
+            _ => StoreError::Unavailable(why),
+        }
+    }
+
     /// Whether the write is routed again for as long as a move's hold lasts:
     /// held, refused for load but for want of a session
     /// ([`Self::NoneFree`]), or another group's.
