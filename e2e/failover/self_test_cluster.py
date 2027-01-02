@@ -107,6 +107,9 @@ class Broker:
         # The pod's restart count: the kubelet's, which a supervised
         # restart leaves as it was.
         self.kubelet_restarts, self.supervised, self.found = 0, supervised, found
+        # What its report says, by the conductor: of its supervised restarts
+        # `counted` of the crashes, and the cluster's count beside them.
+        self.counted = lambda crashes: crashes
 
     def patched(self):
         return [
@@ -120,6 +123,8 @@ class Broker:
             mock.patch.object(run, "answering", lambda component: {"answers": {"ok": True}}
                               if self.back(self.crashes) else None),
             mock.patch.object(run, "acked_since", lambda began_ms: self.back(self.crashes)),
+            mock.patch.object(run.broker_restart, "reported", lambda h: {
+                f"{run.FULL}-broker-0": (2 + self.counted(self.crashes), self.kubelet_restarts)}),
             mock.patch.object(run, "members_settled", lambda component: True),
             mock.patch.object(run, "driver_rpo_held", lambda s, after: self.rpo.append(after)),
             mock.patch.object(run, "driver_file", lambda instance, path: self.history),
@@ -213,6 +218,31 @@ class BrokerCrashLoop(unittest.TestCase):
         self.assertEqual(len(failed), 5, checks.said)
         self.assertIn("crash 1 of 5: started again by its supervisor, its pod's restart count not moved "
                       "(0 before, 1 after)", failed[0])
+
+    def test_the_brokers_report_says_the_five_apart_from_the_clusters_count(self):
+        """T12: what the broker says of itself is held once the loop is
+        over, by its rise; a report short of it, or none, fails."""
+        for counted, held in ((lambda n: n, True), (lambda n: 0, False), (lambda n: 2 * n, False)):
+            broker, checks = Broker(), Checks()
+            broker.counted = counted
+            with mock.patch.object(run, "happens", lambda ready, seconds, every=2.0: ready()):
+                broker.loop(checks)
+            last = [ok for ok, what in checks.said if "the broker's report says its supervised restarts" in what]
+            self.assertEqual(last, [held], checks.said)
+            self.assertTrue(all(ok for ok, _ in checks.said[:-1]), checks.said)
+
+    def test_the_report_read_is_the_brokers_servers_own_words_and_the_clusters_count(self):
+        members = [
+            {"component": "broker", "member": "b-0", "restarts": 1,
+             "detail": "supervised restarts since this container started: 5; the last stop killed by SIGKILL"},
+            {"component": "broker", "member": "b-1", "restarts": 0, "detail": ""},
+            {"component": "lake", "member": "l-0", "restarts": 3, "detail": ""},
+        ]
+        dash = mock.Mock(**{"call.return_value": {"members": members}})
+        with mock.patch.object(run, "Dashboard", lambda: dash):
+            self.assertEqual(run.broker_restart.reported(run), {"b-0": (5, 1)})
+        dash.call.assert_called_once_with("dashboard__read_resilience", {})
+        dash.close.assert_called_once_with()
 
     def test_no_server_found_to_kill_fails_and_ends_the_loop(self):
         broker, checks = Broker(found=False), Checks()

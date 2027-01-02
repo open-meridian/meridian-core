@@ -26,6 +26,7 @@ the Lease as well is there in 10 to 12 s (crates/member/src/member/asked.rs).
 from __future__ import annotations
 
 import json
+import re
 import time
 import types
 from concurrent.futures import ThreadPoolExecutor
@@ -125,3 +126,50 @@ def writes_ended(s, h, asked, until):
         frozen.writes_settled(s, h, asked.began_ms, int(until * 1000), ("price", "order"),
                               "broker: every price and order sent from before the cut until the book "
                               "answered and every component was subscribed again")
+
+
+# ── What the broker says of it (broker-crash-loop; the restarts' bound spec, T12) ──
+
+# Its words (crates/broker-config-bin/src/supervise.rs), and how long the
+# next report and its reading are waited for: a report every 20 s, by a
+# server just started again.
+SUPERVISED = re.compile(r"supervised restarts since this container started: (\d+)")
+REPORTED_WITHIN_S = 90
+
+
+def reported(h):
+    """Each server of the broker in the conductor's answer, as the
+    deployment admin's `read_resilience` has it, by pod: the supervised
+    restarts its words say, and the cluster's own count beside them."""
+    dash = h.Dashboard()
+    try:
+        dash.connect()
+        members = dash.call("dashboard__read_resilience", {}).get("members") or []
+    finally:
+        dash.close()
+    said = {}
+    for member in members:
+        words = SUPERVISED.search(member.get("detail") or "")
+        if member.get("component") == "broker" and words:
+            said[member.get("member")] = (int(words.group(1)), member.get("restarts"))
+    return said
+
+
+def restarts_named_apart(s, h, before, crashed):
+    """After the crashes (`crashed`, by pod): each server killed says so
+    many more supervised restarts than `before` it, and beside them, never
+    added, the cluster's own count of its pod's restarts."""
+    last = {}
+
+    def right():
+        try:
+            last.update(reported(h))
+        except SystemExit as unanswered:
+            last["unanswered"] = str(unanswered)[:200]
+            return False
+        return all(pod in last and last[pod][0] == before.get(pod, (0, 0))[0] + crashes
+                   and last[pod][1] == h.restarts(pod) for pod, crashes in crashed.items())
+    held = h.happens(right, REPORTED_WITHIN_S, every=5)
+    s.check(held, f"broker-crash-loop: within {REPORTED_WITHIN_S}s the broker's report says its supervised "
+            f"restarts, and the cluster's own count apart from them (crashed {crashed}; supervised and the "
+            f"cluster's before {before}, after {last})")

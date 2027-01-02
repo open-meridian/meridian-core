@@ -3344,12 +3344,13 @@ def broker_crash_loop(s):
     crash (10, 20, 40, 80 s), is never waited on. Each crash is held to the
     tolerant broker bound (60 s): a client connected to the server started
     after the kill, the book answering, and both stores acknowledging the
-    driver's writes again. Then nothing acknowledged is lost and no order is
-    in its account twice. The first crash not answered for ends the loop,
-    named and claimed as not held."""
+    driver's writes again; nothing acknowledged lost, no order twice. The
+    first not answered for ends the loop, claimed as not held. After the last,
+    the broker's report says the five, apart from the cluster's count (T12)."""
     print(f"F: broker-crash-loop: the broker's server killed outright {CRASH_LOOP} times in a row", flush=True)
     wait_for("bor settled", lambda: members_settled("bor"), seconds=300)
-    bound = TOLERANT_BROKER
+    bound, harness, crashed = TOLERANT_BROKER, sys.modules[__name__], {}
+    said_before = broker_restart.reported(harness)
     for n in range(1, CRASH_LOOP + 1):
         what = f"broker-crash-loop: crash {n} of {CRASH_LOOP}"
         servers = [p["metadata"]["name"] for p in pods("broker")]
@@ -3361,7 +3362,7 @@ def broker_crash_loop(s):
                 f"({', '.join(killed) or 'no nats-server found'})")
         if not killed:
             return
-        said = {}
+        said, crashed[victim] = {}, crashed.get(victim, 0) + 1
 
         def back():
             said["connected"] = served_since(victim, began)
@@ -3376,8 +3377,7 @@ def broker_crash_loop(s):
                    f"answering {said.get('book', False)}, writes acknowledged {said.get('acknowledged', False)})"))
         if not recovered:
             # Claimed too, so the ledger holds the crash that missed its
-            # bound and not only those that made it: how long it was waited
-            # on, past the bound, and that it was not back by then.
+            # bound: how long it was waited on, and that it was not back.
             claim(s, "broker-crash-loop", "bor", took, bound,
                   {"crash": n, "servers": len(servers), "recovered": False})
             return
@@ -3390,11 +3390,11 @@ def broker_crash_loop(s):
             twice = doubled(driver_file("drive-oms", "/tmp/history.edn"))
             s.check(not twice, f"{what}: no order the driver was told was recorded is in its account twice "
                     f"({len(twice)}{': ' + ', '.join(twice[:5]) if twice else ''})")
-        # Ready again before the next crash.
         healed = happens(lambda: len(pods("broker")) == len(servers) and all(ready(p) for p in pods("broker")), 180)
         s.check(healed, f"{what}: the broker's server ready again")
         if not healed:
             return
+    broker_restart.restarts_named_apart(s, harness, said_before, crashed)
 
 
 # ── Storage: bit rot, a torn write, a volume lost (step 3b part 2) ─────────

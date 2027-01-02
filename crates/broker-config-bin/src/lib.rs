@@ -29,6 +29,8 @@ use meridian_member::broker::{rendered, users, Instance};
 
 mod report;
 #[cfg(test)]
+mod report_tests;
+#[cfg(test)]
 mod serve_tests;
 mod supervise;
 

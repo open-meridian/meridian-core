@@ -38,7 +38,7 @@ pub(crate) async fn forever(url: String, every: Duration, words: watch::Receiver
     let started_at_ns = now_ns();
     let mut dropping = false;
     loop {
-        tokio::time::sleep(every).await;
+        meridian_clock::wait(every).await;
         let mut report = meridian_member::member::member_report(BROKER, 0, started_at_ns);
         report.detail = words.borrow().clone();
         let sent = meridian_bus::publish_alone(
@@ -49,7 +49,7 @@ pub(crate) async fn forever(url: String, every: Duration, words: watch::Receiver
             report.encode_to_vec(),
             now_ns(),
         );
-        let why = match tokio::time::timeout(every, sent).await {
+        let why = match meridian_clock::within(every, sent).await {
             Ok(Ok(())) => {
                 dropping = false;
                 continue;
@@ -79,7 +79,3 @@ pub(crate) async fn beside<T>(
     reporting.abort();
     done
 }
-
-#[cfg(test)]
-#[path = "report_tests.rs"]
-mod tests;

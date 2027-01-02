@@ -7,10 +7,13 @@ use std::time::Duration;
 
 use meridian_bus::{Backend as _, NatsBackend};
 use meridian_domain::v1::{ComponentHealth, ComponentReport};
+use meridian_member::COMPONENT_REPORT_TOPIC;
+use prost::Message as _;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 
-use super::*;
+use crate::report::*;
 use crate::serve::supervise;
 use crate::serve_tests::{on_runtime, server, until, Said, Scratch, QUICK};
 

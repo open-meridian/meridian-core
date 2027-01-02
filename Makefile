@@ -2137,6 +2137,18 @@ check-nats-permissions: runtime-image
 	@rm -f .permissions.check.conf
 	@echo "nats-permissions OK: deploy/nats/permissions.conf matches the contract"
 
+# One run of tests at test-broker's broker, each named test then looked for
+# in what it printed: $(1) the log's name, $(2) what failed, $(3) the run,
+# $(4) the tests, which an --exact run is given too; check-quarantine reads
+# them in the call, so a space stands before its bracket.
+define broker-tests
+	@$(COMPOSE_TEST) run --rm -T $(3) $(if $(findstring --exact,$(3)),$(4)) >.test-broker-$(1).log 2>&1 \
+		|| { echo "test-broker FAILED: $(2). The last 60 lines, and the whole of it in .test-broker-$(1).log:" >&2; \
+		     tail -60 .test-broker-$(1).log >&2; exit 1; }
+	@for ran in $(foreach t,$(4),$(lastword $(subst ::, ,$(t)))); do grep -q "$$ran" .test-broker-$(1).log \
+		|| { echo "test-broker FAILED: $$ran did not run (.test-broker-$(1).log)" >&2; exit 1; }; done
+endef
+
 # The bus across a process boundary, against a real broker. Decision 010.
 #
 # Two backends on one broker is the whole point: an in-process test proves
@@ -2167,47 +2179,24 @@ test-broker: network runtime-image tests-image
 	@# under the generated grants (review b2-part2a F1; contract 32 row 32), and
 	@# where the book's process, the instrument store's and analytics' send
 	@# what they ask of the lake (M5 5.1).
-	@$(COMPOSE_TEST) run --rm -T tests \
-		run-tests -p meridian-member --test postgres -- broker_reads:: \
-		>.test-broker-reads.log 2>&1 \
-		|| { echo "test-broker FAILED: the change-log reads or the asks of the lake. The last 40 lines, and the whole of it in .test-broker-reads.log:" >&2; \
-		     tail -40 .test-broker-reads.log >&2; exit 1; }
-	@for ran in the_book_and_the_conductor_read_other_stores_change_logs_as_themselves \
-			the_factors_are_asked_at_r0_of_a_lake_reader_and_of_the_writer_with_none \
-			a_series_listing_is_asked_at_r0_of_a_lake_reader_and_of_the_writer_with_none \
-			the_factors_are_asked_at_r0_once_the_conductor_has_answered_and_of_any_until_then; do \
-		grep -q "$$ran" .test-broker-reads.log \
-			|| { echo "test-broker FAILED: $$ran did not run (.test-broker-reads.log)" >&2; exit 1; }; \
-	done
+	$(call broker-tests,reads,the change-log reads or the asks of the lake,tests run-tests -p meridian-member --test postgres -- broker_reads::, \
+		the_book_and_the_conductor_read_other_stores_change_logs_as_themselves \
+		the_factors_are_asked_at_r0_of_a_lake_reader_and_of_the_writer_with_none \
+		a_series_listing_is_asked_at_r0_of_a_lake_reader_and_of_the_writer_with_none \
+		the_factors_are_asked_at_r0_once_the_conductor_has_answered_and_of_any_until_then )
 	@# What the book's process answers at its owner value, and where the
 	@# dashboard and a plugin's sidecar send what they ask of a store (M5
 	@# 5.1), in the one binary that links all three.
-	@$(COMPOSE_TEST) run --rm -T tests \
-		run-tests -p meridian-conductor-bin --test it -- broker:: \
-		>.test-broker-owners.log 2>&1 \
-		|| { echo "test-broker FAILED: the store processes' owner values. The last 40 lines, and the whole of it in .test-broker-owners.log:" >&2; \
-		     tail -40 .test-broker-owners.log >&2; exit 1; }
-	@for ran in the_books_writer_answers_at_its_groups_owner_value_every_row_it_serves \
-			an_accounts_change_is_asked_of_its_owner_and_a_listing_at_r0_and_each_of_any_until_the_conductor_answers \
-			a_plugins_account_write_is_asked_of_its_owner_and_its_lake_read_at_r0_and_each_of_any_until_the_conductor_answers \
-			a_write_routed_by_the_map_from_before_a_lowering_is_answered_by_the_group_left; do \
-		grep -q "$$ran" .test-broker-owners.log \
-			|| { echo "test-broker FAILED: $$ran did not run (.test-broker-owners.log)" >&2; exit 1; }; \
-	done
+	$(call broker-tests,owners,the store processes' owner values,tests run-tests -p meridian-conductor-bin --test it -- broker::, \
+		the_books_writer_answers_at_its_groups_owner_value_every_row_it_serves \
+		an_accounts_change_is_asked_of_its_owner_and_a_listing_at_r0_and_each_of_any_until_the_conductor_answers \
+		a_plugins_account_write_is_asked_of_its_owner_and_its_lake_read_at_r0_and_each_of_any_until_the_conductor_answers \
+		a_write_routed_by_the_map_from_before_a_lowering_is_answered_by_the_group_left )
 	@# The broker's own component report, as the login it admits for it
 	@# (contract 32, row 15; spec/the-broker-restarts-within-a-bound, T12).
-	@$(COMPOSE_TEST) run --rm -T -e MERIDIAN_JUNIT_RUN=broker-report tests \
-		run-tests -p meridian-broker-config-bin --lib -- --ignored --exact \
-		report::tests::a_report_carries_the_count_after_a_supervised_restart \
-		report::tests::the_reporter_opens_no_subscription_and_is_refused_nothing \
-		>.test-broker-report.log 2>&1 \
-		|| { echo "test-broker FAILED: the broker's own report. The last 40 lines, and the whole of it in .test-broker-report.log:" >&2; \
-		     tail -40 .test-broker-report.log >&2; exit 1; }
-	@for ran in a_report_carries_the_count_after_a_supervised_restart \
-			the_reporter_opens_no_subscription_and_is_refused_nothing; do \
-		grep -q "$$ran" .test-broker-report.log \
-			|| { echo "test-broker FAILED: $$ran did not run (.test-broker-report.log)" >&2; exit 1; }; \
-	done
+	$(call broker-tests,report,the broker's own report,-e MERIDIAN_JUNIT_RUN=broker-report tests run-tests -p meridian-broker-config-bin --lib -- --ignored --exact, \
+		report_tests::a_report_carries_the_count_after_a_supervised_restart \
+		report_tests::the_reporter_opens_no_subscription_and_is_refused_nothing )
 	@# The seat's one property on the three-server cluster (DL 2026-12-23,
 	@# the roll across the grammar, third round): a writer one server
 	@# refuses and the next holds keeps its Lease, one every server refuses
@@ -2220,28 +2209,14 @@ test-broker: network runtime-image tests-image
 	@# standby with no connection takes no free Lease until it is back and
 	@# heard; and members moved to the cluster, which does not know their
 	@# login, take nothing there, the writer giving its Lease up.
-	@$(COMPOSE_TEST) run --rm -T -e MERIDIAN_JUNIT_RUN=broker-seat tests \
-		run-tests -p meridian-member --lib -- --ignored --exact --nocapture \
+	$(call broker-tests,seat,the seat at a real broker,-e MERIDIAN_JUNIT_RUN=broker-seat tests run-tests -p meridian-member --lib -- --ignored --exact --nocapture, \
 		member::tests::at_a_broker::a_writer_refused_at_one_server_and_held_at_the_next_keeps_its_lease \
 		member::tests::at_a_broker::a_writer_every_server_refuses_gives_its_lease_up_once \
 		member::tests::at_a_broker::standbys_one_server_refuses_take_no_free_lease_and_no_ask_of_theirs_reads_as_taken \
 		member::tests::at_a_broker::a_connection_made_again_has_its_number_within_the_wait_and_a_refusal_is_counted_on_it \
 		member::tests::at_a_broker::a_standby_whose_tail_one_server_refuses_takes_the_lease_only_where_its_tail_is_held \
 		member::tests::at_a_broker::a_standby_that_loses_its_connection_takes_no_free_lease_until_it_is_back_and_asked \
-		member::tests::at_a_broker::refused_at_the_login::a_writer_whose_login_the_broker_refuses_gives_its_lease_up_and_no_standby_takes_it \
-		>.test-broker-seat.log 2>&1 \
-		|| { echo "test-broker FAILED: the seat at a real broker. The last 60 lines, and the whole of it in .test-broker-seat.log:" >&2; \
-		     tail -60 .test-broker-seat.log >&2; exit 1; }
-	@for ran in a_writer_refused_at_one_server_and_held_at_the_next_keeps_its_lease \
-			a_writer_every_server_refuses_gives_its_lease_up_once \
-			standbys_one_server_refuses_take_no_free_lease_and_no_ask_of_theirs_reads_as_taken \
-			a_connection_made_again_has_its_number_within_the_wait_and_a_refusal_is_counted_on_it \
-			a_standby_whose_tail_one_server_refuses_takes_the_lease_only_where_its_tail_is_held \
-			a_standby_that_loses_its_connection_takes_no_free_lease_until_it_is_back_and_asked \
-			a_writer_whose_login_the_broker_refuses_gives_its_lease_up_and_no_standby_takes_it; do \
-		grep -q "$$ran" .test-broker-seat.log \
-			|| { echo "test-broker FAILED: $$ran did not run (.test-broker-seat.log)" >&2; exit 1; }; \
-	done
+		member::tests::at_a_broker::refused_at_the_login::a_writer_whose_login_the_broker_refuses_gives_its_lease_up_and_no_standby_takes_it )
 	@# Answers in flight across a configuration reload (v31a, item 2): the
 	@# test, alone, puts its requests in flight and says RELOAD-NOW; the
 	@# broker is then given the configuration a launch would give it -- one
