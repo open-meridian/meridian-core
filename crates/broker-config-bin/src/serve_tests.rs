@@ -363,9 +363,17 @@ fn a_change_during_a_wait_signals_nothing_and_the_next_child_starts_from_it() {
     let mut terminated = Box::pin(async move {
         let _ = stopped.await;
     });
-    // Changed as soon as it is read: the first read, at 300 ms, is during
-    // the 800 ms wait, the first child having stopped at once.
-    let mut configuration = Said(|| "port: 4223\n".to_string());
+    // Changed once the first child has read its own, which a slow machine
+    // can take longer over than a read's 300 ms; it stops at once, so the
+    // read that says so is during the 800 ms wait.
+    let lines = |name: &str| scratch.lines(name);
+    let mut configuration = Said(|| {
+        if lines("started").is_empty() {
+            "port: 4222\n".to_string()
+        } else {
+            "port: 4223\n".to_string()
+        }
+    });
     let served = on_runtime(async {
         tokio::join!(
             supervise(
