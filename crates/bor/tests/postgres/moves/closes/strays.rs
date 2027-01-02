@@ -25,6 +25,20 @@ pub(super) fn source_back_open(tag: &str) -> (MovedAcross, Arc<PostgresStore>) {
 }
 
 impl MovedAcross {
+    /// An account placed in database 0 alone, in the partition.
+    fn placed_since(&self) -> String {
+        let placed = format!("{}-SINCE", self.account);
+        losing(&self.urls[0])
+            .execute(
+                "INSERT INTO book_account
+                 SELECT (jsonb_populate_record(a, jsonb_build_object('account_id', $2::text))).*
+                   FROM book_account a WHERE account_id = $1",
+                &[&self.account, &placed],
+            )
+            .unwrap();
+        placed
+    }
+
     /// One sweep holds the partition in database 0 and 1, for `why`, and
     /// changes no head and no account; nor does a sweep after it, which
     /// serves it at no moment before it holds it anew.
@@ -139,16 +153,47 @@ fn a_head_open_beside_the_one_the_record_names_that_differs_is_held() {
 #[test]
 fn a_source_back_open_that_places_an_account_the_target_does_not_is_held() {
     let (moved, _) = source_back_open("bor_stray_places");
-    let placed = format!("{}-SINCE", moved.account);
-    losing(&moved.urls[0])
-        .execute(
-            "INSERT INTO book_account
-             SELECT (jsonb_populate_record(a, jsonb_build_object('account_id', $2::text))).*
-               FROM book_account a WHERE account_id = $1",
-            &[&moved.account, &placed],
-        )
-        .unwrap();
+    let placed = moved.placed_since();
     moved.stray_held(&placed);
+}
+
+/// The record read for such an account, its session refused for a right the
+/// mover's login lacks: an answer, and the partitions after it are swept.
+#[test]
+fn a_stray_whose_accounts_are_refused_for_a_right_ends_no_sweep() {
+    use meridian_changes::scratch::refusing::WORDS;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let (moved, _) = source_back_open("bor_stray_right");
+    moved.placed_since();
+    // The sessions opened since the stray's head was looked at: the second
+    // reads its accounts, the first its row again.
+    let since = Arc::new(AtomicUsize::new(usize::MAX));
+    points::arm("book.look.stray", &moved.partition, {
+        let since = Arc::clone(&since);
+        Arc::new(move |_: &str| -> Result<(), String> {
+            since.store(0, SeqCst);
+            Ok(())
+        })
+    });
+    let (record, opened) = (moved.record.to_string(), Arc::clone(&since));
+    let open = move || {
+        let counted = |n: usize| n.checked_add(1);
+        match opened.fetch_update(SeqCst, SeqCst, counted) {
+            Ok(1) => Err(WORDS.to_string()),
+            _ => postgres::Client::connect(&record, postgres::NoTls).map_err(|e| e.to_string()),
+        }
+    };
+    let after = super::super::group_zeros(&moved.record, 1);
+    assert!(after > moved.partition, "swept after it");
+    let let_go = "UPDATE book_partition_head SET state = 'let-go' WHERE partition = $1";
+    let mut first = losing(&moved.urls[0]);
+    assert_eq!(first.execute(let_go, &[&after]).unwrap(), 1);
+    let by = taken_by(&moved.record, "bor-0-next");
+    super::not_known::mover_opened_by(&moved, Arc::new(open), by).finish_or_undo();
+    points::disarm("book.look.stray", &moved.partition);
+    assert!(since.load(SeqCst) >= 2, "never refused");
+    assert_eq!(head(&moved.urls[0], &moved.partition).3, "open", "let go");
+    assert_eq!(head(&moved.urls[0], &after).3, "open", "{after} not swept");
 }
 
 /// A third database that does not answer keeps nothing from the source.
